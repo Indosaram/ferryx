@@ -351,6 +351,10 @@ pub fn build_ghostty_vt_with_target_and_env(
         ));
     }
 
+    if cfg!(target_os = "linux") && cargo_target.ends_with("-apple-darwin") {
+        fixup_darwin_cross_duplicate_memset(&ghostty_prefix, out_dir)?;
+    }
+
     if let Some(entry) = &cache_entry {
         if let Err(e) = publish_cached_artifact(&ghostty_prefix, entry) {
             println!(
@@ -400,6 +404,116 @@ fn finish_build_config(
         target: cargo_target.to_string(),
         zig_target: zig_target.to_string(),
     })
+}
+
+/// Zig's static `libghostty-vt.a` for macOS bundles both `compiler_rt.o` and
+/// `ghostty-vt-static_zcu.o` (`quirks_memset.zig`), each defining `_memset`.
+/// Apple's `ld64` tolerates this, whereas `ld64.lld` (used when cross-compiling
+/// from Linux) rejects it with `duplicate symbol: memset`. Rename `_memset` inside
+/// `compiler_rt.o` so `quirks_memset.zig` remains the sole definition.
+fn fixup_darwin_cross_duplicate_memset(ghostty_prefix: &Path, out_dir: &Path) -> Result<(), String> {
+    let archive = ghostty_prefix.join("lib").join("libghostty-vt.a");
+    if !archive.is_file() {
+        return Ok(());
+    }
+
+    let find_tool = |candidates: &[&str]| -> Result<String, String> {
+        for &name in candidates {
+            if Command::new(name)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return Ok(name.to_string());
+            }
+        }
+        Err(format!(
+            "None of {} found on PATH for Mach-O libghostty-vt.a memset fixup",
+            candidates.join(", ")
+        ))
+    };
+
+    let llvm_ar = find_tool(&["llvm-ar-18", "llvm-ar"])?;
+    let llvm_objcopy = find_tool(&["llvm-objcopy-18", "llvm-objcopy"])?;
+    let llvm_ranlib = find_tool(&["llvm-ranlib-18", "llvm-ranlib"])?;
+
+    let list_out = Command::new(&llvm_ar)
+        .arg("t")
+        .arg(&archive)
+        .output()
+        .map_err(|e| format!("Failed to list '{}' with {llvm_ar}: {e}", archive.display()))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "{llvm_ar} t '{}' failed: {}",
+            archive.display(),
+            String::from_utf8_lossy(&list_out.stderr)
+        ));
+    }
+
+    let members = String::from_utf8_lossy(&list_out.stdout);
+    if !members.lines().any(|line| line.trim() == "compiler_rt.o") {
+        return Ok(());
+    }
+
+    let fixup_dir = out_dir.join("ghostty_ar_fixup");
+    if fixup_dir.exists() {
+        fs::remove_dir_all(&fixup_dir).map_err(|e| {
+            format!("Failed to clean fixup dir '{}': {e}", fixup_dir.display())
+        })?;
+    }
+    fs::create_dir_all(&fixup_dir).map_err(|e| {
+        format!("Failed to create fixup dir '{}': {e}", fixup_dir.display())
+    })?;
+
+    let run_checked = |tool: &str, args: &[&std::ffi::OsStr], cwd: &Path| -> Result<(), String> {
+        let out = Command::new(tool)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|e| format!("Failed to spawn {tool}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{tool} {:?} failed:\nstdout: {}\nstderr: {}",
+                args,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    };
+
+    run_checked(
+        &llvm_ar,
+        &[
+            std::ffi::OsStr::new("x"),
+            archive.as_os_str(),
+            std::ffi::OsStr::new("compiler_rt.o"),
+        ],
+        &fixup_dir,
+    )?;
+    run_checked(
+        &llvm_objcopy,
+        &[
+            std::ffi::OsStr::new("--redefine-sym"),
+            std::ffi::OsStr::new("_memset=__zig_compiler_rt_memset"),
+            std::ffi::OsStr::new("compiler_rt.o"),
+        ],
+        &fixup_dir,
+    )?;
+    run_checked(
+        &llvm_ar,
+        &[
+            std::ffi::OsStr::new("r"),
+            archive.as_os_str(),
+            std::ffi::OsStr::new("compiler_rt.o"),
+        ],
+        &fixup_dir,
+    )?;
+    run_checked(&llvm_ranlib, &[archive.as_os_str()], &fixup_dir)?;
+
+    let _ = fs::remove_dir_all(&fixup_dir);
+    Ok(())
 }
 
 /// Host-wide cache root for prebuilt libghostty-vt artifacts. `FERRYX_GHOSTTY_CACHE_DIR`

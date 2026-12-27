@@ -1,0 +1,216 @@
+# Trial: compile the macOS test binaries on a free Linux runner, run them on free macOS runners.
+name: Darwin Free Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/darwin-free-test
+
+permissions:
+  contents: read
+
+env:
+  NEXTEST_VERSION: 0.9.154
+  # The macOS runner's checkout path. The Linux job builds at the same path, because tests embed
+  # CARGO_MANIFEST_DIR and the FFmpeg rpath as absolute paths.
+  MAC_ROOT: /Users/runner/work/ferryx/ferryx
+
+jobs:
+  build:
+    name: Cross-compile tests (Linux ARM)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Mount the checkout at the macOS path
+        run: |
+          sudo mkdir -p "$MAC_ROOT"
+          sudo mount --bind "$GITHUB_WORKSPACE" "$MAC_ROOT"
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: llvm-tools
+          targets: aarch64-apple-darwin
+
+      - name: Install Linux native build tools (meson, ninja, cmake, pkg-config)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq meson ninja-build cmake pkg-config perl
+          meson --version
+          ninja --version
+          cmake --version
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          shared-key: linux-arm-cross-macos-tests-v1
+          cache-on-failure: true
+
+      - name: Cache prebuilt libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/.build-farm/ghostty-vt-cache
+          key: ghostty-vt-cross-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native_terminal/build_ghostty.rs') }}
+
+      - name: Configure prebuilt libghostty-vt cache path
+        run: echo "FERRYX_GHOSTTY_CACHE_DIR=$HOME/.build-farm/ghostty-vt-cache" >> "$GITHUB_ENV"
+
+      - name: Install Frontend dependencies & Build UI
+        run: |
+          bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+          bun run --cwd ui build
+
+      - name: Fetch FFmpeg SDK (aarch64-apple-darwin)
+        run: bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
+
+      - name: Setup macOS cross-compilation toolchain
+        id: cross
+        uses: ShintoKosei/macos-cross-action/actions/setup@v1
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-major-version: "15"
+
+      - name: Install cargo-nextest
+        run: |
+          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-aarch64-unknown-linux-gnu.tar.gz" | tar xz -C "$HOME/.cargo/bin"
+
+      - name: Configure the cross build
+        run: |
+          set -euo pipefail
+          unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
+          export RANLIB_aarch64_apple_darwin="$(command -v llvm-ranlib-18 || command -v llvm-ranlib)"
+          MESON_CROSS="${{ steps.cross.outputs.meson-cross-arm64 }}"
+          mkdir -p "$RUNNER_TEMP/meson-wrap"
+          cat > "$RUNNER_TEMP/meson-wrap/meson" <<EOF
+          #!/usr/bin/env bash
+          if [ "\${1:-}" = "setup" ]; then
+            shift
+            exec /usr/bin/meson setup --cross-file "${MESON_CROSS}" "\$@"
+          fi
+          exec /usr/bin/meson "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/meson-wrap/meson"
+          export PATH="$RUNNER_TEMP/meson-wrap:$PATH"
+
+          {
+            echo "RANLIB_aarch64_apple_darwin=$RANLIB_aarch64_apple_darwin"
+          } >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/meson-wrap" >> "$GITHUB_PATH"
+
+      - name: Compile app tests (lib + integration)
+        run: |
+          set -euo pipefail
+          unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
+          cd "$MAC_ROOT"; mkdir -p "$RUNNER_TEMP/bundle"; SECONDS=0
+          cargo nextest archive --locked --target aarch64-apple-darwin -p ferryx --lib --test integration \
+            --archive-file "$RUNNER_TEMP/bundle/app.tar.zst"
+          echo "APP_COMPILE_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # ferryx-browser-host and ferryx-browser-desktop do not compile their tests on macOS today.
+      - name: Compile split crate tests
+        run: |
+          set -euo pipefail
+          unset CFLAGS_aarch64_apple_darwin CXXFLAGS_aarch64_apple_darwin
+          cd "$MAC_ROOT"; SECONDS=0
+          . scripts/lib/split-crates.sh
+          args=()
+          while read -r manifest _ features; do
+            crate=$(basename "$(dirname "$manifest")")
+            case "$crate" in ferryx-browser-host|ferryx-browser-desktop) continue ;; esac
+            args+=(-p "$crate")
+            [ -z "$features" ] || args+=(--features "$crate/${features//,/,$crate/}")
+          done < <(fx_split_crates_list . | bun scripts/lib/crate-features.mjs --batch)
+          cargo nextest archive --locked --target aarch64-apple-darwin "${args[@]}" \
+            --archive-file "$RUNNER_TEMP/bundle/crates.tar.zst"
+          echo "CRATES_COMPILE_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report sizes
+        if: always()
+        run: ls -l "$RUNNER_TEMP/bundle"; df -h /
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: darwin-tests
+          path: ${{ runner.temp }}/bundle
+          compression-level: 0
+          retention-days: 1
+
+  test:
+    name: macos-26 shard ${{ matrix.shard }}/5
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      # Fixture suites resolve HEAD~1, so they need history.
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: darwin-tests
+          path: ${{ runner.temp }}/bundle
+
+      - name: Prepare fixtures
+        run: |
+          set -euo pipefail
+          test "$PWD" = "$MAC_ROOT"
+          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-universal-apple-darwin.tar.gz" | tar xz -C "$HOME/.cargo/bin"
+          bun install --frozen-lockfile
+          bun scripts/fetch-ffmpeg.mjs --target aarch64-apple-darwin
+          git config --global user.name "ferryx-ci"
+          git config --global user.email "ferryx-ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+          mkdir -p "$RUNNER_TEMP/ferryx-ci-tmp"
+          echo "TMPDIR=$RUNNER_TEMP/ferryx-ci-tmp" >> "$GITHUB_ENV"
+          echo "GIT_CEILING_DIRECTORIES=$RUNNER_TEMP/ferryx-ci-tmp" >> "$GITHUB_ENV"
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu
+
+      # relay_node_processes needs a relay binary that scripts/ci-relay-e2e-gate.py builds.
+      - name: Run tests
+        run: |
+          rc=0
+          for bundle in app crates; do
+            archive="$RUNNER_TEMP/bundle/$bundle.tar.zst"
+            [ -f "$archive" ] || { echo "::error::$bundle tests were not built"; rc=1; continue; }
+            SECONDS=0
+            cargo-nextest nextest run --profile ci --archive-file "$archive" --workspace-remap "$PWD" \
+              --partition "slice:${{ matrix.shard }}/5" --no-tests=pass \
+              -E 'not (test(/^native_terminal::renderer::/) or test(=terminal::tests::test_spawn_startup_command_omo) or test(/^relay_node_processes::/) or binary(relay_node_processes))' || rc=1
+            echo "${bundle}_RUN_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$rc"
