@@ -155,9 +155,9 @@ impl crate::terminal::program_status_ingest::ProgramStatusPublisher for ProgramS
 impl DaemonServer {
     /// Where a pane's transitions start at its first listing: with the agent whose conversation
     /// the daemon before this one handed over, so an exit neither daemon saw is still released.
-    fn first_transition(&self, session_id: &str) -> crate::terminal::foreground::ProcessTransition {
+    fn first_transition(&self, id: &str) -> crate::terminal::foreground::ProcessTransition {
         self.agent_states
-            .retained_state(session_id)
+            .retained_state(id)
             .filter(|state| {
                 state.origin == crate::daemon::protocol::AgentStateOrigin::ProcessObserved
                     && state.provider_session.is_some()

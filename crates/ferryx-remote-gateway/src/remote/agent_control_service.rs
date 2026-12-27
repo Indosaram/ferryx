@@ -530,8 +530,8 @@ async fn observe_entry(
         // Codex writes the failure in the record that ends the turn, and has no failure hook, so
         // its transcript is read whatever state its hooks last reported. The failure of an agent
         // that left the pane is over: nothing typed there reaches it.
-        if released != Some(true) && (status.state == AgentControlState::Idle || agent == "codex")
-        {
+        let settled = status.state == AgentControlState::Idle || agent == "codex";
+        if settled && released != Some(true) {
             if let Some(stream) = stream {
                 turn_fault = read_turn_fault(stream).await;
             }
