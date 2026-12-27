@@ -901,6 +901,62 @@ async fn a_mid_turn_failure_has_an_error_outcome_and_return_timestamp() {
 }
 
 #[tokio::test]
+async fn a_pane_its_agent_left_is_listed_as_released_and_takes_no_send() {
+    use crate::daemon::protocol::AgentStateOrigin;
+
+    let id = "agent-control-released";
+    let (root, backend, state) = durable_prompt_pane(id, "$ ").await;
+    let services = state.machine_services.as_ref().unwrap();
+    let hub = services.sessions.agent_state_hub();
+    for (origin, released) in [
+        (AgentStateOrigin::ProcessObserved, false),
+        (AgentStateOrigin::ProcessReleased, true),
+    ] {
+        hub.publish_canonical(crate::daemon::agent_state::AgentState {
+            session_id: id.into(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: None,
+            detail: None,
+            origin,
+            outcome: None,
+            kind: None,
+        });
+        let mut listed = handle(&state, AgentControlOp::List).await.unwrap();
+        let entry = listed["sessions"][0].take();
+        assert_eq!(entry["agentReleased"], released);
+        let fleet = ferryx_hub_proto::fleet::merge_sessions(
+            &std::collections::HashMap::new(),
+            &[ferryx_hub_proto::fleet::InventoryEntry {
+                host_id: "h".into(),
+                sessions: vec![entry],
+                error: None,
+                stale: false,
+            }],
+            1,
+        );
+        assert_eq!(fleet[0].agent_released, Some(released));
+    }
+
+    let error = handle(&state, send_op(id, "released-send"))
+        .await
+        .expect_err("the shell must not get the agent's instruction");
+    assert_eq!(error.code, ScopeErrorCode::Unsupported, "{}", error.message);
+    assert_eq!(
+        backend
+            .write_attempts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    ferryx_foundation::blocking::run_blocking(move || {
+        drop(root);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_blocked_turn_completes_with_episode_and_return_metadata() {
     let id = "fleet-blocked-return";
     let (_backend, state) = pane(id, "$ ");

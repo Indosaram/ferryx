@@ -466,6 +466,7 @@ async fn observe_entry(
         .machine_services
         .as_ref()
         .is_some_and(|services| services.sessions.agent_control_failed(session_id));
+    let released = state.agent_released(session_id);
     // Episode, completion, read state and the frame's stamp come from one reading of the bus,
     // so a frame never claims a later observedAt than a frame whose contents are newer.
     let record = state.agent_events.attention_record(session_id);
@@ -527,8 +528,10 @@ async fn observe_entry(
             .finish_line_read(session_id, ticket, line);
         // Only a settled turn can have failed; a working one may still be retrying by itself.
         // Codex writes the failure in the record that ends the turn, and has no failure hook, so
-        // its transcript is read whatever state its hooks last reported.
-        if status.state == AgentControlState::Idle || agent == "codex" {
+        // its transcript is read whatever state its hooks last reported. The failure of an agent
+        // that left the pane is over: nothing typed there reaches it.
+        if released != Some(true) && (status.state == AgentControlState::Idle || agent == "codex")
+        {
             if let Some(stream) = stream {
                 turn_fault = read_turn_fault(stream).await;
             }
@@ -632,6 +635,9 @@ async fn observe_entry(
     // not the fact that it reports one.
     if let Some(reported_at) = state.agent_observers.last_report(session_id) {
         entry["agentReportedAtMs"] = serde_json::json!(reported_at);
+    }
+    if let Some(released) = released {
+        entry["agentReleased"] = serde_json::json!(released);
     }
     if let Some(output_at) = state.agent_observers.last_output(session_id) {
         entry["outputAtMs"] = serde_json::json!(output_at);
@@ -3039,6 +3045,12 @@ async fn send_text_async(
         ));
     }
     live(state, &session_id).await?;
+    if state.agent_released(&session_id) == Some(true) {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::Unsupported,
+            "the agent left this pane, so the text would go to a shell or another program; start an agent first",
+        ));
+    }
     refuse_if_human_typing(&session_id)?;
     let hub = Arc::clone(state.terminal_service.output_hub());
     // A pane this hub does not hold has a paste mode this host cannot read; a multi-line
@@ -3080,8 +3092,13 @@ async fn send_text_async(
             if !matches!(seen, reference_input::ReferencePromptProbe::Clear) {
                 return seen;
             }
-            // Asked after the awaited screen read, so a reading or an input that arrived during
-            // it is still seen before the first byte.
+            // Asked after the awaited screen read, so an exit, a reading or an input that arrived
+            // during it is still seen before the first byte.
+            if state.agent_released(&session_id) == Some(true) {
+                return reference_input::ReferencePromptProbe::Blocked(
+                    "the agent left this pane".to_string(),
+                );
+            }
             if ready.as_ref().is_some_and(|ready| !ready()) {
                 return reference_input::ReferencePromptProbe::Blocked(
                     "the pane is no longer observed ready".to_string(),

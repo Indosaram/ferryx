@@ -53,10 +53,12 @@ pub mod panel_frame_probe {
 pub const PANEL_SESSION_EVENT: &str = "panel.session";
 
 /// What a paired supervisor needs beside an observation to tell a hung turn from one that is
-/// slow or was stopped by the owner: the fleet entry's fields of the same names.
+/// slow or was stopped by the owner, and an idle agent from one that left its pane: the fleet
+/// entry's fields of the same names.
 #[derive(Default)]
 struct TurnSigns {
     agent_reported_at_ms: Option<i64>,
+    agent_released: Option<bool>,
     output_at_ms: Option<i64>,
     screen_working: Option<bool>,
 }
@@ -77,6 +79,7 @@ impl TurnSigns {
         };
         Self {
             agent_reported_at_ms: state.agent_observers.last_report(session_id),
+            agent_released: state.agent_released(session_id),
             output_at_ms: state.agent_observers.last_output(session_id),
             screen_working: screen.map(|screen| {
                 crate::daemon::agent_observer::screen_shows_turn(&screen.text, &screen.title)
@@ -98,6 +101,7 @@ fn panel_session_frame(
 ) -> String {
     let mut frame = observation.slim();
     frame["agentReportedAtMs"] = json!(signs.agent_reported_at_ms);
+    frame["agentReleased"] = json!(signs.agent_released);
     frame["outputAtMs"] = json!(signs.output_at_ms);
     frame["screenWorking"] = json!(signs.screen_working);
     frame["type"] = json!(PANEL_SESSION_EVENT);
@@ -975,6 +979,7 @@ mod panel_frame_tests {
             fault_id: None,
             fault_at_ms: None,
             agent_reported_at_ms: None,
+            agent_released: None,
             output_at_ms: None,
             screen_working: None,
             state_since_ms: None,
@@ -1025,6 +1030,7 @@ mod panel_frame_tests {
     fn a_non_owner_panel_frame_names_the_transition_and_carries_no_prompt_body() {
         let signs = TurnSigns {
             agent_reported_at_ms: Some(1),
+            agent_released: Some(false),
             output_at_ms: Some(2),
             screen_working: Some(true),
         };
@@ -1032,6 +1038,7 @@ mod panel_frame_tests {
             serde_json::from_str(&panel_session_frame("mac", &observation(), &signs, None))
                 .unwrap();
         assert_eq!(frame["agentReportedAtMs"], 1);
+        assert_eq!(frame["agentReleased"], false);
         assert_eq!(frame["outputAtMs"], 2);
         assert_eq!(frame["screenWorking"], true);
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);

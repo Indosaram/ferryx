@@ -915,6 +915,17 @@ impl RemoteGatewayState {
         self
     }
 
+    /// Whether the agent of `session_id` was seen leaving its pane, as an entry reports it
+    /// (`agentReleased`). `false` for an SSH pane: its processes run elsewhere, and its release is
+    /// a guess from its silence. `None` without the machine's daemon.
+    pub fn agent_released(&self, session_id: &str) -> Option<bool> {
+        let services = self.machine_services.as_ref()?;
+        Some(
+            !self.terminal_service.remote().contains(session_id)
+                && services.sessions.session_agent_released(session_id),
+        )
+    }
+
     /// Attaches the daemon's vault broker slot so `vaultSyncV1` routes can reach the owner
     /// surface. Called once, by the daemon, right after the gateway exists.
     #[must_use]

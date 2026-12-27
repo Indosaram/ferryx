@@ -324,6 +324,93 @@ async fn output_until(
     .expect("pane marker");
 }
 
+/// An agent whose conversation the previous daemon handed over left before this daemon listed its
+/// pane: the first listing releases it, the listing says so, and nothing is typed into its shell.
+#[tokio::test]
+async fn an_agent_that_left_during_a_handover_is_released_by_the_first_listing() {
+    use crate::agent_control::AgentControlOp;
+    use crate::remote::server::agent_control_service::handle;
+
+    let directory = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let server = Arc::new(DaemonServer::new());
+    let mut command = portable_pty::CommandBuilder::new("/bin/bash");
+    command.args(["--noprofile", "--norc", "-i"]);
+    let (id, _lifecycle) = server
+        .terminal_service
+        .spawn_resolved_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            command,
+            80,
+            24,
+            crate::terminal::pty::ResolvedSpawnContext {
+                root: directory.path().to_owned(),
+                cwd: directory.path().to_owned(),
+                managed_workspace_id: None,
+            },
+        )
+        .unwrap();
+    let (_history, mut output) = server
+        .terminal_service
+        .output_hub()
+        .observe_for_test(&id)
+        .unwrap();
+    server
+        .terminal_service
+        .write_input(&id, b"stty -echo; PS1='SHELL_''READY>'\n")
+        .unwrap();
+    output_until(&mut output, "SHELL_READY>").await;
+
+    server.adopt_learned_conversations(vec![crate::daemon::agent_state::LearnedConversation {
+        session_id: id.clone(),
+        agent: Some("claude".into()),
+        provider_session: crate::daemon::protocol::AgentProviderSession {
+            launcher: None,
+            key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+            id: "handed-over".into(),
+            transcript_path: None,
+        },
+        released: false,
+    }]);
+    assert_eq!(server.remote_state.agent_released(&id), Some(false));
+    let mut states = server.agent_states.subscribe(&id);
+    server.spawn_foreground_observer();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while states.receiver.recv().await.unwrap().state.origin
+            != AgentStateOrigin::ProcessReleased
+        {}
+    })
+    .await
+    .expect("the first listing releases the agent that left");
+
+    let read = handle(
+        &server.remote_state,
+        AgentControlOp::Read {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["session"]["agentReleased"], true);
+    let refused = handle(
+        &server.remote_state,
+        AgentControlOp::Send {
+            session_id: id.clone(),
+            text: "continue".into(),
+            request_id: None,
+        },
+    )
+    .await
+    .expect_err("the shell must not get the agent's instruction");
+    assert_eq!(
+        refused.code,
+        crate::scoped_contracts::ScopeErrorCode::Unsupported
+    );
+
+    server.terminal_service.close_session(&id).await.unwrap();
+}
+
 /// Live E2E `release` (plan rex-learnings-20261030, R12): a program reports `working` over
 /// OSC 7501 and exits without the observer ever sampling it as an agent. The shell taking
 /// the foreground back must still drop the report instead of pinning the pane to working.

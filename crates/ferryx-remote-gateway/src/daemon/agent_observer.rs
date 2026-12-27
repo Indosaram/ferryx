@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, watch};
 use crate::agent_control::events::{classify_screen, AgentEventBus, AgentObservation};
 use crate::agent_control::{AgentControlState, AgentStateSource, ProviderReport};
 use crate::daemon::agent_state::{AgentState, AgentStateHub};
+use crate::daemon::protocol::AgentStateOrigin;
 use crate::terminal::screen_mirror::VisibleScreen;
 use crate::terminal::TerminalService;
 
@@ -287,11 +288,14 @@ fn read_screen(
         .visible_screen_text(session_id)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PublishFlags {
     quiet_elapsed: bool,
     heartbeat: bool,
     interrupted: bool,
+    /// The agent was just seen leaving the pane: an edge of its own, though an idle pane reads the
+    /// same without it.
+    released: bool,
 }
 
 fn is_live(state: AgentControlState) -> bool {
@@ -401,7 +405,7 @@ fn publish_if_changed(
         Some(previous) => !previous.same_reading(&draft),
         None => true,
     };
-    if changed || (flags.heartbeat && live) {
+    if changed || flags.released || (flags.heartbeat && live) {
         return Some(bus.publish(draft));
     }
     previous
@@ -554,6 +558,7 @@ async fn observe_session(
                                 quiet_elapsed: false,
                                 heartbeat: false,
                                 interrupted: update.state.origin.interrupts_turn(),
+                                released: update.state.origin == AgentStateOrigin::ProcessReleased,
                             },
                         ));
                         quiet_done = false;
@@ -577,15 +582,15 @@ async fn observe_session(
                 let now = tokio::time::Instant::now();
                 let flags = if dirty && now >= debounce_at {
                     dirty = false;
-                    PublishFlags { quiet_elapsed: false, heartbeat: false, interrupted: false }
+                    PublishFlags::default()
                 } else if !dirty && !quiet_done && now >= quiet_at {
                     quiet_done = true;
-                    PublishFlags { quiet_elapsed: true, heartbeat: false, interrupted: false }
+                    PublishFlags { quiet_elapsed: true, ..PublishFlags::default() }
                 } else {
                     // Verify the session still exists and classify its current screen before
                     // renewing. A missing cue can settle after quiet instead of living forever.
                     heartbeat_at = now + timing.heartbeat;
-                    PublishFlags { quiet_elapsed: quiet_done, heartbeat: true, interrupted: false }
+                    PublishFlags { quiet_elapsed: quiet_done, heartbeat: true, ..PublishFlags::default() }
                 };
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
@@ -754,7 +759,6 @@ mod tests {
     use std::time::Instant;
 
     use crate::agent_control::{AgentControlState, AgentStateSource};
-    use crate::daemon::protocol::AgentStateOrigin;
 
     fn timing() -> ObserverTiming {
         ObserverTiming {
@@ -1027,6 +1031,36 @@ mod tests {
         assert_eq!(bus.latest(session).unwrap().sequence, idle.sequence);
         assert_eq!(bus.verified_lease(session), None);
         observers.unwatch(session);
+    }
+
+    #[test]
+    fn a_release_is_published_although_the_idle_pane_reads_the_same() {
+        let session = "observer-release";
+        let bus = AgentEventBus::new(8);
+        let screen = mirrored(80, 24, session)
+            .visible_screen_text(session)
+            .unwrap();
+        let idle = ProviderReport {
+            agent: Some("omo".into()),
+            state: "idle".into(),
+            self_reported: false,
+            detail: None,
+            outcome: None,
+        };
+        let publish = |released| {
+            let flags = PublishFlags {
+                quiet_elapsed: true,
+                heartbeat: false,
+                interrupted: released,
+                released,
+            };
+            publish_if_changed(&bus, session, None, Some(&idle), &screen, flags).unwrap()
+        };
+        let first = publish(false);
+        assert_eq!(publish(false).sequence, first.sequence);
+        let released = publish(true);
+        assert!(released.sequence > first.sequence);
+        assert_eq!(released.state, first.state);
     }
 
     /// A conversation reopened here ends in the failure of a turn another run made.
