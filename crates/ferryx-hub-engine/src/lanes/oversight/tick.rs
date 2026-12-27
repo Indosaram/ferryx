@@ -521,7 +521,8 @@ impl OversightEffects for PaneEffects {
         };
         let request = format!(
             "{LANE_OVERSIGHT_REQUEST_PREFIX}{}-{}",
-            lane.key, self.clock.now_ms()
+            lane.key,
+            self.clock.now_ms()
         );
         matches!(
             self.control
