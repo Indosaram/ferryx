@@ -218,6 +218,11 @@ jobs:
           submodules: false
           persist-credentials: false
 
+      # The workspace belongs to the runner's user, not the container's, and checkout only trusts it for its own step.
+      - name: Trust the mounted checkout
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Verify pre-baked Rust toolchain
         if: ${{ !(inputs.mode == 'js' || inputs.job == 'ui' || inputs.job == 'ui-build' || inputs.job == 'policy' || (startsWith(inputs.job, 'ui-test-') && !contains(inputs.job, '+'))) }}
         shell: bash
@@ -374,6 +379,11 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: false
           persist-credentials: false
+
+      # The workspace belongs to the runner's user, not the container's, and checkout only trusts it for its own step.
+      - name: Trust the mounted checkout
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Fetch the bundle
         shell: bash
