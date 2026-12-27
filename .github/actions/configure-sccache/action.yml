@@ -1,6 +1,6 @@
 name: Configure sccache
 description: >
-  Route every rustc call of the job through sccache 0.21.0 (Linux x86_64, macOS arm64, Windows
+  Route every rustc call of the job through sccache 0.21.0 (Linux x86_64/arm64, macOS arm64, Windows
   x86_64). With credentials and a reachable endpoint it uses the shared Cloudflare R2 bucket the
   build hosts use (over TLS, same key prefix as their sccache-wrap); otherwise (fork PRs get no secrets, or the endpoint is down) it
   uses a local disk cache so no job waits on a dead S3 server. Basedirs strip the checkout root
@@ -56,7 +56,7 @@ runs:
         set -eu
         V=0.21.0
         case "$RUNNER_OS_NAME" in
-          Linux) T=x86_64-unknown-linux-musl; E=; SEP=":" ;;
+          Linux) T=$(uname -m)-unknown-linux-musl; E=; SEP=":" ;;
           macOS) T=aarch64-apple-darwin; E=; SEP=":" ;;
           # Git Bash resolves a leading /tmp to <drive>:/tmp, which does not exist on the
           # runner and made rustc fail with "The system cannot find the path specified".

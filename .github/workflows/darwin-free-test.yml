@@ -63,12 +63,12 @@ jobs:
           ninja --version
           cmake --version
 
-      - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@v2
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
         with:
-          workspaces: '. -> target'
-          shared-key: linux-arm-cross-macos-tests-v1
-          cache-on-failure: true
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
       - name: Cache prebuilt libghostty-vt
         uses: actions/cache@v4
@@ -150,7 +150,9 @@ jobs:
 
       - name: Report sizes
         if: always()
-        run: ls -l "$RUNNER_TEMP/bundle"; df -h /
+        run: |
+          ls -l "$RUNNER_TEMP/bundle"; df -h /
+          "$RUSTC_WRAPPER" --show-stats | grep -E 'Compile requests|Cache (hits|misses|errors)|Non-cacheable|Cache location'
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -178,6 +180,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # ghostty_build_contract runs the real zig.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+
       - uses: oven-sh/setup-bun@v2
 
       - uses: actions/download-artifact@v4
@@ -202,17 +210,22 @@ jobs:
           echo "GIT_CEILING_DIRECTORIES=$RUNNER_TEMP/ferryx-ci-tmp" >> "$GITHUB_ENV"
           sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu
 
-      # relay_node_processes needs a relay binary that scripts/ci-relay-e2e-gate.py builds.
+      # Archives unpack into the checkout, where tests look for target/<triple>/debug/<program>.
+      # The app comes second: its ferryx-cli has the app's features. The integration suites are the
+      # ones ci-native-tests.sh and ci-relay-e2e-gate.py run.
       - name: Run tests
         run: |
+          suites=$(sed -nE 's/^  ([a-z0-9_]+)::.*/\1/p' scripts/ci-native-tests.sh | paste -sd '|' -)
+          suites="$suites|attach_handshake_hides_sentinel_from_relay|relay_pairing_generation_regression|relay_two_node|relay_node_processes"
+          export FERRYX_RELAY_BIN="$PWD/target/aarch64-apple-darwin/debug/ferryx-relay"
           rc=0
-          for bundle in app crates; do
-            archive="$RUNNER_TEMP/bundle/$bundle.tar.zst"
-            [ -f "$archive" ] || { echo "::error::$bundle tests were not built"; rc=1; continue; }
+          for bundle in crates app; do
             SECONDS=0
-            cargo-nextest nextest run --profile ci --archive-file "$archive" --workspace-remap "$PWD" \
+            DYLD_FALLBACK_LIBRARY_PATH="$PWD/src-tauri/resources/ffmpeg/sdk/lib" \
+            cargo-nextest nextest run --profile ci --archive-file "$RUNNER_TEMP/bundle/$bundle.tar.zst" \
+              --extract-to "$PWD" --extract-overwrite --workspace-remap "$PWD" \
               --partition "slice:${{ matrix.shard }}/2" --no-tests=pass \
-              -E 'not (test(/^native_terminal::renderer::/) or test(=terminal::tests::test_spawn_startup_command_omo) or test(/^relay_node_processes::/) or binary(relay_node_processes))' || rc=1
+              -E "not (test(/^native_terminal::renderer::/) or test(=terminal::tests::test_spawn_startup_command_omo)) and (not binary(integration) or test(/^($suites)::/))" || rc=1
             echo "${bundle}_RUN_SECONDS=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           exit "$rc"
