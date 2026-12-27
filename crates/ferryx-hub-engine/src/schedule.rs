@@ -1373,10 +1373,7 @@ async fn until_stopped<T>(
 
 /// How many started jobs run on this computer now, in this process or another. Only those of jobs
 /// `pinning` owns: a run of another machine was copied here with that machine's pid.
-pub(crate) async fn running_jobs(
-    pool: &SqlitePool,
-    pinning: &crate::cron_pin::Pinning,
-) -> Result<usize> {
+pub async fn running_jobs(pool: &SqlitePool, pinning: &crate::cron_pin::Pinning) -> Result<usize> {
     let owners: Vec<i64> = sqlx::query_scalar(&format!(
         "SELECT owner_pid FROM cron_runs
           WHERE status = 'running' AND unstarted_occurrence IS NULL AND owner_pid IS NOT NULL
@@ -7761,7 +7758,7 @@ mod tests {
         a_bot()
             .scope(async {
                 crate::supervisor::core_agent::install_for_jobs(core);
-                let runs = crate::lifecycle::Runs::default();
+                let runs = crate::runs::Runs::default();
                 let (db, asked) = (pool.clone(), host.clone());
                 let task = runs.start(|_ended| {
                     crate::running_bot::carry(async move {

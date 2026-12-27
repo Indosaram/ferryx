@@ -100,7 +100,7 @@ fn hub_event_tool(call: &WorkToolCall) -> bool {
 
 /// Whether `call` neither starts nor changes anything, so a message that only led to such calls and
 /// is just an option of an open question still answers it.
-pub(crate) fn only_reads(call: &WorkToolCall) -> bool {
+pub fn only_reads(call: &WorkToolCall) -> bool {
     matches!(
         call,
         WorkToolCall::Status { .. }

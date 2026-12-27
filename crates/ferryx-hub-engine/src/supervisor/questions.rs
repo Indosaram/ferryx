@@ -437,7 +437,7 @@ pub struct Answered {
 
 /// How a question names `actor`'s message, which asked it (`asked_by`) or answered it
 /// (`answered_by`).
-pub(crate) fn source_of(actor: &ActorContext) -> String {
+pub fn source_of(actor: &ActorContext) -> String {
     source_id(actor.source_adapter, &actor.source_message_id)
 }
 
@@ -902,7 +902,7 @@ pub struct Conversation {
 impl Conversation {
     /// The conversation of a channel without threads: the app, a chat thread of the panel, a
     /// Telegram chat or a Discord channel.
-    pub(crate) fn channel(adapter: ChannelProvider, channel_id: &str) -> Self {
+    pub fn channel(adapter: ChannelProvider, channel_id: &str) -> Self {
         Self {
             adapter,
             channel_id: channel_id.to_owned(),
@@ -918,7 +918,7 @@ impl Conversation {
     /// ([`crate::chat::adapter::ChannelAdapter::is_direct`]) is that direct message: the owner is
     /// told to answer there, and may as well answer below it. Every other thread is a
     /// conversation of its own.
-    pub(crate) async fn threaded(
+    pub async fn threaded(
         pool: &SqlitePool,
         owner: &str,
         adapter: ChannelProvider,
@@ -957,16 +957,16 @@ impl Conversation {
         })
     }
 
-    pub(crate) fn adapter(&self) -> ChannelProvider {
+    pub fn adapter(&self) -> ChannelProvider {
         self.adapter
     }
 
-    pub(crate) fn channel_id(&self) -> &str {
+    pub fn channel_id(&self) -> &str {
         &self.channel_id
     }
 
     /// The thread a question asked in this conversation is recorded under.
-    pub(crate) fn thread_id(&self) -> &str {
+    pub fn thread_id(&self) -> &str {
         &self.thread_id
     }
 
@@ -1456,7 +1456,7 @@ pub async fn bind(
 /// [`bind`], else the one [`last_asked`]), those the newest post shows by now, and those whose
 /// answer the stop in force cut off, or the one just lifted when the message is that "resume". The
 /// newest is last: a bare number answers it.
-pub(crate) async fn shown_to(
+pub async fn shown_to(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &Conversation,
@@ -1521,7 +1521,7 @@ pub struct PendingProject {
 
 /// The project question whose words `actor`'s message may be: the open one it names, by
 /// `reference` or by its id, else the one [`last_asked`] in `conversation`.
-pub(crate) async fn pending_project(
+pub async fn pending_project(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &Conversation,
@@ -1571,7 +1571,7 @@ fn shows(message: &str, question_id: &str, options_json: &str) -> bool {
 
 /// The open questions `text` asks, as a JSON list: a question carries its id wherever it is shown
 /// ([`render`]). Read when `text` is queued or posted, to link that post to them.
-pub(crate) async fn asked_in(conn: &mut SqliteConnection, text: &str) -> sqlx::Result<String> {
+pub async fn asked_in(conn: &mut SqliteConnection, text: &str) -> sqlx::Result<String> {
     let named: Vec<&str> = question_ids(text).collect();
     if named.is_empty() {
         return Ok("[]".to_owned());
@@ -1587,7 +1587,7 @@ pub(crate) async fn asked_in(conn: &mut SqliteConnection, text: &str) -> sqlx::R
 
 /// Keeps `message` as the first one that showed each question of `asks`: an older hub, started
 /// again after this one, reads it there.
-pub(crate) async fn note_first_message(
+pub async fn note_first_message(
     conn: &mut SqliteConnection,
     platform: &str,
     channel_id: &str,
@@ -1628,7 +1628,7 @@ pub async fn link_older_posts(pool: &SqlitePool) -> sqlx::Result<u64> {
 }
 
 /// Notes the question `actor`'s message is for on its owner request, before its turn runs.
-pub(crate) async fn note_answer(
+pub async fn note_answer(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &Conversation,
@@ -1677,7 +1677,7 @@ pub(super) async fn answered_again(
 
 /// Whether a reply to `reference`, or a message in that thread, replies to `question_id` or to a
 /// question whose answer led to it.
-pub(crate) async fn replies_to(
+pub async fn replies_to(
     pool: &SqlitePool,
     question_id: &str,
     reference: &str,
@@ -1733,7 +1733,7 @@ async fn mark_answered(
 /// names the question, or whose whole text is a project the question did not offer: the submit of
 /// that message is its work now, so no later number starts it again. Returns the question unless it
 /// is no longer open.
-pub(crate) async fn answer_in_words(
+pub async fn answer_in_words(
     pool: &SqlitePool,
     actor: &ActorContext,
     question_id: &str,
@@ -1799,7 +1799,7 @@ pub async fn reopen_unsourced(pool: &SqlitePool) -> sqlx::Result<u64> {
 
 /// The `missing` of a question the core itself asked. Its answer goes back to the core's thread
 /// as a message; no work waits for it.
-pub(crate) const CORE_QUESTION: &str = "core";
+pub const CORE_QUESTION: &str = "core";
 
 /// Whether the core itself asked `question_id`.
 pub(super) async fn is_core(pool: &SqlitePool, question_id: &str) -> Result<bool, AdmissionError> {
@@ -1815,7 +1815,7 @@ pub(super) async fn is_core(pool: &SqlitePool, question_id: &str) -> Result<bool
 /// The core's question `actor`'s message answers by the rule of [`bind`], and what it picked: an
 /// option's name or the owner's own words. The question is marked answered by that message, so a
 /// run of it again finds the same one and its number answers no older question.
-pub(crate) async fn answer_core(
+pub async fn answer_core(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &Conversation,

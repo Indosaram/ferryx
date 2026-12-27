@@ -326,7 +326,7 @@ async fn answer_command(
 
 /// `reply`, the hub's own answer to the owner's message, with the question a stop would hide
 /// ([`owner_commands::with_question`]).
-pub(crate) async fn keep_question(
+pub async fn keep_question(
     pool: &SqlitePool,
     admitted: &Admitted,
     owner_text: &str,

@@ -1326,13 +1326,13 @@ pub mod test_support {
         }
 
         /// Keeps a cancelled turn from ending until the returned signal, as a slow harness does.
-        pub(crate) fn hold_close(&self) -> Arc<Notify> {
+        pub fn hold_close(&self) -> Arc<Notify> {
             let closing = Arc::new(Notify::new());
             *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&closing));
             closing
         }
 
-        pub(crate) async fn wait_entered(&self) {
+        pub async fn wait_entered(&self) {
             if self.entered_flag.load(Ordering::SeqCst) {
                 return;
             }

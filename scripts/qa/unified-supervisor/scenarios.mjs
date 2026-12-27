@@ -433,7 +433,7 @@ async function runAdmission(ctx) {
 // product effect goes through the product CLI (`supervisor setup|submit|dispatch status`,
 // `agents read`) and the daemon protocol the GUI uses (pairing, workspace, spawn); the hub
 // database is only read, read-only. A wrong (foreign) receipt is covered by the scoped Rust
-// test crates/ferryx-hub/src/supervisor/tests/receipts.rs and listed as notCovered here.
+// test crates/ferryx-hub/tests/supervisor_suite/receipts.rs and listed as notCovered here.
 
 const REMOTE_WORKSPACE_ID = 'qa-remote';
 // The owner's body differs from the work's instruction, and every submit carries its own
@@ -786,7 +786,7 @@ async function runRemoteDelivery(ctx) {
     positive: { goalId: positiveGoal, admitted: positive.json, status: positiveStatus.json },
     missing: { goalId: missingGoal, admitted: missing.json, status: missingStatus.json, afterReconnect: afterStatus.json },
     doubleBinding: doubled.json,
-    notCovered: ['wrong-receipt: crates/ferryx-hub/src/supervisor/tests/receipts.rs'],
+    notCovered: ['wrong-receipt: crates/ferryx-hub/tests/supervisor_suite/receipts.rs'],
   });
 }
 
@@ -1425,7 +1425,7 @@ export const SCENARIOS = Object.freeze({
     ],
     // Listed in assertions.json, never counted toward PASS.
     notCovered: [
-      { clause: 'wrong-receipt', reason: 'a start receipt naming another request or session is produced only by a scripted target', coveredBy: 'crates/ferryx-hub/src/supervisor/tests/receipts.rs' },
+      { clause: 'wrong-receipt', reason: 'a start receipt naming another request or session is produced only by a scripted target', coveredBy: 'crates/ferryx-hub/tests/supervisor_suite/receipts.rs' },
     ],
     run: runRemoteDelivery,
   }),
@@ -1457,7 +1457,7 @@ export const SCENARIOS = Object.freeze({
     ],
     // No product surface advances an execution generation for a live goal (advance_generation is
     // called only from tests), so a predecessor's late completion cannot be provoked end to end.
-    notCovered: ['predecessor-completion-after-new-generation: crates/ferryx-hub/src/supervisor/tests/recovery.rs a_predecessor_completion_after_a_new_generation_is_ignored'],
+    notCovered: ['predecessor-completion-after-new-generation: crates/ferryx-hub/tests/supervisor_suite/recovery.rs a_predecessor_completion_after_a_new_generation_is_ignored'],
     run: runRecovery,
   }),
   'lane-oversight': Object.freeze({

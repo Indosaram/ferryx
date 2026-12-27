@@ -319,10 +319,7 @@ pub(crate) async fn insert(
 
 /// The last thing the supervisor had said in the app by `at_ms`. Neither the marker of a dropped
 /// request ([`ABANDONED_TEXT`]) nor a line that he is still at work ([`HOLDING_PREFIX`]) counts.
-pub(super) async fn newest_said(
-    db: impl SqliteExecutor<'_>,
-    at_ms: i64,
-) -> sqlx::Result<Option<String>> {
+pub async fn newest_said(db: impl SqliteExecutor<'_>, at_ms: i64) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT text FROM supervisor_app_transcript
           WHERE role = 'supervisor' AND created_at <= ?1

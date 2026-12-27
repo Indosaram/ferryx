@@ -1443,7 +1443,7 @@ pub fn for_jobs() -> Option<Arc<AgentCore>> {
 }
 
 /// Makes `core` the one this machine's scheduled jobs run on.
-pub(crate) fn install_for_jobs(core: Arc<AgentCore>) {
+pub fn install_for_jobs(core: Arc<AgentCore>) {
     JOB_CORE.set(core);
 }
 

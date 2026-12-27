@@ -778,7 +778,7 @@ pub async fn notify_owner(pool: &SqlitePool, owner_session: &str, text: &str) ->
 }
 
 /// The report of [`notify_owner`].
-pub(crate) fn hub_report(text: &str) -> crate::report_gate::Report {
+pub fn hub_report(text: &str) -> crate::report_gate::Report {
     crate::report_gate::Report::new(
         uuid::Uuid::new_v4().to_string(),
         "hub",

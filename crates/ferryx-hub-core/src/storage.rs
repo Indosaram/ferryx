@@ -35,7 +35,7 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
     let db_path = path.to_owned();
     let _open_lock = crate::running_bot::spawn_blocking(move || {
         let lock = lock_open(&db_path)?;
-        crate::checkpoint_import::finish_interrupted_swap(&db_path)?;
+        crate::staged_swap::finish_interrupted_swap(&db_path)?;
         Ok::<_, std::io::Error>(lock)
     })
     .await

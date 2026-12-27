@@ -12,7 +12,7 @@ use crate::error::{HubError, Result};
 const SPACING: TimeDelta = TimeDelta::minutes(30);
 
 /// The cause its model turn is recorded under.
-pub(crate) const CAUSE: &str = "kibitzer";
+pub const CAUSE: &str = "kibitzer";
 
 /// Quiet hours are owner-local hours `[quiet_start, quiet_end)`.
 #[derive(Debug, Clone, Copy)]

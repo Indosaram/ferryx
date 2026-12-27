@@ -963,10 +963,10 @@ mod slack {
                     let admitted = admit(&config, &message, "UBOT", false).expect("owner mention");
                     assert!(handle(&config, &pool, admitted).await);
                     assert_eq!(open(&pool).await.len(), 1, "a failure is not an answer");
-                    let bot = crate::running_bot::BotScope::open(Default::default(), None);
+                    let bot = ferryx_hub::running_bot::BotScope::open(Default::default(), None);
                     let due = bot
                         .scope(async {
-                            crate::chat::slack_turn::install(config.clone());
+                            ferryx_hub::chat::slack_turn::install(config.clone());
                             take_due(&pool, Utc::now() + Duration::minutes(2)).await
                         })
                         .await
@@ -1213,11 +1213,11 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     {
         use std::sync::Arc;
 
-        use crate::chat::owner_turn::Engine;
-        use crate::chat::telegram::stub_tests::{
+        use ferryx_hub::chat::owner_turn::Engine;
+        use ferryx_hub::chat::telegram::stub_tests::{
             calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
         };
-        use crate::chat::telegram::{with_test_api, Handled, Telegram};
+        use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (core, _, _data) = fake_core_host::core(&pool).await;
@@ -1400,11 +1400,11 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
-    use crate::chat::owner_turn::Engine;
-    use crate::chat::telegram::stub_tests::{
+    use ferryx_hub::chat::owner_turn::Engine;
+    use ferryx_hub::chat::telegram::stub_tests::{
         calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
     };
-    use crate::chat::telegram::{with_test_api, Handled, Telegram};
+    use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
     let (core, host, _data) = fake_core_host::core(&pool).await;

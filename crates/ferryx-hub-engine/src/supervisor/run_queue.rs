@@ -34,7 +34,7 @@ pub const RUN_QUEUED: &str = "RUN_QUEUED";
 /// Leads the lane's queued reason while a limit, a fence, a pin or a missing agent holds the goal's
 /// run or review: the owner is told of it as long as it stands
 /// ([`crate::spend_guard::send_notices`]).
-pub(crate) const RUN_HELD: &str = "RUN_HELD: ";
+pub const RUN_HELD: &str = "RUN_HELD: ";
 /// A run failed; the cause follows the code.
 pub const RUN_FAILED: &str = "RUN_FAILED";
 /// The harness is waiting for an answer ([`RunQueue::answer`]).

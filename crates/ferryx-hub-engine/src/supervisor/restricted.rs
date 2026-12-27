@@ -129,7 +129,7 @@ impl Drop for ActiveRun {
         }
         let (host, start, events) = (self.host.clone(), self.start.take(), self.events.take());
         let mut thread = std::mem::take(&mut self.thread);
-        let held = crate::lifecycle::hold_run();
+        let held = crate::runs::hold_run();
         crate::running_bot::spawn(async move {
             let _held = held;
             let mut events = match start {
@@ -672,7 +672,7 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let (core, host, _data) = core_on(&pool, "omo-compatible").await;
         host.hold("report");
-        let runs = crate::lifecycle::Runs::default();
+        let runs = crate::runs::Runs::default();
         let task = runs.start(move |ended| async move {
             tokio::select! {
                 _ = run_job(&core, "report", None, &[]) => {}

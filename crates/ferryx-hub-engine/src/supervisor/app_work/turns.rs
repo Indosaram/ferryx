@@ -49,7 +49,7 @@ pub enum RetryStatus {
 }
 
 impl StalledGoal {
-    pub(crate) fn note(&self) -> String {
+    pub fn note(&self) -> String {
         let retry = match self.retry {
             RetryStatus::Automatic => "It will retry automatically",
             RetryStatus::UsedUp => "Retries are used up; tell me to retry or correct it",
@@ -60,7 +60,7 @@ impl StalledGoal {
 }
 
 impl TurnRecord {
-    pub(crate) fn submit_attempted(&self) -> bool {
+    pub fn submit_attempted(&self) -> bool {
         !self.outcomes.is_empty() || !self.rejected.is_empty()
     }
 }
@@ -68,19 +68,19 @@ impl TurnRecord {
 /// What a chat adapter authenticated about a turn's message beyond its channel: where in the
 /// chat it is (a thread), and what its binding chose. Empty for a chat with no such identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TurnOrigin {
+pub struct TurnOrigin {
     /// The adapter's authenticated owner, when it is not the installation's.
-    pub(crate) principal: Option<String>,
+    pub principal: Option<String>,
     /// The admission source id, when it is not `<channel>:<request id>`.
-    pub(crate) source_message_id: Option<String>,
+    pub source_message_id: Option<String>,
     /// The owner's own words of the thread root a reply was enriched with.
-    pub(crate) original_body: Option<String>,
+    pub original_body: Option<String>,
     /// The project the conversation's binding names; also the project of its scope.
-    pub(crate) project_id: Option<String>,
+    pub project_id: Option<String>,
     /// The chat and thread of a threaded conversation: its goals name the project, its questions
     /// are asked in it, and `conversation_id` finds them.
-    pub(crate) thread: Option<(String, String)>,
-    pub(crate) conversation_id: Option<String>,
+    pub thread: Option<(String, String)>,
+    pub conversation_id: Option<String>,
 }
 
 impl TurnRegistry {
@@ -136,7 +136,7 @@ impl TurnRegistry {
     }
 
     /// Whether a submit of the live turn `token` ended on a question to the owner.
-    pub(crate) fn asked(&self, token: u64) -> bool {
+    pub fn asked(&self, token: u64) -> bool {
         self.lock().live.get(&token).is_some_and(|live| {
             let outcomes = &live.record.outcomes;
             outcomes
@@ -146,8 +146,8 @@ impl TurnRegistry {
     }
 
     /// The token of the one live turn, for a test whose turn is started by the code under test.
-    #[cfg(test)]
-    pub(crate) fn only_live(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn only_live(&self) -> u64 {
         let turns = self.lock();
         let tokens: Vec<u64> = turns.live.keys().copied().collect();
         assert_eq!(tokens.len(), 1, "live turns");
@@ -202,7 +202,7 @@ impl AppTurnGuard {
     /// [`Self::begin_on`] for a channel bound in `supervisor_channel_bindings`: the turn's
     /// actor carries `binding_id`. `reference` is the question the message points at besides its
     /// words.
-    pub(crate) fn begin_bound(
+    pub fn begin_bound(
         turns: &Arc<TurnRegistry>,
         channel: OwnerChannel,
         request_id: &str,
@@ -274,7 +274,7 @@ impl AppTurnGuard {
     }
 
     /// Everything the turn's work tools did.
-    pub(crate) fn record(&self) -> TurnRecord {
+    pub fn record(&self) -> TurnRecord {
         self.turns
             .lock()
             .live
@@ -284,7 +284,7 @@ impl AppTurnGuard {
     }
 
     /// [`Self::begin_bound`] for a conversation with a [`TurnOrigin`].
-    pub(crate) fn begin_from(
+    pub fn begin_from(
         turns: &Arc<TurnRegistry>,
         channel: OwnerChannel,
         request_id: &str,

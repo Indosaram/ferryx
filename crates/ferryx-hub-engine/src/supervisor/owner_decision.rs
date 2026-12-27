@@ -60,21 +60,21 @@ impl OwnerDecision {
     }
 
     /// Whether a harness fence no "resume" has lifted is known, of whichever computer.
-    pub(crate) fn fenced(&self) -> bool {
+    pub fn fenced(&self) -> bool {
         self.fences
             .iter()
             .any(|(computer, number)| !self.lifts(computer, *number))
     }
 
     /// Whether a "resume" lifted the harness fence `number` of `computer`.
-    pub(crate) fn lifts(&self, computer: &str, number: u64) -> bool {
+    pub fn lifts(&self, computer: &str, number: u64) -> bool {
         self.lifted
             .get(computer)
             .is_some_and(|last| *last >= number)
     }
 
     /// Whether this one, known after `before`, has a "resume" that was not known then.
-    pub(crate) fn resumed_since(&self, before: &Self) -> bool {
+    pub fn resumed_since(&self, before: &Self) -> bool {
         !self.stopped() && self.known != before.known
     }
 
@@ -135,7 +135,7 @@ impl OwnerDecision {
 
 /// What [`merge`] left in the database.
 #[derive(Debug, Clone)]
-pub(crate) struct Merged {
+pub struct Merged {
     pub decision: OwnerDecision,
     /// More is known now than before.
     pub changed: bool,
@@ -147,7 +147,7 @@ pub(crate) struct Merged {
 }
 
 /// The decision in the database attached as `schema`.
-pub(crate) async fn read(conn: &mut SqliteConnection, schema: &str) -> Result<OwnerDecision> {
+pub async fn read(conn: &mut SqliteConnection, schema: &str) -> Result<OwnerDecision> {
     let row: Option<(String, String, String, String)> = sqlx::query_as(&format!(
         "SELECT known_json, stops_json, fences_json, lifted_json
            FROM {schema}.supervisor_stop_decision"
@@ -170,7 +170,7 @@ pub(crate) async fn read(conn: &mut SqliteConnection, schema: &str) -> Result<Ow
 }
 
 /// What the database attached as `other`, of a build without the record, tells of the stop.
-pub(crate) async fn read_unrecorded_other(conn: &mut SqliteConnection) -> Result<OwnerDecision> {
+pub async fn read_unrecorded_other(conn: &mut SqliteConnection) -> Result<OwnerDecision> {
     let stopped_at: Option<String> =
         sqlx::query_scalar("SELECT stopped_at FROM other.supervisor_stop")
             .fetch_optional(conn)
@@ -188,7 +188,7 @@ pub(crate) async fn read_unrecorded_other(conn: &mut SqliteConnection) -> Result
 
 /// The name this computer counts its decisions under. It is random and kept with the database, so
 /// one that lost its database does not count from the start again under a name others know.
-pub(crate) async fn this_computer(conn: &mut SqliteConnection) -> Result<String> {
+pub async fn this_computer(conn: &mut SqliteConnection) -> Result<String> {
     sqlx::query("INSERT OR IGNORE INTO main.supervisor_computer(id, computer) VALUES(1, ?)")
         .bind(uuid::Uuid::new_v4().to_string())
         .execute(&mut *conn)
@@ -202,7 +202,7 @@ pub(crate) async fn this_computer(conn: &mut SqliteConnection) -> Result<String>
 
 /// Keeps the name of this computer across a take-over, from its replaced database attached as
 /// `other`.
-pub(crate) async fn keep_computer(conn: &mut SqliteConnection) -> Result<()> {
+pub async fn keep_computer(conn: &mut SqliteConnection) -> Result<()> {
     sqlx::query(
         "INSERT OR REPLACE INTO main.supervisor_computer(id, computer)
          SELECT id, computer FROM other.supervisor_computer",
@@ -214,7 +214,7 @@ pub(crate) async fn keep_computer(conn: &mut SqliteConnection) -> Result<()> {
 
 /// Counts a harness fence raised on this computer and returns the computer's name and that count,
 /// which name the fence everywhere.
-pub(crate) async fn count_fence(conn: &mut SqliteConnection) -> Result<(String, u64)> {
+pub async fn count_fence(conn: &mut SqliteConnection) -> Result<(String, u64)> {
     let computer = this_computer(conn).await?;
     let mut last = read(conn, "main").await?;
     let count = last.fences.entry(computer.clone()).or_default();
@@ -226,7 +226,7 @@ pub(crate) async fn count_fence(conn: &mut SqliteConnection) -> Result<(String, 
 
 /// Makes the harness fence `number` of `computer` known here, so that a "resume" said here lifts
 /// it. Returns what is known then and whether the fence is news.
-pub(crate) async fn know_fence(
+pub async fn know_fence(
     conn: &mut SqliteConnection,
     computer: &str,
     number: u64,
@@ -242,7 +242,7 @@ pub(crate) async fn know_fence(
 }
 
 /// Records what the owner says now. Returns whether the bot stopped or resumed with it.
-pub(crate) async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bool> {
+pub async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bool> {
     let computer = this_computer(conn).await?;
     let mut said = read(conn, "main").await?;
     let count = said.known.entry(computer.clone()).or_default();
@@ -262,7 +262,7 @@ pub(crate) async fn say(conn: &mut SqliteConnection, stopped: bool) -> Result<bo
 
 /// Settles this database's decision with `theirs`, which is the holder's (`from_holder`) or, on the
 /// holder, a standby's.
-pub(crate) async fn merge(
+pub async fn merge(
     conn: &mut SqliteConnection,
     theirs: &OwnerDecision,
     from_holder: bool,

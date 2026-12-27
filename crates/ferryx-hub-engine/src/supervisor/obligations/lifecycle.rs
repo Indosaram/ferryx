@@ -17,12 +17,12 @@ use crate::chat::adapter::adapter_for;
 use crate::chat::reply::{self, PostedMessage};
 use crate::chat::session::SessionKey;
 use crate::chat::transcript;
+use crate::chat_stream;
 use crate::error::{HubError, Result};
 use crate::storage::WriteTx as _;
 use crate::supervisor::owner_commands;
 use crate::supervisor::questions::{self, Spot, TurnEnded};
 use crate::supervisor::{transcript as app_transcript, SupervisorRuntime};
-use crate::supervisor_chat;
 
 /// Status of a request whose answer is queued: its delivery settles it.
 const ANSWERING: &str = "answering";
@@ -214,7 +214,7 @@ async fn settle(
 /// what a crash or a late delivery left. From when a command such as "stop everything" starts until
 /// its reply is stored it shows nothing: that reply shows the questions the command gave back, and
 /// it runs again after that reply.
-pub(crate) async fn show_reopened(pool: &SqlitePool) {
+pub async fn show_reopened(pool: &SqlitePool) {
     if crate::chat::turns::stop_waits() {
         return;
     }
@@ -248,7 +248,7 @@ async fn try_show_reopened(pool: &SqlitePool) -> Result<()> {
                 None
             }
             Spot::Chat(thread) => {
-                chats.push(supervisor_chat::store_reopened(&mut tx, &thread, text).await?);
+                chats.push(chat_stream::store_reopened(&mut tx, &thread, text).await?);
                 continue;
             }
         };
@@ -259,7 +259,7 @@ async fn try_show_reopened(pool: &SqlitePool) -> Result<()> {
     }
     tx.commit().await?;
     if dashboard {
-        crate::dashboard_api::notify_messages_changed();
+        crate::runtime_signals::notify_messages_changed();
     }
     if let Some(request_id) = app {
         SupervisorRuntime::current()
@@ -268,7 +268,7 @@ async fn try_show_reopened(pool: &SqlitePool) -> Result<()> {
     }
     for event in chats {
         // Without a listener there is nobody to tell.
-        let _ = supervisor_chat::chat_bus().send(event);
+        let _ = chat_stream::chat_bus().send(event);
     }
     for (id, session) in queued {
         reply::post_queued(pool, id, &session).await;
@@ -614,7 +614,7 @@ async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
             Result::Ok(queued)
         }
         .await?;
-        crate::dashboard_api::notify_messages_changed();
+        crate::runtime_signals::notify_messages_changed();
         if let (Some(queued), Some(session)) = (queued, &session) {
             reply::post_queued(pool, queued, session).await;
         }

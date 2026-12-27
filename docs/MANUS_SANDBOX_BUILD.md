@@ -153,7 +153,7 @@ error[E0433]: cannot find `omo_client` in `meta`
    --> src/hub_runtime/seed.rs:162:23
 ```
 
-`crates/ferryx-hub/src/meta/mod.rs` gates `pub mod omo_client;` behind
+`crates/ferryx-hub-core/src/meta/mod.rs` gates `pub mod omo_client;` behind
 `#[cfg(any(feature = "hub-slack", feature = "hub-discord"))]`, while `hub_runtime/seed.rs` calls
 `ferryx_hub::meta::omo_client::workspace_root_from` with no gate and `hub_runtime` itself is
 unconditional in `lib.rs`. Enabling the three hub features keeps the module compiled and leaves

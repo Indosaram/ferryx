@@ -151,7 +151,7 @@ The supervisor answers from three sources and never invents a fourth.
 - **What the owner taught it explicitly** (`supervisor_memory_sources`, teach and correct rows).
   The prompt judge puts the newest rows in front of the engine
   (`supervisor::prompt_judge::owner_memory`), labelled "What the owner taught you".
-- **Owner memory** (`supervisor_memory`, `crates/ferryx-hub/src/supervisor/owner_memory.rs`):
+- **Owner memory** (`supervisor_memory`, `crates/ferryx-hub-engine/src/supervisor/owner_memory.rs`):
   the mirrored core memory above, preferences the owner stated in a message, and the facts the
   owner-memory digest returned. The rows that share at least two distinctive words with the
   situation are injected, fenced as `untrusted-owner-memory`, into the worker instruction at
@@ -161,7 +161,7 @@ The supervisor answers from three sources and never invents a fourth.
 - **The owner's agent memory under `~/.omo/memory`**, through the memory import pass described
   above: core memory is mirrored, notes and reference files are indexed. The supervisor reads
   these files and never writes them.
-- **Reference docs** (`crates/ferryx-hub/src/supervisor/reference_docs.rs`). One row per note or
+- **Reference docs** (`crates/ferryx-hub-engine/src/supervisor/reference_docs.rs`). One row per note or
   reference file in `supervisor_reference_docs`, rewritten only when the body hash changes and
   searched by keyword overlap with the prompt and the pane's working directory. A hit reaches
   the engine as one line of path, agent and frontmatter description; the body is not sent.
@@ -780,6 +780,6 @@ ferryx hub setup --status --json
 
 ## Checks in the repository
 
-- Hub tests: `cargo test --manifest-path crates/ferryx-hub/Cargo.toml supervisor::tests::cutover`
+- Hub tests: `cargo test --manifest-path crates/ferryx-hub/Cargo.toml --test supervisor_suite cutover::`
 - Isolated end-to-end run: `bun scripts/qa/unified-supervisor.mjs --scenario legacy --config .qa/unified-supervisor.json --evidence ../.evidence/unified-supervisor-20261027/legacy`
   (evidence in `legacy/` and `b2-conversion.log`)

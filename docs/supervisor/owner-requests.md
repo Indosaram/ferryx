@@ -1,7 +1,8 @@
 # Owner requests, answers and delivery
 
 How a message from the owner becomes an answer he actually receives. The rules hold on every
-surface (Slack, Telegram, Discord, dashboard, app). Code: `crates/ferryx-hub/src`.
+surface (Slack, Telegram, Discord, dashboard, app). Code: `chat` and `supervisor`
+in `crates/ferryx-hub-engine/src`, `supervisor_chat` in `crates/ferryx-hub-agent/src`.
 
 ## Why it is built this way
 

@@ -24,7 +24,7 @@ pub async fn with_transport<F: std::future::Future>(
 
 /// `future` with the transport of [`with_transport`] (if any) carried over, for a task spawned to
 /// finish work this task started.
-pub(crate) fn carry_transport<F: std::future::Future>(
+pub fn carry_transport<F: std::future::Future>(
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {
     let transport = TRANSPORT.try_with(Arc::clone).ok();
@@ -86,7 +86,7 @@ pub async fn enqueue(
 
 /// [`enqueue`] of a row that shows the questions `asks` (a JSON list), whatever its text says: a
 /// reply to any message it is posted as answers one of them.
-pub(crate) async fn enqueue_showing(
+pub async fn enqueue_showing(
     conn: &mut sqlx::SqliteConnection,
     session: &SessionKey,
     text: &str,
@@ -110,7 +110,7 @@ pub(crate) async fn enqueue_showing(
 
 /// Stores `text` as a message that reached `session`.
 #[cfg(test)]
-pub(crate) async fn store_posted(pool: &SqlitePool, session: &SessionKey, text: &str) {
+pub async fn store_posted(pool: &SqlitePool, session: &SessionKey, text: &str) {
     let mut conn = pool.acquire().await.unwrap();
     let id = enqueue(&mut conn, session, text, true).await.unwrap();
     sqlx::query("UPDATE chat_outbox SET delivered_at = ? WHERE id = ?")
@@ -166,7 +166,7 @@ pub async fn note_owner_address(pool: &SqlitePool, key: &str) -> Result<()> {
 }
 
 /// The session `key` names, when it is a chat a message can be posted to.
-pub(crate) fn chat_address(key: &str) -> Option<SessionKey> {
+pub fn chat_address(key: &str) -> Option<SessionKey> {
     SessionKey::from_storage_key(key)
         .ok()
         .filter(|session| session.channel_id != UNADDRESSED && !session.channel_id.is_empty())
@@ -428,7 +428,7 @@ pub async fn deliver_stored_posted(
 pub const OUTBOX_SEND_LEASE: chrono::Duration = chrono::Duration::minutes(5);
 
 /// The SQLite time modifier from the end of a send claim back to the attempt that took it.
-pub(crate) fn before_lease() -> String {
+pub fn before_lease() -> String {
     format!("-{} seconds", OUTBOX_SEND_LEASE.num_seconds())
 }
 

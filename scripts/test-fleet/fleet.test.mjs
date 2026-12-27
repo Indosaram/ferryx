@@ -66,6 +66,14 @@ test("ferryx-hub-engine shards fan out across runners with nextest --partition h
   expect(picked.map(j => j.id)).toEqual(["ferryx-hub-engine-0"]);
 });
 
+test("crates named like a sharded crate share a runner with any crate of their setup mode", () => {
+  const gha = { cls: "gha", name: "g1" };
+  for (const pair of [["ferryx-hub-proto", "ferryx-daemon-protocol"], ["ferryx-daemon-client", "ferryx-vault"], ["ferryx-hub-runtime", "ferryx-rd"]]) {
+    const jobs = list({ crates: pair.map(n => `crates/${n}/Cargo.toml`) }).filter(j => j.group === "crates");
+    expect(ids(claim(gha, jobs, [gha], { seconds: SECONDS }))).toEqual(pair);
+  }
+});
+
 test("ferryx-daemon shards fan out across runners and pack isolates pure-rust from full crates", () => {
   const mix = [
     "crates/ferryx-hub-core/Cargo.toml",
@@ -87,12 +95,6 @@ test("ferryx-daemon shards fan out across runners and pack isolates pure-rust fr
   const crateOnly = jobs.filter(j => j.group === "crates");
   const picked = claim(gha, crateOnly, [gha], { seconds: SECONDS });
   expect(picked.map(j => j.id)).toEqual(["ferryx-hub-core", "ferryx-account"]);
-});
-
-test("crates whose names start with ferryx-hub- share a runner like any other crate", () => {
-  const jobs = list({ crates: ["crates/ferryx-hub-proto/Cargo.toml", "crates/ferryx-hub-runtime/Cargo.toml"] }).filter(j => j.group === "crates");
-  const gha = { cls: "gha", name: "g1" };
-  expect(ids(claim(gha, jobs, [gha], { seconds: SECONDS }))).toEqual(["ferryx-hub-proto", "ferryx-hub-runtime"]);
 });
 
 test("check and bins gate commands do not pass the removed server feature", () => {

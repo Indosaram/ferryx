@@ -13,7 +13,7 @@ use crate::supervisor::questions;
 /// The questions of a line that only says a turn is still at work ("Still thinking ...",
 /// "Working on ..."), as a JSON list. It says nothing the owner answers, so it is no post and
 /// hides no question. It names no question, so an older hub reads it as a post that shows none.
-pub(crate) const STATUS_LINE: &str = r#"[""]"#;
+pub const STATUS_LINE: &str = r#"[""]"#;
 
 static POOL: BotSlot<SqlitePool> = BotSlot::new();
 
@@ -154,7 +154,7 @@ pub async fn forget(platform: &str, channel: &str, message: &str) {
 /// Stores a message `message` of `channel` that shows `questions`, for a stand-in messenger that
 /// returns no message id.
 #[cfg(test)]
-pub(crate) async fn store_shown(
+pub async fn store_shown(
     pool: &SqlitePool,
     platform: &str,
     channel: &str,

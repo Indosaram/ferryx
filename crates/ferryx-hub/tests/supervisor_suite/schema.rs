@@ -3987,7 +3987,7 @@ async fn only_an_older_builds_answer_cut_off_before_its_goal_is_open_again() {
     // The goal of the first answer; the others came after it.
     let mut goal = request(&fixture, "goal-of-c1", BODY);
     goal.source_adapter = ChannelProvider::TELEGRAM;
-    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
     admit_request(pool, &runtime, &goal).await.unwrap();
     let now = Utc::now();
     let before = now - chrono::Duration::hours(1);

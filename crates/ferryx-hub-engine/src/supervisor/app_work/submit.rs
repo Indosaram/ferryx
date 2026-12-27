@@ -18,7 +18,7 @@ pub(super) fn refused(error: &admission::AdmissionError) -> WorkToolRejection {
     WorkToolRejection::new(error.code(), &error.to_string())
 }
 
-pub(crate) async fn validate_cwd_hint(
+pub async fn validate_cwd_hint(
     pool: &SqlitePool,
     project_id: &str,
     cwd_hint: &str,

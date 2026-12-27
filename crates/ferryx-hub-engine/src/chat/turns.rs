@@ -29,12 +29,12 @@ fn turns() -> &'static Mutex<(u64, HashMap<String, Entry>)> {
 
 /// Reads the count behind [`CommandReply`]. A test counts those of its own thread.
 fn command_replies<T>(read: impl FnOnce(&Arc<()>) -> T) -> T {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         static REPLIES: OnceLock<Arc<()>> = OnceLock::new();
         read(REPLIES.get_or_init(Arc::default))
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         thread_local! {
             static REPLIES: Arc<()> = Arc::default();
@@ -51,7 +51,7 @@ pub struct CommandReply {
 }
 
 impl CommandReply {
-    pub(crate) fn begin() -> Self {
+    pub fn begin() -> Self {
         Self {
             _counted: command_replies(Arc::clone),
         }
@@ -202,7 +202,7 @@ pub fn stop_waits() -> bool {
     }
     let registry = turns().lock().expect("turn registry");
     let entries = registry.1.values();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let entries = entries.filter(|entry| entry.thread == std::thread::current().id());
     entries
         .map(|entry| entry.awaited.strong_count())

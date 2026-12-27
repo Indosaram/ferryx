@@ -926,7 +926,7 @@ fn announce_fence() {
 /// Tells the owner of each fence of this computer that still stands after a "resume" that did not
 /// know it, unless the line of the fence itself has yet to reach him. Returns whether it left a
 /// line.
-pub(crate) async fn tell_fences_kept(conn: &mut sqlx::SqliteConnection) -> Result<bool> {
+pub async fn tell_fences_kept(conn: &mut sqlx::SqliteConnection) -> Result<bool> {
     let standing: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT substr(session_key, ?), fenced_by, fence_number FROM main.spend_guard_sessions
           WHERE fenced = 1 AND session_key LIKE ?
@@ -999,10 +999,7 @@ async fn store_line(conn: &mut sqlx::SqliteConnection, key: &str, text: &str) ->
 
 /// Tells the owner that his "resume" named `resume` did not count. Wake the scheduler once
 /// `conn`'s transaction is committed.
-pub(crate) async fn tell_resume_overruled(
-    conn: &mut sqlx::SqliteConnection,
-    resume: &str,
-) -> Result<()> {
+pub async fn tell_resume_overruled(conn: &mut sqlx::SqliteConnection, resume: &str) -> Result<()> {
     keep_line(
         conn,
         &format!("{OVERRULED_NOTICE}{resume}"),
@@ -1054,7 +1051,7 @@ fn missed_check() -> Option<MissedCheck> {
 
 /// Records why no core could do the check the calling task asks for, or with `None` that a core ran
 /// for it, so that nothing holds it now. A check that is not asked for again is an event.
-pub(crate) async fn note_check(pool: &SqlitePool, missed: Option<&str>) -> Result<()> {
+pub async fn note_check(pool: &SqlitePool, missed: Option<&str>) -> Result<()> {
     let Some(why) = missed else {
         let goal = crate::usage::current_cause().and_then(|cause| cause.goal_id);
         sqlx::query("DELETE FROM hub_meta WHERE key IN (?1, ?1 || ?2)")
@@ -1184,7 +1181,7 @@ async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)
 }
 
 /// Takes the messages that no longer say what waits here now out of the outbox, before it posts.
-pub(crate) async fn drop_ended_waits(pool: &SqlitePool) -> Result<()> {
+pub async fn drop_ended_waits(pool: &SqlitePool) -> Result<()> {
     let queued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM hub_meta WHERE key LIKE ?)")
         .bind(format!("{NOTICE_POST_PREFIX}{WAIT_NOTICE}%"))
         .fetch_one(pool)
@@ -1229,7 +1226,7 @@ async fn cancel_waits_but(
 
 /// Forgets why the tasks and checks in this database, taken over from another computer, were held
 /// there. The next pass finds out what holds them here.
-pub(crate) async fn forget_holds(pool: &SqlitePool) -> Result<()> {
+pub async fn forget_holds(pool: &SqlitePool) -> Result<()> {
     sqlx::query("UPDATE lanes SET queued_reason = NULL WHERE instr(queued_reason, ?) = 1")
         .bind(RUN_HELD)
         .execute(pool)
@@ -1265,7 +1262,7 @@ async fn tell_check_lost(pool: &SqlitePool, why: &str) -> Result<()> {
 
 /// Tells the owner, once a day for each chat, of a guest's message in the chat `session` that a
 /// limit or a fence left without an answer: nothing answers it later.
-pub(crate) async fn tell_chat_unanswered(
+pub async fn tell_chat_unanswered(
     pool: &SqlitePool,
     session: &crate::chat::session::SessionKey,
     why: &str,
@@ -1342,7 +1339,7 @@ async fn told_as_waiting(pool: &SqlitePool, job_id: &str, day: &str) -> Result<b
 
 /// Tells the owner why run `run_id` of scheduled job `job_id` failed after it may have done part
 /// of its work, so it is not run again.
-pub(crate) async fn tell_job_cut_short(
+pub async fn tell_job_cut_short(
     pool: &SqlitePool,
     job_id: &str,
     run_id: &str,
@@ -1362,7 +1359,7 @@ pub(crate) async fn tell_job_cut_short(
 /// Takes the lines for the owner along from this machine's replaced database, attached as `other`,
 /// at a take-over; those already delivered too, so that none is sent again, not even one that still
 /// waits in the outbox here. A line that is still in the outbox there is sent from here.
-pub(crate) async fn carry_notices(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+pub async fn carry_notices(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     let queued: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM other.hub_meta WHERE key LIKE ?)")
             .bind(format!("{NOTICE_POST_PREFIX}%"))
@@ -1408,7 +1405,7 @@ pub(crate) async fn carry_notices(conn: &mut sqlx::SqliteConnection) -> Result<(
 }
 
 /// Takes back the lines that say everything stays stopped: a "resume" has just lifted the stop.
-pub(crate) async fn drop_overruled_lines(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+pub async fn drop_overruled_lines(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     let waiting: Vec<String> = sqlx::query_scalar(
         "SELECT substr(key, ?) FROM main.hub_meta WHERE key LIKE ? AND value <> ''",
     )
@@ -1452,7 +1449,7 @@ async fn cancel_post(conn: &mut sqlx::SqliteConnection, key: &str) -> Result<()>
 /// `other`, at a take-over, except those lifted by a "resume" known here. `named`: whether that
 /// database names its fences; `before` is what it knew of the owner's decisions. Comes after both
 /// databases' decisions and lines are settled.
-pub(crate) async fn carry_fences(
+pub async fn carry_fences(
     conn: &mut sqlx::SqliteConnection,
     named: bool,
     before: Option<&OwnerDecision>,
@@ -1847,7 +1844,7 @@ pub async fn harness_fenced(pool: &SqlitePool) -> Result<bool> {
 
 /// Lifts the harness fences in this database that a "resume" in `decision` knew, and takes back
 /// their lines that have yet to be posted. Returns whether it lifted one.
-pub(crate) async fn lift_fences(
+pub async fn lift_fences(
     conn: &mut sqlx::SqliteConnection,
     decision: &OwnerDecision,
 ) -> Result<bool> {

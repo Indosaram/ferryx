@@ -22,7 +22,7 @@ pub async fn record(
 }
 
 /// [`record`] in the caller's write transaction.
-pub(crate) async fn record_in(
+pub async fn record_in(
     conn: &mut SqliteConnection,
     session_key: &str,
     role: &str,

@@ -124,13 +124,13 @@ impl Conversation for AgentCore {
 
 /// Whose turn it is and where in his chats: its questions are asked and answered here.
 #[derive(Clone, Copy)]
-pub(crate) struct Place<'a> {
-    pub(crate) owner: &'a str,
-    pub(crate) adapter: ChannelProvider,
-    pub(crate) conversation_id: &'a str,
-    pub(crate) channel_id: &'a str,
+pub struct Place<'a> {
+    pub owner: &'a str,
+    pub adapter: ChannelProvider,
+    pub conversation_id: &'a str,
+    pub channel_id: &'a str,
     /// The thread the message is in (empty at the top level), in a chat that has threads.
-    pub(crate) thread_id: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
     /// The thread its answers are posted in.
     pub reply_thread: Option<&'a str>,
 }
@@ -138,7 +138,7 @@ pub(crate) struct Place<'a> {
 /// What the core reads when `actor`'s message answers a question the core itself asked in `place`
 /// ([`core_answer`]). The core's questions there are closed: its next turn answers them, whatever
 /// the message says.
-pub(crate) async fn take_answer(
+pub async fn take_answer(
     pool: &SqlitePool,
     place: &Place<'_>,
     actor: &ActorContext,
@@ -188,7 +188,7 @@ pub async fn conclude(
 /// The answer of a turn that failed with `error` after its message had started or corrected work
 /// (`record`): what it did, so the owner does not send the message again. `None` when it did
 /// nothing.
-pub(crate) async fn started_anyway(
+pub async fn started_anyway(
     pool: &SqlitePool,
     place: &Place<'_>,
     error: &str,
@@ -512,7 +512,7 @@ pub const STOPPED: &str = "supervisor turn stopped by the owner";
 
 /// Runs `turn`, a turn of `engine` in `scope`, until `stop` turns true ([`super::turns`]): then it
 /// ends as [`STOPPED`]. A turn that answered before it was stopped keeps its answer.
-pub(crate) async fn until_stopped<T>(
+pub async fn until_stopped<T>(
     engine: &dyn Conversation,
     scope: &ConversationScope,
     stop: &mut watch::Receiver<bool>,

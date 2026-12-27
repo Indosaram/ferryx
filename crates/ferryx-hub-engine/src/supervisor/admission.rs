@@ -873,7 +873,7 @@ pub async fn adopt_session(
 
 /// The outcome of the goal `actor`'s message already admitted, `None` when it admitted none:
 /// what a turn run again answers with when its first run got that far.
-pub(crate) async fn admitted_before(
+pub async fn admitted_before(
     pool: &SqlitePool,
     actor: &ActorContext,
 ) -> Result<Option<SubmitOutcome>, AdmissionError> {

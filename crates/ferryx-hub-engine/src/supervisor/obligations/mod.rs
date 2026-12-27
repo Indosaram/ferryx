@@ -30,9 +30,9 @@ use tokio::time::{sleep_until, Instant};
 use super::transcript::HOLDING_PREFIX;
 
 mod lifecycle;
-#[cfg(test)]
-pub(crate) use lifecycle::run_again;
-pub(crate) use lifecycle::show_reopened;
+#[cfg(any(test, feature = "test-support"))]
+pub use lifecycle::run_again;
+pub use lifecycle::show_reopened;
 pub(super) use lifecycle::started_line;
 pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
 
@@ -308,7 +308,7 @@ pub struct OwnerRequest<'a> {
 }
 
 /// What an owner request keeps of the message `text` (`request_text`).
-pub(crate) fn kept_text(text: &str) -> String {
+pub fn kept_text(text: &str) -> String {
     text.trim().chars().take(REQUEST_TEXT_CHARS).collect()
 }
 

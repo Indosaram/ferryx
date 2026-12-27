@@ -1,5 +1,5 @@
 // The supervisor chat contract as the UI sees it: TypeScript mirrors of
-// crates/ferryx-hub/src/supervisor_chat/ops.rs (ChatOp, answers, outbox entry, chat events) and
+// crates/ferryx-hub-agent/src/supervisor_chat/ops.rs (ChatOp, answers, outbox entry, chat events) and
 // the hub types those answers carry. Frozen by plan task 1 (goat-supervisor-lease-chat-ui rev 4):
 // a change here is a contract amendment through the integrator, never a lane edit.
 

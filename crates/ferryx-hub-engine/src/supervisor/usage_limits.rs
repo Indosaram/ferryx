@@ -125,7 +125,7 @@ async fn used_by_command(pool: &SqlitePool, root: &str) -> Result<i64> {
 }
 
 /// Why nothing may start while the owner's "stop everything" stands.
-pub(crate) const STOPPED: &str = "everything is stopped until the owner says resume";
+pub const STOPPED: &str = "everything is stopped until the owner says resume";
 
 /// Why no new run may start for `goal_id` now, or `None` when one may.
 pub async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String>> {

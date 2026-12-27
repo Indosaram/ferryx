@@ -76,7 +76,7 @@ impl FakeCoreHost {
     }
 
     /// The runs held so far report their thread, `held`.
-    pub(crate) fn start_held(&self) {
+    pub fn start_held(&self) {
         for events in self.held.lock().expect("lock").iter() {
             events
                 .try_send(RunEvent::Started {
@@ -87,7 +87,7 @@ impl FakeCoreHost {
     }
 
     /// The runs held so far start a tool call.
-    pub(crate) fn work_held(&self) {
+    pub fn work_held(&self) {
         for events in self.held.lock().expect("lock").iter() {
             events
                 .try_send(RunEvent::Tool {
@@ -101,7 +101,7 @@ impl FakeCoreHost {
     }
 
     /// The threads the core stopped, oldest first.
-    pub(crate) fn stopped(&self) -> Vec<String> {
+    pub fn stopped(&self) -> Vec<String> {
         self.stopped.lock().expect("lock").clone()
     }
 
@@ -111,13 +111,13 @@ impl FakeCoreHost {
     }
 
     /// The runs held so far break off without a result, and every later one fails to start.
-    pub(crate) fn fail_held(&self) {
+    pub fn fail_held(&self) {
         self.fail_runs();
         self.held.lock().expect("lock").clear();
     }
 
     /// The runs held so far end with the answer `text`, and no later one is held.
-    pub(crate) fn finish_held(&self, text: &str) {
+    pub fn finish_held(&self, text: &str) {
         *self.hold.lock().expect("lock") = None;
         for events in self.held.lock().expect("lock").drain(..) {
             let started = RunEvent::Started {

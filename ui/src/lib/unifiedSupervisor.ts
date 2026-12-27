@@ -2,7 +2,7 @@
 // snapshot's `supervisor` part (identity, projects, goals), the wait/next-action
 // wording, request envelopes and typed results. No Tauri or transport imports.
 //
-// Wire shapes mirror the hub's request service (crates/ferryx-hub/src/supervisor/request.rs).
+// Wire shapes mirror the hub's request service (crates/ferryx-hub-engine/src/supervisor/request.rs).
 
 export type SupervisorRunState =
   | "ready"

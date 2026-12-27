@@ -452,8 +452,6 @@ pub async fn serve(pool: SqlitePool, supervisor: Arc<dyn Conversation>, lead: St
 pub mod tests {
     use super::*;
     use crate::chat::work_tools::ChatWorkTools;
-    use crate::supervisor::admission::OperationClass;
-    use crate::supervisor::fake_core_host;
     use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
@@ -494,7 +492,7 @@ pub mod tests {
     }
 
     /// [`owner_pool`] with `ferryx` on a second host, `host-b`, and a second project, `other`.
-    pub(crate) async fn two_host_pool() -> SqlitePool {
+    pub async fn two_host_pool() -> SqlitePool {
         let pool = owner_pool().await;
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
         let ferryx: String = sqlx::query_scalar("SELECT project_id FROM supervisor_projects")
@@ -524,7 +522,7 @@ pub mod tests {
     }
 
     /// The project name and host of every goal, oldest first.
-    pub(crate) async fn goal_targets(pool: &SqlitePool) -> Vec<(String, String)> {
+    pub async fn goal_targets(pool: &SqlitePool) -> Vec<(String, String)> {
         sqlx::query_as(
             "SELECT p.name, b.host_id FROM supervisor_goals g
                JOIN supervisor_projects p ON p.project_id = g.project_id
@@ -537,7 +535,7 @@ pub mod tests {
     }
 
     /// Stores `text` as the newest reply of the panel chat `thread`.
-    pub(crate) async fn store_chat_reply(pool: &SqlitePool, thread: &str, text: &str) {
+    pub async fn store_chat_reply(pool: &SqlitePool, thread: &str, text: &str) {
         sqlx::query(
             "INSERT INTO supervisor_chat_turns(turn_id, thread_id, role, content, created_at)
              VALUES(?, ?, 'assistant', ?, ?)",
@@ -552,7 +550,7 @@ pub mod tests {
     }
 
     /// How many questions about `missing` are open.
-    pub(crate) async fn open_questions(pool: &SqlitePool, missing: &str) -> i64 {
+    pub async fn open_questions(pool: &SqlitePool, missing: &str) -> i64 {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM supervisor_questions WHERE missing = ? AND status = 'open'",
         )
@@ -566,17 +564,17 @@ pub mod tests {
     /// whatever the owner wrote, or calls no work tool at all while `quiet` is set. The next
     /// turn fails after its tool calls when `cut` is set, and tells `hold` and never ends when that
     /// is set.
-    pub(crate) struct Submitting {
+    pub struct Submitting {
         tools: ChatWorkTools,
-        pub(crate) cut: std::sync::atomic::AtomicBool,
-        pub(crate) quiet: std::sync::atomic::AtomicBool,
-        pub(crate) hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        pub cut: std::sync::atomic::AtomicBool,
+        pub quiet: std::sync::atomic::AtomicBool,
+        pub hold: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
         /// What the next stop waits for before the engine has ended its turn.
-        pub(crate) ending: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        pub ending: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl Submitting {
-        pub(crate) fn new(pool: &SqlitePool) -> Arc<Self> {
+        pub fn new(pool: &SqlitePool) -> Arc<Self> {
             let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
             Arc::new(Self {
                 tools: ChatWorkTools::new(pool.clone(), runtime),
@@ -665,7 +663,6 @@ pub mod tests {
         use super::*;
         use crate::supervisor::admission::OperationClass;
         use crate::supervisor::fake_core_host;
-        use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
 
         /// The home channel routine events are reported to.
         fn home() -> String {

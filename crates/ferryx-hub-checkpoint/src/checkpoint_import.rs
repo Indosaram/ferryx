@@ -26,6 +26,9 @@ use crate::checkpoint::{
     CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED, HOST_ID_TABLES, LOCAL_HOST_ID, MACHINE_HOST_PREFIX,
     REMOTE_HOST_UNMAPPED, SUPERVISOR_IDENTITY_MISMATCH, UNMAPPED_HOST_PREFIX,
 };
+use crate::staged_swap::{
+    finish_interrupted_swap, suffixed, swap_in, sync_dir_of, BACKUP_SUFFIX, MERGED_SUFFIX,
+};
 
 /// The live hub database file name.
 const LIVE_DB: &str = "hub.sqlite";
@@ -34,11 +37,6 @@ pub const INCOMING_DB: &str = "hub.sqlite.incoming";
 const INCOMING_TMP: &str = "hub.sqlite.incoming.tmp";
 /// The copy of the staged database that this machine's own rows are merged into.
 const MERGING_DB: &str = "hub.sqlite.merging";
-/// Follows the live name on that copy once it is complete, up to its place under the live name. The
-/// stamp after it is that of the backup.
-const MERGED_SUFFIX: &str = ".merged-";
-/// Follows the live name, with a stamp, on the database a swap replaced.
-const BACKUP_SUFFIX: &str = ".pre-move-";
 /// Written next to the hub database: what the last import left unmapped.
 pub const IMPORT_STATUS_FILE: &str = "checkpoint-import-status.json";
 /// A `hub.sqlite.pre-lease-<ts>` file marks an archived (handed-over) hub: it counts as fresh.
@@ -586,12 +584,6 @@ pub async fn map_host_ids(
     Ok(mapping)
 }
 
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 fn run_git(command: &mut Command) -> Result<(), ImportError> {
     let output = command
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -995,78 +987,6 @@ async fn import_staged(
     Ok(outcome)
 }
 
-/// Finishes a swap that ended after it began to move the files of `live`: the merged database
-/// goes to the live name, which nothing has then, and what is left of the old one to its backup. A
-/// merged file beside a live database is of a swap that never began and is removed. The caller
-/// holds the open lock of `live`. Blocking.
-pub(crate) fn finish_interrupted_swap(live: &Path) -> io::Result<()> {
-    let (Some(dir), Some(name)) = (live.parent(), live.file_name()) else {
-        return Ok(());
-    };
-    if dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let prefix = format!("{}{MERGED_SUFFIX}", name.to_string_lossy());
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(stamp) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
-            continue;
-        };
-        if live.try_exists()? {
-            fs::remove_file(entry.path())?;
-        } else {
-            swap_in(live, &entry.path(), stamp, &|from: &Path, to: &Path| {
-                fs::rename(from, to)
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// Moves the old database aside and the sealed `merged` one to the live name. The old one and its
-/// `-wal`/`-shm` sidecars are kept as `hub.sqlite.pre-move-<stamp>` (plus the same suffixes); a
-/// stale WAL must never meet the new file. A failed swap puts the old files back. `install` moves
-/// `merged` onto the live name.
-fn swap_in(
-    live: &Path,
-    merged: &Path,
-    stamp: &str,
-    install: &dyn Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let backup = suffixed(live, &format!("{BACKUP_SUFFIX}{stamp}"));
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
-        let from = suffixed(live, suffix);
-        if !from.exists() {
-            continue;
-        }
-        let to = suffixed(&backup, suffix);
-        if let Err(error) = fs::rename(&from, &to) {
-            undo_moves(&moved);
-            return Err(error);
-        }
-        moved.push((from, to));
-    }
-    if let Err(error) = install(merged, live) {
-        undo_moves(&moved);
-        return Err(error);
-    }
-    sync_dir_of(live)
-}
-
-/// Makes the renames beside `path` durable. Windows cannot open a directory plainly; NTFS
-/// journals the rename.
-fn sync_dir_of(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        fs::File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
 /// Removes the working copy `merging` with everything SQLite and its open lock left beside it.
 fn clear_merging(merging: &Path) -> io::Result<()> {
     for suffix in ["", "-wal", "-shm", "-journal", ".open-lock"] {
@@ -1076,14 +996,6 @@ fn clear_merging(merging: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn undo_moves(moved: &[(PathBuf, PathBuf)]) {
-    for (from, to) in moved.iter().rev() {
-        if let Err(error) = fs::rename(to, from) {
-            tracing::warn!(%error, path = %from.display(), "staged swap rollback failed");
-        }
-    }
 }
 
 /// Copies the unpacked database to `tmp` and maps its host ids there. The checkpoint's source

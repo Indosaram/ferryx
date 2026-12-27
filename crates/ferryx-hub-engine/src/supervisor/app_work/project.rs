@@ -185,7 +185,7 @@ async fn answers(
 
 /// [`answers`] for a submit in which the model already named `project_id`. A message that names
 /// another project does not answer `question` with this one.
-pub(crate) async fn answer_with_hint(
+pub async fn answer_with_hint(
     pool: &SqlitePool,
     supervisor_id: &str,
     actor: &ActorContext,
@@ -359,7 +359,7 @@ pub async fn confirmation_options(
 /// Asks the owner for the project or host `draft` misses, listing what he may pick, and returns the
 /// question's id and text. `owner_text` is his request, whose project names narrow the list, and
 /// `confirming` the inferred project he confirms: option 1, recommended.
-pub(crate) async fn ask_choice(
+pub async fn ask_choice(
     pool: &SqlitePool,
     draft: &questions::QuestionDraft,
     owner_text: &str,
@@ -384,7 +384,7 @@ pub(crate) async fn ask_choice(
 /// The question to ask when admission needs `missing` for the work `draft` holds, whose own
 /// question the owner just answered. A project without a host leaves no host to pick, so he picks
 /// another project. `None` for a choice no question asks for.
-pub(crate) async fn next_question(
+pub async fn next_question(
     pool: &SqlitePool,
     mut draft: questions::QuestionDraft,
     missing: &str,

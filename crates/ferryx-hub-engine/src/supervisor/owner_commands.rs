@@ -47,26 +47,26 @@ pub fn stop_changes() -> watch::Receiver<()> {
 }
 
 /// Tells everything that listens on [`stop_changes`] to read the stop again.
-pub(crate) fn announce_stop_change() {
+pub fn announce_stop_change() {
     STOP_CHANGES.send_replace(());
 }
 
 /// How long a stop waits for the turns it ended to be settled before it answers.
 const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     /// How long the stops of a test wait for the turns they end.
-    pub(crate) static SETTLE_WITHIN: std::time::Duration;
+    pub static SETTLE_WITHIN: std::time::Duration;
     /// Set for a pass of [`super::obligations::show_reopened`] right before a reply takes the
     /// questions it shows.
-    pub(crate) static PASS_BEFORE_REPLY: ();
+    pub static PASS_BEFORE_REPLY: ();
 }
 
 /// Waits until `turns` are settled, at most [`SETTLE_WAIT`]; how many are not.
 async fn settled(turns: Vec<crate::chat::turns::StoppedTurn>) -> usize {
     let within = SETTLE_WAIT;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let within = SETTLE_WITHIN.try_with(|wait| *wait).unwrap_or(within);
     crate::chat::turns::settled(turns, within).await
 }
@@ -277,13 +277,13 @@ pub async fn stopped_notice(pool: &SqlitePool) -> Option<String> {
 /// command runs and hold it until that reply is stored, then call
 /// [`super::obligations::show_reopened`] for what the reply left out. `None` when `text` is no
 /// command.
-pub(crate) fn hold_questions(text: &str) -> Option<CommandReply> {
+pub fn hold_questions(text: &str) -> Option<CommandReply> {
     parse(text).map(|_| CommandReply::begin())
 }
 
 /// Whether the hub's own answer to `text` may come between a question and the owner's answer to it:
 /// he stops or resumes everything, or a stop is in force and his answer has to wait for "resume".
-pub(crate) async fn hides_question(pool: &SqlitePool, text: &str) -> bool {
+pub async fn hides_question(pool: &SqlitePool, text: &str) -> bool {
     matches!(parse(text), Some(Command::Stop | Command::Resume))
         || is_stopped(pool).await.unwrap_or(false)
 }
@@ -291,7 +291,7 @@ pub(crate) async fn hides_question(pool: &SqlitePool, text: &str) -> bool {
 /// `said`, the hub's own answer to `actor`'s message, with the open question the message was sent
 /// under when `said` would hide it ([`hides_question`]): the number the owner sends after "resume"
 /// still answers it.
-pub(crate) async fn with_question(
+pub async fn with_question(
     pool: &SqlitePool,
     actor: &ActorContext,
     conversation: &questions::Conversation,
@@ -301,7 +301,7 @@ pub(crate) async fn with_question(
     if !hides_question(pool, &actor.source_body).await {
         return said;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if PASS_BEFORE_REPLY.try_with(|()| ()).is_ok() {
         Box::pin(super::obligations::show_reopened(pool)).await;
     }

@@ -933,7 +933,7 @@ enum AppTurnEnd {
 
 /// An app turn whose model submits work.
 struct SubmittingApp {
-    tools: crate::supervisor::app_work::AppWorkTools,
+    tools: ferryx_hub::supervisor::app_work::AppWorkTools,
     request: ConverseInput,
     end: AppTurnEnd,
     submitted: Notify,
@@ -947,11 +947,11 @@ impl AppConversation for SubmittingApp {
         scope: &ConversationScope,
         _: &str,
     ) -> Result<String, SupervisorFault> {
-        use crate::supervisor::app_work::AppTurnGuard;
-        use crate::supervisor::work_call::{
+        use ferryx_hub::supervisor::app_work::AppTurnGuard;
+        use ferryx_hub::supervisor::work_call::{
             WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
         };
-        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
         let request_id = self.request.request_id.as_str();
         let turn = AppTurnGuard::begin(runtime.turns(), request_id, &self.request.text);
         let submit = WorkToolRequest {
@@ -976,7 +976,7 @@ impl AppConversation for SubmittingApp {
             return Ok(done["detail"].as_str().unwrap().to_owned());
         }
         if matches!(self.end, AppTurnEnd::Stopped | AppTurnEnd::StoppedLate) {
-            let stop = crate::chat::turns::cancelled(&format!("app:{request_id}"));
+            let stop = ferryx_hub::chat::turns::cancelled(&format!("app:{request_id}"));
             let mut stop = stop.expect("the turn is registered");
             stop.wait_for(|stop| *stop).await.expect("a stop");
         }
@@ -992,13 +992,13 @@ impl AppConversation for SubmittingApp {
 /// After "resume" the same number answers it.
 #[tokio::test]
 async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
-    use crate::supervisor::app_work::AppWorkTools;
-    use crate::supervisor::owner_commands::PASS_BEFORE_REPLY;
-    use crate::supervisor::system_work::tests::{open_questions, two_host_pool};
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::owner_commands::PASS_BEFORE_REPLY;
+    use ferryx_hub::supervisor::system_work::tests::{open_questions, two_host_pool};
     for end in [AppTurnEnd::Stopped, AppTurnEnd::Failed] {
         let stop = end == AppTurnEnd::Stopped;
         let pool = two_host_pool().await;
-        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
         let app = |text: &str, request_id: &str, end| SubmittingApp {
             tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
             request: input(text, request_id),
@@ -1036,7 +1036,8 @@ async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
         let said = if stop {
             stopped
         } else {
-            let elsewhere = crate::supervisor::owner_commands::handle(&pool, "stop everything");
+            let elsewhere =
+                ferryx_hub::supervisor::owner_commands::handle(&pool, "stop everything");
             assert!(elsewhere.await.is_some());
             converse_at(&pool, &quiet, &answer.request, 3)
                 .await
@@ -1073,12 +1074,12 @@ async fn a_stop_in_the_app_shows_the_question_whose_answer_it_cut_off() {
 /// question it gives back below them, once, and the same number answers it.
 #[tokio::test]
 async fn an_app_turn_settled_after_a_resume_shows_its_question_again() {
-    use crate::supervisor::app_work::AppWorkTools;
-    use crate::supervisor::obligations::show_reopened;
-    use crate::supervisor::owner_commands::SETTLE_WITHIN;
-    use crate::supervisor::system_work::tests::{open_questions, two_host_pool};
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::obligations::show_reopened;
+    use ferryx_hub::supervisor::owner_commands::SETTLE_WITHIN;
+    use ferryx_hub::supervisor::system_work::tests::{open_questions, two_host_pool};
     let pool = two_host_pool().await;
-    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
     let app = |text: &str, request_id: &str, end| SubmittingApp {
         tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
         request: input(text, request_id),
@@ -1132,12 +1133,12 @@ async fn an_app_turn_settled_after_a_resume_shows_its_question_again() {
 /// it, gives its question back below what was said since, once, and the same number answers it.
 #[tokio::test]
 async fn an_app_answer_that_fails_for_good_shows_its_question_again() {
-    use crate::supervisor::app_work::AppWorkTools;
-    use crate::supervisor::obligations::{show_reopened, take_due};
-    use crate::supervisor::system_work::tests::{open_questions, two_host_pool};
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::obligations::{show_reopened, take_due};
+    use ferryx_hub::supervisor::system_work::tests::{open_questions, two_host_pool};
     for last_attempt in [true, false] {
         let pool = two_host_pool().await;
-        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
         let app = |text: &str, request_id: &str, end| SubmittingApp {
             tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
             request: input(text, request_id),
@@ -1201,10 +1202,10 @@ async fn an_app_answer_that_fails_for_good_shows_its_question_again() {
 /// A holding line in the app is not the newest thing said, so it hides no question.
 #[tokio::test]
 async fn a_holding_line_in_the_app_hides_no_question() {
-    use crate::supervisor::obligations::{
+    use ferryx_hub::supervisor::obligations::{
         open_obligation, AppTranscriptNotifier, Obligation, ObligationNotifier as _,
     };
-    let pool = crate::storage::memory().await.unwrap();
+    let pool = ferryx_hub::storage::memory().await.unwrap();
     append(&pool, Role::Supervisor, "which one?", &[], "reply:ask", 1)
         .await
         .unwrap();
@@ -1218,7 +1219,7 @@ async fn a_holding_line_in_the_app_hides_no_question() {
         .unwrap();
     let notifier = AppTranscriptNotifier(pool.clone());
     assert!(notifier.send_holding(&request, "thinking").await.unwrap());
-    let newest = crate::supervisor::transcript::newest_said(&pool, i64::MAX)
+    let newest = ferryx_hub::supervisor::transcript::newest_said(&pool, i64::MAX)
         .await
         .unwrap();
     assert_eq!(newest.as_deref(), Some("which one?"));
@@ -1228,10 +1229,10 @@ async fn a_holding_line_in_the_app_hides_no_question() {
 /// notice names that goal, as sending the message again would start it twice.
 #[tokio::test]
 async fn a_rerun_under_a_stop_names_the_goal_the_message_already_started() {
-    use crate::supervisor::app_work::AppWorkTools;
-    use crate::supervisor::system_work::tests::two_host_pool;
+    use ferryx_hub::supervisor::app_work::AppWorkTools;
+    use ferryx_hub::supervisor::system_work::tests::two_host_pool;
     let pool = two_host_pool().await;
-    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
     let app = |text: &str, request_id: &str, end| SubmittingApp {
         tools: AppWorkTools::new(pool.clone(), Arc::clone(&runtime)),
         request: input(text, request_id),
@@ -1251,7 +1252,7 @@ async fn a_rerun_under_a_stop_names_the_goal_the_message_already_started() {
         .await
         .unwrap();
 
-    let stop = crate::supervisor::owner_commands::handle(&pool, "stop everything");
+    let stop = ferryx_hub::supervisor::owner_commands::handle(&pool, "stop everything");
     assert!(stop.await.is_some());
     let quiet = FakeEngine::replying("noted");
     let said = converse_at(&pool, &quiet, &answer.request, 3)
@@ -1266,15 +1267,15 @@ async fn a_rerun_under_a_stop_names_the_goal_the_message_already_started() {
 /// again: the hub asked for it, so it answers, wherever he stopped and resumed.
 #[tokio::test]
 async fn a_number_sent_again_after_resume_answers_the_question_before_the_stop() {
-    use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools};
-    use crate::supervisor::owner_commands;
-    use crate::supervisor::system_work::tests::{goal_targets, two_host_pool};
-    use crate::supervisor::work_call::{
+    use ferryx_hub::supervisor::app_work::{AppTurnGuard, AppWorkTools};
+    use ferryx_hub::supervisor::owner_commands;
+    use ferryx_hub::supervisor::system_work::tests::{goal_targets, two_host_pool};
+    use ferryx_hub::supervisor::work_call::{
         WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
     };
     for elsewhere in [false, true] {
         let pool = two_host_pool().await;
-        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
         let app = AppWorkTools::new(pool.clone(), Arc::clone(&runtime));
         let submit = |turn: &AppTurnGuard| WorkToolRequest {
             engine_corrects: false,

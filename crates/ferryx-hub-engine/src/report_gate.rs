@@ -967,7 +967,7 @@ pub async fn queue(
 }
 
 /// [`queue`] in the caller's write transaction.
-pub(crate) async fn queue_in(
+pub async fn queue_in(
     conn: &mut sqlx::SqliteConnection,
     session: &str,
     report: &Report,
