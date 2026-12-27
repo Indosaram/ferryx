@@ -246,7 +246,7 @@ export async function startFixtureSuite({
         hub.record('dashboard-hit', { site: 'siteA', authed: true });
         return htmlResponse(
           'Site A Dashboard',
-          '<h1>Dashboard Authenticated</h1><p id="dashboard-badge">SITE_A_AUTH_OK</p>',
+          '<h1>Dashboard Authenticated</h1><p id="dashboard-badge">SITE_A_AUTH_OK</p><p id="ls-marker">SITE_A_LS_PENDING</p><script>try{document.getElementById("ls-marker").textContent=localStorage.getItem("fx_site_a_marker")?"SITE_A_LS_OK":"SITE_A_LS_MISSING";}catch(_){document.getElementById("ls-marker").textContent="SITE_A_LS_ERR";}</script>',
         );
       }
       if (req.method === 'GET' && pathname === '/whoami') {

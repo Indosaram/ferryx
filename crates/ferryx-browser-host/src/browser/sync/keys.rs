@@ -332,6 +332,23 @@ pub fn reset_key(ctx: &SyncContext) -> Result<String, SyncError> {
         return Err(SyncError::Disabled);
     }
     let meta = ctx.server.meta()?;
+
+    // Pre-rotation revocation fence: before `put_key` atomically wipes all server records,
+    // adopt any peer key rotation and pull/apply peer vault revocations under the old key
+    // (failing closed on pull errors so revocations are never discarded).
+    if let Some(shared) = &ctx.shared {
+        if meta.key_id.is_some() && meta.key_id.as_deref() != Some(config.key_id.as_str()) {
+            let _ = follow_key_change(ctx);
+        }
+        let old_key = ctx
+            .key_slot
+            .load(&meta.account_id)?
+            .filter(|k| meta.key_id.as_deref() == Some(k.key_id().as_str()));
+        if let Some(ref old_key) = old_key {
+            shared.pull_and_apply_revocations(ctx.server.as_ref(), old_key)?;
+        }
+    }
+
     let key = SyncKey::generate();
     ctx.server.put_key(meta.key_id.as_deref(), &key.key_id())?;
     ctx.key_slot.store(&meta.account_id, &key)?;
@@ -345,6 +362,9 @@ pub fn reset_key(ctx: &SyncContext) -> Result<String, SyncError> {
     state.set_config(&config)?;
     if let Some(shared) = &ctx.shared {
         let _ = shared.sync_key_id_or_reset(&config.key_id)?;
+        // Publish our signed device intro (carrying all known revocations) under the new key
+        // BEFORE any subsequent sync cycle seals and uploads `keys/{peer}`.
+        shared.upload_device_intro(ctx.server.as_ref(), &key)?;
     }
     Ok(key.recovery_secret())
 }

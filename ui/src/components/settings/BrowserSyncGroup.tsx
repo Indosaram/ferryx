@@ -13,13 +13,18 @@ import {
   getSyncedDeviceTabs,
   onBrowserSyncChanged,
   recoverBrowserSync,
-  removeBrowserSyncDevice,
   resetBrowserSyncKey,
   syncBrowserNow,
+  type BrowserSyncDevice,
   type BrowserSyncMeta,
   type BrowserSyncStatus,
   type SyncedDeviceTabs,
 } from "../../lib/browserSync";
+import {
+  getRemoveMachineConfirmText,
+  REMOVE_MACHINE_CONFIRM_TEXT,
+  removeSyncedMachine,
+} from "../../lib/vault";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -53,9 +58,24 @@ export function BrowserSyncGroup() {
   const [secretInput, setSecretInput] = useState("");
   const [shownSecret, setShownSecret] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<Confirming>(null);
+  const [pendingRemoveDevice, setPendingRemoveDevice] = useState<BrowserSyncDevice | null>(null);
+  const [removeConfirmText, setRemoveConfirmText] = useState(REMOVE_MACHINE_CONFIRM_TEXT);
+  const [removalNotice, setRemovalNotice] = useState<string | null>(null);
   const [deleteServerData, setDeleteServerData] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void getRemoveMachineConfirmText()
+      .then((text) => {
+        if (active && text.trim()) setRemoveConfirmText(text);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -121,6 +141,16 @@ export function BrowserSyncGroup() {
     <SettingsGroup title="Sync" description={description}>
       {error ? (
         <AlertText data-testid="sync-error" className="mb-3">{error}</AlertText>
+      ) : null}
+
+      {removalNotice ? (
+        <div
+          role="status"
+          data-testid="sync-removal-notice"
+          className="mb-3 rounded-md border border-border bg-panel p-3 text-[13px] text-foreground"
+        >
+          <p>{removalNotice}</p>
+        </div>
       ) : null}
 
       {shownSecret ? (
@@ -274,12 +304,65 @@ export function BrowserSyncGroup() {
                             aria-label={`Remove ${device.name}`}
                             data-testid="sync-device-remove"
                             disabled={busy}
-                            onClick={() => run(() => removeBrowserSyncDevice(device.deviceId))}
+                            onClick={() => {
+                              setError(null);
+                              setRemovalNotice(null);
+                              setPendingRemoveDevice(device);
+                            }}
                           >
                             <Trash2 className="size-3.5" />
                           </Button>
                         )}
                       </div>
+                      {pendingRemoveDevice?.deviceId === device.deviceId ? (
+                        <div
+                          data-testid="sync-device-remove-confirm-panel"
+                          className="mt-2 space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-2.5 text-[12px]"
+                        >
+                          <p
+                            data-testid="sync-device-remove-confirm-text"
+                            className="leading-relaxed text-foreground"
+                          >
+                            {removeConfirmText}
+                          </p>
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              data-testid="sync-device-remove-cancel"
+                              disabled={busy}
+                              onClick={() => setPendingRemoveDevice(null)}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              data-testid="sync-device-remove-confirm"
+                              disabled={busy}
+                              onClick={() =>
+                                run(async () => {
+                                  const outcome = await removeSyncedMachine(device.deviceId);
+                                  setPendingRemoveDevice(null);
+                                  if (outcome.rotationPending) {
+                                    setRemovalNotice(
+                                      `Removed ${device.name} locally from browser sync and vault. Sync key rotation is still pending and will finish automatically when the account service is reachable; your recovery secret will change once rotation finishes.`,
+                                    );
+                                  } else if (outcome.recoverySecretChanged) {
+                                    setRemovalNotice(
+                                      `Removed ${device.name} from browser sync and vault. Your account sync key rotated and your recovery secret changed — view and save the new recovery secret below.`,
+                                    );
+                                  } else {
+                                    setRemovalNotice(`Removed ${device.name} from browser sync and vault.`);
+                                  }
+                                })
+                              }
+                            >
+                              Confirm remove
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
                       {tabs
                         ? tabs.spaces.flatMap((space) =>
                             space.tabs.map((tab, index) => (

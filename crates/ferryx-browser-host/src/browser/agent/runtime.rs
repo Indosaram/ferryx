@@ -17,8 +17,7 @@ use tokio::sync::Notify;
 use std::collections::HashMap;
 
 use super::authority::{
-    AuthorityState, ControllerSummary, PendingApproval, PersistedRegistry, SpentCapability,
-    TabFacts, TabLeaseSummary,
+    AuthorityState, ControllerSummary, PersistedRegistry, SpentCapability, TabFacts,
 };
 use super::catalog::{GrantScope, Platform, ToolId};
 use super::host::BrowserAgentHost;
@@ -28,8 +27,8 @@ use super::policy::{
     Target,
 };
 use super::protocol::{
-    ApprovalId, ApprovalKind, ApprovalResolution, AuthorityError, ControllerDirectory,
-    ControllerId, ControllerStanding, Principal, SessionEpoch, PAIRING_APPROVAL_TTL,
+    ApprovalId, ApprovalResolution, AuthorityError, ControllerDirectory, ControllerId,
+    ControllerStanding, Principal, SessionEpoch, PAIRING_APPROVAL_TTL,
 };
 use crate::browser::download::DownloadRecord;
 use crate::browser::{BrowserError, BrowserSessionSummary};
@@ -136,25 +135,7 @@ fn initial_settings() -> AgentSettings {
 }
 
 pub async fn ensure_loaded() -> Result<(), IpcError> {
-    if SERVICE.lock().loaded {
-        return Ok(());
-    }
-    let file = ferryx_foundation::blocking::run_blocking(|| {
-        let Some(path) = store_path() else {
-            return Ok(PersistedFile::default());
-        };
-        load_registry_file(&path)
-    })
-    .await?;
-    let mut service = SERVICE.lock();
-    if !service.loaded {
-        service.state = AuthorityState::from_persisted(file.registry);
-        if store_path().is_some() {
-            service.settings = file.settings;
-        }
-        service.loaded = true;
-    }
-    Ok(())
+    ensure_loaded_at(store_path()).await
 }
 
 /// Reads the registry file. A file that does not parse is kept aside as
@@ -192,24 +173,10 @@ pub fn load_registry_file(path: &Path) -> Result<PersistedFile, IpcError> {
     }
 }
 
-/// Writes the registry (digests only, never secrets) with an atomic replace, owner-only.
+/// Writes the registry (digests only, never secrets) with an atomic replace, owner-only,
+/// holding `<data>/browser/agent-authority.lock` so desktop and daemon never clobber each other.
 pub async fn persist() -> Result<(), IpcError> {
-    let (seq, file) = {
-        let mut service = SERVICE.lock();
-        service.next_persist_seq += 1;
-        let file = PersistedFile {
-            settings: service.settings.clone(),
-            registry: service.state.to_persisted(),
-        };
-        (service.next_persist_seq, file)
-    };
-    ferryx_foundation::blocking::run_blocking(move || {
-        let Some(path) = store_path() else {
-            return Ok(());
-        };
-        write_registry_file(&path, seq, &PERSIST_WRITTEN, &file)
-    })
-    .await
+    persist_at(store_path()).await
 }
 
 /// Writes snapshot `seq` unless a newer one is already on disk. `written` is held across the
@@ -312,14 +279,14 @@ pub fn frame_origin_granted(url: &str, scope: GrantScope) -> bool {
     SERVICE.lock().state.has_grant(&controller, url, scope)
 }
 
-/// Rechecks, just before an act's side effect, that the controller it was admitted for is
-/// still paired in the same session and still holds the same tab lease. Desktop and
-/// token-only callers run without a fence and pass.
 tokio::task_local! {
     /// Maps an engine-internal tab id back to the registry `browser_id` holding its tab lease.
     pub static ENGINE_TAB_LEASE_ALIAS: (String, String);
 }
 
+/// Rechecks, just before an act's side effect, that the controller it was admitted for is
+/// still paired in the same session and still holds the same tab lease. Desktop and
+/// token-only callers run without a fence and pass.
 pub fn recheck_act(browser_id: &str) -> Result<(), BrowserError> {
     let Ok(fence) = ACT_FENCE.try_with(|fence| *fence) else {
         return Ok(());
@@ -967,8 +934,9 @@ pub fn notify_approvals(host: &dyn BrowserAgentHost) {
 
 /// What the app chrome was last told about the tabs controllers act on, and the lease expiry a
 /// wake-up is already scheduled for.
+#[doc(hidden)]
 #[derive(Debug, Default)]
-struct LeaseWatch {
+pub struct LeaseWatch {
     announced: Vec<(String, ControllerId)>,
     wake: Option<Instant>,
 }
@@ -976,7 +944,7 @@ struct LeaseWatch {
 impl LeaseWatch {
     /// Takes the leased tabs as they are now. Answers whether they differ from the last
     /// announcement, and the expiry to wake at when no wake-up at or before it is scheduled.
-    fn observe(
+    pub fn observe(
         &mut self,
         leased: Vec<(String, ControllerId)>,
         next_expiry: Option<Instant>,
@@ -990,7 +958,7 @@ impl LeaseWatch {
         (changed, wake)
     }
 
-    fn woke(&mut self, at: Instant) {
+    pub fn woke(&mut self, at: Instant) {
         if self.wake == Some(at) {
             self.wake = None;
         }
@@ -1080,12 +1048,24 @@ static PRESENT: LazyLock<parking_lot::Mutex<HashMap<ControllerId, usize>>> =
 
 /// Marks each controller that holds a presence connection now as live. Takes the presence lock
 /// on its own; nothing holds it while taking the service lock, so it may nest inside that one.
-fn with_presence(mut controllers: Vec<ControllerSummary>) -> Vec<ControllerSummary> {
+pub fn with_presence(mut controllers: Vec<ControllerSummary>) -> Vec<ControllerSummary> {
     let present = PRESENT.lock();
     for controller in &mut controllers {
         controller.live = present.contains_key(&controller.id);
     }
     controllers
+}
+
+/// Registers one live process of the authenticated controller using the default store path.
+pub async fn attend_default(auth: &ControllerAuth) -> Result<ControllerId, IpcError> {
+    ensure_loaded().await?;
+    let Principal::LocalController { id, .. } =
+        SERVICE.lock().state.authenticate(&auth.id, &auth.secret)?
+    else {
+        return Err(AuthorityError::PairingRequired.into());
+    };
+    *PRESENT.lock().entry(id).or_insert(0) += 1;
+    Ok(id)
 }
 
 /// Registers one live process of the authenticated controller.
@@ -1384,7 +1364,8 @@ pub async fn request_and_await_remote_approval(
 /// Admission of a request that carries only the transport token: `Some` decides it outright,
 /// `None` sends it through the policy as [`Caller::TransportOnly`] (which refuses browser tools
 /// with `BROWSER_CONTROLLER_PAIRING_REQUIRED`).
-fn token_only_admission(
+#[doc(hidden)]
+pub fn token_only_admission(
     settings: &AgentSettings,
     request: &BrowserCliRequest,
 ) -> Option<Admission> {
@@ -1457,7 +1438,12 @@ pub fn settle_spent_capability(spent: Option<SpentCapability>, response: &Browse
     }
 }
 
-fn settle_spent(state: &mut AuthorityState, spent: SpentCapability, response: &BrowserCliResponse) {
+#[doc(hidden)]
+pub fn settle_spent(
+    state: &mut AuthorityState,
+    spent: SpentCapability,
+    response: &BrowserCliResponse,
+) {
     let BrowserCliResponse::Error { code, details, .. } = response else {
         return;
     };
@@ -1482,7 +1468,8 @@ fn download_visible(
 }
 
 /// A controller cancels only a download it may see; an unknown id is refused the same way.
-fn may_cancel_download(
+#[doc(hidden)]
+pub fn may_cancel_download(
     state: &AuthorityState,
     controller: &ControllerId,
     record: Option<&DownloadRecord>,
@@ -1508,7 +1495,8 @@ fn visible_sessions(
         .collect()
 }
 
-fn visible_identified(
+#[doc(hidden)]
+pub fn visible_identified(
     state: &AuthorityState,
     controller: &ControllerId,
     browser: Option<BrowserSessionSummary>,
@@ -1516,7 +1504,8 @@ fn visible_identified(
     browser.filter(|session| state.may_list(controller, &session.browser_id, &session.url))
 }
 
-fn visible_downloads(
+#[doc(hidden)]
+pub fn visible_downloads(
     state: &AuthorityState,
     controller: &ControllerId,
     downloads: Vec<DownloadRecord>,
@@ -1625,7 +1614,8 @@ fn notify_when_expired(host: Arc<dyn BrowserAgentHost>) {
     }));
 }
 
-async fn after_approval_lifetime(notify: impl FnOnce()) {
+#[doc(hidden)]
+pub async fn after_approval_lifetime(notify: impl FnOnce()) {
     // `expire` closes a request once its lifetime has fully passed, which waking here ensures.
     tokio::time::sleep(PAIRING_APPROVAL_TTL).await;
     notify();

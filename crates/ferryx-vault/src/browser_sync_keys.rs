@@ -15,7 +15,7 @@
 //! the same identity.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use keyferryx_core::identity::Identity;
 use keyferryx_core::store::Device;
 use serde::{Deserialize, Serialize};
@@ -180,7 +180,7 @@ pub fn unseal(
     let verifying = VerifyingKey::from_bytes(&signer.ed25519_pub)
         .map_err(|_| SealedKeyError::UntrustedSigner)?;
     verifying
-        .verify(
+        .verify_strict(
             &signed_message(
                 &sealed.signer_device_id,
                 &me,

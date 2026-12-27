@@ -1002,11 +1002,29 @@ fn share_key(
     key: &SyncKey,
     report: &mut SyncReport,
 ) {
-    let sealed = match ctx.broker.seal(&config.account_id, key) {
-        Ok(sealed) => sealed,
-        Err(error) => {
-            report.key_share_error = Some(error.to_string());
-            return;
+    let sealed = if let Some(shared) = &ctx.shared {
+        match shared.seal_sync_key_fenced(&config.account_id, key, ctx.server.as_ref()) {
+            Ok(Some(copies)) => copies,
+            Ok(None) => match ctx.broker.seal(&config.account_id, key) {
+                Ok(copies) => copies,
+                Err(error) => {
+                    report.key_share_error = Some(error.to_string());
+                    return;
+                }
+            },
+            Err(error) => {
+                // Fail closed: never fall back to an unfenced seal when the revocation fence fails.
+                report.key_share_error = Some(error.to_string());
+                return;
+            }
+        }
+    } else {
+        match ctx.broker.seal(&config.account_id, key) {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                report.key_share_error = Some(error.to_string());
+                return;
+            }
         }
     };
     let mut pending = Vec::new();

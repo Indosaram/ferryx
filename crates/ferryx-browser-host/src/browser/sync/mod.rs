@@ -208,6 +208,41 @@ pub trait SharedSyncBackend: Send + Sync {
     ) -> Result<(), SyncError> {
         Ok(())
     }
+
+    /// Pre-rotation / pre-seal revocation fence: pulls and applies peer device introductions
+    /// (including revocations) under `key`, failing closed on server or vault errors so unpulled
+    /// revocations are never lost before a key rotation or seal.
+    fn pull_and_apply_revocations(
+        &self,
+        _server: &dyn SyncServer,
+        _key: &crypto::SyncKey,
+    ) -> Result<(), SyncError> {
+        Ok(())
+    }
+
+    /// Seals `key` strictly to currently active, unrevoked vault devices after pulling and
+    /// applying all known revocations from `server` (even when `vault.accountSync` is disabled)
+    /// and honoring any local pending removals. Returns `Ok(None)` when no vault is initialized
+    /// on this host so callers may fall back to [`KeyBroker::seal`]; returns `Err(_)` fail-closed
+    /// if the revocation fence itself fails.
+    fn seal_sync_key_fenced(
+        &self,
+        _account_id: &str,
+        _key: &crypto::SyncKey,
+        _server: &dyn SyncServer,
+    ) -> Result<Option<Vec<ferryx_vault::browser_sync_keys::SealedSyncKey>>, SyncError> {
+        Ok(None)
+    }
+
+    /// Uploads this device's signed vault device introduction (carrying all known revocations)
+    /// under `key` BEFORE any sealed `keys/{peer}` copy is published under `key`.
+    fn upload_device_intro(
+        &self,
+        _server: &dyn SyncServer,
+        _key: &crypto::SyncKey,
+    ) -> Result<(), SyncError> {
+        Ok(())
+    }
 }
 
 /// Every dependency one sync operation needs. Tests build it from in-process fakes and a real

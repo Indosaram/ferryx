@@ -1145,3 +1145,111 @@ async fn agent_socket_and_non_control_machine_refused_with_403() {
 
     fixture.teardown().await;
 }
+
+#[tokio::test]
+async fn recoverable_broker_error_restores_pending_approval_with_fresh_nonce() {
+    let fixture = TargetFixture::start().await;
+    let approver = new_ephemeral_identity();
+    fixture.enroll_device(&approver, "approver-mac");
+    let item_id = fixture.add_test_item("Recoverable TTL Item");
+    let (offer, task) = fixture
+        .spawn_pending_vault_lease(&item_id, "agent-ttl")
+        .await;
+
+    // 1. Submit an approval with a TTL far exceeding the broker's maximum (recoverable `InvalidTtl`).
+    let bad_ttl_env = RemoteApprovalDecisionEnvelope::sign_approve(
+        &approver,
+        &offer,
+        false,
+        Some(i64::MAX / 2),
+        fixture.now(),
+    )
+    .expect("sign bad ttl");
+    let (status_bad, body_bad) = fixture.post_decision(offer.approval_id, &bad_ttl_env).await;
+    assert_eq!(status_bad, 400);
+    let err_bad: ErrorEnvelope = serde_json::from_slice(&body_bad).unwrap();
+    assert_eq!(err_bad.error.code, APPROVAL_INVALID_TTL);
+
+    // 2. The approval MUST STILL be pending with a fresh rotated nonce (not poisoned as ALREADY_DECIDED).
+    let refreshed = fixture.fetch_pending_offers().await;
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].approval_id, offer.approval_id);
+    assert_ne!(
+        refreshed[0].nonce_b64, offer.nonce_b64,
+        "nonce must rotate after recoverable refusal so previous envelope remains single-use"
+    );
+
+    // 3. Replaying the old invalid envelope is still rejected as NONCE_REPLAYED.
+    let (status_replay, body_replay) = fixture.post_decision(offer.approval_id, &bad_ttl_env).await;
+    assert_eq!(status_replay, 409);
+    let err_replay: ErrorEnvelope = serde_json::from_slice(&body_replay).unwrap();
+    assert_eq!(err_replay.error.code, APPROVAL_NONCE_REPLAYED);
+
+    // 4. Retrying with the fresh offer and valid TTL succeeds cleanly!
+    let good_env = RemoteApprovalDecisionEnvelope::sign_approve(
+        &approver,
+        &refreshed[0],
+        false,
+        Some(300),
+        fixture.now(),
+    )
+    .expect("sign good retry");
+    let (status_ok, _) = fixture.post_decision(offer.approval_id, &good_env).await;
+    assert_eq!(status_ok, 200);
+    let lease = task
+        .await
+        .expect("join")
+        .expect("lease granted after retry");
+    assert!(lease.get("lease_id").is_some());
+
+    fixture.teardown().await;
+}
+
+#[tokio::test]
+async fn decide_remote_offer_rejects_untrusted_caller_supplied_offer_when_not_cached() {
+    let fixture = TargetFixture::start().await;
+    let forged_id = Uuid::new_v4();
+    let forged_offer = RemoteApprovalOffer {
+        approval_id: forged_id,
+        kind: RemoteApprovalKind::Vault,
+        target_device_id: "spoofed-target".to_owned(),
+        target_machine_name: "Spoofed Machine".to_owned(),
+        target_host_id: Some("host-spoof".to_owned()),
+        agent_label: "spoof".to_owned(),
+        item_title: "Fake Prompt Title".to_owned(),
+        operation: "vault.http".to_owned(),
+        use_summary: "Spoofed summary".to_owned(),
+        request_digest_b64: BASE64.encode([1_u8; 32]),
+        nonce_b64: BASE64.encode([2_u8; 32]),
+        expires_at: fixture.now() + 60,
+        interpreter_requested: false,
+        requested_ttl: None,
+        origin: None,
+        reason: None,
+        program_path: None,
+        program_sha256: None,
+        argv: None,
+    };
+    let err = fixture
+        .state
+        .remote_approvals()
+        .decide_remote_offer(
+            &fixture.vault,
+            None,
+            DecideRemoteApprovalInput {
+                target_host_id: "host-spoof".to_owned(),
+                approval_id: forged_id,
+                approve: true,
+                interpreter_approved: false,
+                ttl_secs: Some(60),
+                offer: Some(forged_offer),
+            },
+        )
+        .await
+        .expect_err("untrusted caller-supplied offer must be rejected");
+    assert_eq!(err, RemoteApprovalError::NotFound);
+    // OS presence must NEVER have been prompted for a spoofed offer!
+    assert_eq!(fixture.target_presence.calls(), 0);
+
+    fixture.teardown().await;
+}

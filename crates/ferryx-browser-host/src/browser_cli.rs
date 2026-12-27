@@ -3,8 +3,7 @@
 
 use crate::browser::{
     BrowserAutomationRequest, BrowserAutomationSnapshot, BrowserConsoleEntry, BrowserCookieEntry,
-    BrowserDialogHandleRequest, BrowserDownloadRequest, BrowserError, BrowserSessionSummary,
-    BrowserWaitCondition, CreateBrowserRequest,
+    BrowserError, BrowserSessionSummary, BrowserWaitCondition,
 };
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
@@ -54,6 +53,23 @@ pub enum BrowserCliRequest {
     #[serde(rename_all = "camelCase")]
     LoginHandoffImport {
         payload: crate::browser::login_handoff::LoginHandoffPayload,
+    },
+    /// Daemon-internal: execute a `/api/v1/browser/agent` command that already passed Machine +
+    /// Control paired-host authentication, private-tab checks, and high-risk approval on the
+    /// attached desktop GUI process (`daemon_peer`-only).
+    #[serde(rename_all = "camelCase")]
+    DaemonAgentForward {
+        request: Box<BrowserCliRequest>,
+    },
+    /// Daemon-internal: show and await an interactive high-risk approval card on the attached
+    /// desktop GUI process for a `/api/v1/browser/agent` operation (`daemon_peer`-only).
+    #[serde(rename_all = "camelCase")]
+    DaemonAgentApproval {
+        #[serde(default)]
+        controller_id: Option<String>,
+        tool: String,
+        #[serde(default)]
+        file_path: Option<String>,
     },
     List,
     Snapshot {
@@ -1077,6 +1093,11 @@ pub enum BrowserCliResponse {
     LoginHandoffImported {
         summary: crate::browser::login_handoff::ImportedReloadSummary,
     },
+    /// Daemon-internal approval resolution from the attached desktop GUI process.
+    #[serde(rename_all = "camelCase")]
+    DaemonAgentApprovalResult {
+        resolution: crate::browser::agent::protocol::ApprovalResolution,
+    },
     Opened {
         browser: BrowserSessionSummary,
         adoption: crate::browser::adoption::BrowserAdoption,
@@ -1333,6 +1354,8 @@ pub fn is_daemon_internal(request: &BrowserCliRequest) -> bool {
             | BrowserCliRequest::VaultTabOrigin { .. }
             | BrowserCliRequest::LoginHandoffExport { .. }
             | BrowserCliRequest::LoginHandoffImport { .. }
+            | BrowserCliRequest::DaemonAgentForward { .. }
+            | BrowserCliRequest::DaemonAgentApproval { .. }
     )
 }
 

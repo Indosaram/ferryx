@@ -48,7 +48,7 @@ use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_paired_host_runtime::client as paired_host_client;
 use ferryx_paired_host_runtime::inventory::GrantScope;
 use ferryx_paired_host_runtime::service::PairedHostService;
-use ferryx_vault::broker_host::{VaultBrokerError, VaultBrokerSlot};
+use ferryx_vault::broker_host::VaultBrokerSlot;
 use ferryx_vault::owner_ipc::{OwnerError, OwnerResult};
 
 /// Gateway capability advertised to paired Machine + Control devices.
@@ -78,6 +78,10 @@ pub const REMOTE_APPROVAL_TTL_SECS: u64 = 120;
 const MAX_CLOCK_SKEW_SECS: u64 = 30;
 /// Maximum HTTP body size accepted on `/api/v1/vault/approvals/{approval_id}/decide`.
 pub const REMOTE_APPROVAL_BODY_MAX_BYTES: usize = 64 * 1024;
+/// Bounded timeout for fetching pending remote approval offers from one peer.
+const REMOTE_APPROVAL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded timeout for delivering a signed remote approval decision to one peer.
+const REMOTE_APPROVAL_DECIDE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum response size accepted when reading pending approvals from a paired host.
 const REMOTE_APPROVAL_LIST_MAX_BYTES: usize = 256 * 1024;
 /// Bounded in-memory audit ring size for remote approval decisions and refusals.
@@ -494,6 +498,9 @@ struct DecidedEntry {
 
 struct ServiceInner {
     pending: HashMap<Uuid, PendingEntry>,
+    /// Approval IDs currently inside an async broker resolution call (serializes concurrent
+    /// submissions without permanently marking `decided` on recoverable broker errors).
+    in_flight: HashSet<Uuid>,
     decided: HashMap<Uuid, DecidedEntry>,
     /// Consumed 32-byte nonces with the expiry timestamp after which expiry alone blocks replay.
     consumed_nonces: HashMap<[u8; 32], u64>,
@@ -505,13 +512,15 @@ struct ServiceInner {
     online_app_peers_override: Option<bool>,
     /// Offers received on this desktop machine from paired headless targets.
     cached_remote_offers: HashMap<Uuid, RemoteApprovalOffer>,
-    dismissed_remote_ids: HashSet<Uuid>,
+    /// Dismissed offer IDs mapped to dismissal timestamp (unix secs) for bounded pruning.
+    dismissed_remote_ids: HashMap<Uuid, u64>,
 }
 
 impl Default for ServiceInner {
     fn default() -> Self {
         Self {
             pending: HashMap::new(),
+            in_flight: HashSet::new(),
             decided: HashMap::new(),
             consumed_nonces: HashMap::new(),
             audit_log: VecDeque::new(),
@@ -521,7 +530,7 @@ impl Default for ServiceInner {
             approval_timeout: Duration::from_secs(REMOTE_APPROVAL_TTL_SECS),
             online_app_peers_override: None,
             cached_remote_offers: HashMap::new(),
-            dismissed_remote_ids: HashSet::new(),
+            dismissed_remote_ids: HashMap::new(),
         }
     }
 }
@@ -1164,6 +1173,8 @@ impl RemoteApprovalService {
                 } else {
                     Err((RemoteApprovalError::AlreadyDecided, None))
                 }
+            } else if inner.in_flight.contains(&envelope.approval_id) {
+                Err((RemoteApprovalError::AlreadyDecided, None))
             } else if inner.consumed_nonces.contains_key(&envelope_nonce) {
                 Err((RemoteApprovalError::NonceReplayed, None))
             } else if let Some(entry) = inner.pending.get(&envelope.approval_id) {
@@ -1301,10 +1312,14 @@ impl RemoteApprovalService {
             return Err(err);
         }
 
-        // 10. Atomically claim the pending entry (first valid decision wins!).
+        // 10. Atomically claim the pending entry as in-flight (first valid decision wins without
+        //     permanently poisoning `decided` if the broker rejects with a recoverable error such
+        //     as `InvalidTtl` or `InterpreterRefused`).
         let claimed = {
             let mut inner = self.inner.lock();
-            if inner.decided.contains_key(&envelope.approval_id) {
+            if inner.decided.contains_key(&envelope.approval_id)
+                || inner.in_flight.contains(&envelope.approval_id)
+            {
                 Err(RemoteApprovalError::AlreadyDecided)
             } else if inner.consumed_nonces.contains_key(&envelope_nonce) {
                 Err(RemoteApprovalError::NonceReplayed)
@@ -1314,15 +1329,7 @@ impl RemoteApprovalService {
                         inner
                             .consumed_nonces
                             .insert(envelope_nonce, entry.expires_at);
-                        inner.decided.insert(
-                            envelope.approval_id,
-                            DecidedEntry {
-                                winner_signer_device_id: envelope.signer_device_id.clone(),
-                                winner_nonce: envelope_nonce,
-                                decision: envelope.decision,
-                                decided_at: now,
-                            },
-                        );
+                        inner.in_flight.insert(envelope.approval_id);
                         Ok(entry)
                     }
                     None => Err(RemoteApprovalError::NotFound),
@@ -1345,10 +1352,38 @@ impl RemoteApprovalService {
             }
         };
 
+        let finish_decided = |this: &Self| {
+            let mut inner = this.inner.lock();
+            inner.in_flight.remove(&envelope.approval_id);
+            inner.decided.insert(
+                envelope.approval_id,
+                DecidedEntry {
+                    winner_signer_device_id: envelope.signer_device_id.clone(),
+                    winner_nonce: envelope_nonce,
+                    decision: envelope.decision,
+                    decided_at: now,
+                },
+            );
+        };
+        let restore_pending_with_fresh_nonce = |this: &Self, mut restored: PendingEntry| {
+            let current_now = this.now_secs();
+            let mut inner = this.inner.lock();
+            inner.in_flight.remove(&envelope.approval_id);
+            if current_now < restored.expires_at {
+                let fresh_nonce = random_nonce_32();
+                restored.nonce = fresh_nonce;
+                restored.offer.nonce_b64 = BASE64.encode(fresh_nonce);
+                inner.pending.insert(envelope.approval_id, restored);
+            }
+        };
+
         // 11. Resolve against the underlying broker or browser waiter.
-        let presence_method = match entry.kind {
+        let presence_method = match &entry.kind {
             PendingBackend::Vault { principal, item_id } => {
+                let principal = principal.clone();
+                let item_id = item_id.clone();
                 let Some(live_broker) = broker.clone() else {
+                    restore_pending_with_fresh_nonce(self, entry);
                     let err = RemoteApprovalError::BrokerUnavailable;
                     self.audit_refusal(
                         Some(envelope.approval_id),
@@ -1369,17 +1404,33 @@ impl RemoteApprovalService {
                         let approval_id = envelope.approval_id;
                         let broker_call = Arc::clone(&live_broker);
                         let runtime = tokio::runtime::Handle::current();
-                        let res = ferryx_foundation::task::spawn_blocking(move || {
+                        let join_res = ferryx_foundation::task::spawn_blocking(move || {
                             runtime.block_on(async move {
                                 broker_call
                                     .owner_decide_attested(approval_id, stored_digest, &att)
                                     .await
                             })
                         })
-                        .await
-                        .map_err(|_| RemoteApprovalError::BrokerUnavailable)?;
+                        .await;
+                        let res = match join_res {
+                            Ok(inner_res) => inner_res,
+                            Err(_) => {
+                                restore_pending_with_fresh_nonce(self, entry);
+                                return Err(RemoteApprovalError::BrokerUnavailable);
+                            }
+                        };
                         if let Err(broker_err) = res {
                             let mapped = map_broker_decide_error(&broker_err);
+                            if matches!(
+                                mapped,
+                                RemoteApprovalError::InvalidTtl
+                                    | RemoteApprovalError::InterpreterRefused
+                                    | RemoteApprovalError::BrokerUnavailable
+                            ) {
+                                restore_pending_with_fresh_nonce(self, entry);
+                            } else {
+                                finish_decided(self);
+                            }
                             self.audit_refusal(
                                 Some(envelope.approval_id),
                                 Some(RemoteApprovalKind::Vault),
@@ -1390,6 +1441,7 @@ impl RemoteApprovalService {
                             .await;
                             return Err(mapped);
                         }
+                        finish_decided(self);
                         self.audit_resolution(
                             Some(live_broker),
                             envelope.approval_id,
@@ -1410,19 +1462,32 @@ impl RemoteApprovalService {
                         let approval_id = envelope.approval_id;
                         let broker_call = Arc::clone(&live_broker);
                         let runtime = tokio::runtime::Handle::current();
-                        let res = ferryx_foundation::task::spawn_blocking(move || {
+                        let join_res = ferryx_foundation::task::spawn_blocking(move || {
                             runtime.block_on(async move {
                                 broker_call
                                     .owner_decide(approval_id, false, None, false)
                                     .await
                             })
                         })
-                        .await
-                        .map_err(|_| RemoteApprovalError::BrokerUnavailable)?;
+                        .await;
+                        let res = match join_res {
+                            Ok(inner_res) => inner_res,
+                            Err(_) => {
+                                restore_pending_with_fresh_nonce(self, entry);
+                                return Err(RemoteApprovalError::BrokerUnavailable);
+                            }
+                        };
                         match res {
-                            Ok(()) | Err(BrokerError::Rejected { timeout: false }) => {}
+                            Ok(()) | Err(BrokerError::Rejected { timeout: false }) => {
+                                finish_decided(self);
+                            }
                             Err(other) => {
                                 let mapped = map_broker_decide_error(&other);
+                                if matches!(mapped, RemoteApprovalError::BrokerUnavailable) {
+                                    restore_pending_with_fresh_nonce(self, entry);
+                                } else {
+                                    finish_decided(self);
+                                }
                                 self.audit_refusal(
                                     Some(envelope.approval_id),
                                     Some(RemoteApprovalKind::Vault),
@@ -1450,11 +1515,16 @@ impl RemoteApprovalService {
                     }
                 }
             }
-            PendingBackend::Browser {
-                tool,
-                principal,
-                reply,
-            } => {
+            PendingBackend::Browser { .. } => {
+                finish_decided(self);
+                let PendingBackend::Browser {
+                    tool,
+                    principal,
+                    reply,
+                } = entry.kind
+                else {
+                    unreachable!("matched PendingBackend::Browser above");
+                };
                 let (browser_decision, presence_method) = match envelope.decision {
                     RemoteApprovalDecisionKind::Approve => (
                         RemoteBrowserApprovalDecision::Approved,
@@ -1544,7 +1614,7 @@ impl RemoteApprovalService {
                 offer.target_host_id = Some(host_id.to_owned());
                 let should_emit = {
                     let mut inner = self.inner.lock();
-                    if inner.dismissed_remote_ids.contains(&offer.approval_id) {
+                    if inner.dismissed_remote_ids.contains_key(&offer.approval_id) {
                         false
                     } else {
                         inner
@@ -1569,7 +1639,9 @@ impl RemoteApprovalService {
                 {
                     let mut inner = self.inner.lock();
                     inner.cached_remote_offers.remove(&resolved.approval_id);
-                    inner.dismissed_remote_ids.insert(resolved.approval_id);
+                    inner
+                        .dismissed_remote_ids
+                        .insert(resolved.approval_id, self.now_secs());
                 }
                 if let Some(sink) = self.desktop_event_sink.read().clone() {
                     if let Ok(val) = serde_json::to_value(&resolved) {
@@ -1597,13 +1669,17 @@ impl RemoteApprovalService {
                         && h.online
                         && h.unavailable_reason.is_none()
                 }) {
-                    let reply = paired_host_client::host_secure_request(
+                    let reply = paired_host_client::host_secure_request_with(
                         service,
                         &host.host_id,
                         "GET",
                         "/api/v1/vault/approvals/pending",
                         None,
                         REMOTE_APPROVAL_LIST_MAX_BYTES,
+                        paired_host_client::RequestOptions {
+                            retry: true,
+                            timeout: REMOTE_APPROVAL_LIST_TIMEOUT,
+                        },
                     )
                     .await;
                     let Ok(resp) = reply else {
@@ -1630,13 +1706,13 @@ impl RemoteApprovalService {
                         .collect();
                     for (id, device_id) in vanished {
                         inner.cached_remote_offers.remove(&id);
-                        inner.dismissed_remote_ids.insert(id);
+                        inner.dismissed_remote_ids.insert(id, now);
                         stale_resolutions.push((id, device_id));
                     }
                     for mut offer in fetched {
                         if is_local_only_action(&offer.operation)
                             || now >= offer.expires_at
-                            || inner.dismissed_remote_ids.contains(&offer.approval_id)
+                            || inner.dismissed_remote_ids.contains_key(&offer.approval_id)
                         {
                             continue;
                         }
@@ -1684,17 +1760,25 @@ impl RemoteApprovalService {
         paired_hosts: Option<&PairedHostService>,
         input: DecideRemoteApprovalInput,
     ) -> Result<RemoteApprovalDecisionResponse, RemoteApprovalError> {
-        let offer = {
-            let cached = self
+        // Never trust a caller-supplied `input.offer` (prevents local OS presence prompt spoofing);
+        // always load the authenticated offer from `cached_remote_offers`, refreshing from paired
+        // hosts if absent.
+        let mut offer = self
+            .inner
+            .lock()
+            .cached_remote_offers
+            .get(&input.approval_id)
+            .cloned();
+        if offer.is_none() && paired_hosts.is_some() {
+            let _ = self.list_remote_offers_from_peers(paired_hosts).await;
+            offer = self
                 .inner
                 .lock()
                 .cached_remote_offers
                 .get(&input.approval_id)
                 .cloned();
-            cached
-                .or(input.offer)
-                .ok_or(RemoteApprovalError::NotFound)?
-        };
+        }
+        let offer = offer.ok_or(RemoteApprovalError::NotFound)?;
         if offer.approval_id != input.approval_id {
             return Err(RemoteApprovalError::InvalidRequest(
                 "offer approvalId does not match input approvalId".to_owned(),
@@ -1760,13 +1844,17 @@ impl RemoteApprovalService {
         let body = serde_json::to_vec(&envelope)
             .map_err(|error| RemoteApprovalError::InvalidRequest(error.to_string()))?;
         let path = format!("/api/v1/vault/approvals/{}/decide", offer.approval_id);
-        let response = paired_host_client::host_secure_request(
+        let response = paired_host_client::host_secure_request_with(
             service,
             target_host_id,
             "POST",
             &path,
             Some(&body),
             REMOTE_APPROVAL_BODY_MAX_BYTES,
+            paired_host_client::RequestOptions {
+                retry: false,
+                timeout: REMOTE_APPROVAL_DECIDE_TIMEOUT,
+            },
         )
         .await
         .map_err(|err| RemoteApprovalError::Transport(err.code))?;
@@ -1797,10 +1885,11 @@ impl RemoteApprovalService {
     }
 
     fn dismiss_cached_offer(&self, approval_id: Uuid, target_device_id: &str) {
+        let now = self.now_secs();
         {
             let mut inner = self.inner.lock();
             inner.cached_remote_offers.remove(&approval_id);
-            inner.dismissed_remote_ids.insert(approval_id);
+            inner.dismissed_remote_ids.insert(approval_id, now);
         }
         if let Some(sink) = self.desktop_event_sink.read().clone() {
             if let Ok(val) = serde_json::to_value(RemoteApprovalResolvedEvent {
@@ -2267,6 +2356,11 @@ fn prune_old_nonces(inner: &mut ServiceInner, now: u64) {
     }
     if inner.decided.len() > 2048 {
         inner.decided.retain(|_, entry| entry.decided_at >= cutoff);
+    }
+    if inner.dismissed_remote_ids.len() > 2048 {
+        inner
+            .dismissed_remote_ids
+            .retain(|_, dismissed_at| *dismissed_at >= cutoff);
     }
 }
 

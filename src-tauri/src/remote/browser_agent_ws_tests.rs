@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use super::*;
 use crate::browser::adoption::BrowserAdoption;
 use crate::browser::agent::host::{BrowserAgentHost, HostFuture, ResolvedTab};
-use crate::browser::agent::BROWSER_UNKNOWN_CAPABILITY;
+use crate::browser::agent::{BROWSER_FORBIDDEN, BROWSER_UNKNOWN_CAPABILITY};
 use crate::browser::manager::BrowserManager;
 use crate::browser::model::{
     BrowserEngine, BrowserProfileId, BrowserSessionSummary, CreateBrowserRequest,
@@ -146,6 +146,7 @@ impl TestGateway {
 struct FakeHeadlessAgentHost {
     headless: bool,
     tabs: Mutex<HashMap<String, BrowserSessionSummary>>,
+    calls: Mutex<Vec<BrowserCliRequest>>,
     next_id: AtomicUsize,
     executions: Arc<AtomicUsize>,
 }
@@ -155,9 +156,32 @@ impl FakeHeadlessAgentHost {
         Arc::new(Self {
             headless,
             tabs: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Vec::new()),
             next_id: AtomicUsize::new(1),
             executions: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn add_tab(&self, browser_id: &str, url: &str, private: bool, visible: bool) {
+        self.tabs.lock().insert(
+            browser_id.to_string(),
+            BrowserSessionSummary {
+                browser_id: browser_id.to_string(),
+                webview_label: browser_id.to_string(),
+                workspace_id: None,
+                profile_id: if private {
+                    BrowserProfileId::Private
+                } else {
+                    BrowserProfileId::Default
+                },
+                url: url.to_string(),
+                title: Some(format!("Tab {browser_id}")),
+                visible,
+                engine: BrowserEngine::Chromium,
+                zoom_factor: 1.0,
+                suspended: false,
+            },
+        );
     }
 
     fn execution_count(&self) -> usize {
@@ -181,7 +205,9 @@ impl BrowserAgentHost for FakeHeadlessAgentHost {
     }
 
     fn list_tabs(&self) -> Vec<BrowserSessionSummary> {
-        self.tabs.lock().values().cloned().collect()
+        let mut tabs: Vec<_> = self.tabs.lock().values().cloned().collect();
+        tabs.sort_by(|a, b| a.browser_id.cmp(&b.browser_id));
+        tabs
     }
 
     fn data_dir(&self) -> Option<PathBuf> {
@@ -195,6 +221,7 @@ impl BrowserAgentHost for FakeHeadlessAgentHost {
     fn run_tool<'a>(&'a self, request: BrowserCliRequest) -> HostFuture<'a, BrowserCliResponse> {
         Box::pin(async move {
             self.executions.fetch_add(1, Ordering::SeqCst);
+            self.calls.lock().push(request.clone());
             match request {
                 BrowserCliRequest::Open { url, .. } => {
                     let id = format!("headless-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
@@ -230,6 +257,11 @@ impl BrowserAgentHost for FakeHeadlessAgentHost {
                         }
                     }
                 }
+                BrowserCliRequest::TabClose { .. } => BrowserCliResponse::Closed,
+                BrowserCliRequest::TabSwitch { .. } => BrowserCliResponse::Navigated,
+                BrowserCliRequest::Identify => BrowserCliResponse::Identified {
+                    browser: self.list_tabs().into_iter().find(|tab| tab.visible),
+                },
                 BrowserCliRequest::List | BrowserCliRequest::TabList => BrowserCliResponse::List {
                     sessions: self.list_tabs(),
                 },
@@ -1161,4 +1193,117 @@ async fn fallback_to_legacy_host_subset_when_target_lacks_browser_agent_v1() {
         }
         other => panic!("expected BROWSER_UNSUPPORTED_ON_HOST, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn remote_agent_ws_prevents_private_tab_index_confusion_and_identify_leak() {
+    let host = FakeHeadlessAgentHost::new(false);
+    // Put a private tab at index 0 (visible) and a normal tab at index 1 in the host's list.
+    host.add_tab("tab-0-priv", "https://secret.example/login", true, true);
+    host.add_tab("tab-1-pub", "https://public.example/home", false, false);
+
+    let gw = TestGateway::start(|state, _| {
+        state.set_browser_agent_host(host.clone());
+    })
+    .await;
+
+    let token = gw.issue_token(DevicePermission::Control, DeviceAccessScope::Machine);
+    let ticket = gw.mint_ticket(&token, BROWSER_AGENT_SOCKET_TARGET).await;
+    let (mut ws, resp) = tokio_tungstenite::connect_async(format!(
+        "ws://{}{BROWSER_AGENT_SOCKET_TARGET}?ticket={ticket}",
+        gw.addr
+    ))
+    .await
+    .expect("machine control upgrade");
+    assert_eq!(
+        resp.status().as_u16(),
+        StatusCode::SWITCHING_PROTOCOLS.as_u16()
+    );
+
+    // 1. `TabClose { browser_id: None, index: Some(1) }` MUST rewrite to `tab-1-pub` (first
+    //    non-private tab), NEVER targeting `tab-0-priv` at raw index 0!
+    let close_idx_1 = exchange_browser_agent_ws(
+        &mut ws,
+        &BrowserAgentWsRequest::browser(
+            "priv-idx-close-1",
+            None,
+            BrowserCliRequest::TabClose {
+                browser_id: None,
+                index: Some(1),
+            },
+        ),
+    )
+    .await
+    .expect("close index 1 response");
+    assert!(matches!(
+        close_idx_1.browser,
+        Some(BrowserCliResponse::Closed)
+    ));
+    let recorded = host.calls.lock().clone();
+    assert!(
+        matches!(
+            recorded.last(),
+            Some(BrowserCliRequest::TabClose {
+                browser_id: Some(id),
+                index: None,
+            }) if id == "tab-1-pub"
+        ),
+        "index=1 must rewrite to non-private tab-1-pub, got {:?}",
+        recorded.last()
+    );
+
+    // 2. `TabSwitch { browser_id: None, index: Some(2) }` is out of range (only 1 non-private tab).
+    let switch_oor = exchange_browser_agent_ws(
+        &mut ws,
+        &BrowserAgentWsRequest::browser(
+            "priv-idx-switch-2",
+            None,
+            BrowserCliRequest::TabSwitch {
+                browser_id: None,
+                index: Some(2),
+            },
+        ),
+    )
+    .await
+    .expect("switch out-of-range response");
+    assert!(matches!(
+        switch_oor.browser,
+        Some(BrowserCliResponse::Error { ref code, .. }) if code == "BROWSER_TAB_OUT_OF_RANGE"
+    ));
+
+    // 3. `TabClose { browser_id: None, index: None }` when active tab is private MUST refuse with
+    //    BROWSER_FORBIDDEN (never closing the private tab).
+    let close_unspec = exchange_browser_agent_ws(
+        &mut ws,
+        &BrowserAgentWsRequest::browser(
+            "priv-unspec-close",
+            None,
+            BrowserCliRequest::TabClose {
+                browser_id: None,
+                index: None,
+            },
+        ),
+    )
+    .await
+    .expect("close unspecified response");
+    assert!(matches!(
+        close_unspec.browser,
+        Some(BrowserCliResponse::Error { ref code, .. }) if code == BROWSER_FORBIDDEN
+    ));
+
+    // 4. `Identify` MUST scrub any private tab returned by the host to `browser: None`.
+    let identify = exchange_browser_agent_ws(
+        &mut ws,
+        &BrowserAgentWsRequest::browser("priv-identify", None, BrowserCliRequest::Identify),
+    )
+    .await
+    .expect("identify response");
+    assert!(
+        matches!(
+            identify.browser,
+            Some(BrowserCliResponse::Identified { browser: None })
+        ),
+        "Identify must never return a private tab, got {:?}",
+        identify.browser
+    );
 }

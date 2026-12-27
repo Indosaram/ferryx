@@ -1033,8 +1033,20 @@ export class IsolatedCluster {
       FERRYX_ACCOUNT_ORIGIN: this.accountOrigin,
       FERRYX_RELAY_URL: this.accountOrigin,
       KEYFERRYX_SOCKET: path.join(layout.runtimeDir, 'vault-agent.sock'),
-      ...(process.platform === 'linux' ? { KEYFERRYX_ALLOW_FILE_IDENTITY: '1' } : {}),
-      ...(!this.skipEngine && this.binaries.engineDir ? { FERRYX_CEF_ENGINE_DIR: this.binaries.engineDir } : {}),
+      // Keep each simulated QA machine's vault identity strictly isolated inside its own private
+      // `FERRYX_VAULT_HOME` file store so multiple QA daemons under one CI UID never fight over
+      // Linux Secret Service or macOS `securityd` Keychain ACLs.
+      ...(process.platform === 'linux' || process.platform === 'darwin'
+        ? { KEYFERRYX_ALLOW_FILE_IDENTITY: '1' }
+        : {}),
+      ...(!this.skipEngine && this.binaries.engineDir
+        ? {
+            FERRYX_CEF_ENGINE_DIR: this.binaries.engineDir,
+            // Resolve isolated `.test` fixture domains (`site-a.test`, `site-b.test`, `bound.test`)
+            // to loopback inside Chromium so IS-6 exercises real end-to-end single-site login handoff.
+            FERRYX_ENGINE_EXTRA_ARGS: '--host-resolver-rules="MAP *.test 127.0.0.1"',
+          }
+        : {}),
       ...extraEnv,
     };
 

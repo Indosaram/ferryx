@@ -11,37 +11,41 @@
 //! gateway's own connection, which authorizes each framed command for its paired device
 //! (moving it to a separate gateway token is plan T3).
 
-use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+use super::authority::{AuthorityState, ControllerSummary, PendingApproval, TabLeaseSummary};
 #[cfg(test)]
-use super::authority::PersistedRegistry;
-use super::authority::{
-    AuthorityState, ControllerSummary, PendingApproval, SpentCapability, TabFacts, TabLeaseSummary,
-};
-use super::catalog::{GrantScope, Platform, ToolId};
-use super::limits::AutomationLimit;
-use super::policy::{
-    authorize, classify_cli, Caller, Classification, Obligation, PolicyContext, Target,
-};
+use super::authority::{PersistedRegistry, TabFacts};
+#[cfg(test)]
+use super::catalog::Platform;
+use super::catalog::{GrantScope, ToolId};
+#[cfg(test)]
+use super::policy::{authorize, classify_cli, Caller, PolicyContext, Target};
+#[cfg(test)]
+use super::protocol::PAIRING_APPROVAL_TTL;
 use super::protocol::{
     ApprovalId, ApprovalResolution, AuthorityError, ControllerDirectory, ControllerId,
-    ControllerStanding, Principal, PAIRING_APPROVAL_TTL,
+    ControllerStanding, Principal,
 };
 pub use super::runtime::{
-    acquire_authority, act_fence, approval_reshow_left, authority_lock_path, authority_store_path,
-    check_fence, ensure_loaded, frame_origin_granted, has_active_tab_lease,
+    acquire_authority, act_fence, admit_cli, approval_reshow_left, authority_lock_path,
+    authority_store_path, await_resolution, check_fence, controller_summary, ensure_loaded,
+    filter_response, frame_origin_granted, has_active_tab_lease,
     inspect_local_controller_for_forward, next_tab_lease_expiry_for, note_approval_answered,
     origin_has_eval_grant, persist, production_data_dir, reacquire_authority, recheck_act,
     recheck_read_grant, release_authority_for_handover, release_authority_sync,
     request_and_await_remote_approval, request_requires_remote_approval, set_lease_change_observer,
-    set_upload_cleanup_hook, tool_requires_remote_approval, with_state, ActFence, AgentSettings,
-    AuthorityFileLock, LocalForwardedController, ACT_FENCE, ADMITTED_CONTROLLER,
-    APPROVAL_RESHOW_GRACE, AUTHORITY_HANDOVER_TIMEOUT, ENGINE_TAB_LEASE_ALIAS, RESOLVED, SERVICE,
+    set_upload_cleanup_hook, settle_spent_capability, tool_requires_remote_approval, with_presence,
+    with_resolved_tab, with_state, ActFence, Admission, Admitted, AgentSettings, AuthorityFileLock,
+    LocalForwardedController, ACT_FENCE, ADMITTED_CONTROLLER, APPROVAL_RESHOW_GRACE,
+    AUTHORITY_HANDOVER_TIMEOUT, ENGINE_TAB_LEASE_ALIAS, RESOLVED, SERVICE,
 };
 #[cfg(all(
     any(test, feature = "test-support"),
@@ -51,9 +55,15 @@ pub use super::runtime::{
     admitted_act_fence_for_test, with_settings_for_test, with_state_for_test,
 };
 #[cfg(test)]
-use super::runtime::{load_registry_file, write_registry_file, PersistedFile};
+use super::runtime::{
+    after_approval_lifetime, load_registry_file, may_cancel_download, settle_spent,
+    token_only_admission, visible_downloads, visible_identified, write_registry_file, LeaseWatch,
+    PersistedFile,
+};
+#[cfg(test)]
 use crate::browser::download::DownloadRecord;
 use crate::browser::{BrowserError, BrowserManager, BrowserSessionSummary};
+use ferryx_browser_host::browser::agent::host::{BrowserAgentHost, HostFuture, ResolvedTab};
 use ferryx_browser_host::browser_cli::{BrowserCliRequest, BrowserCliResponse, ControllerAuth};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
@@ -103,342 +113,71 @@ pub fn notify_approvals<R: tauri::Runtime>(app: &AppHandle<R>) {
     notify_desktop_approvals(app, &pending);
 }
 
-/// What the app chrome was last told about the tabs controllers act on, and the lease expiry a
-/// wake-up is already scheduled for.
-#[derive(Debug, Default)]
-struct LeaseWatch {
-    announced: Vec<(String, ControllerId)>,
-    wake: Option<Instant>,
+/// Minimal [`BrowserAgentHost`] adapter for desktop app-chrome hooks that only have an
+/// `AppHandle` (delegates all presence, lease-watch, approval, and persistence state to the
+/// single shared [`super::runtime`] authority so there is never split-brain state).
+struct AppEventHost<R: tauri::Runtime> {
+    app: AppHandle<R>,
 }
 
-impl LeaseWatch {
-    /// Takes the leased tabs as they are now. Answers whether they differ from the last
-    /// announcement, and the expiry to wake at when no wake-up at or before it is scheduled.
-    fn observe(
-        &mut self,
-        leased: Vec<(String, ControllerId)>,
-        next_expiry: Option<Instant>,
-    ) -> (bool, Option<Instant>) {
-        let changed = leased != self.announced;
-        self.announced = leased;
-        let wake = next_expiry.filter(|next| self.wake.is_none_or(|current| *next < current));
-        if wake.is_some() {
-            self.wake = wake;
-        }
-        (changed, wake)
-    }
-
-    fn woke(&mut self, at: Instant) {
-        if self.wake == Some(at) {
-            self.wake = None;
-        }
+impl<R: tauri::Runtime> AppEventHost<R> {
+    fn boxed(app: &AppHandle<R>) -> Arc<dyn BrowserAgentHost> {
+        Arc::new(Self { app: app.clone() })
     }
 }
 
-static LEASE_WATCH: LazyLock<parking_lot::Mutex<LeaseWatch>> =
-    LazyLock::new(|| parking_lot::Mutex::new(LeaseWatch::default()));
+impl<R: tauri::Runtime> BrowserAgentHost for AppEventHost<R> {
+    fn emit_event(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.app.emit(event, payload);
+    }
 
-/// Tells the app chrome when the tabs controllers act on change: after a request that may take,
-/// renew or release a lease, and when a lease lapses on its own. A tab is shown as controlled
-/// only while a lease is live, so a controller that went away stops showing within
-/// [`super::authority::TAB_LEASE_TTL`] (F3 r2, todo 68).
+    fn on_approvals_changed(&self, pending: &[PendingApproval]) {
+        notify_desktop_approvals(&self.app, pending);
+    }
+
+    fn resolve_tab(&self, _browser_id: &str) -> Option<ResolvedTab> {
+        None
+    }
+
+    fn list_tabs(&self) -> Vec<BrowserSessionSummary> {
+        Vec::new()
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        production_data_dir()
+    }
+
+    fn run_tool<'a>(&'a self, _request: BrowserCliRequest) -> HostFuture<'a, BrowserCliResponse> {
+        Box::pin(async {
+            BrowserCliResponse::Error {
+                code: "UNSUPPORTED".into(),
+                details: None,
+                message: "app event host does not dispatch browser tools".into(),
+            }
+        })
+    }
+}
+
+/// Tells the app chrome when the tabs controllers act on change, delegating to the unified
+/// [`super::runtime::announce_lease_changes`] watcher.
 pub fn announce_lease_changes<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let now = Instant::now();
-    let (leased, next) = {
-        let service = SERVICE.lock();
-        let leased = service
-            .state
-            .active_leases(now)
-            .into_iter()
-            .map(|lease| (lease.browser_id, lease.controller_id))
-            .collect();
-        (leased, service.state.next_lease_expiry(now))
-    };
-    let (changed, wake) = LEASE_WATCH.lock().observe(leased, next);
-    if changed {
-        notify_approvals(app);
-    }
-    if let Some(at) = wake {
-        let app = app.clone();
-        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
-            LEASE_WATCH.lock().woke(at);
-            announce_lease_changes(&app);
-        }));
-    }
+    super::runtime::announce_lease_changes(AppEventHost::boxed(app));
 }
 
-/// Open presence connections per controller: `ferryx browser mcp`, `pipe` and `repl` hold one for
-/// as long as they run, so the app learns when a controller's process is gone.
-static PRESENT: LazyLock<parking_lot::Mutex<HashMap<ControllerId, usize>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
-
-/// Marks each controller that holds a presence connection now as live. Takes the presence lock
-/// on its own; nothing holds it while taking the service lock, so it may nest inside that one.
-fn with_presence(mut controllers: Vec<ControllerSummary>) -> Vec<ControllerSummary> {
-    let present = PRESENT.lock();
-    for controller in &mut controllers {
-        controller.live = present.contains_key(&controller.id);
-    }
-    controllers
-}
-
-/// Registers one live process of the authenticated controller.
+/// Registers one live process of the authenticated controller in the unified [`super::runtime`]
+/// presence table.
 pub async fn attend(auth: &ControllerAuth) -> Result<ControllerId, IpcError> {
-    ensure_loaded().await?;
-    let Principal::LocalController { id, .. } =
-        SERVICE.lock().state.authenticate(&auth.id, &auth.secret)?
-    else {
-        return Err(AuthorityError::PairingRequired.into());
-    };
-    *PRESENT.lock().entry(id).or_insert(0) += 1;
-    Ok(id)
+    super::runtime::attend_default(auth).await
 }
 
-/// One process of `controller` ended. When it was the last, its unanswered approval requests
-/// close and the tabs it was acting on are released; its pairing and grants stay.
+/// One process of `controller` ended; delegates to the unified [`super::runtime::depart`].
 pub fn depart<R: tauri::Runtime>(app: &AppHandle<R>, controller: ControllerId) {
-    let last = {
-        let mut present = PRESENT.lock();
-        match present.get_mut(&controller) {
-            Some(count) if *count > 1 => {
-                *count -= 1;
-                false
-            }
-            _ => {
-                present.remove(&controller);
-                true
-            }
-        }
-    };
-    if !last {
-        return;
-    }
-    let changed = SERVICE
-        .lock()
-        .state
-        .controller_departed(controller, Instant::now());
-    if changed {
-        notify_approvals(app);
-    }
-    announce_lease_changes(app);
+    super::runtime::depart(AppEventHost::boxed(app), controller);
 }
 
-/// The requester waiting on `approval` disconnected: nobody will read the answer, so the
-/// request ends and its card closes.
+/// The requester waiting on `approval` disconnected; delegates to [`super::runtime::withdraw_approval`].
 pub fn withdraw_approval<R: tauri::Runtime>(app: &AppHandle<R>, approval: &str) {
-    let Some(approval) = ApprovalId::parse(approval) else {
-        return;
-    };
-    let withdrawn = SERVICE
-        .lock()
-        .state
-        .withdraw_approval(approval, Instant::now());
-    if withdrawn {
-        notify_approvals(app);
-    }
-}
-
-/// What a CLI request may do after admission.
-pub enum Admission {
-    Allowed(Admitted),
-    Refused(IpcError),
-}
-
-/// An admitted CLI request and what its dispatch must still honor.
-#[derive(Debug, Default)]
-pub struct Admitted {
-    /// The controller whose listings are filtered to what it may see.
-    pub listing: Option<ControllerId>,
-    /// Authority the act's side effects are rechecked against (see [`recheck_act`]).
-    pub fence: Option<ActFence>,
-    /// A `tab close --index` resolved once at admission; see [`with_resolved_tab`].
-    pub resolved_tab: Option<String>,
-    /// The paired local controller the request was admitted for. Its dispatch runs inside
-    /// [`ADMITTED_CONTROLLER`], so a request that reaches into an embedded frame checks that
-    /// frame's own origin grant ([`frame_origin_granted`]).
-    pub controller: Option<ControllerId>,
-    /// The one-shot capability admission used up; [`settle_spent_capability`] gives it back when
-    /// the tab refused the call before it did anything.
-    pub spent: Option<SpentCapability>,
-}
-
-fn tab_url(manager: &BrowserManager, target: &Target) -> Option<(String, String)> {
-    match target {
-        Target::Browser(browser_id) => manager
-            .tab_url(browser_id)
-            .map(|url| (browser_id.clone(), url)),
-        Target::TabIndex(index) => manager
-            .list_sessions()
-            .into_iter()
-            .nth(index.saturating_sub(1))
-            .map(|session| (session.browser_id, session.url)),
-        Target::Global | Target::Unspecified | Target::Download(_) => None,
-    }
-}
-
-/// The tab a `tab close --index <n>` names right now; `None` for any other request or an
-/// index out of range (the dispatcher reports that).
-fn resolve_tab_close(manager: &BrowserManager, request: &BrowserCliRequest) -> Option<String> {
-    let BrowserCliRequest::TabClose {
-        browser_id: None,
-        index: Some(index),
-    } = request
-    else {
-        return None;
-    };
-    let position = index.checked_sub(1)?;
-    manager
-        .list_sessions()
-        .into_iter()
-        .nth(position)
-        .map(|session| session.browser_id)
-}
-
-/// Rewrites `tab close --index` to the tab admission resolved and authorized, so the
-/// dispatcher closes that tab and not whatever holds the index by then.
-pub fn with_resolved_tab(
-    request: BrowserCliRequest,
-    resolved: Option<String>,
-) -> BrowserCliRequest {
-    match (request, resolved) {
-        (
-            BrowserCliRequest::TabClose {
-                browser_id: None,
-                index: Some(_),
-            },
-            Some(id),
-        ) => BrowserCliRequest::TabClose {
-            browser_id: Some(id),
-            index: None,
-        },
-        (request, _) => request,
-    }
-}
-
-/// Admits one local CLI request (the transport token was already checked).
-pub async fn admit_cli(
-    manager: &BrowserManager,
-    auth: Option<&ControllerAuth>,
-    request: &BrowserCliRequest,
-) -> Admission {
-    if let Err(error) = ensure_loaded().await {
-        return Admission::Refused(error);
-    }
-    let mut classification = match classify_cli(request) {
-        Ok(classification) => classification,
-        Err(error) => return Admission::Refused(error.into()),
-    };
-    let resolved_tab = resolve_tab_close(manager, request);
-    if let Some(browser_id) = &resolved_tab {
-        classification.target = Target::Browser(browser_id.clone());
-    }
-    let mut service = SERVICE.lock();
-    let caller = match auth {
-        Some(auth) => match service.state.authenticate(&auth.id, &auth.secret) {
-            Ok(principal) => Caller::Principal(principal),
-            Err(error) => return Admission::Refused(error.into()),
-        },
-        None => match token_only_admission(&service.settings, request) {
-            Some(admission) => return admission,
-            None => Caller::TransportOnly,
-        },
-    };
-    match decide(&mut service.state, &caller, &classification, manager) {
-        Ok(admitted) => Admission::Allowed(Admitted {
-            resolved_tab,
-            ..admitted
-        }),
-        Err(error) => Admission::Refused(error.into()),
-    }
-}
-
-/// Admission of a request that carries only the transport token: `Some` decides it outright,
-/// `None` sends it through the policy as [`Caller::TransportOnly`] (which refuses browser tools
-/// with `BROWSER_CONTROLLER_PAIRING_REQUIRED`).
-fn token_only_admission(
-    settings: &AgentSettings,
-    request: &BrowserCliRequest,
-) -> Option<Admission> {
-    // Turning off general pairing must never turn off credential authority.
-    if matches!(request, BrowserCliRequest::Vault { .. }) {
-        return None;
-    }
-    if !settings.require_pairing || matches!(request, BrowserCliRequest::RemoteAttach { .. }) {
-        return Some(Admission::Allowed(Admitted::default()));
-    }
-    None
-}
-
-fn decide(
-    state: &mut AuthorityState,
-    caller: &Caller,
-    classification: &Classification,
-    manager: &BrowserManager,
-) -> Result<Admitted, AuthorityError> {
-    let authorization = {
-        let ctx = PolicyContext {
-            controllers: &*state,
-            platform: Platform::current(),
-        };
-        authorize(caller, classification, &ctx)?
-    };
-    let Caller::Principal(principal) = caller else {
-        return Ok(Admitted::default());
-    };
-    let tab = tab_url(manager, &classification.target);
-    let facts = tab
-        .as_ref()
-        .map(|(browser_id, url)| TabFacts { browser_id, url });
-    let spent = state.enforce(principal, &authorization, facts, Instant::now())?;
-    let Principal::LocalController { id, .. } = principal else {
-        return Ok(Admitted::default());
-    };
-    if let (ToolId::DownloadCancel, Target::Download(download)) =
-        (authorization.tool, &classification.target)
-    {
-        let record = crate::browser::download::get_download(download);
-        may_cancel_download(state, id, record.as_ref(), |browser_id| {
-            manager.tab_url(browser_id)
-        })?;
-    }
-    Ok(Admitted {
-        listing: authorization
-            .obligations
-            .contains(&Obligation::FilterToGranted)
-            .then_some(*id),
-        fence: act_fence(
-            state,
-            principal,
-            &authorization,
-            tab.as_ref().map(|(browser_id, _)| browser_id.as_str()),
-        ),
-        resolved_tab: None,
-        controller: Some(*id),
-        spent,
-    })
-}
-
-/// Settles the one-shot capability an admitted request used up, once its dispatch answered.
-/// The approval covers one call that does what was approved: a call refused with a typed
-/// automation limit that committed nothing (the tab was hidden because the approval card itself
-/// covered it, a frame went away) gets the capability back for the caller's retry.
-pub fn settle_spent_capability(spent: Option<SpentCapability>, response: &BrowserCliResponse) {
-    if let Some(spent) = spent {
-        settle_spent(&mut SERVICE.lock().state, spent, response);
-    }
-}
-
-fn settle_spent(state: &mut AuthorityState, spent: SpentCapability, response: &BrowserCliResponse) {
-    let BrowserCliResponse::Error { code, details, .. } = response else {
-        return;
-    };
-    let refused_before_effect = IpcErrorCode::from_code_str(code) == IpcErrorCode::Unsupported
-        && AutomationLimit::from_details(details.as_ref())
-            .is_some_and(AutomationLimit::committed_nothing);
-    if refused_before_effect {
-        state.refund_capability(spent);
-    }
+    super::runtime::withdraw_approval(AppEventHost::boxed(app).as_ref(), approval);
 }
 
 static CREDENTIAL_HANDLES: LazyLock<crate::browser::vault::grants::CredentialGrants> =
@@ -642,93 +381,6 @@ pub async fn execute_vault<R: tauri::Runtime>(
     }
 }
 
-/// Whether a controller may see a download: it must belong to an open tab the controller
-/// may list at that tab's current URL. Downloads no tab owns are never shown.
-fn download_visible(
-    state: &AuthorityState,
-    controller: &ControllerId,
-    record: &DownloadRecord,
-    tab_url: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    record.browser_id.as_deref().is_some_and(|browser_id| {
-        tab_url(browser_id).is_some_and(|url| state.may_list(controller, browser_id, &url))
-    })
-}
-
-/// A controller cancels only a download it may see; an unknown id is refused the same way.
-fn may_cancel_download(
-    state: &AuthorityState,
-    controller: &ControllerId,
-    record: Option<&DownloadRecord>,
-    tab_url: impl Fn(&str) -> Option<String>,
-) -> Result<(), AuthorityError> {
-    if record.is_some_and(|record| download_visible(state, controller, record, &tab_url)) {
-        return Ok(());
-    }
-    Err(AuthorityError::Forbidden {
-        tool: Some(ToolId::DownloadCancel),
-        reason: "no download with this id belongs to a tab this controller may see",
-    })
-}
-
-fn visible_sessions(
-    state: &AuthorityState,
-    controller: &ControllerId,
-    sessions: Vec<BrowserSessionSummary>,
-) -> Vec<BrowserSessionSummary> {
-    sessions
-        .into_iter()
-        .filter(|session| state.may_list(controller, &session.browser_id, &session.url))
-        .collect()
-}
-
-fn visible_identified(
-    state: &AuthorityState,
-    controller: &ControllerId,
-    browser: Option<BrowserSessionSummary>,
-) -> Option<BrowserSessionSummary> {
-    browser.filter(|session| state.may_list(controller, &session.browser_id, &session.url))
-}
-
-fn visible_downloads(
-    state: &AuthorityState,
-    controller: &ControllerId,
-    downloads: Vec<DownloadRecord>,
-    tab_url: impl Fn(&str) -> Option<String>,
-) -> Vec<DownloadRecord> {
-    downloads
-        .into_iter()
-        .filter(|record| download_visible(state, controller, record, &tab_url))
-        .collect()
-}
-
-/// Limits listings (tabs, the identified tab, downloads) to what the controller may see.
-pub fn filter_response(
-    listing: Option<ControllerId>,
-    manager: &BrowserManager,
-    response: BrowserCliResponse,
-) -> BrowserCliResponse {
-    let Some(controller) = listing else {
-        return response;
-    };
-    let service = SERVICE.lock();
-    let state = &service.state;
-    match response {
-        BrowserCliResponse::List { sessions } => BrowserCliResponse::List {
-            sessions: visible_sessions(state, &controller, sessions),
-        },
-        BrowserCliResponse::Identified { browser } => BrowserCliResponse::Identified {
-            browser: visible_identified(state, &controller, browser),
-        },
-        BrowserCliResponse::Downloads { downloads } => BrowserCliResponse::Downloads {
-            downloads: visible_downloads(state, &controller, downloads, |browser_id| {
-                manager.tab_url(browser_id)
-            }),
-        },
-        other => other,
-    }
-}
-
 /// Starts a pairing request; the desktop user approves or denies it in the app.
 pub async fn request_pairing<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -736,16 +388,7 @@ pub async fn request_pairing<R: tauri::Runtime>(
     label: &str,
     secret: &str,
 ) -> Result<ApprovalId, IpcError> {
-    ensure_loaded().await?;
-    let controller = ControllerId::parse(controller)?;
-    let approval =
-        SERVICE
-            .lock()
-            .state
-            .request_pairing(controller, label, secret, Instant::now())?;
-    notify_approvals(app);
-    notify_when_expired(app);
-    Ok(approval)
+    super::runtime::request_pairing(AppEventHost::boxed(app), controller, label, secret).await
 }
 
 /// Starts an origin grant or one-shot capability request for an authenticated controller.
@@ -757,128 +400,16 @@ pub async fn request_grant<R: tauri::Runtime>(
     tool: Option<&str>,
     path: Option<&str>,
 ) -> Result<ApprovalId, IpcError> {
-    ensure_loaded().await?;
-    let approval = {
-        let mut service = SERVICE.lock();
-        let Principal::LocalController { id, .. } =
-            service.state.authenticate(&auth.id, &auth.secret)?
-        else {
-            return Err(AuthorityError::PairingRequired.into());
-        };
-        match (origin, tool) {
-            (Some(origin), None) => {
-                service
-                    .state
-                    .request_origin_grant(id, origin, scopes, Instant::now())?
-            }
-            (None, Some(tool)) => service.state.request_capability(
-                id,
-                tool.parse::<ToolId>()?,
-                path,
-                Instant::now(),
-            )?,
-            _ => {
-                return Err(IpcError::new(
-                    IpcErrorCode::InvalidArgument,
-                    "a grant request names either an origin or a tool",
-                ))
-            }
-        }
-    };
-    notify_approvals(app);
-    notify_when_expired(app);
-    Ok(approval)
-}
-
-/// Expiry happens by time alone, so nothing announced it: a card of a request nobody answered
-/// (its requester exited, or never waited) stayed on screen with Approve and Deny failing until
-/// a restart. The approvals event is sent again once a new request's lifetime has passed.
-fn notify_when_expired<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(after_approval_lifetime(
-        move || notify_approvals(&app),
-    )));
-}
-
-async fn after_approval_lifetime(notify: impl FnOnce()) {
-    // `expire` closes a request once its lifetime has fully passed, which waking here ensures.
-    tokio::time::sleep(PAIRING_APPROVAL_TTL).await;
-    notify();
-}
-
-/// Waits (event driven, bounded by the approval lifetime) until the desktop user resolves the
-/// request or it expires.
-pub async fn await_resolution(approval: &str) -> Result<ApprovalResolution, IpcError> {
-    ensure_loaded().await?;
-    let approval = ApprovalId::parse(approval)
-        .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "unknown approval id"))?;
-    let deadline = tokio::time::Instant::now() + PAIRING_APPROVAL_TTL + Duration::from_secs(1);
-    loop {
-        // Subscribe before reading, so a resolution between the read and the wait is not lost.
-        let notified = RESOLVED.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if let Some(resolution) = take_resolution(approval) {
-            return Ok(resolution);
-        }
-        if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            // The request's own expiry has passed by now: report it.
-            return Ok(take_resolution(approval).unwrap_or(ApprovalResolution::Expired));
-        }
-    }
-}
-
-/// Reads a resolved approval's outcome and forgets the request (one lock, never nested).
-fn take_resolution(approval: ApprovalId) -> Option<ApprovalResolution> {
-    let mut service = SERVICE.lock();
-    let resolution = service.state.resolution(approval, Instant::now())?;
-    service.state.forget_approval(approval);
-    Some(resolution)
-}
-
-/// The calling controller's own record (no secrets).
-pub async fn controller_summary(auth: &ControllerAuth) -> Result<Vec<ControllerSummary>, IpcError> {
-    ensure_loaded().await?;
-    let service = SERVICE.lock();
-    let Principal::LocalController { id, .. } =
-        service.state.authenticate(&auth.id, &auth.secret)?
-    else {
-        return Err(AuthorityError::PairingRequired.into());
-    };
-    Ok(with_presence(service.state.controllers())
-        .into_iter()
-        .filter(|summary| summary.id == id)
-        .collect())
+    super::runtime::request_grant(AppEventHost::boxed(app), auth, origin, scopes, tool, path).await
 }
 
 /// A controller revokes itself (`browser controllers revoke`).
-///
-/// Its staged uploads are swept like the desktop revoke path does: `revoke` drops the controller's
-/// leases, so the tabs it held have to be collected *before* that call or the files stay on disk,
-/// unreachable until the tab closes.
 pub async fn revoke_self<R: tauri::Runtime>(
     app: &AppHandle<R>,
     auth: &ControllerAuth,
 ) -> Result<(), IpcError> {
-    ensure_loaded().await?;
-    let leased_tabs = {
-        let mut service = SERVICE.lock();
-        let Principal::LocalController { id, .. } =
-            service.state.authenticate(&auth.id, &auth.secret)?
-        else {
-            return Err(AuthorityError::PairingRequired.into());
-        };
-        let leased_tabs = service.state.leased_tabs(&id);
-        service.state.revoke(&id, Instant::now());
-        leased_tabs
-    };
-    // After the guard drops: `cleanup_upload_staging` takes the staging lock.
-    for browser_id in &leased_tabs {
-        super::page::cleanup_upload_staging(browser_id);
-    }
-    persist().await?;
-    notify_approvals(app);
-    Ok(())
+    super::runtime::set_upload_cleanup_hook(Arc::new(super::page::cleanup_upload_staging));
+    super::runtime::revoke_self(AppEventHost::boxed(app).as_ref(), auth).await
 }
 
 /// A desktop browser command takes the tab back from agents (implicit reclaim).

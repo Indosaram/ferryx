@@ -363,6 +363,10 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             let filtered: Vec<_> = sessions
                 .into_iter()
                 .filter(|s| {
+                    // Private tabs are NEVER exposed over remote browser listings.
+                    if s.profile_id.is_private() {
+                        return false;
+                    }
                     let ws_match = match &workspace_id {
                         Some(ws) if !ws.is_empty() => s.workspace_id.as_deref() == Some(ws),
                         _ => true,
@@ -1042,8 +1046,8 @@ async fn daemon_peer_verified(stream: &tokio::net::TcpStream) -> bool {
 /// tells the authority it departed.
 ///
 /// [`AgentRequest::Presence`]: crate::browser::agent::wire::AgentRequest::Presence
-async fn serve_agent_presence<R, W, Rt>(
-    app: &AppHandle<Rt>,
+async fn serve_agent_presence<R, W>(
+    host: Arc<dyn crate::browser::agent::BrowserAgentHost>,
     auth: Option<&ControllerAuth>,
     reader: &mut R,
     mut writer: W,
@@ -1051,13 +1055,12 @@ async fn serve_agent_presence<R, W, Rt>(
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
-    Rt: tauri::Runtime,
 {
     use crate::browser::agent::wire::AgentResponse;
     use tokio::io::AsyncWriteExt;
 
     let attended = match auth {
-        Some(auth) => crate::browser::agent::service::attend(auth).await,
+        Some(auth) => crate::browser::agent::runtime::attend(host.as_ref(), auth).await,
         None => Err(IpcError::from(
             crate::browser::agent::AuthorityError::PairingRequired,
         )),
@@ -1078,7 +1081,7 @@ where
         if written.is_ok() {
             peer_gone(reader).await;
         }
-        crate::browser::agent::service::depart(app, controller);
+        crate::browser::agent::runtime::depart(host, controller);
     }
     written.map_err(|error| BrowserError::Internal(error.to_string()))
 }
@@ -1155,7 +1158,7 @@ where
                 use crate::browser::agent::wire::AgentRequest;
                 let response = match agent {
                     AgentRequest::Presence => {
-                        return serve_agent_presence(&app, auth.as_ref(), &mut reader, writer)
+                        return serve_agent_presence(host, auth.as_ref(), &mut reader, writer)
                             .await;
                     }
                     // A requester that disconnects while waiting will never read the answer:
@@ -1167,7 +1170,7 @@ where
                         tokio::select! {
                             response = crate::browser::agent::wire::execute(Arc::clone(&host), auth.as_ref(), request) => response,
                             () = peer_gone(&mut reader) => {
-                                crate::browser::agent::service::withdraw_approval(&app, &approval_id);
+                                crate::browser::agent::runtime::withdraw_approval(host.as_ref(), &approval_id);
                                 return Ok(());
                             }
                         }
@@ -1190,26 +1193,31 @@ where
             match serde_json::from_str::<BrowserCliEnvelope>(line.trim()) {
                 Ok(envelope) if tokens_match(expected_token.as_str(), &envelope.token) => {
                     let auth = extras.and_then(|extras| extras.controller_auth);
+                    let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+                        Arc::new(crate::browser::agent::DesktopBrowserAgentHost::new(
+                            app.clone(),
+                            Arc::clone(&manager),
+                        ));
                     // Every request goes through admission, including the daemon-internal broker
                     // fill. `classify_cli` refuses `VaultBrokerFill`/`VaultTabOrigin` for every
                     // caller, so they pass only when this connection is the kernel-attested
                     // daemon (`daemon_peer`), never because a token holder asked for one.
                     let admission = if daemon_peer && is_daemon_internal(&envelope.request) {
-                        crate::browser::agent::service::Admission::Allowed(Default::default())
+                        crate::browser::agent::runtime::Admission::Allowed(Default::default())
                     } else {
-                        crate::browser::agent::service::admit_cli(
-                            &manager,
+                        crate::browser::agent::runtime::admit_cli(
+                            host.as_ref(),
                             auth.as_ref(),
                             &envelope.request,
                         )
                         .await
                     };
                     match admission {
-                        crate::browser::agent::service::Admission::Refused(error) => {
+                        crate::browser::agent::runtime::Admission::Refused(error) => {
                             error_response(error)
                         }
-                        crate::browser::agent::service::Admission::Allowed(admitted) => {
-                            use crate::browser::agent::service as agent;
+                        crate::browser::agent::runtime::Admission::Allowed(admitted) => {
+                            use crate::browser::agent::runtime as agent;
                             if matches!(envelope.request, BrowserCliRequest::RemoteAttach { .. }) {
                                 is_remote_attach = true;
                             }
@@ -1219,7 +1227,7 @@ where
                             // ends one: the app chrome shows which tabs are being acted on.
                             let acting = admitted.controller.is_some();
                             if acting {
-                                agent::announce_lease_changes(&app);
+                                agent::announce_lease_changes(Arc::clone(&host));
                             }
                             let spent = admitted.spent;
                             let execute = async {
@@ -1242,9 +1250,9 @@ where
                             };
                             agent::settle_spent_capability(spent, &response);
                             if acting {
-                                agent::announce_lease_changes(&app);
+                                agent::announce_lease_changes(Arc::clone(&host));
                             }
-                            agent::filter_response(admitted.listing, &manager, response)
+                            agent::filter_response(admitted.listing, host.as_ref(), response)
                         }
                     }
                 }
@@ -1649,20 +1657,129 @@ async fn execute_request<R: tauri::Runtime>(
             )
             .await
             {
-                Ok(browser_id) => match reload_browser_session(app, manager, &browser_id).await {
-                    Ok(()) => {
-                        let summary = crate::ipc_browser::inspect_login_handoff_after_reload(
+                Ok(browser_id) => {
+                    let url_before_reload = manager
+                        .get_state(&browser_id)
+                        .map(|s| s.url)
+                        .unwrap_or_default();
+                    let load_res = if url_before_reload == payload.tab_url {
+                        reload_browser_session(app, manager, &browser_id).await
+                    } else {
+                        crate::ipc_browser::navigate_browser_session(
                             app,
                             manager,
                             &browser_id,
                             &payload.tab_url,
-                            payload.tab_id.clone(),
                         )
-                        .await;
-                        BrowserCliResponse::LoginHandoffImported { summary }
+                        .await
+                    };
+                    match load_res {
+                        Ok(()) => {
+                            let summary = crate::ipc_browser::inspect_login_handoff_after_reload(
+                                app,
+                                manager,
+                                &browser_id,
+                                &payload.tab_url,
+                                payload.tab_id.clone(),
+                            )
+                            .await;
+                            BrowserCliResponse::LoginHandoffImported { summary }
+                        }
+                        Err(error) => error_response(error),
                     }
-                    Err(error) => error_response(error),
+                }
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::DaemonAgentForward { request } => {
+            // Re-enforce private-tab exclusion on desktop tabs before executing the forwarded
+            // `/api/v1/browser/agent` command.
+            let inner = *request;
+            if is_daemon_internal(&inner) {
+                return BrowserCliResponse::Error {
+                    code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
+                    details: None,
+                    message: "nested daemon-internal browser request is not permitted".into(),
+                };
+            }
+            if let Ok(classification) = crate::browser::agent::classify_cli(&inner) {
+                if let crate::browser::agent::Target::Browser(ref id) = classification.target {
+                    if manager
+                        .get_state(id)
+                        .is_ok_and(|state| state.profile_id.is_private())
+                    {
+                        return BrowserCliResponse::Error {
+                            code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
+                            details: None,
+                            message: "private tabs are never accessible to remote browser agents"
+                                .into(),
+                        };
+                    }
+                }
+            }
+            if matches!(
+                inner,
+                BrowserCliRequest::TabClose {
+                    browser_id: None,
+                    index: None,
+                }
+            ) {
+                if let Some(active) = identify_browser_session(manager) {
+                    if active.profile_id.is_private() {
+                        return BrowserCliResponse::Error {
+                            code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
+                            details: None,
+                            message: "private tabs are never accessible to remote browser agents"
+                                .into(),
+                        };
+                    }
+                }
+            }
+            let response = Box::pin(execute_request(app, manager, inner)).await;
+            match response {
+                BrowserCliResponse::Identified {
+                    browser: Some(ref session),
+                } if session.profile_id.is_private() => {
+                    BrowserCliResponse::Identified { browser: None }
+                }
+                BrowserCliResponse::List { sessions } => BrowserCliResponse::List {
+                    sessions: sessions
+                        .into_iter()
+                        .filter(|s| !s.profile_id.is_private())
+                        .collect(),
                 },
+                other => other,
+            }
+        }
+        BrowserCliRequest::DaemonAgentApproval {
+            controller_id,
+            tool,
+            file_path,
+        } => {
+            let parsed_tool = match tool.parse::<crate::browser::agent::catalog::ToolId>() {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return BrowserCliResponse::Error {
+                        code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
+                        details: None,
+                        message: format!("unknown approval tool '{tool}'"),
+                    };
+                }
+            };
+            let host: Arc<dyn crate::browser::agent::BrowserAgentHost> =
+                Arc::new(crate::browser::agent::DesktopBrowserAgentHost::new(
+                    app.clone(),
+                    Arc::clone(manager),
+                ));
+            match crate::browser::agent::runtime::request_and_await_remote_approval(
+                host,
+                controller_id.as_deref(),
+                parsed_tool,
+                file_path.as_deref(),
+            )
+            .await
+            {
+                Ok(resolution) => BrowserCliResponse::DaemonAgentApprovalResult { resolution },
                 Err(error) => error_response(error),
             }
         }

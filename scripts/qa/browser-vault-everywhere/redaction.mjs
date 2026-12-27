@@ -83,13 +83,16 @@ export function needleEncodings(value) {
   const str = String(value ?? '');
   if (!str) return [];
   const buf = Buffer.from(str, 'utf8');
+  const pctUpper = encodeURIComponent(str);
+  const pctLower = pctUpper.replace(/%[0-9A-F]{2}/g, (match) => match.toLowerCase());
   return [...new Set([
     str,
     buf.toString('base64'),
     buf.toString('base64url'),
     buf.toString('hex'),
     buf.toString('hex').toUpperCase(),
-    encodeURIComponent(str),
+    pctUpper,
+    pctLower,
   ])].filter(Boolean);
 }
 
@@ -187,7 +190,12 @@ export function auditAccountSqliteZeroPlaintext(dbPath, forbiddenNeedles) {
     copyFileSync(dbPath, snapshotDbPath);
     for (const suffix of ['-wal', '-shm']) {
       if (existsSync(`${dbPath}${suffix}`)) {
-        copyFileSync(`${dbPath}${suffix}`, `${snapshotDbPath}${suffix}`);
+        try {
+          copyFileSync(`${dbPath}${suffix}`, `${snapshotDbPath}${suffix}`);
+        } catch (err) {
+          // SQLite may checkpoint and unlink -wal/-shm between existsSync and copyFileSync.
+          if (err?.code !== 'ENOENT') throw err;
+        }
       }
     }
     const db = new Database(snapshotDbPath, { create: false });

@@ -17,6 +17,7 @@ export const UNKNOWN_COMMAND_PATTERNS = Object.freeze([
   /Ferryx CLI is running in headless mode/i,
   /\bunknown (?:command|subcommand|option|argument)\b/i,
   /\bunrecognized (?:subcommand|option|argument)\b/i,
+  /\bunexpected argument\b/i,
   /\bnot a known command\b/i,
 ]);
 

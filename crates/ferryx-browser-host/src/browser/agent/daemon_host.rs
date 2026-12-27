@@ -131,10 +131,14 @@ impl DaemonBrowserAgentHost {
             BrowserCliRequest::VaultBrokerFill { .. }
             | BrowserCliRequest::VaultTabOrigin { .. }
             | BrowserCliRequest::LoginHandoffExport { .. }
-            | BrowserCliRequest::LoginHandoffImport { .. } => error_to_cli_response(IpcError::new(
-                IpcErrorCode::Custom(super::protocol::BROWSER_FORBIDDEN.into()),
-                "daemon-internal browser bridge request is desktop-GUI-only",
-            )),
+            | BrowserCliRequest::LoginHandoffImport { .. }
+            | BrowserCliRequest::DaemonAgentForward { .. }
+            | BrowserCliRequest::DaemonAgentApproval { .. } => {
+                error_to_cli_response(IpcError::new(
+                    IpcErrorCode::Custom(super::protocol::BROWSER_FORBIDDEN.into()),
+                    "daemon-internal browser bridge request is desktop-GUI-only",
+                ))
+            }
 
             BrowserCliRequest::List | BrowserCliRequest::TabList => BrowserCliResponse::List {
                 sessions: self.manager().list_sessions(),
@@ -1610,7 +1614,7 @@ async fn upload_on_tab(
     })
     .await;
     if let Err(error) = upload_result {
-        let _ = std::fs::remove_file(&staged.staged_path);
+        let _ = tokio::fs::remove_file(&staged.staged_path).await;
         return Err(error.into());
     }
     Ok((staged.file_name, byte_len, staged.sha256))

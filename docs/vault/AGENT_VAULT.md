@@ -105,7 +105,7 @@ broker inside `ferryx-cli --daemon`.
 ferryx-cli vault status [--json]
 ferryx-cli vault whoami
 ferryx-cli vault list [--json]
-ferryx-cli vault request --item <id> --purpose <purpose> [--reason <text>] [--json]
+ferryx-cli vault request --item <id> --purpose <purpose> --reason <text> [--json]
 ferryx-cli vault exec --item <id> --env <VAR> --lease <token> --program <path> [--json]
 ferryx-cli vault http --item <id> --lease <token> --method <METHOD> --url <url> [--header <k:v>] [--body <text>] [--json]
 ferryx-cli vault leases [lease_id]
@@ -211,9 +211,9 @@ Ferryx-owned entry as `legacyConfigPath`, and uninstalling cleans it too.
 | `opencode` | `$XDG_CONFIG_HOME/opencode/opencode.json` | `mcp` JSON with `type: "local"` |
 | `mhc` | resolved by `resolve_mhc_config_path` | `mcpServers` JSON |
 
-The entry is named `ferryx-vault` and runs `ferryx-cli` with the arguments `vault mcp`. On this
-branch `ferryx-cli` dispatches `vault` to `crate::vault::cli::run_vault_cli`, so a registered
-entry starts the stdio MCP server from the same binary the pane already runs.
+The entry is named `ferryx-vault` and runs `ferryx-cli` with the arguments `vault mcp`.
+`ferryx-cli` dispatches `vault` to `crate::vault::cli::run_vault_cli`, so a registered entry starts
+the stdio MCP server from the same binary the pane already runs.
 
 Safety rules enforced on every write:
 

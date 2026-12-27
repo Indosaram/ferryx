@@ -230,6 +230,13 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
                 reason: "browser login handoff is daemon-internal",
             })
         }
+        // Daemon-internal `/api/v1/browser/agent` desktop bridge. Refused for every agent/CLI caller.
+        R::DaemonAgentForward { .. } | R::DaemonAgentApproval { .. } => {
+            return Err(AuthorityError::Forbidden {
+                tool: None,
+                reason: "daemon browser agent bridge is daemon-internal",
+            })
+        }
         R::List | R::TabList => Classification::new(ToolId::List, Target::Global),
         R::Identify => Classification::new(ToolId::Identify, Target::Global),
         R::Snapshot { browser_id } | R::SnapshotText { browser_id, .. } => {

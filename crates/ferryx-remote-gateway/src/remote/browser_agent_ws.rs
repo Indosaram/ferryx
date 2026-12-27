@@ -22,18 +22,15 @@
 //! - Client-side exchange ([`exchange_browser_agent_ws`]) sends each request once and NEVER
 //!   retries on connection loss: a dropped answer stays [`OPERATION_OUTCOME_UNKNOWN`].
 
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::browser::agent::wire::{AgentRequest, AgentResponse};
@@ -579,6 +576,79 @@ fn record_audit(
         });
 }
 
+fn desktop_cli_socket_available() -> bool {
+    ferryx_browser_host::browser_cli::browser_cli_socket_path().exists()
+}
+
+async fn try_desktop_gui_approval(
+    controller: Option<&ForwardedController>,
+    tool: ToolId,
+    file_path: Option<&str>,
+) -> Option<Result<(), (String, String, Option<Value>)>> {
+    if !desktop_cli_socket_available() {
+        return None;
+    }
+    let socket_path = ferryx_browser_host::browser_cli::browser_cli_socket_path();
+    let req = BrowserCliRequest::DaemonAgentApproval {
+        controller_id: controller.map(|c| c.controller_id.clone()),
+        tool: tool.as_str().to_string(),
+        file_path: file_path.map(str::to_string),
+    };
+    let reply = tokio::time::timeout(
+        Duration::from_secs(130),
+        ferryx_browser_host::browser_cli::send_verified_browser_cli_request_at_path(
+            req,
+            &socket_path,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    match reply {
+        BrowserCliResponse::DaemonAgentApprovalResult {
+            resolution: ApprovalResolution::ApproveOnce | ApprovalResolution::ApprovePersistent,
+        } => Some(Ok(())),
+        BrowserCliResponse::DaemonAgentApprovalResult {
+            resolution: ApprovalResolution::Expired,
+        } => Some(Err((
+            BROWSER_FORBIDDEN.to_string(),
+            format!("approval request for {} expired", tool.as_str()),
+            Some(json!({ "tool": tool.as_str(), "resolution": "expired" })),
+        ))),
+        BrowserCliResponse::DaemonAgentApprovalResult { .. } => Some(Err((
+            BROWSER_FORBIDDEN.to_string(),
+            format!("approval request for {} was denied", tool.as_str()),
+            Some(json!({ "tool": tool.as_str(), "resolution": "deny" })),
+        ))),
+        BrowserCliResponse::Error { message, .. } => Some(Err((
+            BROWSER_FORBIDDEN.to_string(),
+            message,
+            Some(json!({ "tool": tool.as_str() })),
+        ))),
+        _ => None,
+    }
+}
+
+async fn try_forward_to_desktop_gui(request: BrowserCliRequest) -> Option<BrowserCliResponse> {
+    if !desktop_cli_socket_available() {
+        return None;
+    }
+    let socket_path = ferryx_browser_host::browser_cli::browser_cli_socket_path();
+    let req = BrowserCliRequest::DaemonAgentForward {
+        request: Box::new(request),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        ferryx_browser_host::browser_cli::send_verified_browser_cli_request_at_path(
+            req,
+            &socket_path,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
 async fn authorize_high_risk_operation(
     state: &RemoteGatewayState,
     host: &Arc<dyn BrowserAgentHost>,
@@ -600,6 +670,11 @@ async fn authorize_high_risk_operation(
     };
 
     if host.is_headless() {
+        // When a local desktop app is attached on this machine, show its interactive approval
+        // card first before falling back to remote headless approval offers.
+        if let Some(desktop_outcome) = try_desktop_gui_approval(controller, tool, file_path).await {
+            return desktop_outcome;
+        }
         if let Some(hook) = state.remote_browser_approval_hook() {
             return match hook.authorize(approval_req).await {
                 RemoteBrowserApprovalDecision::Approved => Ok(()),
@@ -703,14 +778,134 @@ async fn execute_browser_ws_request(
     }
 
     // Resolve target browser id (if any) and enforce private-tab exclusion.
+    // For index-addressed TabSwitch/TabClose, resolve over non-private tabs and REWRITE the
+    // request to `browser_id: Some(resolved_id), index: None` so an unfiltered tab list on the
+    // executing host can NEVER target a private tab by index confusion.
     let target_browser_id = match &classification.target {
         Target::Browser(id) => Some(id.clone()),
-        Target::TabIndex(index) => host
-            .list_tabs()
-            .into_iter()
-            .filter(|s| !s.profile_id.is_private())
-            .nth(index.saturating_sub(1))
-            .map(|s| s.browser_id),
+        Target::TabIndex(index) => {
+            let live_non_private: Vec<String> =
+                match collect_machine_tabs(state, host.as_ref()).await {
+                    Ok(tabs) => tabs
+                        .into_iter()
+                        .filter(|t| t.state == MachineTabState::Live)
+                        .map(|t| t.browser_id)
+                        .collect(),
+                    Err(_) => host
+                        .list_tabs()
+                        .into_iter()
+                        .filter(|s| !s.profile_id.is_private())
+                        .map(|s| s.browser_id)
+                        .collect(),
+                };
+            let resolved = index
+                .checked_sub(1)
+                .and_then(|pos| live_non_private.get(pos).cloned());
+            let Some(resolved_id) = resolved else {
+                let code = "BROWSER_TAB_OUT_OF_RANGE";
+                record_audit(
+                    state,
+                    device,
+                    controller.as_ref(),
+                    tool.as_str(),
+                    Some(code.to_string()),
+                );
+                return BrowserAgentWsResponse::browser_error(
+                    request_id,
+                    code,
+                    format!(
+                        "tab index {index} out of range (total tabs: {})",
+                        live_non_private.len()
+                    ),
+                    None,
+                );
+            };
+            match &mut request {
+                BrowserCliRequest::TabSwitch {
+                    browser_id,
+                    index: idx,
+                }
+                | BrowserCliRequest::TabClose {
+                    browser_id,
+                    index: idx,
+                } => {
+                    *browser_id = Some(resolved_id.clone());
+                    *idx = None;
+                }
+                _ => {}
+            }
+            Some(resolved_id)
+        }
+        Target::Unspecified
+            if matches!(
+                request,
+                BrowserCliRequest::TabClose {
+                    browser_id: None,
+                    index: None
+                }
+            ) =>
+        {
+            // Never let an unspecified `TabClose` close a private active tab: resolve to a
+            // non-private live tab explicitly, or refuse if the active tab is private.
+            if let Some(active) = host.list_tabs().into_iter().find(|s| s.visible) {
+                if active.profile_id.is_private() {
+                    record_audit(
+                        state,
+                        device,
+                        controller.as_ref(),
+                        tool.as_str(),
+                        Some(BROWSER_FORBIDDEN.to_string()),
+                    );
+                    return BrowserAgentWsResponse::browser_error(
+                        request_id,
+                        BROWSER_FORBIDDEN,
+                        "private tabs are never accessible to remote browser agents",
+                        Some(json!({ "tool": tool.as_str() })),
+                    );
+                }
+                if let BrowserCliRequest::TabClose { browser_id, index } = &mut request {
+                    *browser_id = Some(active.browser_id.clone());
+                    *index = None;
+                }
+                Some(active.browser_id)
+            } else {
+                let live_non_private: Vec<String> =
+                    match collect_machine_tabs(state, host.as_ref()).await {
+                        Ok(tabs) => tabs
+                            .into_iter()
+                            .filter(|t| t.state == MachineTabState::Live)
+                            .map(|t| t.browser_id)
+                            .collect(),
+                        Err(_) => host
+                            .list_tabs()
+                            .into_iter()
+                            .filter(|s| !s.profile_id.is_private())
+                            .map(|s| s.browser_id)
+                            .collect(),
+                    };
+                if let Some(first_id) = live_non_private.into_iter().next() {
+                    if let BrowserCliRequest::TabClose { browser_id, index } = &mut request {
+                        *browser_id = Some(first_id.clone());
+                        *index = None;
+                    }
+                    Some(first_id)
+                } else {
+                    record_audit(
+                        state,
+                        device,
+                        controller.as_ref(),
+                        tool.as_str(),
+                        Some("BROWSER_NOT_FOUND".to_string()),
+                    );
+                    return BrowserAgentWsResponse::browser_error(
+                        request_id,
+                        "BROWSER_NOT_FOUND",
+                        "no active non-private browser tab to close",
+                        None,
+                    );
+                }
+            }
+        }
         Target::Global | Target::Unspecified | Target::Download(_) => None,
     };
     if let Some(browser_id) = target_browser_id.as_deref() {
@@ -819,7 +1014,42 @@ async fn execute_browser_ws_request(
         }
     }
 
-    let response = host.run_tool(request).await;
+    // Dispatch to the attached desktop GUI when the target tab lives on desktop (not in the
+    // daemon's headless host) or when a global/open/identify/switch command runs while the
+    // desktop app is attached; otherwise run directly on `host`.
+    let target_in_local_host = target_browser_id
+        .as_deref()
+        .is_some_and(|id| host.resolve_tab(id).is_some());
+    let should_try_desktop = host.is_headless()
+        && !target_in_local_host
+        && desktop_cli_socket_available()
+        && (target_browser_id.is_some()
+            || matches!(
+                request,
+                BrowserCliRequest::Open { .. }
+                    | BrowserCliRequest::TabNew { .. }
+                    | BrowserCliRequest::TabSwitch { .. }
+                    | BrowserCliRequest::Identify
+                    | BrowserCliRequest::Focus { .. }
+            ));
+
+    let raw_response = if should_try_desktop {
+        match try_forward_to_desktop_gui(request.clone()).await {
+            Some(desktop_response) => desktop_response,
+            None => host.run_tool(request).await,
+        }
+    } else {
+        host.run_tool(request).await
+    };
+
+    // Defense-in-depth: never leak a private tab in `Identify` responses.
+    let response = match raw_response {
+        BrowserCliResponse::Identified {
+            browser: Some(ref session),
+        } if session.profile_id.is_private() => BrowserCliResponse::Identified { browser: None },
+        other => other,
+    };
+
     let outcome_code = response_error_code(&response);
     record_audit(
         state,
