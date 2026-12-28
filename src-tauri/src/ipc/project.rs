@@ -170,6 +170,39 @@ pub async fn cmd_layout_wait(
         .await
 }
 
+#[cfg(feature = "desktop")]
+/// Reads one workspace's view document (worktree order and pane marks); `None` when the daemon
+/// predates it. With `after_revision` the daemon parks as it does for a layout.
+#[tauri::command]
+pub async fn cmd_workspace_view_get(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    workspace_id: String,
+    after_revision: Option<u64>,
+) -> Result<Option<crate::remote::machine_protocol::WorkspaceView>, IpcError> {
+    if !daemon_client.supports_workspace_view().await? {
+        return Ok(None);
+    }
+    daemon_client
+        .workspace_view_get(&workspace_id, after_revision)
+        .await
+        .map(Some)
+}
+
+#[cfg(feature = "desktop")]
+/// Writes worktree order and reads; a stale base answers the stored document with `conflict`.
+#[tauri::command]
+pub async fn cmd_workspace_view_put(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    workspace_id: String,
+    base_revision: u64,
+    worktree_order: Option<Vec<String>>,
+    read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
+) -> Result<crate::remote::machine_protocol::WorkspaceViewPutOutcome, IpcError> {
+    daemon_client
+        .workspace_view_put(&workspace_id, base_revision, worktree_order, read)
+        .await
+}
+
 /// Lists the local branches and tags a worktree can be based on. Remote-tracking
 /// branches are deliberately excluded.
 #[cfg(feature = "desktop")]

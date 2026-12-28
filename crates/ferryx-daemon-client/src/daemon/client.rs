@@ -3330,6 +3330,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             | Operation::LayoutGet { .. }
             // A layout write carries no journal id: its base revision makes a replay a no-op.
             | Operation::LayoutPut { .. }
+            | Operation::ViewGet { .. }
+            // Also a base-revision compare-and-set.
+            | Operation::ViewPut { .. }
             | Operation::Resources
             | Operation::ResourceProcesses { .. }
             | Operation::KillProcess { .. }
@@ -6162,6 +6165,13 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
     /// Whether the daemon serves `CloseWorkspaceSessions`. An older daemon cannot end a removed
     /// project's sessions, so the remove dialog says they keep running.
+    /// Whether the daemon keeps per-workspace view documents. An error means "not known yet",
+    /// so a caller does not remember it as unsupported.
+    pub async fn supports_workspace_view(&self) -> Result<bool, IpcError> {
+        self.supports_capability(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY)
+            .await
+    }
+
     pub async fn supports_close_workspace_sessions(&self) -> bool {
         self.supports_capability(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY)
             .await

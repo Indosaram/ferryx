@@ -2607,6 +2607,34 @@ fn layout_operations_route_to_the_layout_capability() {
 }
 
 #[test]
+fn view_operations_route_to_the_workspace_view_capability() {
+    let poll = Operation::ViewGet {
+        workspace_id: "ws-1".into(),
+        after_revision: Some(2),
+    };
+    assert!(!poll.is_mutation());
+    let route = poll.route().expect("route succeeds");
+    assert_eq!(route.capability, Some("workspaceViewV1"));
+    assert_eq!(route.segments, vec!["workspace", "view"]);
+    assert_eq!(route.budget_secs, Some(40));
+
+    let write = Operation::ViewPut {
+        workspace_id: "ws-1".into(),
+        base_revision: 2,
+        worktree_order: Some(vec!["main".into()]),
+        read: vec![],
+    };
+    assert!(write.is_mutation());
+    let route = write.route().expect("route succeeds");
+    assert_eq!(route.method, Method::PUT);
+    assert!(route.conflict_is_answer);
+    assert!(route.idempotent);
+    let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["baseRevision"], 2);
+    assert_eq!(body["worktreeOrder"], json!(["main"]));
+}
+
+#[test]
 fn layout_operations_carry_their_contract_kind_names() {
     let read = Operation::LayoutGet {
         workspace_id: "ws-1".into(),

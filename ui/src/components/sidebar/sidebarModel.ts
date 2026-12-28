@@ -22,6 +22,7 @@ import {
   worktreeRowHost,
 } from "./sidebarLabels";
 import { deduplicateSidebarProjects, resolveSshHostToPairedHost } from "./sidebarDedup";
+import { applyOwnerOrder, type OwnerOrders } from "./ownerOrder";
 import { applyWorktreeOrder, groupWorktreesByProject, worktreeSortableId, type SidebarRowsInput } from "./sidebarRows";
 import {
   pairedSlotStatus,
@@ -124,6 +125,8 @@ export type SidebarModelInput = SidebarRowsInput & {
    * Ignored for any workspace the server model already orders.
    */
   readonly worktreeOrder: WorktreeOrder;
+  /** The owner daemons' orders by workspace id; they win over `worktreeOrder`. */
+  readonly ownerOrders?: OwnerOrders;
   /**
    * The server-owned order (`workspaceId -> lifecycle keys`). This is the authority: a workspace
    * present here is ordered by it and `worktreeOrder` is never consulted for that workspace, so
@@ -373,7 +376,8 @@ export function buildSidebarModelWithRows(input: SidebarModelInput): SidebarMode
   const worktreeByKey = new Map<string, Worktree>();
   const projects = groups.map((group) => {
     const workspaceId = group.primaryProject.workspaceId;
-    const orderedRows = applyLaneOrder(rowsByProject.get(workspaceId) ?? [], workspaceId, input.laneOrder, laneOrderScope(group, ownerOf));
+    const ownerOrdered = applyOwnerOrder(rowsByProject.get(workspaceId) ?? [], workspaceId, dedupedProjects, input.ownerOrders);
+    const orderedRows = applyLaneOrder(ownerOrdered, workspaceId, input.laneOrder, laneOrderScope(group, ownerOf));
     const node = projectNode(group, orderedRows, input, ownerOf);
     if (isStandaloneRemoteGroup(group)) {
       const standaloneNode = node.worktrees[0];

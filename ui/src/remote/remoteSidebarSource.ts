@@ -5,6 +5,7 @@ import { buildSidebarModel, type SidebarModel } from "../components/sidebar/side
 import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
+import { decodeWorkspaceView } from "../lib/workspaceView";
 import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP } from "../components/sidebar/sidebarSessionSignals";
 import { isSidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
@@ -233,6 +234,7 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
   for (const { project, ready } of parsed) if (!ready) listingFailures[project.workspaceId] = "Project unavailable";
   const ready = parsed.filter((entry) => entry.ready).map((entry) => entry.project);
   const rows: Record<string, Worktree[]> = {};
+  const ownerOrders: Record<string, readonly string[]> = {};
   const stateRequest = request(fetchLike, "/api/v1/workspace/state").catch(() => null);
   // At most four listings are in flight, like discovery; one project's failure marks only it.
   let next = 0;
@@ -242,6 +244,11 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
       try {
         const data = await requireOk(fetchLike, `/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(workspaceId)}`);
         rows[workspaceId] = (Array.isArray(data.worktrees) ? data.worktrees : []).flatMap((raw) => worktreeOf(raw) ?? []);
+        // Optional: a machine without `workspaceViewV1` keeps its own listing order, as does one
+        // whose view read fails.
+        const view = await request(fetchLike, `/api/v1/workspace/view?workspaceId=${encodeURIComponent(workspaceId)}`).catch(() => null);
+        const order = view && ok(view) ? decodeWorkspaceView(objectOf(view.data)?.view)?.worktreeOrder : undefined;
+        if (order?.length) ownerOrders[workspaceId] = order;
       } catch (err) {
         if (!(err instanceof SidebarRequestError)) throw err;
         if (err.code === SIDEBAR_OFFLINE) throw err;
@@ -264,6 +271,7 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
     remoteState: { hosts: {}, activeHostId: null, discovering: false },
     reachability: () => ({ supported: false, entry: null }),
     worktreeOrder: {},
+    ownerOrders,
     collapsedGroupIds: new Set(),
     // No desktop published its preference, so nothing asks to hide the Supervisor entry: an
     // account-mode remote shows it, as the phone tab bar always does.

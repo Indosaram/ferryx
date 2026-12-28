@@ -3081,6 +3081,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_layout_get,
         cmd_layout_put,
         cmd_layout_wait,
+        cmd_workspace_view_get,
+        cmd_workspace_view_put,
         ipc::project_remote::cmd_project_list_remote,
         ipc::project_remote::cmd_project_register_remote,
         ipc::project_remote::cmd_ssh_list_directories,

@@ -10,6 +10,7 @@ import { deduplicateSidebarProjects } from "../components/sidebar/sidebarDedup";
 import { groupProjects } from "./projectGrouping";
 import { useSshHosts } from "./sshHosts";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { useWorkspaceViews } from "../state/workspaceViewSync";
 import { loadCollapsedProjects, loadWorktreeOrder, subscribeSidebarPersistence, type LaneOwner, type SidebarLaneLifecycle } from "./sidebarPersistence";
 import { syncDesktopSidebar, toIpcError, type RegisteredProject } from "./tauri";
 import type { ActiveAgent, Worktree } from "./types";
@@ -138,6 +139,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
     () => deduplicateSidebarProjects(projects, hosts, remoteState, protectedWorkspaceIds),
     [projects, hosts, remoteState, protectedWorkspaceIds],
   );
+  const { orders: ownerOrders, unreadPaths: ownerUnreadPaths } = useWorkspaceViews();
   const [persistenceVersion, bumpPersistence] = useReducer((version: number) => version + 1, 0);
   useEffect(() => {
     const unsubscribe = subscribeSidebarPersistence(bumpPersistence);
@@ -156,6 +158,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
     const emptyGroupIds = emptyProjectGroupIds(groupProjects(dedupedProjects), emptyKey === "" ? [] : emptyKey.split("\n"));
     return {
       worktreeOrder: loadWorktreeOrder(),
+      ownerOrders,
       collapsedGroupIds: collapsedGroupIds ??
         initialCollapsedProjects({ stored: loadCollapsedProjects(), projects: dedupedProjects, activeProjectId, emptyGroupIds }),
       ...(laneOrder ? { laneOrder } : {}),
@@ -163,9 +166,13 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
       ...(laneOwners ? { laneOwners } : {}),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- persistenceVersion invalidates the storage reads inside
-  }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds]);
+  }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds, ownerOrders]);
   const built = useSidebarModel({ projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}), ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}) }, persisted).model;
-  const { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agents } = input;
+  const { activityByWorktreePath, activityByWorktreeKey, agents } = input;
+  const unreadWorktreePaths = useMemo(
+    () => ({ ...input.unreadWorktreePaths, ...ownerUnreadPaths }),
+    [input.unreadWorktreePaths, ownerUnreadPaths],
+  );
   const model = useMemo(() => enabled
     ? {
         ...built,
