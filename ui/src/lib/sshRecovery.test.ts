@@ -130,15 +130,26 @@ describe("SSH recovery", () => {
       agentSessionId: "agent-owned" });
   });
 
-  it("ends an owned pane its target no longer lists, without a resume", () => {
+  it.each([
+    ["a recorded end", "restored", true, "ended"],
+    ["no record", "restored", false, "lost"],
+    ["a restore in progress", "restoring", false, "kept"],
+    ["a failed restore", "failed", false, "kept"],
+  ] as const)("settles an owned pane with %s", (_case, continuity, endRecorded, outcome) => {
+    const owned = { ...session, continuity: { state: continuity, owned: true } };
     const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(),
-      sessions: { pane: { ...session, continuity: { state: "restored", owned: true } } } };
-    const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS",
-      status: { ...sshAuthority, sessionId: "stable", state: "expired", generation: 3, replayGap: null,
-        failure: { kind: "expired", message: "Remote target exited" } } });
+      sessions: { pane: owned } };
+    const next = workspaceReducer(state, endRecorded
+      ? { type: "REMOTE_SESSION_GONE", sessionId: "pane", backendSessionId: "stable", endRecorded }
+      : { type: "SESSION_REMOTE_STATUS", status: { ...sshAuthority, sessionId: "stable", state: "expired",
+          generation: 3, replayGap: null, failure: { kind: "expired", message: "Remote target exited" } } });
 
-    expect(next.sessions.pane).toMatchObject({ backendSessionId: "stable", lifecycle: "exited",
-      backendUnavailableReason: null, continuity: { state: "none", owned: true, reason: "endedByOwner" } });
+    expect(next.sessions.pane).toMatchObject({
+      ended: { backendSessionId: "stable", backendUnavailableReason: null,
+        continuity: { state: "none", owned: true, reason: "endedByOwner" } },
+      lost: { backendSessionId: "standby:pane", backendUnavailableReason: REMOTE_SESSION_GONE_REASON, continuity: null },
+      kept: { backendSessionId: "stable", continuity: owned.continuity },
+    }[outcome]);
   });
 
   it.each([
@@ -311,7 +322,7 @@ describe("SSH recovery", () => {
 
   const expired = { state: "expired" as const, generation: 0, failure: { kind: "disconnected" as const, message: "SESSION_NOT_FOUND" } };
   const answer = (paired: object) => ({ type: "remoteSessionDetailsOk" as const, details: null, legacyDirectSsh: false, paired: paired as never });
-  const gone = { type: "REMOTE_SESSION_GONE", sessionId: "pane", backendSessionId: "stable", ownerRestores: true };
+  const gone = { type: "REMOTE_SESSION_GONE", sessionId: "pane", backendSessionId: "stable", endRecorded: true };
 
   it.each(["ended", "closed"])("settles a pane its target no longer has as ended (%s)", async endedOnTarget => {
     const dispatch = vi.fn();
