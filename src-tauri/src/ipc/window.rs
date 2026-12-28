@@ -161,6 +161,7 @@ pub fn note_window_close_requested<R: Runtime>(window: &Window<R>) {
         && has_other_app_window(window.app_handle(), window.label())
     {
         closed_labels().lock().insert(window.label().to_string());
+        crate::ipc::session::note_window_closed_by_user(window.label());
         schedule_windows_save(window.app_handle());
     }
 }
@@ -318,10 +319,15 @@ pub async fn cmd_window_new<R: Runtime>(
         }
     }
     let label = new_window_label();
-    if let Some(source) = clone_from {
-        crate::ipc::session::clone_window_session(&app, &source, &label).await?;
-    }
-    build_app_window(&app, &label, bounds).await
+    let Some(source) = clone_from else {
+        return build_app_window(&app, &label, bounds).await;
+    };
+    // Until the window is open its copied file looks like a closed window's.
+    crate::ipc::session::assign_window_session(&label, &source);
+    crate::ipc::session::clone_window_session(&app, &source, &label).await?;
+    let built = build_app_window(&app, &label, bounds).await;
+    crate::ipc::session::release_window_session(&label);
+    built
 }
 
 /// Labels of the open app windows (`main` and `ws-*`).

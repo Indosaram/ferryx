@@ -79,6 +79,7 @@ import type {
   PairedRecoveryStatus,
   PairedSessionRetryResult,
   PaneContinuity,
+  PersistedWorkspaceSession,
   SetBadgeCountResult,
   SplitAttachAttempt,
   SplitOperationRequest,
@@ -2307,6 +2308,19 @@ export async function workspaceViewPut(
 export async function clearSession(): Promise<void> {
   if (!isTauri()) return;
   return invokeCommand<void>('cmd_session_clear');
+}
+
+/** A secondary window that left a session file and will not be reopened as a window. */
+export type ClosedWindowSession = {
+  label: string;
+  /** The person closed it while this app ran; an older file may name sessions long gone. */
+  closedNow: boolean;
+};
+
+/** The closed windows' files this window is to take over; no other window is given them meanwhile. */
+export async function claimClosedWindowSessions(): Promise<ClosedWindowSession[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<ClosedWindowSession[]>('cmd_session_claim_closed_windows');
 }
 
 /** Reads a closed secondary window's session file, so that its panes can move to this window. */

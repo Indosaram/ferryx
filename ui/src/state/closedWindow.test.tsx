@@ -60,9 +60,9 @@ describe("moving the panes of a closed window", () => {
         getState: () => view.result.current.state,
         dispatch: view.result.current.dispatchWorkspaceAction,
       }).dispatch(action);
-      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch));
+      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch, { project: (workspaceId) => ({ workspaceId, repoRoot: "/repo" }) }));
     };
-    return { move, state: () => view.result.current.state };
+    return { move, state: () => view.result.current.state, dispatch: (action: WorkspaceAction) => view.result.current.dispatchWorkspaceAction(action) };
   }
 
   it("keeps every pane that is not recorded as ended, once, in its own worktree", async () => {
@@ -88,6 +88,36 @@ describe("moving the panes of a closed window", () => {
     expect(backends).toEqual(expect.arrayContaining(["b-main", "b-other", "b-restoring", "b-unlisted"]));
     expect(main.state().worktrees.map((row) => row.path)).toEqual(["/repo", "/repo/feature"]);
     expect(main.state().layout.activeTabId).toBe(activeTabId);
+  });
+
+  it("moves only what the owner of a file from an earlier close still holds, once", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([
+      { sessionId: "b-main", worktreePath: "/repo", running: true },
+      { sessionId: "b-running", worktreePath: "/repo", running: true },
+      { sessionId: "b-failed", worktreePath: "/repo", running: false, continuity: { state: "failed", owned: true } },
+    ]);
+    const main = await openMain([{ id: "main", backend: "b-main" }]);
+    const project = (workspaceId: string) => (workspaceId === "removed" ? undefined : { workspaceId, repoRoot: "/repo" });
+    const answer = (completeness: "complete" | "partial") => async () =>
+      Object.assign([...await tauriMocks.listTerminalSessions()], { completeness });
+    const closed = saved({
+      open: [{ id: "copy", backend: "b-main" }, { id: "running", backend: "b-running" }, { id: "failed", backend: "b-failed" }, { id: "old", backend: "b-old" }],
+      removed: [{ id: "gone", backend: "b-running" }],
+    });
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => createOwnedWorkspaceAccess(workspaceId, {
+      isMounted: () => workspaceId === "open",
+      getState: main.state,
+      dispatch: main.dispatch,
+    }).dispatch(action);
+
+    const partial = await moveClosedWindowPanes(closed, async () => null, dispatch, { project, listTerminalSessions: answer("partial") });
+    expect(partial).toMatchObject({ unknown: true, changed: [] });
+    expect(shown(main.state())).toEqual(["main@/repo"]);
+
+    const result = await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { project, listTerminalSessions: answer("complete") }));
+    expect(result.changed).toEqual(["open"]);
+    expect(shown(main.state())).toEqual(["failed@/repo", "main@/repo", "running@/repo"]);
+    expect(getWorkspaceSnapshot("removed")).toBeNull();
   });
 
   it("adds them beside this window's own saved panes in a project it has not opened", async () => {

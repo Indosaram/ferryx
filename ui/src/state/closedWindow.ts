@@ -1,7 +1,7 @@
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
-import type { PersistedWorkspaceSession, TerminalSession, Worktree } from "../lib/types";
+import type { PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
 import { createLayoutState } from "./layout";
-import { isRecordedEnded } from "./ownerHeldSessions";
+import { isRecordedEnded, ownerHeldSessions } from "./ownerHeldSessions";
 import { canonicalPath, shownPanes, type ShownPane } from "./shownPanes";
 import { prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
 import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
@@ -24,28 +24,51 @@ function withFreeId(session: TerminalSession, taken: WorkspaceState["sessions"])
     ? { attachTuple: { ...session.attachTuple, frontendSessionId: id, paneIdentity: id, bindingKey: "" } } : {}) };
 }
 
+export type MoveOptions = {
+  /** The project as it is registered now; a removed one keeps none of its panes. */
+  project: (workspaceId: string) => RegisteredProject | undefined;
+  /** Set for a file left by an earlier close: asks which of its sessions are still there. */
+  listTerminalSessions?: () => Promise<TerminalSessionList>;
+};
+
 /**
  * Moves the terminal panes of a deliberately closed window into this one, each as a background tab
  * of its own worktree: running, restoring, asleep or unlisted alike, so that this window settles
  * them as it settles its own. Only a pane recorded as ended, or one shown here already, stays out.
  * Returns the workspaces that changed and every session the closed window's file named.
+ *
+ * With `listTerminalSessions` (a file left by an earlier close) only panes their owner lists as running, restoring or
+ * resumable move, and every workspace holding one counts as changed, so that a retry saves it too.
+ * `unknown` means an owner could not say: nothing moved, and the file must stay.
  */
 export async function moveClosedWindowPanes(
   closed: PersistedWorkspaceSession,
   /** This window's own saved session, for a project it has not read yet. */
   loadOwn: () => Promise<PersistedWorkspaceSession | null>,
   dispatch: (workspaceId: string, action: WorkspaceAction) => void,
-): Promise<{ changed: string[]; named: Set<string> }> {
+  { project, listTerminalSessions }: MoveOptions,
+): Promise<{ changed: string[]; named: Set<string>; unknown: boolean }> {
   const changed: string[] = [];
   const named = new Set<string>();
+  const found: Array<{ workspaceId: string; saved: WorkspaceState; open: ShownPane[] }> = [];
+  // Every owner answers before the first pane moves.
   for (const workspaceId of Object.keys(closed.workspaces)) {
     const saved = await readSavedWorkspace(workspaceId, closed);
     if (!saved) continue;
     const all = shownPanes(saved);
     for (const { session } of all) if (session.backendSessionId) named.add(session.backendSessionId);
-    const open = all.filter(({ session }) => !isRecordedEnded(session, workspaceId));
-    if (open.length === 0) continue;
-
+    if (!project(workspaceId)) continue;
+    let open = all.filter(({ session }) => !isRecordedEnded(session, workspaceId));
+    if (listTerminalSessions && open.length > 0) {
+      let unlookable = false;
+      const held = await ownerHeldSessions(workspaceId, project(workspaceId), listTerminalSessions,
+        () => { unlookable = true; });
+      open = held ? open.filter(({ session }) => held(session, false)) : [];
+      if (!held || unlookable) return { changed, named, unknown: true };
+    }
+    if (open.length > 0) found.push({ workspaceId, saved, open });
+  }
+  for (const { workspaceId, saved, open } of found) {
     if (!getWorkspaceSnapshot(workspaceId)) {
       const own = await loadOwn();
       const ownState = own ? await readSavedWorkspace(workspaceId, own) : null;
@@ -60,7 +83,10 @@ export async function moveClosedWindowPanes(
     const moving: ShownPane[] = open
       .filter(({ session }) => !shownHere.some((pane) => isSamePane(pane.session, session)))
       .map((pane) => ({ ...pane, session: withFreeId(pane.session, here.sessions) }));
-    if (moving.length === 0) continue;
+    if (moving.length === 0) {
+      if (listTerminalSessions) changed.push(workspaceId);
+      continue;
+    }
     // A background tab wakes when it is opened, whatever the restore policy says about visible ones.
     const { sessions } = prepareDiskRestoredState(workspaceId,
       { ...saved, sessions: Object.fromEntries(moving.map(({ session }) => [session.id, session])) }, "lazy");
@@ -83,5 +109,5 @@ export async function moveClosedWindowPanes(
     wakeLocalSessionRecovery(workspaceId);
     changed.push(workspaceId);
   }
-  return { changed, named };
+  return { changed, named, unknown: false };
 }

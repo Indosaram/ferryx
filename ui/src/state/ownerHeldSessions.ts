@@ -44,6 +44,8 @@ export async function ownerHeldSessions(
   workspaceId: string,
   project: RegisteredProject | undefined,
   listTerminalSessions: (() => Promise<TerminalSessionList>) | undefined,
+  /** Told when a pane cannot be looked up in the answer, for a caller that needs the owner to list it. */
+  onUnlookable?: () => void,
 ): Promise<((session: TerminalSession, worktreeDeletedHere: boolean) => boolean) | null> {
   if (isPairedWorkspaceId(workspaceId)) {
     const hostId = project?.target?.kind === "pairedDaemon" ? project.target.hostId : null;
@@ -58,7 +60,10 @@ export async function ownerHeldSessions(
       const ownerId = ownerSessionIdOf(session)
         ?? (session.backendSessionId ? owningBackendSessionId(session.id, session.backendSessionId) : null);
       // A pane whose owner id is not known yet cannot be looked up, so it is not proven gone.
-      if (!ownerId || isPairedProxySessionId(ownerId)) return true;
+      if (!ownerId || isPairedProxySessionId(ownerId)) {
+        onUnlookable?.();
+        return true;
+      }
       const row = rows.get(ownerId);
       return row !== undefined && isHeld(row);
     };
@@ -70,7 +75,11 @@ export async function ownerHeldSessions(
   const rows = new Map(listed.map((row) => [row.sessionId, row] as const));
   return (session, worktreeDeletedHere) => {
     const row = rows.get(session.backendSessionId ?? session.id);
-    if (isSsh) return !isSshSessionEnded(session, row);
+    if (isSsh) {
+      // An unreachable SSH session is left out of the list.
+      if (!row) onUnlookable?.();
+      return !isSshSessionEnded(session, row);
+    }
     // Nothing brings back a failed pane whose worktree the user deleted.
     if (worktreeDeletedHere && row?.running === false && row.continuity?.state === "failed") return false;
     return row !== undefined && isHeld(row);

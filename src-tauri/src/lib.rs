@@ -3224,6 +3224,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_session_save,
         cmd_session_load,
         cmd_session_clear,
+        crate::ipc::session::cmd_session_claim_closed_windows,
         crate::ipc::session::cmd_session_load_closed_window,
         crate::ipc::session::cmd_session_discard_window,
         crate::ipc::window::cmd_window_new,
@@ -4649,6 +4650,8 @@ fn handle_app_window_destroyed<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let Some(target) = adopting_window(app, label) else {
         return;
     };
+    // Before the event: only the told window takes the file, until it closes itself.
+    crate::ipc::session::assign_window_session(label, target.label());
     let payload = WindowSessionsOrphanedPayload {
         label: label.to_string(),
         session_ids,
