@@ -264,7 +264,7 @@ import {
   type RemoteSessionInventoryEntry,
   isListedPane,
 } from "./remoteSessionInventory";
-import { findReplacementRow, isPaneEnded, paneContinuityNotice } from "../lib/paneContinuity";
+import { findReplacementRow, isPaneEnded, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
 import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
 
 const EXTERNAL_WORKTREE_SPAWN_V1 = "externalWorktreeSpawnV1";
@@ -2725,6 +2725,9 @@ export const RemoteHostConnection: React.FC<{
   /** A direct connection's pick of a held pane. `desktop` is where the desktop stood when it was
       made (or since it reached the pane), so a later report elsewhere means it moved on. */
   const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string } | null>(null);
+  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
+  /** The pane being retried, under its current id. */
+  const paneRetryInFlightRef = useRef<string | null>(null);
   const heldPickRef = useRef(heldPick);
   heldPickRef.current = heldPick;
   const directConnectionRef = useRef<string | null>(null);
@@ -3260,6 +3263,9 @@ export const RemoteHostConnection: React.FC<{
     }
     setOptimisticSessionId((optimistic) => (optimistic === heldSid ? replacement.sessionId : optimistic));
     setHeldPick((pick) => (pick?.sessionId === heldSid ? { ...pick, sessionId: replacement.sessionId } : pick));
+    // A refused Retry stays with its pane under the new id.
+    setPaneRetry((retry) => (retry?.sessionId === heldSid ? { ...retry, sessionId: replacement.sessionId } : retry));
+    if (paneRetryInFlightRef.current === heldSid) paneRetryInFlightRef.current = replacement.sessionId;
   }, []);
 
   directConnectionRef.current = activeTunnelConnection ? null : `${transportBaseUrl}\n${token}`;
@@ -4784,7 +4790,8 @@ export const RemoteHostConnection: React.FC<{
     const picked = requestedOption.sessionId;
     const held = activeTunnelConnection || createTerminal || !picked ? undefined
       : directHostRowsRef.current?.inventory.entries.find((entry) => entry.sessionId === picked);
-    if (held && !held.running && isListedPane(held)) {
+    // With no desktop window nothing confirms a selection, so a running pane is held here too.
+    if (held && isListedPane(held) && (!held.running || !model.context.activeTabId)) {
       // Shown here whether or not a desktop window takes the selection; one that does focuses its tab.
       setHeldPick({
         sessionId: held.sessionId,
@@ -5628,13 +5635,12 @@ export const RemoteHostConnection: React.FC<{
     : null;
   inventoryRef.current = activeMachineInventory;
   const selectedSessionEnded = selectedSessionEntry?.running === false && isPaneEnded(selectedSessionEntry.continuity);
-  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
-  const paneRetryInFlightRef = useRef<string | null>(null);
   const retrySelectedPane = async (sessionId: string): Promise<void> => {
     if (paneRetryInFlightRef.current === sessionId) return;
     paneRetryInFlightRef.current = sessionId;
     setPaneRetry({ sessionId, pending: true, error: null });
     let error: string | null = null;
+    let settledId = sessionId;
     try {
       const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}/restore`;
       const init = { method: "POST", headers: { Authorization: `Bearer ${token}` } };
@@ -5642,17 +5648,19 @@ export const RemoteHostConnection: React.FC<{
         ? tunnelRawToResponse(await activeTunnelConnection.transport.fetchLike(path, init))
         : await remoteFetch(transportBaseUrl, path, init);
       if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null;
-        error = typeof body?.error?.code === "string" ? body.error.code : `HTTP ${response.status}`;
+        const body = (await response.json().catch(() => null)) as { error?: { code?: unknown; details?: unknown } } | null;
+        const code = typeof body?.error?.code === "string" ? body.error.code : null;
+        error = paneRetryRefusal(code, body?.error?.details, code ?? `HTTP ${response.status}`);
       } else {
         await refreshWorkspaceRef.current();
       }
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
     } finally {
+      settledId = paneRetryInFlightRef.current ?? sessionId;
       paneRetryInFlightRef.current = null;
     }
-    setPaneRetry({ sessionId, pending: false, error });
+    setPaneRetry({ sessionId: settledId, pending: false, error });
   };
   /* An ended pane can be retried from any machine; its terminal stopped dialling, so remount it
      once the owner reports it running again. */
@@ -9216,9 +9224,11 @@ export const RemoteHostConnection: React.FC<{
   });
   // The phone's Sessions sheet lists what its home counts under this worktree: the home places a
   // session by its folder, so the strip alone misses shells another workspace id reported.
+  const directPhone = !desktopSidebar && !isAccountMode;
   const listedSessions = phoneHome
     ? listedWorktreeSessions(sidebarSections.find((section) => section.machineId === activeMachineId), model.context)
-    : null;
+    // A direct connection has one computer, and with no desktop window no worktree either.
+    : directPhone ? listedWorktreeSessions(sidebarSections[0], model.context) : null;
   const sheetStripTabs = listedSessions
     ? sessionStripTabs.filter((tab) =>
         tab.pane
@@ -10686,7 +10696,7 @@ export const RemoteHostConnection: React.FC<{
           const option = tab
             ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option)
             : session && listedSessions
-              ? sidebarSessionOption(effectiveModel, sidebarSections, { ...listedSessions.target, session })
+              ? sidebarSessionOption(effectiveModel, sidebarSections, { ...listedSessions.targetOf(session), session })
               : null;
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);

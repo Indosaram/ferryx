@@ -671,7 +671,7 @@ describe("phone home session ownership", () => {
       sessions: [entry("other-ws", { workspaceId: "ws-gone", cwd: "/home/u/notes" }), entry("in-app", { cwd: "/home/u/code/app" })],
     };
     const listed = listedWorktreeSessions(machine, { workspaceId: "ws-home", worktreeSlug: null });
-    expect(listed?.target.node).toBe(home);
+    expect(listed?.targetOf(listed.sessions[0]!).node).toBe(home);
     expect(listed?.sessions.map((e) => e.sessionId)).toEqual(["other-ws"]);
     expect([...(listed?.elsewhere ?? [])]).toEqual(["in-app"]);
     expect(listedWorktreeSessions(machine, { workspaceId: "ws-gone", worktreeSlug: null })).toBeNull();

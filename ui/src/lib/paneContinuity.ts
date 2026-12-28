@@ -60,3 +60,15 @@ export function paneContinuitySupport(hostId: string): boolean | undefined {
 export function resetPaneContinuitySupport(): void {
   hostSupport.clear();
 }
+
+/** A refused Retry in plain words. Only an agent that outlived its pane is named by the owner. */
+export function paneRetryRefusal(code: unknown, details: unknown, fallback: string): string {
+  if (code !== "PANE_NOT_RESTORABLE" && code !== "AGENT_SESSION_CONFLICT") return fallback;
+  const { survivorPid, survivorCommand } = (details ?? {}) as { survivorPid?: unknown; survivorCommand?: unknown };
+  const named = [
+    typeof survivorCommand === "string" ? survivorCommand : "",
+    typeof survivorPid === "number" ? `pid ${survivorPid}` : "",
+  ].filter(Boolean).join(", ");
+  if (!named) return "This terminal cannot be restored right now.";
+  return `An agent (${named}) is still running. Close this pane to end it, or end it yourself, then Retry.`;
+}

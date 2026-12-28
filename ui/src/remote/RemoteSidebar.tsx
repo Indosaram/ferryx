@@ -269,19 +269,33 @@ export function assignSessionsToWorktrees(
 export function listedWorktreeSessions(
   section: RemoteSidebarSection | undefined,
   open: { readonly workspaceId: string | null; readonly worktreeSlug: string | null; readonly worktreePath?: string | null },
-): { readonly target: RemoteSidebarTarget; readonly sessions: readonly RemoteSessionInventoryEntry[]; readonly elsewhere: ReadonlySet<string> } | null {
+): {
+  readonly targetOf: (session: RemoteSessionInventoryEntry) => RemoteSidebarTarget;
+  readonly sessions: readonly RemoteSessionInventoryEntry[];
+  readonly elsewhere: ReadonlySet<string>;
+} | null {
   if (!section?.model || !section.sessions) return null;
   const targets = section.model.projects.flatMap((project) => project.worktrees.map((node) => ({ machineId: section.machineId, project, node })));
   const rows = targets.filter(({ node }) => node.workspaceId === open.workspaceId && node.worktreeSlug === (open.worktreeSlug ?? null));
   const path = normalizeRemotePath(open.worktreePath ?? null);
   const target = rows.find(({ node }) => path !== null && normalizeRemotePath(node.path) === path) ?? rows[0];
-  if (!target) return null;
   const owned = assignSessionsToWorktrees(section.sessions, targets.map(({ node }) => node));
+  if (!target) {
+    if (open.workspaceId !== null) return null;
+    // No worktree is open: every session is listed, each opening in its own worktree.
+    const places = new Map(targets.flatMap((place) =>
+      (owned.get(place.node.key) ?? []).map((session) => [session.sessionId, place] as const)));
+    return {
+      targetOf: (session) => places.get(session.sessionId)!,
+      sessions: [...owned.values()].flat(),
+      elsewhere: new Set(),
+    };
+  }
   const elsewhere = new Set<string>();
   for (const [key, sessions] of owned) {
     if (key !== target.node.key) for (const session of sessions) elsewhere.add(session.sessionId);
   }
-  return { target, sessions: owned.get(target.node.key) ?? [], elsewhere };
+  return { targetOf: () => target, sessions: owned.get(target.node.key) ?? [], elsewhere };
 }
 
 type PhoneStatus = { readonly dot: string; readonly text: string; readonly tone: string };
@@ -492,7 +506,13 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
   const terminals = running.length - agents.length;
   const terminalsText = terminals > 0 ? `${terminals} ${terminals === 1 ? "terminal" : "terminals"}` : null;
   const slot = slotStatus(live.slot);
-  const select = () => { if (!disabled) sidebar.onSelect(target); };
+  const select = () => {
+    if (disabled) return;
+    // A row whose shells are all ended or restoring opens one of them, never another shell.
+    if (shells.length > 0 && !running.some((session) => session.running) && sidebar.onSelectSession) {
+      sidebar.onSelectSession({ ...target, session: shells[0]! });
+    } else sidebar.onSelect(target);
+  };
   const selectFooter = () => {
     if (disabled) return;
     if (shells.length > 0 && sidebar.onSelectSession) {
