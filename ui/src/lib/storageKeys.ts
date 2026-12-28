@@ -56,6 +56,8 @@ export const REMOTE_PHONE_ALERTS_PREFIX = "ferryx.remote.phoneAlerts.";
 export const VOICE_DICTIONARY_HINTS_STORAGE_KEY = "ferryx.voice.dictionaryHints";
 /** Remote terminal typing surface: "direct" (keystrokes stream) or "line" (edit, then send). */
 export const REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY = "ferryx.remote.terminalInputMode";
+/** Customizable mobile terminal key dock favorites and packs (JSON). */
+export const MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY = "ferryx.mobile.keyDockConfig:v1";
 /** Web/mobile WebRTC direct path to an account machine: "0" turns it off; on when unset. */
 export const REMOTE_DIRECT_PATH_STORAGE_KEY = "ferryx.remote.directPath";
 /** Remote terminal "Keep screen on" (Screen Wake Lock) preference: "true" or "false". */

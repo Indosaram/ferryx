@@ -1098,6 +1098,50 @@ describe("mobile terminal input lifecycle", () => {
       dockKey("Backspace");
       expect(sent()).toEqual(["\u007f"]);
     });
+
+    it("renders the compact pending-questions pill with count=2 and jumps on tap or Alt+A Agent/Q&A shortcut", () => {
+      const onJump = vi.fn();
+      render(
+        <RemoteTerminal
+          sessionId="a"
+          token="token-a"
+          pendingQuestionCount={2}
+          onJumpToPendingQuestions={onJump}
+        />,
+      );
+      establishReady();
+
+      const pill = screen.getByTestId("remote-terminal-pending-questions-pill");
+      expect(screen.getByTestId("remote-terminal-pending-questions-count")).toHaveTextContent("2");
+      expect(pill.className).toMatch(/min-h-11/);
+
+      // Tapping the pill jumps straight to the stacked agent question card without sending PTY bytes
+      fireEvent.click(pill);
+      expect(onJump).toHaveBeenCalledTimes(1);
+      expect(sent()).toEqual([]);
+
+      // Triggering the bound 질문 (Alt+A) shortcut from the Agent / Q&A pack also jumps to pending questions
+      dockKey("More keys");
+      fireEvent.click(screen.getByTestId("mobile-key-pack-agent-qa"));
+      dockKey("질문");
+      expect(onJump).toHaveBeenCalledTimes(2);
+      expect(sent()).toEqual([]);
+
+      window.localStorage.clear();
+    });
+
+    it("sends raw Alt+A bytes to PTY when no pending questions are waiting", () => {
+      window.localStorage.clear();
+      render(<RemoteTerminal sessionId="a" token="token-a" pendingQuestionCount={0} />);
+      establishReady();
+
+      expect(screen.queryByTestId("remote-terminal-pending-questions-pill")).toBeNull();
+      dockKey("More keys");
+      fireEvent.click(screen.getByTestId("mobile-key-pack-agent-qa"));
+      dockKey("질문");
+      expect(sent()).toEqual(["\u001ba"]);
+      window.localStorage.clear();
+    });
   });
 
   it("renders the desktop compatibility terminal without mobile globals or a key dock", () => {

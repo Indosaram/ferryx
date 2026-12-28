@@ -4,6 +4,7 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   CornerDownLeft,
   Delete,
@@ -12,10 +13,56 @@ import {
   Maximize2,
   Minimize2,
   Move,
+  Pencil,
+  Plus,
+  RotateCcw,
   SlidersHorizontal,
+  Trash2,
 } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { MobileSheet } from "../remote/chat/MobileSheet";
 import { haptic } from "../remote/haptics";
+import {
+  addFavoriteKey,
+  AGENT_QA_PACK_ID,
+  BUILTIN_AGENT_QA_KEYS,
+  BUILTIN_KEY_PACKS,
+  CORE_PACK_ID,
+  DEFAULT_MOBILE_KEY_DOCK_CONFIG,
+  formatSequenceCaption,
+  loadMobileKeyDockConfig,
+  parseKeySequenceInput,
+  removeFavoriteKey,
+  reorderFavoriteKey,
+  resetMobileKeyDockConfig,
+  saveMobileKeyDockConfig,
+  validateCustomKeyInput,
+  type CustomKeyEntry,
+  type KeyPack,
+  type KeyPackId,
+  type MobileKeyDockConfig,
+} from "./mobileKeyDockConfig";
+
+export {
+  addFavoriteKey,
+  AGENT_QA_PACK_ID,
+  BUILTIN_AGENT_QA_KEYS,
+  BUILTIN_KEY_PACKS,
+  CORE_PACK_ID,
+  DEFAULT_MOBILE_KEY_DOCK_CONFIG,
+  formatSequenceCaption,
+  loadMobileKeyDockConfig,
+  parseKeySequenceInput,
+  removeFavoriteKey,
+  reorderFavoriteKey,
+  resetMobileKeyDockConfig,
+  saveMobileKeyDockConfig,
+  validateCustomKeyInput,
+  type CustomKeyEntry,
+  type KeyPack,
+  type KeyPackId,
+  type MobileKeyDockConfig,
+};
 
 export type DockModifierState = "off" | "oneshot" | "locked";
 
@@ -185,6 +232,63 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
   const [trackpadOpen, setTrackpadOpen] = useState(false);
   const [miniPosition, setMiniPosition] = useState<MiniDockPosition | null>(null);
   const [ownModifiers, setOwnModifiers] = useState<DockModifiers>(NO_DOCK_MODIFIERS);
+  const [dockConfig, setDockConfig] = useState<MobileKeyDockConfig>(() => loadMobileKeyDockConfig());
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [draftLabel, setDraftLabel] = useState("");
+  const [draftSequence, setDraftSequence] = useState("");
+  const [editorError, setEditorError] = useState<string | null>(null);
+
+  const updateDockConfig = useCallback((updater: (current: MobileKeyDockConfig) => MobileKeyDockConfig) => {
+    setDockConfig((current) => {
+      const next = updater(current);
+      saveMobileKeyDockConfig(next);
+      return next;
+    });
+  }, []);
+
+  const allPacks: readonly KeyPack[] = [...BUILTIN_KEY_PACKS, ...dockConfig.customPacks];
+  const activePack = allPacks.find((pack) => pack.id === dockConfig.activePackId) ?? BUILTIN_KEY_PACKS[0]!;
+
+  const selectPack = (packId: string) => {
+    vibrate();
+    updateDockConfig((current) => ({ ...current, activePackId: packId }));
+  };
+
+  const triggerCustomKey = (entry: CustomKeyEntry) => {
+    vibrate();
+    onSendKeyRef.current(entry.sequence);
+  };
+
+  const handleAddFavorite = (event: React.FormEvent) => {
+    event.preventDefault();
+    const validation = validateCustomKeyInput(draftLabel, draftSequence);
+    if (!validation.ok) {
+      setEditorError(validation.error);
+      return;
+    }
+    setEditorError(null);
+    updateDockConfig((current) => addFavoriteKey(current, validation.entry));
+    setDraftLabel("");
+    setDraftSequence("");
+  };
+
+  const handleAddPresetFavorite = (preset: CustomKeyEntry) => {
+    setEditorError(null);
+    updateDockConfig((current) =>
+      addFavoriteKey(current, {
+        label: preset.label,
+        sequence: preset.sequence,
+        chordLabel: preset.chordLabel,
+      }),
+    );
+  };
+
+  const handleResetDefaults = () => {
+    setEditorError(null);
+    setDraftLabel("");
+    setDraftSequence("");
+    setDockConfig(resetMobileKeyDockConfig());
+  };
   const lastTapRef = useRef<Record<DockModifierName, number>>({ ctrl: 0, alt: 0, shift: 0 });
   const modifiers = controlledModifiers ?? ownModifiers;
   // Repeat and long-press timers fire after the render that armed them, so they read the latest
@@ -451,48 +555,134 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
       className={`z-30 w-full select-none touch-manipulation border-t border-chat-border bg-chat-surface ${keyboardOpen ? "" : "pb-safe"}`}
     >
       {isExpanded && (
-        <div data-testid="mobile-key-dock-more" className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1 px-2 pt-2">
-          <KeyButton label="~" onClick={() => triggerKey("~")} />
-          <KeyButton label="`" onClick={() => triggerKey("`")} />
-          <KeyButton label="|" onClick={() => triggerKey("|")} />
-          <KeyButton label="/" onClick={() => triggerKey("/")} />
-          <KeyButton label="\" onClick={() => triggerKey("\\")} />
-          <KeyButton label="-" onClick={() => triggerKey("-")} />
-          <KeyButton label="_" onClick={() => triggerKey("_")} />
-          <KeyButton label="=" onClick={() => triggerKey("=")} />
-          <KeyButton label="PgUp" ariaLabel="Page up" onClick={() => triggerKey("pageup")} />
-          <KeyButton label="PgDn" ariaLabel="Page down" onClick={() => triggerKey("pagedown")} />
-          <KeyButton label="Home" onClick={() => triggerKey("home")} />
-          <KeyButton label="End" onClick={() => triggerKey("end")} />
-          <KeyButton label="Ctrl-Z" onClick={() => triggerKey("ctrl-z")} />
-          <KeyButton label="Ctrl-D" onClick={() => triggerKey("ctrl-d")} />
-          {CHORD_KEYS.map(([label, name, action]) => (
-            <KeyButton key={action} label={label} ariaLabel={name} onClick={() => triggerKey(action)} />
-          ))}
-          {onPasteText ? (
-            <KeyButton
-              icon={<ClipboardPaste className={ARROW_ICON} aria-hidden="true" />}
-              ariaLabel="Paste"
-              title="Paste"
-              onClick={paste}
-            />
-          ) : null}
-          <KeyButton
-            icon={<Move className={ARROW_ICON} aria-hidden="true" />}
-            ariaLabel="Arrow pad"
-            title="Arrow pad"
-            active={trackpadOpen}
-            pressed={trackpadOpen}
-            onClick={() => setTrackpadOpen(!trackpadOpen)}
-          />
-          <KeyButton
-            icon={<Minimize2 className={ARROW_ICON} aria-hidden="true" />}
-            ariaLabel="Mini dock"
-            title="Shrink to a floating mini dock"
-            onClick={enterMiniDock}
-          />
+        <div data-testid="mobile-key-dock-more" className="flex flex-col gap-1.5 px-2 pt-2">
+          <div
+            data-testid="mobile-key-dock-pack-bar"
+            role="tablist"
+            aria-label="Key packs"
+            className="flex flex-wrap items-center gap-1"
+          >
+            {allPacks.map((pack) => {
+              const selected = pack.id === activePack.id;
+              return (
+                <button
+                  key={pack.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  data-testid={`mobile-key-pack-${pack.id}`}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => selectPack(pack.id)}
+                  className={`flex min-h-11 items-center justify-center rounded border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+                    selected
+                      ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
+                      : "border-chat-border bg-chat-surface-raised text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground"
+                  }`}
+                >
+                  {pack.name}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              data-testid="mobile-key-dock-customize"
+              aria-label="Customize keys"
+              title="Customize key bar"
+              onClick={() => {
+                vibrate();
+                setEditorError(null);
+                setEditorOpen(true);
+              }}
+              className="ml-auto flex min-h-11 items-center justify-center gap-1 rounded border border-chat-border bg-chat-surface-raised px-2.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Pencil className="size-3.5" aria-hidden="true" />
+              <span>Customize</span>
+            </button>
+          </div>
+
+          {activePack.id === CORE_PACK_ID ? (
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(2.75rem,1fr))] gap-1">
+              <KeyButton label="~" onClick={() => triggerKey("~")} />
+              <KeyButton label="`" onClick={() => triggerKey("`")} />
+              <KeyButton label="|" onClick={() => triggerKey("|")} />
+              <KeyButton label="/" onClick={() => triggerKey("/")} />
+              <KeyButton label="\" onClick={() => triggerKey("\\")} />
+              <KeyButton label="-" onClick={() => triggerKey("-")} />
+              <KeyButton label="_" onClick={() => triggerKey("_")} />
+              <KeyButton label="=" onClick={() => triggerKey("=")} />
+              <KeyButton label="PgUp" ariaLabel="Page up" onClick={() => triggerKey("pageup")} />
+              <KeyButton label="PgDn" ariaLabel="Page down" onClick={() => triggerKey("pagedown")} />
+              <KeyButton label="Home" onClick={() => triggerKey("home")} />
+              <KeyButton label="End" onClick={() => triggerKey("end")} />
+              <KeyButton label="Ctrl-Z" onClick={() => triggerKey("ctrl-z")} />
+              <KeyButton label="Ctrl-D" onClick={() => triggerKey("ctrl-d")} />
+              {CHORD_KEYS.map(([label, name, action]) => (
+                <KeyButton key={action} label={label} ariaLabel={name} onClick={() => triggerKey(action)} />
+              ))}
+              {onPasteText ? (
+                <KeyButton
+                  icon={<ClipboardPaste className={ARROW_ICON} aria-hidden="true" />}
+                  ariaLabel="Paste"
+                  title="Paste"
+                  onClick={paste}
+                />
+              ) : null}
+              <KeyButton
+                icon={<Move className={ARROW_ICON} aria-hidden="true" />}
+                ariaLabel="Arrow pad"
+                title="Arrow pad"
+                active={trackpadOpen}
+                pressed={trackpadOpen}
+                onClick={() => setTrackpadOpen(!trackpadOpen)}
+              />
+              <KeyButton
+                icon={<Minimize2 className={ARROW_ICON} aria-hidden="true" />}
+                ariaLabel="Mini dock"
+                title="Shrink to a floating mini dock"
+                onClick={enterMiniDock}
+              />
+            </div>
+          ) : (
+            <div
+              data-testid="mobile-key-dock-pack-keys"
+              className="grid grid-cols-[repeat(auto-fill,minmax(4.75rem,1fr))] gap-1"
+            >
+              {activePack.keys.map((entry) => (
+                <KeyButton
+                  key={entry.id}
+                  label={entry.label}
+                  ariaLabel={entry.label}
+                  title={entry.chordLabel ? `${entry.label} (${entry.chordLabel})` : entry.label}
+                  testId={`mobile-key-pack-key-${entry.id}`}
+                  className="px-2 text-xs"
+                  onClick={() => triggerCustomKey(entry)}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
+
+      {dockConfig.favorites.length > 0 && (!compact || isExpanded) ? (
+        <div
+          data-testid="mobile-key-dock-favorites"
+          aria-label="Favorite keys"
+          className="flex flex-wrap gap-1 px-1.5 pt-1.5"
+        >
+          {dockConfig.favorites.map((fav) => (
+            <KeyButton
+              key={fav.id}
+              label={fav.label}
+              ariaLabel={fav.label}
+              title={fav.chordLabel ? `${fav.label} (${fav.chordLabel})` : fav.label}
+              testId={`mobile-key-favorite-${fav.id}`}
+              className="px-2 text-xs"
+              onClick={() => triggerCustomKey(fav)}
+            />
+          ))}
+        </div>
+      ) : null}
 
       {isExpanded && trackpadOpen ? (
         <div className="grid grid-cols-[auto_1fr] gap-2 px-2 pt-2">
@@ -588,6 +778,163 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
         </div>
       ) : null}
       <div className="h-1.5" aria-hidden="true" />
+
+      <MobileSheet
+        open={editorOpen}
+        onOpenChange={(open) => {
+          setEditorOpen(open);
+          if (!open) setEditorError(null);
+        }}
+        title="Customize Key Bar"
+        ariaLabel="Customize key bar"
+        testId="mobile-key-editor-sheet"
+      >
+        <div className="flex flex-col gap-4 px-2 py-2">
+          <form onSubmit={handleAddFavorite} className="flex flex-col gap-2" noValidate>
+            <div className="text-xs font-semibold uppercase tracking-wide text-chat-foreground-secondary">
+              Add Favorite Key
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex flex-col gap-1 text-xs text-chat-foreground-secondary">
+                <span>Label</span>
+                <input
+                  type="text"
+                  aria-label="Key label"
+                  data-testid="mobile-key-editor-label"
+                  value={draftLabel}
+                  onChange={(event) => {
+                    setDraftLabel(event.target.value);
+                    if (editorError) setEditorError(null);
+                  }}
+                  placeholder="질문"
+                  className="min-h-11 rounded border border-chat-border bg-chat-screen px-2.5 text-sm text-chat-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-chat-foreground-secondary">
+                <span>Chord or sequence</span>
+                <input
+                  type="text"
+                  aria-label="Chord or sequence"
+                  data-testid="mobile-key-editor-sequence"
+                  value={draftSequence}
+                  onChange={(event) => {
+                    setDraftSequence(event.target.value);
+                    if (editorError) setEditorError(null);
+                  }}
+                  placeholder="Alt+A or /answer"
+                  className="min-h-11 rounded border border-chat-border bg-chat-screen px-2.5 font-mono text-sm text-chat-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                />
+              </label>
+            </div>
+            {editorError ? (
+              <p
+                role="alert"
+                data-testid="mobile-key-editor-error"
+                className="text-xs font-medium text-chat-danger"
+              >
+                {editorError}
+              </p>
+            ) : null}
+            <button
+              type="submit"
+              data-testid="mobile-key-editor-add"
+              className="flex min-h-11 items-center justify-center gap-1.5 rounded border border-chat-primary bg-chat-primary px-3 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              <span>Add key</span>
+            </button>
+          </form>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="text-xs font-semibold uppercase tracking-wide text-chat-foreground-secondary">
+              Agent / Q&amp;A Presets
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {BUILTIN_AGENT_QA_KEYS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`mobile-key-editor-preset-${preset.id}`}
+                  onClick={() => handleAddPresetFavorite(preset)}
+                  className="flex min-h-11 items-center gap-1.5 rounded border border-chat-border bg-chat-surface-raised px-2.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <Plus className="size-3.5" aria-hidden="true" />
+                  <span>{preset.label}</span>
+                  {preset.chordLabel && preset.chordLabel !== preset.label ? (
+                    <span className="font-mono text-[11px] text-chat-foreground-secondary">{preset.chordLabel}</span>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wide text-chat-foreground-secondary">
+                Favorites ({dockConfig.favorites.length})
+              </span>
+              <button
+                type="button"
+                data-testid="mobile-key-editor-reset"
+                onClick={handleResetDefaults}
+                className="flex min-h-11 items-center gap-1 rounded px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <RotateCcw className="size-3.5" aria-hidden="true" />
+                <span>Reset defaults</span>
+              </button>
+            </div>
+
+            {dockConfig.favorites.length === 0 ? (
+              <p className="rounded border border-dashed border-chat-border px-3 py-3 text-xs text-chat-foreground-secondary">
+                No favorite keys yet. Add a custom chord above or pin one from Agent / Q&amp;A.
+              </p>
+            ) : (
+              <ul data-testid="mobile-key-editor-list" className="flex flex-col gap-1.5">
+                {dockConfig.favorites.map((item, index) => (
+                  <li
+                    key={item.id}
+                    data-testid={`mobile-key-editor-item-${item.id}`}
+                    className="flex items-center gap-1.5 rounded border border-chat-border bg-chat-surface-raised px-2.5 py-1"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-medium text-chat-foreground">{item.label}</div>
+                      <div className="truncate font-mono text-xs text-chat-foreground-secondary">
+                        {item.chordLabel ?? formatSequenceCaption(item.sequence)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Move ${item.label} up`}
+                      disabled={index === 0}
+                      onClick={() => updateDockConfig((current) => reorderFavoriteKey(current, item.id, "up"))}
+                      className="flex min-h-11 min-w-11 items-center justify-center rounded border border-chat-border bg-chat-surface text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <ChevronUp className="size-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Move ${item.label} down`}
+                      disabled={index === dockConfig.favorites.length - 1}
+                      onClick={() => updateDockConfig((current) => reorderFavoriteKey(current, item.id, "down"))}
+                      className="flex min-h-11 min-w-11 items-center justify-center rounded border border-chat-border bg-chat-surface text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <ChevronDown className="size-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete ${item.label}`}
+                      onClick={() => updateDockConfig((current) => removeFavoriteKey(current, item.id))}
+                      className="flex min-h-11 min-w-11 items-center justify-center rounded border border-chat-border bg-chat-surface text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <Trash2 className="size-4" aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      </MobileSheet>
     </div>
   );
 };

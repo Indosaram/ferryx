@@ -103,7 +103,7 @@ import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
 import { forgetPhoneAlerts, muteSessionPush, type PushRequest } from "../lib/pushSubscription";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
-import { DecisionFocusContext, useDecisionDeepLink, type DecisionFocus } from "./decisionDeepLink";
+import { backendSessionId, DecisionFocusContext, useDecisionDeepLink, type DecisionFocus } from "./decisionDeepLink";
 import { usePanelPresence } from "./panelPresence";
 import { SessionMuteContext, type SessionMute } from "./sessionMute";
 import { capRetainedMessages } from "./agentConversation";
@@ -8383,6 +8383,26 @@ export const RemoteHostConnection: React.FC<{
     if (phoneHome) phoneNav.selectTab("supervisor");
     else if (desktopSidebar) setRequestedSidebarView((prev) => ({ view: "supervisor", nonce: (prev?.nonce ?? 0) + 1 }));
   }, [phoneHome, phoneNav.selectTab, desktopSidebar]);
+  const terminalPendingQuestionCount = useMemo(() => {
+    const decisions = panelState.kind === "ready" ? panelState.snapshot.decisions : [];
+    const currentInPanel = Boolean(
+      effectiveSessionId &&
+      decisions.some((decision) => backendSessionId(decision.sessionRef) === effectiveSessionId),
+    );
+    return decisions.length + (chatPrompt !== null && !currentInPanel ? 1 : 0);
+  }, [chatPrompt, effectiveSessionId, panelState]);
+  const handleJumpToPendingQuestions = useCallback(() => {
+    if (chatPrompt !== null) {
+      setViewMode("chat");
+      return;
+    }
+    const firstDecision = panelState.kind === "ready" ? panelState.snapshot.decisions[0] : undefined;
+    if (firstDecision) {
+      showPanelForDecision({ sessionRef: firstDecision.sessionRef, seq: Date.now(), panel: "decision" });
+      return;
+    }
+    setViewMode("chat");
+  }, [chatPrompt, panelState, showPanelForDecision]);
   const decisionFocus = useDecisionDeepLink(showPanelForDecision, (expired) => {
     if (!expired.sessionRef) return;
     // The phone's Supervisor screen is only the chat: the supervisor says it there.
@@ -10456,6 +10476,8 @@ export const RemoteHostConnection: React.FC<{
               connectionNoticeShown={Boolean(connectionStripModel && token)}
               optionsContainer={desktopSidebar ? undefined : terminalOptionsSlot}
               onOptionsClose={() => setMenuOpen(false)}
+              pendingQuestionCount={terminalPendingQuestionCount}
+              onJumpToPendingQuestions={handleJumpToPendingQuestions}
             />
           ) : null}
       </RemoteWorkspaceMirror>

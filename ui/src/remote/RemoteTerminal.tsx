@@ -144,6 +144,10 @@ type RemoteTerminalProps = {
    * alone when omitted. Read at each dial, so a refreshed list never tears down a live socket.
    */
   readonly attachRoutes?: readonly AttachRoute[];
+  /** Number of open PendingInput / DockedDecisionShelf questions waiting for an answer. */
+  readonly pendingQuestionCount?: number;
+  /** Jumps directly to the stacked agent question card without leaving mobile workflow context. */
+  readonly onJumpToPendingQuestions?: () => void;
 };
 
 export const MIN_TERMINAL_FONT_SIZE = 10;
@@ -924,7 +928,13 @@ export function RemoteTerminal({
   onOptionsClose,
   hostId,
   attachRoutes,
+  pendingQuestionCount = 0,
+  onJumpToPendingQuestions,
 }: RemoteTerminalProps) {
+  const pendingQuestionCountRef = useRef(pendingQuestionCount);
+  pendingQuestionCountRef.current = pendingQuestionCount;
+  const onJumpToPendingQuestionsRef = useRef(onJumpToPendingQuestions);
+  onJumpToPendingQuestionsRef.current = onJumpToPendingQuestions;
   const socketRef = useRef<WebSocket | WebSocketLike | null>(null);
   const dialEpochRef = useRef(0);
   const retryOwnerRef = useRef<() => void>(() => {});
@@ -3169,6 +3179,15 @@ export function RemoteTerminal({
     // A held IME tail was typed first and must reach the PTY before this key.
     flushSinkText();
 
+    if (
+      (key === "\u001ba" || key === "alt-a") &&
+      pendingQuestionCountRef.current > 0 &&
+      onJumpToPendingQuestionsRef.current
+    ) {
+      onJumpToPendingQuestionsRef.current();
+      return;
+    }
+
     if (key === "ctrl-c") {
       if (generationRef.current !== null) {
         // A terminal interrupt is ETX; the gateway does not forward `signal` for SSH.
@@ -3355,13 +3374,14 @@ export function RemoteTerminal({
   );
   const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null);
   const canRetryNow = !connected && !outcomeVisible && retryInSeconds !== null;
+  const hasPendingQuestions = pendingQuestionCount > 0 && Boolean(onJumpToPendingQuestions);
   // With its options hosted elsewhere and nothing to report, the header takes no row at all.
-  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow;
+  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow || hasPendingQuestions;
 
   return (
     <div className={`flex min-h-0 flex-col overflow-hidden bg-terminal text-chat-foreground ${embedded ? "h-full flex-1" : "h-[100dvh]"}`}>
       <div className={headerRow
-        ? `flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${showKeyDock && !showTitleBar ? "[@media(pointer:coarse)]:min-h-11" : ""}`
+        ? `flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${(showKeyDock && !showTitleBar) || hasPendingQuestions ? "[@media(pointer:coarse)]:min-h-11" : ""}`
         : "contents"}>
         {showTitleBar ? (
           <div className="flex min-w-0 items-center gap-2">
@@ -3385,6 +3405,28 @@ export function RemoteTerminal({
           </div>
         ) : null}
         <span className="flex shrink-0 items-center gap-2">
+          {hasPendingQuestions ? (
+            <button
+              type="button"
+              data-testid="remote-terminal-pending-questions-pill"
+              aria-label={`${pendingQuestionCount} pending ${pendingQuestionCount === 1 ? "question" : "questions"} — jump to answer`}
+              title="Jump to pending agent questions (Alt+A)"
+              onClick={() => {
+                haptic("selection");
+                onJumpToPendingQuestions?.();
+              }}
+              className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border border-status-warning/40 bg-chat-surface-raised px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <span className="size-2 shrink-0 rounded-full bg-status-warning" aria-hidden="true" />
+              <span>Questions</span>
+              <span
+                data-testid="remote-terminal-pending-questions-count"
+                className="inline-flex min-w-5 items-center justify-center rounded-full bg-status-warning/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-chat-foreground"
+              >
+                {pendingQuestionCount}
+              </span>
+            </button>
+          ) : null}
           <span
             data-testid="remote-terminal-connection-status"
             role="status"
