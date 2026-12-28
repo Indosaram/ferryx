@@ -41,7 +41,7 @@ impl CloseIntent {
     fn names(&self, id: &str) -> bool {
         id == self.session_id
             || self.local_ids.iter().any(|local| local == id)
-            || id == format!("ssh-pending:{}:{}", self.host_id, self.session_id)
+            || id == super::ssh_layouts::pending_id(&self.host_id, &self.session_id)
     }
 }
 

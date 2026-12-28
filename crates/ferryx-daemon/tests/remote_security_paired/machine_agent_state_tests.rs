@@ -2141,6 +2141,111 @@ async fn daemon_route_status_request_follows_the_target_or_waits_for_it() {
     outcome.unwrap();
 }
 
+/// Removing the project must not fail on a pane the target's own desktop opened: it is detached,
+/// and keeps running over there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_ssh_project_detaches_a_pane_the_target_opened() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let current = rebind(&pane).await?;
+        let sessions = pane.desktop.session_service();
+        let running = pane.restored.target.session_id.clone();
+        let id = running.clone();
+        // Without its recovery origin the session is one the target's desktop opened.
+        fixture
+            .host
+            .session_service()
+            .pane_continuity
+            .update_records(move |file| {
+                if let Some(record) = file.records.get_mut(&id) {
+                    record.recovered_from = None;
+                }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await??;
+
+        sessions
+            .handle_unregister_workspace(RESTORED_PROJECT)
+            .await
+            .map_err(anyhow::Error::msg)?;
+
+        assert!(fixture.host.terminal_service().list_sessions().contains(&running));
+        assert!(pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&current)
+            .is_none());
+        assert!(sessions.durable_ssh_panes_for_test().is_empty());
+        assert!(sessions.durable_ssh_aliases_for_test().is_empty());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// An id that names nothing on the target never reaches it, a project the target removed is
+/// registered again, and a project that cannot be looked up gets no second copy here.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_layout_forwards_only_what_the_target_can_hold() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        let target = fixture.host.session_service();
+
+        sessions
+            .write_layout(&ssh_id, None, 0, one_leaf("gone-local-pane"))
+            .await
+            .map_err(|error| anyhow::anyhow!("put: {error:?}"))?;
+        assert_eq!(leaf_session(&target.layout_for(&remote_id, None)), "");
+
+        target
+            .handle_unregister_workspace(&remote_id)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        // The first read finds the project gone, the second registers it again.
+        sessions.read_layout(&ssh_id, None).await;
+        sessions.read_layout(&ssh_id, None).await;
+        let again = register_workspace(&fixture.host_state, &workspace).await?;
+        assert_ne!(again, remote_id);
+        assert_eq!(target.layout_for(&again, None).revision, 1);
+        assert_eq!(target.layout_for(&remote_id, None).revision, 0);
+
+        let cached = sessions.layout_for(&ssh_id, None);
+        std::fs::write(sessions.ssh_store_path_for_test(), b"not json")?;
+        assert!(matches!(
+            sessions
+                .write_layout(&ssh_id, None, cached.revision, Vec::new())
+                .await,
+            Err(crate::daemon::session_service::LayoutPutError::Unavailable)
+        ));
+        assert_eq!(sessions.layout_for(&ssh_id, None), cached);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// A close the target never confirmed must not forget the pane: with the host unreachable the
 /// stored descriptor and the durable record stay, so a later close or Remove Project retries it
 /// instead of orphaning a running PTY.
@@ -2868,6 +2973,13 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         let held = target.layout_for(&remote_id, None);
         assert_eq!(held.revision, 3);
         assert_eq!(leaf_session(&held), restored);
+        // A client that lost that answer sends the edit again: it is not applied a second time.
+        second
+            .session_service()
+            .write_layout(&ssh_id, None, moved.revision, one_leaf(&opened))
+            .await
+            .expect_err("the base is stale once the edit is applied");
+        assert_eq!(target.layout_for(&remote_id, None), held);
 
         // A session with no pane here yet reads as a pending leaf, is described, and is written
         // back under the target's own id. No new target revision is needed to see it change.
@@ -2910,11 +3022,17 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         let cached = second.session_service().read_layout(&ssh_id, None).await;
         assert_eq!(cached.revision, 6);
         assert_eq!(leaf_session(&cached), opened);
-        assert!(second
-            .session_service()
-            .write_layout(&ssh_id, None, 6, one_leaf(&opened))
-            .await
-            .is_err());
+        let held = target.layout_for(&remote_id, None);
+        assert!(matches!(
+            second
+                .session_service()
+                .write_layout(&ssh_id, None, 6, Vec::new())
+                .await,
+            Err(crate::daemon::session_service::LayoutPutError::Unavailable)
+        ));
+        // Neither the target nor the copy kept here took the edit.
+        assert_eq!(target.layout_for(&remote_id, None), held);
+        assert_eq!(second.session_service().layout_for(&ssh_id, None), cached);
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -3062,9 +3180,16 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
             &[],
             Duration::from_secs(20),
         );
-        assert!(tokio::time::timeout(Duration::from_millis(500), current)
-            .await
-            .is_err());
+        let held = target.layout_for(&remote_id, None);
+        let mut relabelled = held.tabs.clone();
+        relabelled[0].label = "renamed".into();
+        let (woken, changed) = tokio::join!(
+            current,
+            target.put_layout_for(&remote_id, None, held.revision, relabelled)
+        );
+        changed.map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        // An answer given at once would still carry the revision the client holds.
+        assert!(woken.revision > started.revision);
 
         let failed = processless_record(
             "failed-pane",

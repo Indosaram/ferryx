@@ -1346,3 +1346,22 @@ fn real_task_instance_survives_logon_trigger_removal() {
     let state = String::from_utf8_lossy(&state.stdout);
     assert_eq!(state.trim(), "Running", "{state}");
 }
+
+/// The legacy logon task counts, and a task disabled in Task Scheduler starts nothing.
+#[test]
+fn autostart_counts_the_legacy_task_and_ignores_a_disabled_one() {
+    let logon = render_task_xml("u", r"C:\ferryx.exe", SUPERVISOR_ARG);
+    let names = [
+        "Ferryx\\Daemon".to_string(),
+        "Ferryx\\Daemon-v2-00000001".to_string(),
+    ];
+    let legacy = || FakeScheduler::default().with_task(&names[0], &logon);
+
+    assert!(login_autostart_of(&mut legacy().with_state("Ready"), &names));
+    assert!(!login_autostart_of(&mut legacy().with_state("Disabled"), &names));
+    assert!(!login_autostart_of(&mut legacy(), &names));
+    assert!(!login_autostart_of(
+        &mut FakeScheduler::default().with_state("Ready"),
+        &names
+    ));
+}
