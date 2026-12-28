@@ -2295,3 +2295,19 @@ describe("a saved pane the daemon replaced", () => {
       remoteConnectionState: "reconnecting", continuity: { state: "restoring", owned: true } });
   });
 });
+
+describe("paired owner session id", () => {
+  it("survives persist and restore", () => {
+    const workspaceId = `daemon:${"d".repeat(64)}`;
+    const base = workspaceState();
+    const state: WorkspaceState = { ...base, workspaceId, sessions: { ...base.sessions,
+      "sess-1": { ...base.sessions["sess-1"]!, workspaceId, ownerSessionId: "owner-1" } } };
+
+    const saved = serializeWorkspaceState(workspaceId, "/workspace/main", state, null, {
+      target: { kind: "pairedDaemon", hostId: "host-a" }, remoteWorkspaceId: "remote-project",
+    });
+    const restored = deserializeWorkspaceState(workspaceId, saved, []);
+
+    expect(restored?.sessions["sess-1"]?.ownerSessionId).toBe("owner-1");
+  });
+});
