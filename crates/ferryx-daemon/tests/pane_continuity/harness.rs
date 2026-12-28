@@ -336,8 +336,25 @@ impl Machine {
     /// Starts a successor that takes the running daemon's sessions over.
     #[cfg(unix)]
     pub async fn handover(&mut self) {
+        // As an update does: the running daemon prepares first, and refuses while a restore is
+        // spawning, which is retried.
+        eprintln!("step: prepare the handover");
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let legacy_socket = tokio::time::timeout(WAIT, async {
+            loop {
+                tick.tick().await;
+                match self.request(json!({"type": "prepareHandover"})).await {
+                    DaemonResponse::PrepareHandoverOk {
+                        legacy_socket_path, ..
+                    } => return legacy_socket_path,
+                    refused => eprintln!("handover not prepared: {refused:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the daemon to prepare a handover");
         let mut command = self.command();
-        command.env(HANDOVER_ENV, self.socket());
+        command.env(HANDOVER_ENV, legacy_socket);
         let mut predecessor = self.process.take().expect("a running daemon");
         self.process = Some(Self::launch(command).await);
         tokio::time::timeout(WAIT, async {
@@ -376,14 +393,26 @@ impl Machine {
 }
 
 fn write_stubs(bin: &Path, exe: &Path, address: &str) {
-    let exe = exe.display();
     for (name, role) in [("claude", "agent"), ("stub-shell", "shell")] {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            // The agent runs under its own program name, which is how the daemon observes it.
+            let run = if role == "agent" {
+                let dir = bin.join("agent");
+                std::fs::create_dir_all(&dir).unwrap();
+                let run = dir.join(name);
+                if std::fs::hard_link(exe, &run).is_err() {
+                    std::fs::copy(exe, &run).unwrap();
+                }
+                run
+            } else {
+                exe.to_path_buf()
+            };
             // The daemon also asks the login shell for PATH with `-c`; answer that for real.
             let script = format!(
-                "#!/bin/sh\ncase \" $* \" in *\" -c \"*|*\" -lc \"*|*\" -ilc \"*) exec /bin/sh \"$@\";; esac\n{STUB_ADDR_ENV}='{address}' {STUB_ROLE_ENV}={role} {STUB_ARGS_ENV}=\"$*\" exec '{exe}' --exact stub_process --nocapture\n"
+                "#!/bin/sh\ncase \" $* \" in *\" -c \"*|*\" -lc \"*|*\" -ilc \"*) exec /bin/sh \"$@\";; esac\n{STUB_ADDR_ENV}='{address}' {STUB_ROLE_ENV}={role} {STUB_ARGS_ENV}=\"$*\" exec '{run}' --exact stub_process --nocapture\n",
+                run = run.display()
             );
             let path = bin.join(name);
             std::fs::write(&path, script).unwrap();
@@ -393,7 +422,8 @@ fn write_stubs(bin: &Path, exe: &Path, address: &str) {
         std::fs::write(
             bin.join(format!("{name}.cmd")),
             format!(
-                "@set {STUB_ADDR_ENV}={address}\r\n@set {STUB_ROLE_ENV}={role}\r\n@set {STUB_ARGS_ENV}=%*\r\n@\"{exe}\" --exact stub_process --nocapture\r\n"
+                "@set {STUB_ADDR_ENV}={address}\r\n@set {STUB_ROLE_ENV}={role}\r\n@set {STUB_ARGS_ENV}=%*\r\n@\"{exe}\" --exact stub_process --nocapture\r\n",
+                exe = exe.display()
             ),
         )
         .unwrap();

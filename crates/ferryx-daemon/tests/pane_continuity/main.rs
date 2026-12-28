@@ -61,7 +61,10 @@ fn daemon_child() {
             let serving = tokio::spawn(
                 Arc::clone(&server).run_server_with_handover_and_readiness(handover, Some(ready_tx)),
             );
-            ready_rx.await.expect("daemon became ready");
+            if ready_rx.await.is_err() {
+                // The daemon gave up before readiness; its own answer says why.
+                panic!("daemon ended before readiness: {:?}", serving.await);
+            }
             let capabilities: serde_json::Value = reqwest::Client::new()
                 .get(format!("http://127.0.0.1:{port}/api/v1/capabilities"))
                 .bearer_auth(&token)
