@@ -55,21 +55,29 @@ Standalone background daemon managing persistent terminal PTY processes, session
 - **Abnormal loss**: a `running` or `restoring` record found by a start without a handover, whose
   session was not adopted, routed to an older daemon or held by a retired keeper, and with nothing
   left running (pid plus start time): for an agent pane only a living agent counts, for a shell
-  pane any recorded process. Ambiguous evidence, including such a survivor or an unreachable older
-  daemon, means `interrupted` with Retry, never a resume. `closing`, `closed` and `exited` are
-  never restored; `hibernated` wakes only on request.
+  pane any recorded process. A pane parked for a missing directory is judged again. A survivor or
+  an unreachable older daemon means `interrupted` with Retry, never a resume. After a handover,
+  queued `restoring` records continue under their planned id.
+- **Ended panes**: `closing`, `closed` and `exited` are never restored automatically; an abnormal
+  exit within the shutdown window becomes `interrupted`. `hibernated` wakes only on request.
 - **Survivors**: starting a conversation whose agent still runs is refused with
-  `AGENT_SESSION_CONFLICT` and `details.survivorPid`, `details.survivorCommand`. Closing that pane
-  ends the process, after the close has passed its checks.
+  `AGENT_SESSION_CONFLICT` (`AGENT_CONTINUE_CONFLICT` for a local continue) and
+  `details.survivorPid`, `details.survivorCommand`; Retry on that pane is refused with
+  `PANE_NOT_RESTORABLE`. Closing the pane ends the process, after the close has passed its checks.
+- **Windows**: a pane whose processes are still ending is judged up to 5 s after readiness, and
+  agents are also found by their resume command line. A recorded agent that is gone with nothing
+  left under its shell counts as ended.
 - **Older release in between** (`generation.rs`): seen by a crash-log start line without
   `continuity=1`, a `remote_sessions.json` that differs from the stamp in the records header, or a
   newer `owner.json` of another epoch without the continuity mark. Linux and macOS clear
   `owner.json` with the runtime dir at reboot, leaving the first two. Running and restoring records
   then become `interrupted` (`olderVersionRan`). A handover from an older release shows it through
-  the predecessor's epoch, and unheld records that had not ended are left not running.
+  the predecessor's epoch: stored layouts are cleared and unheld records that had not ended are left
+  not running.
 - **Startup order**: load the files and plan recovery, holding the spawn and conversation claims,
   before any client is accepted; spawn after readiness, 3 panes at a time. `attempts` is written
   before each spawn, and 2 attempts without 10 minutes of survival wait for an explicit retry.
+  Planning also reads `paired_ssh_panes.json`, so SSH panes are not taken for unrecorded leaves.
 - **Ids**: a dead session id is never reused. A lost pane gets a new UUID; the records
   (`replacementId`) are written before the layouts, and each start applies the mapping again.
   Describing or attaching a replaced id answers not-found with `details.replacementSessionId`.
@@ -90,13 +98,16 @@ Standalone background daemon managing persistent terminal PTY processes, session
 
 A user close of a paired session is saved in `paired-close-intents.v1.json` (beside the paired SSH
 aliases, 0600 on Unix, atomic replace; a file that does not parse is renamed `.corrupt-<ms>`) and
-resent with the same request id until the owner answers. Only on `OPERATION_OUTCOME_UNKNOWN` does
-it take a new id, once per send, saved before it is used. A daemon that does this advertises `pairedCloseIntentV1`;
+resent with the same request id until the owner answers. It also ends when the host is removed; a
+refusal drops it and shows the pane again. After `OPERATION_OUTCOME_UNKNOWN` it is resent only if
+the owner still lists the session, once per send, under a new id saved first. A daemon that does
+this advertises `pairedCloseIntentV1`;
 clients send the deferred close only then, because an older daemon just detaches the proxy. See
 `crates/ferryx-daemon/src/daemon/paired_close.rs`.
 
 `paired_ssh_aliases.json` maps a former pane id to the current one for SSH panes the target daemon
-restored. It is replaced atomically under a cross-process lock; no file mode is set.
+restored. It is replaced atomically under a cross-process lock; no file mode is set. `paired_ssh_adopted_panes.json` marks panes opened on
+another desktop's session, so Remove Project detaches them instead of ending them.
 
 ## KEEPER DATA PATH
 - The daemon opens every new PTY master itself (`terminal/pty.rs`), and a rolling handover moves
