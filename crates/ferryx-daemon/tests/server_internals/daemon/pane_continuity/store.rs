@@ -207,7 +207,9 @@ fn two_concurrent_writes_leave_the_later_one_on_disk() {
                 Ok::<_, Infallible>(())
             })
         });
-        entered_rx.recv_timeout(BOUND).expect("first writer entered");
+        entered_rx
+            .recv_timeout(BOUND)
+            .expect("first writer entered");
         // A reader does not wait for the writer, and sees nothing uncommitted.
         assert!(store.layouts().layouts.is_empty());
         let second = scope.spawn(|| {
@@ -228,12 +230,18 @@ fn two_concurrent_writes_leave_the_later_one_on_disk() {
             .expect("second writer")
             .expect("second write")
             .expect("accepted");
-        assert_eq!(seen, Some(1), "the later write compares with the earlier one");
+        assert_eq!(
+            seen,
+            Some(1),
+            "the later write compares with the earlier one"
+        );
     });
 
     assert_eq!(store.layouts().layouts, vec![layout(2)]);
     assert_eq!(
-        PaneContinuityStore::load(directory.path()).layouts().layouts,
+        PaneContinuityStore::load(directory.path())
+            .layouts()
+            .layouts,
         vec![layout(2)]
     );
 }
@@ -291,8 +299,7 @@ fn leftover_temp_files_from_interrupted_writes_are_ignored() {
     put_record(&PaneContinuityStore::load(directory.path()), "a").expect("records written");
     let path = directory.path().join(PANE_RECORDS_FILE_NAME);
     for owner in [std::process::id(), 1] {
-        std::fs::write(path.with_extension(format!("tmp.{owner}")), b"{\"hea")
-            .expect("leftover");
+        std::fs::write(path.with_extension(format!("tmp.{owner}")), b"{\"hea").expect("leftover");
     }
 
     let store = PaneContinuityStore::load(directory.path());
