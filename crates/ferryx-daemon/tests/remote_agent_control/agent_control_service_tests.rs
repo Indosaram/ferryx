@@ -3215,6 +3215,125 @@ async fn a_revoked_authorizer_types_nothing() {
     assert_eq!(record.code, "UNAUTHORIZED");
 }
 
+/// A delivery with or without a conversation precondition asks its authorizer at the first byte.
+#[tokio::test]
+async fn a_revoked_authorizer_delivers_nothing() {
+    for (session_id, expected_conversation_id) in [
+        ("agent-control-deliver-revoked", None),
+        (
+            "agent-control-deliver-revoked-guarded",
+            Some("conv-1".to_string()),
+        ),
+    ] {
+        let (backend, state) = pane(session_id, "$ ");
+        state
+            .agent_events
+            .set_provider_session_id(session_id, Some("conv-1"));
+        state.agent_events.publish(reading(
+            session_id,
+            AgentControlState::Idle,
+            AgentStateSource::Screen,
+        ));
+        let error = handle_as(
+            &state,
+            AgentControlOp::Deliver {
+                session_id: session_id.to_string(),
+                text: "echo hi".into(),
+                request_id: format!("{session_id}-1"),
+                observe_ms: 0,
+                expected_conversation_id,
+            },
+            "dev-revoked",
+            Some(Arc::new(|| {
+                Err(reference_chat_scope(
+                    ScopeErrorCode::Unauthorized,
+                    "the caller's device is no longer authorized",
+                ))
+            })),
+        )
+        .await
+        .expect_err("a revoke before the first byte delivers nothing");
+        assert_eq!(
+            error.code,
+            ScopeErrorCode::Unauthorized,
+            "{session_id}: {}",
+            error.message
+        );
+        assert!(backend.writes.lock().expect("writes").is_empty());
+    }
+}
+
+/// The device that asked is revoked while the ask is open: the answer is not typed for it.
+#[tokio::test]
+async fn an_ask_answered_after_its_device_is_revoked_types_nothing() {
+    use crate::agent_control::{AskHold, InboxAnswerPayload};
+    let session_id = "team-ask-revoked";
+    let (backend, state, _dir) = team_pane(session_id);
+    state.agent_events.publish(reading(
+        session_id,
+        AgentControlState::Idle,
+        AgentStateSource::Screen,
+    ));
+    let team = team_machine(&state).await.expect("the team machine");
+    let item_id = inbox_item_id("ask-revoked-1");
+    let mut changes = team.inbox.subscribe(&item_id);
+    let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut payload = ask_payload("ask-revoked-1", session_id, &["yes", "no"]);
+    payload.deliver_to_session = true;
+    payload.hold = AskHold {
+        blocking: true,
+        replace_key: None,
+        secret_request: None,
+    };
+    let asked = {
+        let state = Arc::clone(&state);
+        let revoked = Arc::clone(&revoked);
+        tokio::spawn(async move {
+            handle_as(
+                &state,
+                AgentControlOp::Ask(payload),
+                "dev-revoked",
+                Some(Arc::new(move || {
+                    if revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(reference_chat_scope(
+                            ScopeErrorCode::Unauthorized,
+                            "the caller's device is no longer authorized",
+                        ));
+                    }
+                    Ok(())
+                })),
+            )
+            .await
+        })
+    };
+    inbox_changed(&mut changes).await;
+    revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+    handle(
+        &state,
+        AgentControlOp::InboxAnswer(InboxAnswerPayload {
+            request_id: "answer-revoked".into(),
+            ask_id: item_id,
+            answer: String::new(),
+            option_index: Some(0),
+            sealed_payload: None,
+        }),
+    )
+    .await
+    .expect("the answer is recorded");
+
+    let error = asked
+        .await
+        .expect("the ask task")
+        .expect_err("a revoked asker's answer is not typed");
+    assert_eq!(
+        error.code,
+        ScopeErrorCode::Unauthorized,
+        "{}",
+        error.message
+    );
+    assert!(backend.writes.lock().expect("writes").is_empty());
+}
+
 /// A device holding a machine Control grant is refused until the owner turns agent control on.
 #[tokio::test]
 async fn a_disabled_policy_refuses_injection() {

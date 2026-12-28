@@ -407,7 +407,10 @@ fn with_conversation_guard_authorize(
     expected: Option<String>,
     inner: Option<AsyncAuthorizer>,
 ) -> Option<AsyncAuthorizer> {
-    let expected = expected?;
+    // Without a precondition the caller's own authorizer still decides at the first byte.
+    let Some(expected) = expected else {
+        return inner;
+    };
     let state = Arc::clone(state);
     Some(Arc::new(reference_input::AsyncReferenceAuthorizer(
         move || {
