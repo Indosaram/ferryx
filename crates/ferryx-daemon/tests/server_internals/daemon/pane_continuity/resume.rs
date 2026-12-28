@@ -149,6 +149,7 @@ impl Daemon {
             size: (80, 24),
             client_request_id: session_id,
             account_id: None,
+            shell: None,
             startup: Some(&startup),
             pid: None,
             restore: None,

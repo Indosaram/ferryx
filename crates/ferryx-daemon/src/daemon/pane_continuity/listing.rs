@@ -53,6 +53,35 @@ async fn end_process(process: PaneProcess) -> Result<(), String> {
             ExitObservation::Unsupported => break,
         }
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        // The watch holds the process, so its pid cannot name another one until it is dropped.
+        let watch = ExitWatch::observe(process.pid).map_err(|_| failed())?;
+        if !process_alive(&process) {
+            return Ok(());
+        }
+        // SAFETY: plain integers; the handle is checked and closed once.
+        let terminated = unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, process.pid);
+            !handle.is_null() && {
+                let terminated = TerminateProcess(handle, 1) != 0;
+                CloseHandle(handle);
+                terminated
+            }
+        };
+        if let (true, ExitObservation::Watch(watch)) = (terminated, watch) {
+            if tokio::time::timeout(CLOSING_AGENT_EXIT_BOUND, watch.exited())
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
     if process_alive(&process) {
         Err(failed())
     } else {

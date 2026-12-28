@@ -1298,6 +1298,7 @@ async fn layout_eviction_spares_documents_with_a_live_or_restorable_pane() {
                     agent_ended_at_ms: None,
                     remove_panes: false,
                     account_id: None,
+                    shell: None,
                     client_request_id: "lost-request".into(),
                     processes: Vec::new(),
                     state: PaneState::NotRunning,
