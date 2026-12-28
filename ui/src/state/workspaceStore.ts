@@ -5790,7 +5790,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         ...(action.reconnecting && session.lifecycle === "exited" ? { lifecycle: "starting" as const } : {}),
         ...(action.ended
           ? { lifecycle: "exited" as const, processState: "standby" as const,
-              remoteConnectionState: "disconnected" as const, reconnectLifecycle: "idle" as const, recoveryState: null }
+              remoteConnectionState: "disconnected" as const, reconnectLifecycle: "idle" as const, recoveryState: null,
+              // Why it was blocked no longer matters once it is over.
+              ...(session.recoveryState?.phase === "blocked" ? { backendUnavailableReason: null, remoteFailure: null } : {}) }
           : {}),
       } } };
     }

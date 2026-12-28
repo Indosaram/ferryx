@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   isRemoteSessionGoneCode,
   isTransientRemoteReconnectError,
+  PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS,
   startPairedRemoteWatcher,
   type PairedRemoteWatcherProject,
 } from "./pairedRemoteWatcher";
@@ -647,6 +648,143 @@ describe("paired panes whose owner restores them", () => {
     expect(result.owner.sessions).toHaveBeenCalledTimes(1);
     expect(result.session).toMatchObject({ lifecycle: "exited", backendUnavailableReason: null,
       continuity: { state: "none", owned: true, reason: "endedByOwner" } });
+  });
+
+  describe("shown on two desktops, one of which controls it", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function sharedOwner(ownerSession: () => Promise<unknown> = async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; }) {
+      const shared = { rows: [ownerRow("remote-1", { continuity: { state: "none", owned: true } })] as unknown[] };
+      const owner = {
+        context: { hostId: HOST_ID, generation: "1" },
+        capabilities: vi.fn(async () => ({})),
+        sessions: vi.fn(async (_workspaceId?: string) => ({ sessions: shared.rows, completeness: "complete" })),
+        session: vi.fn(ownerSession),
+      };
+      return { shared, owner };
+    }
+
+    async function desktop(owner: ReturnType<typeof sharedOwner>["owner"], panes = [pairedSession()]) {
+      let state = { ...makeState(panes), activityBySessionId: {} } as WorkspaceState;
+      let emit: (status: TerminalRemoteStatus) => void = () => {};
+      let panesChanged: (hostId: string) => void = () => {};
+      const refreshPaired = vi.fn(() => () => undefined);
+      const stop = startPairedRemoteWatcher({
+        listProjects: () => [project],
+        getState: () => state,
+        dispatch: (_id, action) => { state = workspaceReducer(state, action); },
+        refreshPaired,
+        ownerFor: () => owner as unknown as PairedOwnerAdapter,
+        subscribeStatus: async (handler) => { emit = handler; return () => undefined; },
+        subscribeReachability: () => () => undefined,
+        getReachability: () => ({ supported: true, entry: null }),
+        subscribePanesChanged: async (listener) => { panesChanged = listener; return () => undefined; },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      return {
+        stop, refreshPaired, pane: (id = "pane-1") => state.sessions[id]!,
+        status: (status: Partial<TerminalRemoteStatus>, backendSessionId = "paired-proxy-1") => emit({
+          sessionId: backendSessionId, descriptor: matchingDescriptor({ backendSessionId }), generation: 0, replayGap: null, ...status,
+        } as TerminalRemoteStatus),
+        panesChanged: () => panesChanged(HOST_ID),
+      };
+    }
+
+    const heldBy = (holder: string) => ({
+      state: "disconnected" as const,
+      failure: { kind: "disconnected" as const, message: "CONTROL_CONFLICT", holder, takeover: true },
+    });
+
+    async function twoDesktops(owner: ReturnType<typeof sharedOwner>["owner"]) {
+      const a = await desktop(owner);
+      const b = await desktop(owner);
+      a.status({ state: "connected", generation: 1 });
+      b.status(heldBy("Studio"));
+      expect(b.pane()).toMatchObject({ recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, ownerSessionId: "remote-1" });
+      return { a, b };
+    }
+
+    it.each(["announced", "checked"] as const)("shows on both that its program ended, once the end is %s", async (how) => {
+      const { shared, owner } = sharedOwner(async () => {
+        throw { code: "SESSION_NOT_FOUND", message: "gone", details: { paneEnded: "exited" } };
+      });
+      const { a, b } = await twoDesktops(owner);
+
+      shared.rows = [];
+      a.status({ state: "expired", failure: null });
+      if (how === "announced") {
+        b.panesChanged();
+        await vi.advanceTimersByTimeAsync(0);
+      } else {
+        await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+      }
+
+      expect(a.pane().lifecycle).toBe("exited");
+      expect(b.pane()).toMatchObject({ lifecycle: "exited", recoveryState: null, backendUnavailableReason: null,
+        continuity: { state: "none", owned: true, reason: "endedByOwner" } });
+      expect(native.pairedTerminalReattach).not.toHaveBeenCalled();
+      expect(b.refreshPaired).not.toHaveBeenCalled();
+      a.stop();
+      b.stop();
+    });
+
+    it("shows the owner's reason on the desktop that was kept out", async () => {
+      const { shared, owner } = sharedOwner();
+      const { a, b } = await twoDesktops(owner);
+      const continuity = { state: "failed", owned: true, reason: "cwdMissing" };
+
+      shared.rows = [ownerRow("remote-1", { running: false, continuity })];
+      b.panesChanged();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(b.pane()).toMatchObject({ lifecycle: "exited", recoveryState: null, remoteFailure: null,
+        backendUnavailableReason: null, continuity });
+      expect(native.pairedTerminalReattach).not.toHaveBeenCalled();
+      a.stop();
+      b.stop();
+    });
+
+    it("follows the replacement on the desktop that was kept out", async () => {
+      const { shared, owner } = sharedOwner();
+      const { a, b } = await twoDesktops(owner);
+
+      shared.rows = [ownerRow("remote-2")];
+      b.panesChanged();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(b.pane()).toMatchObject({ backendSessionId: "daemon-session:replacement", ownerSessionId: "remote-2", recoveryState: null });
+      expect(native.pairedTerminalReattach).toHaveBeenCalledTimes(1);
+      expect(b.refreshPaired).not.toHaveBeenCalled();
+      a.stop();
+      b.stop();
+    });
+
+    it("reads the owner once for many held panes, and leaves the running ones to the user", async () => {
+      const { shared, owner } = sharedOwner();
+      const ids = Array.from({ length: 20 }, (_, index) => `pane-${index}`);
+      const b = await desktop(owner, ids.map((id) => pairedSession({ id, backendSessionId: `proxy-${id}`, ownerSessionId: id })));
+      for (const id of ids) {
+        b.status({ ...heldBy("Studio"), descriptor: matchingDescriptor({
+          backendSessionId: `proxy-${id}`, target: { machineId: "machine-a", daemonEpoch: "epoch-1", sessionId: id },
+        }) as TerminalRemoteStatus["descriptor"] }, `proxy-${id}`);
+      }
+      shared.rows = ids.map((id) => ownerRow(id, { continuity: { state: "none", owned: true } }));
+
+      b.panesChanged();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(owner.sessions).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+
+      expect(owner.sessions).toHaveBeenCalledTimes(2);
+      expect(owner.session).not.toHaveBeenCalled();
+      for (const id of ids) {
+        expect(b.pane(id)).toMatchObject({ recoveryState: { phase: "blocked" }, remoteFailure: { holder: "Studio" } });
+      }
+      expect(native.pairedTerminalReattach).not.toHaveBeenCalled();
+      expect(b.refreshPaired).not.toHaveBeenCalled();
+      b.stop();
+    });
   });
 
   it("loses the pane at once on a host without the capability", async () => {
