@@ -1115,7 +1115,7 @@ export type LayoutSyncLoopOptions = {
   /** Reads the current local document (already stripped of view state). */
   readLocal: () => SharedTab[];
   /** Applies a remote document to the local layout; a promise holds polls and puts until it is applied. */
-  applyRemote: (doc: SharedLayout) => void | Promise<void>;
+  applyRemote: (doc: SharedLayout) => unknown;
   /** The document accepted this window's publish. */
   onPublished?: (doc: SharedLayout) => void;
   onError?: (error: unknown) => void;
@@ -1214,10 +1214,14 @@ export function createLayoutSyncLoop({
 
   function apply(doc: SharedLayout): Promise<void> | null {
     const result = applyRemote(doc);
-    if (!result) return null;
-    const settled: Promise<void> = result.finally(() => {
-      if (applying === settled) applying = null;
-    });
+    // A synchronous apply is done already, whatever it returned.
+    if (!(result instanceof Promise)) return null;
+    const settled: Promise<void> = result
+      // A rejection here would end the poll loop and this window would never sync again.
+      .then(() => {}, (error: unknown) => onError?.(error))
+      .finally(() => {
+        if (applying === settled) applying = null;
+      });
     applying = settled;
     return settled;
   }
