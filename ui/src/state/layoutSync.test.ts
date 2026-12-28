@@ -19,8 +19,6 @@ import {
   applySharedLayoutToState,
   createLayoutSyncLoop,
   decodeSharedLayout,
-  firstSharedTabs,
-  mergeSharedTabs,
   ownerLayoutSessions,
   sharedUrl,
   isValidSharedFileRelPath,
@@ -32,7 +30,10 @@ import {
   unshownSharedTabs,
   wireWorktreeKey,
   withUnshownTabs,
+  type LayoutSyncLoopOptions,
+  type OwnerSessionList,
   type SharedLayout,
+  type SharedLeaf,
   type SharedPane,
   type SharedTab,
 } from "./layoutSync";
@@ -1025,6 +1026,9 @@ const paneTab = (id: string, tree: SharedPane = pane(id)): SharedTab =>
 const split = (first: SharedPane, second: SharedPane): SharedPane =>
   ({ type: "split", direction: "vertical", ratio: 0.5, first, second });
 const row = (sessionId: string, running = true) => ({ sessionId, running, held: false, inWorktree: true });
+/** A complete answer to "which sessions run", all of them in this worktree. */
+const listed = (...sessionIds: string[]): OwnerSessionList => ({ rows: sessionIds.map((id) => row(id)), complete: true });
+const idsOf = (tabs: SharedTab[]) => ids({ ...emptyDoc(0), tabs });
 const ids = (doc: SharedLayout) => doc.tabs.flatMap((tab) => {
   const walk = (node: SharedPane): string[] =>
     node.type === "leaf" ? [node.backendSessionId] : [...walk(node.first), ...walk(node.second)];
@@ -1032,13 +1036,18 @@ const ids = (doc: SharedLayout) => doc.tabs.flatMap((tab) => {
 }).sort();
 
 /** One window on the owner: what it shows follows what is applied to it. */
-function windowOn(owner: ReturnType<typeof ownerMock>, initial: SharedTab[] = [], offline?: () => string | null) {
+function windowOn(
+  owner: ReturnType<typeof ownerMock>,
+  initial: SharedTab[] = [],
+  offline?: () => string | null,
+  options: Partial<LayoutSyncLoopOptions> = {},
+) {
   const shown = { tabs: initial };
   const loop = createLayoutSyncLoop({
     isPaired: true,
-    transport: owner.transport(offline),
-    liveSessions: async () => new Set(owner.running),
-    firstDocument: async (tabs) => firstSharedTabs(tabs, [...owner.running].map((id) => row(id))),
+    transport: options.transport ?? owner.transport(offline),
+    ownerSessions: options.ownerSessions ?? (async () => listed(...owner.running)),
+    canSeed: options.canSeed ?? (() => true),
     readLocal: () => shown.tabs,
     applyRemote: (doc) => { shown.tabs = doc.tabs; },
   });
@@ -1057,7 +1066,8 @@ describe("layouts that converge", () => {
     const loop = createLayoutSyncLoop({
       isPaired: true,
       transport: owner.transport(),
-      firstDocument: async (tabs) => firstSharedTabs(tabs, [row("mine"), row("other"), row("gone", false)]),
+      ownerSessions: async () => ({ rows: [row("mine"), row("other"), row("gone", false)], complete: true }),
+      canSeed: () => true,
       readLocal: () => local,
       applyRemote: (doc) => { applied.push(doc); local = doc.tabs; },
     });
@@ -1076,16 +1086,58 @@ describe("layouts that converge", () => {
     third.loop.stop();
   });
 
-  it("writes no first document while a pane is still starting or nothing runs", () => {
-    expect(firstSharedTabs([paneTab("a", pane(""))], [row("b")])).toBeNull();
-    expect(firstSharedTabs([paneTab("a")], [row("a", false)])).toEqual([]);
+  it("publishes what runs while another pane is still starting, and writes nothing when nothing runs", async () => {
+    const owner = ownerMock();
+    owner.running.clear();
+    const one = windowOn(owner, [paneTab("a", pane(""))]);
+    void one.loop.start();
+    await settle();
+    expect(owner.stored().revision).toBe(0);
+    expect(one.shown.tabs).toEqual([paneTab("a", pane(""))]);
+
+    owner.running.add("b");
+    one.edit(one.shown.tabs);
+    await settle();
+    expect(ids(owner.stored())).toEqual(["b"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["", "b"]);
+
+    owner.running.add("a");
+    one.edit(one.shown.tabs.map((tab) => (tab.id === "tab-a" ? paneTab("a", pane("a")) : tab)));
+    await settle();
+    expect(ids(owner.stored())).toEqual(["a", "b"]);
+    one.loop.stop();
   });
 
-  it("leaves out a pane another machine closed after its put answer was lost", () => {
-    const base = [paneTab("a")];
-    const mine = [paneTab("a"), paneTab("closed"), paneTab("fresh")];
-    const merged = mergeSharedTabs(base, mine, base, new Set(["a", "fresh"]));
-    expect(ids({ ...emptyDoc(3), tabs: merged })).toEqual(["a", "fresh"]);
+  it("leaves out a pane another machine closed after its put answer was lost", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const transport = owner.transport();
+    let lose = false;
+    const one = windowOn(owner, [], undefined, {
+      transport: {
+        // The window hears of the other machine's documents only through the conflict.
+        get: async (after) => (after === null ? transport.get(after) : new Promise<SharedLayout>(() => {})),
+        put: async (base, tabs) => {
+          const answer = await transport.put(base, tabs);
+          if (!lose) return answer;
+          lose = false;
+          throw Object.assign(new Error("TIMEOUT"), { code: "TIMEOUT" });
+        },
+      },
+    });
+    void one.loop.start();
+    await settle();
+    lose = true;
+    owner.running.add("closed").add("fresh");
+    one.edit([paneTab("a"), paneTab("closed"), paneTab("fresh")]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ids(owner.stored())).toEqual(["a", "closed", "fresh"]);
+    owner.running.delete("closed");
+    await transport.put(2, [paneTab("a"), paneTab("fresh")]);
+    await settle();
+
+    expect(ids(owner.stored())).toEqual(["a", "fresh"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "fresh"]);
+    one.loop.stop();
   });
 
   it("writes a fresh first document after the owner lost its layout, without closed panes", async () => {
@@ -1105,7 +1157,8 @@ describe("layouts that converge", () => {
         },
         put: (baseRevision, tabs) => owner.transport().put(baseRevision, tabs),
       },
-      firstDocument: async (tabs) => firstSharedTabs(tabs, [row("a")]),
+      ownerSessions: async () => listed("a"),
+      canSeed: () => true,
       readLocal: () => local,
       applyRemote: (doc) => { local = doc.tabs; },
     });
@@ -1136,10 +1189,24 @@ describe("layouts that converge", () => {
     expect(ownerLayoutSessions(rows, "wt:x", "/repo")[2].inWorktree).toBe(true);
   });
 
-  it("keeps a pane started while the session list was being read", () => {
-    const mine = [paneTab("a"), paneTab("daemon-session:new")];
-    const merged = mergeSharedTabs([paneTab("a")], mine, [paneTab("a")], new Set(["a"]));
-    expect(ids({ ...emptyDoc(2), tabs: merged })).toEqual(["a", "daemon-session:new"]);
+  it("keeps an unnamed pane started while the session list was being read, out of the document", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const one = windowOn(owner, [], undefined, {
+      ownerSessions: async () => {
+        if (!one.shown.tabs.some((tab) => tab.id === "tab-daemon-session:new")) {
+          one.shown.tabs = [...one.shown.tabs, paneTab("daemon-session:new")];
+        }
+        return listed("a", "b");
+      },
+    });
+    // A pane that only this window knows makes the first read ask for the list.
+    one.shown.tabs = [paneTab("a"), paneTab("b")];
+    void one.loop.start();
+    await settle();
+
+    expect(ids(owner.stored())).toEqual(["a", "b"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "b", "daemon-session:new"]);
+    one.loop.stop();
   });
 
   it("places relative and managed-worktree directories", () => {
@@ -1151,43 +1218,72 @@ describe("layouts that converge", () => {
     expect(ownerLayoutSessions(rows, "wt:x", "/repo").map((item) => item.inWorktree)).toEqual([false, true, true]);
   });
 
-  it("does not wait for a pane that died without an owner id", () => {
-    const tabs = [paneTab("a"), paneTab("refused", pane(""))];
-    expect(firstSharedTabs(tabs, [row("a")])).toBeNull();
-    expect(firstSharedTabs(tabs, [row("a")], new Set(["leaf-"]))?.map((tab) => tab.id)).toEqual(["tab-a"]);
+  it("tells a worktree apart by its own path, whatever way Windows spells it", () => {
+    const at = (sessionId: string, cwd: string) =>
+      ({ target: { sessionId }, cwd, worktree: null, running: true, providerSession: null });
+    const inWorktree = (cwds: string[], ...where: [string, string, string?, string[]?]) =>
+      ownerLayoutSessions(
+        cwds.map((cwd, index) => at(`s${index}`, cwd)) as unknown as Parameters<typeof ownerLayoutSessions>[0], ...where,
+      ).map((item) => item.inWorktree);
+
+    const windows = ["c:\\repo\\SRC", "\\\\?\\C:\\Repo", "C:\\Repo2", "C:\\repo\\.ferryx-worktrees\\ws\\X\\src"];
+    expect(inWorktree(windows, "main", "C:\\Repo")).toEqual([true, true, false, false]);
+    expect(inWorktree(windows, "wt:x", "C:\\Repo", "\\\\?\\C:\\Repo\\.ferryx-worktrees\\ws\\x")).toEqual([false, false, false, true]);
+
+    // The project's own root is a managed worktree of another checkout.
+    const root = "/repo/.ferryx-worktrees/ws/lane";
+    const nested = [`${root}/src`, "/repo/src", `${root}/.ferryx-worktrees/ws/deep`];
+    expect(inWorktree(nested, "main", root)).toEqual([true, false, false]);
+    expect(inWorktree(nested, "wt:deep", root)).toEqual([false, false, true]);
+
+    // Letter case tells directories apart elsewhere, and a session belongs to the deepest worktree.
+    expect(inWorktree(["/Repo", "/repo/lib"], "main", "/repo", "/repo", ["/repo", "/repo/lib"])).toEqual([false, false]);
+  });
+
+  it("neither waits for nor closes a pane that died without an owner id", async () => {
+    const owner = ownerMock();
+    owner.running.clear();
+    owner.running.add("a");
+    const one = windowOn(owner, [paneTab("a"), paneTab("refused", pane(""))]);
+    void one.loop.start();
+    await settle();
+
+    expect(ids(owner.stored())).toEqual(["a"]);
+    expect(one.shown.tabs.map((tab) => tab.id)).toEqual(["tab-a", "tab-refused"]);
+    one.loop.stop();
   });
 
   it.each(["poll", "conflict"])("keeps both panes of two windows starting from revision 0 (%s)", async (path) => {
     const owner = ownerMock();
+    // Nothing runs yet, so neither window writes a document before it opens its own pane.
+    owner.running.clear();
     const one = windowOn(owner);
     const transport = owner.transport();
     let reads = 0;
-    const shown = { tabs: [] as SharedTab[] };
-    const two = createLayoutSyncLoop({
-      isPaired: true,
+    const two = windowOn(owner, [], undefined, {
       // On the conflict path the second window never hears of the first put by reading.
       transport: path === "poll" ? transport : {
         get: (after) => (++reads === 1 ? transport.get(after) : new Promise<SharedLayout>(() => {})),
         put: transport.put,
       },
-      firstDocument: async (tabs) => tabs,
-      liveSessions: async () => new Set(owner.running),
-      readLocal: () => shown.tabs,
-      applyRemote: (doc) => { shown.tabs = doc.tabs; },
     });
     void one.loop.start();
-    void two.start();
+    void two.loop.start();
     await settle();
+    expect(owner.stored().revision).toBe(0);
+    owner.running.add("a");
     one.edit([paneTab("a")]);
     await vi.advanceTimersByTimeAsync(200);
-    shown.tabs = [paneTab("b")];
-    two.localChanged();
+    owner.running.add("b");
+    two.edit([paneTab("b")]);
     await settle();
     await settle();
 
     expect(ids(owner.stored())).toEqual(["a", "b"]);
+    expect(idsOf(two.shown.tabs)).toEqual(["a", "b"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "b"]);
     one.loop.stop();
-    two.stop();
+    two.loop.stop();
   });
 
   it("keeps a pane started while the loop was reading the session list", async () => {
@@ -1201,9 +1297,9 @@ describe("layouts that converge", () => {
         get: (after) => (++reads === 1 ? transport.get(after) : new Promise<SharedLayout>(() => {})),
         put: transport.put,
       },
-      liveSessions: async () => {
+      ownerSessions: async () => {
         shown.tabs = [...shown.tabs, paneTab("late")];
-        return new Set(["a", "b", "near"]);
+        return listed("a", "b", "near");
       },
       readLocal: () => shown.tabs,
       applyRemote: (doc) => { shown.tabs = doc.tabs; },
@@ -1219,9 +1315,88 @@ describe("layouts that converge", () => {
     loop.stop();
   });
 
-  it("waits for a proxy pane's owner id instead of splitting its tab up", () => {
-    const tabs = [paneTab("a", split(pane("a"), pane("daemon-session:b")))];
-    expect(firstSharedTabs(tabs, [row("a"), row("b")])).toBeNull();
+  it("publishes a split pane once its owner id arrives, without holding up the pane beside it", async () => {
+    const owner = ownerMock();
+    owner.running.clear();
+    owner.running.add("a");
+    const waiting = paneTab("a", split(pane("a"), { type: "leaf", leafId: "leaf-b", backendSessionId: "daemon-session:b" }));
+    const one = windowOn(owner, [waiting]);
+    void one.loop.start();
+    await settle();
+    expect(owner.stored().tabs).toEqual([paneTab("a")]);
+    expect(one.shown.tabs).toEqual([waiting]);
+
+    owner.running.add("b");
+    one.edit([paneTab("a", split(pane("a"), pane("b")))]);
+    await settle();
+    expect(owner.stored().tabs).toEqual([paneTab("a", split(pane("a"), pane("b")))]);
+    one.loop.stop();
+  });
+
+  it("joins a pane another window placed by session with the window that opened it", async () => {
+    const owner = ownerMock();
+    owner.running.clear();
+    owner.running.add("x");
+    const opener = windowOn(owner, [paneTab("x", pane("daemon-session:x"))], undefined, { canSeed: () => null });
+    const other = windowOn(owner);
+    void opener.loop.start();
+    void other.loop.start();
+    await settle();
+    expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab:owner-x"]);
+
+    opener.edit(opener.shown.tabs.map((tab) => (tab.id === "tab-x" ? paneTab("x") : tab)));
+    await settle();
+    expect(owner.stored().tabs).toEqual([paneTab("x")]);
+    expect(opener.shown.tabs).toEqual([paneTab("x")]);
+    expect(other.shown.tabs).toEqual([paneTab("x")]);
+    opener.loop.stop();
+    other.loop.stop();
+  });
+
+  it("publishes beside a pane only this window can show and never closes it", async () => {
+    const owner = ownerMock();
+    owner.running.clear();
+    owner.running.add("a");
+    const mail: SharedPane = { type: "leaf", leafId: "leaf-mail", backendSessionId: "" };
+    const mailTab: SharedTab = { id: "mail", kind: "mail", label: "Mail", pinned: false, paneTree: null };
+    const one = windowOn(owner, [paneTab("a", split(pane("a"), mail)), mailTab]);
+    const two = windowOn(owner);
+    void one.loop.start();
+    void two.loop.start();
+    await settle();
+    expect(owner.stored().tabs).toEqual([paneTab("a")]);
+
+    owner.running.add("b");
+    two.edit([{ ...paneTab("a"), label: "renamed" }, paneTab("b")]);
+    await settle();
+    expect(ids(owner.stored())).toEqual(["a", "b"]);
+    const [first] = one.shown.tabs;
+    expect(first).toEqual({ ...paneTab("a", split(pane("a"), mail)), label: "renamed" });
+    expect(one.shown.tabs.map((tab) => tab.id).sort()).toEqual(["mail", "tab-a", "tab-b"]);
+    one.loop.stop();
+    two.loop.stop();
+  });
+
+  it.each(["partial", "failed"])("neither closes nor publishes an unproven pane while the owner's list is %s", async (state) => {
+    const owner = ownerMock({ ...emptyDoc(3), tabs: [paneTab("a")] });
+    let answers = false;
+    const one = windowOn(owner, [paneTab("a"), paneTab("stale"), paneTab("alive")], undefined, {
+      ownerSessions: async () => {
+        if (answers) return listed("a", "alive");
+        if (state === "failed") throw new Error("no list");
+        return { rows: [row("a")], complete: false };
+      },
+    });
+    void one.loop.start();
+    await settle();
+    expect(owner.stored().revision).toBe(3);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "alive", "stale"]);
+
+    answers = true;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(ids(owner.stored())).toEqual(["a", "alive"]);
+    expect(idsOf(one.shown.tabs)).toEqual(["a", "alive"]);
+    one.loop.stop();
   });
 
   it("asks again while the first document is unknown, and writes it without an edit", async () => {
@@ -1230,7 +1405,8 @@ describe("layouts that converge", () => {
     const loop = createLayoutSyncLoop({
       isPaired: true,
       transport: owner.transport(),
-      firstDocument: async (tabs) => (++asked < 3 ? null : tabs),
+      ownerSessions: async () => ({ ...listed("a"), complete: ++asked >= 3 }),
+      canSeed: () => true,
       readLocal: () => [paneTab("a")],
       applyRemote: () => {},
     });
@@ -1349,6 +1525,244 @@ describe("layouts that converge", () => {
     expect(toSharedLayout(layout, {})[0].content?.url).toBe("https://a.test/p?q=1");
     expect(layout.tabs[0].url).toBe(url);
   });
+});
+
+describe("random edits by several windows", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function mapLeaves(tabs: SharedTab[], change: (leaf: SharedLeaf) => SharedPane | null): SharedTab[] {
+    const walk = (node: SharedPane): SharedPane | null => {
+      if (node.type === "leaf") return change(node);
+      const first = walk(node.first);
+      const second = walk(node.second);
+      return first && second ? { ...node, first, second } : first ?? second;
+    };
+    return tabs.flatMap((tab) => {
+      const paneTree = tab.paneTree ? walk(tab.paneTree) : null;
+      return paneTree ? [{ ...tab, paneTree }] : [];
+    });
+  }
+
+  /** An owner that restores its sessions under new ids and takes closed ones out of the document. */
+  function restartingOwner() {
+    let stored = emptyDoc(0);
+    let saved = deferred<void>();
+    let restarts = 0;
+    let running = new Map<string, string | undefined>();
+    const replacedBy = new Map<string, string>();
+    const closed = new Set<string>();
+    const listing: { state: "complete" | "partial" | "failed" } = { state: "complete" };
+    const current = (id: string): string => {
+      const next = replacedBy.get(id);
+      return next === undefined ? id : current(next);
+    };
+    const save = (tabs: SharedTab[]) => {
+      stored = {
+        ...emptyDoc(stored.revision + 1),
+        tabs: mapLeaves(tabs, (leaf) => {
+          const backendSessionId = current(leaf.backendSessionId);
+          return closed.has(backendSessionId) ? null : { ...leaf, backendSessionId };
+        }),
+      };
+      saved.resolve();
+      saved = deferred<void>();
+    };
+    return {
+      listing,
+      current,
+      stored: () => stored,
+      running: () => [...running.keys()].sort(),
+      open: (id: string) => { running.set(id, undefined); },
+      close: (id: string) => {
+        closed.add(current(id));
+        running.delete(current(id));
+        if (ids(stored).includes(current(id))) save(stored.tabs);
+      },
+      restart: () => {
+        restarts += 1;
+        running = new Map([...running.keys()].map((id) => {
+          const next = `${id.split("~")[0]}~${restarts}`;
+          replacedBy.set(id, next);
+          return [next, id];
+        }));
+        if (stored.revision > 0) save(stored.tabs);
+      },
+      sessions: async (): Promise<OwnerSessionList> => {
+        if (listing.state === "failed") throw new Error("no list");
+        const rows = [...running].map(([id, recoveredFrom]) => ({ ...row(id), recoveredFrom }));
+        return listing.state === "complete" ? { rows, complete: true } : { rows: rows.slice(1), complete: false };
+      },
+      get: async (after: number | null) => {
+        while (after === stored.revision) await saved.promise;
+        return stored;
+      },
+      put: (base: number, tabs: SharedTab[]) => {
+        if (base !== stored.revision) return { layout: stored, conflict: true };
+        save(tabs);
+        return { layout: stored, conflict: false };
+      },
+    };
+  }
+
+  function clientOf(owner: ReturnType<typeof restartingOwner>) {
+    const shown = { tabs: [] as SharedTab[] };
+    const link = { online: true, losesAnswer: false };
+    // Documents sent with an id that means nothing to the other machines.
+    const leaked: SharedTab[][] = [];
+    const reach = () => {
+      if (!link.online) throw Object.assign(new Error("offline"), { code: "PAIRED_HOST_UNAVAILABLE" });
+    };
+    const loop = createLayoutSyncLoop({
+      isPaired: true,
+      transport: {
+        get: async (after) => {
+          reach();
+          const read = await owner.get(after);
+          reach();
+          return read;
+        },
+        put: async (base, tabs) => {
+          reach();
+          if (JSON.stringify(tabs).includes("daemon-session:")) leaked.push(tabs);
+          const answer = owner.put(base, tabs);
+          if (link.losesAnswer) {
+            link.losesAnswer = false;
+            throw Object.assign(new Error("answer lost"), { code: "TIMEOUT" });
+          }
+          return answer;
+        },
+      },
+      ownerSessions: async () => {
+        reach();
+        return owner.sessions();
+      },
+      canSeed: () => true,
+      readLocal: () => shown.tabs,
+      applyRemote: (doc) => { shown.tabs = doc.tabs; },
+    });
+    const edit = (tabs: SharedTab[]) => {
+      shown.tabs = tabs;
+      loop.localChanged();
+    };
+    return {
+      loop,
+      shown,
+      link,
+      leaked,
+      edit,
+      /** What the pane watcher does: panes move to the ids the owner restored them as. */
+      follow: () => {
+        const tabs = mapLeaves(shown.tabs, (leaf) => ({ ...leaf, backendSessionId: owner.current(leaf.backendSessionId) }));
+        if (JSON.stringify(tabs) !== JSON.stringify(shown.tabs)) edit(tabs);
+      },
+    };
+  }
+
+  const seeds = Array.from({ length: 25 }, (_, index) => index + 1);
+  it.each([2, 3].flatMap((count) => seeds.map((seed) => [count, seed] as const)))(
+    "shows every running pane once and no closed one on %i windows (seed %i)",
+    async (count, seed) => {
+      let state = seed;
+      const random = (limit: number) => {
+        state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
+        return (state >>> 16) % limit;
+      };
+      const pick = <Item,>(items: readonly Item[]): Item | undefined => items[random(Math.max(items.length, 1))];
+      const owner = restartingOwner();
+      const clients = Array.from({ length: count }, () => clientOf(owner));
+      for (const client of clients) void client.loop.start();
+      let made = 0;
+      let waiting: { client: (typeof clients)[number]; proxy: string; id: string }[] = [];
+      const leavesOf = (tabs: SharedTab[]) => {
+        const leaves: SharedLeaf[] = [];
+        mapLeaves(tabs, (leaf) => {
+          leaves.push(leaf);
+          return leaf;
+        });
+        return leaves;
+      };
+      const arrive = (entry: (typeof waiting)[number]) => {
+        waiting = waiting.filter((other) => other !== entry);
+        if (!leavesOf(entry.client.shown.tabs).some((leaf) => leaf.backendSessionId === entry.proxy)) return;
+        entry.client.edit(mapLeaves(entry.client.shown.tabs, (leaf) =>
+          (leaf.backendSessionId === entry.proxy ? { ...leaf, backendSessionId: owner.current(entry.id) } : leaf)));
+      };
+      const open = (client: (typeof clients)[number], beside: boolean) => {
+        const id = `s${++made}`;
+        const proxy = `daemon-session:${id}`;
+        owner.open(id);
+        waiting.push({ client, proxy, id });
+        const { tabs } = client.shown;
+        const target = beside ? pick(tabs) : undefined;
+        if (target?.paneTree) {
+          const paneTree = split(target.paneTree, { type: "leaf", leafId: `leaf-${id}`, backendSessionId: proxy });
+          client.edit(tabs.map((tab) => (tab === target ? { ...tab, paneTree } : tab)));
+        } else {
+          // Every new tab starts with the same leaf id, as in the app.
+          client.edit([...tabs, paneTab(id, { type: "leaf", leafId: "leaf-init", backendSessionId: proxy })]);
+        }
+      };
+
+      for (let step = 0; step < 40; step += 1) {
+        await vi.advanceTimersByTimeAsync(random(700));
+        const roll = random(20);
+        const client = pick(clients.filter((one) => one.link.online));
+        if (roll < 2) {
+          const one = clients[random(clients.length)];
+          one.link.online = !one.link.online;
+          if (one.link.online) one.follow();
+        } else if (roll === 2) {
+          owner.restart();
+          for (const one of clients) if (one.link.online) one.follow();
+        } else if (roll === 3) {
+          owner.listing.state = (["complete", "partial", "failed"] as const)[random(3)];
+        } else if (roll < 8) {
+          const entry = pick(waiting);
+          if (entry) arrive(entry);
+        } else if (client) {
+          const { tabs } = client.shown;
+          const leaf = pick(leavesOf(tabs));
+          if (roll < 12 || !leaf) {
+            open(client, roll % 2 === 0);
+          } else if (roll < 14) {
+            const entry = waiting.find((other) => other.proxy === leaf.backendSessionId);
+            owner.close(entry?.id ?? leaf.backendSessionId);
+            waiting = waiting.filter((other) => other !== entry);
+            client.edit(mapLeaves(tabs, (other) => (other === leaf ? null : other)));
+          } else if (roll < 17) {
+            const rest = mapLeaves(tabs, (other) => (other === leaf ? null : other));
+            const target = pick(rest);
+            const moved: SharedLeaf = { ...leaf, leafId: `leaf-moved-${step}` };
+            client.edit(target?.paneTree
+              ? rest.map((tab) => (tab === target ? { ...tab, paneTree: split(target.paneTree as SharedPane, moved) } : tab))
+              : [paneTab(`moved-${step}`, moved)]);
+          } else if (roll < 19) {
+            const target = pick(tabs);
+            client.edit(tabs.map((tab) => (tab === target ? { ...tab, label: `name-${step}` } : tab)));
+          } else {
+            client.link.losesAnswer = true;
+          }
+        }
+      }
+
+      owner.listing.state = "complete";
+      for (const client of clients) {
+        client.link.online = true;
+        client.link.losesAnswer = false;
+        client.follow();
+      }
+      for (const entry of waiting) arrive(entry);
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      expect(ids(owner.stored())).toEqual(owner.running());
+      for (const client of clients) {
+        expect(client.shown.tabs).toEqual(owner.stored().tabs);
+        expect(client.leaked).toEqual([]);
+        client.loop.stop();
+      }
+    },
+  );
 });
 
 describe("a put answer slower than the poll waits", () => {
