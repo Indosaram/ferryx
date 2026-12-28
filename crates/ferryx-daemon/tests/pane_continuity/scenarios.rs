@@ -453,7 +453,7 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
     }
 }
 
-async fn forced_kill(ignore_hangup: bool) {
+async fn forced_kill(ignore_hangup: bool, wait_for_record: bool) {
     let mut pair = Pair::start().await;
     if ignore_hangup {
         // Takes effect for the daemon started here and every process it spawns.
@@ -464,7 +464,7 @@ async fn forced_kill(ignore_hangup: bool) {
     let (panes, before) = standard_layout(&pair).await;
     let mut layout = before.clone();
     pair.viewer.kill();
-    if ignore_hangup {
+    if wait_for_record {
         // A survivor is known by the agent process the daemon observed beside the pane's child.
         for pane in panes.iter().filter(|pane| pane.conversation.is_some()) {
             record_until(&pair, "the agent process to be recorded", &pane.session, |record| {
@@ -521,13 +521,20 @@ async fn forced_kill(ignore_hangup: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_b_forced_kill_restores_for_a_first_time_client() {
-    forced_kill(false).await;
+    forced_kill(false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_b_sighup_ignoring_agent_is_not_resumed_twice() {
-    forced_kill(true).await;
+    forced_kill(true, true).await;
+}
+
+/// The daemon dies before it may have observed the agent, which recovery then finds itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_b_sighup_ignoring_agent_killed_before_its_record_is_not_resumed_twice() {
+    forced_kill(true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -563,7 +570,9 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     // A shell: an agent's pane goes on to a return shell when the agent exits.
     let exited = spawn(&pair, "exited", None).await;
     // An agent that quit while its shell stays open.
-    let quit = spawn(&pair, "quit", None).await;
+    let quit_conversation = conversation(3);
+    write_transcript(&pair, &quit_conversation);
+    let quit = spawn(&pair, "quit", Some(3)).await;
     let kept = spawn(&pair, "kept", None).await;
     publish_from_owner(
         &pair,
@@ -571,14 +580,15 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
             tab("c", "terminal", leaf(&quit)), tab("d", "terminal", leaf(&kept))]),
     )
     .await;
-    let quit_conversation = conversation(3);
-    write_transcript(&pair, &quit_conversation);
-    let quit_pid = quit.pid;
-    pair.stubs.tell(
-        quit_pid,
-        &format!("osc working;agent=claude;session={quit_conversation}"),
-    );
-    pair.stubs.tell(quit_pid, "osc released");
+    record_until(&pair, "the agent to be observed", &quit.session, |record| {
+        record["processes"].as_array().is_some_and(|list| list.len() > 1)
+    })
+    .await;
+    pair.stubs.tell(quit.pid, "exit 0");
+    record_until(&pair, "the agent's quit to be recorded", &quit.session, |record| {
+        record["kind"] == "shell" && record["agentEndedAtMs"].is_number()
+    })
+    .await;
     let response = pair
         .owner
         .request(json!({"type": "close", "sessionId": closed.session, "removePanes": true}))
@@ -619,7 +629,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
         row["continuity"]["state"] == "interrupted"
     })
     .await;
-    assert_eq!(pair.stubs.starts(&quit_conversation), 0, "{row}");
+    assert_eq!(pair.stubs.starts(&quit_conversation), 1, "resumed, {row}");
 }
 
 #[cfg(unix)]
@@ -682,8 +692,8 @@ async fn order_and_mark(pair: &Pair, pane: &Pane) -> Value {
         .await
         .expect("view put");
     let pid = process(pair, pane).pid;
-    pair.stubs.tell(pid, "osc working;agent=claude");
-    pair.stubs.tell(pid, "osc done;agent=claude");
+    pair.stubs.tell(pid, "osc working:app=claude");
+    pair.stubs.tell(pid, "osc done:app=claude");
     let mut revision = None;
     eprintln!("step: an unread mark");
     tokio::time::timeout(WAIT, async {
