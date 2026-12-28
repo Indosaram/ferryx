@@ -156,12 +156,6 @@ export function findFrontendSessionId(
 
 export type LayoutSyncSessions = Readonly<Record<string, LayoutSyncSession | undefined>>;
 
-export const EMPTY_SHARED_LAYOUT = (workspaceId: string): SharedLayout => ({
-  workspaceId,
-  revision: 0,
-  tabs: [],
-});
-
 const MAX_SHARED_WORKTREE_KEY_BYTES = 4 + 128;
 const MAX_SHARED_FILE_REL_PATH_BYTES = 512;
 /** Mirrors the Rust layout validation bounds for a leaf's conversation identity. */
@@ -1739,14 +1733,15 @@ export function createLayoutSyncLoop({
   let paused: (() => void) | null = null;
 
   // A host that is down would otherwise report the same failure every second.
-  let failing = false;
-  function fail(error: unknown) {
-    if (failing) return;
-    failing = true;
+  // The session list fails on its own: a document that still arrives does not end that run.
+  const failing = new Set<"document" | "sessions">();
+  function fail(error: unknown, source: "document" | "sessions" = "document") {
+    if (failing.has(source)) return;
+    failing.add(source);
     onError?.(error);
   }
-  function healthy() {
-    failing = false;
+  function healthy(source: "document" | "sessions" = "document") {
+    failing.delete(source);
   }
 
   function clearTimer() {
@@ -1824,7 +1819,13 @@ export function createLayoutSyncLoop({
     const presumed = mergeLayouts({ base, seen, mine: before, offered, theirs, isLocalId, confirm: presume });
     if (!ownerSessions || later || (!ask && !seed)) return { merged: presumed, mine: before, owner: null, confirm: presume };
 
-    const listing = ownerSessions().catch(() => null);
+    const listing = ownerSessions().then((list) => {
+      healthy("sessions");
+      return list;
+    }, (error: unknown) => {
+      fail(error, "sessions");
+      return null;
+    });
     const owner = (await settledWithin(listing, ANSWER_WAIT_MS)) ? await listing : null;
     const mine = localDocument();
     if (mine === null) return null;

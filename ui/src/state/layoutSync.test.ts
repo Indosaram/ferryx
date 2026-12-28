@@ -1051,6 +1051,7 @@ function windowOn(
     canSeed: options.canSeed ?? (() => true),
     readLocal: () => shown.tabs,
     applyRemote: (doc) => { shown.tabs = doc.tabs; },
+    onError: options.onError,
   });
   return { loop, shown, edit: (tabs: SharedTab[]) => { shown.tabs = tabs; loop.localChanged(); } };
 }
@@ -1381,7 +1382,9 @@ describe("layouts that converge", () => {
   it.each(["partial", "failed"])("neither closes nor publishes an unproven pane while the owner's list is %s", async (state) => {
     const owner = ownerMock({ ...emptyDoc(3), tabs: [paneTab("a")] });
     let answers = false;
+    const onError = vi.fn();
     const one = windowOn(owner, [paneTab("a"), paneTab("stale"), paneTab("alive")], undefined, {
+      onError,
       ownerSessions: async () => {
         if (answers) return listed("a", "alive");
         if (state === "failed") throw new Error("no list");
@@ -1392,6 +1395,8 @@ describe("layouts that converge", () => {
     await settle();
     expect(owner.stored().revision).toBe(3);
     expect(idsOf(one.shown.tabs)).toEqual(["a", "alive", "stale"]);
+    // Asked more than once by now, and reported once.
+    expect(onError.mock.calls).toEqual(state === "failed" ? [[new Error("no list")]] : []);
 
     answers = true;
     await vi.advanceTimersByTimeAsync(30_000);
