@@ -887,8 +887,21 @@ mod spawned {
 
     #[tokio::test]
     async fn a_resize_and_a_cd_are_written_by_the_next_sync_only() {
-        let daemon = daemon_running("cd /; exec sleep 60");
+        let daemon = daemon_running("cd /; printf ready; exec sleep 60");
         let id = spawn(&daemon).await;
+        let (mut seen, mut output) = daemon
+            .service
+            .terminal_service
+            .output_hub()
+            .subscribe(&id)
+            .unwrap();
+        tokio::time::timeout(BOUND, async {
+            while !seen.windows(5).any(|window| window == b"ready") {
+                seen.extend_from_slice(&output.recv().await.unwrap().bytes);
+            }
+        })
+        .await
+        .expect("the shell changed directory");
         daemon.service.resize_session(&id, 100, 30).await.unwrap();
         // Coalesced: nothing is written until the once-a-second pass runs.
         let record = daemon.on_disk(&id).unwrap();
@@ -903,8 +916,11 @@ mod spawned {
             .unwrap()
             .pid()
             .unwrap();
-        let cwd = ferryx_foundation::util::process_cwd(pid).unwrap();
-        assert_eq!(record.cwd, cwd.to_str().unwrap());
+        assert_eq!(
+            ferryx_foundation::util::process_cwd(pid).unwrap(),
+            std::path::Path::new("/")
+        );
+        assert_eq!(record.cwd, "/");
         daemon.service.handle_close(&id).await.unwrap();
     }
 
