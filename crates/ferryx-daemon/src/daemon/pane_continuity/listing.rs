@@ -4,7 +4,7 @@
 use super::shell::unrecorded_pane;
 use super::store::{PaneRecord, PaneState};
 use crate::daemon::protocol::{DaemonResponse, DaemonSessionDetails, PaneContinuityState};
-use crate::daemon::session_service::DaemonSessionService;
+use crate::daemon::session_service::{wire_worktree, DaemonSessionService};
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
 use crate::remote::workspace_catalog::Catalog;
 use crate::scoped_contracts::Epoch;
@@ -103,7 +103,7 @@ impl DaemonSessionService {
                 session_id: session_id.into(),
             },
             workspace_id: record.workspace_id,
-            worktree: record.worktree,
+            worktree: record.worktree.as_ref().map(wire_worktree),
             cwd,
             cols: record.cols,
             rows: record.rows,
