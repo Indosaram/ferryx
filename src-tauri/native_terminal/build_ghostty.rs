@@ -411,7 +411,10 @@ fn finish_build_config(
 /// Apple's `ld64` tolerates this, whereas `ld64.lld` (used when cross-compiling
 /// from Linux) rejects it with `duplicate symbol: memset`. Rename `_memset` inside
 /// `compiler_rt.o` so `quirks_memset.zig` remains the sole definition.
-fn fixup_darwin_cross_duplicate_memset(ghostty_prefix: &Path, out_dir: &Path) -> Result<(), String> {
+fn fixup_darwin_cross_duplicate_memset(
+    ghostty_prefix: &Path,
+    out_dir: &Path,
+) -> Result<(), String> {
     let archive = ghostty_prefix.join("lib").join("libghostty-vt.a");
     if !archive.is_file() {
         return Ok(());
@@ -458,13 +461,11 @@ fn fixup_darwin_cross_duplicate_memset(ghostty_prefix: &Path, out_dir: &Path) ->
 
     let fixup_dir = out_dir.join("ghostty_ar_fixup");
     if fixup_dir.exists() {
-        fs::remove_dir_all(&fixup_dir).map_err(|e| {
-            format!("Failed to clean fixup dir '{}': {e}", fixup_dir.display())
-        })?;
+        fs::remove_dir_all(&fixup_dir)
+            .map_err(|e| format!("Failed to clean fixup dir '{}': {e}", fixup_dir.display()))?;
     }
-    fs::create_dir_all(&fixup_dir).map_err(|e| {
-        format!("Failed to create fixup dir '{}': {e}", fixup_dir.display())
-    })?;
+    fs::create_dir_all(&fixup_dir)
+        .map_err(|e| format!("Failed to create fixup dir '{}': {e}", fixup_dir.display()))?;
 
     let run_checked = |tool: &str, args: &[&std::ffi::OsStr], cwd: &Path| -> Result<(), String> {
         let out = Command::new(tool)
