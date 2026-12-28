@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { polledChatTransport } from "../../lib/supervisorDesktopBot";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
-import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
+import type { ChatOp, CoreHarnessView, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
 import { keepUnconfirmed, revokeDrafts, saveDraft } from "../../remote/chat/composer/draftStorage";
@@ -246,7 +246,7 @@ describe("SupervisorChatSurface", () => {
     await waitFor(() => expect(screen.queryByTestId("chat-queued-turn")).toBeNull());
   });
 
-  it("starts threads on the supervisor core and sends the picked model for the next reply only", async () => {
+  it("starts threads on the supervisor core and keeps the picked model for the chat", async () => {
     const fake = createFakeChatTransport();
     fake.state.harnesses = [
       harnessView("claude", "Claude Code", "claude-opus-5", [{ id: "claude-opus-5", name: "Opus 5", contextTokens: 1_000_000 }]),
@@ -272,12 +272,126 @@ describe("SupervisorChatSurface", () => {
     expect(await screen.findByText("echo: ship it")).toBeInTheDocument();
     expect(fake.calls.find((op) => op.op === "createThread")).toEqual({ op: "createThread", input: { permissionMode: "full_access", title: expect.any(String) } });
     expect(sends(fake)[0].input.modelOverride).toBe("gpt-6-mini");
-    await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6$/));
+    // A hub without the harness list takes no harness.
+    expect(sends(fake)[0].input.coreHarness).toBeUndefined();
 
     typeAndSend("again");
     await screen.findByText("echo: again");
-    expect(sends(fake)[1].input.modelOverride).toBeUndefined();
+    expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^GPT-6 mini$/);
+    expect(sends(fake)[1].input.modelOverride).toBe("gpt-6-mini");
     expect(sends(fake)[1].input.permissionOverride).toBeUndefined();
+  });
+
+  describe("the harness and model selector", () => {
+    const efforts = ["low", "medium", "high"];
+    const coreHarness = (id: string, label: string, models: CoreHarnessView["models"], over: Partial<CoreHarnessView> = {}): CoreHarnessView => ({
+      id,
+      label,
+      available: true,
+      unavailableReason: null,
+      defaultModel: models[0]?.id ?? null,
+      models,
+      permissionModes: [],
+      images: true,
+      ...over,
+    });
+    async function open(variant: "desktop" | "mobile" = "desktop") {
+      const fake = createFakeChatTransport();
+      fake.state.harnesses = [
+        {
+          ...harnessView("mhc", "Supervisor core", "", []),
+          defaultModel: null,
+          core: true,
+          coreHarnesses: [
+            coreHarness("omp", "omp", [
+              { id: "acme/swift-1", name: "acme/swift-1", efforts },
+              { id: "zeta/swift-1", name: "Swift One", efforts },
+            ]),
+            coreHarness("codex", "Codex", [{ id: "gpt-6", name: "GPT-6", efforts }]),
+            coreHarness("bare", "Bare", []),
+            coreHarness("claude", "Claude Code", [], { available: false, unavailableReason: "signed out" }),
+          ],
+        },
+      ];
+      await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "mhc" } });
+      fake.calls.splice(0);
+      const client = createSupervisorChatClient(fake);
+      const view = render(<SupervisorChatSurface client={client} variant={variant} threadId="thr-a" />);
+      fireEvent.click(await screen.findByTestId("chat-model-chip"));
+      return { fake, client, view, picker: within(await screen.findByTestId("chat-model-picker")) };
+    }
+
+    it("puts the chat on the picked harness, model and effort, and finds them again after a remount", async () => {
+      const { fake, client, view, picker } = await open();
+      fireEvent.click(picker.getByRole("button", { name: "Codex" }));
+      fireEvent.click(picker.getByRole("button", { name: "GPT-6" }));
+      expect(screen.getByTestId("chat-model-chip")).toHaveAccessibleName("Codex: GPT-6");
+      expect(screen.getByTestId("chat-model-picker")).toBeInTheDocument();
+      fireEvent.keyDown(within(screen.getByTestId("chat-effort-column")).getByRole("slider"), { key: "End" });
+      typeAndSend("ship it");
+      await screen.findByText("echo: ship it");
+      expect(sends(fake)[0].input).toMatchObject({ coreHarness: "codex", modelOverride: "gpt-6", effortOverride: "high" });
+
+      view.unmount();
+      render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+      await waitFor(() => expect(screen.getByTestId("chat-model-chip")).toHaveAccessibleName("Codex: GPT-6"));
+      expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: High");
+      // The hub holds the choice: it is not sent again.
+      typeAndSend("again");
+      await screen.findByText("echo: again");
+      expect(sends(fake)[1].input.coreHarness).toBeUndefined();
+      expect(sends(fake)[1].input.modelOverride).toBeUndefined();
+    });
+
+    it("sends no choice while none was made", async () => {
+      const { fake } = await open();
+      typeAndSend("hello");
+      await screen.findByText("echo: hello");
+      const { input } = sends(fake)[0];
+      expect([input.coreHarness, input.modelOverride, input.effortOverride]).toEqual([undefined, undefined, undefined]);
+      expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: Default");
+    });
+
+    it("groups models by provider and searches every harness", async () => {
+      const { picker } = await open();
+      expect(picker.getByRole("region", { name: "acme" })).toHaveTextContent("swift-1");
+      expect(picker.getByRole("region", { name: "zeta" })).toHaveTextContent("Swift One");
+      expect(picker.queryByRole("button", { name: "GPT-6" })).toBeNull();
+      fireEvent.change(picker.getByTestId("chat-model-search"), { target: { value: "codex gpt" } });
+      expect(picker.getAllByTestId("chat-model-row")).toHaveLength(1);
+      fireEvent.keyDown(picker.getByTestId("chat-model-search"), { key: "Enter" });
+      expect(screen.getByTestId("chat-model-chip")).toHaveAccessibleName("Codex: GPT-6");
+    });
+
+    it("walks the rows with the arrow keys", async () => {
+      const { picker } = await open();
+      const first = picker.getByRole("button", { name: "swift-1" });
+      expect(first).toHaveFocus();
+      fireEvent.keyDown(first, { key: "ArrowDown" });
+      expect(picker.getByRole("button", { name: "Swift One" })).toHaveFocus();
+    });
+
+    it("says why a harness cannot run, and runs one that lists no models on its default", async () => {
+      const { fake, picker } = await open();
+      fireEvent.click(picker.getByRole("button", { name: "Claude Code (unavailable)" }));
+      expect(picker.getByTestId("chat-harness-unavailable")).toHaveTextContent("signed out");
+      expect(picker.queryAllByTestId("chat-model-row")).toHaveLength(0);
+      fireEvent.click(picker.getByRole("button", { name: "Bare" }));
+      fireEvent.click(picker.getByRole("button", { name: "Default model" }));
+      typeAndSend("go");
+      await screen.findByText("echo: go");
+      expect(sends(fake)[0].input.coreHarness).toBe("bare");
+      expect(sends(fake)[0].input.modelOverride).toBeUndefined();
+    });
+
+    it("opens the effort on its own from its button", async () => {
+      await open("mobile");
+      fireEvent.click(screen.getByTestId("chat-effort"));
+      const sheet = await screen.findByTestId("chat-effort-sheet");
+      expect(screen.queryByTestId("chat-model-picker")).toBeNull();
+      fireEvent.click(within(sheet).getByTestId("chat-effort-option-low"));
+      expect(screen.getByTestId("chat-effort")).toHaveAccessibleName("Effort: Low");
+    });
   });
 
   it("sends the shown effort and the staged images with the reply, then clears them", async () => {
@@ -1256,7 +1370,7 @@ describe("SupervisorChatSurface", () => {
 
   it.each([
     ["chat-model-chip", "chat-model-picker", 320, { left: 8, width: 304 }],
-    ["chat-model-chip", "chat-model-picker", 900, { left: 440, width: 360 }],
+    ["chat-model-chip", "chat-model-picker", 900, { left: 394, width: 406 }],
     ["chat-access-mode", "chat-access-menu", 211, { left: 8, width: 195 }],
   ])("keeps the menu of %s inside the panel", async (triggerId, menuId, panelWidth, expected) => {
     const fake = createFakeChatTransport();
@@ -1707,7 +1821,7 @@ describe("a send that was not confirmed", () => {
     keepUnconfirmed(
       window.localStorage,
       { hostId: "local", supervisorId: "default", threadId: "thr-a" },
-      { requestId: sent!.input.requestId!, prompt: "deploy it", modelOverride: null, effortOverride: null, permissionOverride: null, hadImages: true, sentAt: AT },
+      { requestId: sent!.input.requestId!, prompt: "deploy it", coreHarness: null, modelOverride: null, effortOverride: null, permissionOverride: null, hadImages: true, sentAt: AT },
     );
     remount();
     expect(await screen.findByTestId("chat-unconfirmed-turn")).toHaveTextContent("Add the images again");

@@ -127,6 +127,10 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
         const stored = state.sent.get(requestId);
         if (stored) return { ok: true, value: { ...stored, replayed: true } };
         if (!state.threads.some((t) => t.threadId === op.threadId)) return failure("NOT_FOUND", `thread not found: ${op.threadId}`);
+        if (op.input.coreHarness) {
+          const { coreHarness, modelOverride = null, effortOverride = null } = op.input;
+          state.threads = state.threads.map((t) => (t.threadId === op.threadId ? { ...t, coreHarness, modelOverride, effortOverride } : t));
+        }
         const attachments = op.input.attachments ?? [];
         if (attachments.length > MAX_TURN_IMAGES) {
           return failure("INVALID_REQUEST", `a turn carries at most ${MAX_TURN_IMAGES} images, not ${attachments.length}`);

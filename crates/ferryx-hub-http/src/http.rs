@@ -969,6 +969,7 @@ async fn ingest_webhook(
                     prompt,
                     request_id: Some(request_id),
                     harness_id: None,
+                    core_harness: None,
                     model_override: None,
                     effort_override: None,
                     permission_override: Some(crate::harness::PermissionMode::Supervised),

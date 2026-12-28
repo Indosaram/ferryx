@@ -62,6 +62,10 @@ pub struct SendTurnInput {
     #[serde(default)]
     pub request_id: Option<String>,
     pub harness_id: Option<String>,
+    /// The harness the supervisor core runs this thread's turns on from now on, together with
+    /// `model_override` and `effort_override`; the thread's last choice when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_harness: Option<String>,
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_override: Option<String>,

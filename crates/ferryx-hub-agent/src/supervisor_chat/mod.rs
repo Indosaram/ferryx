@@ -46,6 +46,11 @@ pub struct SupervisorThread {
     pub host_id: String,
     pub harness_id: String,
     pub model_override: Option<String>,
+    /// The harness the owner put the supervisor on for this chat; the hub's setting when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
     pub permission_mode: PermissionMode,
     pub status: String,
     pub child_count: i64,
@@ -126,6 +131,69 @@ fn checked_effort(effort: Option<&str>) -> std::result::Result<Option<String>, R
     Ok(Some(effort.to_owned()))
 }
 
+/// The harness id as sent, trimmed; refused unless it is a short plain token.
+fn checked_core_harness(
+    harness: Option<&str>,
+) -> std::result::Result<Option<String>, RequestFailure> {
+    let Some(harness) = harness.map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(None);
+    };
+    let token = harness
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
+    if !token || harness.len() > 64 {
+        return Err(invalid(format!("invalid coreHarness '{harness}'")));
+    }
+    Ok(Some(harness.to_owned()))
+}
+
+/// What a turn runs on.
+struct CorePick {
+    harness: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+impl CorePick {
+    /// The send's own choice, else the thread's. A model belongs to one harness, so the two are
+    /// never mixed: a model named without a harness is the configured harness's.
+    fn of(input: &SendTurnInput, thread: &SupervisorThread) -> Self {
+        if input.core_harness.is_some() || input.model_override.is_some() {
+            return Self {
+                harness: input.core_harness.clone(),
+                model: input.model_override.clone(),
+                effort: input.effort_override.clone(),
+            };
+        }
+        Self {
+            harness: thread.core_harness.clone(),
+            model: thread.model_override.clone(),
+            effort: input
+                .effort_override
+                .clone()
+                .or_else(|| thread.effort_override.clone()),
+        }
+    }
+
+    /// Makes this the thread's choice, for later turns and the owner's other devices.
+    async fn keep(&self, pool: &SqlitePool, thread_id: &str) -> Result<()> {
+        let mut tx = pool.begin_write().await?;
+        sqlx::query(
+            "UPDATE supervisor_chat_threads
+                SET core_harness = ?, model_override = ?, effort_override = ?
+              WHERE thread_id = ?",
+        )
+        .bind(&self.harness)
+        .bind(&self.model)
+        .bind(&self.effort)
+        .bind(thread_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
 /// Decodes a turn's attachments, refusing more than [`MAX_TURN_IMAGES`], a type other than
 /// `image/*`, data that is not base64, or an image over [`MAX_TURN_IMAGE_BYTES`].
 fn decode_attachments(
@@ -198,6 +266,8 @@ type ThreadRow = (
     String,
     String,
     i64,
+    Option<String>,
+    Option<String>,
 );
 
 fn row_to_thread(row: ThreadRow) -> Result<SupervisorThread> {
@@ -215,6 +285,8 @@ fn row_to_thread(row: ThreadRow) -> Result<SupervisorThread> {
         created_at: row.10,
         updated_at: row.11,
         child_count: row.12,
+        core_harness: row.13,
+        effort_override: row.14,
     })
 }
 
@@ -517,7 +589,8 @@ pub async fn get_thread(pool: &SqlitePool, thread_id: &str) -> Result<Option<Sup
         "SELECT t.thread_id, t.parent_thread_id, t.title, t.project_binding, t.workspace_path,
                 t.host_id, t.harness_id, t.model_override, t.permission_mode, t.status,
                 t.created_at, t.updated_at,
-                (SELECT COUNT(*) FROM supervisor_chat_threads c WHERE c.parent_thread_id = t.thread_id)
+                (SELECT COUNT(*) FROM supervisor_chat_threads c WHERE c.parent_thread_id = t.thread_id),
+                t.core_harness, t.effort_override
            FROM supervisor_chat_threads t
           WHERE t.thread_id = ?",
     )
@@ -548,7 +621,8 @@ pub async fn list_threads(
         "SELECT t.thread_id, t.parent_thread_id, t.title, t.project_binding, t.workspace_path,
                 t.host_id, t.harness_id, t.model_override, t.permission_mode, t.status,
                 t.created_at, t.updated_at,
-                (SELECT COUNT(*) FROM supervisor_chat_threads c WHERE c.parent_thread_id = t.thread_id)
+                (SELECT COUNT(*) FROM supervisor_chat_threads c WHERE c.parent_thread_id = t.thread_id),
+                t.core_harness, t.effort_override
            FROM supervisor_chat_threads t
           WHERE (? IS NULL OR t.project_binding = ?)
             AND (? IS NULL OR t.parent_thread_id = ?)
@@ -878,6 +952,7 @@ pub(super) async fn send_turn_for_caller(
         ));
     }
     input.effort_override = checked_effort(input.effort_override.as_deref())?;
+    input.core_harness = checked_core_harness(input.core_harness.as_deref())?;
     let attachments = std::mem::take(&mut input.attachments);
     // Decoding up to 80 MB of base64 is CPU work: off the async workers.
     let decode = crate::running_bot::spawn_blocking(move || decode_attachments(&attachments));
@@ -920,6 +995,12 @@ pub(super) async fn send_turn_for_caller(
         Claim::Inserted(turn) => *turn,
         Claim::Existing(row) => return replay(pool, thread_id, &request_id, *row).await,
     };
+    let pick = CorePick::of(&input, &thread);
+    if input.core_harness.is_some() {
+        if let Err(error) = pick.keep(pool, thread_id).await {
+            tracing::warn!(%error, "the chat's harness and model were not kept");
+        }
+    }
     // The owner's direct commands are answered here, with no harness. A webhook's text and a
     // delegated child thread's text are not the owner's words.
     if !is_webhook && thread.parent_thread_id.is_none() {
@@ -953,6 +1034,7 @@ pub(super) async fn send_turn_for_caller(
             user_turn,
             ClaimedSend {
                 input,
+                pick,
                 images,
                 effective_harness_id,
                 timeout,
@@ -1385,6 +1467,7 @@ pub const TURN_STOPPED: &str = "Stopped before it finished.";
 /// A claimed send: its input, decoded images, and hoisted execution parameters.
 struct ClaimedSend {
     input: SendTurnInput,
+    pick: CorePick,
     images: Vec<TurnImage>,
     effective_harness_id: String,
     timeout: Duration,
@@ -1404,6 +1487,7 @@ async fn run_claimed_turn(
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     let ClaimedSend {
         input,
+        pick,
         images,
         effective_harness_id,
         timeout,
@@ -1458,10 +1542,6 @@ async fn run_claimed_turn(
     let recalled_ids_json =
         serde_json::to_string(&recalled_ids).unwrap_or_else(|_| "[]".to_owned());
 
-    let effective_model = input
-        .model_override
-        .clone()
-        .or_else(|| thread.model_override.clone());
     let effective_permission = input.permission_override.unwrap_or(thread.permission_mode);
     let timeout_secs = timeout.as_secs() as i64;
 
@@ -1582,8 +1662,9 @@ async fn run_claimed_turn(
             request_id: Some(request_id.to_owned()),
             prompt: prompt.clone(),
             system_context,
-            model_override: effective_model,
-            effort_override: input.effort_override.clone(),
+            core_harness: pick.harness,
+            model_override: pick.model,
+            effort_override: pick.effort,
             permission_override: Some(effective_permission),
             workspace_path: thread.workspace_path.clone(),
             host_id: machine_id.clone(),
@@ -2096,6 +2177,7 @@ mod tests {
             prompt: "what is this".to_owned(),
             harness_id: None,
             model_override: None,
+            core_harness: None,
             effort_override: None,
             permission_override: None,
             system_context: None,
@@ -2181,6 +2263,7 @@ mod tests {
                 prompt: "Check release readiness".to_owned(),
                 harness_id: None,
                 model_override: None,
+                core_harness: None,
                 effort_override: None,
                 permission_override: None,
                 system_context: None,
@@ -2238,6 +2321,7 @@ mod tests {
                 prompt: "Child audit task".to_owned(),
                 harness_id: None,
                 model_override: None,
+                core_harness: None,
                 effort_override: None,
                 permission_override: None,
                 system_context: None,
@@ -2352,6 +2436,7 @@ mod tests {
                 prompt: "hello".to_owned(),
                 harness_id: None,
                 model_override: None,
+                core_harness: None,
                 effort_override: None,
                 permission_override: None,
                 system_context: None,
@@ -3351,6 +3436,62 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chat_keeps_the_harness_model_and_effort_it_was_put_on() {
+        let pool = test_pool().await;
+        let memory = test_memory().await;
+        harness::upsert_harness(
+            &pool,
+            harness::HarnessUpsert {
+                id: Some("sh".to_owned()),
+                name: "Shell".to_owned(),
+                kind: harness::HarnessKind::Custom,
+                command: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "cat >/dev/null; printf ok".to_owned()],
+                default_model: Some("own".to_owned()),
+                byok_provider: None,
+                byok_env_var: None,
+                permission_mode: PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let created = CreateThreadInput {
+            harness_id: Some("sh".to_owned()),
+            ..CreateThreadInput::default()
+        };
+        let id = create_thread(&pool, created).await.unwrap().thread_id;
+        let input =
+            |json: serde_json::Value| serde_json::from_value::<SendTurnInput>(json).unwrap();
+        let picked = serde_json::json!({
+            "prompt": "a", "coreHarness": "codex", "modelOverride": "m1", "effortOverride": "high",
+        });
+        let ran_on = |result: SendTurnResult| result.stamp.unwrap().model;
+        let first = send_turn(&pool, &memory, &id, input(picked), "mach").await;
+        assert_eq!(ran_on(first.unwrap()).as_deref(), Some("m1"));
+        let kept = get_thread(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(kept.core_harness.as_deref(), Some("codex"));
+        assert_eq!(kept.model_override.as_deref(), Some("m1"));
+        assert_eq!(kept.effort_override.as_deref(), Some("high"));
+
+        // A send that names nothing runs on the kept choice; a new harness never takes its model.
+        let bare = input(serde_json::json!({"prompt": "b"}));
+        let second = send_turn(&pool, &memory, &id, bare, "mach").await;
+        assert_eq!(ran_on(second.unwrap()).as_deref(), Some("m1"));
+        let other = input(serde_json::json!({"prompt": "c", "coreHarness": "claude"}));
+        let third = send_turn(&pool, &memory, &id, other, "mach").await;
+        assert_eq!(ran_on(third.unwrap()).as_deref(), Some("own"));
+        let kept = get_thread(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(kept.core_harness.as_deref(), Some("claude"));
+        assert!(kept.model_override.is_none() && kept.effort_override.is_none());
+
+        let bad = input(serde_json::json!({"prompt": "d", "coreHarness": "../x"}));
+        let refused = send_turn(&pool, &memory, &id, bad, "mach").await;
+        assert_eq!(refused.unwrap_err().code, "INVALID_REQUEST");
+    }
+
     #[tokio::test]
     async fn non_webhook_caller_cannot_use_webhook_request_id_prefix() {
         let pool = test_pool().await;
@@ -3364,6 +3505,7 @@ mod tests {
                 prompt: "hi".into(),
                 harness_id: None,
                 model_override: None,
+                core_harness: None,
                 effort_override: None,
                 permission_override: None,
                 system_context: None,
