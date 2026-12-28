@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
+import { collectAutoResumeCandidates } from "./agentAutoResume";
 import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./paneContinuity";
 import { followOwnerSession, settleLostPairedPane, type PairedOwnerAdapter } from "./pairedPaneRebind";
 import type { TerminalSession } from "./types";
@@ -33,6 +34,13 @@ function workspace(session: TerminalSession) {
 
 const binding = { sessionId: "pane", backendSessionId: "proxy-old" };
 
+function oldOwnerState() {
+  notePaneContinuitySupport(HOST, []);
+  const context = workspace(pane());
+  settleLostPairedPane(context, project, binding);
+  return context.getState();
+}
+
 describe("paired pane loss and rebind", () => {
   beforeEach(() => {
     resetPaneContinuitySupport();
@@ -64,6 +72,26 @@ describe("paired pane loss and rebind", () => {
     expect(settleLostPairedPane(context, project, binding)).toBe("lost");
 
     expect(context.session()).toMatchObject({ backendUnavailableReason: "remote_session_gone", continuity: null });
+  });
+
+  it.each([
+    ["closed", "working"],
+    ["ended by its agent exiting normally", "exited"],
+  ] as const)("ends, and never resumes, a pane %s on its owner while this computer was away", async (_how, lifecycle) => {
+    notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
+    const sessions = vi.fn(async () => ({ sessions: [] }));
+    const owner = { capabilities: async () => ({}), sessions,
+      session: async () => ({ status: "expired" }) } as unknown as PairedOwnerAdapter;
+    const context = { ...workspace(pane({ lifecycle, ownerSessionId: "remote-1", daemonEpoch: "7" })), ownerFor: () => owner };
+
+    await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("lost");
+
+    expect(sessions).toHaveBeenCalledTimes(2);
+    expect(context.session()).toMatchObject({ lifecycle: "exited", backendSessionId: "proxy-old",
+      backendUnavailableReason: null, continuity: { state: "none", owned: true, reason: "endedByOwner" } });
+    expect(collectAutoResumeCandidates(context.getState())).toEqual([]);
+    // The same pane on an owner that restores nothing is a resumable loss.
+    expect(collectAutoResumeCandidates(oldOwnerState())).toEqual(["pane"]);
   });
 
   it("drops the agent identity of a pane reopened as a plain shell", async () => {

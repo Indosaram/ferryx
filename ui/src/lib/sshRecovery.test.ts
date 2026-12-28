@@ -130,6 +130,17 @@ describe("SSH recovery", () => {
       agentSessionId: "agent-owned" });
   });
 
+  it("ends an owned pane its target no longer lists, without a resume", () => {
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(),
+      sessions: { pane: { ...session, continuity: { state: "restored", owned: true } } } };
+    const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS",
+      status: { ...sshAuthority, sessionId: "stable", state: "expired", generation: 3, replayGap: null,
+        failure: { kind: "expired", message: "Remote target exited" } } });
+
+    expect(next.sessions.pane).toMatchObject({ backendSessionId: "stable", lifecycle: "exited",
+      backendUnavailableReason: null, continuity: { state: "none", owned: true, reason: "endedByOwner" } });
+  });
+
   it.each([
     ["legacyLost", null],
     ["expired", null],
