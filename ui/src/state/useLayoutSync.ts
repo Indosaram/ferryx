@@ -452,7 +452,11 @@ export function useLayoutSync({
         moved.set(bound.id, backendSessionId);
         return bound.id;
       };
-      const follow = followRef.current.incoming(doc, readShared(current.layout, current.sessions));
+      // Only a document with standalone content needs the local tabs to compare against.
+      const follow = followRef.current.incoming(
+        doc,
+        doc.tabs.some((tab) => tab.content) ? readShared(current.layout, current.sessions) : [],
+      );
       const { layout } = applySharedLayout(current.layout, doc, resolveSession, {
         workspaceRoot: project.repoRoot,
         workspaceId,

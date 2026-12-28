@@ -7,7 +7,7 @@ import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { dispatchAttentionAction, type RegisteredProject } from "../lib/tauri";
 import { remoteHostStore } from "./remoteHostStore";
 import { useWorkspaceViews, viewOwnersOf, workspaceViewStore } from "./workspaceViewSync";
-import type { WorkspaceState } from "./workspaceStore";
+import { useWorkspaceActivity, type WorkspaceActivitySource, type WorkspaceState } from "./workspaceStore";
 
 export type OwnerPaneMarksInput = {
   /** False outside the desktop shell, where there is no daemon to ask. */
@@ -20,6 +20,24 @@ export type OwnerPaneMarksInput = {
   readonly viewing: boolean;
   readonly markSessionSeen: (sessionId: string, workspaceId: string) => void;
 };
+
+type ParkedSnapshots = OwnerPaneMarksInput["parked"];
+
+/**
+ * The snapshot list also holds the mounted workspace, rewritten on every report; subscribing to it
+ * would re-render the caller each time. Its state is passed in as `state` instead.
+ */
+export function useParkedSnapshots(activity: WorkspaceActivitySource, workspaceId: string): ParkedSnapshots {
+  return useWorkspaceActivity(
+    activity,
+    (views) => views.parkedSnapshots.filter(([id]) => id !== workspaceId),
+    sameSnapshots,
+  );
+}
+
+function sameSnapshots(a: ParkedSnapshots, b: ParkedSnapshots): boolean {
+  return a.length === b.length && a.every(([id, snapshot], index) => id === b[index][0] && snapshot === b[index][1]);
+}
 
 function sessionsByLeaf(state: WorkspaceState): Map<string, string> {
   const leaves = new Map<string, string>();
@@ -54,7 +72,7 @@ export function useOwnerPaneMarks({ enabled, projects, workspaceId, state, parke
 
   useEffect(() => {
     const unread: Record<string, boolean> = {};
-    const snapshots = [[workspaceId, state] as const, ...parked.filter(([id]) => id !== workspaceId)];
+    const snapshots = [[workspaceId, state] as const, ...parked];
     for (const [ownerId, snapshot] of snapshots) {
       const marks = views[ownerId]?.marks;
       if (!marks?.length) continue;
