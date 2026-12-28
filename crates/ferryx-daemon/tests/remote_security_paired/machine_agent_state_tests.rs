@@ -1155,16 +1155,99 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
         let sessions = desktop.session_service();
         // The daemon's own retry loop: one request may be spent on a connection that died
         // while the host was away.
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
         let (_contacts, heard) = tokio::sync::watch::channel(0_u64);
         sessions.spawn_close_intent_sender_for_test(heard);
         set_host_online(&fixture, true).await?;
-        tokio::time::timeout(Duration::from_secs(60), async {
+        let (seen, ()) = answer_until(&mut held, Ok(()), async {
             while !sessions.close_intents().await.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
         .await?;
+        anyhow::ensure!(seen == [pending[0].request_id.clone()], "{seen:?}");
         anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_close_whose_answer_was_lost_is_resent_with_its_id_after_a_restart_and_runs_once() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service().clone();
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let closing = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                sessions
+                    .close_with(&local, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let (first, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        let host_id = sessions.close_intents().await.remove(0).host_id;
+        // The owner goes on to execute the close, and the sender gives up before it hears so.
+        // Nothing is awaited between the two, so the answer cannot arrive first.
+        let _ = reply.send(Ok(()));
+        sessions.expire_close_send_for_test(&host_id);
+        tokio::time::timeout(Duration::from_secs(30), closing)
+            .await??
+            .map_err(anyhow::Error::msg)?;
+        let pending = sessions.close_intents().await;
+        anyhow::ensure!(
+            pending.len() == 1 && pending[0].request_id == first,
+            "{pending:?}"
+        );
+
+        let owner = fixture.host.session_service();
+        let devices = fixture.host_state.auth_manager.list_devices();
+        let outcome_of = |request: &str| {
+            devices.iter().find_map(|device| {
+                owner
+                    .workspace_service
+                    .journal
+                    .reconcile(&device.id, request)
+                    .ok()
+                    .flatten()
+            })
+        };
+        let executed = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(record) =
+                    outcome_of(&first).filter(|record| record.completed_at.is_some())
+                {
+                    return record;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        drop(sessions);
+        drop(desktop);
+
+        let desktop = desktop_daemon(&fixture, root.path());
+        let sessions = desktop.session_service();
+        let (second, ()) =
+            answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+
+        anyhow::ensure!(second == [first.clone()], "{second:?}");
+        anyhow::ensure!(sessions.close_intents().await.is_empty());
+        let replayed = outcome_of(&first).ok_or_else(|| anyhow::anyhow!("record gone"))?;
+        anyhow::ensure!(
+            (replayed.status, replayed.completed_at) == (executed.status, executed.completed_at),
+            "the close ran again"
+        );
         Ok::<_, anyhow::Error>(())
     }
     .await;
