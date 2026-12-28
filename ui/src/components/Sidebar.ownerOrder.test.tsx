@@ -89,10 +89,14 @@ describe("Sidebar owner order", () => {
     const owner = createFakeViewOwner("alpha");
     renderSidebar();
 
+    // The hand-over is a sidebar effect, and React holds renders until `act` returns: wait for
+    // the read inside one scope and for the write it causes in the next.
     await act(async () => {
       workspaceViewStore.follow([owner.owner]);
-      await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().orders.alpha !== undefined);
+      await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().views.alpha !== undefined);
     });
+    await act(() =>
+      whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().orders.alpha !== undefined));
 
     expect(owner.view.worktreeOrder).toEqual([key(second), key(first)]);
     expect(owner.writes).toHaveLength(1);

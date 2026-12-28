@@ -20,7 +20,7 @@ import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { mapLimit } from "../lib/mapLimit";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
-import { normalizeLayout } from "./layout";
+import { defaultContentForTab, normalizeLayout } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
 
 /** Leaf kinds the shared document may name; mirrors the Rust `SHARED_PANE_KINDS` contract. */
@@ -390,6 +390,20 @@ function rebuildStandaloneTab(sharedTab: SharedTab, options: ApplySharedLayoutOp
   return null;
 }
 
+/** `tab` showing what the document names, keeping its id and live objects; `null` when nothing applies. */
+function followContent(tab: WorkspaceTab, sharedTab: SharedTab, options: ApplySharedLayoutOptions): WorkspaceTab | null {
+  const content = sharedTab.content;
+  if (!content || content.paneKind !== tab.kind) return null;
+  if (tab.kind === "browser") return content.url ? { ...tab, url: content.url } : null;
+  if (tab.kind === "remoteDesktop") return content.hostId ? { ...tab, hostId: content.hostId } : null;
+  if (tab.kind === "file") {
+    const rebuilt = rebuildStandaloneTab(sharedTab, options);
+    if (rebuilt?.kind !== "file") return null;
+    return { ...tab, path: rebuilt.path, remote: rebuilt.remote, line: null, col: null };
+  }
+  return null;
+}
+
 /** A document tab this window does not show, with the position it had. */
 export type UnshownSharedTab = { index: number; tab: SharedTab };
 
@@ -584,6 +598,8 @@ export type ApplySharedLayoutOptions = {
   workspaceRoot?: string | null;
   /** The local workspace id; a remote one makes a rebuilt `file` tab fetch from its host. */
   workspaceId?: string | null;
+  /** Existing standalone tabs that take the document's content; see `createStandaloneFollow`. */
+  follow?: ReadonlySet<string>;
 };
 
 /**
@@ -614,8 +630,18 @@ export function applySharedLayout(
         continue;
       }
       if (isTerminalTab(existing)) continue;
-      const existingLayout = currentLayout.layoutsByTabId?.[sharedTab.id];
-      tabs.push({ ...existing, label: sharedTab.label || existing.label, pinned: sharedTab.pinned || undefined });
+      let existingLayout = currentLayout.layoutsByTabId?.[sharedTab.id];
+      const kept: WorkspaceTab = { ...existing, label: sharedTab.label || existing.label, pinned: sharedTab.pinned || undefined };
+      const followed = options.follow?.has(sharedTab.id) ? followContent(kept, sharedTab, options) : null;
+      if (followed && existingLayout?.contentsByLeafId) {
+        existingLayout = {
+          ...existingLayout,
+          contentsByLeafId: Object.fromEntries(Object.entries(existingLayout.contentsByLeafId).map(
+            ([leafId, content]) => [leafId, content.kind === followed.kind ? defaultContentForTab(followed) : content],
+          )),
+        };
+      }
+      tabs.push(followed ?? kept);
       if (existingLayout) layoutsByTabId[sharedTab.id] = existingLayout;
       continue;
     }
@@ -1082,6 +1108,8 @@ export type LayoutSyncLoopOptions = {
   readLocal: () => SharedTab[];
   /** Applies a remote document to the local layout. */
   applyRemote: (doc: SharedLayout) => void;
+  /** The document accepted this window's publish. */
+  onPublished?: (doc: SharedLayout) => void;
   onError?: (error: unknown) => void;
   debounceMs?: number;
 };
@@ -1105,11 +1133,21 @@ export type LayoutSyncLoop = {
  * A failed poll or publish is reported and the loop keeps going: a transient host or transport
  * failure must not silently stop syncing for the rest of the session.
  */
+/** Which session each leaf of a document names. */
+function leafSessions(tabs: SharedTab[]): string {
+  const sessions: string[] = [];
+  for (const tab of tabs) {
+    if (tab.paneTree) forEachSharedLeaf(tab.paneTree, (leaf) => sessions.push(`${leaf.leafId}\t${leaf.backendSessionId}`));
+  }
+  return sessions.sort().join("\n");
+}
+
 export function createLayoutSyncLoop({
   transport,
   isPaired,
   readLocal,
   applyRemote,
+  onPublished,
   onError,
   debounceMs = 300,
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
@@ -1192,6 +1230,11 @@ export function createLayoutSyncLoop({
     healthy();
     publishedRevision = result.layout.revision;
     record(result.layout);
+    onPublished?.(result.layout);
+    // The owner may answer with other leaf sessions than were sent: a pending pane whose process
+    // started, or a replaced id it normalized. Later polls equal this document and are dropped, so
+    // it is applied now. A newer local edit is published first and gets the same answer back.
+    if (!pending && leafSessions(result.layout.tabs) !== leafSessions(tabs)) applyRemote(result.layout);
   }
 
   function flush(): Promise<void> {

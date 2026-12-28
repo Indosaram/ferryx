@@ -795,6 +795,38 @@ describe("rebuildTab session identity", () => {
   });
 });
 
+describe("a put answered with other leaf sessions", () => {
+  const tab = (backendSessionId: string): SharedTab => ({
+    id: "tab", kind: "terminal", label: "tab", pinned: false,
+    paneTree: { type: "leaf", leafId: "leaf", backendSessionId },
+  });
+
+  it("applies the renamed leaf once and puts nothing back", async () => {
+    let local = [tab("ssh-pending:1")];
+    const put = vi.fn(async (baseRevision: number) => ({
+      layout: { workspaceId: "ws", revision: baseRevision + 1, tabs: [tab("backend-1")] },
+      conflict: false,
+    }));
+    const applyRemote = vi.fn((doc: SharedLayout) => { local = doc.tabs; });
+    const loop = createLayoutSyncLoop({
+      transport: { get: async () => null, put },
+      isPaired: false,
+      readLocal: () => local,
+      applyRemote,
+    });
+
+    loop.localChanged();
+    await loop.flush();
+    loop.localChanged();
+    await loop.flush();
+    loop.stop();
+
+    expect(applyRemote).toHaveBeenCalledTimes(1);
+    expect(local).toEqual([tab("backend-1")]);
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("standalone tabs", () => {
   const fileTab: WorkspaceTab = {
     kind: "file", id: "file", label: "main.rs", path: "/repo/src/main.rs", backendSessionId: "backend-1",

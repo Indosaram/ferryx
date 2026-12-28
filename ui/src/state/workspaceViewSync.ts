@@ -70,6 +70,10 @@ export function createWorkspaceViewStore() {
       if (view.worktreeOrder && view.worktreeOrder.length > 0) orders[workspaceId] = view.worktreeOrder;
     }
     const sameOrders = JSON.stringify(orders) === JSON.stringify(snapshot.orders);
+    // An owner that answers "unsupported" changes nothing, and subscribers must not re-render for it.
+    const ids = Object.keys(views);
+    if (sameOrders && ids.length === Object.keys(snapshot.views).length
+      && ids.every((id) => views[id] === snapshot.views[id])) return;
     snapshot = { ...snapshot, views, orders: sameOrders ? snapshot.orders : orders };
     notify();
   };
