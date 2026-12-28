@@ -124,7 +124,11 @@ export function shardOf(tests, shards, index) {
 // Suites too slow for one machine, and the number of parts their tests are dealt into.
 const SUITE_PARTS = { relay_two_node: 6 };
 // Measured seconds of the integration units on a hosted Linux runner; one that is not here takes a few.
-export const UNIT_SECONDS = { relay_two_node: 120 };
+export const UNIT_SECONDS = {
+  "relay_two_node/0": 143, "relay_two_node/1": 92, "relay_two_node/2": 96, "relay_two_node/3": 91, "relay_two_node/4": 124, "relay_two_node/5": 85,
+  daemon_crash_supervisor_real_keeper_acceptance: 51, native_terminal_renderer_contract: 45, daemon_crash_supervisor_acceptance: 45,
+  daemon_handover_transfer_contract: 30, ssh_tunnel_daemon: 22, daemon_handover_contract: 12, daemon_persistence_contract: 8, native_terminal_placeholder_images: 7,
+};
 
 export const suiteOf = unit => unit.split("/")[0];
 
