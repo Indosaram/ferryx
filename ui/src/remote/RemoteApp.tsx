@@ -2718,8 +2718,8 @@ export const RemoteHostConnection: React.FC<{
      before the derived model below, so it is mirrored into a ref every render. */
   const inventoryRef = useRef<RemoteSessionInventory | null>(null);
   /** A direct connection's session rows, kept apart from the account inventories. */
-  const [directInventory, setDirectInventory] = useState<{ connection: string; inventory: RemoteSessionInventory } | null>(null);
-  const directInventoryRef = useRef(directInventory);
+  const [directHostRows, setDirectHostRows] = useState<{ connection: string; inventory: RemoteSessionInventory } | null>(null);
+  const directHostRowsRef = useRef(directHostRows);
   const directConnectionRef = useRef<string | null>(null);
   const directReadRef = useRef(0);
   const directAppliedRef = useRef(0);
@@ -3283,11 +3283,11 @@ export const RemoteHostConnection: React.FC<{
       const parsed = parseSessionsPayload(listed?.sessions?.[0]?.target?.machineId ?? DIRECT_SIDEBAR_MACHINE, listed);
       if (!parsed.ok || stale()) return;
       directAppliedRef.current = read;
-      const previous = directInventoryRef.current;
+      const previous = directHostRowsRef.current;
       const inventory = mergeSessionInventory(
         previous?.connection === connection ? previous.inventory : null, parsed.inventory);
-      directInventoryRef.current = { connection, inventory };
-      setDirectInventory(directInventoryRef.current);
+      directHostRowsRef.current = { connection, inventory };
+      setDirectHostRows(directHostRowsRef.current);
       if (!held) return;
       const replacement = await findHeldReplacement(held.sid, inventory,
         (path) => remoteFetch(transportBaseUrl, path, { headers }));
@@ -5561,7 +5561,7 @@ export const RemoteHostConnection: React.FC<{
     : null;
   const selectedInventory = activeTunnelConnection
     ? activeMachineInventory
-    : directInventory?.connection === directConnectionRef.current ? directInventory.inventory : null;
+    : directHostRows?.connection === directConnectionRef.current ? directHostRows.inventory : null;
   const selectedSessionEntry = effectiveSessionId === null
     ? undefined
     : selectedInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId);
