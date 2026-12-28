@@ -902,8 +902,8 @@ pub fn run_watchdog_with(host: &mut dyn WatchdogHost) -> i32 {
 
 #[cfg(windows)]
 pub use platform::{
-    ensure, installed, register_for_login, register_staged_for_login, reload, remove_autostart,
-    run_watchdog, uninstall,
+    ensure, installed, login_autostart, register_for_login, register_staged_for_login, reload,
+    remove_autostart, run_watchdog, uninstall,
 };
 
 #[cfg(windows)]
@@ -1168,6 +1168,23 @@ pub mod platform {
             SystemScheduler
                 .run(&["/Query", "/TN", &generation_task_name(env, key)])
                 .unwrap_or(false)
+        })
+    }
+
+    /// Whether a registered generation task has a logon trigger.
+    pub fn login_autostart(env: Env<'_>) -> bool {
+        let Ok(keys) = recorded_generation_keys(env) else {
+            return false;
+        };
+        keys.iter().any(|key| {
+            let name = generation_task_name(env, key);
+            task_xml_path(env, &name)
+                .ok()
+                .and_then(|path| read_task_xml(&path))
+                .is_some_and(|xml| has_logon_trigger(&xml))
+                && SystemScheduler
+                    .run(&["/Query", "/TN", &name])
+                    .unwrap_or(false)
         })
     }
 
