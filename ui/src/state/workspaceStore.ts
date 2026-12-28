@@ -43,10 +43,12 @@ import {
   getAttentionSnapshot,
   overlayAttentionOnPaneActivity,
   overlayAttentionOnTabSummaries,
+  overlayAttentionOnUnmountedSession,
   overlayAttentionOnWorktreeSummaries,
+  selectAttentionByBackendSessionId,
   subscribeAttentionSnapshot,
 } from "../lib/attentionStore";
-import { pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
+import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import type { AttentionGroup, FleetSession } from "../lib/supervisorPanel/contract";
 import { listFilePreviewIds, releaseFilePreview, retainFilePreview } from "../lib/filePreviewTabRegistry";
@@ -1333,7 +1335,8 @@ export function createWorkspaceActivitySource(
           for (const tab of getAllTabs(snapshot)) {
             for (const sessionId of getTabSessionIds(snapshot, tab.id)) {
               const backendId = snapshot.sessions[sessionId]?.backendSessionId;
-              if (backendId) boundBackendKeys.add(`${hostId}\0${backendId}`);
+              // The daemon reports a paired session by its owner's id; its pane holds a proxy id.
+              if (backendId) boundBackendKeys.add(`${hostId}\0${owningBackendSessionId(sessionId, backendId)}`);
             }
           }
         }
@@ -4468,11 +4471,14 @@ export function mergeUnmountedDaemonWorktreeActivities({
   const worktreeActivity = { ...mountedSummaries };
   const worktreeActivityByKey = { ...scopedSummaries };
   const projected = new Set<string>();
+  const attentionSnapshot = getAttentionSnapshot();
+  const attentionByBackendId = selectAttentionByBackendSessionId(attentionSnapshot);
   for (const session of daemonSessions) {
-    const binding = `${session.hostId}\0${backendSessionIdOf(session.sessionRef)}`;
+    const backendId = backendSessionIdOf(session.sessionRef);
+    const binding = `${session.hostId}\0${backendId}`;
     if (boundBackendKeys.has(binding) || projected.has(binding)) continue;
     const group = effectiveSessionAttentionGroup(session);
-    if (group === "seen") continue;
+    if (group === "seen" && !attentionByBackendId.has(backendId)) continue;
     const project = registeredProjects.find((candidate) => {
       if (workspaceHostId(candidate.workspaceId, registeredProjects) !== session.hostId) return false;
       if (session.workspaceId && session.workspaceId !== candidate.workspaceId && session.workspaceId !== candidate.remoteWorkspaceId) return false;
@@ -4493,7 +4499,9 @@ export function mergeUnmountedDaemonWorktreeActivities({
     };
     // summarizeActivities draws a live claim from a host the watcher can't reach as stale, never
     // as running or needs input; an unseen completion stays a completion.
-    const summary = summarizeActivities([activity], group === "unread" || (group === "needsYou" && !stale));
+    const summary = overlayAttentionOnUnmountedSession(attentionSnapshot, attentionByBackendId, backendId,
+      group === "seen" ? undefined : summarizeActivities([activity], group === "unread" || (group === "needsYou" && !stale)));
+    if (!summary) continue;
     const key = worktreeActivityKey(project.workspaceId, path);
     worktreeActivity[path] = combineActivitySummaries([...(worktreeActivity[path] ? [worktreeActivity[path]] : []), summary]);
     worktreeActivityByKey[key] = combineActivitySummaries([...(worktreeActivityByKey[key] ? [worktreeActivityByKey[key]] : []), summary]);

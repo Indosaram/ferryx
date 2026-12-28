@@ -284,6 +284,24 @@ type OverlayAttentionCounts = {
   hasUnread: boolean;
 };
 
+function countAttentionItems(items: Iterable<AttentionItem>): OverlayAttentionCounts {
+  const counts: OverlayAttentionCounts = { waitingCount: 0, doneCount: 0, failedCount: 0, hasUnread: false };
+  for (const item of items) {
+    if (item.kind === "failed") {
+      counts.failedCount += 1;
+      counts.waitingCount += 1;
+    } else if (item.kind === "approval" || item.kind === "question") {
+      counts.waitingCount += 1;
+    } else if (item.kind === "completed") {
+      counts.doneCount += 1;
+      counts.hasUnread = true;
+    } else if (item.kind === "bell") {
+      counts.hasUnread = true;
+    }
+  }
+  return counts;
+}
+
 function applyOverlayAttentionCounts(
   base: ActivitySummary | undefined,
   counts: OverlayAttentionCounts,
@@ -343,6 +361,17 @@ function applyOverlayAttentionCounts(
   };
 }
 
+/** The same overlay for a session no pane shows, so its worktree row agrees with the Inbox. */
+export function overlayAttentionOnUnmountedSession(
+  snapshot: AttentionSnapshot,
+  byBackendId: ReadonlyMap<string, AttentionItem>,
+  backendSessionId: string,
+  local: ActivitySummary | undefined,
+): ActivitySummary | undefined {
+  const item = byBackendId.get(backendSessionId);
+  return applyOverlayAttentionCounts(local, countAttentionItems(item ? [item] : []), snapshot.revision > 0);
+}
+
 export function overlayAttentionOnTabSummaries(
   snapshot: AttentionSnapshot,
   layout: LayoutState,
@@ -379,31 +408,8 @@ export function overlayAttentionOnTabSummaries(
         sids.add(tab.sessionId);
       }
 
-      let waitingCount = 0;
-      let doneCount = 0;
-      let failedCount = 0;
-      let hasUnread = false;
-      for (const sid of sids) {
-        const item = itemOfPane(byBackendId, sessions[sid]);
-        if (!item) continue;
-        if (item.kind === "failed") {
-          failedCount += 1;
-          waitingCount += 1;
-        } else if (item.kind === "approval" || item.kind === "question") {
-          waitingCount += 1;
-        } else if (item.kind === "completed") {
-          doneCount += 1;
-          hasUnread = true;
-        } else if (item.kind === "bell") {
-          hasUnread = true;
-        }
-      }
-
-      const next = applyOverlayAttentionCounts(
-        result[tab.id],
-        { waitingCount, doneCount, failedCount, hasUnread },
-        rustOwnsTruth,
-      );
+      const items = [...sids].flatMap((sid) => itemOfPane(byBackendId, sessions[sid]) ?? []);
+      const next = applyOverlayAttentionCounts(result[tab.id], countAttentionItems(items), rustOwnsTruth);
       if (next !== undefined) {
         result[tab.id] = next;
       }
@@ -450,29 +456,7 @@ export function overlayAttentionOnWorktreeSummaries(
 
   for (const wt of worktrees) {
     const items = itemsByWorktreePath.get(canonicalWorktreeKey(wt.path)) ?? [];
-    let waitingCount = 0;
-    let doneCount = 0;
-    let failedCount = 0;
-    let hasUnread = false;
-    for (const item of items) {
-      if (item.kind === "failed") {
-        failedCount += 1;
-        waitingCount += 1;
-      } else if (item.kind === "approval" || item.kind === "question") {
-        waitingCount += 1;
-      } else if (item.kind === "completed") {
-        doneCount += 1;
-        hasUnread = true;
-      } else if (item.kind === "bell") {
-        hasUnread = true;
-      }
-    }
-
-    const next = applyOverlayAttentionCounts(
-      result[wt.path],
-      { waitingCount, doneCount, failedCount, hasUnread },
-      rustOwnsTruth,
-    );
+    const next = applyOverlayAttentionCounts(result[wt.path], countAttentionItems(items), rustOwnsTruth);
     if (next !== undefined) {
       result[wt.path] = next;
     }

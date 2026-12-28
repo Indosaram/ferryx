@@ -6,6 +6,9 @@ import {
   resetSessionStatusStoreForTests,
   startSessionStatusStore,
 } from "../lib/sessionStatusStore";
+import { resolveActivityIndicator } from "../lib/activity";
+import { resetAttentionStoreForTests, setAttentionSnapshotForTests } from "../lib/attentionStore";
+import { EMPTY_ATTENTION_SNAPSHOT, type AttentionItem } from "../lib/attentionTypes";
 import { emptyPanelSnapshot } from "../lib/supervisorPanel/emptySnapshot";
 import type { Attention, FleetSession } from "../lib/supervisorPanel/contract";
 import type { RegisteredProject } from "../lib/tauri";
@@ -129,6 +132,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  resetAttentionStoreForTests();
   resetSessionStatusStoreForTests();
   clearWorkspaceSnapshot();
 });
@@ -165,5 +169,81 @@ describe("paired sidebar rows follow panel session events", () => {
     // Control: the owning host's frame for the same backend does light the row.
     send(frame(3, "working"));
     expect(slot()).toBe("working");
+  });
+});
+
+describe("pane, tab and worktree follow the Inbox for a paired session", () => {
+  const paneId = "layout-sync:" + BACKEND;
+  const proxyWorkspace = (): WorkspaceState => {
+    const base = workspace(PAIRED_ID, true);
+    return {
+      ...base,
+      sessions: { [paneId]: { ...base.sessions["pane-session"], id: paneId, backendSessionId: "daemon-session:proxy" } },
+      layout: {
+        ...base.layout,
+        tabs: [{ id: "tab-feature", label: "feature", sessionId: paneId }],
+        layoutsByTabId: {
+          "tab-feature": { ...base.layout.layoutsByTabId["tab-feature"], sessionIdsByLeafId: { "leaf-feature": paneId } },
+        },
+      },
+    } as WorkspaceState;
+  };
+  const inbox = (revision: number, active: boolean) => {
+    const item: AttentionItem = {
+      key: { type: "session", hostId: H, backendSessionId: BACKEND }, kind: "completed", shelf: "center",
+      status: { type: "active" }, title: "omo finished", body: "", createdAtMs: 1, updatedAtMs: revision,
+      bannerShown: true, muted: false,
+    };
+    setAttentionSnapshotForTests({ ...EMPTY_ATTENTION_SNAPSHOT, revision, items: active ? [item] : [], center: active ? [item] : [] });
+  };
+  const viewsFor = (placement: Placement) => {
+    if (placement === "parked") setWorkspaceSnapshot(PAIRED_ID, proxyWorkspace());
+    const mounted = placement === "mounted" ? proxyWorkspace() : workspace("local-project", false);
+    const source = createWorkspaceActivitySource(createWorkspaceStateStore(mounted));
+    source.setInputs({
+      workspaceId: mounted.workspaceId!, registeredProjects: [pairedProject],
+      inactiveProjectWorktrees: { [PAIRED_ID]: [feature] },
+    });
+    return () => {
+      const views = source.getViews();
+      const summary = views.worktreeActivityByKey[PAIRED_ID + "\0" + feature.path];
+      return {
+        pane: views.paneActivityBySessionId?.[paneId]?.seen === false,
+        tab: resolveActivityIndicator(views.tabActivity["tab-feature"]),
+        worktree: resolveActivityIndicator(summary),
+        done: summary?.doneCount ?? 0,
+      };
+    };
+  };
+
+  it("lights and clears a proxy-bound pane, its tab and its worktree together", () => {
+    const marks = viewsFor("mounted");
+    send(frame(1, "done"));
+    inbox(1, true);
+    expect(marks()).toEqual({ pane: true, tab: "done", worktree: "done", done: 1 });
+
+    // Read here while the owner's machine still reports the completion as unread.
+    inbox(2, false);
+    expect(marks()).toEqual({ pane: false, tab: null, worktree: null, done: 0 });
+  });
+
+  it("counts a proxy-bound session once", () => {
+    const marks = viewsFor("parked");
+    send(frame(1, "done"));
+    inbox(1, true);
+    expect(marks()).toMatchObject({ worktree: "done", done: 1 });
+  });
+
+  it("marks the worktree of a session without a tab only while the Inbox lists it", () => {
+    const marks = viewsFor("unbound");
+    send(frame(1, "done"));
+    inbox(1, true);
+    expect(marks().worktree).toBe("done");
+
+    inbox(2, false);
+    expect(marks().worktree).toBeNull();
+
+    send(frame(3, "working"));
+    expect(marks().worktree).toBe("working");
   });
 });
