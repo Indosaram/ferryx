@@ -23,7 +23,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { loadKeys, manifest, NAME_PREFIX, PREFIX, PROVIDERS, r2, runFleet, stage } from "./sandbox.mjs";
-import { merge, testTargets } from "./shard.mjs";
+import { merge, suiteOf, testTargets } from "./shard.mjs";
 import { github, pausableClock, runWatcher } from "./github.mjs";
 import { NOT_ON_LINUX, testedCrates } from "../crate-policy.mjs";
 
@@ -857,7 +857,7 @@ function report(table, dir) {
     for (const s of integration.flatMap(r => r.skipped)) console.log(`fleet: skipped ${s.name}: ${s.reason}`);
     const ran = new Set(integration.flatMap(r => r.ran ?? []));
     for (const t of table.targets ?? []) if (!ran.has(t) && NOT_RUN_ON_LINUX[t]) console.log(`fleet: not run ${t}: ${NOT_RUN_ON_LINUX[t]}`);
-    console.log(`fleet: ${v.itests.total} integration targets, ${ran.size} ran a test, ${integration.reduce((a, r) => a + r.listed, 0)} tests listed, ${v.itests.passed} passed, ${v.itests.failed.length} failed, ${v.itests.ignored} ignored`);
+    console.log(`fleet: ${new Set(integration.flatMap(r => r.tests.map(suiteOf))).size} integration targets, ${ran.size} ran a test, ${integration.reduce((a, r) => a + r.listed, 0)} tests listed, ${v.itests.passed} passed, ${v.itests.failed.length} failed, ${v.itests.ignored} ignored`);
   }
   for (const k of v.knownFailures) console.log(`fleet: ${k}`);
   const passed = v.knownFailures.length ? `PASS with ${v.knownFailures.length} known failures` : "PASS";

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf, withIsolatedTemp } from "./shard.mjs";
+import { balance, chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf, UNIT_SECONDS, unitsOf, unitTests, withIsolatedTemp } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -17,6 +17,19 @@ test("shards cover every test once and chunks keep the order", () => {
   const parts = chunk(tests, 20);
   expect(parts.length).toBeGreaterThan(1);
   expect(parts.flat()).toEqual(tests);
+});
+
+test("a split suite runs every test once, with its slowest parts on different machines", () => {
+  const units = unitsOf(["a", "relay_two_node", "z"]);
+  const names = Array.from({ length: 13 }, (_, i) => `relay_two_node::t${i}`).sort();
+  const parts = units.filter(u => u.startsWith("relay_two_node/"));
+  expect(parts.flatMap(u => unitTests(u, names)).sort()).toEqual(names);
+  expect(unitTests("a", ["a::x"])).toEqual(["a::x"]);
+  const slices = Array.from({ length: 8 }, (_, i) => balance(units, 8, i));
+  expect(slices.flat().sort()).toEqual(units.toSorted());
+  const heavy = parts.filter(u => (UNIT_SECONDS[u] ?? 0) >= 50);
+  expect(heavy.length).toBeGreaterThanOrEqual(5);
+  for (const s of slices) expect(s.filter(u => heavy.includes(u)).length).toBeLessThan(2);
 });
 
 test("the list drops benchmarks and the GPU suite", () => {

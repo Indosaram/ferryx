@@ -622,7 +622,31 @@ impl HostConfig {
         bootstrap_pin: Option<String>,
         pairing_store: PairingStore,
     ) -> Result<Self, SessionError> {
-        let display = ScreenCapture::display_info()?;
+        ScreenCapture::host_capture_health()?;
+        let display = match ScreenCapture::display_info() {
+            Ok(display) => display,
+            Err(crate::capture_macos::CaptureError::NoDisplay) => {
+                let _ = crate::sleep_inhibit::wake_display();
+                match ScreenCapture::display_info() {
+                    Ok(display) => display,
+                    Err(crate::capture_macos::CaptureError::NoDisplay)
+                        if crate::virtual_display_macos::is_available() =>
+                    {
+                        DisplayInfo {
+                            desktop_x: 0,
+                            desktop_y: 0,
+                            logical_width: crate::virtual_display_macos::DEFAULT_VIRTUAL_WIDTH,
+                            logical_height: crate::virtual_display_macos::DEFAULT_VIRTUAL_HEIGHT,
+                            pixel_width: crate::virtual_display_macos::DEFAULT_VIRTUAL_WIDTH,
+                            pixel_height: crate::virtual_display_macos::DEFAULT_VIRTUAL_HEIGHT,
+                            scale_factor_milli: 1_000,
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(Self {
             tcp_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_TCP_PORT)),
             udp_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_UDP_PORT)),
@@ -2192,14 +2216,11 @@ impl MediaSource for MacMediaSource {
                 &state.cancelled,
                 Instant::now() + Duration::from_secs(15),
             )?;
+            let capture_display = capture.display();
             let _capture = MacCaptureOwner(Some(capture));
             let mut cursor_worker = native_pipeline::Workers::<()>::new();
             if independent {
-                let display = ScreenCapture::display_info_for(
-                    config
-                        .display_id
-                        .unwrap_or_else(|| core_graphics::display::CGDisplay::main().id),
-                )?;
+                let display = capture_display;
                 let cursor_sender = sender.clone();
                 cursor_worker.spawn("maho-macos-cursor", false, move |handoff| {
                     let mut cache = crate::cursor::ShapeCache::default();
@@ -4949,8 +4970,9 @@ impl HostServer {
         );
         let mut sender_thread = None;
         // Terminal status of the media pipeline. One bounded slot so a dying
-        // sender thread reports its exit without ever blocking on this channel.
-        let (media_status_tx, media_status_rx) = mpsc::sync_channel::<()>(1);
+        // sender thread reports its exit reason without ever blocking on this channel.
+        let (media_status_tx, media_status_rx) = mpsc::sync_channel::<Option<String>>(1);
+        let mut last_media_error: Option<String> = None;
         let (cursor_shape_tx, cursor_shape_rx) = mpsc::sync_channel::<CursorShape>(16);
         let mut active_bitrate = self.config.bitrate;
         let idr_limiter = Arc::new(crate::idr::ForcedIdrLimiter::default());
@@ -5050,6 +5072,17 @@ impl HostServer {
                                     }),
                                 )?;
                             } else {
+                                let _ = send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::StreamConfigError(
+                                        ferryx_rd_proto::StreamConfigurationError {
+                                            request_id: 0,
+                                            error_code:
+                                                StreamConfigurationErrorCode::RejectedByPeer,
+                                            message: format!("capture-failed: {error}"),
+                                        },
+                                    ),
+                                );
                                 return Err(SessionError::Io(io::Error::other(error)));
                             }
                         }
@@ -5167,7 +5200,11 @@ impl HostServer {
                 }
                 // Observe media termination before reading control, so a queued
                 // orderly Disconnect wins over the sender's terminal status.
-                let media_failed = media_status_rx.try_recv().is_ok();
+                let media_status = media_status_rx.try_recv().ok();
+                if let Some(Some(reason)) = &media_status {
+                    last_media_error = Some(reason.clone());
+                }
+                let media_failed = media_status.is_some();
                 #[cfg(target_os = "macos")]
                 let media_failed =
                     mac_deferred.take_media_failure(pending_mac.is_some(), media_failed);
@@ -5387,8 +5424,25 @@ impl HostServer {
                         std::mem::take(&mut mac_deferred.resized) || resized
                     };
                     if media_failed || disappeared || resized {
+                        let send_fatal_capture_error =
+                            |stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>, detail: &str| {
+                                let _ = send_tcp_control(
+                                    stream,
+                                    ControlMessage::StreamConfigError(
+                                        ferryx_rd_proto::StreamConfigurationError {
+                                            request_id: 0,
+                                            error_code:
+                                                StreamConfigurationErrorCode::RejectedByPeer,
+                                            message: format!("capture-failed: {detail}"),
+                                        },
+                                    ),
+                                );
+                            };
                         let Some(factory) = &self.restart_factory else {
                             if media_failed {
+                                if let Some(detail) = last_media_error.as_deref() {
+                                    send_fatal_capture_error(&mut stream, detail);
+                                }
                                 return Err(SessionError::MediaStopped);
                             }
                             continue;
@@ -5399,6 +5453,9 @@ impl HostServer {
                             .or_else(|| topology.iter().find(|d| d.primary))
                             .or(topology.first())
                         else {
+                            if let Some(detail) = last_media_error.as_deref() {
+                                send_fatal_capture_error(&mut stream, detail);
+                            }
                             return Err(SessionError::MediaStopped);
                         };
                         let (width, height) = scaled_stream_size(display, active_scale);
@@ -5415,7 +5472,17 @@ impl HostServer {
                         let source = factory(&restart);
                         #[cfg(target_os = "macos")]
                         let handle = if media_failed || disappeared {
-                            mac_recovery.start(source.as_ref(), tx)?
+                            match mac_recovery.start(source.as_ref(), tx) {
+                                Ok(handle) => handle,
+                                Err(error) => {
+                                    let detail = last_media_error
+                                        .as_deref()
+                                        .map(|cause| format!("{cause} ({error})"))
+                                        .unwrap_or_else(|| error.to_string());
+                                    send_fatal_capture_error(&mut stream, &detail);
+                                    return Err(error);
+                                }
+                            }
                         } else {
                             // A healthy stream changing size is not a failed capture.
                             source.start_with_capabilities(tx, peer_caps)?
@@ -5972,7 +6039,7 @@ impl HostServer {
                                                 continue;
                                             }
                                             warn!(%err, "Media event error in sender thread");
-                                            let _ = media_status_tx.try_send(());
+                                            let _ = media_status_tx.try_send(Some(err));
                                             // Teardown drops swap_tx, waking this receive;
                                             // hotplug recovery supplies the replacement.
                                             match srx2.recv() {
@@ -5996,7 +6063,7 @@ impl HostServer {
                                                 continue;
                                             }
                                             warn!("Media receiver disconnected, exiting sender thread");
-                                            let _ = media_status_tx.try_send(());
+                                            let _ = media_status_tx.try_send(None);
                                             match srx2.recv() {
                                                 Ok((r, w, h)) => {
                                                     receiver = r;

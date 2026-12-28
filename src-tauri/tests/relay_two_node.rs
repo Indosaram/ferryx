@@ -62,6 +62,9 @@ const RECOVERY: Duration = Duration::from_secs(120);
 /// A suspension or a revocation must have closed access within this time.
 const CLOSING: Duration = Duration::from_secs(60);
 
+/// Without control, a node answers from the last answers of control. After 60 s none of them is fresh.
+const STALE: Duration = Duration::from_secs(65);
+
 /// The first 16 bytes of a request tell what it is for. No HTTP request is shorter.
 type Head = [u8; 16];
 const CONTROL_CHANNEL: &Head = b"GET /tunnel/cont";
@@ -778,7 +781,7 @@ async fn a_machine_that_loses_its_home_falls_back_while_the_node_is_healthy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_control_outage_of_two_minutes_keeps_sessions_and_cached_access() {
+async fn a_control_outage_past_every_fresh_answer_keeps_sessions_and_cached_access() {
     let mut world = World::start().await;
     let home = world.node1.front.origin.clone();
     let signed_in = async |world: &World| {
@@ -797,7 +800,7 @@ async fn a_control_outage_of_two_minutes_keeps_sessions_and_cached_access() {
     web.said("dial 1: ", WAIT).await;
     world.node1.front.lose(Loss::Nothing);
     web.said("RECOVERED", RECOVERY).await;
-    while stopped.elapsed() < Duration::from_secs(120) {
+    while stopped.elapsed() < STALE {
         session.advance(250).await.unwrap();
     }
     let mut cached = signed_in(&world).await.expect("the node knows this caller");
@@ -833,11 +836,11 @@ async fn a_control_that_drops_packets_does_not_slow_down_cached_access() {
     world.control.stop().await;
     let lost = Instant::now();
     // The node gives up a silent event stream after 45 s, and no answer is fresh after 60 s.
-    while lost.elapsed() < Duration::from_secs(70) {
+    while lost.elapsed() < STALE {
         session.advance(250).await.unwrap();
     }
     let mut slowest = Duration::ZERO;
-    while lost.elapsed() < Duration::from_secs(100) {
+    while lost.elapsed() < STALE + Duration::from_secs(10) {
         for bearer in [LOGIN, phone.token.as_str()] {
             let asked = Instant::now();
             let allocated = attach(&home, bearer, world.m1.id()).await;

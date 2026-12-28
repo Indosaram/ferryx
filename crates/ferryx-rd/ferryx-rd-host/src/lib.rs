@@ -61,6 +61,8 @@ pub mod relay;
 pub mod service_windows;
 pub mod session;
 mod sleep_inhibit;
+#[cfg(any(target_os = "macos", test))]
+pub mod virtual_display_macos;
 pub mod virtual_mic;
 pub mod virtual_mic_default;
 #[cfg(target_os = "linux")]

@@ -60,6 +60,111 @@ pub struct OwnerRecord {
     pub supervisor_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_start_time: Option<u64>,
+    /// macOS Mach audit session ID (`au_asid_t` from `getaudit_addr`) of the Aqua session
+    /// this daemon started in. Absent on non-macOS and records written by older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_session_id: Option<i32>,
+}
+
+/// Current process's macOS Mach audit session ID (`au_asid_t`), or `None` on
+/// non-macOS targets or when `getaudit_addr` is unavailable.
+#[cfg(target_os = "macos")]
+pub fn current_audit_session_id() -> Option<i32> {
+    /// ABI-exact macOS `struct auditinfo_addr` (`<bsm/audit.h>`, 48 bytes on arm64/x86_64).
+    #[repr(C)]
+    struct AuditInfoAddr {
+        ai_auid: u32,
+        ai_mask: [u32; 2],
+        ai_termid: [u32; 6],
+        ai_asid: i32,
+        ai_flags: u64,
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<AuditInfoAddr>() == 48);
+        assert!(std::mem::offset_of!(AuditInfoAddr, ai_asid) == 36);
+    };
+
+    extern "C" {
+        fn getaudit_addr(auditinfo_addr: *mut AuditInfoAddr, length: libc::c_int) -> libc::c_int;
+    }
+
+    let mut info = AuditInfoAddr {
+        ai_auid: 0,
+        ai_mask: [0; 2],
+        ai_termid: [0; 6],
+        ai_asid: 0,
+        ai_flags: 0,
+    };
+    // SAFETY: `info` matches `<bsm/audit.h>` `auditinfo_addr_t` (48 bytes) and is
+    // uniquely borrowed for the syscall duration.
+    let rc = unsafe {
+        getaudit_addr(
+            &mut info,
+            std::mem::size_of::<AuditInfoAddr>() as libc::c_int,
+        )
+    };
+    (rc == 0 && info.ai_asid > 0).then_some(info.ai_asid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_audit_session_id() -> Option<i32> {
+    None
+}
+
+/// Whether this process is attached to a live macOS Aqua GUI session.
+///
+/// `CGSessionCopyCurrentDictionary()` returns `NULL` for background/SSH/daemon
+/// contexts and for processes stranded in a dead pre-WindowServer-restart Aqua
+/// bootstrap namespace, and non-null in a live Aqua session (even when locked
+/// or in clamshell mode).
+#[cfg(target_os = "macos")]
+pub fn current_process_has_live_gui_session() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const std::ffi::c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+
+    // SAFETY: `CGSessionCopyCurrentDictionary` takes no arguments and returns a
+    // +1 `CFDictionaryRef` or `NULL`. Non-null values are released once below.
+    let dict = unsafe { CGSessionCopyCurrentDictionary() };
+    if dict.is_null() {
+        return false;
+    }
+    // SAFETY: `dict` is a valid non-null `CFTypeRef` returned above.
+    unsafe { CFRelease(dict) };
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_process_has_live_gui_session() -> bool {
+    false
+}
+
+/// Decides whether a newly started daemon in a live GUI session should take over
+/// from a live predecessor via rolling `SCM_RIGHTS` handover because the
+/// predecessor belongs to an older GUI audit session (e.g. after a macOS
+/// WindowServer restart or console re-login).
+///
+/// Strict guards prevent non-GUI callers (SSH/cron), same-session duplicate
+/// launches, or older records lacking `audit_session_id` from triggering handover.
+pub fn should_take_over_stale_gui_session(
+    owner: &OwnerRecord,
+    candidate_pid: u32,
+    candidate_audit_session_id: Option<i32>,
+    candidate_has_live_gui_session: bool,
+) -> bool {
+    if !candidate_has_live_gui_session || owner.pid == candidate_pid {
+        return false;
+    }
+    match (owner.audit_session_id, candidate_audit_session_id) {
+        (Some(owner_asid), Some(candidate_asid)) => owner_asid != candidate_asid,
+        _ => false,
+    }
 }
 
 /// The watchdog passes its own pid to the daemon it spawns through this variable.
@@ -399,6 +504,7 @@ pub fn publish_owner(
             epoch,
             supervisor_pid: supervisor.map(|(pid, _)| pid),
             supervisor_start_time: supervisor.map(|(_, start_time)| start_time),
+            audit_session_id: current_audit_session_id(),
         },
     )?;
     withdraw_pending_start(paths)

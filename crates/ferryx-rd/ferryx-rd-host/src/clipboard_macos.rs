@@ -43,6 +43,10 @@ pub enum ClipboardError {
 
 /// Minimal pasteboard surface the synchronizer needs; faked in tests.
 pub trait Pasteboard {
+    /// Whether the session currently exposes a pasteboard server.
+    fn available(&self) -> bool {
+        true
+    }
     fn change_count(&self) -> i64;
     fn types(&self) -> Vec<String>;
     fn text(&self) -> Option<String>;
@@ -55,22 +59,40 @@ pub trait Pasteboard {
     fn set_png(&self, bytes: &[u8]) -> bool;
 }
 
+/// Queries `+[NSPasteboard generalPasteboard]` without assuming non-null.
+///
+/// AppKit returns `nil` when the process is outside a live Aqua session
+/// (LaunchDaemon, pre-login, or after a WindowServer restart). Calling
+/// `objc2_app_kit::NSPasteboard::generalPasteboard()` directly panics in that
+/// case instead of letting the backend degrade to [`ClipboardError::Unavailable`].
+fn general_pasteboard() -> Option<objc2::rc::Retained<objc2_app_kit::NSPasteboard>> {
+    use objc2::{class, msg_send};
+    // SAFETY: `+[NSPasteboard generalPasteboard]` takes no arguments and
+    // returns an autoreleased `NSPasteboard *` or `nil`. Every caller runs
+    // inside `objc2::rc::autoreleasepool`.
+    unsafe { msg_send![class!(NSPasteboard), generalPasteboard] }
+}
+
 /// `NSPasteboard.generalPasteboard`. Each call runs inside an autorelease pool
 /// because the session loop is a plain Rust thread without one.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GeneralPasteboard;
 
 impl Pasteboard for GeneralPasteboard {
+    fn available(&self) -> bool {
+        objc2::rc::autoreleasepool(|_| general_pasteboard().is_some())
+    }
+
     fn change_count(&self) -> i64 {
         objc2::rc::autoreleasepool(|_| {
-            objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as i64
+            general_pasteboard().map_or(0, |pasteboard| pasteboard.changeCount() as i64)
         })
     }
 
     fn types(&self) -> Vec<String> {
         objc2::rc::autoreleasepool(|_| {
-            objc2_app_kit::NSPasteboard::generalPasteboard()
-                .types()
+            general_pasteboard()
+                .and_then(|pasteboard| pasteboard.types())
                 .map(|types| types.iter().map(|ty| ty.to_string()).collect())
                 .unwrap_or_default()
         })
@@ -78,7 +100,7 @@ impl Pasteboard for GeneralPasteboard {
 
     fn text(&self) -> Option<String> {
         objc2::rc::autoreleasepool(|_| {
-            let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+            let pasteboard = general_pasteboard()?;
             // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
             unsafe { pasteboard.stringForType(objc2_app_kit::NSPasteboardTypeString) }
                 .map(|text| text.to_string())
@@ -87,7 +109,7 @@ impl Pasteboard for GeneralPasteboard {
 
     fn png(&self) -> Option<Vec<u8>> {
         objc2::rc::autoreleasepool(|_| {
-            let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+            let pasteboard = general_pasteboard()?;
             // SAFETY: NSPasteboardTypePNG is an immutable AppKit constant.
             let data = unsafe { pasteboard.dataForType(objc2_app_kit::NSPasteboardTypePNG) }?;
             (data.len() <= crate::clipboard_image::LIMIT).then(|| data.to_vec())
@@ -96,7 +118,7 @@ impl Pasteboard for GeneralPasteboard {
 
     fn tiff(&self) -> Option<Vec<u8>> {
         objc2::rc::autoreleasepool(|_| {
-            let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+            let pasteboard = general_pasteboard()?;
             // SAFETY: NSPasteboardTypeTIFF is an immutable AppKit constant.
             let data = unsafe { pasteboard.dataForType(objc2_app_kit::NSPasteboardTypeTIFF) }?;
             (data.len() <= MAX_TIFF_INPUT_BYTES).then(|| data.to_vec())
@@ -105,7 +127,9 @@ impl Pasteboard for GeneralPasteboard {
 
     fn set_text(&self, text: &str) -> bool {
         objc2::rc::autoreleasepool(|_| {
-            let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+            let Some(pasteboard) = general_pasteboard() else {
+                return false;
+            };
             let text = objc2_foundation::NSString::from_str(text);
             pasteboard.clearContents();
             // SAFETY: NSPasteboardTypeString is an immutable AppKit constant.
@@ -115,7 +139,9 @@ impl Pasteboard for GeneralPasteboard {
 
     fn set_png(&self, bytes: &[u8]) -> bool {
         objc2::rc::autoreleasepool(|_| {
-            let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+            let Some(pasteboard) = general_pasteboard() else {
+                return false;
+            };
             let data = objc2_foundation::NSData::with_bytes(bytes);
             pasteboard.clearContents();
             // SAFETY: NSPasteboardTypePNG is an immutable AppKit constant.
@@ -169,6 +195,7 @@ fn sequence(change_count: i64) -> u32 {
 pub struct MacClipboard<P: Pasteboard = GeneralPasteboard> {
     pasteboard: P,
     suppressor: ClipboardEchoSuppressor,
+    initialized: bool,
     image: Option<Vec<u8>>,
     image_change_count: Option<i64>,
 }
@@ -190,14 +217,36 @@ impl<P: Pasteboard> MacClipboard<P> {
     /// copied is not pushed to a freshly connected client.
     pub fn with_pasteboard(pasteboard: P) -> Self {
         let mut suppressor = ClipboardEchoSuppressor::default();
-        let current = pasteboard.change_count();
-        suppressor.start(sequence(current));
+        let (initialized, image_change_count) = if pasteboard.available() {
+            let current = pasteboard.change_count();
+            suppressor.start(sequence(current));
+            (true, Some(current))
+        } else {
+            (false, None)
+        };
         Self {
             pasteboard,
             suppressor,
+            initialized,
             image: None,
-            image_change_count: Some(current),
+            image_change_count,
         }
+    }
+
+    /// Seeds the baseline change count once the pasteboard becomes available
+    /// so a delayed Aqua session never pushes stale pre-existing clipboard contents.
+    fn ready_for_poll(&mut self) -> bool {
+        if !self.pasteboard.available() {
+            return false;
+        }
+        if !self.initialized {
+            let current = self.pasteboard.change_count();
+            self.suppressor.start(sequence(current));
+            self.image_change_count = Some(current);
+            self.initialized = true;
+            return false;
+        }
+        true
     }
 
     fn concealed(&self) -> bool {
@@ -208,8 +257,11 @@ impl<P: Pasteboard> MacClipboard<P> {
     }
 
     /// Poll once. `Ok(None)` means unchanged, echo-suppressed, concealed,
-    /// empty, non-text, or over the protocol's 2 MiB UTF-8 cap.
+    /// empty, non-text, unavailable, or over the protocol's 2 MiB UTF-8 cap.
     pub fn poll(&mut self) -> Result<Option<String>, ClipboardError> {
+        if !self.ready_for_poll() {
+            return Ok(None);
+        }
         if !self
             .suppressor
             .observe_sequence(sequence(self.pasteboard.change_count()))
@@ -232,10 +284,11 @@ impl<P: Pasteboard> MacClipboard<P> {
         if text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
             return Err(ClipboardError::TooLarge);
         }
-        if !self.pasteboard.set_text(text) {
+        if !self.pasteboard.available() || !self.pasteboard.set_text(text) {
             return Err(ClipboardError::Unavailable);
         }
         let change_count = self.pasteboard.change_count();
+        self.initialized = true;
         self.suppressor
             .record_remote_write(sequence(change_count), text);
         self.image = None;
@@ -245,10 +298,11 @@ impl<P: Pasteboard> MacClipboard<P> {
 
     pub fn apply_remote_image(&mut self, bytes: &[u8]) -> Result<(), ClipboardError> {
         crate::clipboard_image::validate_png(bytes)?;
-        if !self.pasteboard.set_png(bytes) {
+        if !self.pasteboard.available() || !self.pasteboard.set_png(bytes) {
             return Err(ClipboardError::Unavailable);
         }
         let change_count = self.pasteboard.change_count();
+        self.initialized = true;
         // Mark the text side as seen too, so the image write does not look
         // like a fresh local change to the text poll.
         self.suppressor
@@ -261,6 +315,9 @@ impl<P: Pasteboard> MacClipboard<P> {
     /// Reads `public.png` (or converts `public.tiff` to PNG) only when the
     /// change count moved, so a large image is not copied out every 500 ms.
     pub fn poll_image(&mut self) -> Result<Option<Vec<u8>>, ClipboardError> {
+        if !self.ready_for_poll() {
+            return Ok(None);
+        }
         let change_count = self.pasteboard.change_count();
         if self.image_change_count == Some(change_count) {
             return Ok(None);
@@ -293,14 +350,28 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    #[derive(Default)]
     struct Fake {
+        available: RefCell<bool>,
         count: RefCell<i64>,
         types: RefCell<Vec<String>>,
         text: RefCell<Option<String>>,
         png: RefCell<Option<Vec<u8>>>,
         tiff: RefCell<Option<Vec<u8>>>,
         reject_writes: bool,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                available: RefCell::new(true),
+                count: RefCell::new(0),
+                types: RefCell::new(Vec::new()),
+                text: RefCell::new(None),
+                png: RefCell::new(None),
+                tiff: RefCell::new(None),
+                reject_writes: false,
+            }
+        }
     }
 
     impl Fake {
@@ -314,6 +385,9 @@ mod tests {
     }
 
     impl Pasteboard for &Fake {
+        fn available(&self) -> bool {
+            *self.available.borrow()
+        }
         fn change_count(&self) -> i64 {
             *self.count.borrow()
         }
@@ -445,6 +519,34 @@ mod tests {
         crate::clipboard_image::validate_png(&converted).unwrap();
         // Unchanged change count does not re-emit.
         assert_eq!(clipboard.poll_image().unwrap(), None);
+    }
+
+    #[test]
+    fn unavailable_pasteboard_degrades_and_seeds_baseline_on_recovery() {
+        let fake = Fake::default();
+        fake.local_copy("preexisting before session");
+        *fake.available.borrow_mut() = false;
+
+        let mut clipboard = MacClipboard::with_pasteboard(&fake);
+        assert_eq!(clipboard.poll().unwrap(), None);
+        assert_eq!(clipboard.poll_image().unwrap(), None);
+        assert!(matches!(
+            clipboard.apply_remote_text("remote"),
+            Err(ClipboardError::Unavailable)
+        ));
+        assert!(matches!(
+            clipboard.apply_remote_image(&png()),
+            Err(ClipboardError::Unavailable)
+        ));
+
+        // Pasteboard server returns: first poll seeds baseline without leaking preexisting text.
+        *fake.available.borrow_mut() = true;
+        assert_eq!(clipboard.poll().unwrap(), None);
+        assert_eq!(clipboard.poll_image().unwrap(), None);
+
+        // Subsequent copies flow normally.
+        fake.local_copy("fresh copy");
+        assert_eq!(clipboard.poll().unwrap().as_deref(), Some("fresh copy"));
     }
 
     #[test]

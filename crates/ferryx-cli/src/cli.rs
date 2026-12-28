@@ -8583,6 +8583,7 @@ mod tests {
                 epoch: 1,
                 supervisor_pid: None,
                 supervisor_start_time: None,
+                audit_session_id: None,
             },
         )
         .expect("write owner.json");

@@ -81,6 +81,27 @@ pub type WorkerControlProbe = Arc<dyn Fn() -> Option<WorkerControlEndpoint> + Se
 /// a D3D11 device per try), so it runs only for a request that needs the host.
 pub type HostConfigProbe = Arc<dyn Fn(PairingStore) -> Result<HostConfig, String> + Send + Sync>;
 
+/// Fast health check run before serving an already-started in-process host,
+/// catching a revoked permission or detached macOS Aqua GUI session without
+/// waiting for a viewer handshake to reset.
+pub type CaptureHealthProbe = Arc<dyn Fn() -> Result<(), RdError> + Send + Sync>;
+
+/// Maps a stringified host startup error to its typed RD gateway error code.
+pub fn classify_host_error_code(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("screen recording") || lower.contains("permission denied") {
+        "RD_PERMISSION_DENIED"
+    } else if lower.contains("display session is unavailable")
+        || lower.contains("rd_display_session_unavailable")
+    {
+        "RD_DISPLAY_SESSION_UNAVAILABLE"
+    } else if lower.contains("no display is available") || lower.contains("rd_no_display") {
+        "RD_NO_DISPLAY"
+    } else {
+        "RD_HOST_UNAVAILABLE"
+    }
+}
+
 /// A typed failure; `code` reaches the GUI as the IPC error code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdError {
@@ -99,7 +120,10 @@ impl RdError {
     fn status(&self) -> StatusCode {
         match self.code {
             "RD_HOST_DISABLED" => StatusCode::CONFLICT,
-            "RD_HOST_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+            "RD_PERMISSION_DENIED" => StatusCode::FORBIDDEN,
+            "RD_HOST_UNAVAILABLE" | "RD_NO_DISPLAY" | "RD_DISPLAY_SESSION_UNAVAILABLE" => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             "RD_NOT_FOUND" => StatusCode::NOT_FOUND,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -174,9 +198,24 @@ pub struct RemoteDesktopHost {
     worker_mic: Mutex<Option<bool>>,
     talkers: Arc<MicTalkers>,
     config_probe: RwLock<HostConfigProbe>,
+    capture_health_probe: RwLock<CaptureHealthProbe>,
     /// Test-only loopback endpoints standing in for a running host (no capture needed).
     #[cfg(any(test, feature = "test-support"))]
     test_endpoints: Mutex<Option<(SocketAddr, SocketAddr)>>,
+}
+
+fn default_capture_health_probe() -> CaptureHealthProbe {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(|| {
+            ferryx_rd_host::ScreenCapture::host_capture_health()
+                .map_err(|error| RdError::new(error.error_code(), error.to_string()))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(|| Ok(()))
+    }
 }
 
 fn default_worker_control_probe() -> WorkerControlProbe {
@@ -276,6 +315,7 @@ impl RemoteDesktopHost {
             worker_mic: Mutex::new(None),
             talkers,
             config_probe: RwLock::new(Arc::new(host_config) as HostConfigProbe),
+            capture_health_probe: RwLock::new(default_capture_health_probe()),
             #[cfg(any(test, feature = "test-support"))]
             test_endpoints: Mutex::new(None),
         }
@@ -284,6 +324,12 @@ impl RemoteDesktopHost {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_host_config_probe(&self, probe: HostConfigProbe) {
         *self.config_probe.write() = probe;
+        *self.capture_health_probe.write() = Arc::new(|| Ok(()));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_capture_health_probe(&self, probe: CaptureHealthProbe) {
+        *self.capture_health_probe.write() = probe;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -811,13 +857,11 @@ impl RemoteDesktopHost {
             match &inner.running {
                 Some(running) => running.host_name.clone(),
                 None => {
-                    return Err(RdError::new(
-                        "RD_HOST_UNAVAILABLE",
-                        inner
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "remote desktop host is not running".into()),
-                    ))
+                    let message = inner
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "remote desktop host is not running".into());
+                    return Err(RdError::new(classify_host_error_code(&message), message));
                 }
             }
         };
@@ -887,13 +931,11 @@ impl RemoteDesktopHost {
                     running.udp.port(),
                 ),
                 None => {
-                    return Err(RdError::new(
-                        "RD_HOST_UNAVAILABLE",
-                        inner
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "remote desktop host is not running".into()),
-                    ))
+                    let message = inner
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "remote desktop host is not running".into());
+                    return Err(RdError::new(classify_host_error_code(&message), message));
                 }
             }
         };
@@ -953,6 +995,19 @@ impl RemoteDesktopHost {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, status.udp_port)),
             ));
         }
+        if inner.running.is_some() {
+            let probe = Arc::clone(&self.capture_health_probe.read());
+            if let Err(error) = probe() {
+                tracing::warn!(
+                    code = error.code,
+                    message = %error.message,
+                    "running remote desktop host failed capture health preflight; stopping stale host"
+                );
+                Self::stop_locked(&mut inner);
+                inner.error = Some(error.message.clone());
+                return Err(error);
+            }
+        }
         // The host can lose its UDP socket while TCP keeps accepting: macOS detached it from the
         // kernel on a machine where the port stayed free and every datagram to it was refused.
         // The stream bridge then failed on the first datagram and the viewer reconnected forever
@@ -970,13 +1025,11 @@ impl RemoteDesktopHost {
             self.start_locked(&mut inner);
         }
         let running = inner.running.as_ref().ok_or_else(|| {
-            RdError::new(
-                "RD_HOST_UNAVAILABLE",
-                inner
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "remote desktop host is not running".into()),
-            )
+            let message = inner
+                .error
+                .clone()
+                .unwrap_or_else(|| "remote desktop host is not running".into());
+            RdError::new(classify_host_error_code(&message), message)
         })?;
         let loopback = |addr: SocketAddr| SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
         Ok((loopback(running.tcp), loopback(running.udp)))
@@ -1147,7 +1200,7 @@ fn spawn_host(
         }),
         Ok(Err(message)) => {
             let _ = thread.join();
-            Err(RdError::new("RD_HOST_UNAVAILABLE", message))
+            Err(RdError::new(classify_host_error_code(&message), message))
         }
         Err(_) => {
             // A start that outlives the bound is abandoned: the flag makes it exit at its
@@ -2742,6 +2795,40 @@ mod tests {
             .set(false, true, true, false)
             .expect("disable after worker stop");
         assert!(!disabled.enabled && !disabled.running);
+    }
+
+    #[test]
+    fn host_error_classification_maps_macos_capture_failures_to_typed_codes() {
+        assert_eq!(
+            classify_host_error_code("capture failed: no display is available"),
+            "RD_NO_DISPLAY"
+        );
+        assert_eq!(
+            classify_host_error_code("capture failed: Screen Recording access is not granted"),
+            "RD_PERMISSION_DENIED"
+        );
+        assert_eq!(
+            classify_host_error_code(
+                "macOS GUI display session is unavailable (daemon needs restart in active session)"
+            ),
+            "RD_DISPLAY_SESSION_UNAVAILABLE"
+        );
+        assert_eq!(
+            classify_host_error_code("no capturable output"),
+            "RD_HOST_UNAVAILABLE"
+        );
+        assert_eq!(
+            RdError::new("RD_PERMISSION_DENIED", "denied").status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            RdError::new("RD_NO_DISPLAY", "none").status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            RdError::new("RD_DISPLAY_SESSION_UNAVAILABLE", "stale").status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[test]
