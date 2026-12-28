@@ -876,6 +876,56 @@ describe("mobile terminal input lifecycle", () => {
     expect(grid().style.touchAction).toBe("pan-x");
   });
 
+  it("enables overflow-x-auto and pan-x when rendered grid width exceeds viewport width even when followHostSize is false", () => {
+    render(<RemoteTerminal sessionId="a" token="token-a" followHostSize={false} />);
+    act(() => Socket.latest.onopen?.());
+
+    // Initially no wide grid: horizontal overflow disabled, touchAction is "none".
+    expect(grid().className).toContain("overflow-hidden");
+    expect(grid().className).not.toContain("overflow-x-auto");
+    expect(grid().style.touchAction).toBe("none");
+
+    // Wide grid frame arrives during transient resize lag (120 cols * 10px = 1200px > viewport 800px).
+    act(() => {
+      Socket.latest.onmessage?.({
+        data: JSON.stringify({
+          type: "grid",
+          cols: 120,
+          rows: 24,
+          cursor: { x: 0, y: 0, visible: true, blinking: false, wideTail: false, visualStyle: "block" },
+          lines: [{ index: 0, runs: [{ text: "┌" + "─".repeat(118) + "┐", fg: null, bg: null, attrs: 0, cells: 120 }] }],
+        }),
+      } as MessageEvent);
+    });
+
+    expect(grid().className).toContain("overflow-x-auto");
+    expect(grid().className).toContain("overflow-y-hidden");
+    expect(grid().style.touchAction).toBe("pan-x");
+
+    // Multi-touch pinch-zoom still works while overflowing horizontally.
+    fireEvent.touchStart(grid(), { touches: [{ clientX: 100, clientY: 100 }, { clientX: 200, clientY: 100 }] });
+    fireEvent.touchMove(grid(), { touches: [{ clientX: 50, clientY: 100 }, { clientX: 250, clientY: 100 }] });
+    expect(screen.getByTestId("remote-terminal-gesture-hud")).toBeInTheDocument();
+    fireEvent.touchEnd(grid(), { touches: [], changedTouches: [{ clientX: 50, clientY: 100 }, { clientX: 250, clientY: 100 }] });
+
+    // Once host catches up to viewport width (80 cols * 10px = 800px <= viewport 800px), overflow-x-auto turns off.
+    act(() => {
+      Socket.latest.onmessage?.({
+        data: JSON.stringify({
+          type: "grid",
+          cols: 80,
+          rows: 24,
+          cursor: { x: 0, y: 0, visible: true, blinking: false, wideTail: false, visualStyle: "block" },
+          lines: [{ index: 0, runs: [{ text: "narrow", fg: null, bg: null, attrs: 0, cells: 6 }] }],
+        }),
+      } as MessageEvent);
+    });
+
+    expect(grid().className).toContain("overflow-hidden");
+    expect(grid().className).not.toContain("overflow-x-auto");
+    expect(grid().style.touchAction).toBe("none");
+  });
+
   describe("enhanced key dock wiring", () => {
     const sent = () => Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array));
     const dockKey = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
