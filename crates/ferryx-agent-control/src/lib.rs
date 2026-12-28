@@ -21,12 +21,13 @@ pub use ferryx_agent_control_proto::{
     validate_expected_conversation_id, AgentControlOp, AgentControlState, AgentStateSource,
     AgentTier, AskHold, AskPayload, AskSecretRequest, ChildExitContext, ChildResultReport,
     ChildResultStatus, ClearUnknownDraftPayload, ExitWithoutReportReason, HostResourcesPayload,
-    InboxAnswerPayload, InboxCancelPayload, Lineage, ScheduledSendPayload, SendMode, TeamMachineOp,
-    TriagePayload, TriageState, AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_CAPABILITY,
-    AGENT_CONTROL_CHILD_RESULT_CAPABILITY, AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY,
-    AGENT_CONTROL_EPISODE_ACK_CAPABILITY, AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY,
-    AGENT_CONTROL_RECEIPTS_CAPABILITY, AGENT_CONTROL_REMOTE_CAPABILITY,
-    AGENT_CONTROL_SPAWN_CAPABILITY, AGENT_NOT_INSTALLED_CODE, CAPABILITY_UNSUPPORTED_CODE,
+    InboxAnswerPayload, InboxCancelPayload, Lineage, NextActionHint, ScheduledSendPayload,
+    SendMode, TeamMachineOp, TriagePayload, TriageState, WaitMode, AGENT_CONTROL_ACK_CAPABILITY,
+    AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_CHILD_RESULT_CAPABILITY,
+    AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY,
+    AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY,
+    AGENT_CONTROL_REMOTE_CAPABILITY, AGENT_CONTROL_SPAWN_CAPABILITY,
+    AGENT_CONTROL_WAIT_MULTI_CAPABILITY, AGENT_NOT_INSTALLED_CODE, CAPABILITY_UNSUPPORTED_CODE,
     CONVERSATION_IDENTITY_UNKNOWN_CODE, CONVERSATION_MISMATCH_CODE, SPAWN_LIMIT_CODE,
     SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH,
 };
@@ -151,6 +152,9 @@ pub fn exit_code_for(code: &str) -> i32 {
         | "REQUEST_CONFLICT"
         | "PROVIDER_OWNED"
         | "UNSUPPORTED"
+        | "CAPABILITY_UNSUPPORTED"
+        | "CONVERSATION_MISMATCH"
+        | "CONVERSATION_IDENTITY_UNKNOWN"
         | "CAPTURE_UNSUPPORTED"
         | "SPAWN_LIMIT"
         | "AGENT_NOT_INSTALLED"
@@ -162,7 +166,7 @@ pub fn exit_code_for(code: &str) -> i32 {
     }
 }
 
-pub const AGENTS_USAGE: &str = "usage: ferryx-cli agents list [--host <id>] [--json]\n       ferryx-cli agents read <session> [--host <id>] [--json]\n       ferryx-cli agents send <session> <text> [--request-id <id>] [--host <id>] [--json]\n       ferryx-cli agents answer <session> --prompt <id> --revision <rev> (--option <n> | --options <n,m> | --text <t>) [--request-id <id>] [--host <id>] [--json]\n       ferryx-cli agents stop <session> [--request-id <id>] [--host <id>] [--json]\n       ferryx-cli agents wait <session> --until <working|blocked|idle|prompt|any> [--instance <id>] [--after <seq>] [--revision <rev>] [--timeout-ms <ms>] [--host <id>] [--json]\n       ferryx-cli agents events [--instance <id>] [--after <seq>] [--host <id>] [--json]\n       ferryx-cli agents ack <session> [--host <id>] [--json]\n       ferryx-cli agents spawn --agent <id> --cwd <dir> [--parent <session>] [--workspace <id>] [--name <n>] [--prompt <text>] [--command <cmd> [--arg <a>]...] [--request-id <id>] [--host <id>] [--json]";
+pub const AGENTS_USAGE: &str = "usage: ferryx-cli agents list [--host <id>] [--json]\n       ferryx-cli agents read <session> [--host <id>] [--json]\n       ferryx-cli agents send <session> <text> [--request-id <id>] [--expect-conversation <id>] [--host <id>] [--json]\n       ferryx-cli agents deliver <session> <text> [--observe-ms <ms>] [--request-id <id>] [--expect-conversation <id>] [--host <id>] [--json]\n       ferryx-cli agents queue <session> <text> [--mode <after-turn|interrupt|next-wake|at-ms>] [--at-ms <ms>] [--request-id <id>] [--expect-conversation <id>] [--host <id>] [--json]\n       ferryx-cli agents answer <session> --prompt <id> --revision <rev> (--option <n> | --options <n,m> | --text <t>) [--request-id <id>] [--host <id>] [--json]\n       ferryx-cli agents stop <session> [--request-id <id>] [--host <id>] [--json]\n       ferryx-cli agents wait <session> --until <working|blocked|idle|prompt|any> [--instance <id>] [--after <seq>] [--revision <rev>] [--timeout-ms <ms>] [--host <id>] [--json]\n       ferryx-cli agents wait-any <session>... [--until <working|blocked|idle|prompt|any>] [--timeout-ms <ms>] [--host <id>] [--json]\n       ferryx-cli agents wait-all <session>... [--until <working|blocked|idle|prompt|any>] [--timeout-ms <ms>] [--host <id>] [--json]\n       ferryx-cli agents follow <session> [<text>] [--until <working|blocked|idle|prompt|any>] [--observe-ms <ms>] [--timeout-ms <ms>] [--request-id <id>] [--expect-conversation <id>] [--host <id>] [--json]\n       ferryx-cli agents events [--instance <id>] [--after <seq>] [--host <id>] [--json]\n       ferryx-cli agents ack <session> [--host <id>] [--json]\n       ferryx-cli agents spawn --agent <id> --cwd <dir> [--parent <session>] [--workspace <id>] [--name <n>] [--prompt <text>] [--command <cmd> [--arg <a>]...] [--request-id <id>] [--host <id>] [--json]";
 
 /// A CLI usage error: always exit 2, never contacts the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,15 +194,112 @@ fn session_arg(args: &[String]) -> Result<String, UsageError> {
     Ok(session.clone())
 }
 
-/// One parsed `ferryx-cli agents` invocation.
+/// One parsed `ferryx-cli agents` invocation producing a single [`AgentControlOp`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedAgents {
     pub op: AgentControlOp,
     pub host_id: Option<String>,
 }
 
-/// Parse `ferryx-cli agents ...` (`args[0]` is the binary, `args[1]` is `agents`).
-pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
+/// Unified `ferryx-cli agents follow` plan: optional ready-send (`Deliver`) followed by
+/// waiting for the session to reach `until` (or exit/report) with structured `nextAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowPlan {
+    pub session_id: String,
+    pub text: Option<String>,
+    pub until: String,
+    pub observe_ms: u64,
+    pub timeout_ms: u64,
+    pub request_id: String,
+    pub expected_conversation_id: Option<String>,
+    pub host_id: Option<String>,
+}
+
+/// One parsed `ferryx-cli agents` command (either a single op or a unified `follow` workflow).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedAgentsCommand {
+    Op(ParsedAgents),
+    Follow(FollowPlan),
+}
+
+fn parse_expected_conversation_flag(
+    rest: &mut Vec<String>,
+) -> Result<Option<String>, UsageError> {
+    let Some(raw) = take_flag(rest, "--expect-conversation")? else {
+        return Ok(None);
+    };
+    let clean = validate_expected_conversation_id(&raw).map_err(|msg| UsageError(msg.into()))?;
+    Ok(Some(clean.to_string()))
+}
+
+fn parse_session_list(rest: &[String]) -> Result<Vec<String>, UsageError> {
+    let mut sessions = Vec::new();
+    for item in rest {
+        for part in item.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !ferryx_daemon_client::agent_transcript::is_valid_session_id(trimmed) {
+                return Err(UsageError(format!("not a session id: {trimmed}")));
+            }
+            if !sessions.iter().any(|existing| existing == trimmed) {
+                sessions.push(trimmed.to_string());
+            }
+        }
+    }
+    if sessions.is_empty() {
+        return Err(UsageError("at least one session id is required".into()));
+    }
+    Ok(sessions)
+}
+
+fn parse_send_mode(mode: Option<String>, at_ms: Option<String>) -> Result<SendMode, UsageError> {
+    let parsed_at_ms = match at_ms {
+        Some(value) => Some(
+            value
+                .parse::<u64>()
+                .map_err(|_| UsageError("--at-ms must be a number".into()))?,
+        ),
+        None => None,
+    };
+    match mode.as_deref() {
+        None => Ok(match parsed_at_ms {
+            Some(ms) => SendMode::AtMs(ms),
+            None => SendMode::AfterTurn,
+        }),
+        Some("after-turn" | "afterTurn" | "after_turn") => {
+            if parsed_at_ms.is_some() {
+                return Err(UsageError("--at-ms only applies to --mode at-ms".into()));
+            }
+            Ok(SendMode::AfterTurn)
+        }
+        Some("interrupt") => {
+            if parsed_at_ms.is_some() {
+                return Err(UsageError("--at-ms only applies to --mode at-ms".into()));
+            }
+            Ok(SendMode::Interrupt)
+        }
+        Some("next-wake" | "nextWake" | "next_wake") => {
+            if parsed_at_ms.is_some() {
+                return Err(UsageError("--at-ms only applies to --mode at-ms".into()));
+            }
+            Ok(SendMode::NextWake)
+        }
+        Some("at-ms" | "atMs" | "at_ms") => {
+            let ms = parsed_at_ms
+                .ok_or_else(|| UsageError("--at-ms is required when --mode is at-ms".into()))?;
+            Ok(SendMode::AtMs(ms))
+        }
+        Some(_) => Err(UsageError(
+            "--mode must be after-turn, interrupt, next-wake or at-ms".into(),
+        )),
+    }
+}
+
+/// Parse `ferryx-cli agents ...` (`args[0]` is the binary, `args[1]` is `agents`) into either a
+/// single [`AgentControlOp`] or a unified [`FollowPlan`].
+pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, UsageError> {
     if args.get(1).map(String::as_str) != Some("agents") {
         return Err(UsageError(AGENTS_USAGE.into()));
     }
@@ -215,6 +316,68 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
         .collect();
     let request_id = take_flag(&mut rest, "--request-id")?;
     let host_id = take_flag(&mut rest, "--host")?;
+    let expected_conversation_id = parse_expected_conversation_flag(&mut rest)?;
+    if let Some(host_id) = host_id.as_deref() {
+        if host_id.trim().is_empty() {
+            return Err(UsageError("--host needs a host id".into()));
+        }
+    }
+    if expected_conversation_id.is_some()
+        && !matches!(command.as_str(), "send" | "deliver" | "queue" | "follow")
+    {
+        return Err(UsageError(
+            "--expect-conversation applies to send, deliver, queue and follow only".into(),
+        ));
+    }
+
+    if command == "follow" {
+        let until = take_flag(&mut rest, "--until")?.unwrap_or_else(|| "idle".into());
+        if !events::until_is_known(&until) {
+            return Err(UsageError(
+                "--until must be working, blocked, idle, prompt or any".into(),
+            ));
+        }
+        let observe_ms = match take_flag(&mut rest, "--observe-ms")? {
+            Some(value) => value
+                .parse::<u64>()
+                .map_err(|_| UsageError("--observe-ms must be a number".into()))?,
+            None => 0,
+        };
+        let timeout_ms = match take_flag(&mut rest, "--timeout-ms")? {
+            Some(value) => {
+                let ms = value
+                    .parse::<u64>()
+                    .map_err(|_| UsageError("--timeout-ms must be a number".into()))?;
+                if ms == 0 {
+                    return Err(UsageError("--timeout-ms must be greater than 0".into()));
+                }
+                ms
+            }
+            None => 30_000,
+        };
+        let session_id = session_arg(&rest)?;
+        let text = if rest.len() > 1 {
+            let joined = rest[1..].join(" ");
+            if joined.trim().is_empty() || joined.contains('\0') {
+                return Err(UsageError("text must not be empty or contain NUL".into()));
+            }
+            Some(joined)
+        } else {
+            None
+        };
+        return Ok(ParsedAgentsCommand::Follow(FollowPlan {
+            session_id,
+            text,
+            until,
+            observe_ms,
+            timeout_ms,
+            request_id: request_id
+                .unwrap_or_else(|| format!("agent-follow-{}", uuid::Uuid::new_v4())),
+            expected_conversation_id,
+            host_id,
+        }));
+    }
+
     let op = match command.as_str() {
         "list" => AgentControlOp::List,
         "read" => AgentControlOp::Read {
@@ -237,8 +400,55 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
                 session_id,
                 text,
                 request_id: request_id.clone(),
-                expected_conversation_id: None,
+                expected_conversation_id,
             }
+        }
+        "deliver" => {
+            let observe_ms = match take_flag(&mut rest, "--observe-ms")? {
+                Some(value) => value
+                    .parse::<u64>()
+                    .map_err(|_| UsageError("--observe-ms must be a number".into()))?,
+                None => 0,
+            };
+            let session_id = session_arg(&rest)?;
+            let text = rest
+                .get(1..)
+                .map(|words| words.join(" "))
+                .unwrap_or_default();
+            if text.trim().is_empty() || text.contains('\0') {
+                return Err(UsageError("text must not be empty or contain NUL".into()));
+            }
+            AgentControlOp::Deliver {
+                session_id,
+                text,
+                request_id: request_id
+                    .clone()
+                    .unwrap_or_else(|| format!("agent-deliver-{}", uuid::Uuid::new_v4())),
+                observe_ms,
+                expected_conversation_id,
+            }
+        }
+        "queue" => {
+            let mode_raw = take_flag(&mut rest, "--mode")?;
+            let at_ms_raw = take_flag(&mut rest, "--at-ms")?;
+            let mode = parse_send_mode(mode_raw, at_ms_raw)?;
+            let session_id = session_arg(&rest)?;
+            let text = rest
+                .get(1..)
+                .map(|words| words.join(" "))
+                .unwrap_or_default();
+            if text.trim().is_empty() || text.contains('\0') {
+                return Err(UsageError("text must not be empty or contain NUL".into()));
+            }
+            AgentControlOp::ScheduledSend(ScheduledSendPayload {
+                request_id: request_id
+                    .clone()
+                    .unwrap_or_else(|| format!("agent-queue-{}", uuid::Uuid::new_v4())),
+                session_id,
+                text,
+                mode,
+                expected_conversation_id,
+            })
         }
         "answer" => {
             let prompt_id = take_flag(&mut rest, "--prompt")?
@@ -321,6 +531,38 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
                 timeout_ms,
             }
         }
+        "wait-any" | "wait-all" => {
+            let mode = if command == "wait-any" {
+                WaitMode::Any
+            } else {
+                WaitMode::All
+            };
+            let until = take_flag(&mut rest, "--until")?.unwrap_or_else(|| "idle".into());
+            if !events::until_is_known(&until) {
+                return Err(UsageError(
+                    "--until must be working, blocked, idle, prompt or any".into(),
+                ));
+            }
+            let timeout_ms = match take_flag(&mut rest, "--timeout-ms")? {
+                Some(value) => {
+                    let ms = value
+                        .parse::<u64>()
+                        .map_err(|_| UsageError("--timeout-ms must be a number".into()))?;
+                    if ms == 0 {
+                        return Err(UsageError("--timeout-ms must be greater than 0".into()));
+                    }
+                    ms
+                }
+                None => 30_000,
+            };
+            let session_ids = parse_session_list(&rest)?;
+            AgentControlOp::WaitMulti {
+                session_ids,
+                mode,
+                until,
+                timeout_ms,
+            }
+        }
         "events" => {
             let instance = take_flag(&mut rest, "--instance")?;
             let after = match take_flag(&mut rest, "--after")? {
@@ -387,15 +629,22 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
     };
     if request_id.is_some() && !op.is_input_mutation() {
         return Err(UsageError(
-            "--request-id applies to send, answer, stop and spawn only".into(),
+            "--request-id applies to send, deliver, queue, answer, stop, spawn and follow only"
+                .into(),
         ));
     }
-    if let Some(host_id) = host_id.as_deref() {
-        if host_id.trim().is_empty() {
-            return Err(UsageError("--host needs a host id".into()));
-        }
+    Ok(ParsedAgentsCommand::Op(ParsedAgents { op, host_id }))
+}
+
+/// Parse `ferryx-cli agents ...` (`args[0]` is the binary, `args[1]` is `agents`) for single-op
+/// subcommands. For unified `follow`, use [`parse_agents_command`].
+pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
+    match parse_agents_command(args)? {
+        ParsedAgentsCommand::Op(parsed) => Ok(parsed),
+        ParsedAgentsCommand::Follow(_) => Err(UsageError(
+            "follow is a multi-step command; use parse_agents_command".into(),
+        )),
     }
-    Ok(ParsedAgents { op, host_id })
 }
 
 fn cli_timeout(op: &AgentControlOp, remote: bool) -> std::time::Duration {
@@ -404,11 +653,17 @@ fn cli_timeout(op: &AgentControlOp, remote: bool) -> std::time::Duration {
     // whether the request left, reports the outcome instead of a bare local timeout.
     let slack = if remote { 40_000 } else { 5_000 };
     let budget = match op {
-        AgentControlOp::Wait { timeout_ms, .. } => std::time::Duration::from_millis(
+        AgentControlOp::Wait { timeout_ms, .. }
+        | AgentControlOp::WaitMulti { timeout_ms, .. } => std::time::Duration::from_millis(
             (*timeout_ms)
                 .min(policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
                 .saturating_add(slack),
         ),
+        AgentControlOp::Deliver { observe_ms, .. } => {
+            delivery::PANE_READY_WAIT
+                + delivery::observe_deadline(*observe_ms)
+                + std::time::Duration::from_millis(slack + 30_000)
+        }
         _ => std::time::Duration::from_secs(60) + std::time::Duration::from_millis(slack - 5_000),
     };
     budget
@@ -593,14 +848,134 @@ pub async fn request_daemon_value(request: Value, required: &str) -> (Value, i32
     }
 }
 
+/// Execute a unified `follow` workflow (`Deliver` if text is provided, then `WaitMulti` on the
+/// session) using the supplied async dispatcher. Returns a unified JSON envelope carrying
+/// `delivery`, `wait`, `observation`, `childResult`, `exitClassification`, and `nextAction`.
+pub async fn execute_follow_with<F, Fut>(plan: FollowPlan, mut dispatch: F) -> (Value, i32)
+where
+    F: FnMut(AgentControlOp, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = (Value, i32)>,
+{
+    let mut delivery_value: Option<Value> = None;
+    if let Some(text) = plan.text {
+        let deliver_op = AgentControlOp::Deliver {
+            session_id: plan.session_id.clone(),
+            text,
+            request_id: plan.request_id.clone(),
+            observe_ms: plan.observe_ms,
+            expected_conversation_id: plan.expected_conversation_id.clone(),
+        };
+        let (mut resp, code) = dispatch(deliver_op, plan.host_id.clone()).await;
+        if code != EXIT_OK {
+            let err_code = resp
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("DELIVER_FAILED");
+            let next_action = match err_code {
+                CONVERSATION_MISMATCH_CODE | CONVERSATION_IDENTITY_UNKNOWN_CODE => NextActionHint {
+                    action: "recheck_conversation".into(),
+                    reason: format!(
+                        "delivery refused ({err_code}); conversation inside {} changed or is unknown",
+                        plan.session_id
+                    ),
+                    suggested_command: Some(format!("ferryx-cli agents read {}", plan.session_id)),
+                },
+                _ => NextActionHint {
+                    action: "inspect_or_queue".into(),
+                    reason: format!("delivery to {} failed ({err_code})", plan.session_id),
+                    suggested_command: Some(format!("ferryx-cli agents read {}", plan.session_id)),
+                },
+            };
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "nextAction".into(),
+                    serde_json::to_value(next_action).unwrap_or(Value::Null),
+                );
+            }
+            return (resp, code);
+        }
+        delivery_value = resp.get("delivery").cloned().or(Some(resp));
+    }
+
+    let wait_op = AgentControlOp::WaitMulti {
+        session_ids: vec![plan.session_id.clone()],
+        mode: WaitMode::Any,
+        until: plan.until.clone(),
+        timeout_ms: plan.timeout_ms,
+    };
+    let (wait_resp, wait_code) = dispatch(wait_op, plan.host_id.clone()).await;
+    if wait_code != EXIT_OK {
+        return (wait_resp, wait_code);
+    }
+
+    let first_session = wait_resp
+        .get("sessions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .cloned();
+    let observation = first_session
+        .as_ref()
+        .and_then(|s| s.get("observation"))
+        .cloned();
+    let child_result = first_session
+        .as_ref()
+        .and_then(|s| s.get("childResult"))
+        .cloned();
+    let exit_classification = first_session
+        .as_ref()
+        .and_then(|s| s.get("exitClassification"))
+        .cloned();
+    let next_action = wait_resp
+        .get("nextAction")
+        .cloned()
+        .or_else(|| {
+            first_session
+                .as_ref()
+                .and_then(|s| s.get("nextAction"))
+                .cloned()
+        })
+        .unwrap_or_else(|| {
+            serde_json::to_value(events::derive_next_action_hint(
+                &plan.session_id,
+                None,
+                None,
+                None,
+                false,
+            ))
+            .unwrap_or(Value::Null)
+        });
+
+    let mut out = serde_json::json!({
+        "ok": true,
+        "sessionId": plan.session_id,
+        "wait": wait_resp,
+        "nextAction": next_action,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(delivery) = delivery_value {
+            obj.insert("delivery".into(), delivery);
+        }
+        if let Some(obs) = observation {
+            obj.insert("observation".into(), obs);
+        }
+        if let Some(report) = child_result {
+            obj.insert("childResult".into(), report);
+        }
+        if let Some(reason) = exit_classification {
+            obj.insert("exitClassification".into(), reason);
+        }
+    }
+    (out, EXIT_OK)
+}
+
 /// Run `ferryx-cli agents ...`: print one JSON value on stdout and return the exit code.
 pub fn run_agents_cli(args: &[String]) -> i32 {
-    let (value, code) = match parse_agents_cli(args) {
+    let (value, code) = match parse_agents_command(args) {
         Err(UsageError(message)) => {
             let (value, _) = failure("INVALID_REQUEST", &message);
             (value, EXIT_INVALID)
         }
-        Ok(ParsedAgents { op, host_id }) => {
+        Ok(ParsedAgentsCommand::Op(ParsedAgents { op, host_id })) => {
             let timeout = cli_timeout(&op, host_id.is_some());
             let mutates = op.is_input_mutation();
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -615,6 +990,32 @@ pub fn run_agents_cli(args: &[String]) -> i32 {
             }),
             Err(error) => failure("INTERNAL", &error.to_string()),
         }
+        }
+        Ok(ParsedAgentsCommand::Follow(plan)) => {
+            let remote = plan.host_id.is_some();
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(execute_follow_with(plan, move |op, host_id| {
+                    let timeout = cli_timeout(&op, remote);
+                    let mutates = op.is_input_mutation();
+                    async move {
+                        match tokio::time::timeout(timeout, request_daemon(op, host_id)).await {
+                            Ok(result) => result,
+                            Err(_) if mutates => failure(
+                                "OPERATION_OUTCOME_UNKNOWN",
+                                "the daemon did not answer before the wait budget elapsed; the outcome is unknown, retry with the same request id",
+                            ),
+                            Err(_) => failure(
+                                "TIMEOUT",
+                                "the daemon did not answer before the wait budget elapsed",
+                            ),
+                        }
+                    }
+                })),
+                Err(error) => failure("INTERNAL", &error.to_string()),
+            }
         }
     };
     println!("{value}");
@@ -1113,5 +1514,424 @@ mod tests {
         assert_eq!(policy::audit_op_name(&op), "hostResources");
         assert_eq!(policy::audit_session(&op), None);
         assert_eq!(policy::audit_text(&op), None);
+    }
+
+    fn draft_for(session_id: &str, state: AgentControlState, prompt_id: Option<&str>) -> events::ObservationDraft {
+        events::ObservationDraft {
+            session_id: session_id.into(),
+            workspace_id: None,
+            state,
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            prompt_id: prompt_id.map(str::to_string),
+            kind: None,
+            screen_revision: Some("rev-1".into()),
+            lease_expires_at_ms: None,
+            outcome: None,
+            interrupted: false,
+        }
+    }
+
+    #[test]
+    fn multi_wait_follow_cli_parsing_and_single_session_wait_compat() {
+        // Existing single-session `agents wait <session>` syntax stays 100% intact.
+        let single_wait = parse_agents_cli(&argv(&[
+            "agents",
+            "wait",
+            "s-1",
+            "--until",
+            "idle",
+            "--instance",
+            "epoch-1",
+            "--after",
+            "5",
+            "--revision",
+            "rev-2",
+            "--timeout-ms",
+            "4000",
+        ]))
+        .expect("single-session wait syntax must remain valid");
+        assert_eq!(
+            single_wait.op,
+            AgentControlOp::Wait {
+                session_id: "s-1".into(),
+                until: "idle".into(),
+                instance: Some("epoch-1".into()),
+                after_revision: Some("rev-2".into()),
+                after: 5,
+                timeout_ms: 4000,
+            }
+        );
+
+        // deliver with --observe-ms, --request-id, --expect-conversation, --host
+        let deliver = parse_agents_cli(&argv(&[
+            "agents",
+            "deliver",
+            "s-1",
+            "run",
+            "tests",
+            "--observe-ms",
+            "2500",
+            "--request-id",
+            "req-d1",
+            "--expect-conversation",
+            "conv-A",
+            "--host",
+            "remote-1",
+        ]))
+        .unwrap();
+        assert_eq!(deliver.host_id.as_deref(), Some("remote-1"));
+        assert_eq!(
+            deliver.op,
+            AgentControlOp::Deliver {
+                session_id: "s-1".into(),
+                text: "run tests".into(),
+                request_id: "req-d1".into(),
+                observe_ms: 2500,
+                expected_conversation_id: Some("conv-A".into()),
+            }
+        );
+
+        // queue default mode (AfterTurn) and explicit modes
+        let queued = parse_agents_cli(&argv(&[
+            "agents",
+            "queue",
+            "s-1",
+            "follow up",
+            "--request-id",
+            "req-q1",
+            "--expect-conversation",
+            "conv-A",
+        ]))
+        .unwrap();
+        assert_eq!(
+            queued.op,
+            AgentControlOp::ScheduledSend(ScheduledSendPayload {
+                request_id: "req-q1".into(),
+                session_id: "s-1".into(),
+                text: "follow up".into(),
+                mode: SendMode::AfterTurn,
+                expected_conversation_id: Some("conv-A".into()),
+            })
+        );
+        let queued_at = parse_agents_cli(&argv(&[
+            "agents",
+            "queue",
+            "s-1",
+            "later",
+            "--mode",
+            "at-ms",
+            "--at-ms",
+            "1700000000000",
+            "--request-id",
+            "req-q2",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            queued_at.op,
+            AgentControlOp::ScheduledSend(ScheduledSendPayload {
+                mode: SendMode::AtMs(1_700_000_000_000),
+                ..
+            })
+        ));
+        assert!(parse_agents_cli(&argv(&["agents", "queue", "s-1", "x", "--mode", "at-ms"])).is_err());
+
+        // wait-any & wait-all
+        let wait_any = parse_agents_cli(&argv(&[
+            "agents",
+            "wait-any",
+            "s-1",
+            "s-2",
+            "s-3",
+            "--until",
+            "idle",
+            "--timeout-ms",
+            "5000",
+        ]))
+        .unwrap();
+        assert_eq!(
+            wait_any.op,
+            AgentControlOp::WaitMulti {
+                session_ids: vec!["s-1".into(), "s-2".into(), "s-3".into()],
+                mode: WaitMode::Any,
+                until: "idle".into(),
+                timeout_ms: 5000,
+            }
+        );
+
+        let wait_all = parse_agents_cli(&argv(&["agents", "wait-all", "s-1,s-2"])).unwrap();
+        assert_eq!(
+            wait_all.op,
+            AgentControlOp::WaitMulti {
+                session_ids: vec!["s-1".into(), "s-2".into()],
+                mode: WaitMode::All,
+                until: "idle".into(),
+                timeout_ms: 30_000,
+            }
+        );
+        assert!(parse_agents_cli(&argv(&["agents", "wait-any"])).is_err());
+        assert!(parse_agents_cli(&argv(&["agents", "wait-all", "s-1", "--timeout-ms", "0"])).is_err());
+
+        // unified follow
+        let follow = parse_agents_command(&argv(&[
+            "agents",
+            "follow",
+            "s-2",
+            "ship",
+            "it",
+            "--until",
+            "idle",
+            "--observe-ms",
+            "1500",
+            "--timeout-ms",
+            "8000",
+            "--request-id",
+            "req-f1",
+            "--expect-conversation",
+            "conv-B",
+            "--host",
+            "host-x",
+        ]))
+        .unwrap();
+        assert_eq!(
+            follow,
+            ParsedAgentsCommand::Follow(FollowPlan {
+                session_id: "s-2".into(),
+                text: Some("ship it".into()),
+                until: "idle".into(),
+                observe_ms: 1500,
+                timeout_ms: 8000,
+                request_id: "req-f1".into(),
+                expected_conversation_id: Some("conv-B".into()),
+                host_id: Some("host-x".into()),
+            })
+        );
+
+        // --expect-conversation rejected on non-send commands
+        assert!(parse_agents_command(&argv(&[
+            "agents",
+            "list",
+            "--expect-conversation",
+            "conv-A"
+        ]))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_wait_follow_wait_any_wakes_immediately_on_second_session() {
+        let bus = std::sync::Arc::new(events::AgentEventBus::new(64));
+        for sid in ["s-1", "s-2", "s-3"] {
+            bus.publish(draft_for(sid, AgentControlState::Working, None));
+        }
+
+        let writer = std::sync::Arc::clone(&bus);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            writer.publish(draft_for("s-2", AgentControlState::Idle, None));
+        });
+
+        let started = tokio::time::Instant::now();
+        let outcome = events::wait_multi(
+            &bus,
+            &["s-1".into(), "s-2".into(), "s-3".into()],
+            WaitMode::Any,
+            "idle",
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "wait-any must wake immediately when session #2 finishes"
+        );
+        assert!(outcome.completed);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.mode, WaitMode::Any);
+        assert_eq!(outcome.wake_session_id.as_deref(), Some("s-2"));
+        let s2 = outcome
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-2")
+            .unwrap();
+        assert!(s2.matched);
+        assert!(!s2.exited);
+        assert_eq!(outcome.next_action.action, "send_or_read");
+        assert!(outcome
+            .next_action
+            .suggested_command
+            .as_deref()
+            .unwrap_or_default()
+            .contains("s-2"));
+    }
+
+    #[tokio::test]
+    async fn multi_wait_follow_wait_all_waits_for_all_three_sessions() {
+        let bus = std::sync::Arc::new(events::AgentEventBus::new(64));
+        for sid in ["s-1", "s-2", "s-3"] {
+            bus.publish(draft_for(sid, AgentControlState::Working, None));
+        }
+
+        let writer = std::sync::Arc::clone(&bus);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            writer.publish(draft_for("s-2", AgentControlState::Idle, None));
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            writer.publish(draft_for("s-1", AgentControlState::Idle, None));
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            writer.publish(draft_for("s-3", AgentControlState::Idle, None));
+        });
+
+        let outcome = events::wait_multi(
+            &bus,
+            &["s-1".into(), "s-2".into(), "s-3".into()],
+            WaitMode::All,
+            "idle",
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(outcome.completed);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.mode, WaitMode::All);
+        assert!(outcome.sessions.iter().all(|s| s.matched && !s.exited));
+        assert_eq!(outcome.next_action.action, "collect_results");
+    }
+
+    #[tokio::test]
+    async fn multi_wait_follow_wait_all_surfaces_process_exit_without_hanging() {
+        let bus = std::sync::Arc::new(events::AgentEventBus::new(64));
+        for sid in ["s-1", "s-2", "s-3"] {
+            bus.publish(draft_for(sid, AgentControlState::Working, None));
+        }
+
+        let writer = std::sync::Arc::clone(&bus);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            writer.publish(draft_for("s-1", AgentControlState::Idle, None));
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            writer.record_child_result(ChildResultReport::exited_without_report(
+                "s-2",
+                "parent-1",
+                ExitWithoutReportReason::ProcessExit,
+                "child crashed with SIGKILL",
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            writer.publish(draft_for("s-3", AgentControlState::Idle, None));
+        });
+
+        let started = tokio::time::Instant::now();
+        let outcome = events::wait_multi(
+            &bus,
+            &["s-1".into(), "s-2".into(), "s-3".into()],
+            WaitMode::All,
+            "idle",
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "wait-all must not hang until timeout when 1 of 3 sessions exits with process_exit"
+        );
+        assert!(outcome.completed);
+        assert!(!outcome.timed_out);
+        let s2 = outcome
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-2")
+            .unwrap();
+        assert!(s2.exited);
+        assert!(!s2.matched);
+        assert_eq!(
+            s2.exit_classification,
+            Some(ExitWithoutReportReason::ProcessExit)
+        );
+        assert_eq!(outcome.next_action.action, "inspect_or_respawn");
+        assert!(outcome.next_action.reason.contains("process_exit"));
+    }
+
+    #[tokio::test]
+    async fn multi_wait_follow_execute_follow_unified_happy_and_conversation_mismatch() {
+        // Happy path: Deliver + WaitMulti returning childResult + nextAction.
+        let plan = FollowPlan {
+            session_id: "child-1".into(),
+            text: Some("implement feature".into()),
+            until: "idle".into(),
+            observe_ms: 1000,
+            timeout_ms: 5000,
+            request_id: "req-follow-1".into(),
+            expected_conversation_id: Some("conv-A".into()),
+            host_id: None,
+        };
+        let mut seen_ops = Vec::new();
+        let (value, code) = execute_follow_with(plan.clone(), |op, _host| {
+            seen_ops.push(op.clone());
+            async move {
+                match op {
+                    AgentControlOp::Deliver {
+                        expected_conversation_id,
+                        ..
+                    } => {
+                        assert_eq!(expected_conversation_id.as_deref(), Some("conv-A"));
+                        (
+                            serde_json::json!({
+                                "ok": true,
+                                "delivery": { "state": "sent", "requestId": "req-follow-1" }
+                            }),
+                            EXIT_OK,
+                        )
+                    }
+                    AgentControlOp::WaitMulti { .. } => (
+                        serde_json::json!({
+                            "ok": true,
+                            "mode": "any",
+                            "completed": true,
+                            "timedOut": false,
+                            "wakeSessionId": "child-1",
+                            "sessions": [{
+                                "sessionId": "child-1",
+                                "matched": true,
+                                "exited": false,
+                                "observation": { "sessionId": "child-1", "state": "idle" },
+                                "childResult": {
+                                    "sessionId": "child-1",
+                                    "parentSessionId": "parent-1",
+                                    "status": "completed",
+                                    "summary": "all green"
+                                },
+                                "nextAction": {
+                                    "action": "collect_result",
+                                    "reason": "child completed: all green",
+                                    "suggestedCommand": "ferryx-cli agents read child-1"
+                                }
+                            }],
+                            "nextAction": {
+                                "action": "collect_result",
+                                "reason": "child completed: all green",
+                                "suggestedCommand": "ferryx-cli agents read child-1"
+                            }
+                        }),
+                        EXIT_OK,
+                    ),
+                    other => panic!("unexpected op in follow: {other:?}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(seen_ops.len(), 2);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["sessionId"], "child-1");
+        assert_eq!(value["childResult"]["summary"], "all green");
+        assert_eq!(value["nextAction"]["action"], "collect_result");
+
+        // Failure path: CONVERSATION_MISMATCH stops before WaitMulti and surfaces nextAction.
+        let mut mismatch_ops = Vec::new();
+        let (err_val, err_code) = execute_follow_with(plan, |op, _host| {
+            mismatch_ops.push(op);
+            async move { failure(CONVERSATION_MISMATCH_CODE, "conversation switched") }
+        })
+        .await;
+        assert_eq!(err_code, EXIT_REFUSED);
+        assert_eq!(mismatch_ops.len(), 1);
+        assert_eq!(err_val["code"], CONVERSATION_MISMATCH_CODE);
+        assert_eq!(err_val["nextAction"]["action"], "recheck_conversation");
     }
 }

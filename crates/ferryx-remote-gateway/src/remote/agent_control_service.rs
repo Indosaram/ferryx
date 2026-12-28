@@ -1732,6 +1732,40 @@ pub async fn dispatch_with_runtime(
                 )),
             }
         }
+        AgentControlOp::WaitMulti {
+            session_ids,
+            mode,
+            until,
+            timeout_ms,
+        } => {
+            if session_ids.is_empty()
+                || session_ids
+                    .iter()
+                    .any(|sid| !ferryx_daemon_client::agent_transcript::is_valid_session_id(sid))
+            {
+                return Err(reference_chat_scope(
+                    ScopeErrorCode::InvalidRequest,
+                    "sessionIds must be a non-empty list of valid session ids",
+                ));
+            }
+            if !events::until_is_known(&until) {
+                return Err(reference_chat_scope(
+                    ScopeErrorCode::InvalidRequest,
+                    "until must be working, blocked, idle, prompt or any",
+                ));
+            }
+            let timeout_ms = policy::clamp_wait_timeout(timeout_ms)?;
+            let outcome = events::wait_multi(
+                &state.agent_events,
+                &session_ids,
+                mode,
+                &until,
+                std::time::Duration::from_millis(timeout_ms),
+            )
+            .await;
+            serde_json::to_value(&outcome)
+                .map_err(|err| reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string()))
+        }
         AgentControlOp::Events { instance, after } => Ok(replay_value(
             state
                 .agent_events
@@ -4912,6 +4946,46 @@ pub async fn http_wait(
                 after_revision: query.revision,
                 after: query.after,
                 timeout_ms: query.timeout_ms,
+            },
+        )
+        .await,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitMultiBody {
+    session_ids: Vec<String>,
+    mode: crate::agent_control::WaitMode,
+    until: String,
+    timeout_ms: u64,
+}
+
+pub async fn http_wait_multi(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Result<Json<WaitMultiBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
+        return response;
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(_) => {
+            return reference_chat_error(
+                ScopeErrorCode::InvalidRequest,
+                "the wait-multi body is not readable",
+            )
+        }
+    };
+    control_finish(
+        handle(
+            &state,
+            AgentControlOp::WaitMulti {
+                session_ids: body.session_ids,
+                mode: body.mode,
+                until: body.until,
+                timeout_ms: body.timeout_ms,
             },
         )
         .await,

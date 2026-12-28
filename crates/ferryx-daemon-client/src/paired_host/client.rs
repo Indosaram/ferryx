@@ -903,6 +903,32 @@ impl Operation {
                             return Err(ClientError::local("INVALID_REQUEST"));
                         }
                     }
+                    ferryx_agent_control_proto::AgentControlOp::WaitMulti {
+                        session_ids,
+                        until,
+                        timeout_ms,
+                        ..
+                    } => {
+                        if session_ids.is_empty()
+                            || session_ids
+                                .iter()
+                                .any(|sid| !crate::agent_transcript::is_valid_session_id(sid))
+                            || !ferryx_agent_control_proto::events::until_is_known(until)
+                            || *timeout_ms == 0
+                        {
+                            return Err(ClientError::local("INVALID_REQUEST"));
+                        }
+                        path = "agent-control/wait-multi";
+                        r.method = Method::POST;
+                        r.idempotent = true;
+                        r.capability = Some(
+                            ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY,
+                        );
+                        let timeout_ms = (*timeout_ms).min(
+                            ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS,
+                        );
+                        r.budget_secs = Some(timeout_ms.div_ceil(1000).saturating_add(15).min(315));
+                    }
                     ferryx_agent_control_proto::AgentControlOp::Events { instance, after } => {
                         path = "agent-control/events";
                         r.capability =
@@ -1049,6 +1075,7 @@ impl Operation {
                     }
                 }
                 ferryx_agent_control_proto::AgentControlOp::List
+                | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
                 | ferryx_agent_control_proto::AgentControlOp::Events { .. }
                 | ferryx_agent_control_proto::AgentControlOp::Spawn { .. }
                 | ferryx_agent_control_proto::AgentControlOp::HostResources(_) => {}
@@ -1279,6 +1306,16 @@ impl Operation {
                 op: ferryx_agent_control_proto::AgentControlOp::HostResources(_),
                 ..
             } => {}
+            Self::AgentControl {
+                op: op @ ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. },
+                fence,
+            } => {
+                r.method = Method::POST;
+                r.body = Some(
+                    serde_json::to_vec(&agent_control_body(op, fence.as_ref()))
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
             Self::AgentControl { op, fence }
                 if op.is_input_mutation() || op.team_machine_op().is_some() =>
             {
@@ -1330,6 +1367,13 @@ impl Operation {
                 self,
                 Self::LaneLifecycle { operation, .. }
                     if matches!(operation.as_str(), "read" | "identities")
+            )
+            || matches!(
+                self,
+                Self::AgentControl {
+                    op: ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. },
+                    ..
+                }
             );
         if r.segments
             .iter()
@@ -1411,6 +1455,7 @@ pub fn agent_control_body(
             serde_json::json!({ "requestId": request_id })
         }
         ferryx_agent_control_proto::AgentControlOp::Spawn { .. }
+        | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
         | ferryx_agent_control_proto::AgentControlOp::Ask(_)
         | ferryx_agent_control_proto::AgentControlOp::InboxAnswer(_)
         | ferryx_agent_control_proto::AgentControlOp::InboxCancel(_)
@@ -1447,6 +1492,182 @@ pub const VAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Largest browser message, the gateway's own limit: one encoded frame plus its metadata.
 pub const BROWSER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// One session targeted by a cross-host multi-session wait fan-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossHostWaitTarget {
+    /// `None` targets the local daemon; `Some(host_id)` targets a paired host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    pub session_id: String,
+}
+
+/// Result returned by one host partition during [`fan_in_wait_multi`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossHostWaitHostOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    pub session_ids: Vec<String>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Aggregated cross-host fan-in result for `wait-any` and `wait-all`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossHostWaitOutcome {
+    pub mode: ferryx_agent_control_proto::WaitMode,
+    pub completed: bool,
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_host_id: Option<String>,
+    pub hosts: Vec<CrossHostWaitHostOutcome>,
+}
+
+/// Group cross-host wait targets by `host_id`, preserving first-seen host order and deduplicating
+/// session IDs within each host partition.
+pub fn group_wait_targets_by_host(
+    targets: &[CrossHostWaitTarget],
+) -> Vec<(Option<String>, Vec<String>)> {
+    let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for target in targets {
+        if let Some((_, sessions)) = groups
+            .iter_mut()
+            .find(|(host, _)| host.as_deref() == target.host_id.as_deref())
+        {
+            if !sessions.iter().any(|s| s == &target.session_id) {
+                sessions.push(target.session_id.clone());
+            }
+        } else {
+            groups.push((target.host_id.clone(), vec![target.session_id.clone()]));
+        }
+    }
+    groups
+}
+
+/// Fan out `AgentControlOp::WaitMulti` across multiple hosts (local and/or paired hosts) and
+/// fan in their results according to `mode` (`WaitMode::Any` wakes on the first host that completes;
+/// `WaitMode::All` collects every host partition within `timeout`).
+pub async fn fan_in_wait_multi<F, Fut>(
+    targets: &[CrossHostWaitTarget],
+    mode: ferryx_agent_control_proto::WaitMode,
+    until: &str,
+    timeout_ms: u64,
+    dispatch: F,
+) -> CrossHostWaitOutcome
+where
+    F: Fn(Option<String>, ferryx_agent_control_proto::AgentControlOp) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<serde_json::Value, String>>
+        + Send
+        + 'static,
+{
+    use ferryx_agent_control_proto::{AgentControlOp, WaitMode};
+
+    let groups = group_wait_targets_by_host(targets);
+    if groups.is_empty() {
+        return CrossHostWaitOutcome {
+            mode,
+            completed: true,
+            timed_out: false,
+            wake_host_id: None,
+            hosts: Vec::new(),
+        };
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut set = tokio::task::JoinSet::new();
+    for (host_id, session_ids) in groups {
+        let op = AgentControlOp::WaitMulti {
+            session_ids: session_ids.clone(),
+            mode,
+            until: until.to_string(),
+            timeout_ms,
+        };
+        let fut = dispatch(host_id.clone(), op);
+        set.spawn(async move {
+            match fut.await {
+                Ok(payload) => CrossHostWaitHostOutcome {
+                    host_id,
+                    session_ids,
+                    ok: true,
+                    payload: Some(payload),
+                    error: None,
+                },
+                Err(error) => CrossHostWaitHostOutcome {
+                    host_id,
+                    session_ids,
+                    ok: false,
+                    payload: None,
+                    error: Some(error),
+                },
+            }
+        });
+    }
+
+    let mut hosts = Vec::new();
+    let mut wake_host_id = None;
+    let mut timed_out = false;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            set.abort_all();
+            break;
+        }
+        match tokio::time::timeout(remaining, set.join_next()).await {
+            Err(_) => {
+                timed_out = true;
+                set.abort_all();
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(Ok(outcome))) => {
+                let matched_any = outcome.ok
+                    && outcome
+                        .payload
+                        .as_ref()
+                        .and_then(|v| v.get("completed"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                let host_id = outcome.host_id.clone();
+                hosts.push(outcome);
+                if mode == WaitMode::Any && matched_any {
+                    wake_host_id = host_id;
+                    set.abort_all();
+                    break;
+                }
+            }
+            Ok(Some(Err(join_err))) => {
+                hosts.push(CrossHostWaitHostOutcome {
+                    host_id: None,
+                    session_ids: Vec::new(),
+                    ok: false,
+                    payload: None,
+                    error: Some(format!("wait task failed: {join_err}")),
+                });
+            }
+        }
+    }
+
+    let completed = match mode {
+        WaitMode::Any => !timed_out && hosts.iter().any(|h| h.ok),
+        WaitMode::All => !timed_out && hosts.iter().all(|h| h.ok),
+    };
+
+    CrossHostWaitOutcome {
+        mode,
+        completed,
+        timed_out,
+        wake_host_id,
+        hosts,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1524,5 +1745,81 @@ mod tests {
                 .check_conversation_guard_capability(&newer_caps)
                 .is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn multi_wait_follow_cross_host_fan_in_any_and_all() {
+        use ferryx_agent_control_proto::{WaitMode, AGENT_CONTROL_WAIT_MULTI_CAPABILITY};
+
+        // Route check for WaitMulti on a paired host.
+        let op = AgentControlOp::WaitMulti {
+            session_ids: vec!["s-1".into(), "s-2".into()],
+            mode: WaitMode::Any,
+            until: "idle".into(),
+            timeout_ms: 5_000,
+        };
+        let route = Operation::AgentControl {
+            op: op.clone(),
+            fence: None,
+        }
+        .route()
+        .unwrap();
+        assert_eq!(route.method, Method::POST);
+        assert_eq!(route.segments, vec!["agent-control", "wait-multi"]);
+        assert!(route.idempotent);
+        assert!(route.body.is_some());
+        assert_eq!(route.capability, Some(AGENT_CONTROL_WAIT_MULTI_CAPABILITY));
+
+        let targets = vec![
+            CrossHostWaitTarget {
+                host_id: Some("host-a".into()),
+                session_id: "s-a1".into(),
+            },
+            CrossHostWaitTarget {
+                host_id: Some("host-b".into()),
+                session_id: "s-b1".into(),
+            },
+            CrossHostWaitTarget {
+                host_id: Some("host-a".into()),
+                session_id: "s-a2".into(),
+            },
+        ];
+
+        // WaitMode::Any wakes immediately on the fastest host (host-b).
+        let any_out = fan_in_wait_multi(&targets, WaitMode::Any, "idle", 5_000, |host, _op| {
+            async move {
+                if host.as_deref() == Some("host-b") {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(serde_json::json!({ "completed": true, "host": host }))
+            }
+        })
+        .await;
+        assert!(any_out.completed);
+        assert!(!any_out.timed_out);
+        assert_eq!(any_out.wake_host_id.as_deref(), Some("host-b"));
+
+        // WaitMode::All collects both host partitions.
+        let all_out = fan_in_wait_multi(&targets, WaitMode::All, "idle", 5_000, |host, op| {
+            async move {
+                let count = match op {
+                    AgentControlOp::WaitMulti { session_ids, .. } => session_ids.len(),
+                    _ => 0,
+                };
+                Ok(serde_json::json!({ "completed": true, "host": host, "count": count }))
+            }
+        })
+        .await;
+        assert!(all_out.completed);
+        assert!(!all_out.timed_out);
+        assert_eq!(all_out.hosts.len(), 2);
+        let host_a = all_out
+            .hosts
+            .iter()
+            .find(|h| h.host_id.as_deref() == Some("host-a"))
+            .unwrap();
+        assert_eq!(host_a.session_ids, vec!["s-a1", "s-a2"]);
     }
 }

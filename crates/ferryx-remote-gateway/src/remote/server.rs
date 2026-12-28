@@ -281,6 +281,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(agent_control_service::http_wait),
         )
         .route(
+            "/api/v1/agent-control/wait-multi",
+            post(agent_control_service::http_wait_multi).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
             "/api/v1/agent-control/sessions/{sessionId}/ack",
             post(agent_control_service::http_ack),
         )
