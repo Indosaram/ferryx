@@ -44,6 +44,7 @@ import {
   setWorkspaceSnapshot,
   subscribeWorkspaceSnapshots,
 } from "./workspaceSnapshotCache";
+import { REPLACEMENT_LOOKUP_DEADLINE_MS } from "../lib/localPaneRebind";
 
 function persistedSingleTerminal(workspaceId: string, backendSessionId: string, daemonEpoch?: string) {
   return {
@@ -1712,5 +1713,32 @@ describe("retained local recovery owner", () => {
     expect(results.map((r) => r.kind)).toContain("ready");
     expect(getWorkspaceSnapshot("local")?.sessions["sess-1"].daemonEpoch).toBe("new");
     unsubscribe();
+  });
+});
+
+describe("startup replacement lookups", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    tauriMocks.describeTerminal.mockReset();
+    resetWorkspaceRestore();
+    clearWorkspaceSnapshot();
+  });
+
+  it("shares one deadline across every workspace when the daemon does not answer", async () => {
+    vi.useFakeTimers();
+    tauriMocks.describeTerminal.mockImplementation(() => new Promise(() => {}));
+    const first = persistedSingleTerminal("ws-a", "saved-a");
+    const second = persistedSingleTerminal("ws-b", "saved-b");
+    const session = { ...first, workspaces: { ...first.workspaces, ...second.workspaces } };
+    let preloaded = false;
+
+    const preload = preloadWorkspaceSnapshots(["ws-a", "ws-b"], session as never,
+      async () => [{ sessionId: "another-pane", running: true }], async () => null)
+      .then(() => { preloaded = true; });
+    await vi.advanceTimersByTimeAsync(REPLACEMENT_LOOKUP_DEADLINE_MS);
+
+    expect(preloaded).toBe(true);
+    expect(tauriMocks.describeTerminal).toHaveBeenCalledTimes(2);
+    await preload;
   });
 });

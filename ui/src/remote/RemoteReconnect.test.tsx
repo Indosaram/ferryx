@@ -3,6 +3,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { RemoteApp } from "./RemoteApp";
+import { referenceDrafts } from "./chat/referenceDraft";
 
 vi.mock("./RemoteTerminal", () => ({
   RemoteTerminal: ({ sessionId }: { sessionId: string }) => <div data-testid="session">{sessionId}</div>,
@@ -173,4 +174,50 @@ it("event socket reconnect refreshes context without retrying selection mutation
   expect(screen.getByTestId("session").textContent).toBe("session-2");
 
   unmount();
+});
+
+it("gives a direct connection the ended-pane Retry and follows the pane that replaced it", async () => {
+  localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
+  vi.stubGlobal("WebSocket", EventSocket);
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const row = (sessionId: string, extra: Record<string, unknown>) => ({
+    target: { machineId: "direct-host", sessionId, daemonEpoch: "7" }, workspaceId: "ws-direct", sessionId, ...extra,
+  });
+  let selected = "s-old";
+  let rows = [row("s-old", { running: false, continuity: { state: "failed", owned: true, reason: "spawnFailed" } })];
+  const posts: string[] = [];
+  vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    if (init?.method === "POST") { posts.push(path); return json({}); }
+    if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", referenceHostId: "local",
+      referenceOwnerId: "owner-direct", machineId: "direct-host", capabilities: ["paneContinuityV1"] });
+    if (path === "/api/v1/sessions") return json({ sessions: rows, completeness: "complete", revision: "1" });
+    if (path === "/api/v1/sessions/s-old") return json({ error: { details: { replacementSessionId: "s-new" } } }, 404);
+    if (path === "/api/v1/workspace/state") return json({
+      activeContext: { workspaceId: "ws-direct", sessionId: selected, terminalTabs: [] }, projects: [], sessions: [],
+    });
+    return json({}, 404);
+  }) as unknown as typeof fetch));
+  render(<RemoteApp />);
+  await act(async () => {});
+  act(() => { openRemoteTerminalView(); });
+
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  await act(async () => { retry.click(); });
+  expect(posts).toContain("/api/v1/sessions/s-old/restore");
+
+  const draft = (backendSessionId: string) => ({
+    target: { hostId: "local", ownerId: "owner-direct", epoch: "7", backendSessionId },
+  });
+  referenceDrafts.set(draft("s-old"), "half-written");
+  selected = "s-new";
+  rows = [row("s-new", { running: true })];
+  const events = EventSocket.instances[EventSocket.instances.length - 1]!;
+  await act(async () => {
+    events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
+  });
+
+  await screen.findByText("s-new", { selector: "[data-testid=session]" });
+  expect(referenceDrafts.read(draft("s-new")).text).toBe("half-written");
+  expect(referenceDrafts.read(draft("s-old")).text).toBe("");
 });
