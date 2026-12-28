@@ -1975,6 +1975,7 @@ impl DaemonSessionService {
             forgotten
         })
         .await;
+        self.ssh_documents.lock().forget_workspace(workspace_id);
         match forgotten {
             Ok(Ok(_)) | Ok(Err(PaneStoreError::HandedOver)) => Ok(()),
             Ok(Err(error)) => {
@@ -7347,6 +7348,18 @@ impl DaemonSessionService {
     #[cfg(feature = "test-support")]
     pub fn durable_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
         super::paired_ssh_panes::load(&self.paired_ssh_panes_path()).expect("durable SSH panes")
+    }
+
+    /// The row this daemon's session list and describe give a pane without a process.
+    #[cfg(feature = "test-support")]
+    pub fn processless_details_for_test(
+        &self,
+        id: &str,
+    ) -> Option<crate::daemon::protocol::DaemonResponse> {
+        self.processless_ids()
+            .iter()
+            .any(|listed| listed == id)
+            .then(|| self.describe_processless(id, 0))?
     }
 
     #[cfg(feature = "test-support")]

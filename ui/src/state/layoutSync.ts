@@ -469,6 +469,8 @@ export function createLeafSessionResolver(
     if (!wanted) return null;
     for (const session of Object.values(sessions)) {
       if (!session || claimed.has(session.id)) continue;
+      // A leaf that waited for its session is rebuilt under the pane id it now has.
+      if (session.backendSessionId?.startsWith("ssh-pending:")) continue;
       if (session.providerSession?.key !== wanted.key || session.providerSession.id !== wanted.id) continue;
       const leaves = boundLeafIds.get(session.id);
       if (leaves && [...leaves].some((leafId) => leafId !== leaf.leafId)) continue;
@@ -1127,7 +1129,8 @@ export function createLayoutSyncLoop({
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
     discovered = true;
-    if (doc.revision === revision) return null;
+    // The daemon renames a leaf without a new revision once a forwarded session starts.
+    if (doc.revision === revision && JSON.stringify(doc.tabs) === knownTabs) return null;
     // Layouts live in daemon memory only, so a restart or a handover hands back a lower
     // revision - usually 0. Any revision that differs from the last one seen is authoritative,
     // a lower one included: keeping the old number would leave the loop waiting forever on a

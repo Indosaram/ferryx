@@ -259,6 +259,9 @@ impl DaemonSessionService {
             return Err(UNAVAILABLE.into());
         };
         let session_id = session_id.to_string();
+        if let Some(forwarded) = Box::pin(service.retry_pending_pane(&session_id)).await {
+            return forwarded;
+        }
         // A restore that has started is not cancelled with its caller.
         ferryx_foundation::task::spawn(async move { service.retry_restore(&session_id).await })
             .await

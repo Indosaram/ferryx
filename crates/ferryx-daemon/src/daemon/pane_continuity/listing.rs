@@ -54,8 +54,10 @@ impl DaemonSessionService {
             .cloned()
             .collect();
         ids.extend(self.recovery.orphan_ids());
+        let pending: Vec<String> = self.ssh_documents.lock().pending.keys().cloned().collect();
         ids.into_iter()
             .filter(|id| self.processless_pane(id).is_some())
+            .chain(pending)
             .collect()
     }
 
@@ -123,16 +125,37 @@ impl DaemonSessionService {
         session_id: &str,
         daemon_epoch: u64,
     ) -> Option<DaemonResponse> {
-        let record = self.processless_pane(session_id)?;
+        let pending = self.ssh_documents.lock().pending.get(session_id).cloned();
+        let (workspace_id, worktree, cwd, cols, rows, continuity) = match pending {
+            Some(pane) => (
+                pane.workspace_id,
+                None,
+                pane.cwd,
+                pane.cols,
+                pane.rows,
+                pane.continuity,
+            ),
+            None => {
+                let record = self.processless_pane(session_id)?;
+                (
+                    record.workspace_id,
+                    record.worktree,
+                    record.cwd,
+                    record.cols,
+                    record.rows,
+                    self.pane_continuity_of(session_id),
+                )
+            }
+        };
         Some(DaemonResponse::DescribeSessionOk {
             daemon_epoch: Some(daemon_epoch.to_string()),
             session: DaemonSessionDetails {
                 session_id: session_id.into(),
-                workspace_id: Some(record.workspace_id),
-                worktree: record.worktree,
-                cwd: (!record.cwd.is_empty()).then_some(record.cwd),
-                cols: record.cols,
-                rows: record.rows,
+                workspace_id: Some(workspace_id),
+                worktree,
+                cwd: (!cwd.is_empty()).then_some(cwd),
+                cols,
+                rows,
                 running: false,
                 start_sequence: None,
                 end_sequence: None,
@@ -148,7 +171,7 @@ impl DaemonSessionService {
                 generation: None,
                 stream_attachments: None,
                 target_epoch: None,
-                continuity: self.pane_continuity_of(session_id),
+                continuity,
             },
         })
     }

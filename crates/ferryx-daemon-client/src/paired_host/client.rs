@@ -71,6 +71,10 @@ pub enum Operation {
         session_id: String,
         request: m::CloseSessionRequest,
     },
+    /// Asks the host to restore a failed or interrupted pane again (`paneContinuityV1`).
+    RestorePane {
+        session_id: String,
+    },
     Operation {
         request_id: String,
     },
@@ -296,6 +300,7 @@ pub enum OperationResult {
     Session(m::SessionDetail),
     CreateSession(m::Session),
     CloseSession(()),
+    RestorePane(()),
     Operation(m::Operation),
     PasteUploadChunk(m::PasteUploadChunkResult),
     FileRead(m::FileReadResult),
@@ -425,6 +430,7 @@ impl Operation {
                 | Self::DeleteWorktree { .. }
                 | Self::CreateSession { .. }
                 | Self::CloseSession { .. }
+                | Self::RestorePane { .. }
                 | Self::KillProcess { .. }
                 | Self::SupervisorRequest { .. }
                 | Self::SupervisorObserve { .. }
@@ -701,6 +707,10 @@ impl Operation {
                 path = "sessions";
                 r.capability = Some("terminalCreateV1");
             }
+            Self::RestorePane { .. } => {
+                path = "sessions";
+                r.capability = Some(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
+            }
             Self::CreateSession { request } => {
                 path = "sessions";
                 r.capability = Some(match request.startup {
@@ -944,6 +954,10 @@ impl Operation {
             Self::Session { session_id, .. } | Self::CloseSession { session_id, .. } => {
                 r.segments.push(session_id.clone())
             }
+            Self::RestorePane { session_id } => {
+                r.segments.push(session_id.clone());
+                r.segments.push("restore".into());
+            }
             Self::AgentControl { op, .. } => match op {
                 ferryx_agent_control_proto::AgentControlOp::Read { session_id }
                 | ferryx_agent_control_proto::AgentControlOp::Send { session_id, .. }
@@ -1013,6 +1027,7 @@ impl Operation {
             Self::DeleteWorktree { request } => body!(request, Method::DELETE),
             Self::CreateSession { request } => body!(request, Method::POST),
             Self::CloseSession { request, .. } => body!(request, Method::DELETE),
+            Self::RestorePane { .. } => r.method = Method::POST,
             Self::PasteUploadChunk { request } => body!(request, Method::POST),
             Self::FileRead { request } => {
                 r.method = Method::POST;

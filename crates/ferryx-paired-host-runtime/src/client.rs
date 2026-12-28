@@ -2799,6 +2799,8 @@ fn map_result(
             OperationResult::CreateSession(row)
         }
         Operation::CloseSession { .. } => OperationResult::CloseSession(decode(bytes)?),
+        // Answered with 204 and no body.
+        Operation::RestorePane { .. } => OperationResult::RestorePane(()),
         Operation::Operation { request_id } => {
             let mut op = decode(bytes)?;
             validate_operation(&op, request_id)?;

@@ -696,7 +696,8 @@ export function TerminalPane({
   const continuityNotice = paneContinuityNotice(session);
   const retryablePaneId = session.lifecycle === "exited" &&
     (session.continuity?.state === "failed" || session.continuity?.state === "interrupted") &&
-    !isRemoteWorkspaceId(session.workspaceId) && !isPairedWorkspaceId(session.workspaceId)
+    (!isRemoteWorkspaceId(session.workspaceId) || localPaneSessionId(session)?.startsWith("ssh-pending:")) &&
+    !isPairedWorkspaceId(session.workspaceId)
     ? localPaneSessionId(session)
     : null;
 

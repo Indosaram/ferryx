@@ -9,7 +9,7 @@
 //! to yet, leaves the document local as before.
 
 use super::session_service::{DaemonSessionService, LayoutPutError, ViewPutError};
-use crate::daemon::protocol::PaneContinuity;
+use crate::daemon::protocol::{PaneContinuity, PaneContinuityState};
 use crate::paired_host::client::{
     ClientError, MachineClient, Operation, OperationRequest, OperationResult,
 };
@@ -18,7 +18,67 @@ use crate::remote::machine_protocol as m;
 use ferryx_foundation::ipc_error::IpcError;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
+
+/// The leaf id a client reads for a target session that has no pane here yet. It is deliberately
+/// no session id of this daemon: input and close find nothing under it.
+const PENDING_PREFIX: &str = "ssh-pending:";
+/// How often a parked read looks again while its document holds a leaf that is restoring or not
+/// listed yet. The target's layout revision does not move when the process starts, and it sends
+/// this daemon no session events. A failed or interrupted leaf waits for the long poll instead.
+const PENDING_RECHECK: Duration = Duration::from_secs(1);
+/// How long after a leaf was renamed under an unchanged revision a poll at that revision is
+/// answered at once: a client that was between two polls has no other way to learn of it.
+const RENAME_GRACE: Duration = Duration::from_secs(3);
+
+/// One layout document: the `ssh:` workspace and the worktree bucket.
+type DocumentKey = (String, Option<String>);
+
+/// What closing a pending leaf has to stop: the paired host and its generation, the target's
+/// session id, and its terminal target when the target listed it.
+pub type PendingCloseTarget = (
+    String,
+    ferryx_foundation::scoped_contracts::Epoch,
+    String,
+    Option<m::RemoteTerminalTarget>,
+);
+
+fn document_key(workspace_id: &str, worktree_key: Option<&str>) -> DocumentKey {
+    (workspace_id.to_owned(), worktree_key.map(str::to_owned))
+}
+
+/// A target session a served document shows but that has no pane here yet.
+#[derive(Clone)]
+pub(super) struct PendingPane {
+    pub(super) workspace_id: String,
+    pub(super) cwd: String,
+    pub(super) cols: u16,
+    pub(super) rows: u16,
+    pub(super) continuity: Option<PaneContinuity>,
+    target: Option<m::RemoteTerminalTarget>,
+    /// The worktree documents of the workspace that show this leaf.
+    documents: HashSet<Option<String>>,
+}
+
+impl PendingPane {
+    /// Whether the target may start it without being asked.
+    fn unsettled(&self) -> bool {
+        !matches!(
+            self.continuity.as_ref().map(|continuity| continuity.state),
+            Some(PaneContinuityState::Failed | PaneContinuityState::Interrupted)
+        )
+    }
+}
+
+fn pending_id(host_id: &str, session_id: &str) -> String {
+    format!("{PENDING_PREFIX}{host_id}:{session_id}")
+}
+
+fn pending_parts(id: &str) -> Option<(&str, &str)> {
+    id.strip_prefix(PENDING_PREFIX)?.split_once(':')
+}
 
 /// What this daemon remembers about the targets it forwards documents to.
 #[derive(Default)]
@@ -27,6 +87,32 @@ pub(super) struct SshDocuments {
     workspaces: HashMap<(String, u64, String), String>,
     /// `ssh:` workspace id -> the view the target last answered with.
     views: HashMap<String, m::WorkspaceView>,
+    /// Pending leaf id -> what the target last said about its session.
+    pub(super) pending: HashMap<String, PendingPane>,
+    /// Documents whose leaves were renamed without a new revision, and when.
+    renamed: HashMap<DocumentKey, Instant>,
+    /// One re-check at a time per document; holds when the last one finished.
+    checks: HashMap<DocumentKey, Arc<tokio::sync::Mutex<Option<Instant>>>>,
+    recheck: Option<Duration>,
+}
+
+impl SshDocuments {
+    /// Drops the leaves a document of `workspace_id` no longer shows. A leaf another worktree
+    /// document still shows stays.
+    fn prune(&mut self, key: &DocumentKey, shown: &HashSet<String>) {
+        self.pending.retain(|id, pane| {
+            if pane.workspace_id == key.0 && !shown.contains(id) {
+                pane.documents.remove(&key.1);
+            }
+            !pane.documents.is_empty()
+        });
+    }
+
+    pub(super) fn forget_workspace(&mut self, workspace_id: &str) {
+        self.pending.retain(|_, pane| pane.workspace_id != workspace_id);
+        self.renamed.retain(|key, _| key.0 != workspace_id);
+        self.checks.retain(|key, _| key.0 != workspace_id);
+    }
 }
 
 /// The daemon that owns the documents of one `ssh:` workspace.
@@ -184,6 +270,11 @@ impl DaemonSessionService {
     async fn to_target_ids(&self, target: &Target, tabs: &mut [m::SharedTab]) {
         let mut names = HashMap::new();
         for id in backend_ids(tabs) {
+            if let Some((host, session)) = pending_parts(&id) {
+                let name = (host == target.view.host_id).then(|| session.to_owned());
+                names.insert(id.clone(), name.unwrap_or_default());
+                continue;
+            }
             let current = self.current_pane_id(&id).await;
             if crate::terminal::paired_runtime::Runtime::owns(&current) {
                 let name = self
@@ -207,20 +298,25 @@ impl DaemonSessionService {
     }
 
     /// Rewrites the target's session ids into this daemon's proxy ids, opening a proxy for a
-    /// session another client created, and moving a pane whose session the target restored. An id
-    /// the target does not run stays as the target names it.
+    /// session another client created, and moving a pane whose session the target restored. A
+    /// session with no pane yet (not running, or not listed) reads as a pending leaf.
     async fn to_proxy_ids(
         &self,
         target: &Target,
         remote_workspace: &str,
         workspace_id: &str,
+        worktree_key: Option<&str>,
         tabs: &mut [m::SharedTab],
     ) {
+        let key = document_key(workspace_id, worktree_key);
         let shown = backend_ids(tabs);
         if shown.is_empty() {
+            self.ssh_documents.lock().prune(&key, &shown);
             return;
         }
         let mut names = self.target_proxies(target).await;
+        let mut pending = HashMap::new();
+        let mut listing_failed = false;
         if shown.iter().any(|id| !names.contains_key(id)) {
             let listed = target
                 .execute(Operation::Sessions {
@@ -232,12 +328,28 @@ impl DaemonSessionService {
                 Ok(_) => Vec::new(),
                 Err(error) => {
                     tracing::debug!(code = %error.code, "SSH target did not list its sessions");
+                    listing_failed = true;
                     Vec::new()
                 }
             };
             for row in rows {
                 let session = &row.target.session_id;
-                if !row.running || !shown.contains(session) || names.contains_key(session) {
+                if !shown.contains(session) || names.contains_key(session) {
+                    continue;
+                }
+                if !row.running {
+                    pending.insert(
+                        session.clone(),
+                        PendingPane {
+                            workspace_id: workspace_id.to_owned(),
+                            cwd: row.cwd.clone(),
+                            cols: row.cols,
+                            rows: row.rows,
+                            continuity: row.continuity.clone(),
+                            target: Some(row.target.clone()),
+                            documents: HashSet::new(),
+                        },
+                    );
                     continue;
                 }
                 let replaced = row
@@ -260,7 +372,135 @@ impl DaemonSessionService {
                 }
             }
         }
+        {
+            let mut documents = self.ssh_documents.lock();
+            for session in shown {
+                let id = pending_id(&target.view.host_id, &session);
+                if names.contains_key(&session) {
+                    documents.pending.remove(&id);
+                    continue;
+                }
+                let previous = documents.pending.remove(&id);
+                let mut shown_in = previous
+                    .as_ref()
+                    .map(|pane| pane.documents.clone())
+                    .unwrap_or_default();
+                shown_in.insert(key.1.clone());
+                // A failed list says nothing new about a leaf already known.
+                let mut pane = pending
+                    .remove(&session)
+                    .or(previous.filter(|_| listing_failed))
+                    .unwrap_or_else(|| PendingPane {
+                        workspace_id: workspace_id.to_owned(),
+                        cwd: String::new(),
+                        cols: 80,
+                        rows: 24,
+                        continuity: None,
+                        target: None,
+                        documents: HashSet::new(),
+                    });
+                pane.documents = shown_in;
+                documents.pending.insert(id.clone(), pane);
+                names.insert(session, id);
+            }
+        }
         rename_backend_ids(tabs, &names);
+        let shown = backend_ids(tabs);
+        self.ssh_documents.lock().prune(&key, &shown);
+    }
+
+    /// What closing the pending leaf `id` must stop on its target; `None` for any other id.
+    pub async fn pending_close_target(
+        &self,
+        id: &str,
+    ) -> Option<Result<PendingCloseTarget, String>> {
+        let (host, session) = pending_parts(id)?;
+        let Some((workspace, terminal)) = self
+            .ssh_documents
+            .lock()
+            .pending
+            .get(id)
+            .map(|pane| (pane.workspace_id.clone(), pane.target.clone()))
+        else {
+            return Some(Err("SESSION_NOT_FOUND".into()));
+        };
+        Some(match self.ssh_target(&workspace).await {
+            Some(target) if target.view.host_id == host => Ok((
+                target.view.host_id,
+                target.view.generation,
+                session.to_owned(),
+                terminal,
+            )),
+            _ => Err("HOST_UNAVAILABLE".into()),
+        })
+    }
+
+    /// Asks the target to restore the session of a pending leaf again.
+    pub(crate) async fn retry_pending_pane(&self, id: &str) -> Option<Result<(), String>> {
+        let (host, session) = pending_parts(id)?;
+        let workspace = self
+            .ssh_documents
+            .lock()
+            .pending
+            .get(id)
+            .map(|pane| pane.workspace_id.clone());
+        let Some(target) = (match workspace {
+            Some(workspace) => self.ssh_target(&workspace).await,
+            None => None,
+        }) else {
+            return Some(Err("HOST_UNAVAILABLE".into()));
+        };
+        if target.view.host_id != host {
+            return Some(Err("SESSION_NOT_FOUND".into()));
+        }
+        let restored = target
+            .execute(Operation::RestorePane {
+                session_id: session.to_owned(),
+            })
+            .await;
+        if restored.is_ok() {
+            if let Some(pane) = self.ssh_documents.lock().pending.get_mut(id) {
+                pane.continuity = None;
+            }
+            // Wakes parked reads so they watch the restore.
+            self.layout_generation
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        Some(restored.map(|_| ()).map_err(|error| error.code))
+    }
+
+    fn holds_unsettled(&self, layout: &m::SharedLayout) -> bool {
+        let shown = backend_ids(&mut layout.tabs.clone());
+        let documents = self.ssh_documents.lock();
+        shown
+            .iter()
+            .any(|id| documents.pending.get(id).is_some_and(PendingPane::unsettled))
+    }
+
+    fn recheck_interval(&self) -> Duration {
+        self.ssh_documents.lock().recheck.unwrap_or(PENDING_RECHECK)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_ssh_pending_recheck_for_test(&self, interval: Duration) {
+        self.ssh_documents.lock().recheck = Some(interval);
+    }
+
+    /// Reads the document from the target once for all clients waiting on it.
+    async fn check_document(&self, workspace_id: &str, worktree_key: Option<&str>) {
+        let check = Arc::clone(
+            self.ssh_documents
+                .lock()
+                .checks
+                .entry(document_key(workspace_id, worktree_key))
+                .or_default(),
+        );
+        let mut last = check.lock().await;
+        if last.is_some_and(|at| at.elapsed() < self.recheck_interval()) {
+            return;
+        }
+        Box::pin(self.read_layout(workspace_id, worktree_key)).await;
+        *last = Some(Instant::now());
     }
 
     /// A proxy pane for a target session this desktop did not create, recorded like one it did.
@@ -340,8 +580,22 @@ impl DaemonSessionService {
             }
         }
         layout.workspace_id = workspace_id.to_owned();
-        self.to_proxy_ids(target, remote_workspace, workspace_id, &mut layout.tabs)
-            .await;
+        let worktree_key = layout.worktree_key.clone();
+        self.to_proxy_ids(
+            target,
+            remote_workspace,
+            workspace_id,
+            worktree_key.as_deref(),
+            &mut layout.tabs,
+        )
+        .await;
+        let cached = self.layout_for(workspace_id, worktree_key.as_deref());
+        if cached.revision == layout.revision && cached.tabs != layout.tabs {
+            self.ssh_documents.lock().renamed.insert(
+                document_key(workspace_id, worktree_key.as_deref()),
+                Instant::now(),
+            );
+        }
         self.cache_layout(layout.clone()).await;
         layout
     }
@@ -350,7 +604,6 @@ impl DaemonSessionService {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        after_revision: Option<u64>,
     ) -> Forwarded<m::SharedLayout> {
         let Some(target) = self.ssh_target(workspace_id).await else {
             return Forwarded::Local;
@@ -364,7 +617,7 @@ impl DaemonSessionService {
             .execute(Operation::LayoutGet {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
-                after_revision,
+                after_revision: None,
             })
             .await
         {
@@ -387,7 +640,7 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> m::SharedLayout {
-        match self.forward_layout(workspace_id, worktree_key, None).await {
+        match self.forward_layout(workspace_id, worktree_key).await {
             Forwarded::Answer(layout) => layout,
             Forwarded::Local | Forwarded::Unreachable => {
                 self.layout_for(workspace_id, worktree_key)
@@ -396,7 +649,8 @@ impl DaemonSessionService {
     }
 
     /// The long-poll of [`Self::read_layout`]. With the target unreachable it parks on the last
-    /// known document, so a client does not spin.
+    /// known document, so a client does not spin. It also answers when this daemon renames a
+    /// leaf under the client's revision.
     pub async fn await_layout(
         &self,
         workspace_id: &str,
@@ -404,14 +658,75 @@ impl DaemonSessionService {
         after_revision: u64,
         timeout: Duration,
     ) -> m::SharedLayout {
-        match self
-            .forward_layout(workspace_id, worktree_key, Some(after_revision))
-            .await
-        {
-            Forwarded::Answer(layout) => layout,
-            Forwarded::Local | Forwarded::Unreachable => {
-                self.wait_layout_for(workspace_id, worktree_key, after_revision, timeout)
-                    .await
+        let deadline = Instant::now() + timeout;
+        let mut changes = self.layout_generation.subscribe();
+        let held = self.layout_for(workspace_id, worktree_key);
+        if held.revision == after_revision {
+            let key = document_key(workspace_id, worktree_key);
+            let renamed = self.ssh_documents.lock().renamed.get(&key).copied();
+            if renamed.is_some_and(|at| at.elapsed() < RENAME_GRACE) {
+                return held;
+            }
+        }
+        loop {
+            let current = self.layout_for(workspace_id, worktree_key);
+            let now = Instant::now();
+            if current != held || now >= deadline {
+                return current;
+            }
+            if current.revision == after_revision && self.holds_unsettled(&current) {
+                tokio::select! {
+                    _ = changes.changed() => {}
+                    _ = tokio::time::sleep(self.recheck_interval().min(deadline - now)) => {
+                        self.check_document(workspace_id, worktree_key).await;
+                    }
+                }
+                continue;
+            }
+            let Some(target) = self.ssh_target(workspace_id).await else {
+                return self
+                    .wait_layout_for(workspace_id, worktree_key, after_revision, deadline - now)
+                    .await;
+            };
+            let remote = match self.target_workspace(&target, workspace_id).await {
+                Forwarded::Answer(remote) => remote,
+                Forwarded::Local | Forwarded::Unreachable => {
+                    return self
+                        .wait_layout_for(workspace_id, worktree_key, after_revision, deadline - now)
+                        .await;
+                }
+            };
+            // Only the read is raced: adopting an answer opens panes and must not be cancelled.
+            let fetch = target.execute(Operation::LayoutGet {
+                workspace_id: remote.clone(),
+                worktree_key: worktree_key.map(str::to_owned),
+                after_revision: Some(after_revision),
+            });
+            tokio::pin!(fetch);
+            let answer = loop {
+                tokio::select! {
+                    answer = &mut fetch => break Some(answer),
+                    _ = changes.changed() => {
+                        let cached = self.layout_for(workspace_id, worktree_key);
+                        if cached != held || self.holds_unsettled(&cached) {
+                            break None;
+                        }
+                    }
+                }
+            };
+            match answer {
+                None => continue,
+                Some(Ok(OperationResult::Layout(mut layout))) => {
+                    layout.worktree_key = worktree_key.map(str::to_owned);
+                    return self
+                        .adopt_layout(&target, workspace_id, &remote, layout)
+                        .await;
+                }
+                Some(_) => {
+                    return self
+                        .wait_layout_for(workspace_id, worktree_key, after_revision, deadline - now)
+                        .await;
+                }
             }
         }
     }

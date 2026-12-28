@@ -1959,6 +1959,34 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         assert_eq!(held.revision, 3);
         assert_eq!(leaf_session(&held), restored);
 
+        // A session with no pane here yet reads as a pending leaf, is described, and is written
+        // back under the target's own id. No new target revision is needed to see it change.
+        let held = target.layout_for(&remote_id, None);
+        target
+            .put_layout_for(&remote_id, None, held.revision, one_leaf("not-started"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        let waiting = second.session_service().read_layout(&ssh_id, None).await;
+        let pending = leaf_session(&waiting).to_owned();
+        assert_ne!(pending, "not-started");
+        assert!(pending.starts_with("ssh-pending:"));
+        second
+            .session_service()
+            .write_layout(&ssh_id, None, waiting.revision, waiting.tabs.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("forwarded put: {error:?}"))?;
+        assert_eq!(leaf_session(&target.layout_for(&remote_id, None)), "not-started");
+        let held = target.layout_for(&remote_id, None);
+        target
+            .put_layout_for(&remote_id, None, held.revision, one_leaf(restored))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        second
+            .session_service()
+            .write_layout(&ssh_id, None, 0, Vec::new())
+            .await
+            .expect_err("a stale write only refreshes the document");
+
         fixture
             .host
             .configure_gateway(crate::remote::state::RemoteGatewayConfig {
@@ -1970,13 +1998,183 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let cached = second.session_service().read_layout(&ssh_id, None).await;
-        assert_eq!(cached.revision, 3);
+        assert_eq!(cached.revision, 6);
         assert_eq!(leaf_session(&cached), opened);
         assert!(second
             .session_service()
-            .write_layout(&ssh_id, None, 3, one_leaf(&opened))
+            .write_layout(&ssh_id, None, 6, one_leaf(&opened))
             .await
             .is_err());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+fn processless_record(
+    session_id: &str,
+    workspace_id: &str,
+    cwd: &Path,
+    state: crate::daemon::pane_continuity::store::PaneState,
+    continuity: crate::daemon::protocol::PaneContinuityState,
+) -> crate::daemon::pane_continuity::store::PaneRecord {
+    use crate::daemon::pane_continuity::store::{PaneContinuity, PaneKind, PaneRecord};
+    PaneRecord {
+        session_id: session_id.into(),
+        workspace_id: workspace_id.into(),
+        worktree: None,
+        cwd: cwd.to_string_lossy().into_owned(),
+        cols: 80,
+        rows: 24,
+        kind: PaneKind::Shell,
+        agent_type: None,
+        provider_session: None,
+        agent_ended_at_ms: None,
+        remove_panes: false,
+        account_id: None,
+        client_request_id: format!("{session_id}-request"),
+        processes: Vec::new(),
+        state,
+        continuity: PaneContinuity {
+            state: continuity,
+            reason: (continuity == crate::daemon::protocol::PaneContinuityState::Failed)
+                .then(|| "spawnFailed".into()),
+        },
+        attempts: 0,
+        last_attempt_at_ms: None,
+        replacement_id: None,
+        recovered_from: None,
+        exit_code: None,
+        reason: None,
+        updated_at_ms: 1,
+    }
+}
+
+fn continuity_of(
+    response: Option<crate::daemon::protocol::DaemonResponse>,
+) -> crate::daemon::protocol::PaneContinuity {
+    match response {
+        Some(crate::daemon::protocol::DaemonResponse::DescribeSessionOk { session, .. }) => {
+            assert!(!session.running);
+            session.continuity.expect("continuity")
+        }
+        other => panic!("expected a listed pane without a process, got {other:?}"),
+    }
+}
+
+/// A target pane without a process: restoring ones get their pane once the target starts them,
+/// with no new layout revision; failed ones show their reason and can be retried from here.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
+    use crate::daemon::pane_continuity::store::PaneState;
+    use crate::daemon::protocol::PaneContinuityState;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        sessions.set_ssh_pending_recheck_for_test(Duration::from_millis(10));
+        let target = fixture.host.session_service();
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "exec sleep 60"]);
+        target.set_test_shell_command(command);
+
+        let lost = processless_record(
+            "lost-pane",
+            &remote_id,
+            &workspace,
+            PaneState::Running,
+            PaneContinuityState::None,
+        );
+        target
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.insert(lost.session_id.clone(), lost);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await??;
+        target
+            .put_layout_for(&remote_id, None, 0, one_leaf("lost-pane"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        target.plan_pane_recovery(false, None).await;
+
+        let restoring = sessions.read_layout(&ssh_id, None).await;
+        let pending = leaf_session(&restoring).to_owned();
+        assert!(pending.starts_with("ssh-pending:"), "{pending}");
+        assert_eq!(
+            continuity_of(sessions.processless_details_for_test(&pending)).state,
+            PaneContinuityState::Restoring
+        );
+        let target_revision = target.layout_for(&remote_id, None).revision;
+        let waiting = sessions.await_layout(
+            &ssh_id,
+            None,
+            restoring.revision,
+            Duration::from_secs(20),
+        );
+        let (started, ()) = tokio::join!(waiting, async {
+            target.settle_pending_restores().await;
+            Arc::clone(target).run_pane_restores().await;
+        });
+        assert_eq!(started.revision, restoring.revision);
+        assert_eq!(target.layout_for(&remote_id, None).revision, target_revision);
+        assert!(!leaf_session(&started).starts_with("ssh-pending:"));
+        assert!(sessions.processless_details_for_test(&pending).is_none());
+        // A client that was between two polls when another one saw the rename.
+        let late = sessions
+            .await_layout(&ssh_id, None, restoring.revision, Duration::from_secs(20))
+            .await;
+        assert_eq!(late, started);
+
+        let failed = processless_record(
+            "failed-pane",
+            &remote_id,
+            &workspace,
+            PaneState::NotRunning,
+            PaneContinuityState::Failed,
+        );
+        target
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.insert(failed.session_id.clone(), failed);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await??;
+        let held = target.layout_for(&remote_id, None);
+        target
+            .put_layout_for(&remote_id, None, held.revision, one_leaf("failed-pane"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        let shown = sessions.read_layout(&ssh_id, None).await;
+        let pending = leaf_session(&shown).to_owned();
+        let continuity = continuity_of(sessions.processless_details_for_test(&pending));
+        assert_eq!(continuity.state, PaneContinuityState::Failed);
+        assert_eq!(continuity.reason.as_deref(), Some("spawnFailed"));
+
+        sessions
+            .retry_pane_restore(&pending)
+            .await
+            .map_err(|error| anyhow::anyhow!("retry: {error}"))?;
+        let opened = sessions.read_layout(&ssh_id, None).await;
+        assert!(!leaf_session(&opened).starts_with("ssh-pending:"));
+        assert!(desktop
+            .terminal_service()
+            .paired()
+            .descriptor(leaf_session(&opened))
+            .is_some());
+        assert!(sessions.processless_details_for_test(&pending).is_none());
         Ok::<_, anyhow::Error>(())
     }
     .await;
