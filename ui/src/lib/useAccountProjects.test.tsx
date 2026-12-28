@@ -201,9 +201,12 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
     let latest = null as AccountProjects | null;
     const onResult = (value: AccountProjects) => { latest = value; };
     const local = [duplicateSsh];
+    // The row's key is decided and is the twin's.
+    mocks.accountProjectKey.mockReturnValue("machine-pro-acct:/Volumes/T9-Mac/project/ferryx");
     const view = render(<Harness localProjects={local} liveSshWorkspaceIds={new Set()} onResult={onResult} />);
     await waitFor(() => expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f"]));
     const twinKey = latest!.keyOf(duplicateSsh)!;
+    expect(twinKey).toBe("machine-pro-acct:/Volumes/T9-Mac/project/ferryx");
     localStorage.setItem(accountSidebarSyncedKeysStorageKey("acct-1"), JSON.stringify([twinKey]));
     act(() => { window.dispatchEvent(new StorageEvent("storage")); });
 

@@ -76,8 +76,10 @@ export async function moveClosedWindowPanes(
     let open = all.filter(({ session }) => !isRecordedEnded(session, workspaceId));
     let owner = project(workspaceId);
     if (!owner) {
-      const { repoRoot, gitRoot, target } = closed.workspaces[workspaceId]!;
-      const ssh = target?.kind === "ssh" && repoRoot ? { workspaceId, repoRoot, gitRoot, target } : undefined;
+      const { repoRoot, gitRoot, gitRemote, gitCommonDir, target } = closed.workspaces[workspaceId]!;
+      // The git identity groups it under its twin's heading before it is ever opened.
+      const ssh = target?.kind === "ssh" && repoRoot
+        ? { workspaceId, repoRoot, gitRoot, gitRemote, gitCommonDir, target } : undefined;
       if (open.length === 0) continue;
       if (ssh && duplicateOf?.(ssh) !== undefined) {
         // Without a live pane it would fold again at once and take the moved tabs with it.
