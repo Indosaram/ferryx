@@ -4,6 +4,7 @@ import { switchDebug } from "./switchDebug";
 import { closeTerminal, spawnTerminalDetailed, toIpcError } from "./tauri";
 import type { SpawnTerminalResult } from "./tauri";
 import type { StructuredIpcError, TerminalSession } from "./types";
+import { closeUnusedSession, type UnusedSessionOptions } from "./unusedSession";
 
 type ReconnectAction =
   | { type: "SET_RECONNECT_LIFECYCLE"; sessionId: string; lifecycle: "validating" | "spawning" | "binding" | "failed"; error?: StructuredIpcError | null; requestId?: string | null }
@@ -17,6 +18,7 @@ export type AgentReconnectDependencies = {
   close?: (backendSessionId: string) => Promise<void>;
   persist?: (result: SpawnTerminalResult, localSession: TerminalSession) => void | Promise<void>;
   createRequestId?: () => string;
+  inSharedLayout?: UnusedSessionOptions["inSharedLayout"];
   /** Overall budget for spawn + attach + persist; defaults to AGENT_RECONNECT_DEADLINE_MS. */
   deadlineMs?: number;
 };
@@ -27,6 +29,49 @@ export const AGENT_RECONNECT_DEADLINE_MS = 30_000;
 type ReconnectStage = "spawn" | "attach" | "persist";
 
 const inFlightReconnects = new Map<string, Promise<SpawnTerminalResult>>();
+
+type UnclaimedSession = { backendSessionId: string; options: UnusedSessionOptions };
+
+// A retry repeats its request id, and the daemon keeps one session per conversation, so several
+// attempts can hold the same session. What an attempt gives up is closed only once no attempt on
+// that conversation is left, and then only if nothing else uses it.
+const runningAttempts = new Map<string, number>();
+const unclaimedSessions = new Map<string, UnclaimedSession[]>();
+const closingUnclaimed = new Map<string, Promise<void>>();
+
+function giveUpSession(conversation: string, session: UnclaimedSession): void {
+  unclaimedSessions.set(conversation, [...(unclaimedSessions.get(conversation) ?? []), session]);
+}
+
+function closeUnclaimed(conversation: string): Promise<void> {
+  const closing = closingUnclaimed.get(conversation);
+  if (closing) return closing;
+  if (runningAttempts.has(conversation) || !unclaimedSessions.has(conversation)) return Promise.resolve();
+  const work = (async () => {
+    try {
+      while (!runningAttempts.has(conversation)) {
+        const [next, ...rest] = unclaimedSessions.get(conversation) ?? [];
+        if (!next) return;
+        if (rest.length > 0) unclaimedSessions.set(conversation, rest);
+        else unclaimedSessions.delete(conversation);
+        await closeUnusedSession(next.backendSessionId, next.options);
+        // An attempt that began meanwhile may be handed this session; it decides at its end.
+        if (runningAttempts.has(conversation)) giveUpSession(conversation, next);
+      }
+    } finally {
+      closingUnclaimed.delete(conversation);
+    }
+  })();
+  closingUnclaimed.set(conversation, work);
+  return work;
+}
+
+function finishAttempt(conversation: string): Promise<void> {
+  const left = (runningAttempts.get(conversation) ?? 1) - 1;
+  if (left > 0) runningAttempts.set(conversation, left);
+  else runningAttempts.delete(conversation);
+  return closeUnclaimed(conversation);
+}
 
 function defaultRequestId(): string {
   return `agent-reconnect-${safeRandomUUID()}`;
@@ -46,9 +91,20 @@ export function reconnectAgentSession(
   const attempt = (async () => {
     const initial = dependencies.getSessions()[localSessionId];
     let spawned: SpawnTerminalResult | null = null;
+    let conversation: string | null = null;
     const startedAt = Date.now();
     const deadlineMs = dependencies.deadlineMs ?? AGENT_RECONNECT_DEADLINE_MS;
     const close = dependencies.close ?? closeTerminal;
+    const unclaimed = (result: SpawnTerminalResult, conversationKey: string): UnclaimedSession => ({
+      backendSessionId: result.sessionId,
+      options: {
+        place: initial,
+        getSessions: dependencies.getSessions,
+        close,
+        isClaimed: () => runningAttempts.has(conversationKey),
+        ...(dependencies.inSharedLayout ? { inSharedLayout: dependencies.inSharedLayout } : {}),
+      },
+    });
     // Race one stage against the remaining attempt budget; the timer is always cleared.
     const runStage = async <T>(stage: ReconnectStage, work: Promise<T>, onTimeout?: () => void): Promise<T> => {
       const log = (phase: "begin" | "end" | "timeout" | "failure", errorCode: string | null) => switchDebug("agent.reconnect.stage", {
@@ -93,11 +149,16 @@ export function reconnectAgentSession(
         throw invalidReconnect(affordance.reason ?? "Agent session cannot reconnect");
       }
       const providerSession = affordance.providerSession;
+      const conversationKey = `${providerSession.key}:${providerSession.id}`;
+      // A close already under way must end before the daemon is asked for that session again.
+      const closing = closingUnclaimed.get(conversationKey);
+      runningAttempts.set(conversationKey, (runningAttempts.get(conversationKey) ?? 0) + 1);
+      conversation = conversationKey;
 
       const requestId = initial.reconnectRequestId ?? (dependencies.createRequestId ?? defaultRequestId)();
       dependencies.dispatch({ type: "SET_RECONNECT_LIFECYCLE", sessionId: localSessionId, lifecycle: "spawning", requestId });
       const spawn = dependencies.spawn ?? spawnTerminalDetailed;
-      const rawSpawn = Promise.resolve(spawn({
+      const requestSpawn = () => spawn({
         workspaceId: initial.workspaceId,
         worktree: initial.worktree,
         cwd: initial.cwd,
@@ -107,11 +168,14 @@ export function reconnectAgentSession(
           agentType: affordance.agentType,
           providerSession,
         },
-      }));
+      });
+      const rawSpawn = closing ? closing.then(requestSpawn) : Promise.resolve(requestSpawn());
       let spawnAbandoned = false;
-      // A spawn that settles after the deadline has no owner: close it and never rebind.
+      // A spawn that settles after the deadline never rebinds the pane.
       void rawSpawn.then((late) => {
-        if (spawnAbandoned) void close(late.sessionId).catch(() => undefined);
+        if (!spawnAbandoned) return;
+        giveUpSession(conversationKey, unclaimed(late, conversationKey));
+        void closeUnclaimed(conversationKey);
       }, () => undefined);
       spawned = await runStage("spawn", rawSpawn, () => { spawnAbandoned = true; });
       const requireCurrentIdentity = (): TerminalSession => {
@@ -149,10 +213,16 @@ export function reconnectAgentSession(
         // The resumed agent is the same conversation: a remote backend change must keep it.
         clearAgent: false,
       });
+      const bound = spawned.sessionId;
+      const others = (unclaimedSessions.get(conversationKey) ?? []).filter((session) => session.backendSessionId !== bound);
+      if (others.length > 0) unclaimedSessions.set(conversationKey, others);
+      else unclaimedSessions.delete(conversationKey);
+      void finishAttempt(conversationKey);
       return spawned;
     } catch (error) {
-      if (spawned) {
-        await close(spawned.sessionId).catch(() => undefined);
+      if (conversation) {
+        if (spawned) giveUpSession(conversation, unclaimed(spawned, conversation));
+        await finishAttempt(conversation);
       }
       const structured = toIpcError(error);
       dependencies.dispatch({
@@ -174,4 +244,7 @@ export function reconnectAgentSession(
 
 export function clearAgentReconnectInflightForTests(): void {
   inFlightReconnects.clear();
+  runningAttempts.clear();
+  unclaimedSessions.clear();
+  closingUnclaimed.clear();
 }

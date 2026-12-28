@@ -1539,6 +1539,24 @@ pub fn clear_exhausted_cleanups_for_test() {
     EXHAUSTED_CLEANUPS.lock().clear();
 }
 
+/// Drops the retried closes of a session a pane took over.
+pub async fn forget_pending_cleanups(host_id: &str, session_id: &str) {
+    ensure_pending_cleanups_loaded();
+    let removed = {
+        let mut guard = PENDING_CLEANUPS.lock();
+        let before = guard.len();
+        guard.retain(|record| record.host_id != host_id || record.session_id != session_id);
+        guard.len() != before
+    };
+    if removed {
+        let _ = run_blocking(|| {
+            persist_pending_cleanups();
+            Ok::<(), IpcError>(())
+        })
+        .await;
+    }
+}
+
 pub async fn start_cleanup_reaper<L: DaemonLifecycle>(daemon_client: Arc<DaemonClient<L>>) {
     ensure_pending_cleanups_loaded();
     // P11: schedule the cleanup reaper from a real lifecycle. One reaper per
@@ -1677,7 +1695,10 @@ pub async fn reap_cleanup_unknowns<L: DaemonLifecycle>(daemon_client: &DaemonCli
         item.attempts += 1;
         // Persist the attempt bump before the network await: a crash mid-await
         // keeps both the record and its attempt progression on disk.
-        upsert_pending_cleanups(item.clone());
+        if !update_pending_cleanup(&item) {
+            // A pane took the session over since the snapshot.
+            continue;
+        }
         persist_pending_cleanups();
 
         let journal_req = OperationRequest {
@@ -1706,7 +1727,7 @@ pub async fn reap_cleanup_unknowns<L: DaemonLifecycle>(daemon_client: &DaemonCli
                 }
             }
             Err(e) => {
-                if e.code == "OPERATION_NOT_FOUND" {
+                if e.code == "OPERATION_NOT_FOUND" && update_pending_cleanup(&item) {
                     let retry_req_id = uuid::Uuid::new_v4().to_string();
                     let close_req = machine_protocol::CloseSessionRequest {
                         request_id: retry_req_id,
@@ -1740,16 +1761,17 @@ fn retain_pending_cleanups(cleanup_request_id: &str) {
         .retain(|r| r.cleanup_request_id != cleanup_request_id);
 }
 
-fn upsert_pending_cleanups(record: CleanupRecord) {
+/// Writes the record back; false when it is no longer pending.
+fn update_pending_cleanup(record: &CleanupRecord) -> bool {
     let mut guard = PENDING_CLEANUPS.lock();
-    if let Some(existing) = guard
+    let Some(existing) = guard
         .iter_mut()
         .find(|r| r.cleanup_request_id == record.cleanup_request_id)
-    {
-        *existing = record;
-    } else {
-        guard.push(record);
-    }
+    else {
+        return false;
+    };
+    *existing = record.clone();
+    true
 }
 
 pub fn split_stage_deadline(remaining_ms: u64, cap: u64) -> Result<tokio::time::Instant, IpcError> {

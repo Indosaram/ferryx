@@ -27,13 +27,14 @@ use ferryx_worktree::WorkspaceRegistry;
 
 use crate::ipc_terminal::{
     apply_recovered_paired_workspace_id, effective_paired_repo_root, execute_cleanup_close,
-    get_cached_cwd, infer_worktree_slug, is_retryable_paired_transport_error,
-    map_remote_agent_launch_error, paired_remote_startup, paired_spawn_epoch,
-    paired_spawn_needs_preflight_projects, qa_pinned_shell, reconcile_ambiguous_create,
-    require_agent_launch, require_setup_command, require_terminal_continue,
-    resolve_paired_spawn_target, resolve_spawn_cwd, send_paired_create_session,
-    should_attempt_paired_workspace_recovery, should_reconcile_create_error, spawn_dimension,
-    strip_paired_remote_prefix, DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
+    forget_pending_cleanups, get_cached_cwd, infer_worktree_slug,
+    is_retryable_paired_transport_error, map_remote_agent_launch_error, paired_remote_startup,
+    paired_spawn_epoch, paired_spawn_needs_preflight_projects, qa_pinned_shell,
+    reconcile_ambiguous_create, require_agent_launch, require_setup_command,
+    require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
+    send_paired_create_session, should_attempt_paired_workspace_recovery,
+    should_reconcile_create_error, spawn_dimension, strip_paired_remote_prefix,
+    DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
 };
 
 /// Runs the non-`create_only` SSH / paired-host / local daemon spawn orchestration and returns the
@@ -666,6 +667,8 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 ));
             }
         };
+
+        forget_pending_cleanups(&host_id, &remote_session.target.session_id).await;
 
         // Durably store project info for future sessions
         {

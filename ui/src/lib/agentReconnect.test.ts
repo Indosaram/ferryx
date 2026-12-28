@@ -298,6 +298,114 @@ describe("reconnectAgentSession deadline", () => {
     expect(dependencies.dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "REBIND_SESSION_BACKEND" }));
   });
 
+  function deferredSpawns() {
+    const answers: Array<{ resolve: (value: ReturnType<typeof result>) => void; reject: (error: unknown) => void }> = [];
+    const spawn = vi.fn(() => new Promise<ReturnType<typeof result>>((resolve, reject) => { answers.push({ resolve, reject }); }));
+    return { answers, spawn };
+  }
+
+  /** One pane whose state follows the reconnect actions, as the workspace store's does. */
+  function pane(spawn: ReturnType<typeof deferredSpawns>["spawn"], overrides: Partial<Parameters<typeof reconnectAgentSession>[1]> = {}) {
+    let session = coldSession();
+    const dispatch = vi.fn((action: Parameters<Parameters<typeof reconnectAgentSession>[1]["dispatch"]>[0]) => {
+      if (action.type === "REBIND_SESSION_BACKEND") session = { ...session, backendSessionId: action.backendSessionId, lifecycle: "running" };
+      else session = { ...session, reconnectLifecycle: action.lifecycle, reconnectRequestId: action.requestId ?? session.reconnectRequestId ?? null };
+    });
+    const { dependencies } = deps({ getSessions: () => ({ [session.id]: session }), dispatch, spawn, ...overrides });
+    return { id: session.id, dependencies, current: () => session };
+  }
+
+  async function timeOut(attempt: Promise<unknown>) {
+    const assertion = expect(attempt).rejects.toMatchObject({ code: "SPAWN_ATTEMPT_TIMEOUT" });
+    await vi.advanceTimersByTimeAsync(deadlineMs);
+    await assertion;
+  }
+
+  it("keeps the session of a late answer that the retry already bound", async () => {
+    const { answers, spawn } = deferredSpawns();
+    const { id, dependencies, current } = pane(spawn);
+    await timeOut(reconnectAgentSession(id, dependencies));
+    const retry = reconnectAgentSession(id, dependencies);
+    answers[1].resolve(result());
+    await retry;
+    answers[0].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+    expect(current().backendSessionId).toBe("backend-new");
+  });
+
+  it("keeps the session of a late answer while the retry still waits for it", async () => {
+    const { answers, spawn } = deferredSpawns();
+    const { id, dependencies } = pane(spawn);
+    await timeOut(reconnectAgentSession(id, dependencies));
+    const retry = reconnectAgentSession(id, dependencies);
+    answers[0].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+    answers[1].resolve(result());
+    await expect(retry).resolves.toMatchObject({ sessionId: "backend-new" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+  });
+
+  it("closes a late answer's session once the retry failed and nobody uses it", async () => {
+    const { answers, spawn } = deferredSpawns();
+    const { id, dependencies } = pane(spawn);
+    await timeOut(reconnectAgentSession(id, dependencies));
+    const retry = reconnectAgentSession(id, dependencies);
+    const assertion = expect(retry).rejects.toBeTruthy();
+    answers[0].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+    answers[1].reject({ code: "AGENT_SESSION_CONFLICT", message: "conversation is open" });
+    await assertion;
+    expect(dependencies.close).toHaveBeenCalledTimes(1);
+    expect(dependencies.close).toHaveBeenCalledWith("backend-new");
+  });
+
+  it("keeps a late session that another pane shows", async () => {
+    const { answers, spawn } = deferredSpawns();
+    const other = { ...coldSession(), id: "local-2", backendSessionId: "backend-new" };
+    const session = coldSession();
+    let sessions: Record<string, TerminalSession> = { [session.id]: session };
+    const { id, dependencies } = pane(spawn, { getSessions: () => sessions });
+    await timeOut(reconnectAgentSession(id, dependencies));
+    sessions = { ...sessions, [other.id]: other };
+    answers[0].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["names it", async () => true],
+    ["cannot be read", async () => { throw new Error("offline"); }],
+  ])("keeps a late session when the shared layout %s", async (_case, inSharedLayout) => {
+    const { answers, spawn } = deferredSpawns();
+    const { id, dependencies } = pane(spawn, { inSharedLayout });
+    await timeOut(reconnectAgentSession(id, dependencies));
+    answers[0].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+  });
+
+  it("asks for the session again only after a close already sent has ended", async () => {
+    const { answers, spawn } = deferredSpawns();
+    let closed!: () => void;
+    const { id, dependencies } = pane(spawn, { close: vi.fn(() => new Promise<void>((done) => { closed = done; })) });
+    await timeOut(reconnectAgentSession(id, dependencies));
+    answers[0].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).toHaveBeenCalledWith("backend-new");
+    const retry = reconnectAgentSession(id, dependencies);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    closed();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    answers[1].resolve({ ...result(), sessionId: "backend-second" });
+    await expect(retry).resolves.toMatchObject({ sessionId: "backend-second" });
+  });
+
   it("completes within the deadline without firing the timeout", async () => {
     const { session, dependencies } = deps({});
     await expect(reconnectAgentSession(session.id, dependencies)).resolves.toMatchObject({ sessionId: "backend-new" });

@@ -5,6 +5,7 @@ import type { SpawnTerminalRequest, SpawnTerminalResult } from "./tauri";
 import type { StructuredIpcError, TerminalSession } from "./types";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "./remoteProject";
 import { isOpenElsewhere } from "./recoveryReasonCopy";
+import { closeUnusedSession } from "./unusedSession";
 
 type RebindAction = {
   type: "REBIND_SESSION_BACKEND";
@@ -24,6 +25,15 @@ export type ShellReplacementDependencies = {
   persist?: (result: SpawnTerminalResult, localSession: TerminalSession) => void | Promise<void>;
   createRequestId?: () => string;
 };
+
+/** Closes the shell of a replacement that did not take over, unless it was adopted meanwhile. */
+function closeUntakenShell(spawned: SpawnTerminalResult, place: TerminalSession, dependencies: ShellReplacementDependencies): Promise<void> {
+  return closeUnusedSession(spawned.sessionId, {
+    place,
+    getSessions: dependencies.getSessions,
+    close: dependencies.close ?? closeTerminal,
+  });
+}
 
 const inFlightReplacements = new Map<string, Promise<SpawnTerminalResult>>();
 
@@ -182,7 +192,7 @@ export function replaceExitedShellSession(
       });
       return spawned;
     } catch (error) {
-      if (spawned) await (dependencies.close ?? closeTerminal)(spawned.sessionId).catch(() => undefined);
+      if (spawned) await closeUntakenShell(spawned, initial, dependencies);
       throw toIpcError(error);
     }
   })();
@@ -274,7 +284,7 @@ export function restartPaneSession(
     } catch (error) {
       // Retire only a replacement that never took over. After a resume the original process is
       // already gone, so the pane stays on its inline restart error and Retry spawns a fresh one.
-      if (spawned) await (dependencies.close ?? closeTerminal)(spawned.sessionId).catch(() => undefined);
+      if (spawned) await closeUntakenShell(spawned, initial, dependencies);
       throw toIpcError(error);
     }
 

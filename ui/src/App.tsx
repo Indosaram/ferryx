@@ -314,6 +314,7 @@ import { resolveWorktreeOwnerId } from "./lib/worktreeOwnership";
 import { sharedClosedTabStack } from "./lib/closedTabStack";
 import { assessClose, reassessConfirmedClose, type CloseTarget } from "./lib/closeGuard";
 import { switchDebug } from "./lib/switchDebug";
+import { closeUnusedSession } from "./lib/unusedSession";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
 import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
 import { useOwnerPaneMarks, useParkedSnapshots } from "./state/useOwnerPaneMarks";
@@ -8919,7 +8920,15 @@ function WorkspaceApp({
               // openTab does not own a pre-spawned backend, so a discarded tab would orphan the
               // PTY; a missing worktree would leave the resumed agent running with nothing on screen.
               if (tabId === null) {
-                await closeTerminal(spawned.sessionId);
+                await closeUnusedSession(spawned.sessionId, {
+                  place: {
+                    workspaceId: project.workspaceId,
+                    worktree: targetWorktree ? worktreeIdentity(targetWorktree) : null,
+                    worktreePath: targetWorktree?.path,
+                  },
+                  getSessions: () => stateRef.current.sessions,
+                  close: closeTerminal,
+                });
                 toast.warning("The agent could not be resumed into a tab, so its session was closed.");
                 return;
               }
