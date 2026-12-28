@@ -202,46 +202,68 @@ fn parked_as_missing(record: &PaneRecord) -> bool {
         )
 }
 
-/// Records an agent that outlived its pane's child before the daemon first observed it. It must
-/// be in the session that child led, be of the pane's agent family and be no older than the
-/// child. A child pid that now names another process proves nothing.
+/// An agent of the pane's family in the session its child led, no older than that child. A child
+/// pid that now names another process proves nothing.
 #[cfg(unix)]
-fn adopt_unobserved_agent(record: &mut PaneRecord) {
-    if record.kind != PaneKind::Agent || record.processes.iter().any(process_alive) {
-        return;
-    }
-    let (Some(leader), Some(agent)) = (record.processes.first(), record.agent_type.as_deref())
-    else {
-        return;
-    };
-    let Some(leader_started) = leader.start_time else {
-        return;
-    };
+fn session_agent(record: &PaneRecord) -> Option<PaneProcess> {
+    let (leader, agent) = (record.processes.first()?, record.agent_type.as_deref()?);
+    let leader_started = leader.start_time?;
     if ferryx_foundation::util::process_start_time(leader.pid)
         .is_some_and(|started| started != leader_started)
     {
-        return;
+        return None;
     }
-    let member = match crate::terminal::foreground::agent_in_session(leader.pid, agent) {
-        Ok(member) => member,
+    let snapshot = match crate::terminal::foreground::capture_process_snapshot() {
+        Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::warn!(%error, "Listing processes for a lost pane failed");
-            return;
+            return None;
         }
     };
-    let survivor = member.and_then(|pid| {
-        let started = ferryx_foundation::util::process_start_time(pid)?;
-        (started >= leader_started).then_some(PaneProcess {
-            pid,
-            start_time: Some(started),
-        })
-    });
-    record.processes.extend(survivor);
+    let pid = snapshot.agent_in_session(leader.pid, agent)?;
+    let started = ferryx_foundation::util::process_start_time(pid)?;
+    (started >= leader_started).then_some(PaneProcess {
+        pid,
+        start_time: Some(started),
+    })
 }
 
 /// Windows has no sessions to search, and the pseudoconsole closes with the daemon.
 #[cfg(not(unix))]
-fn adopt_unobserved_agent(_record: &mut PaneRecord) {}
+fn session_agent(_record: &PaneRecord) -> Option<PaneProcess> {
+    None
+}
+
+/// The process that keeps this pane's conversation from being started again, with its command
+/// where readable. A leftover shell does not; a process that cannot be told apart does. Blocking.
+pub(super) fn living_agent(record: &PaneRecord) -> Option<(PaneProcess, Option<String>)> {
+    let agent = record.agent_type.as_deref()?;
+    for (index, process) in record.processes.iter().enumerate() {
+        if !process_alive(process) {
+            continue;
+        }
+        let command = crate::terminal::foreground::process_command(process.pid);
+        // Entries after the pane's child were recorded as its agent.
+        let blocks = index > 0
+            || command.as_deref().is_none_or(|command| {
+                crate::terminal::foreground::runs_agent(command, agent)
+                    || !crate::terminal::foreground::is_shell_command(command)
+            });
+        if blocks {
+            return Some((process.clone(), command));
+        }
+    }
+    let found = session_agent(record)?;
+    let command = crate::terminal::foreground::process_command(found.pid);
+    Some((found, command))
+}
+
+/// Records an agent that outlived its pane's child before the daemon first observed it.
+fn adopt_unobserved_agent(record: &mut PaneRecord) {
+    if record.kind == PaneKind::Agent && !record.processes.iter().any(process_alive) {
+        record.processes.extend(session_agent(record));
+    }
+}
 
 /// Applies the loss rules to one record that no live session stands behind.
 fn classify(

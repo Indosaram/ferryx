@@ -1214,6 +1214,26 @@ impl DaemonServer {
                             provider_id,
                             existing_session_id,
                         },
+                        Err(error @ SpawnError::AgentSurvived { .. }) => {
+                            let message = error.to_string();
+                            let SpawnError::AgentSurvived { continued, existing_session_id, pid, command } = error else {
+                                unreachable!("matched above")
+                            };
+                            let code = if continued {
+                                "AGENT_CONTINUE_CONFLICT".to_string()
+                            } else {
+                                ferryx_foundation::ipc_error::IpcErrorCode::AgentSessionConflict.to_string()
+                            };
+                            DaemonResponse::Error {
+                                message,
+                                code: Some(code),
+                                details: Some(serde_json::json!({
+                                    "existingSessionId": existing_session_id,
+                                    "survivorPid": pid,
+                                    "survivorCommand": command,
+                                })),
+                            }
+                        }
                         Err(SpawnError::InvalidAgentResume(message)) => {
                             DaemonResponse::AgentResumeInvalid { message }
                         }

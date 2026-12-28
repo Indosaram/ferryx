@@ -1,7 +1,7 @@
 //! What clients see of panes that have no process: the id that replaced a lost session, and the
 //! rows of panes being restored, interrupted or failed, including layout leaves without a record.
 
-use super::recovery::{process_alive, REASON_PROCESS_SURVIVED};
+use super::recovery::{living_agent, process_alive, REASON_PROCESS_SURVIVED};
 use super::shell::unrecorded_pane;
 use super::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
 use crate::daemon::protocol::{
@@ -16,6 +16,7 @@ use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
 use crate::remote::workspace_catalog::Catalog;
 use crate::scoped_contracts::Epoch;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
+use futures_util::StreamExt as _;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use tokio::time::Instant;
 
@@ -24,6 +25,40 @@ const CLOSING_AGENT_EXIT_BOUND: Duration = Duration::from_secs(5);
 
 /// How a restore is told that the conversation's agent is still running.
 pub(super) const AGENT_PROCESS_SURVIVED: &str = "AGENT_PROCESS_SURVIVED";
+
+/// SIGTERM, then SIGKILL, each given [`CLOSING_AGENT_EXIT_BOUND`] to take effect.
+async fn end_process(process: PaneProcess) -> Result<(), String> {
+    let failed = || format!("SURVIVOR_NOT_ENDED: process {} is still running", process.pid);
+    #[cfg(unix)]
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let watch = ExitWatch::observe(process.pid).map_err(|_| failed())?;
+        // Checked after the watch is armed, so both name the same process.
+        if !process_alive(&process) {
+            return Ok(());
+        }
+        // SAFETY: kill takes plain integers.
+        if unsafe { libc::kill(process.pid as libc::pid_t, signal) } != 0 {
+            break;
+        }
+        match watch {
+            ExitObservation::Exited => return Ok(()),
+            ExitObservation::Watch(watch) => {
+                if tokio::time::timeout(CLOSING_AGENT_EXIT_BOUND, watch.exited())
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            ExitObservation::Unsupported => break,
+        }
+    }
+    if process_alive(&process) {
+        Err(failed())
+    } else {
+        Ok(())
+    }
+}
 
 /// Whether launch arguments resume the latest conversation instead of naming one.
 fn continues_latest(agent: &str, args: &[String]) -> bool {
@@ -105,7 +140,6 @@ impl DaemonSessionService {
                         }
                     }
                     && !self.session_is_live(&record.session_id)
-                    && record.processes.iter().any(process_alive)
             })
             .cloned()
             .collect()
@@ -168,44 +202,75 @@ impl DaemonSessionService {
 
     /// Refuses a start that would put a second agent on a conversation whose first one still
     /// runs without a session here. `exited` holds processes already seen to end.
-    pub(crate) fn refuse_beside_survivor(
+    pub(crate) async fn refuse_beside_survivor(
         &self,
         startup: Option<&TerminalStartup>,
         workspace_id: &str,
         worktree: Option<&WorktreeIdentity>,
         exited: &[PaneProcess],
     ) -> Result<(), SpawnError> {
-        let survivor = self
-            .surviving_agents(startup, workspace_id, worktree)
-            .into_iter()
-            .find(|record| {
-                record
-                    .processes
-                    .iter()
-                    .any(|process| !exited.contains(process) && process_alive(process))
+        let candidates = self.surviving_agents(startup, workspace_id, worktree);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let exited = exited.to_vec();
+        let survivor = ferryx_foundation::task::spawn_blocking(move || {
+            candidates.into_iter().find_map(|mut record| {
+                // Kept at index 0 so that the rest still count as recorded agents.
+                for process in &mut record.processes {
+                    if exited.contains(process) {
+                        process.start_time = Some(0);
+                    }
+                }
+                let (process, command) = living_agent(&record)?;
+                Some((record.session_id, process.pid, command))
             })
-            .map(|record| record.session_id);
-        let Some(existing_session_id) = survivor else {
+        })
+        .await
+        .map_err(|error| SpawnError::Other(error.to_string()))?;
+        let Some((existing_session_id, pid, command)) = survivor else {
             return Ok(());
         };
         // A restore must not show the survivor as a live session holding the conversation.
         if RESTORE_SPAWN.try_with(|_| ()).is_ok() {
             return Err(SpawnError::Other(AGENT_PROCESS_SURVIVED.into()));
         }
-        Err(match startup {
-            Some(TerminalStartup::AgentResume {
-                agent_type,
-                provider_session,
-            }) => SpawnError::AgentSessionConflict {
-                agent_type: agent_type.trim().to_ascii_lowercase(),
-                provider_key: provider_session.key,
-                provider_id: provider_session.id.trim().to_string(),
-                existing_session_id,
-            },
-            _ => SpawnError::ContinueConflict {
-                existing_session_id,
-            },
+        Err(SpawnError::AgentSurvived {
+            continued: !matches!(startup, Some(TerminalStartup::AgentResume { .. })),
+            existing_session_id,
+            pid,
+            command: command.unwrap_or_else(|| "unknown command".into()),
         })
+    }
+
+    /// Ends what still runs of an interrupted pane the user closes. Each process is signalled only
+    /// while its pid and start time match; one that does not end fails the close.
+    pub(crate) async fn end_survivor(&self, session_id: &str) -> Result<(), String> {
+        let Some(mut record) = self.pane_records.get(session_id).filter(|record| {
+            record.state == PaneState::NotRunning
+                && record.continuity.reason.as_deref() == Some(REASON_PROCESS_SURVIVED)
+                && !self.session_is_live(&record.session_id)
+        }) else {
+            return Ok(());
+        };
+        ferryx_foundation::task::spawn_blocking(move || {
+            if let Some((found, _)) = living_agent(&record) {
+                if !record.processes.contains(&found) {
+                    record.processes.push(found);
+                }
+            }
+            record.processes
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|process| process.start_time.is_some() && process_alive(process))
+        .map(end_process)
+        .collect::<futures_util::stream::FuturesUnordered<_>>()
+        .collect::<Vec<Result<(), String>>>()
+        .await
+        .into_iter()
+        .collect()
     }
 
     /// The record of a pane that clients must still see although nothing runs it.

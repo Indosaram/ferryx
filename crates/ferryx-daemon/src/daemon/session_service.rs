@@ -874,6 +874,15 @@ pub enum SpawnError {
     ContinueUnsupported,
     #[error("AGENT_CONTINUE_CONFLICT")]
     ContinueConflict { existing_session_id: String },
+    /// A conflict with an agent that runs without a session here.
+    #[error("The agent of session '{existing_session_id}' is still running as process {pid} ({command}); close that pane to end it")]
+    AgentSurvived {
+        /// Whether the refused start was a continue rather than a resume.
+        continued: bool,
+        existing_session_id: String,
+        pid: u32,
+        command: String,
+    },
     #[error("{0}")]
     Structured(ferryx_foundation::ipc_error::IpcError),
     #[error("{0}")]
@@ -3969,6 +3978,10 @@ impl DaemonSessionService {
                 SpawnError::AgentSessionConflict {
                     existing_session_id,
                     ..
+                }
+                | SpawnError::AgentSurvived {
+                    existing_session_id,
+                    ..
                 } => {
                     return MachineSpawnFailure {
                         code: "AGENT_SESSION_CONFLICT".into(),
@@ -4234,6 +4247,7 @@ impl DaemonSessionService {
         let _spawn = self.spawn_lock.lock().await;
         let controllers = self.machine_controllers.lock().await;
         check()?;
+        self.end_survivor(&self.pane_records.current_id(id)).await?;
         let journal_record = self.workspace_service.journal.session(id)?;
         // A replaced id was issued under an older epoch than the record that stands for it now.
         let replaced = journal_record
@@ -6220,7 +6234,8 @@ impl DaemonSessionService {
             workspace_id,
             worktree.as_ref(),
             &exited_agents,
-        )?;
+        )
+        .await?;
 
         if let Some((project, host)) = remote {
             return self
@@ -7369,6 +7384,9 @@ impl DaemonSessionService {
         };
         let current = self.current_pane_id(session_id).await;
         let session_id = current.as_str();
+        self.end_survivor(session_id)
+            .await
+            .map_err(crate::terminal::PtyError::Other)?;
         if remove_panes && crate::terminal::paired_runtime::Runtime::owns(session_id) {
             return self
                 .close_with_intent(session_id)

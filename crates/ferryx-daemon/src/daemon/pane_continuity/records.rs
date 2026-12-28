@@ -4,6 +4,7 @@
 //! written by the next change, so an exit or a close that arrives first applies to it and is not
 //! lost. Paired proxy and SSH link panes are never recorded: their owner is another daemon.
 
+use super::recovery::process_alive;
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords, PaneState,
     PaneStoreError,
@@ -897,7 +898,9 @@ impl DaemonSessionService {
             // group does not name it. Listed only until the record holds it.
             let wrapped_agent = match &agent {
                 AgentSighting::Live(name)
-                    if group.is_some() && group == pty.pid() && record.processes.len() < 2 =>
+                    if group.is_some()
+                        && group == pty.pid()
+                        && !record.processes.get(1).is_some_and(process_alive) =>
                 {
                     Some(name.clone())
                 }
@@ -919,17 +922,32 @@ impl DaemonSessionService {
             return;
         }
         let with_cwd = ferryx_foundation::task::spawn_blocking(move || {
+            // One process listing serves every pane of this pass, taken only when one needs it.
+            #[cfg(unix)]
+            let listing = std::cell::OnceCell::new();
             observations
                 .into_iter()
                 .map(|((pid, agent_pid, wrapped_agent), mut seen)| {
                     #[cfg(unix)]
                     let agent_pid = agent_pid.or_else(|| {
                         let (leader, agent) = (pid?, wrapped_agent.as_deref()?);
-                        crate::terminal::foreground::agent_in_session(leader, agent)
-                            .unwrap_or_else(|error| {
-                                tracing::warn!(%error, "Listing processes for a pane failed");
-                                None
+                        use crate::terminal::foreground;
+                        // The pane's child is the agent itself: there is nothing to look for.
+                        if foreground::process_command(leader)
+                            .is_some_and(|command| foreground::runs_agent(&command, agent))
+                        {
+                            return None;
+                        }
+                        listing
+                            .get_or_init(|| {
+                                foreground::capture_process_snapshot()
+                                    .inspect_err(|error| {
+                                        tracing::warn!(%error, "Listing processes for a pane failed");
+                                    })
+                                    .ok()
                             })
+                            .as_ref()?
+                            .agent_in_session(leader, agent)
                     });
                     #[cfg(not(unix))]
                     drop(wrapped_agent);

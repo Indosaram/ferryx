@@ -871,20 +871,46 @@ impl ListingIndex {
     }
 }
 
-/// A process of `agent`'s family in the session `leader` started. Every pane child leads a
-/// session of its own, which its foreground and background jobs stay in after it is gone.
 #[cfg(unix)]
-pub fn agent_in_session(leader: u32, agent: &str) -> std::io::Result<Option<u32>> {
-    let snapshot = capture_process_snapshot()?;
-    Ok(snapshot.processes.iter().find_map(|process| {
-        let pid = process.pid.filter(|pid| *pid != leader)?;
-        // SAFETY: getsid takes a plain pid and only reads kernel state.
-        let session = unsafe { libc::getsid(pid as libc::pid_t) };
-        (session == leader as libc::pid_t
-            && agent_identity(process.command())
-                .is_some_and(|found| same_agent_family(found, agent)))
-        .then_some(pid)
-    }))
+impl ProcessSnapshot {
+    /// A process of `agent`'s family in the session `leader` started. Every pane child leads a
+    /// session of its own, which its foreground and background jobs stay in after it is gone.
+    pub fn agent_in_session(&self, leader: u32, agent: &str) -> Option<u32> {
+        self.processes.iter().find_map(|process| {
+            let pid = process.pid.filter(|pid| *pid != leader)?;
+            // SAFETY: getsid takes a plain pid and only reads kernel state.
+            let session = unsafe { libc::getsid(pid as libc::pid_t) };
+            (session == leader as libc::pid_t && runs_agent(process.command(), agent))
+                .then_some(pid)
+        })
+    }
+}
+
+/// The command line of one process, where it can be read.
+pub fn process_command(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        listing::command_line(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+pub fn runs_agent(command: &str, agent: &str) -> bool {
+    agent_identity(command).is_some_and(|found| same_agent_family(found, agent))
+}
+
+/// Whether `command` is an interactive shell or a shell wrapper.
+pub fn is_shell_command(command: &str) -> bool {
+    command_tokens(command).first().is_some_and(|program| {
+        matches!(
+            executable_name(program).trim_start_matches('-'),
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu"
+        )
+    })
 }
 
 /// Capture the process listing one tick's observations share.

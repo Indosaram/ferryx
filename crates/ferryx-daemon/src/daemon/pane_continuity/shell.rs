@@ -294,14 +294,24 @@ impl DaemonSessionService {
     async fn retry_restore(&self, session_id: &str) -> Result<(), String> {
         let _one = self.recovery.retry.lock().await;
         let id = self.pane_records.current_id(session_id);
-        let unrecorded = match self.pane_records.get(&id) {
+        let existing = self.pane_records.get(&id);
+        let agent_lives = match existing.clone() {
+            Some(record) if record.kind == PaneKind::Agent => {
+                ferryx_foundation::task::spawn_blocking(move || {
+                    recovery::living_agent(&record).is_some()
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            }
+            _ => false,
+        };
+        let unrecorded = match existing {
             Some(record) => match record.state {
                 PaneState::Running | PaneState::Restoring => return Ok(()),
                 // An agent whose process survived must not get a second one.
                 PaneState::NotRunning
                     if record.kind == PaneKind::Shell
-                        || (recovery::resumable(&record)
-                            && !record.processes.iter().any(recovery::process_alive)) =>
+                        || (recovery::resumable(&record) && !agent_lives) =>
                 {
                     // Refused with the record unchanged, so a later start can still restore it.
                     if self.workspace_is_gone(record).await? {

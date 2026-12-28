@@ -2,7 +2,7 @@
 use super::resume::{conversation, isolated, uuid, Daemon};
 use ferryx_agent_control_proto::AgentControlOp;
 use ferryx_daemon::daemon::pane_continuity::recovery::REASON_PROCESS_SURVIVED;
-use ferryx_daemon::daemon::pane_continuity::store::{PaneProcess, PaneState};
+use ferryx_daemon::daemon::pane_continuity::store::{PaneProcess, PaneRecord, PaneState};
 use ferryx_daemon::daemon::protocol::{
     ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
 };
@@ -402,7 +402,7 @@ fn a_conversation_whose_agent_survived_is_not_started_again() {
 
             // A client's own resume, whether it names the conversation or continues the latest.
             match local_resume(&daemon, "client".into(), &id).await.unwrap() {
-                Err(SpawnError::AgentSessionConflict {
+                Err(SpawnError::AgentSurvived {
                     existing_session_id,
                     ..
                 }) => assert_eq!(existing_session_id, "survivor"),
@@ -433,7 +433,7 @@ fn a_conversation_whose_agent_survived_is_not_started_again() {
                 assert!(
                     matches!(
                         &refused,
-                        Err(SpawnError::ContinueConflict { existing_session_id })
+                        Err(SpawnError::AgentSurvived { existing_session_id, .. })
                             if existing_session_id == "survivor"
                     ),
                     "{client}: {refused:?}"
@@ -517,7 +517,11 @@ async fn closed_agent_still_exiting(daemon: &Daemon, id: &str) -> std::process::
         .unwrap();
     let mut closed = daemon.agent("closed", id);
     closed.state = PaneState::Closed;
+    // The second entry is the pane's recorded agent; its own child is gone.
     closed.processes = vec![PaneProcess {
+        pid: u32::MAX,
+        start_time: Some(1),
+    }, PaneProcess {
         pid: agent.id(),
         start_time: None,
     }];
@@ -585,7 +589,7 @@ fn a_restart_is_refused_while_the_closed_agent_keeps_running() {
                 .unwrap();
 
             match restart {
-                Err(SpawnError::AgentSessionConflict {
+                Err(SpawnError::AgentSurvived {
                     existing_session_id,
                     ..
                 }) => assert_eq!(existing_session_id, "closed"),
@@ -594,6 +598,86 @@ fn a_restart_is_refused_while_the_closed_agent_keeps_running() {
             assert!(daemon.launches().is_empty());
             agent.kill().unwrap();
             agent.wait().unwrap();
+        },
+    );
+}
+
+/// An interrupted agent pane whose child is gone, with `program` still running in its place.
+fn survivor(daemon: &Daemon, id: &str, program: &[&str]) -> (PaneRecord, std::process::Child) {
+    let child = std::process::Command::new(program[0])
+        .args(&program[1..])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut record = daemon.agent("survivor", id);
+    record.state = PaneState::NotRunning;
+    record.continuity.state = PaneContinuityState::Interrupted;
+    record.continuity.reason = Some(REASON_PROCESS_SURVIVED.into());
+    record.processes = vec![PaneProcess {
+        pid: child.id(),
+        start_time: ferryx_foundation::util::process_start_time(child.id()),
+    }];
+    (record, child)
+}
+
+#[test]
+fn a_leftover_shell_does_not_block_a_resume() {
+    isolated(
+        "single_resumer::a_leftover_shell_does_not_block_a_resume",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let (record, mut shell) = survivor(&daemon, &id, &["/bin/sh", "-c", "read _"]);
+            daemon.seed(vec![record]).await;
+
+            let session = local_resume(&daemon, "client".into(), &id)
+                .await
+                .unwrap()
+                .unwrap();
+
+            daemon.ready(&session).await;
+            assert_eq!(daemon.launches().len(), 1);
+            shell.kill().unwrap();
+            shell.wait().unwrap();
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn closing_an_interrupted_pane_ends_its_survivor_and_lifts_the_refusal() {
+    isolated(
+        "single_resumer::closing_an_interrupted_pane_ends_its_survivor_and_lifts_the_refusal",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            // Not a shell, so it cannot be told apart from the agent.
+            let (record, mut agent) = survivor(&daemon, &id, &["/bin/cat"]);
+            let pid = agent.id();
+            daemon.seed(vec![record]).await;
+            match local_resume(&daemon, "before".into(), &id).await.unwrap() {
+                Err(SpawnError::AgentSurvived { pid: named, .. }) => assert_eq!(named, pid),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+            // Reaped as init would reap an orphan.
+            let reaped = tokio::task::spawn_blocking(move || agent.wait().unwrap());
+
+            tokio::time::timeout(BOUND, daemon.service.handle_close("survivor"))
+                .await
+                .expect("the close finished")
+                .unwrap();
+            tokio::time::timeout(BOUND, reaped)
+                .await
+                .expect("the survivor ended")
+                .unwrap();
+            let session = local_resume(&daemon, "after".into(), &id)
+                .await
+                .unwrap()
+                .unwrap();
+
+            daemon.ready(&session).await;
+            assert_eq!(daemon.launches().len(), 1);
+            daemon.close_all().await;
         },
     );
 }
