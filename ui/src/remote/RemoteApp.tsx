@@ -5630,7 +5630,10 @@ export const RemoteHostConnection: React.FC<{
         ...(model.context.worktreePath ? { worktreePath: model.context.worktreePath } : {}),
       }
     : null;
-  const directInventory = useMemo(() => (isAccountMode ? null : directSidebarInventory(model)), [isAccountMode, model]);
+  const directInventory = useMemo(
+    () => (isAccountMode ? null : directSidebarInventory(model, selectedInventory)),
+    [isAccountMode, model, selectedInventory],
+  );
   const sidebarMachines = useRemoteSidebarMachines(
     isAccountMode
       ? {

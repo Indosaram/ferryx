@@ -19,7 +19,7 @@ import { cn } from "../lib/cn";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
-import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
+import { isAbsoluteRemotePath, isListedPane, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
 import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
 import { useBoundedRead } from "./useBoundedRead";
@@ -237,7 +237,7 @@ export function assignSessionsToWorktrees(
   const ownRow = (entry: RemoteSessionInventoryEntry) =>
     rows.find(({ node }) => node.workspaceId === entry.workspaceId && node.worktreeSlug === (entry.worktreeSlug ?? null));
   for (const entry of sessions ?? []) {
-    if (!entry.running) continue;
+    if (!isListedPane(entry)) continue;
     let owner = entry.worktreeSlug !== null ? ownRow(entry) : undefined;
     if (!owner && isAbsoluteRemotePath(entry.cwd)) {
       for (const row of rows) {

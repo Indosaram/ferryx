@@ -18,6 +18,7 @@
  * prune what the UI already knows.
  */
 
+import { isPaneEnded } from "../lib/paneContinuity";
 import type { SessionForeground } from "./sessionLabel";
 import { decodePaneContinuity } from "../lib/pairedDaemonContracts";
 import type { PaneContinuity } from "../lib/types";
@@ -253,6 +254,11 @@ export function emptyInventory(machineId: string): RemoteSessionInventory {
     unavailableWorkspaceIds: [],
     fetchedAt: 0,
   };
+}
+
+/** Running, or still held by its host: restoring, or ended and retryable. Closed and exited panes are not. */
+export function isListedPane(entry: Pick<RemoteSessionInventoryEntry, "running" | "continuity">): boolean {
+  return entry.running || entry.continuity?.state === "restoring" || isPaneEnded(entry.continuity);
 }
 
 export type ParseSessionsResult =
