@@ -885,6 +885,36 @@ describe("edits during an in-flight put", () => {
   });
 });
 
+describe("a remote document still being applied", () => {
+  it("holds this window's put until the document is applied", async () => {
+    const tab: SharedTab = { id: "t", kind: "terminal", label: "t", pinned: false, paneTree: null };
+    const held = deferred<void>();
+    const reached = deferred<void>();
+    const put = vi.fn(async (base: number, tabs: SharedTab[]) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }));
+    let reads = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: false,
+      transport: { get: async () => (reads++ === 0 ? emptyDoc(3) : new Promise<SharedLayout>(() => {})), put },
+      readLocal: () => [tab],
+      applyRemote: () => {
+        reached.resolve();
+        return held.promise;
+      },
+    });
+    void loop.start();
+    await reached.promise;
+    loop.localChanged();
+    const flushed = loop.flush();
+    await Promise.resolve();
+    expect(put).not.toHaveBeenCalled();
+
+    held.resolve();
+    await flushed;
+    loop.stop();
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("standalone tabs", () => {
   const fileTab: WorkspaceTab = {
     kind: "file", id: "file", label: "main.rs", path: "/repo/src/main.rs", backendSessionId: "backend-1",

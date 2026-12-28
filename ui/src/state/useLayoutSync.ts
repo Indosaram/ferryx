@@ -7,6 +7,7 @@ import {
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { isPaneEnded, paneContinuitySupport } from "../lib/paneContinuity";
+import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { isPairedProxySessionId } from "../lib/remoteProject";
 import { layoutGet, layoutPut, pairedTerminalReattach } from "../lib/tauri";
@@ -16,6 +17,7 @@ import {
   applySharedLayout,
   createLayoutSyncLoop,
   createLeafSessionResolver,
+  forEachSharedLeaf,
   leafAgentIdentity,
   toSharedLayout,
   unshownSharedTabs,
@@ -30,7 +32,7 @@ import {
 } from "./layoutSync";
 import { remoteHostStore } from "./remoteHostStore";
 import { createStandaloneFollow } from "./standaloneFollow";
-import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
+import { followLocalPanes, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 
 /**
  * Frontend session minted for a remote leaf this window has never shown. It carries only the
@@ -424,7 +426,42 @@ export function useLayoutSync({
       });
     };
 
-    const applyRemote = (doc: SharedLayout) => {
+    const isLocal = !project.target || project.target.kind === "local";
+    /** Whether a leaf names another local session than the one its pane shows. */
+    const renamesLocalLeaf = (doc: SharedLayout): boolean => {
+      const { layout, sessions } = stateRef.current;
+      const shown = new Map(
+        Object.values(layout.layoutsByTabId ?? {}).flatMap((tab) => Object.entries(tab?.sessionIdsByLeafId ?? {}))
+          .map(([leafId, sessionId]) => {
+            const session = sessions[sessionId];
+            return [leafId, session ? localPaneSessionId(session) : null] as const;
+          }),
+      );
+      return doc.tabs.some((tab) => {
+        let renamed = false;
+        if (tab.paneTree) {
+          forEachSharedLeaf(tab.paneTree, (leaf) => {
+            const current = shown.get(leaf.leafId);
+            if (current && leaf.backendSessionId && leaf.backendSessionId !== current) renamed = true;
+          });
+        }
+        return renamed;
+      });
+    };
+    let received = 0;
+    const applyRemote = (doc: SharedLayout): void | Promise<void> => {
+      const turn = ++received;
+      if (cancelled || !isLocal || !renamesLocalLeaf(doc)) return applyDocument(doc);
+      // The daemon's document can arrive before this window followed a restore: move the panes
+      // first, or the new id would replace each with a fresh detached session.
+      return followLocalPanes()
+        .catch((error: unknown) => errorRef.current?.(error))
+        .then(() => {
+          if (turn === received) applyDocument(doc);
+        });
+    };
+
+    const applyDocument = (doc: SharedLayout) => {
       if (cancelled) return;
       const current = stateRef.current;
       if (current.workspaceId !== undefined && current.workspaceId !== workspaceId) return;

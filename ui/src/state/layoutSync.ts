@@ -529,7 +529,7 @@ export type SharedLeaf = Extract<SharedPane, { type: "leaf" }>;
 /** Resolves a terminal leaf's backend session to a local frontend session; `leaf` names it. */
 export type ResolveLayoutSession = (backendSessionId: string, leaf: SharedLeaf) => string | null;
 
-function forEachSharedLeaf(node: SharedPane, visit: (leaf: SharedLeaf) => void): void {
+export function forEachSharedLeaf(node: SharedPane, visit: (leaf: SharedLeaf) => void): void {
   if (node.type === "leaf") {
     visit(node);
     return;
@@ -1114,8 +1114,8 @@ export type LayoutSyncLoopOptions = {
   isPaired: boolean;
   /** Reads the current local document (already stripped of view state). */
   readLocal: () => SharedTab[];
-  /** Applies a remote document to the local layout. */
-  applyRemote: (doc: SharedLayout) => void;
+  /** Applies a remote document to the local layout; a promise holds polls and puts until it is applied. */
+  applyRemote: (doc: SharedLayout) => void | Promise<void>;
   /** The document accepted this window's publish. */
   onPublished?: (doc: SharedLayout) => void;
   onError?: (error: unknown) => void;
@@ -1160,6 +1160,8 @@ export function createLayoutSyncLoop({
   debounceMs = 300,
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   let revision = 0;
+  // A remote document still being applied: the local layout does not hold it yet.
+  let applying: Promise<void> | null = null;
   let discovered = false;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1210,7 +1212,19 @@ export function createLayoutSyncLoop({
     }
   }
 
+  function apply(doc: SharedLayout): Promise<void> | null {
+    const result = applyRemote(doc);
+    if (!result) return null;
+    const settled: Promise<void> = result.finally(() => {
+      if (applying === settled) applying = null;
+    });
+    applying = settled;
+    return settled;
+  }
+
   async function publishNow(): Promise<void> {
+    // Publishing before then would put the old layout back over that document.
+    if (applying) await applying;
     if (stopped) return;
     // A paired client has nothing to publish over: the host owns the first document.
     if (isPaired && revision === 0) return;
@@ -1235,7 +1249,7 @@ export function createLayoutSyncLoop({
       // The local change was computed against a document that no longer exists. Accept the
       // host's document instead of re-putting: the other writer's change stays authoritative.
       record(result.layout);
-      applyRemote(result.layout);
+      await apply(result.layout);
       return;
     }
     healthy();
@@ -1245,7 +1259,7 @@ export function createLayoutSyncLoop({
     // The owner may answer with other leaf sessions than were sent: a pending pane whose process
     // started, or a replaced id it normalized. Later polls equal this document and are dropped, so
     // it is applied now. A newer local edit is published first and gets the same answer back.
-    if (!pending && leafSessions(result.layout.tabs) !== leafSessions(tabs)) applyRemote(result.layout);
+    if (!pending && leafSessions(result.layout.tabs) !== leafSessions(tabs)) await apply(result.layout);
   }
 
   function flush(): Promise<void> {
@@ -1317,7 +1331,8 @@ export function createLayoutSyncLoop({
       if (!isPaired) await publishNow().catch(() => {});
       return doc;
     }
-    if (!own) applyRemote(doc);
+    const applied = own ? null : apply(doc);
+    if (applied) await applied;
     return doc;
   }
 

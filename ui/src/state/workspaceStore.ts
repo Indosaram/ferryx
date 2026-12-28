@@ -512,6 +512,11 @@ async function listLocalPaneRows(): Promise<readonly LocalPaneRow[]> {
   return (await list?.()) ?? [];
 }
 
+/** Moves every local pane to the session the daemon's rows name for it now. */
+export async function followLocalPanes(): Promise<void> {
+  followLocalPaneRows(await listLocalPaneRows());
+}
+
 const localPaneRetries = new Map<string, Promise<void>>();
 
 /** The user's Retry of a failed or interrupted local pane; repeated clicks share one request. */
@@ -519,7 +524,7 @@ export function retryLocalPaneRestore(sessionId: string): Promise<void> {
   let retry = localPaneRetries.get(sessionId);
   if (!retry) {
     retry = retryPaneRestore(sessionId)
-      .then(async () => followLocalPaneRows(await listLocalPaneRows()))
+      .then(followLocalPanes)
       .finally(() => localPaneRetries.delete(sessionId));
     localPaneRetries.set(sessionId, retry);
   }
@@ -3212,8 +3217,7 @@ function useWorkspaceStoreCore({
   useEffect(() => {
     const subscribe = optionalTauriFn("onLocalPanesChanged") as typeof tauriIpc.onLocalPanesChanged | undefined;
     const listening = subscribe?.(() => {
-      void listLocalPaneRows()
-        .then(followLocalPaneRows)
+      void followLocalPanes()
         .catch((error: unknown) => switchDebug("pane.rebind.list-failed", { error: String(error) }));
     });
     return () => {
