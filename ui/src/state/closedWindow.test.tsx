@@ -141,6 +141,16 @@ describe("moving the panes of a closed window", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it("moves the panes of an SSH project folded into its paired twin, and lists it again", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const main = await openMain([{ id: "main", backend: "b-main" }]);
+    const closed = saved({ "ssh:box": [{ id: "remote", backend: "b-remote" }] });
+    closed.workspaces["ssh:box"]!.target = { kind: "ssh", hostId: "box" };
+    const result = await moveClosedWindowPanes(closed, async () => null, vi.fn(), { projects: [], duplicateOf: () => "twin" });
+    expect(result).toMatchObject({ unknown: false, changed: ["ssh:box"], folded: [{ workspaceId: "ssh:box" }] });
+    expect(shown(main.state())).toEqual(["main@/repo"]);
+  });
+
   it("adds them beside this window's own saved panes in a project it has not opened", async () => {
     tauriMocks.listTerminalSessions.mockResolvedValue([]);
     const main = await openMain([{ id: "main", backend: "b-main" }]);
