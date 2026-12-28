@@ -841,7 +841,11 @@ fn a_leftover_shell_does_not_block_a_resume() {
         |daemon| async move {
             let id = uuid();
             daemon.store(&id, &daemon.repo);
-            let (record, mut shell) = survivor(&daemon, &id, &["/bin/sh", "-c", "read _"]);
+            let (record, mut shell) =
+                survivor(&daemon, &id, &["/bin/sh", "-c", "echo ready; read _"]);
+            // macOS's /bin/sh execs the real shell first, and has no readable command meanwhile.
+            let output = std::io::BufReader::new(shell.stdout.take().unwrap());
+            let _output = said(output.lines(), "ready").await;
             daemon.seed(vec![record]).await;
 
             let session = local_resume(&daemon, "client".into(), &id)

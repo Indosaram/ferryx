@@ -284,10 +284,16 @@ async fn a_leftover_shell_does_not_keep_a_lost_agent_pane_from_resuming() {
     let host = Host::new();
     let daemon = host.start();
     let mut shell = std::process::Command::new("/bin/sh")
-        .args(["-c", "read _"])
+        .args(["-c", "echo ready; read _"])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // macOS's /bin/sh execs the real shell first, and has no readable command meanwhile.
+    let mut ready = String::new();
+    let mut output = std::io::BufReader::new(shell.stdout.take().unwrap());
+    std::io::BufRead::read_line(&mut output, &mut ready).unwrap();
+    assert_eq!(ready, "ready\n");
     let leftover = vec![PaneProcess {
         pid: shell.id(),
         start_time: ferryx_foundation::util::process_start_time(shell.id()),
