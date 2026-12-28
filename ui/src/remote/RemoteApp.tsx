@@ -2725,6 +2725,8 @@ export const RemoteHostConnection: React.FC<{
   /** A direct connection's pick of a held pane. `desktop` is where the desktop stood when it was
       made (or since it reached the pane), so a later report elsewhere means it moved on. */
   const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string } | null>(null);
+  const heldPickRef = useRef(heldPick);
+  heldPickRef.current = heldPick;
   const directConnectionRef = useRef<string | null>(null);
   const directReadRef = useRef(0);
   const directAppliedRef = useRef(0);
@@ -3273,7 +3275,8 @@ export const RemoteHostConnection: React.FC<{
     // Taken before the state read applies a new selection. It stays until a listing answers, so
     // a failed read does not forget which pane's draft still has to move.
     if (directHeldRef.current?.connection !== connection) {
-      const sid = localSessionRef.current?.terminal.sessionId ??
+      // The pane this phone shows: its own held pick comes before the desktop's.
+      const sid = heldPickRef.current?.sessionId ?? localSessionRef.current?.terminal.sessionId ??
         modelRef.current.context.activeTerminal?.sessionId ?? null;
       directHeldRef.current = sid ? { connection, sid } : null;
     }
