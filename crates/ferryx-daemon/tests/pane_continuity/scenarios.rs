@@ -1,11 +1,15 @@
 //! Scenarios A-K of the pane continuity plan.
 
-use crate::harness::{Pair, Stub, PROPAGATION, WAIT, WORKSPACE};
+use crate::harness::{Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE};
 use ferryx_daemon::daemon::protocol::DaemonResponse;
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+/// Test switches the daemon reads in `test-support` builds.
+const SKIP_RESUME_CLAIM_ENV: &str = "FERRYX_TEST_SKIP_RESUME_CLAIM";
+const WITHOUT_CONTINUITY_ENV: &str = "FERRYX_TEST_WITHOUT_PANE_CONTINUITY";
 
 /// The UI's own operation JSON; the layout long poll below starts from it.
 const OPERATIONS: &str = include_str!(
@@ -37,20 +41,32 @@ fn write_transcript(pair: &Pair, id: &str) {
     std::fs::write(dir.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
 }
 
+/// What a client sends to resume `conversation` in a new pane.
+fn resume_request(pair: &Pair, conversation: &str) -> Value {
+    spawn_request(
+        pair,
+        json!({"kind": "agentResume", "agentType": "claude",
+            "providerSession": {"key": "session_id", "id": conversation}}),
+    )
+}
+
+fn spawn_request(pair: &Pair, startup: Value) -> Value {
+    json!({"type": "spawn", "clientRequestId": uuid::Uuid::new_v4(),
+        "workspaceId": WORKSPACE, "cwd": pair.owner.project(), "cols": 80, "rows": 24,
+        "startup": startup})
+}
+
 async fn spawn(pair: &Pair, leaf: &str, agent: Option<u32>) -> Pane {
     let conversation = agent.map(conversation);
-    let startup = conversation.as_ref().map(|id| {
-        write_transcript(pair, id);
-        json!({"kind": "agentResume", "agentType": "claude",
-            "providerSession": {"key": "session_id", "id": id}})
-    });
+    let request = match &conversation {
+        Some(id) => {
+            write_transcript(pair, id);
+            resume_request(pair, id)
+        }
+        None => spawn_request(pair, Value::Null),
+    };
     let before = pair.stubs.all().len();
-    let response = pair
-        .owner
-        .request(json!({"type": "spawn", "clientRequestId": uuid::Uuid::new_v4(),
-            "workspaceId": WORKSPACE, "cwd": pair.owner.project(), "cols": 80, "rows": 24,
-            "startup": startup}))
-        .await;
+    let response = pair.owner.request(request).await;
     let DaemonResponse::SpawnOk { session_id, .. } = response else {
         panic!("spawn {leaf}: {response:?}");
     };
@@ -84,6 +100,22 @@ fn tab(id: &str, kind: &str, tree: Value) -> Value {
     json!({"id": id, "kind": kind, "label": id, "pinned": false, "paneTree": tree})
 }
 
+/// A file or browser tab, which owns no pane.
+fn content_tab(id: &str, kind: &str, content: Value) -> Value {
+    let mut tab = tab(id, kind, Value::Null);
+    tab["content"] = content;
+    tab
+}
+
+/// `(tab id, standalone content)` in display order.
+fn contents(tabs: &Value) -> Vec<(Value, Value)> {
+    tabs.as_array()
+        .into_iter()
+        .flatten()
+        .map(|tab| (tab["id"].clone(), tab["content"].clone()))
+        .collect()
+}
+
 fn split(first: Value, second: Value) -> Value {
     json!({"type": "split", "direction": "horizontal", "ratio": 0.5,
         "first": first, "second": second})
@@ -93,7 +125,7 @@ async fn owner_layout(pair: &Pair, after: Option<u64>) -> (u64, Value) {
     let layout = pair
         .owner
         .client()
-        .layout_get(WORKSPACE, None, after)
+        .layout_get(WORKSPACE, None, after, Vec::new())
         .await
         .expect("owner layout");
     (layout.revision, serde_json::to_value(layout.tabs).unwrap())
@@ -314,10 +346,12 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
     let pair = Pair::start().await;
     let first = spawn(&pair, "shell-1", None).await;
     let second = spawn(&pair, "shell-2", None).await;
-    let file = tab("f", "file", json!({"type": "leaf", "leafId": "file-leaf",
-        "paneKind": "file", "fileRelPath": "README.md"}));
-    let browser = tab("b", "browser", json!({"type": "leaf", "leafId": "browser-leaf",
-        "paneKind": "browser", "url": "https://example.com/"}));
+    let file = content_tab("f", "file", json!({"paneKind": "file", "fileRelPath": "README.md"}));
+    let browser = content_tab(
+        "b",
+        "browser",
+        json!({"paneKind": "browser", "url": "https://example.com/"}),
+    );
     let terminal = tab("t1", "terminal", split(leaf(&first), leaf(&second)));
     let steps = [
         json!([tab("t1", "terminal", leaf(&first))]),
@@ -343,7 +377,7 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
             .await
         };
         assert_eq!(leaves(&seen.1), leaves(tabs), "step {index}");
-        assert_eq!(seen.1.as_array().unwrap().len(), tabs.as_array().unwrap().len());
+        assert_eq!(contents(&seen.1), contents(tabs), "step {index}");
     }
 }
 
@@ -351,7 +385,7 @@ async fn forced_kill(ignore_hangup: bool) {
     let mut pair = Pair::start().await;
     if ignore_hangup {
         // Takes effect for the daemon started here and every process it spawns.
-        pair.owner.ignore_hangup();
+        pair.owner.switch_on(STUB_IGNORE_HUP_ENV);
         pair.owner.kill();
         pair.restart_owner().await;
     }
@@ -370,6 +404,12 @@ async fn forced_kill(ignore_hangup: bool) {
                     row["continuity"]["state"] == "interrupted"
                 })
                 .await;
+                // Nor at a client's request, while the old process still runs it.
+                let response = pair.owner.request(resume_request(&pair, id)).await;
+                assert!(
+                    matches!(response, DaemonResponse::Error { .. }),
+                    "resumed beside a live agent, round {round}: {response:?}"
+                );
                 assert_eq!(pair.stubs.live(id).len(), 1, "round {round}");
                 assert_eq!(pair.stubs.starts(id), 1, "resumed twice, round {round}");
             }
@@ -447,7 +487,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     pair.stubs.tell(quit_pid, "osc released");
     let response = pair
         .owner
-        .request(json!({"type": "close", "sessionId": closed.session}))
+        .request(json!({"type": "close", "sessionId": closed.session, "removePanes": true}))
         .await;
     assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
     let exit_pid = process(&pair, &exited).pid;
@@ -637,7 +677,10 @@ async fn scenario_h_layout_and_marks_through_a_forwarded_route() {
         }
     });
     let client = ferryx_daemon::daemon::client::DaemonClient::new_with_socket(forwarded);
-    let layout = client.layout_get(WORKSPACE, None, None).await.expect("layout");
+    let layout = client
+        .layout_get(WORKSPACE, None, None, Vec::new())
+        .await
+        .expect("layout");
     let tabs = serde_json::to_value(&layout.tabs).unwrap();
     assert_eq!(leaves(&tabs), leaves(&before));
     let seen = serde_json::to_value(client.workspace_view_get(WORKSPACE, None).await.unwrap());
@@ -671,13 +714,78 @@ async fn scenario_i_old_requests_and_a_host_without_the_capability() {
         capabilities.to_string().contains("paneContinuityV1"),
         "the owner does not advertise continuity: {capabilities}"
     );
-    // A new client reading a host without the capability: the rows it would get carry no
-    // `continuity`, and the same answer must still be accepted.
+    // A row from an older host carries no `continuity`, and must still be accepted.
     let (_, sessions) = pair.gateway("/api/v1/sessions").await;
     let mut row = sessions["sessions"][0].clone();
     row.as_object_mut().unwrap().remove("continuity");
     serde_json::from_value::<ferryx_daemon_client::remote::machine_protocol::Session>(row)
         .expect("a row from an older host");
+}
+
+/// The second machine's desktop asks for `removePanes`; a host that does not advertise the
+/// capability refuses that key, so its client must send a bare close.
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_i_new_client_closes_on_a_host_without_the_capability() {
+    let mut pair = Pair::start().await;
+    pair.owner.switch_on(WITHOUT_CONTINUITY_ENV);
+    pair.owner.kill();
+    pair.restart_owner().await;
+    let capabilities = pair
+        .operation(json!({"kind": "capabilities"}))
+        .await
+        .expect("capabilities");
+    assert!(
+        !capabilities.to_string().contains("paneContinuityV1"),
+        "the switch did not take: {capabilities}"
+    );
+    // Created by the second machine: a bare close is only for the device that owns a session.
+    let pane = device_pane(&pair).await;
+    publish_from_owner(&pair, json!([tab("t", "terminal", leaf(&pane))])).await;
+    let pid = process(&pair, &pane).pid;
+    let proxy = attach(&pair, &pane.session).await;
+    close_on_viewer(&pair, &proxy).await;
+    pair.stubs
+        .until("closed process to end", |stubs| {
+            stubs.iter().all(|stub| stub.pid != pid || !stub.alive)
+        })
+        .await;
+    // Only a close with `removePanes` edits the owner's layout.
+    let (_, tabs) = owner_layout(&pair, None).await;
+    assert_eq!(session_of(&tabs, &pane.leaf), pane.session, "{tabs}");
+}
+
+/// A shell the second machine creates on the owner.
+async fn device_pane(pair: &Pair) -> Pane {
+    let before = pair.stubs.all().len();
+    let created = pair
+        .operation(json!({"kind": "createSession", "request": {
+            "requestId": uuid::Uuid::new_v4(), "workspaceId": WORKSPACE,
+            "worktree": null, "cols": 80, "rows": 24, "startup": {"kind": "shell"}}}))
+        .await
+        .expect("device-created pane");
+    let target = find_object(&created, "sessionId").expect("a session id");
+    pair.stubs
+        .until("device pane", |stubs| stubs.len() > before)
+        .await;
+    Pane {
+        leaf: "shared".into(),
+        session: target["sessionId"].as_str().unwrap().to_string(),
+        conversation: None,
+    }
+}
+
+async fn attach(pair: &Pair, session: &str) -> String {
+    let row = session_row_until(pair, session, |_| true).await;
+    pair.attach_on_viewer(&row["target"]).await
+}
+
+/// The second machine's user closes the pane: its daemon records the intent and asks the owner.
+async fn close_on_viewer(pair: &Pair, proxy: &str) {
+    let response = pair
+        .viewer
+        .request(json!({"type": "close", "sessionId": proxy, "removePanes": true}))
+        .await;
+    assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -704,9 +812,11 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
             let current = owner_layout(&pair, None).await.1;
             let name = format!("agent-{}", closed.len() + 1);
             let session = session_of(&current, &name);
-            pair.owner
-                .request(json!({"type": "close", "sessionId": session}))
+            let response = pair
+                .owner
+                .request(json!({"type": "close", "sessionId": session, "removePanes": true}))
                 .await;
+            assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
             closed.push(name);
         }
         // Kill after a random number of further process events, so kills land mid-restore.
@@ -719,17 +829,46 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
         pair.owner.kill();
         pair.restart_owner().await;
         let tabs = owner_layout(&pair, None).await.1;
-        for index in 1..=4 {
-            let live = pair.stubs.live(&conversation(index)).len();
-            assert!(live <= 1, "seed {seed} round {round}: two live processes of {index}");
-        }
-        for name in &closed {
-            assert!(
-                leaves(&tabs).iter().all(|row| row.1 != *name),
-                "seed {seed} round {round}: closed pane {name} returned"
-            );
+        if let Some(broken) = violation(&pair, &closed, &tabs) {
+            panic!("seed {seed} round {round}: {broken}");
         }
     }
+}
+
+/// The first rule of scenario J that does not hold: a conversation with two live processes, or
+/// a closed pane in the layout again.
+fn violation(pair: &Pair, closed: &[String], tabs: &Value) -> Option<String> {
+    let duplicate = (1..=4).find(|index| pair.stubs.live(&conversation(*index)).len() > 1);
+    if let Some(index) = duplicate {
+        return Some(format!("two live processes of conversation {index}"));
+    }
+    closed
+        .iter()
+        .find(|name| leaves(tabs).iter().any(|row| row.1 == **name))
+        .map(|name| format!("closed pane {name} returned"))
+}
+
+/// Shows that J's checker catches what the resume claim prevents.
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_j_without_the_resume_claim_the_duplicate_is_detected() {
+    let mut pair = Pair::start().await;
+    pair.owner.switch_on(SKIP_RESUME_CLAIM_ENV);
+    pair.owner.kill();
+    pair.restart_owner().await;
+    let pane = spawn(&pair, "agent-1", Some(1)).await;
+    publish_from_owner(&pair, json!([tab("t", "terminal", leaf(&pane))])).await;
+    pair.owner.kill();
+    pair.restart_owner().await;
+    let id = conversation(1);
+    pair.stubs
+        .until("restored agent", |_| pair.stubs.live(&id).len() == 1)
+        .await;
+    spawn(&pair, "again", Some(1)).await;
+    let tabs = owner_layout(&pair, None).await.1;
+    assert_eq!(
+        violation(&pair, &[], &tabs).as_deref(),
+        Some("two live processes of conversation 1")
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -761,24 +900,7 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
                 ..pane
             }
         }
-        Origin::Device => {
-            let before = pair.stubs.all().len();
-            let created = pair
-                .operation(json!({"kind": "createSession", "request": {
-                    "requestId": uuid::Uuid::new_v4(), "workspaceId": WORKSPACE,
-                    "worktree": null, "cols": 80, "rows": 24, "startup": {"kind": "shell"}}}))
-                .await
-                .expect("device-created pane");
-            let target = find_object(&created, "sessionId").expect("a session id");
-            pair.stubs
-                .until("device pane", |stubs| stubs.len() > before)
-                .await;
-            Pane {
-                leaf: "shared".into(),
-                session: target["sessionId"].as_str().unwrap().to_string(),
-                conversation: None,
-            }
-        }
+        Origin::Device => device_pane(&pair).await,
     };
     publish_from_owner(
         &pair,
@@ -787,20 +909,23 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
     .await;
     assert_eq!(viewer_layout(&pair, None).await.1.as_array().unwrap().len(), 2);
     let pid = process(&pair, &pane).pid;
-    if from_viewer {
-        let (_, capabilities) = pair.gateway("/api/v1/capabilities").await;
-        pair.operation(json!({"kind": "closeSession", "sessionId": pane.session, "request": {
-            "requestId": uuid::Uuid::new_v4(), "daemonEpoch": capabilities["daemonEpoch"]}}))
-            .await
-            .expect("close from the second machine");
+    let proxy = if from_viewer {
+        let proxy = attach(&pair, &pane.session).await;
+        close_on_viewer(&pair, &proxy).await;
+        Some(proxy)
     } else {
         let response = pair
             .owner
-            .request(json!({"type": "close", "sessionId": pane.session}))
+            .request(json!({"type": "close", "sessionId": pane.session, "removePanes": true}))
             .await;
         assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
-    }
+        None
+    };
     assert_gone_everywhere(&pair, &pane.session, pid).await;
+    if let Some(proxy) = proxy {
+        let listed = pair.viewer.client().list_sessions().await.expect("sessions");
+        assert!(!listed.contains(&proxy), "the proxy outlived the close: {listed:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

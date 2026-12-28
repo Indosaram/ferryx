@@ -624,6 +624,11 @@ impl ProviderSessionClaimKey {
     }
 
     pub fn from_startup(startup: Option<&TerminalStartup>) -> Option<Self> {
+        // Lets the continuity harness show that its duplicate check fails without the claim.
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("FERRYX_TEST_SKIP_RESUME_CLAIM").is_some() {
+            return None;
+        }
         let (agent_type, provider_session) = match startup? {
             TerminalStartup::AgentResume {
                 agent_type,
