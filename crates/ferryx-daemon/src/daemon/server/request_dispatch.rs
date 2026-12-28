@@ -1242,6 +1242,11 @@ impl DaemonServer {
                             }
                             None => None,
                         };
+                        if let Some(id) = provider_session_id.as_deref() {
+                            self.remote_state
+                                .agent_events
+                                .set_provider_session_id(&session_id, Some(id));
+                        }
                         DaemonResponse::DiscoverAgentSessionOk {
                             provider_session_id,
                         }
@@ -1281,6 +1286,7 @@ impl DaemonServer {
                     if self.session_router.is_local_session(&session_id) || self.agent_states.current(&session_id).is_some() {
                         self.agent_states.release_manual(&session_id);
                         self.remote_state.agent_events.acknowledge(&session_id);
+                        self.remote_state.agent_events.set_provider_session_id(&session_id, None);
                         DaemonResponse::ResetAgentStateOk
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         let peer_call = tokio::time::timeout(
@@ -1308,25 +1314,39 @@ impl DaemonServer {
                         DaemonResponse::ResetAgentStateOk
                     }
                 }
-                Ok(DaemonRequest::Write { session_id, data }) if self.serves_paired_here(&session_id) => {
-                    crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
-                    // The draft tracker reads the exact bytes once they went through.
-                    let observed = data.clone();
-                    let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
-                    match self.terminal_service.write_input_operation(&session_id, 0, data) {
-                        Ok(pending) => match pending.await {
-                            Ok(()) => {
-                                crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
-                                if let Some(answer) = typed {
-                                    ferryx_foundation::task::spawn(answer.recorded());
+                Ok(DaemonRequest::Write {
+                    session_id,
+                    data,
+                    expected_conversation_id,
+                }) if self.serves_paired_here(&session_id) => {
+                    if let Err(err) =
+                        crate::remote::server::agent_control_service::enforce_conversation_guard(
+                            &self.remote_state,
+                            &session_id,
+                            expected_conversation_id.as_deref(),
+                        )
+                    {
+                        crate::remote::server::agent_control_service::error_response(err)
+                    } else {
+                        crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                        // Input may start or end a program: the foreground observer looks at this pane.
+                        self.terminal_service.output_hub().touch_activity(&session_id);
+                        // The draft tracker reads the exact bytes once they went through.
+                        let observed = data.clone();
+                        let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
+                        match self.terminal_service.write_input_operation(&session_id, 0, data) {
+                            Ok(pending) => match pending.await {
+                                Ok(()) => {
+                                    crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
+                                    if let Some(answer) = typed {
+                                        ferryx_foundation::task::spawn(answer.recorded());
+                                    }
+                                    DaemonResponse::WriteOk
                                 }
-                                DaemonResponse::WriteOk
-                            }
+                                Err(e) => daemon_error(e.to_string()),
+                            },
                             Err(e) => daemon_error(e.to_string()),
-                        },
-                        Err(e) => daemon_error(e.to_string()),
+                        }
                     }
                 }
                 Ok(DaemonRequest::Resize { session_id, cols, rows }) if self.serves_paired_here(&session_id) => {
@@ -1341,49 +1361,63 @@ impl DaemonServer {
                         Err(e) => daemon_error(e.to_string()),
                     }
                 }
-                Ok(DaemonRequest::Write { session_id, data }) => {
-                    crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
-                    // The draft tracker reads the exact bytes once they went through.
-                    let observed = data.clone();
-                    // The owner's digit on a tracked prompt is learned once it went through.
-                    let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
-                    #[cfg(feature = "local-split-qa")]
-                    let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "write", &data);
-                    if self.session_router.is_local_session(&session_id) {
-                        self.take_desktop_size(&session_id, &data).await;
-                        match self.write_session_input(&session_id, data).await {
-                            Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
-                                crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
-                                crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
-                                if let Some(answer) = typed {
-                                    ferryx_foundation::task::spawn(answer.recorded());
-                                }
-                                DaemonResponse::WriteOk
-                            }
-                            Err(e) => DaemonResponse::Error {
-                                message: e.message,
-                                code: Some(e.code.to_string()),
-                                details: e.details,
-                            },
-                        }
-                    } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
-                        match peer.write_input(&session_id, &data).await {
-                            Ok(()) => {
-                                #[cfg(feature = "local-split-qa")]
-                                crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
-                                crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
-                                if let Some(answer) = typed {
-                                    ferryx_foundation::task::spawn(answer.recorded());
-                                }
-                                DaemonResponse::WriteOk
-                            }
-                            Err(message) => daemon_error(message),
-                        }
+                Ok(DaemonRequest::Write {
+                    session_id,
+                    data,
+                    expected_conversation_id,
+                }) => {
+                    if let Err(err) =
+                        crate::remote::server::agent_control_service::enforce_conversation_guard(
+                            &self.remote_state,
+                            &session_id,
+                            expected_conversation_id.as_deref(),
+                        )
+                    {
+                        crate::remote::server::agent_control_service::error_response(err)
                     } else {
-                        daemon_session_not_found(&session_id, "daemon_write")
+                        crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
+                        // Input may start or end a program: the foreground observer looks at this pane.
+                        self.terminal_service.output_hub().touch_activity(&session_id);
+                        // The draft tracker reads the exact bytes once they went through.
+                        let observed = data.clone();
+                        // The owner's digit on a tracked prompt is learned once it went through.
+                        let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
+                        #[cfg(feature = "local-split-qa")]
+                        let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "write", &data);
+                        if self.session_router.is_local_session(&session_id) {
+                            self.take_desktop_size(&session_id, &data).await;
+                            match self.write_session_input(&session_id, data).await {
+                                Ok(()) => {
+                                    #[cfg(feature = "local-split-qa")]
+                                    crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
+                                    crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
+                                    if let Some(answer) = typed {
+                                        ferryx_foundation::task::spawn(answer.recorded());
+                                    }
+                                    DaemonResponse::WriteOk
+                                }
+                                Err(e) => DaemonResponse::Error {
+                                    message: e.message,
+                                    code: Some(e.code.to_string()),
+                                    details: e.details,
+                                },
+                            }
+                        } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
+                            match peer.write_input(&session_id, &data).await {
+                                Ok(()) => {
+                                    #[cfg(feature = "local-split-qa")]
+                                    crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
+                                    crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
+                                    if let Some(answer) = typed {
+                                        ferryx_foundation::task::spawn(answer.recorded());
+                                    }
+                                    DaemonResponse::WriteOk
+                                }
+                                Err(message) => daemon_error(message),
+                            }
+                        } else {
+                            daemon_session_not_found(&session_id, "daemon_write")
+                        }
                     }
                 }
                 Ok(DaemonRequest::BeginPaste { session_id }) => {

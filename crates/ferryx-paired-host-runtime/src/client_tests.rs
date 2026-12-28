@@ -441,6 +441,7 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
                         session_id: "s-1".into(),
                         text: "hi".into(),
                         request_id: Some("work-send".into()),
+                        expected_conversation_id: None,
                     },
                     fence: Some(work()),
                 },
@@ -2073,6 +2074,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             session_id: "s-1".into(),
             text: "hi".into(),
             request_id: Some("same-id".into()),
+            expected_conversation_id: None,
         },
         fence: None,
     };
@@ -2102,6 +2104,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             session_id: "s-1".into(),
             text: "hi".into(),
             request_id: Some("fenced-id".into()),
+            expected_conversation_id: None,
         },
         fence: Some(ferryx_agent_control_proto::fence::SupervisorFence::new(
             "user-1", 7,
@@ -2122,6 +2125,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             session_id: "s-1".into(),
             text: "hi".into(),
             request_id: Some("work-id".into()),
+            expected_conversation_id: None,
         },
         fence: Some(
             ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work"),
@@ -2253,6 +2257,7 @@ fn a_delivery_rides_the_send_route_only_to_a_host_with_receipts() {
             text: "hi".into(),
             request_id: "sv-goal-r1-d1".into(),
             observe_ms: 20_000,
+            expected_conversation_id: None,
         },
         fence: None,
     };
@@ -2308,6 +2313,7 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
                         text: "next step".into(),
                         request_id: "sv-goal-r1-d1".into(),
                         observe_ms: 20_000,
+                        expected_conversation_id: None,
                     },
                     fence: None,
                 },
@@ -2327,6 +2333,51 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
         ferryx_hub_proto::agent_control::Delivery::Unsupported {
             code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE".into()
         }
+    );
+}
+
+#[tokio::test]
+async fn conversation_guard_older_paired_host_fails_closed_with_capability_unsupported() {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let send_route = Router::new().route(
+        "/api/v1/agent-control/sessions/s-1/send",
+        post(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(json!({"receipt": {"ok": true}}))
+            }
+        }),
+    );
+    let (root, service, host, task) = fixture(send_route).await;
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::AgentControl {
+                    op: ferryx_agent_control_proto::AgentControlOp::Send {
+                        session_id: "s-1".into(),
+                        text: "must-not-reach-older-host".into(),
+                        request_id: Some("cg-req-1".into()),
+                        expected_conversation_id: Some("conv-A".into()),
+                    },
+                    fence: None,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    cleanup(root, task).await;
+    assert_eq!(
+        error.code,
+        ferryx_agent_control_proto::CAPABILITY_UNSUPPORTED_CODE
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "older paired host without agentControlConversationGuardV1 must never receive bytes"
     );
 }
 

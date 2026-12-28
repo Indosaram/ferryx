@@ -366,6 +366,10 @@ pub struct Route {
     pub query: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub capability: Option<&'static str>,
+    /// `agentControlConversationGuardV1` when `expected_conversation_id` is supplied on
+    /// `Send`/`Deliver`/`ScheduledSend`: older paired hosts without it fail closed with
+    /// `CAPABILITY_UNSUPPORTED` before anything is sent.
+    pub conversation_guard_capability: Option<&'static str>,
     /// `supervisorBotsV1` when the body names a supervisor bot other than `default`: a host
     /// without it is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent (D21).
     pub bots_capability: Option<&'static str>,
@@ -401,6 +405,20 @@ impl Route {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Enforces that a paired host advertises [`AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY`]
+    /// whenever this route carries an `expected_conversation_id` precondition.
+    /// Older hosts without the capability fail closed with `CAPABILITY_UNSUPPORTED`.
+    pub fn check_conversation_guard_capability(&self, capabilities: &[String]) -> Result<()> {
+        if let Some(required) = self.conversation_guard_capability {
+            if !ferryx_agent_control_proto::capability_advertised(capabilities, required) {
+                return Err(ClientError::local(
+                    ferryx_agent_control_proto::CAPABILITY_UNSUPPORTED_CODE,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The HTTP budget of one attempt, and the whole budget of a direct attempt plus its relay
@@ -462,6 +480,7 @@ impl Operation {
             query: vec![],
             body: None,
             capability: None,
+            conversation_guard_capability: None,
             bots_capability: None,
             bot_wire_id: None,
             request_id: None,
@@ -929,6 +948,12 @@ impl Operation {
                 // A delivery rides the send route with `observeMs`, but only to a host that
                 // reports causal start receipts; any other host is never sent it. Its budget
                 // covers the host's readiness wait, its submit deadline and the start wait.
+                // An older host without conversation-guard support fails closed with
+                // CAPABILITY_UNSUPPORTED when expected_conversation_id is supplied.
+                if op.expected_conversation_id().is_some() {
+                    r.conversation_guard_capability =
+                        Some(ferryx_agent_control_proto::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
+                }
                 // An older host without the read store is never sent an acknowledgement.
                 if matches!(
                     op,
@@ -1337,21 +1362,39 @@ pub fn agent_control_body(
 ) -> serde_json::Value {
     let mut body = match op {
         ferryx_agent_control_proto::AgentControlOp::Send {
-            text, request_id, ..
+            text,
+            request_id,
+            expected_conversation_id,
+            ..
         } => {
-            serde_json::json!({ "text": text, "requestId": request_id })
+            let mut value = serde_json::json!({ "text": text, "requestId": request_id });
+            if let (Some(expected), Some(fields)) =
+                (expected_conversation_id.as_deref(), value.as_object_mut())
+            {
+                fields.insert("expectedConversationId".into(), serde_json::json!(expected));
+            }
+            value
         }
         ferryx_agent_control_proto::AgentControlOp::Deliver {
             text,
             request_id,
             observe_ms,
+            expected_conversation_id,
             ..
-        } => serde_json::json!({
-            "text": text,
-            "requestId": request_id,
-            // Never 0 on the wire: its presence is what makes the host deliver.
-            "observeMs": ferryx_agent_control_proto::delivery::observe_deadline(*observe_ms).as_millis() as u64,
-        }),
+        } => {
+            let mut value = serde_json::json!({
+                "text": text,
+                "requestId": request_id,
+                // Never 0 on the wire: its presence is what makes the host deliver.
+                "observeMs": ferryx_agent_control_proto::delivery::observe_deadline(*observe_ms).as_millis() as u64,
+            });
+            if let (Some(expected), Some(fields)) =
+                (expected_conversation_id.as_deref(), value.as_object_mut())
+            {
+                fields.insert("expectedConversationId".into(), serde_json::json!(expected));
+            }
+            value
+        }
         ferryx_agent_control_proto::AgentControlOp::Answer {
             prompt_id,
             screen_revision,
@@ -1404,3 +1447,82 @@ pub const VAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Largest browser message, the gateway's own limit: one encoded frame plus its metadata.
 pub const BROWSER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferryx_agent_control_proto::{
+        AgentControlOp, ScheduledSendPayload, SendMode, AGENT_CONTROL_CAPABILITY,
+        AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY,
+        CAPABILITY_UNSUPPORTED_CODE,
+    };
+
+    #[test]
+    fn conversation_guard_paired_host_route_fails_closed_without_capability() {
+        let older_caps = vec![
+            AGENT_CONTROL_CAPABILITY.to_string(),
+            AGENT_CONTROL_RECEIPTS_CAPABILITY.to_string(),
+        ];
+        let newer_caps = vec![
+            AGENT_CONTROL_CAPABILITY.to_string(),
+            AGENT_CONTROL_RECEIPTS_CAPABILITY.to_string(),
+            AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY.to_string(),
+        ];
+
+        // Unguarded Send stays allowed on older hosts.
+        let unguarded = Operation::AgentControl {
+            op: AgentControlOp::Send {
+                session_id: "s-1".into(),
+                text: "hello".into(),
+                request_id: Some("r-1".into()),
+                expected_conversation_id: None,
+            },
+            fence: None,
+        };
+        let unguarded_route = unguarded.route().unwrap();
+        assert_eq!(unguarded_route.conversation_guard_capability, None);
+        assert!(unguarded_route
+            .check_conversation_guard_capability(&older_caps)
+            .is_ok());
+
+        // Guarded Send, Deliver, and ScheduledSend require AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY.
+        for op in [
+            AgentControlOp::Send {
+                session_id: "s-1".into(),
+                text: "hello".into(),
+                request_id: Some("r-2".into()),
+                expected_conversation_id: Some("conv-A".into()),
+            },
+            AgentControlOp::Deliver {
+                session_id: "s-1".into(),
+                text: "hello".into(),
+                request_id: "r-3".into(),
+                observe_ms: 0,
+                expected_conversation_id: Some("conv-A".into()),
+            },
+            AgentControlOp::ScheduledSend(ScheduledSendPayload {
+                request_id: "r-4".into(),
+                session_id: "s-1".into(),
+                text: "hello".into(),
+                mode: SendMode::AfterTurn,
+                expected_conversation_id: Some("conv-A".into()),
+            }),
+        ] {
+            let body = agent_control_body(&op, None);
+            assert_eq!(body["expectedConversationId"], "conv-A");
+
+            let route = Operation::AgentControl { op, fence: None }.route().unwrap();
+            assert_eq!(
+                route.conversation_guard_capability,
+                Some(AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY)
+            );
+            let err = route
+                .check_conversation_guard_capability(&older_caps)
+                .unwrap_err();
+            assert_eq!(err.code, CAPABILITY_UNSUPPORTED_CODE);
+            assert!(route
+                .check_conversation_guard_capability(&newer_caps)
+                .is_ok());
+        }
+    }
+}

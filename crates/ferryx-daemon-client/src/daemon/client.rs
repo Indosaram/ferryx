@@ -6179,11 +6179,21 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     pub async fn write_terminal(&self, session_id: &str, data: Vec<u8>) -> Result<(), IpcError> {
+        self.write_terminal_guarded(session_id, data, None).await
+    }
+
+    pub async fn write_terminal_guarded(
+        &self,
+        session_id: &str,
+        data: Vec<u8>,
+        expected_conversation_id: Option<String>,
+    ) -> Result<(), IpcError> {
         self.require_local_control(session_id).await?;
         let resp = self
             .send_local_control(DaemonRequest::Write {
                 session_id: session_id.to_string(),
                 data,
+                expected_conversation_id,
             })
             .await?;
 

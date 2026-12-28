@@ -1015,6 +1015,7 @@ fn deliver_request(session_id: String, text: String, request_id: String) -> Daem
             text,
             request_id,
             observe_ms: 0,
+            expected_conversation_id: None,
         },
         host_id: None,
         // The owner's own send: never a supervisor request, so it carries no lease fence.
@@ -1654,6 +1655,7 @@ mod tests {
                 text: "Review notes".into(),
                 request_id: "r1".into(),
                 observe_ms: 0,
+                expected_conversation_id: None,
             }
         );
         assert_eq!(host_id, None);

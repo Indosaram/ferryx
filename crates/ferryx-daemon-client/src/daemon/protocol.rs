@@ -901,6 +901,8 @@ pub enum DaemonRequest {
         session_id: String,
         #[serde(with = "base64_serde")]
         data: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_conversation_id: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     BeginPaste {
@@ -5250,18 +5252,25 @@ mod tests {
         let write_req = DaemonRequest::Write {
             session_id: "term-1".to_string(),
             data: b"ls -la\n".to_vec(),
+            expected_conversation_id: None,
         };
         let json = serde_json::to_string(&write_req).expect("serialize write");
         assert!(!json.contains('['));
         assert!(json.contains(r#""data":"bHMgLWxhCg==""#));
         assert!(json.contains(r#""sessionId":"term-1""#));
+        assert!(!json.contains("expectedConversationId"));
 
         let deserialized_req: DaemonRequest =
             serde_json::from_str(&json).expect("deserialize write");
         match deserialized_req {
-            DaemonRequest::Write { session_id, data } => {
+            DaemonRequest::Write {
+                session_id,
+                data,
+                expected_conversation_id,
+            } => {
                 assert_eq!(session_id, "term-1");
                 assert_eq!(data, b"ls -la\n");
+                assert_eq!(expected_conversation_id, None);
             }
             _ => panic!("Expected Write variant"),
         }

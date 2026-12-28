@@ -140,6 +140,7 @@ pub fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+        capabilities.push(crate::agent_control::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);

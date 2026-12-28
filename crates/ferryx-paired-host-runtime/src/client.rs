@@ -142,6 +142,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "HANDOVER_BUSY"
         | "SPAWN_FAILED"
         | "STALE_SUPERVISOR_FENCE"
+        | "CONVERSATION_MISMATCH"
+        | "CONVERSATION_IDENTITY_UNKNOWN"
+        | "CAPABILITY_UNSUPPORTED"
         // Browser tab refusals of the session routes (`headless_browser_refusal`).
         | "BROWSER_NOT_FOUND"
         | "BROWSER_UNAVAILABLE"
@@ -169,6 +172,15 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         for key in ["holderMachineId", "holderLabel"] {
             if let Some(value) = error.details.get(key).and_then(serde_json::Value::as_str) {
                 details.insert(key.into(), value.into());
+            }
+        }
+    }
+    if code == ferryx_agent_control_proto::CONVERSATION_MISMATCH_CODE
+        || code == ferryx_agent_control_proto::CONVERSATION_IDENTITY_UNKNOWN_CODE
+    {
+        for key in ["expected", "actual"] {
+            if let Some(value) = error.details.get(key) {
+                details.insert(key.into(), value.clone());
             }
         }
     }
@@ -896,6 +908,7 @@ impl MachineClient {
             query: vec![],
             body: Some(b"{}".to_vec()),
             capability: None,
+            conversation_guard_capability: None,
             bots_capability: None,
             bot_wire_id: None,
             request_id: None,
@@ -2337,6 +2350,7 @@ impl MachineClient {
         if let Some(missing) = route
             .bots_capability
             .into_iter()
+            .chain(route.conversation_guard_capability)
             .chain(route.capability)
             .chain(additional_capability)
             .find(|c| !satisfies_capability(c))
@@ -2345,6 +2359,11 @@ impl MachineClient {
             if Some(missing) == route.bots_capability {
                 return Err(ClientError::local(
                     ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
+                ));
+            }
+            if Some(missing) == route.conversation_guard_capability {
+                return Err(ClientError::local(
+                    ferryx_agent_control_proto::CAPABILITY_UNSUPPORTED_CODE,
                 ));
             }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));

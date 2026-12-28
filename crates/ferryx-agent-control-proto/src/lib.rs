@@ -50,6 +50,44 @@ pub const AGENT_CONTROL_EPISODE_ACK_CAPABILITY: &str = "agentControlEpisodeAckV1
 /// another pane. A peer without it is never sent a spawn.
 pub const AGENT_CONTROL_SPAWN_CAPABILITY: &str = "agentControlSpawnV1";
 
+/// Capability for enforcing an `expected_conversation_id` precondition on
+/// `AgentControlOp::{Send, Deliver, ScheduledSend}` (and guarded terminal writes).
+/// Paired hosts that do not advertise this capability fail closed with `CAPABILITY_UNSUPPORTED`
+/// when a caller supplies `expected_conversation_id`.
+pub const AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY: &str = "agentControlConversationGuardV1";
+
+/// Structured error code returned when `expected_conversation_id` does not match the session's
+/// currently active `provider_session_id`. Includes `{ expected, actual }` details; 0 bytes written.
+pub const CONVERSATION_MISMATCH_CODE: &str = "CONVERSATION_MISMATCH";
+
+/// Structured error code returned when `expected_conversation_id` is supplied but the session's
+/// active `provider_session_id` is not yet known. Includes `{ expected, actual: null }`; 0 bytes written.
+pub const CONVERSATION_IDENTITY_UNKNOWN_CODE: &str = "CONVERSATION_IDENTITY_UNKNOWN";
+
+/// Structured error code returned when a paired host does not advertise
+/// [`AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY`] and a caller supplies `expected_conversation_id`.
+pub const CAPABILITY_UNSUPPORTED_CODE: &str = "CAPABILITY_UNSUPPORTED";
+
+/// Maximum byte length accepted for `expected_conversation_id` preconditions.
+pub const MAX_EXPECTED_CONVERSATION_ID_LEN: usize = 512;
+
+/// Validates an `expected_conversation_id` precondition string.
+/// Rejects empty/whitespace-only values, ASCII control characters (including NUL/CR/LF),
+/// and values longer than [`MAX_EXPECTED_CONVERSATION_ID_LEN`] bytes.
+pub fn validate_expected_conversation_id(raw: &str) -> Result<&str, &'static str> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("expected_conversation_id must not contain control characters");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("expected_conversation_id must not be empty");
+    }
+    if trimmed.len() > MAX_EXPECTED_CONVERSATION_ID_LEN {
+        return Err("expected_conversation_id exceeds maximum length");
+    }
+    Ok(trimmed)
+}
+
 /// A spawned pane may be at most this many levels below a pane nobody spawned.
 pub const SPAWN_MAX_DEPTH: u32 = 2;
 
@@ -106,6 +144,8 @@ pub enum AgentControlOp {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_conversation_id: Option<String>,
     },
     Answer {
         session_id: String,
@@ -130,6 +170,8 @@ pub enum AgentControlOp {
         request_id: String,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         observe_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_conversation_id: Option<String>,
     },
     /// Block until the observer publishes a matching reading, or the log reports a gap.
     ///
@@ -205,6 +247,26 @@ fn is_zero_u64(value: &u64) -> bool {
 }
 
 impl AgentControlOp {
+    /// Returns the optional `expected_conversation_id` precondition carried by `Send`, `Deliver`,
+    /// or `ScheduledSend` operations.
+    pub fn expected_conversation_id(&self) -> Option<&str> {
+        match self {
+            Self::Send {
+                expected_conversation_id,
+                ..
+            }
+            | Self::Deliver {
+                expected_conversation_id,
+                ..
+            }
+            | Self::ScheduledSend(ScheduledSendPayload {
+                expected_conversation_id,
+                ..
+            }) => expected_conversation_id.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Send, Answer and Stop type into the pane. They are never retried with a new request id.
     pub fn is_input_mutation(&self) -> bool {
         match self {
@@ -449,6 +511,8 @@ pub struct ScheduledSendPayload {
     pub session_id: String,
     pub text: String,
     pub mode: SendMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_conversation_id: Option<String>,
 }
 
 /// Drops a draft held because its send ended with an unknown outcome. Types nothing.
@@ -547,6 +611,9 @@ impl TeamMachineOp {
 /// requires `agentControlRemoteV1`, and the observer stream (`wait`, `events`) requires the
 /// epoch cursor wherever it runs.
 pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'static str {
+    if op.expected_conversation_id().is_some() {
+        return AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY;
+    }
     if let Some(team) = op.team_machine_op() {
         return team.capability();
     }
@@ -736,6 +803,7 @@ mod tests {
             session_id: "s-1".into(),
             text: "go on".into(),
             mode: SendMode::AtMs(1_700_000_000_000),
+            expected_conversation_id: None,
         };
         let json = serde_json::to_value(&send).unwrap();
         assert_eq!(
@@ -801,5 +869,104 @@ mod tests {
                 "{op:?}"
             );
         }
+    }
+
+    #[test]
+    fn conversation_guard_serde_round_trip_and_backward_compat() {
+        // Legacy Send/Deliver/ScheduledSend JSON without expectedConversationId deserializes cleanly.
+        let legacy_send: AgentControlOp = serde_json::from_value(serde_json::json!({
+            "op": "send",
+            "sessionId": "s-1",
+            "text": "hello"
+        }))
+        .unwrap();
+        assert_eq!(legacy_send.expected_conversation_id(), None);
+        assert!(serde_json::to_value(&legacy_send)
+            .unwrap()
+            .get("expectedConversationId")
+            .is_none());
+
+        let legacy_deliver: AgentControlOp = serde_json::from_value(serde_json::json!({
+            "op": "deliver",
+            "sessionId": "s-1",
+            "text": "hello",
+            "requestId": "req-1"
+        }))
+        .unwrap();
+        assert_eq!(legacy_deliver.expected_conversation_id(), None);
+
+        let legacy_sched: AgentControlOp = serde_json::from_value(serde_json::json!({
+            "op": "scheduledSend",
+            "requestId": "req-2",
+            "sessionId": "s-1",
+            "text": "hello",
+            "mode": "afterTurn"
+        }))
+        .unwrap();
+        assert_eq!(legacy_sched.expected_conversation_id(), None);
+
+        // Guarded variants serialize with camelCase expectedConversationId and require guard capability.
+        let guarded_send = AgentControlOp::Send {
+            session_id: "s-1".into(),
+            text: "hi".into(),
+            request_id: Some("r-1".into()),
+            expected_conversation_id: Some("conv-A".into()),
+        };
+        let wire = serde_json::to_value(&guarded_send).unwrap();
+        assert_eq!(wire["expectedConversationId"], "conv-A");
+        assert_eq!(
+            serde_json::from_value::<AgentControlOp>(wire).unwrap(),
+            guarded_send
+        );
+        assert_eq!(
+            required_capability(&guarded_send, None),
+            AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY
+        );
+        assert_eq!(
+            required_capability(&legacy_send, None),
+            AGENT_CONTROL_CAPABILITY
+        );
+
+        let guarded_deliver = AgentControlOp::Deliver {
+            session_id: "s-1".into(),
+            text: "hi".into(),
+            request_id: "r-2".into(),
+            observe_ms: 0,
+            expected_conversation_id: Some("conv-A".into()),
+        };
+        assert_eq!(
+            required_capability(&guarded_deliver, Some("host-1")),
+            AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY
+        );
+
+        let guarded_sched = AgentControlOp::ScheduledSend(ScheduledSendPayload {
+            request_id: "r-3".into(),
+            session_id: "s-1".into(),
+            text: "hi".into(),
+            mode: SendMode::AfterTurn,
+            expected_conversation_id: Some("conv-A".into()),
+        });
+        let sched_wire = serde_json::to_value(&guarded_sched).unwrap();
+        assert_eq!(sched_wire["expectedConversationId"], "conv-A");
+        assert_eq!(
+            required_capability(&guarded_sched, Some("host-1")),
+            AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY
+        );
+    }
+
+    #[test]
+    fn conversation_guard_validates_malformed_inputs() {
+        assert_eq!(validate_expected_conversation_id("conv-A"), Ok("conv-A"));
+        assert_eq!(
+            validate_expected_conversation_id("  conv-A  "),
+            Ok("conv-A")
+        );
+        assert!(validate_expected_conversation_id("").is_err());
+        assert!(validate_expected_conversation_id("   ").is_err());
+        assert!(validate_expected_conversation_id("conv\x00A").is_err());
+        assert!(validate_expected_conversation_id("conv\nA").is_err());
+        assert!(validate_expected_conversation_id("conv\rA").is_err());
+        assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN + 1)).is_err());
+        assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN)).is_ok());
     }
 }
