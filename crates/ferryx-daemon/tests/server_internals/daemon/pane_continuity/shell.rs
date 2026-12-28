@@ -440,3 +440,19 @@ async fn a_pane_lost_in_two_crashes_fails_while_others_recover() {
     assert_eq!(daemon.current("good").state, PaneState::Running);
     daemon.close_all().await;
 }
+
+#[tokio::test]
+async fn only_panes_held_for_restore_can_be_selected_without_a_process() {
+    let daemon = Daemon::new();
+    daemon.seed(failed("held", daemon.repo.path())).await;
+    for (id, state) in [("closed", PaneState::Closed), ("exited", PaneState::Exited)] {
+        let mut record = shell(id, daemon.repo.path());
+        record.state = state;
+        daemon.seed(record).await;
+    }
+
+    assert_eq!(daemon.service.held_pane_workspace("held").as_deref(), Some("ws"));
+    for id in ["closed", "exited", "unknown"] {
+        assert_eq!(daemon.service.held_pane_workspace(id), None, "{id}");
+    }
+}

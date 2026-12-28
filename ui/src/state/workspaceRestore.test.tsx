@@ -1726,6 +1726,8 @@ describe("startup replacement lookups", () => {
 
   it("shares one deadline across every workspace when the daemon does not answer", async () => {
     vi.useFakeTimers();
+    // Earlier blocks leave their recovery probes in this mock's call history.
+    tauriMocks.describeTerminal.mockReset();
     tauriMocks.describeTerminal.mockImplementation(() => new Promise(() => {}));
     const first = persistedSingleTerminal("ws-a", "saved-a");
     const second = persistedSingleTerminal("ws-b", "saved-b");
@@ -1738,7 +1740,7 @@ describe("startup replacement lookups", () => {
     await vi.advanceTimersByTimeAsync(REPLACEMENT_LOOKUP_DEADLINE_MS);
 
     expect(preloaded).toBe(true);
-    expect(tauriMocks.describeTerminal).toHaveBeenCalledTimes(2);
+    expect(tauriMocks.describeTerminal.mock.calls.map(([id]) => id).sort()).toEqual(["saved-a", "saved-b"]);
     await preload;
   });
 });

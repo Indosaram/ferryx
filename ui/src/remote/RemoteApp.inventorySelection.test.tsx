@@ -1010,6 +1010,25 @@ describe("RemoteApp machine inventory selection", () => {
     expect(harness.sessionCreatePosts()).toEqual([]);
   });
 
+  it("opens a failed pane picked over the relay with its notice and Retry", async () => {
+    hostAnswers.set("/api/v1/capabilities", () => respond({ daemonEpoch: EPOCH, machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"] }));
+    const harness = await mountAccountHarness([
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true, reason: "spawnFailed" } }),
+    ]);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("failed-session row not rendered");
+      return found;
+    });
+    act(() => { fireEvent.click(row); });
+
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeDefined();
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
   it("rejects a row the machine payload attributes to another machine", async () => {
     const harness = await mountAccountHarness([
       session(SID_FIRST, "alpha-shell"),

@@ -4364,7 +4364,8 @@ function WorkspaceApp({
         const snapshot = isCurrentProject ? stateRef.current
           : getHmrWorkspaceState(payload.workspaceId) ?? getWorkspaceSnapshot(payload.workspaceId);
         const session = snapshot && Object.values(snapshot.sessions)
-          .find((candidate) => candidate.backendSessionId === payload.sessionId);
+          // An ended pane kept for Retry has no backend id left, only the one it last had.
+          .find((candidate) => (candidate.backendSessionId ?? candidate.lastBackendSessionId) === payload.sessionId);
         if (!snapshot || !session || !hasNavigableSession(snapshot, session.id)) return;
         if (isCurrentProject) {
           dispatchWorkspaceAction({ type: "FOCUS_EXISTING_SESSION", sessionId: session.id });

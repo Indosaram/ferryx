@@ -256,3 +256,39 @@ it.each([
 
   await screen.findByText("s-next", { selector: "[data-testid=session]" });
 });
+
+it("opens a failed pane picked on a direct connection while the desktop stays on another", async () => {
+  localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
+  vi.stubGlobal("WebSocket", EventSocket);
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const row = (sessionId: string, extra: Record<string, unknown>) => ({
+    target: { machineId: "direct-host", sessionId, daemonEpoch: "7" }, workspaceId: "ws-direct", sessionId, ...extra,
+  });
+  const picks: string[] = [];
+  vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    if (path === "/api/v1/workspace/select") { picks.push(String(init?.body)); return json({}); }
+    if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", machineId: "direct-host",
+      capabilities: ["paneContinuityV1"] });
+    if (path === "/api/v1/sessions") return json({ completeness: "complete", revision: "1", sessions: [
+      row("s-live", { running: true }),
+      row("s-failed", { running: false, continuity: { state: "failed", owned: true } }),
+    ] });
+    if (path === "/api/v1/workspace/state") return json({
+      activeContext: { workspaceId: "ws-direct", sessionId: "s-live", terminalTabs: [
+        { id: "live", sessionId: "s-live", label: "live" }, { id: "failed", sessionId: "s-failed", label: "broken" },
+      ] }, projects: [], sessions: [],
+    });
+    return json({}, 404);
+  }) as unknown as typeof fetch));
+  render(<RemoteApp />);
+  await act(async () => {});
+  act(() => { openRemoteTerminalView(); });
+  await screen.findByText("s-live", { selector: "[data-testid=session]" });
+
+  const tab = await screen.findByRole("tab", { name: /broken/ });
+  await act(async () => { tab.click(); });
+
+  expect(await screen.findByRole("button", { name: "Retry" })).toBeDefined();
+  expect(picks.some((body) => body.includes("s-failed"))).toBe(true);
+});

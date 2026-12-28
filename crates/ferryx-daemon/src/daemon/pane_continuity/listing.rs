@@ -35,6 +35,13 @@ fn continues_latest(agent: &str, args: &[String]) -> bool {
 }
 
 impl DaemonSessionService {
+    /// The workspace of a pane kept without a process: restoring, or ended and retryable.
+    pub fn held_pane_workspace(&self, session_id: &str) -> Option<String> {
+        let record = self.pane_records.get(session_id)?;
+        matches!(record.state, PaneState::Restoring | PaneState::NotRunning)
+            .then_some(record.workspace_id)
+    }
+
     /// The id that replaced a lost session. `None` while `session_id` itself has a PTY.
     pub fn replaced_session(&self, session_id: &str) -> Option<String> {
         if self.terminal_service.get_session(session_id).is_some() {

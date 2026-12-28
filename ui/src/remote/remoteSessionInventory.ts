@@ -36,6 +36,8 @@ export type SessionActivitySource = "context_tabs" | "agent_state";
 export type SessionInventoryCompleteness = "complete" | "partial" | "unknown";
 
 export type RemoteSessionInventoryEntry = {
+  /** Earlier ids of this pane seen across restores (`mergeSessionInventory`). */
+  readonly replacedIds?: readonly string[];
   readonly machineId: string;
   readonly workspaceId: string;
   readonly worktreeSlug: string | null;
@@ -417,7 +419,22 @@ export function mergeSessionInventory(
     const candidateFromAnswer = incomingKeys.has(key) && !existingFromAnswer;
     if (candidateFromAnswer) bySession.set(key, entry);
   }
-  const mergedEntries = [...bySession.values()];
+  // Every id a row is known to have replaced, carried across restores. A replaced row never
+  // stays beside its replacement, even when a partial answer omits it.
+  const replacedBy = (entry: RemoteSessionInventoryEntry): string[] => {
+    const from = entry.continuity?.recoveredFrom;
+    const known = previous.entries
+      .filter((before) => before.sessionId === entry.sessionId || before.sessionId === from)
+      .flatMap((before) => [...(before.replacedIds ?? []),
+        ...(before.continuity?.recoveredFrom ? [before.continuity.recoveredFrom] : [])]);
+    return [...new Set([...(from ? [from] : []), ...known])].filter((id) => id !== entry.sessionId);
+  };
+  const named = [...bySession.values()].map((entry) => {
+    const replacedIds = replacedBy(entry);
+    return replacedIds.length > 0 ? { ...entry, replacedIds } : entry;
+  });
+  const gone = new Set(named.flatMap((entry) => entry.replacedIds ?? []));
+  const mergedEntries = named.filter((entry) => !gone.has(entry.sessionId));
 
   return {
     machineId: incoming.machineId,

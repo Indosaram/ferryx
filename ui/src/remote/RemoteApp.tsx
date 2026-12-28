@@ -262,6 +262,7 @@ import {
   selectInventorySession,
   type RemoteSessionInventory,
   type RemoteSessionInventoryEntry,
+  isListedPane,
 } from "./remoteSessionInventory";
 import { findReplacementRow, isPaneEnded, paneContinuityNotice } from "../lib/paneContinuity";
 import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
@@ -2720,6 +2721,8 @@ export const RemoteHostConnection: React.FC<{
   /** A direct connection's session rows, kept apart from the account inventories. */
   const [directHostRows, setDirectHostRows] = useState<{ connection: string; inventory: RemoteSessionInventory } | null>(null);
   const directHostRowsRef = useRef(directHostRows);
+  /** A direct connection's pick of a held pane, which the desktop state never names as active. */
+  const [heldPick, setHeldPick] = useState<string | null>(null);
   const directConnectionRef = useRef<string | null>(null);
   const directReadRef = useRef(0);
   const directAppliedRef = useRef(0);
@@ -3252,6 +3255,7 @@ export const RemoteHostConnection: React.FC<{
       referenceDrafts.move(draftOf(heldSid), draftOf(replacement.sessionId));
     }
     setOptimisticSessionId((optimistic) => (optimistic === heldSid ? replacement.sessionId : optimistic));
+    setHeldPick((pick) => (pick === heldSid ? replacement.sessionId : pick));
   }, []);
 
   directConnectionRef.current = activeTunnelConnection ? null : `${transportBaseUrl}\n${token}`;
@@ -4278,9 +4282,15 @@ export const RemoteHostConnection: React.FC<{
             };
             const expectedEpoch = (option as { daemonEpoch?: string | null }).daemonEpoch ??
               sessionEpochsRef.current.get(option.sessionId) ?? null;
-            const current = selectInventorySession(parsedListing.inventory, { ...lookup, daemonEpoch: expectedEpoch });
+            // A pane the host still holds is picked without a process: its notice offers Retry.
+            const select = (daemonEpoch?: string | null) => {
+              const found = selectInventorySession(parsedListing.inventory,
+                { ...lookup, daemonEpoch, requireRunning: false });
+              return found && isListedPane(found.entry) ? found : null;
+            };
+            const current = select(expectedEpoch);
             if (!current) {
-              if (expectedEpoch && selectInventorySession(parsedListing.inventory, lookup)) {
+              if (expectedEpoch && select()) {
                 throw new SelectionFailure("EPOCH_CHANGED");
               }
               if (parsedListing.inventory.completeness !== "complete") throw new SelectionFailure("INVENTORY_INCOMPLETE");
@@ -4765,6 +4775,22 @@ export const RemoteHostConnection: React.FC<{
      A pathless slugless pick that names a session of this checkout (an inventory row of the tab
      strip or Sessions sheet) is this checkout, not the repository root. */
   const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
+    setHeldPick(null);
+    const picked = requestedOption.sessionId;
+    const held = activeTunnelConnection || createTerminal || !picked ? undefined
+      : directHostRowsRef.current?.inventory.entries.find((entry) => entry.sessionId === picked);
+    if (held && !held.running && isListedPane(held)) {
+      // Shown here whether or not a desktop window takes the selection; one that does focuses its tab.
+      setHeldPick(held.sessionId);
+      setOptimisticSessionId(null);
+      void remoteFetch(transportBaseUrl, "/api/v1/workspace/select", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaceId: held.workspaceId, sessionId: held.sessionId,
+          ...(held.worktreeSlug ? { worktreeSlug: held.worktreeSlug } : {}) }),
+      }).catch((error: unknown) => console.warn("The desktop was not asked to focus this terminal:", error));
+      return true;
+    }
     const current = model.context;
     const namesCurrentSession = Boolean(requestedOption.sessionId)
       && (current.terminalTabs ?? []).some((tab) => tab.sessionId === requestedOption.sessionId && !tab.worktreeSlug);
@@ -4793,7 +4819,7 @@ export const RemoteHostConnection: React.FC<{
     });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
-  }, [model.context, selectContextOnce, setViewMode]);
+  }, [activeTunnelConnection, model.context, selectContextOnce, setViewMode, token, transportBaseUrl]);
 
   // Account picker choices only record the target; the selection is issued here once the
   // committed token/connection for the chosen machine are visible to selectContext.
@@ -5033,7 +5059,7 @@ export const RemoteHostConnection: React.FC<{
   const activeTerminal = model.context.activeTerminal;
   const effectiveSessionId = initialAccountTarget
     ? null
-    : (optimisticSessionId ?? activeTerminal?.sessionId ?? null);
+    : (heldPick ?? optimisticSessionId ?? activeTerminal?.sessionId ?? null);
 
   /* Takeover authority belongs to the session it was granted for. If the user navigates away
      before the lazy mount dials, that authority must not survive and displace another holder

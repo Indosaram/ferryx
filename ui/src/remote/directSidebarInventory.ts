@@ -70,10 +70,11 @@ function overlayActivity(hostRows: RemoteSessionInventory, declared: RemoteSessi
   // A pane tab and its worktree option may both name one session; the later (the tab) wins.
   const unlisted = new Map(declared.entries.map((row) => [row.sessionId, row]));
   const rows = hostRows.entries.map((row) => {
-    const replaced = row.continuity?.recoveredFrom;
-    const mark = unlisted.get(row.sessionId) ?? (replaced ? unlisted.get(replaced) : undefined);
-    unlisted.delete(row.sessionId);
-    if (replaced) unlisted.delete(replaced);
+    const ids = [row.sessionId, ...(row.continuity?.recoveredFrom ? [row.continuity.recoveredFrom] : []),
+      ...(row.replacedIds ?? [])];
+    // Newest id first: a mark still under an older hop only fills in for a missing newer one.
+    const mark = ids.map((id) => unlisted.get(id)).find((candidate) => candidate !== undefined);
+    for (const id of ids) unlisted.delete(id);
     return {
       ...row,
       machineId: declared.machineId,

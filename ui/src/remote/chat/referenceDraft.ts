@@ -116,8 +116,10 @@ export class ReferenceDraftStore {
   /** The pane moved to the session that replaced its own: unsent text goes with it. */
   move(from: ReferenceTargetRef, to: ReferenceTargetRef): void {
     const { text } = this.read(from);
-    if (!text || this.read(to).text) return;
-    this.set(to, text);
+    if (!text) return;
+    // Both were typed for this pane: the older text first.
+    const newer = this.read(to).text;
+    this.set(to, newer ? `${text}\n\n${newer}` : text);
     this.set(from, "");
   }
 

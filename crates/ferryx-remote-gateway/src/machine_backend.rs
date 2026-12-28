@@ -452,6 +452,12 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn retry_pane_restore<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
 
+    /// The workspace of a pane held for restore without a process: restoring, interrupted or
+    /// failed. `None` for closed, exited and unknown panes.
+    fn held_pane_workspace(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+
     /// The id that replaced a lost session.
     fn replaced_session(&self, session_id: &str) -> Option<String>;
 
