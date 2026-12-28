@@ -80,7 +80,11 @@ impl<R: Runtime> TauriMcpBackend<R> {
 }
 
 fn ipc_to_mcp(err: IpcError) -> McpToolError {
-    McpToolError::internal(format!("{:?}", err.code), err.message)
+    let mut mcp_err = McpToolError::internal(err.code.to_string(), err.message);
+    if let Some(details) = err.details {
+        mcp_err = mcp_err.with_details(details);
+    }
+    mcp_err
 }
 
 fn parse_signal(raw: &str) -> Result<TerminalSignal, McpToolError> {
@@ -362,8 +366,17 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    let expected_conversation_id = args
+                        .get("expectedConversationId")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                     daemon
-                        .write_terminal(&session_id, data.into_bytes())
+                        .write_terminal_guarded(
+                            &session_id,
+                            data.into_bytes(),
+                            expected_conversation_id,
+                        )
                         .await
                         .map_err(ipc_to_mcp)?;
                     Ok(McpToolCallResult::ok_json(&json!({ "ok": true })))

@@ -1796,6 +1796,7 @@ mod tests {
                 text: "notes".into(),
                 request_id: "r".into(),
                 observe_ms,
+                expected_conversation_id: None,
             },
             host_id: None,
             supervisor_fence: None,
@@ -2024,6 +2025,7 @@ mod tests {
                 .send_interactive_request(DaemonRequest::Write {
                     session_id: "local-first".into(),
                     data: b"hello".to_vec(),
+                    expected_conversation_id: None,
                 })
                 .await
         });
@@ -2038,6 +2040,7 @@ mod tests {
             client.send_interactive_request(DaemonRequest::Write {
                 session_id: "local-second".into(),
                 data: b"world".to_vec(),
+                expected_conversation_id: None,
             }),
         )
         .await;
@@ -2115,6 +2118,7 @@ mod tests {
                 .send_interactive_request(DaemonRequest::Write {
                     session_id: "local-first".into(),
                     data: b"hello".to_vec(),
+                    expected_conversation_id: None,
                 })
                 .await
         });
@@ -3273,6 +3277,7 @@ mod tests {
             .send_request(DaemonRequest::Write {
                 session_id: "ambiguous-session".into(),
                 data: b"echo once\n".to_vec(),
+                expected_conversation_id: None,
             })
             .await;
         let resent = server_task.await.unwrap();

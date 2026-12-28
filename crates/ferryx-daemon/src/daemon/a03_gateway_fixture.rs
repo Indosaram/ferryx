@@ -140,6 +140,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_ACK_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
     #[cfg(feature = "hub")]
     {
@@ -337,6 +338,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_ACK_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_FENCE_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);

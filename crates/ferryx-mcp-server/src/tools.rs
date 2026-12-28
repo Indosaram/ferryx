@@ -10,6 +10,7 @@ pub struct McpToolError {
     pub rpc_code: i64,
     pub error_code: String,
     pub message: String,
+    pub details: Option<Value>,
 }
 
 impl McpToolError {
@@ -18,6 +19,7 @@ impl McpToolError {
             rpc_code: INVALID_PARAMS,
             error_code: error_code.into(),
             message: message.into(),
+            details: None,
         }
     }
 
@@ -26,6 +28,7 @@ impl McpToolError {
             rpc_code: METHOD_NOT_FOUND,
             error_code: "UNKNOWN_TOOL".to_string(),
             message: format!("unknown MCP tool `{name}`"),
+            details: None,
         }
     }
 
@@ -34,7 +37,13 @@ impl McpToolError {
             rpc_code: INTERNAL_ERROR,
             error_code: error_code.into(),
             message: message.into(),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 }
 
@@ -180,7 +189,11 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "sessionId": { "type": "string" },
-                    "data": { "type": "string" }
+                    "data": { "type": "string" },
+                    "expectedConversationId": {
+                        "type": "string",
+                        "description": "Optional active conversation/provider session ID precondition. Refuses the write with 0 bytes written if the active conversation differs or is unknown."
+                    }
                 },
                 "required": ["sessionId", "data"]
             }),
@@ -413,7 +426,26 @@ pub fn dispatch_tool_call<'a>(
                         )
                     })
             })
-            .map(|_| ()),
+            .and_then(|_| {
+                if let Some(raw) = args.get("expectedConversationId").filter(|v| !v.is_null()) {
+                    let s = raw.as_str().ok_or_else(|| {
+                        McpToolError::invalid_params(
+                            "INVALID_PARAMS",
+                            "optional argument `expectedConversationId` must be a string",
+                        )
+                    })?;
+                    if s.bytes().any(|b| b < 0x20 || b == 0x7f)
+                        || s.trim().is_empty()
+                        || s.trim().len() > 512
+                    {
+                        return Err(McpToolError::invalid_params(
+                            "INVALID_PARAMS",
+                            "optional argument `expectedConversationId` must be a non-empty string without control characters (max 512 bytes)",
+                        ));
+                    }
+                }
+                Ok(())
+            }),
         "ferryx_terminal_read_snapshot" | "ferryx_terminal_close" => {
             require_non_empty_str(&args, "sessionId").map(|_| ())
         }
@@ -538,5 +570,142 @@ mod tests {
         }
         let code = error_code("ferryx_browser_act", call(json!(1))).await;
         assert_eq!(code, "BACKEND_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn conversation_guard_terminal_write_schema_validation_and_guarded_dispatch() {
+        use std::sync::{Arc, Mutex};
+
+        let s = schema("ferryx_terminal_write");
+        assert_eq!(s["required"], json!(["sessionId", "data"]));
+        assert_eq!(
+            s["properties"]["expectedConversationId"]["type"],
+            json!("string")
+        );
+
+        // Malformed expectedConversationId is rejected before reaching the backend.
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!("conv\nA"),
+            json!("conv\x00A"),
+            json!(123),
+            json!("x".repeat(513)),
+        ] {
+            let err = dispatch_tool_call(
+                &UnavailableMcpBackend,
+                "ferryx_terminal_write",
+                json!({
+                    "sessionId": "s-1",
+                    "data": "hi\n",
+                    "expectedConversationId": bad
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code, "INVALID_PARAMS");
+        }
+
+        // Mock guarded backend simulating active conversation rotation conv-A -> conv-B.
+        struct GuardedMock {
+            active: Arc<Mutex<Option<String>>>,
+            written: Arc<Mutex<Vec<String>>>,
+        }
+        impl McpBackend for GuardedMock {
+            fn execute_tool<'a>(&'a self, _name: &'a str, args: Value) -> McpToolFuture<'a> {
+                let active = Arc::clone(&self.active);
+                let written = Arc::clone(&self.written);
+                Box::pin(async move {
+                    let expected = args
+                        .get("expectedConversationId")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string());
+                    if let Some(expected) = expected {
+                        let current = active.lock().unwrap().clone();
+                        match current {
+                            None => {
+                                return Err(McpToolError::internal(
+                                    "CONVERSATION_IDENTITY_UNKNOWN",
+                                    "active conversation unknown",
+                                )
+                                .with_details(json!({ "expected": expected, "actual": Value::Null })));
+                            }
+                            Some(actual) if actual != expected => {
+                                return Err(McpToolError::internal(
+                                    "CONVERSATION_MISMATCH",
+                                    format!("expected {expected}, actual {actual}"),
+                                )
+                                .with_details(json!({ "expected": expected, "actual": actual })));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    let data = args["data"].as_str().unwrap().to_string();
+                    written.lock().unwrap().push(data);
+                    Ok(McpToolCallResult::ok_json(&json!({ "ok": true })))
+                })
+            }
+        }
+
+        let mock = GuardedMock {
+            active: Arc::new(Mutex::new(Some("conv-A".into()))),
+            written: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        // Matching expectedConversationId succeeds and writes bytes.
+        let ok = dispatch_tool_call(
+            &mock,
+            "ferryx_terminal_write",
+            json!({
+                "sessionId": "s-1",
+                "data": "hello\n",
+                "expectedConversationId": "conv-A"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!ok.is_error);
+        assert_eq!(*mock.written.lock().unwrap(), vec!["hello\n".to_string()]);
+
+        // Rotate conv-A -> conv-B; sending with expectedConversationId="conv-A" writes 0 bytes.
+        *mock.active.lock().unwrap() = Some("conv-B".into());
+        let err = dispatch_tool_call(
+            &mock,
+            "ferryx_terminal_write",
+            json!({
+                "sessionId": "s-1",
+                "data": "must-not-write\n",
+                "expectedConversationId": "conv-A"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code, "CONVERSATION_MISMATCH");
+        assert_eq!(
+            err.details,
+            Some(json!({ "expected": "conv-A", "actual": "conv-B" }))
+        );
+        assert_eq!(
+            *mock.written.lock().unwrap(),
+            vec!["hello\n".to_string()],
+            "0 bytes written on mismatch"
+        );
+
+        // Omitting expectedConversationId still succeeds (backward compatibility).
+        let unguarded = dispatch_tool_call(
+            &mock,
+            "ferryx_terminal_write",
+            json!({
+                "sessionId": "s-1",
+                "data": "unguarded\n"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!unguarded.is_error);
+        assert_eq!(
+            *mock.written.lock().unwrap(),
+            vec!["hello\n".to_string(), "unguarded\n".to_string()]
+        );
     }
 }

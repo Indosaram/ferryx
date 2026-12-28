@@ -17,14 +17,17 @@ use serde_json::Value;
 pub use observer_timing::ObserverTiming;
 
 pub use ferryx_agent_control_proto::{
-    capability_advertised, required_capability, spawn_child_depth, AgentControlOp,
-    AgentControlState, AgentStateSource, AgentTier, AskHold, AskPayload, AskSecretRequest,
-    ClearUnknownDraftPayload, HostResourcesPayload, InboxAnswerPayload, InboxCancelPayload,
-    Lineage, ScheduledSendPayload, SendMode, TeamMachineOp, TriagePayload, TriageState,
-    AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY,
-    AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY,
-    AGENT_CONTROL_REMOTE_CAPABILITY, AGENT_CONTROL_SPAWN_CAPABILITY, AGENT_NOT_INSTALLED_CODE,
-    SPAWN_LIMIT_CODE, SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH,
+    capability_advertised, required_capability, spawn_child_depth,
+    validate_expected_conversation_id, AgentControlOp, AgentControlState, AgentStateSource,
+    AgentTier, AskHold, AskPayload, AskSecretRequest, ClearUnknownDraftPayload,
+    HostResourcesPayload, InboxAnswerPayload, InboxCancelPayload, Lineage, ScheduledSendPayload,
+    SendMode, TeamMachineOp, TriagePayload, TriageState, AGENT_CONTROL_ACK_CAPABILITY,
+    AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY,
+    AGENT_CONTROL_EPISODE_ACK_CAPABILITY, AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY,
+    AGENT_CONTROL_RECEIPTS_CAPABILITY, AGENT_CONTROL_REMOTE_CAPABILITY,
+    AGENT_CONTROL_SPAWN_CAPABILITY, AGENT_NOT_INSTALLED_CODE, CAPABILITY_UNSUPPORTED_CODE,
+    CONVERSATION_IDENTITY_UNKNOWN_CODE, CONVERSATION_MISMATCH_CODE, SPAWN_LIMIT_CODE,
+    SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH,
 };
 
 pub mod delivery;
@@ -233,6 +236,7 @@ pub fn parse_agents_cli(args: &[String]) -> Result<ParsedAgents, UsageError> {
                 session_id,
                 text,
                 request_id: request_id.clone(),
+                expected_conversation_id: None,
             }
         }
         "answer" => {
@@ -658,6 +662,7 @@ mod tests {
                 session_id: "s-1".into(),
                 text: "hi".into(),
                 request_id: Some("r".into()),
+                expected_conversation_id: None,
             },
             host_id: None,
             supervisor_fence: None,
@@ -672,7 +677,7 @@ mod tests {
         let back: ferryx_daemon_client::daemon::protocol::DaemonRequest =
             serde_json::from_str(&json).unwrap();
         assert!(
-            matches!(back, ferryx_daemon_client::daemon::protocol::DaemonRequest::AgentControl { request, host_id: None, .. } if request == AgentControlOp::Send { session_id: "s-1".into(), text: "hi".into(), request_id: Some("r".into()) })
+            matches!(back, ferryx_daemon_client::daemon::protocol::DaemonRequest::AgentControl { request, host_id: None, .. } if request == AgentControlOp::Send { session_id: "s-1".into(), text: "hi".into(), request_id: Some("r".into()), expected_conversation_id: None })
         );
         let remote: ferryx_daemon_client::daemon::protocol::DaemonRequest = serde_json::from_str(
             r#"{"type":"agentControl","request":{"op":"list"},"hostId":"host-a"}"#,
@@ -774,7 +779,8 @@ mod tests {
             AgentControlOp::Send {
                 session_id: "s-1".into(),
                 text: "echo hi".into(),
-                request_id: Some("r1".into())
+                request_id: Some("r1".into()),
+                expected_conversation_id: None,
             }
         );
         assert_eq!(

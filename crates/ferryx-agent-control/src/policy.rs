@@ -291,6 +291,15 @@ pub fn refusal(code: ScopeErrorCode, message: impl Into<String>) -> ScopeError {
 /// the provider's declared capabilities (`agent_detect::adapter`), not from the fact that agent
 /// control can type into the pane: control of a pane is not control of a conversation.
 ///
+/// Conversation-identity precondition invariant: callers that supply `expected_conversation_id`
+/// on `AgentControlOp::{Send, Deliver, ScheduledSend}` or MCP `ferryx_terminal_write` are guarded
+/// against silent conversation/session rotation on the same PTY pane. The daemon checks the
+/// latest observed `provider_session_id` before typing a single byte and fails closed with
+/// `CONVERSATION_MISMATCH` (`{ expected, actual }`) or `CONVERSATION_IDENTITY_UNKNOWN` (and
+/// remote paired hosts without `AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY` fail closed with
+/// `CAPABILITY_UNSUPPORTED`), while callers omitting `expected_conversation_id` preserve existing
+/// behavior.
+///
 /// Refusals are typed and non-retryable: a provider that did not declare rollback will not
 /// declare it on the next attempt. An unknown provider is refused as well - a missing manifest is
 /// not evidence that a conversation can be rewound.
@@ -592,6 +601,7 @@ mod tests {
             session_id: "s".into(),
             text: "run   the\ntests\n".into(),
             request_id: None,
+            expected_conversation_id: None,
         };
         let record = AuditRecord::for_op("hub", &send, "OK");
         assert_eq!(record.text.as_deref(), Some("run the tests"));
@@ -602,6 +612,7 @@ mod tests {
             session_id: "s".into(),
             text: "x".repeat(400),
             request_id: None,
+            expected_conversation_id: None,
         };
         let excerpt = audit_text(&long).unwrap();
         assert_eq!(excerpt.chars().count(), AUDIT_TEXT_MAX_CHARS);

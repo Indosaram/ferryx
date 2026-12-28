@@ -665,11 +665,61 @@ pub trait MachineEventSink: Send + Sync {
     ) -> u64;
 }
 
+/// Structured failure from evaluating an `expected_conversation_id` precondition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationGuardError {
+    /// The supplied `expected_conversation_id` was malformed (empty, control chars, or too long).
+    Invalid(&'static str),
+    /// The session's active `provider_session_id` is not currently known.
+    IdentityUnknown { expected: String },
+    /// The session's active `provider_session_id` differs from the caller's precondition.
+    Mismatch { expected: String, actual: String },
+}
+
+impl ConversationGuardError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Invalid(_) => "INVALID_REQUEST",
+            Self::IdentityUnknown { .. } => super::CONVERSATION_IDENTITY_UNKNOWN_CODE,
+            Self::Mismatch { .. } => super::CONVERSATION_MISMATCH_CODE,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Invalid(reason) => (*reason).to_string(),
+            Self::IdentityUnknown { expected } => format!(
+                "active conversation identity is unknown; refused delivery expecting `{expected}`"
+            ),
+            Self::Mismatch { expected, actual } => format!(
+                "active conversation `{actual}` does not match expected `{expected}`"
+            ),
+        }
+    }
+
+    pub fn details_json(&self) -> serde_json::Value {
+        match self {
+            Self::Invalid(_) => serde_json::Value::Null,
+            Self::IdentityUnknown { expected } => serde_json::json!({
+                "expected": expected,
+                "actual": serde_json::Value::Null,
+            }),
+            Self::Mismatch { expected, actual } => serde_json::json!({
+                "expected": expected,
+                "actual": actual,
+            }),
+        }
+    }
+}
+
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
 /// machine stream is attached.
 pub struct AgentEventBus {
     /// Ephemeral, verified observer liveness; never restored from durable state.
     leases: Mutex<HashMap<String, i64>>,
+    /// Latest observed `provider_session_id` per PTY session, populated from agent hooks and
+    /// session discovery probes. Used to enforce `expected_conversation_id` preconditions.
+    provider_sessions: Mutex<HashMap<String, String>>,
     log: Mutex<Log>,
     stamp_sink: Mutex<Option<StampSink>>,
     /// The durable journal's receiver of logged observations. Installed by the same writer that
@@ -915,6 +965,55 @@ impl AgentEventBus {
             instance: OnceLock::new(),
             now_ms,
             leases: Mutex::new(HashMap::new()),
+            provider_sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Records (or clears, when `None` or empty) the latest observed `provider_session_id` for a
+    /// PTY session. Populated from agent hooks and session discovery probes.
+    pub fn set_provider_session_id(&self, session_id: &str, provider_session_id: Option<&str>) {
+        let mut sessions = self.provider_sessions.lock();
+        match provider_session_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                sessions.insert(session_id.to_string(), id.to_string());
+            }
+            None => {
+                sessions.remove(session_id);
+            }
+        }
+    }
+
+    /// Returns the latest observed `provider_session_id` for `session_id`, if known.
+    pub fn provider_session_id(&self, session_id: &str) -> Option<String> {
+        self.provider_sessions.lock().get(session_id).cloned()
+    }
+
+    /// Enforces an `expected_conversation_id` precondition for `session_id`.
+    /// Uses the bus's latest observed `provider_session_id`, falling back to `fallback_actual`
+    /// (e.g., from `SessionService`) if the bus has not yet observed one.
+    pub fn check_expected_conversation_id(
+        &self,
+        session_id: &str,
+        expected: &str,
+        fallback_actual: Option<&str>,
+    ) -> Result<(), ConversationGuardError> {
+        let expected = super::validate_expected_conversation_id(expected)
+            .map_err(ConversationGuardError::Invalid)?;
+        let actual = self.provider_session_id(session_id).or_else(|| {
+            fallback_actual
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(ToString::to_string)
+        });
+        match actual {
+            None => Err(ConversationGuardError::IdentityUnknown {
+                expected: expected.to_string(),
+            }),
+            Some(actual) if actual != expected => Err(ConversationGuardError::Mismatch {
+                expected: expected.to_string(),
+                actual,
+            }),
+            Some(_) => Ok(()),
         }
     }
 
@@ -1217,6 +1316,7 @@ impl AgentEventBus {
         log.last_turn_duration_ms.remove(session_id);
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
+        self.provider_sessions.lock().remove(session_id);
         self.lines.lock().newest.remove(session_id);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
         let sink = self.removal_sink.lock().clone();
@@ -3841,5 +3941,66 @@ mod tests {
 
         assert!(bus.remove_session("s"));
         assert_eq!(bus.turn_duration_ms("s"), None);
+    }
+
+    #[test]
+    fn conversation_guard_bus_tracks_provider_session_id_and_enforces_precondition() {
+        let bus = AgentEventBus::new(16);
+
+        // Unknown identity fails closed with CONVERSATION_IDENTITY_UNKNOWN.
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", None),
+            Err(ConversationGuardError::IdentityUnknown {
+                expected: "conv-A".into()
+            })
+        );
+
+        // Fallback works when bus has not yet recorded an id.
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", Some("conv-A")),
+            Ok(())
+        );
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", Some("conv-B")),
+            Err(ConversationGuardError::Mismatch {
+                expected: "conv-A".into(),
+                actual: "conv-B".into(),
+            })
+        );
+
+        // Bus value takes precedence and tracks rotation conv-A -> conv-B.
+        bus.set_provider_session_id("s1", Some("conv-A"));
+        assert_eq!(bus.provider_session_id("s1").as_deref(), Some("conv-A"));
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", None),
+            Ok(())
+        );
+
+        bus.set_provider_session_id("s1", Some("conv-B"));
+        let err = bus
+            .check_expected_conversation_id("s1", "conv-A", Some("conv-A"))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ConversationGuardError::Mismatch {
+                expected: "conv-A".into(),
+                actual: "conv-B".into(),
+            }
+        );
+        assert_eq!(err.code(), crate::CONVERSATION_MISMATCH_CODE);
+        assert_eq!(
+            err.details_json(),
+            serde_json::json!({ "expected": "conv-A", "actual": "conv-B" })
+        );
+
+        // Malformed expected id fails with INVALID_REQUEST.
+        assert!(matches!(
+            bus.check_expected_conversation_id("s1", "  ", None),
+            Err(ConversationGuardError::Invalid(_))
+        ));
+
+        // Removing the session clears its provider_session_id.
+        bus.remove_session("s1");
+        assert_eq!(bus.provider_session_id("s1"), None);
     }
 }
