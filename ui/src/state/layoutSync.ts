@@ -1188,6 +1188,8 @@ export type LayoutSyncLoopOptions = {
   isPaired: boolean;
   /** The sessions the document's owner lists; `null` or a rejection when it cannot say. */
   ownerSessions?: () => Promise<OwnerSessionList | null>;
+  /** Whether a session's end is on record; proof that it is gone, whatever the owner's list says. */
+  hasEnded?: (backendSessionId: string) => boolean;
   /** Whether the owner takes its first document from a paired client; `null` while not known yet. */
   canSeed?: () => boolean | null;
   /**
@@ -1702,6 +1704,7 @@ export function createLayoutSyncLoop({
   transport,
   isPaired,
   ownerSessions,
+  hasEnded = () => false,
   canSeed,
   readLocal,
   applyRemote,
@@ -1809,8 +1812,9 @@ export function createLayoutSyncLoop({
     if (before === null) return null;
     let ask = false;
     const doubtful = (key: string) => check || doubted.has(key);
-    const presume = (key: string): Existence => {
+    const presume = (key: string, session: string): Existence => {
       if (!doubtful(key)) return "live";
+      if (hasEnded(session)) return "gone";
       // Without a list the owner itself drops what it closed.
       if (!ownerSessions) return "live";
       ask = true;
@@ -1836,6 +1840,7 @@ export function createLayoutSyncLoop({
     const asked = new Set([...listedFor.values()].map((leaf) => currentId(leaf.backendSessionId)));
     const confirm = (key: string, session: string): Existence => {
       if (!doubtful(key) || live.has(session)) return "live";
+      if (hasEnded(session)) return "gone";
       // A pane opened since is new; one that only got its id since is asked about again.
       if (!asked.has(session)) return listedFor.has(key) ? "unknown" : "live";
       return owner?.complete ? "gone" : "unknown";

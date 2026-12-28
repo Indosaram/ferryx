@@ -16,6 +16,7 @@ const syncMocks = vi.hoisted(() => ({
   start: vi.fn(() => Promise.resolve()),
   stop: vi.fn(),
   lastApplyRemote: null as null | ((doc: SharedLayout) => void),
+  resumed: [] as boolean[],
 }));
 
 vi.mock("../lib/tauri", async (importOriginal) => ({
@@ -39,6 +40,7 @@ vi.mock("./layoutSync", async (importOriginal) => {
         return actual.createLayoutSyncLoop(options);
       }
       syncMocks.lastApplyRemote = options.applyRemote;
+      syncMocks.resumed.push(options.resume !== undefined);
       return {
         start: syncMocks.start,
         stop: syncMocks.stop,
@@ -1368,6 +1370,79 @@ describe("useLayoutSync switching worktrees", () => {
       return state;
     }));
     expect(states[0].layout.tabs.map((tab) => tab.id).sort()).toEqual(["near", "opened"]);
+    unmount();
+  });
+});
+
+describe("useLayoutSync forgetting what is over", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    syncMocks.stubLoop = false;
+    mocks.listTerminalSessions.mockReset();
+    mocks.layoutGet.mockReset();
+    mocks.layoutPut.mockReset();
+  });
+
+  it("starts a project fresh that was removed and added again", () => {
+    syncMocks.stubLoop = true;
+    syncMocks.resumed.length = 0;
+    const one: RegisteredProject = { workspaceId: "one", repoRoot: REPO_ROOT };
+    const two: RegisteredProject = { workspaceId: "two", repoRoot: "/Users/alice/other" };
+    const state = stateWith([], null);
+    const both = [one, two];
+    const view = renderHook(
+      (shown: { project: RegisteredProject; projects: RegisteredProject[] }) =>
+        useLayoutSync({ ...shown, state, dispatch: () => {}, enabled: true }),
+      { initialProps: { project: one, projects: both } },
+    );
+    view.rerender({ project: two, projects: both });
+    view.rerender({ project: one, projects: both });
+    // Removed while shown.
+    view.rerender({ project: two, projects: [two] });
+    view.rerender({ project: one, projects: both });
+    expect(syncMocks.resumed).toEqual([false, false, true, true, false]);
+    view.unmount();
+  });
+
+  it("drops an SSH pane once its end is on record and asks no more about it", async () => {
+    vi.useFakeTimers();
+    parkedRead(doc(1, [terminalTab("near", "near")]));
+    mocks.listTerminalSessions.mockResolvedValue([]);
+    const shell: TerminalSession = {
+      id: "shell", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: null, lastBackendSessionId: "ended", lifecycle: "exited",
+    };
+    const { handle, unmount } = renderSync({
+      project: { ...localProject(), target: { kind: "ssh", hostId: "host-1" } },
+      state: {
+        ...stateWith([featureWorktree], featureWorktree.path),
+        sessions: { shell },
+        layout: createLayoutState([{ id: "dead", label: "dead", sessionId: "shell" }], "dead"),
+      },
+    });
+    const wait = () => act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    const tabs = () => {
+      const seen: string[][] = [];
+      act(() => handle.setState((state) => {
+        seen.push(state.layout.tabs.map((tab) => tab.id).sort());
+        return state;
+      }));
+      return seen[0];
+    };
+    await wait();
+    // The list of an SSH project proves no absence.
+    expect(tabs()).toEqual(["dead", "near"]);
+    expect(mocks.listTerminalSessions).toHaveBeenCalled();
+
+    act(() => handle.setState((state) => ({
+      ...state,
+      sessions: { ...state.sessions, shell: { ...shell, continuity: { state: "none", owned: true, reason: "endedByOwner" } } },
+    })));
+    await wait();
+    expect(tabs()).toEqual(["near"]);
+    mocks.listTerminalSessions.mockClear();
+    await wait();
+    expect(mocks.listTerminalSessions).not.toHaveBeenCalled();
+    expect(mocks.layoutPut).not.toHaveBeenCalled();
     unmount();
   });
 });

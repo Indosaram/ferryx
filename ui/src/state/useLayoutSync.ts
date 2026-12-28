@@ -6,7 +6,7 @@ import {
 } from "../lib/pairedDaemonProject";
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
-import { isPaneEnded, paneContinuitySupport } from "../lib/paneContinuity";
+import { isPaneEnded, OWNER_ENDED_REASON, paneContinuitySupport } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
@@ -168,6 +168,8 @@ const LOCAL_PANE_FOLLOW_TIMEOUT_MS = 5_000;
 
 export type UseLayoutSyncOptions = {
   project: RegisteredProject;
+  /** Every registered project; what is remembered about one that left the list is dropped. */
+  projects?: readonly RegisteredProject[];
   state: WorkspaceState;
   /**
    * The live state, for a caller whose `state` is a structure snapshot with stale activity
@@ -205,6 +207,7 @@ function recordPublishedIds(sessions: WorkspaceState["sessions"], target: Map<st
  */
 export function useLayoutSync({
   project,
+  projects,
   state,
   getState,
   dispatch,
@@ -233,7 +236,7 @@ export function useLayoutSync({
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
   const prevIdsRef = useRef<Map<string, string>>(new Map());
   // What each document's last loop knew, so switching away and back loses no edit it had not sent.
-  const memoriesRef = useRef<Map<string, LayoutSyncMemory>>(new Map());
+  const memoriesRef = useRef<Map<string, { workspaceId: string; memory: LayoutSyncMemory }>>(new Map());
   const loopRef = useRef<ReturnType<typeof createLayoutSyncLoop> | null>(null);
 
   const paired = project.target?.kind === "pairedDaemon" ? project : null;
@@ -604,10 +607,14 @@ export function useLayoutSync({
 
     const documentKey = JSON.stringify([workspaceId, hostId, remoteWorkspaceId, wireKey]);
     const loop = createLayoutSyncLoop({
-      resume: memoriesRef.current.get(documentKey),
+      resume: memoriesRef.current.get(documentKey)?.memory,
       transport,
       isPaired,
       ownerSessions,
+      // An SSH target records the end of its pane, which no list of the local daemon shows.
+      hasEnded: (backendSessionId) => !isPaired && Object.values(stateRef.current.sessions).some((session) =>
+        session.lifecycle === "exited" && session.continuity?.reason === OWNER_ENDED_REASON
+        && localPaneSessionId(session) === backendSessionId),
       ...(isPaired ? { canSeed } : {}),
       readLocal: () => (stillCurrent() ? localTabs() : null),
       applyRemote,
@@ -628,9 +635,17 @@ export function useLayoutSync({
       prevLayoutRef.current = null;
       prevIdsRef.current.clear();
       loop.stop();
-      memoriesRef.current.set(documentKey, loop.memory());
+      memoriesRef.current.set(documentKey, { workspaceId, memory: loop.memory() });
     };
   }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, project.repoRoot, contentRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
+
+  // Runs after the cleanup above, so the memory of a project removed while shown goes too.
+  useEffect(() => {
+    if (!projects) return;
+    for (const [key, { workspaceId: remembered }] of memoriesRef.current) {
+      if (!projects.some((item) => item.workspaceId === remembered)) memoriesRef.current.delete(key);
+    }
+  }, [projects, workspaceId]);
 
   const seenOwnersVersionRef = useRef(proxyOwnersVersion);
   useEffect(() => {

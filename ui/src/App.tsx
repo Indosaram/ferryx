@@ -2604,6 +2604,7 @@ function WorkspaceApp({
   const targetHostPlatform = useTargetHostPlatform(activeProject);
   useLayoutSync({
     project: activeProject,
+    projects,
     state,
     getState: () => stateRef.current,
     dispatch: dispatchWorkspaceAction,
