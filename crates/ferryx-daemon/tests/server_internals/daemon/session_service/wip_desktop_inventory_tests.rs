@@ -426,10 +426,18 @@ async fn desktop_gui_session_lifecycle_machine_events() {
     eprintln!("[events_test] close session");
     service.terminal_service.close_session(&session_id).await.unwrap();
     eprintln!("[events_test] wait sessionExited");
-    let exit_event = tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv())
-        .await
-        .expect("sessionExited timeout")
-        .expect("sessionExited receive");
+    // Agent observers publish `agentControlChanged` when they read the pane, in no fixed order
+    // with its exit. Any other event before `sessionExited` still fails.
+    let exit_event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = events_rx.recv().await.expect("sessionExited receive");
+            if event["type"] != "agentControlChanged" {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("sessionExited timeout");
     assert_eq!(exit_event["type"], "sessionExited");
     assert_eq!(exit_event["sessionId"], session_id);
     assert_eq!(exit_event["workspaceId"], request.workspace_id);
