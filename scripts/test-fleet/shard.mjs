@@ -502,7 +502,7 @@ async function runConsolidatedSuites(r, units, exe, concurrency, compile) {
     if (!o.complete) console.log(o.log.slice(-3000));
     else for (const f of o.failed) console.log(o.log.split(`---- ${f} stdout ----`)[1]?.slice(0, 1500) ?? o.log.slice(-1500));
     r.complete &&= o.complete;
-    if (o.ran) r.ran.push(suite);
+    if (o.ran) r.ran.push(suiteOf(unit));
   }
 }
 
