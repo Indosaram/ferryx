@@ -1,7 +1,6 @@
 use chrono::DateTime;
 use chrono::Utc;
 use ferryx_hub_core::storage::now_rfc3339;
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::inbox_cards::approval::*;
 use serde_json::json;
 use serde_json::Value;

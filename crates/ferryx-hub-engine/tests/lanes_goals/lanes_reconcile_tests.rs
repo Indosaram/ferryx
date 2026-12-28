@@ -1,12 +1,10 @@
 use async_trait::async_trait;
-use ferryx_hub_core::agent_control::AgentControl as _;
 use ferryx_hub_core::error::HubError;
 use ferryx_hub_core::error::Result;
 use ferryx_hub_engine::lanes::pause;
 use ferryx_hub_engine::lanes::reconcile::*;
 use ferryx_hub_engine::lanes::settle_stop::SessionStopper;
 use ferryx_hub_engine::lanes::state;
-use serde_json::json;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::sync::Mutex;

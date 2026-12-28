@@ -3,51 +3,44 @@ name = "ferryx-hub-engine"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Core supervisor, lanes, chat adapters, reporting, inbox, and cron engine for Ferryx hub"
+description = "Composition of the Ferryx hub crates: one path for every engine module, and the port wiring"
 license = "MIT"
 publish = false
 
 [features]
 default = []
-hub-slack = ["ferryx-hub-core/hub-slack", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
-hub-discord = ["ferryx-hub-core/hub-discord", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:songbird"]
-hub-voice = ["ferryx-hub-core/hub-voice", "ferryx-hub-voice/hub-voice", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util"]
-hub-telegram = ["ferryx-hub-core/hub-telegram", "dep:reqwest"]
-hub-mcp-client = ["ferryx-hub-core/hub-mcp-client", "dep:reqwest"]
-telegram-stub-api = []
-test-env-isolation = ["ferryx-hub-core/test-env-isolation"]
-test-support = ["ferryx-hub-core/test-support", "telegram-stub-api", "dep:axum"]
+hub-slack = ["ferryx-hub-chat/hub-slack", "ferryx-hub-ops/hub-slack"]
+hub-discord = ["ferryx-hub-chat/hub-discord", "ferryx-hub-ops/hub-discord"]
+hub-voice = ["ferryx-hub-chat/hub-voice", "ferryx-hub-ops/hub-voice"]
+hub-telegram = ["ferryx-hub-chat/hub-telegram", "ferryx-hub-ops/hub-telegram"]
+hub-mcp-client = ["ferryx-hub-chat/hub-mcp-client", "ferryx-hub-ops/hub-mcp-client"]
+telegram-stub-api = ["ferryx-hub-chat/telegram-stub-api"]
+test-env-isolation = ["dep:ctor", "ferryx-hub-chat/test-env-isolation", "ferryx-hub-ops/test-env-isolation"]
+test-support = ["dep:ctor", "ferryx-hub-chat/test-support", "ferryx-hub-ops/test-support"]
 
 [dependencies]
 async-trait = "0.1"
-axum = { version = "0.8", optional = true, features = ["json", "ws"] }
-base64 = "0.22"
+ctor = { version = "0.8", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-chrono-tz = "0.10"
-cron = "0.15"
-ferryx-calendar = { path = "../ferryx-calendar" }
-ferryx-hub-core = { path = "../ferryx-hub-core" }
-ferryx-hub-proto = { path = "../ferryx-hub-proto" }
-ferryx-hub-voice = { path = "../ferryx-hub-voice" }
-futures-util = { version = "0.3", optional = true }
-hmac = "=0.12.1"
-libc = "0.2"
-regex = "1"
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
-serde = { version = "1", features = ["derive"] }
+ferryx-hub-chat = { path = "../ferryx-hub-chat" }
+ferryx-hub-lanes = { path = "../ferryx-hub-lanes" }
+ferryx-hub-ops = { path = "../ferryx-hub-ops" }
+ferryx-hub-policy = { path = "../ferryx-hub-policy" }
+ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor" }
 serde_json = "1"
-serde_yaml = "0.9"
-sha2 = "0.10"
-songbird = { version = "0.5.0", optional = true, default-features = false, features = ["driver", "gateway", "rustls", "receive", "tungstenite"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate", "macros"] }
-thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-tungstenite = { version = "0.26", optional = true, features = ["rustls-tls-webpki-roots"] }
-tracing = "0.1"
-url = "2.5.8"
-uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+chrono-tz = "0.10"
+ferryx-calendar = { path = "../ferryx-calendar" }
+ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+ctor = "0.8"
 axum = { version = "0.8", features = ["json", "ws"] }
 ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

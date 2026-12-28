@@ -129,7 +129,7 @@ fn request(fixture: &Fixture, message_id: &str, body: &str) -> AdmitRequest {
     AdmitRequest {
         supervisor_id: fixture.identity.supervisor_id.clone(),
         owner_principal: OWNER.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: ferryx_hub::chat::slack::PROVIDER,
         source_message_id: message_id.into(),
         body: body.into(),
         project_id: fixture.project.project_id.clone(),
@@ -1732,7 +1732,7 @@ async fn a_goal_owner_is_pinned_to_its_supervisor_identity() {
     assert!(foreign_binding.is_err());
 
     let address = ChannelAddress {
-        provider: ChannelProvider::SLACK,
+        provider: ferryx_hub::chat::slack::PROVIDER,
         workspace_id: "T1".into(),
         account_id: "B1".into(),
         channel_id: "D1".into(),
@@ -1802,7 +1802,7 @@ async fn a_local_owner_moves_to_the_slack_owner_with_every_row_that_names_it() {
     .unwrap()
     .receipt;
     let address = ChannelAddress {
-        provider: ChannelProvider::SLACK,
+        provider: ferryx_hub::chat::slack::PROVIDER,
         workspace_id: "T1".into(),
         account_id: "B1".into(),
         channel_id: "C1".into(),
@@ -3718,7 +3718,7 @@ async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() 
     );
     assert_eq!(
         "telegram".parse::<ChannelProvider>().unwrap(),
-        ChannelProvider::TELEGRAM
+        ferryx_hub::chat::telegram::PROVIDER
     );
     assert_eq!(
         "system".parse::<ChannelProvider>().unwrap(),
@@ -3986,7 +3986,7 @@ async fn only_an_older_builds_answer_cut_off_before_its_goal_is_open_again() {
     let pool = &fixture.pool;
     // The goal of the first answer; the others came after it.
     let mut goal = request(&fixture, "goal-of-c1", BODY);
-    goal.source_adapter = ChannelProvider::TELEGRAM;
+    goal.source_adapter = ferryx_hub::chat::telegram::PROVIDER;
     let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
     admit_request(pool, &runtime, &goal).await.unwrap();
     let now = Utc::now();

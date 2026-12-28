@@ -64,7 +64,7 @@ impl Hub {
                 import_once(&pool, source).await?;
             }
         }
-        for adapter in crate::chat::adapter::ADAPTERS {
+        for adapter in crate::chat::adapter::adapters() {
             adapter.settle_home(&mut config, &pool).await?;
         }
         // Finish recorded closes, report lost lanes once, and leave every worktree in place.

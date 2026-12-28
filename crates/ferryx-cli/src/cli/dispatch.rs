@@ -28,6 +28,8 @@ pub fn run_internal_mode(program: Program) -> Option<i32> {
     // Before any TLS: rustls cannot infer a provider from this build's feature set, and the
     // panic it raises on the first handshake killed the relay control socket on every retry.
     crate::install_crypto_provider();
+    #[cfg(feature = "hub")]
+    ferryx_hub::install();
     #[cfg(unix)]
     if let Some(code) = crate::ssh::transport_unix::run_supervisor_mode() {
         return Some(code);

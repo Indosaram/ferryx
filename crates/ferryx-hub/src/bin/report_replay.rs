@@ -647,6 +647,7 @@ async fn admit(
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    ferryx_hub::install();
     let mut args = std::env::args().skip(1);
     let path = args
         .next()

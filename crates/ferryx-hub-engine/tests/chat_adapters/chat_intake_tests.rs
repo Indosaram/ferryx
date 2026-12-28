@@ -1,5 +1,3 @@
-use ferryx_hub_core::agent_control::AgentControl as _;
-use ferryx_hub_engine::chat::adapter::ChannelAdapter as _;
 use ferryx_hub_engine::chat::intake::*;
 
 #[tokio::test]

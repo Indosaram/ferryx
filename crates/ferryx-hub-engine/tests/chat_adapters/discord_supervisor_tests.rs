@@ -1,6 +1,5 @@
 //! The Discord owner conversation: routing, the reply obligation on every path, and question
 //! binding by reply reference.
-use ferryx_hub_engine::supervisor::ChannelProvider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,18 +9,18 @@ use sqlx::SqlitePool;
 
 use ferryx_hub_core::agent_control::{AgentOp, RecordingControl};
 use ferryx_hub_engine::chat::discord_supervisor::*;
-use ferryx_hub_engine::chat::owner_turn;
 use ferryx_hub_engine::chat::owner_turn::Conversation;
 use ferryx_hub_engine::chat::owner_turn::Engine;
 use ferryx_hub_engine::chat::owner_turn::{ENGINE_UNAVAILABLE_NOTICE, TEST_CONVERSATION};
 use ferryx_hub_engine::chat::router::Inbound;
 use ferryx_hub_engine::chat::router::{Outbound, ProfileRouter};
 use ferryx_hub_engine::chat::session::SessionKey;
+use ferryx_hub_engine::chat::submitting_engine::Submitting;
 use ferryx_hub_engine::supervisor::obligations::OwnerLanguage;
 use ferryx_hub_engine::supervisor::obligations::{run_again, take_due};
 use ferryx_hub_engine::supervisor::scope::ConversationScope;
 use ferryx_hub_engine::supervisor::system_work::tests::{
-    goal_targets, open_questions, owner_pool, two_host_pool, Submitting, OWNER,
+    goal_targets, open_questions, owner_pool, two_host_pool, OWNER,
 };
 
 const OWNER_ID: &str = "4242";
@@ -706,7 +705,7 @@ async fn the_newer_of_two_questions_asked_together_takes_the_number() {
     ferryx_hub_engine::chat::posts::store_shown(&pool, PLATFORM, "908", None, "q-both", &asked)
         .await;
     let actor = owner_channel("908").actor(OWNER, "m-both", "2");
-    let conversation = Conversation::channel(ChannelProvider::DISCORD, "908");
+    let conversation = Conversation::channel(ferryx_hub_engine::chat::discord::PROVIDER, "908");
     for reference in [None, Some(Reference::Message("q-both".into()))] {
         let bound = bind(&pool, &actor, &conversation, reference.as_ref(), true)
             .await

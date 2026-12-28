@@ -88,6 +88,42 @@ debug = 0
 [profile.dev.package.ferryx-hub]
 debug = 0
 
+[profile.dev.package.ferryx-hub-core]
+debug = 0
+
+[profile.dev.package.ferryx-hub-voice]
+debug = 0
+
+[profile.dev.package.ferryx-hub-sync]
+debug = 0
+
+[profile.dev.package.ferryx-hub-policy]
+debug = 0
+
+[profile.dev.package.ferryx-hub-lanes]
+debug = 0
+
+[profile.dev.package.ferryx-hub-supervisor]
+debug = 0
+
+[profile.dev.package.ferryx-hub-chat]
+debug = 0
+
+[profile.dev.package.ferryx-hub-ops]
+debug = 0
+
+[profile.dev.package.ferryx-hub-engine]
+debug = 0
+
+[profile.dev.package.ferryx-hub-checkpoint]
+debug = 0
+
+[profile.dev.package.ferryx-hub-agent]
+debug = 0
+
+[profile.dev.package.ferryx-hub-http]
+debug = 0
+
 [profile.dev.package.ferryx-hub-proto]
 debug = 0
 

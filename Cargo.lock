@@ -4283,6 +4283,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-hub-chat"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "ctor",
+ "ferryx-hub-proto",
+ "ferryx-hub-supervisor",
+ "ferryx-hub-voice",
+ "futures-util",
+ "hmac 0.12.1",
+ "libc",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "songbird",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ferryx-hub-checkpoint"
 version = "0.1.0"
 dependencies = [
@@ -4340,30 +4371,25 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
  "chrono",
  "chrono-tz",
- "cron",
+ "ctor",
  "ferryx-calendar",
+ "ferryx-hub-chat",
  "ferryx-hub-core",
+ "ferryx-hub-lanes",
+ "ferryx-hub-ops",
+ "ferryx-hub-policy",
  "ferryx-hub-proto",
- "ferryx-hub-voice",
- "futures-util",
- "hmac 0.12.1",
- "libc",
+ "ferryx-hub-supervisor",
  "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
- "songbird",
  "sqlx",
- "thiserror 2.0.21",
  "tokio",
- "tokio-tungstenite 0.26.2",
  "tracing",
- "url",
  "uuid",
 ]
 
@@ -4396,6 +4422,84 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tower",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-hub-lanes"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "ferryx-hub-policy",
+ "ferryx-hub-proto",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-hub-ops"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "ferryx-calendar",
+ "ferryx-hub-chat",
+ "ferryx-hub-proto",
+ "ferryx-hub-supervisor",
+ "libc",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "ferryx-hub-policy"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "ferryx-hub-core",
+ "ferryx-hub-proto",
+ "libc",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
  "uuid",
@@ -4471,6 +4575,31 @@ dependencies = [
  "url",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "ferryx-hub-supervisor"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "ferryx-calendar",
+ "ferryx-hub-lanes",
+ "ferryx-hub-proto",
+ "futures-util",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

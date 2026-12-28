@@ -8,7 +8,6 @@ use ferryx_hub_engine::supervisor::panel_contract::Unsupervised;
 use ferryx_hub_engine::supervisor::panel_contract::{
     default_rules, PendingPrompt, PromptOrigin, SessionRef,
 };
-use serde_json::json;
 
 /// 2023-11-14 22:13:20 UTC.
 const NOW: i64 = 1_700_000_000_000;

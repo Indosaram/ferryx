@@ -8,7 +8,6 @@ use chrono::{DateTime, Utc};
 use ferryx_hub_engine::lanes::settle::*;
 use ferryx_hub_engine::lanes::settle_close::CLAIM_EVENT;
 use ferryx_hub_engine::lanes::settle_close::OBJECTION_EVENT;
-use ferryx_hub_engine::lanes::settle_stop::SessionStopper as _;
 use ferryx_hub_engine::lanes::state::LaneStatus;
 use ferryx_hub_engine::lanes::state::{insert_lane, status_of, transition};
 

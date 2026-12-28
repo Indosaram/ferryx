@@ -407,7 +407,9 @@ jobs:
           source scripts/farm-test/lib.sh
           ensure_nextest
           bash scripts/lib/cargo-test-run.sh --locked \
-            -p ferryx-hub-core -p ferryx-hub-voice -p ferryx-hub-sync -p ferryx-hub-engine \
+            -p ferryx-hub-core -p ferryx-hub-voice -p ferryx-hub-sync \
+            -p ferryx-hub-policy -p ferryx-hub-lanes -p ferryx-hub-supervisor -p ferryx-hub-chat -p ferryx-hub-ops \
+            -p ferryx-hub-engine \
             -p ferryx-hub-checkpoint -p ferryx-hub-agent -p ferryx-hub-http -p ferryx-hub \
             --features ferryx-hub/hub-slack,ferryx-hub/hub-discord,ferryx-hub/hub-voice,ferryx-hub/hub-telegram,ferryx-hub/hub-mcp-client
 

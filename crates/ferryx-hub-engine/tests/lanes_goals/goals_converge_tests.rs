@@ -15,7 +15,6 @@ use ferryx_hub_engine::goals::types::GoalError;
 use ferryx_hub_engine::goals::types::{GoalMode, RequirementStatus};
 use ferryx_hub_engine::judge::Judge;
 use ferryx_hub_engine::lanes::kibitzer::ModelTurn;
-use serde_json::json;
 
 const CLAIM_TEXT: &str = "[CLAIM_DONE] lane-a | everything is finished";
 

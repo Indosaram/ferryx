@@ -9,7 +9,7 @@ use ferryx_hub_engine::supervisor::BoundSession;
 use ferryx_hub_engine::supervisor::RunState;
 use ferryx_hub_engine::supervisor::{
     bind_project_host, create_project, ensure_identity, execution_binding_of, goal_of,
-    transition_goal, ChannelProvider, ExecutionKind, ExecutionTarget,
+    transition_goal, ExecutionKind, ExecutionTarget,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -60,7 +60,7 @@ impl Fixture {
         AdmitRequest {
             supervisor_id: self.supervisor_id.clone(),
             owner_principal: OWNER.into(),
-            source_adapter: ChannelProvider::SLACK,
+            source_adapter: ferryx_hub_engine::chat::slack::PROVIDER,
             source_message_id: handover_source_id(host_id, session_id),
             body: BODY.into(),
             project_id: self.project_id.clone(),

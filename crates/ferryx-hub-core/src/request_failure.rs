@@ -1,5 +1,7 @@
 //! Typed supervisor request refusal shared by holder lease checks, supervisor request service,
 //! MCP and HTTP adapters.
+use crate::goals::types::GoalError;
+use crate::supervisor::{SupervisorError, TURN_LIMIT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -95,5 +97,26 @@ impl From<sqlx::Error> for RequestFailure {
 impl From<ferryx_hub_proto::ProtoError> for RequestFailure {
     fn from(error: ferryx_hub_proto::ProtoError) -> Self {
         RequestFailure::new("INVALID_REQUEST", error.to_string())
+    }
+}
+
+impl From<SupervisorError> for RequestFailure {
+    fn from(error: SupervisorError) -> Self {
+        RequestFailure::new(error.code(), error.to_string())
+    }
+}
+
+impl From<GoalError> for RequestFailure {
+    fn from(error: GoalError) -> Self {
+        let code = match &error {
+            GoalError::TurnInFlight(_) | GoalError::RevisionChanged { .. } => "REVISION_CONFLICT",
+            GoalError::NoContract(_) => "NOT_FOUND",
+            GoalError::TurnLimit { .. } => TURN_LIMIT,
+            GoalError::JudgeUnavailable => "JUDGE_UNAVAILABLE",
+            GoalError::SupervisorFault(fault) => fault.code(),
+            GoalError::Sql(_) | GoalError::Hub(_) => "STORAGE",
+            _ => "INVALID_REQUEST",
+        };
+        RequestFailure::new(code, error.to_string())
     }
 }

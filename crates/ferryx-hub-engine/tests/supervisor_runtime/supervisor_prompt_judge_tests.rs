@@ -1,4 +1,3 @@
-use ferryx_hub_engine::supervisor::core_agent::SupervisorCore as _;
 use ferryx_hub_engine::supervisor::prompt_judge::*;
 
 #[test]

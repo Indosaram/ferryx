@@ -171,3 +171,21 @@ pub fn safe_reason(text: &str) -> String {
         _ => text.to_owned(),
     }
 }
+
+/// Stops the clocks of `lane`'s run at `now_ms`: a run that is held spends none of its time. Nothing is due meanwhile, so `deadline_at_ms` holds the time of the stop as a negative
+/// number until [`restart_clocks`]; it goes with the row to a restarted hub or another computer.
+pub async fn stop_clocks_in(
+    conn: &mut sqlx::SqliteConnection,
+    lane: &str,
+    now_ms: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE lane_oversight SET deadline_at_ms = -?
+          WHERE lane_key = ? AND ended = 0 AND (deadline_at_ms IS NULL OR deadline_at_ms >= 0)",
+    )
+    .bind(now_ms)
+    .bind(lane)
+    .execute(conn)
+    .await?;
+    Ok(())
+}

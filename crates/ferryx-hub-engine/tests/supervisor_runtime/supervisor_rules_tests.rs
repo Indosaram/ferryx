@@ -1,10 +1,8 @@
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::supervisor::panel_contract::default_rules;
 use ferryx_hub_engine::supervisor::panel_contract::RuleStore as _;
 use ferryx_hub_engine::supervisor::panel_contract::StandingRule;
 use ferryx_hub_engine::supervisor::panel_contract::{RuleKind, RuleScope};
 use ferryx_hub_engine::supervisor::rules::*;
-use serde_json::json;
 
 #[tokio::test]
 async fn defaults_are_present_on_an_empty_database_and_seeded_once() {

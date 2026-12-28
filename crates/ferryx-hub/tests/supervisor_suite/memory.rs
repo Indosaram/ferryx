@@ -285,7 +285,7 @@ async fn a_forgotten_item_is_not_resurrected_by_replaying_its_old_transcript() {
         &fixture.pool,
         fixture.memory.as_ref(),
         OWNER,
-        ChannelProvider::SLACK,
+        ferryx_hub::chat::slack::PROVIDER,
         "C1/1700000000.000100",
         None,
         text,
@@ -301,7 +301,7 @@ async fn a_forgotten_item_is_not_resurrected_by_replaying_its_old_transcript() {
         &fixture.pool,
         fixture.memory.as_ref(),
         OWNER,
-        ChannelProvider::SLACK,
+        ferryx_hub::chat::slack::PROVIDER,
         "C1/1700000000.000100",
         None,
         text,
@@ -411,7 +411,7 @@ async fn a_task_only_exception_is_never_learned_and_is_absent_from_the_next_goal
 async fn worker_reachable_adapters_never_teach_implicitly() {
     assert!(learns_from(ChannelProvider::DESKTOP));
     assert!(learns_from(ChannelProvider::PHONE));
-    assert!(learns_from(ChannelProvider::SLACK));
+    assert!(learns_from(ferryx_hub::chat::slack::PROVIDER));
     assert!(!learns_from(ChannelProvider::MCP));
     assert!(!learns_from(ChannelProvider::CLI));
     let fixture = fixture().await;

@@ -55,6 +55,15 @@ pub async fn is_paused(pool: &sqlx::SqlitePool) -> Result<bool> {
     .await?)
 }
 
+/// Whether the owner stopped every supervisor action (`stop` until the matching resume).
+pub async fn supervisor_stopped(pool: &sqlx::SqlitePool) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 pub async fn is_stopped(pool: &sqlx::SqlitePool) -> Result<bool> {
     let value: Option<String> =
         sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = 'hub_stopped'")

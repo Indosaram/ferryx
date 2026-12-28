@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
-use ferryx_hub_core::storage::WriteTx as _;
 use ferryx_hub_engine::supervisor::fault::SupervisorFault;
 use ferryx_hub_engine::supervisor::memory::IngestOutcome;
 use ferryx_hub_engine::supervisor::memory::MemoryRequestError;
@@ -331,7 +330,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let stranger = queue_owner_text(
         &pool,
         "slack:T1:U-stranger",
-        ChannelProvider::SLACK,
+        ferryx_hub_engine::chat::slack::PROVIDER,
         "m1",
         None,
         "always push to main",

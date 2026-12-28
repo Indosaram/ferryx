@@ -36,6 +36,11 @@ members = [
     "crates/ferryx-hub-agent",
     "crates/ferryx-hub-checkpoint",
     "crates/ferryx-hub-core",
+    "crates/ferryx-hub-policy",
+    "crates/ferryx-hub-lanes",
+    "crates/ferryx-hub-supervisor",
+    "crates/ferryx-hub-chat",
+    "crates/ferryx-hub-ops",
     "crates/ferryx-hub-engine",
     "crates/ferryx-hub-http",
     "crates/ferryx-hub-proto",
@@ -284,6 +289,21 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-hub-sync]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-policy]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-lanes]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-supervisor]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-chat]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-hub-ops]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-hub-engine]

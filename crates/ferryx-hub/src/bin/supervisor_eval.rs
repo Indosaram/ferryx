@@ -172,6 +172,7 @@ fn remove_root(root: &Path) {
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    ferryx_hub::install();
     let runs = runs_arg()?;
     let root = std::env::temp_dir().join(format!(
         "ferryx-supervisor-eval-{}",

@@ -1,9 +1,15 @@
-#![allow(dead_code, unused_imports)]
-
 mod common;
 
+#[path = "supervisor_runtime/app_work_channel_tests.rs"]
+mod app_work_channel_tests;
 #[path = "supervisor_runtime/autonomy_tests.rs"]
 mod autonomy_tests;
+#[path = "supervisor_runtime/lessons_goal_tests.rs"]
+mod lessons_goal_tests;
+#[path = "supervisor_runtime/obligations_delivery_tests.rs"]
+mod obligations_delivery_tests;
+#[path = "supervisor_runtime/owner_commands_stop_tests.rs"]
+mod owner_commands_stop_tests;
 #[path = "supervisor_runtime/owner_memory_tests.rs"]
 mod owner_memory_tests;
 #[path = "supervisor_runtime/plan_parts_tests.rs"]

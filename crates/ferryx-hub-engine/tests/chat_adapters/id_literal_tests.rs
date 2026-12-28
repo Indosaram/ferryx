@@ -3,7 +3,7 @@
 //! [`ferryx_hub_engine::chat::adapter::ChannelAdapter`].
 use std::path::Path;
 
-use ferryx_hub_engine::chat::adapter::{ChannelAdapter, ADAPTERS};
+use ferryx_hub_engine::chat::adapter::{adapters, ChannelAdapter};
 use ferryx_hub_engine::chat::memory_adapter::MemoryAdapter;
 
 /// Sources that may name a messenger, by path under `src`, and why.
@@ -48,13 +48,21 @@ const ALLOWED: &[(&str, &str)] = &[
         "supervisor/app_work/project.rs",
         "work named by a Slack thread",
     ),
+    (
+        "supervisor/obligations/lifecycle.rs",
+        "requests stored before every messenger had one form",
+    ),
     ("supervisor/setup.rs", "the Slack owner principal"),
+    (
+        "supervisor/store/identity.rs",
+        "the Slack owner principal `slack:<team>:<user>`",
+    ),
     ("voice_session.rs", "Discord voice"),
 ];
 
 /// The shipped messengers; the in-memory one's id is an ordinary word.
 fn messengers() -> impl Iterator<Item = &'static str> {
-    ADAPTERS
+    adapters()
         .iter()
         .map(|adapter| adapter.id())
         .filter(|id| *id != MemoryAdapter.id())
@@ -67,6 +75,7 @@ fn exempt(path: &str) -> bool {
         || path.contains("/tests/")
         || path == "supervisor/fake_core_host.rs"
         || path == "chat/memory_adapter.rs"
+        || path == "chat/test_messengers.rs"
         || messengers().any(|id| path.starts_with(&format!("chat/{id}")))
 }
 

@@ -14,7 +14,7 @@ use ferryx_hub_engine::supervisor::request::cancel_goal;
 use ferryx_hub_engine::supervisor::wakes::{StateHandler, WakeScheduler};
 use ferryx_hub_engine::supervisor::{
     bind_project_host, create_project, ensure_identity, goal_of, ready_dispatches, transition_goal,
-    ChannelProvider, RunState, SupervisorRuntime,
+    RunState, SupervisorRuntime,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -45,7 +45,7 @@ async fn owner_pool() -> SqlitePool {
 fn actor(message_id: &str) -> ActorContext {
     ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::SLACK,
+        source_adapter: ferryx_hub_engine::chat::slack::PROVIDER,
         source_message_id: message_id.into(),
         source_body: BODY.into(),
         original_body: None,
