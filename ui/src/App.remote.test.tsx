@@ -734,6 +734,20 @@ describe("App SSH project lifecycle", () => {
     expect(toastMocks.warning).toHaveBeenCalledWith(expect.stringContaining("workspace changed"));
   });
 
+  it("opens the first terminal of a local project selected while its saved layout is still loading", async () => {
+    seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
+    const saved = deferred<null>();
+    native.loadSession.mockReturnValueOnce(saved.promise);
+    await mount();
+    await waitFor(() => expect(native.loadSession).toHaveBeenCalled());
+    await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
+    expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
+
+    await act(async () => { saved.resolve(null); await saved.promise; });
+    await waitFor(() => expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId("active-tab")).not.toBeEmptyDOMElement();
+  });
+
   it("does not leak a late SSH failure into the selected local workspace", async () => {
     seed([remote, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
     const registration = deferred<RegisteredRemoteProject>();

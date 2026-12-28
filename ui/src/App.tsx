@@ -4225,17 +4225,19 @@ function WorkspaceApp({
     [ensureTabForWorktree, handleSelectProject, runTabOperation, recordContinuityIntent],
   );
 
+  // `ensureTabForWorktree` opens nothing while the saved layout is loading, so a queued selection
+  // used up before the restore settled would leave the project empty. A local project whose
+  // registration failed never restores and does not wait for it.
+  const isRemoteTarget = activeProject.target?.kind === "ssh" || activeProject.target?.kind === "pairedDaemon";
+  const selectionMustWait = isRemoteTarget || registrationError?.workspaceId !== activeProject.workspaceId
+    ? registeredProjectId !== activeProject.workspaceId ||
+      workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading"
+    : false;
+
   useEffect(() => {
     if (!pendingWorktree) return;
     if (activeRemoteHostRef.current) return;
-    if (
-      (activeProject.target?.kind === "ssh" || activeProject.target?.kind === "pairedDaemon") &&
-      (registeredProjectId !== activeProject.workspaceId ||
-        workspaceRestoreStatus === "idle" ||
-        workspaceRestoreStatus === "loading")
-    ) {
-      return;
-    }
+    if (selectionMustWait) return;
     const target =
       state.worktrees.find((worktree) => worktree.path === pendingWorktree.path) ??
       inactiveProjectWorktrees[activeProject.workspaceId]?.find((worktree) => worktree.path === pendingWorktree.path) ??
@@ -4271,8 +4273,7 @@ function WorkspaceApp({
     ensureTabForNewWorktree,
     inactiveProjectWorktrees,
     pendingWorktree,
-    registeredProjectId,
-    workspaceRestoreStatus,
+    selectionMustWait,
     runTabOperation,
     reportRuntimeError,
     state.layout.tabs.length,
@@ -4336,9 +4337,7 @@ function WorkspaceApp({
       return;
     }
     if (state.workspaceId && state.workspaceId !== pendingRemoteSlug.workspaceId) return;
-    if ((activeProject.target?.kind === "ssh" || activeProject.target?.kind === "pairedDaemon") &&
-      (registeredProjectId !== activeProject.workspaceId ||
-        workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading")) return;
+    if (selectionMustWait) return;
     const target = pendingRemoteSlug.slug
       ? matchWorktreeBySlug(state.worktrees, pendingRemoteSlug.slug)
       : pendingRemoteSlug.worktreePath
@@ -4360,7 +4359,7 @@ function WorkspaceApp({
           activateRemoteEntry(requestedEntryId);
         }
       }));
-  }, [activeProject.repoRoot, activeProject.target, activeProject.workspaceId, activateRemoteEntry, ensureTabForWorktree, openTab, pendingRemoteSlug, registeredProjectId, runTabOperation, state.worktrees, state.workspaceId, workspaceRestoreStatus]);
+  }, [activeProject.repoRoot, activeProject.workspaceId, activateRemoteEntry, ensureTabForWorktree, openTab, pendingRemoteSlug, runTabOperation, selectionMustWait, state.worktrees, state.workspaceId]);
 
   const handleRemoteSelectionRequested = useCallback(
     (payload: RemoteSelectionRequestedPayload) => {
