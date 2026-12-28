@@ -243,6 +243,63 @@ async fn a_deleted_directory_falls_back_to_the_root_and_says_so() {
         .output(&record.session_id, |text| text.contains("shell-started"))
         .await;
     assert!(text.contains("deleted-directory"), "{text:?}");
+    assert!(text.contains(" UTC)."), "the notice names the time: {text:?}");
+    daemon.close_all().await;
+}
+
+#[tokio::test]
+async fn a_deleted_directory_in_a_worktree_falls_back_to_that_worktree() {
+    let daemon = Daemon::new();
+    let repo = daemon.repo.path();
+    let tree = repo.join(".ferryx-worktrees").join("ws").join("feature");
+    let tree_arg = tree.to_str().unwrap();
+    for args in [
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "i"][..],
+        &["worktree", "add", "-b", "ferryx/ws/feature", tree_arg][..],
+    ] {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+    let mut lost = shell("lost", &tree.join("deleted-directory"));
+    lost.worktree = Some(ferryx_worktree::WorktreeIdentity {
+        ws_id: "ws".into(),
+        slug: "feature".into(),
+    });
+    daemon.seed(lost).await;
+    daemon.plan().await;
+    daemon.restore().await;
+
+    let record = daemon.current("lost");
+    assert_eq!(
+        Path::new(&record.cwd).canonicalize().unwrap(),
+        tree.canonicalize().unwrap()
+    );
+    daemon.close_all().await;
+}
+
+#[tokio::test]
+async fn input_to_a_replaced_id_is_refused_and_not_redirected() {
+    let daemon = Daemon::new();
+    let cwd = daemon.repo.path().to_path_buf();
+    daemon.seed(shell("lost", &cwd)).await;
+    daemon.plan().await;
+    daemon.restore().await;
+
+    let written = daemon.service.terminal_service.write_input_operation(
+        "lost",
+        0,
+        b"stale-input\n".to_vec(),
+    );
+    let refused = match written {
+        Ok(pending) => pending.await.is_err(),
+        Err(_) => true,
+    };
+
+    assert!(refused);
     daemon.close_all().await;
 }
 

@@ -1023,6 +1023,99 @@ mod spawned {
         })
     }
 
+    #[tokio::test]
+    async fn the_store_files_hold_no_environment_arguments_or_output() {
+        let daemon = Daemon::new();
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'out-%s\n' marker; read _",
+            "argument-marker",
+        ]);
+        command.env("FERRYX_TEST_SECRET", "environment-marker");
+        daemon.service.set_test_shell_command(command);
+        let id = spawn(&daemon).await;
+        let (mut seen, mut output) = daemon
+            .service
+            .terminal_service
+            .output_hub()
+            .subscribe(&id)
+            .unwrap();
+        tokio::time::timeout(BOUND, async {
+            while !String::from_utf8_lossy(&seen).contains("out-marker") {
+                seen.extend_from_slice(&output.recv().await.unwrap().bytes);
+            }
+        })
+        .await
+        .expect("the program printed");
+        daemon.service.sync_pane_records().await;
+
+        assert!(daemon.on_disk(&id).is_some());
+        for entry in std::fs::read_dir(daemon.root.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.starts_with("pane-") {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            for marker in ["argument-marker", "environment-marker", "out-marker"] {
+                assert!(!text.contains(marker), "{name} holds {marker}");
+            }
+        }
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pane_whose_process_ends_by_itself_keeps_its_layout_place() {
+        let daemon = daemon_running("read _; exit 0");
+        let id = spawn(&daemon).await;
+        daemon
+            .service
+            .put_layout(
+                "ws",
+                0,
+                vec![tab("t", false, serde_json::json!({ "type": "leaf", "leafId": id, "backendSessionId": id }))],
+            )
+            .await
+            .unwrap();
+        let before = daemon.service.layout("ws");
+
+        daemon
+            .service
+            .terminal_service
+            .write_input_operation(&id, 0, b"\n".to_vec())
+            .unwrap()
+            .await
+            .unwrap();
+        daemon
+            .committed(&id, |record| record.state == PaneState::Exited)
+            .await;
+
+        assert_eq!(daemon.service.layout("ws"), before);
+    }
+
+    #[tokio::test]
+    async fn a_document_that_lacks_a_pane_closes_nothing() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let leaf = serde_json::json!({ "type": "leaf", "leafId": id, "backendSessionId": id });
+        let first = daemon
+            .service
+            .put_layout("ws", 0, vec![tab("t", false, leaf)])
+            .await
+            .unwrap();
+
+        daemon
+            .service
+            .put_layout("ws", first.revision, Vec::new())
+            .await
+            .unwrap();
+
+        assert!(daemon.service.session_is_live(&id));
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Running);
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
     fn tab(id: &str, pinned: bool, tree: serde_json::Value) -> SharedTab {
         serde_json::from_value(serde_json::json!({
             "id": id, "kind": "terminal", "label": id, "pinned": pinned, "paneTree": tree,

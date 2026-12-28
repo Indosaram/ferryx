@@ -153,6 +153,36 @@ fn unknown_extra_fields_are_accepted() {
     assert!(quarantined(directory.path(), PANE_LAYOUTS_FILE_NAME).is_empty());
 }
 
+#[tokio::test]
+async fn one_bad_record_is_set_aside_and_the_others_are_kept() {
+    let directory = tempfile::tempdir().expect("store directory");
+    let store = PaneContinuityStore::load(directory.path());
+    store
+        .update_records(move |file| {
+            file.records.insert("good".into(), record("good"));
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .await
+        .expect("write records")
+        .expect("accepted");
+    let path = directory.path().join(PANE_RECORDS_FILE_NAME);
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("records file")).expect("json");
+    file["records"]["bad"] = serde_json::json!({ "sessionId": 7 });
+    let damaged = serde_json::to_vec(&file).expect("json");
+    std::fs::write(&path, &damaged).expect("damage one record");
+
+    for _ in 0..2 {
+        let records = PaneContinuityStore::load(directory.path()).records();
+        assert_eq!(records.records.keys().collect::<Vec<_>>(), ["good"]);
+    }
+
+    assert_eq!(
+        quarantined(directory.path(), PANE_RECORDS_FILE_NAME),
+        [damaged]
+    );
+}
+
 #[test]
 fn a_corrupt_file_is_quarantined_and_treated_as_empty() {
     let directory = tempfile::tempdir().expect("store directory");
