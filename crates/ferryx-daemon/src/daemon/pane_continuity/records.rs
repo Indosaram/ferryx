@@ -887,14 +887,24 @@ impl DaemonSessionService {
                 .session_provider_session(&session_id)
                 .filter(|provider| from_argv.as_ref() != Some(provider));
             #[cfg(unix)]
-            let agent_pid = matches!(agent, AgentSighting::Live(_))
+            let group = matches!(agent, AgentSighting::Live(_))
                 .then(|| pty.foreground_process_group().ok().flatten())
-                .flatten()
-                .filter(|group| Some(*group) != pty.pid());
+                .flatten();
             #[cfg(not(unix))]
-            let agent_pid: Option<u32> = None;
+            let group: Option<u32> = None;
+            let agent_pid = group.filter(|group| Some(*group) != pty.pid());
+            // The return-shell wrapper runs its agent in the wrapper's own process group, so the
+            // group does not name it. Listed only until the record holds it.
+            let wrapped_agent = match &agent {
+                AgentSighting::Live(name)
+                    if group.is_some() && group == pty.pid() && record.processes.len() < 2 =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            };
             observations.push((
-                (pty.pid(), agent_pid),
+                (pty.pid(), agent_pid, wrapped_agent),
                 PaneObservation {
                     agent_process: None,
                     session_id,
@@ -911,7 +921,18 @@ impl DaemonSessionService {
         let with_cwd = ferryx_foundation::task::spawn_blocking(move || {
             observations
                 .into_iter()
-                .map(|((pid, agent_pid), mut seen)| {
+                .map(|((pid, agent_pid, wrapped_agent), mut seen)| {
+                    #[cfg(unix)]
+                    let agent_pid = agent_pid.or_else(|| {
+                        let (leader, agent) = (pid?, wrapped_agent.as_deref()?);
+                        crate::terminal::foreground::agent_in_session(leader, agent)
+                            .unwrap_or_else(|error| {
+                                tracing::warn!(%error, "Listing processes for a pane failed");
+                                None
+                            })
+                    });
+                    #[cfg(not(unix))]
+                    drop(wrapped_agent);
                     seen.agent_process = agent_pid.map(process_of);
                     seen.cwd = pid
                         .and_then(ferryx_foundation::util::process_cwd)
