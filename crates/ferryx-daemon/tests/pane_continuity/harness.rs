@@ -44,6 +44,8 @@ pub struct Stub {
     pub args: String,
     pub cwd: String,
     pub alive: bool,
+    /// Stubs still running when this one connected, so that no overlap goes unseen.
+    pub beside: Vec<u64>,
 }
 
 /// Every stub process that ever connected. Readers wait on `changed`.
@@ -54,6 +56,35 @@ pub struct Stubs {
     changed: watch::Receiver<u64>,
     #[cfg(windows)]
     bump: Arc<watch::Sender<u64>>,
+}
+
+/// Whether the stub's end of `stream` is still open, asked of the kernel: the reader thread may
+/// not have seen an end yet.
+fn still_open(stream: Option<&TcpStream>) -> bool {
+    #[cfg(unix)]
+    if let Some(stream) = stream {
+        use std::os::fd::AsRawFd as _;
+        let mut byte = 0u8;
+        // SAFETY: peeks at most one byte into a live buffer without blocking.
+        let read = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        return read > 0
+            || (read < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock);
+    }
+    #[cfg(windows)]
+    if let Some(stream) = stream {
+        // A shut down or reset peer has no address any more; an orderly end is left to the
+        // reader thread.
+        return stream.peer_addr().is_ok();
+    }
+    true
 }
 
 impl Stubs {
@@ -81,9 +112,16 @@ impl Stubs {
                     args: text("args"),
                     cwd: text("cwd"),
                     alive: true,
+                    beside: Vec::new(),
                 };
                 let index = {
                     let mut list = accepted.lock().unwrap();
+                    let mut stub = stub;
+                    stub.beside = list
+                        .iter()
+                        .filter(|(other, stream)| other.alive && still_open(stream.as_ref()))
+                        .map(|(other, _)| other.pid)
+                        .collect();
                     list.push((stub, Some(stream)));
                     list.len() - 1
                 };
@@ -154,6 +192,7 @@ impl Stubs {
             args: String::new(),
             cwd,
             alive: !handle.is_null(),
+            beside: Vec::new(),
         };
         let index = {
             let mut list = self.list.lock().unwrap();
@@ -360,6 +399,10 @@ impl Machine {
     }
 
     /// Sets a test switch for every daemon started from now on, and the processes it spawns.
+    pub fn switch_off(&mut self, switch: &'static str) {
+        self.switches.retain(|on| *on != switch);
+    }
+
     pub fn switch_on(&mut self, switch: &'static str) {
         self.switches.push(switch);
     }
@@ -563,7 +606,16 @@ pub struct Pair {
 impl Pair {
     pub async fn start() -> Self {
         // Short, so the daemon socket fits in a Unix socket address.
-        let root = tempfile::Builder::new().prefix("pc").tempdir().unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("pc");
+        // The sockets live below this, and macOS's own temporary directory leaves no room for
+        // their names within SUN_LEN.
+        let root = if cfg!(target_os = "macos") {
+            builder.tempdir_in("/tmp")
+        } else {
+            builder.tempdir()
+        }
+        .unwrap();
         let stubs = Stubs::listen();
         let mut owner = Machine::new(root.path().join("a"), &stubs.address);
         let mut viewer = Machine::new(root.path().join("b"), &stubs.address);

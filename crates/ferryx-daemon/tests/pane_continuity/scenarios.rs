@@ -9,6 +9,8 @@ use std::time::Duration;
 
 /// Test switches the daemon reads in `test-support` builds.
 const SKIP_RESUME_CLAIM_ENV: &str = "FERRYX_TEST_SKIP_RESUME_CLAIM";
+/// The daemon starts one queued restore and keeps the rest queued for as long as it lives.
+const RESTORE_ONE_THEN_HOLD_ENV: &str = "FERRYX_TEST_RESTORE_ONE_THEN_HOLD";
 const WITHOUT_CONTINUITY_ENV: &str = "FERRYX_TEST_WITHOUT_PANE_CONTINUITY";
 
 /// The UI's own operation JSON; the layout long poll below starts from it.
@@ -411,6 +413,15 @@ async fn assert_restored(pair: &Pair, panes: &[Pane], before: &Value) -> Value {
                 })
                 .await;
                 assert_eq!(row["running"], true, "a reopened shell runs: {row}");
+                let client = pair.owner.client();
+                let shown = bounded("the reopened shell's history", client.attach(&session, None))
+                    .await
+                    .expect("attach");
+                let history = String::from_utf8_lossy(&shown.history).into_owned();
+                assert!(
+                    history.contains("[Ferryx:") && history.contains("interrupted"),
+                    "no notice in the reopened shell: {history:?}"
+                );
                 assert_eq!(
                     row["continuity"]["recoveredFrom"],
                     session_of(before, &pane.leaf).as_str()
@@ -471,9 +482,11 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
         json!([browser.clone(), terminal.clone(), file.clone()]),
         json!([browser, file]),
     ];
-    for (index, tabs) in steps.iter().enumerate() {
+    // Twice, the second time with the sides swapped: every kind of change goes both ways.
+    let both = (0..2).flat_map(|pass| steps.iter().enumerate().map(move |step| (pass, step)));
+    for (pass, (index, tabs)) in both {
         let (revision, _) = viewer_layout(&pair, None).await;
-        let from_owner = index % 2 == 0;
+        let from_owner = (index + pass) % 2 == 0;
         let seen = if from_owner {
             let poll = viewer_layout(&pair, Some(revision));
             within_propagation("owner to viewer", async {
@@ -483,7 +496,7 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
         } else {
             let poll = owner_layout(&pair, Some(revision));
             within_propagation("viewer to owner", async {
-                tokio::join!(poll, publish_from_viewer(&pair, tabs)).0
+                tokio::join!(poll, publish_from_viewer(&pair, tabs.clone())).0
             })
             .await
         };
@@ -806,15 +819,32 @@ async fn scenario_g_handover_while_restores_are_queued() {
         .collect();
     publish_from_owner(&pair, json!(tabs)).await;
     let before = owner_layout(&pair, None).await.1;
+    pair.owner.switch_on(RESTORE_ONE_THEN_HOLD_ENV);
     pair.owner.kill();
     panes_hung_up(&pair).await;
     pair.restart_owner().await;
     let planned = owner_layout(&pair, None).await.1;
+    pair.stubs
+        .until("the one restore the daemon starts", |_| {
+            panes
+                .iter()
+                .filter_map(|pane| pane.conversation.as_ref())
+                .any(|id| pair.stubs.starts(id) == 2)
+        })
+        .await;
+    let queued = panes
+        .iter()
+        .filter_map(|pane| pane.conversation.as_ref())
+        .filter(|id| pair.stubs.starts(id) == 1)
+        .count();
+    assert_eq!(queued, panes.len() - 1, "restores queued at the handover");
+    pair.owner.switch_off(RESTORE_ONE_THEN_HOLD_ENV);
     pair.handover_owner().await;
     let restored = assert_restored(&pair, &panes, &before).await;
     assert_eq!(leaves(&restored), leaves(&planned), "handover changed ids");
     for pane in panes.iter().filter_map(|pane| pane.conversation.as_ref()) {
         assert_eq!(pair.stubs.live(pane).len(), 1);
+        assert_eq!(pair.stubs.starts(pane), 2, "one start per loss");
     }
 }
 
@@ -959,27 +989,21 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
     println!("scenario J seed {seed}");
     let mut random = StdRng::seed_from_u64(seed);
     let mut pair = Pair::start().await;
-    let mut panes = Vec::new();
-    for index in 1..=4 {
-        panes.push(spawn(&pair, &format!("agent-{index}"), Some(index)).await);
-    }
-    let tabs: Vec<Value> = panes
-        .iter()
-        .map(|pane| tab(&pane.leaf, "terminal", leaf(pane)))
-        .collect();
-    publish_from_owner(&pair, json!(tabs)).await;
-    let mut closed: Vec<String> = Vec::new();
+    let mut agents = 0;
+    // Closed panes, with how often their conversation had started when they were closed.
+    let mut closed: Vec<(String, u32, usize)> = Vec::new();
     for round in 0..30 {
-        if round % 10 == 5 {
-            let current = owner_layout(&pair, None).await.1;
-            let name = format!("agent-{}", closed.len() + 1);
-            let session = session_of(&current, &name);
-            let response = pair
-                .owner
-                .request(json!({"type": "close", "sessionId": session, "removePanes": true}))
-                .await;
-            assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
-            closed.push(name);
+        // A pane restored twice is parked by the product, so fresh ones keep arriving. The odd
+        // rounds spawn nothing: their kill follows the last restart closely.
+        if round % 2 == 0 {
+            for _ in 0..2 {
+                agents += 1;
+                add_agent(&pair, agents).await;
+            }
+        }
+        let closing = round % 10 == 5;
+        if closing {
+            pair.owner.switch_on(RESTORE_ONE_THEN_HOLD_ENV);
         }
         // Kill after a random number of further process events, so kills land mid-restore.
         let target = pair.stubs.all().len() + random.gen_range(0..=2);
@@ -988,26 +1012,102 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
             pair.stubs.until("process events", |stubs| stubs.len() >= target),
         )
         .await;
+        let tabs = owner_layout(&pair, None).await.1;
+        if let Some(broken) = violation(&pair, &closed, &tabs) {
+            panic!("seed {seed} round {round}, before the kill: {broken}");
+        }
         pair.owner.kill();
+        panes_hung_up(&pair).await;
+        let mark = pair.stubs.all().len();
         pair.restart_owner().await;
+        pair.stubs
+            .until("a restore of this round", |stubs| {
+                stubs.iter().skip(mark).any(|stub| conversation_of(stub).is_some())
+            })
+            .await;
+        if closing {
+            // One restore was started and the rest are held: a pane without a new process is in
+            // flight.
+            let tabs = owner_layout(&pair, None).await.1;
+            let new = pair.stubs.all().split_off(mark);
+            let (name, index) = (1..=agents)
+                .rev()
+                .map(|index| (format!("agent-{index}"), index))
+                .find(|(name, index)| {
+                    let id = conversation(*index);
+                    closed.iter().all(|(gone, ..)| gone != name)
+                        && leaves(&tabs).iter().any(|row| row.1 == *name)
+                        && !new.iter().any(|stub| stub.args.contains(&id))
+                })
+                .expect("a queued pane");
+            let session = session_of(&tabs, &name);
+            session_row_until(&pair, &session, |row| {
+                row["continuity"]["state"] == "restoring"
+            })
+            .await;
+            let starts = pair.stubs.starts(&conversation(index));
+            let response = pair
+                .owner
+                .request(json!({"type": "close", "sessionId": session, "removePanes": true}))
+                .await;
+            assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+            closed.push((name, index, starts));
+            pair.owner.switch_off(RESTORE_ONE_THEN_HOLD_ENV);
+        }
         let tabs = owner_layout(&pair, None).await.1;
         if let Some(broken) = violation(&pair, &closed, &tabs) {
             panic!("seed {seed} round {round}: {broken}");
         }
     }
+    assert_eq!(closed.len(), 3, "seed {seed}");
+    for (name, index, starts) in closed {
+        let now = pair.stubs.starts(&conversation(index));
+        assert_eq!(now, starts, "seed {seed}: closed pane {name} was started again");
+    }
 }
 
-/// The first rule of scenario J that does not hold: a conversation with two live processes, or
-/// a closed pane in the layout again.
-fn violation(pair: &Pair, closed: &[String], tabs: &Value) -> Option<String> {
-    let duplicate = (1..=4).find(|index| pair.stubs.live(&conversation(*index)).len() > 1);
-    if let Some(index) = duplicate {
-        return Some(format!("two live processes of conversation {index}"));
+/// Spawns agent `index` and adds its tab to the layout, which restores rewrite meanwhile.
+async fn add_agent(pair: &Pair, index: u32) {
+    let pane = spawn(pair, &format!("agent-{index}"), Some(index)).await;
+    let added = tab(&pane.leaf, "terminal", leaf(&pane));
+    bounded("the layout to take a new agent", async {
+        loop {
+            let (base, mut tabs) = owner_layout(pair, None).await;
+            tabs.as_array_mut().unwrap().push(added.clone());
+            let client = pair.owner.client();
+            let tabs = serde_json::from_value(tabs).unwrap();
+            let outcome = client.layout_put(WORKSPACE, None, base, tabs).await;
+            if !outcome.expect("layout put").conflict {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+fn conversation_of(stub: &Stub) -> Option<&str> {
+    let at = stub.args.find("c0ffee00-")?;
+    stub.args.get(at..at + 36)
+}
+
+/// The first rule of scenario J that does not hold: a conversation that ever had two live
+/// processes, or a closed pane in the layout again.
+fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Option<String> {
+    let all = pair.stubs.all();
+    for stub in &all {
+        let Some(id) = conversation_of(stub) else { continue };
+        let overlapped = all.iter().any(|other| {
+            stub.beside.contains(&other.pid) && conversation_of(other) == Some(id)
+        });
+        if overlapped {
+            let index: u64 = id[24..].parse().unwrap();
+            return Some(format!("two live processes of conversation {index}"));
+        }
     }
     closed
         .iter()
-        .find(|name| leaves(tabs).iter().any(|row| row.1 == **name))
-        .map(|name| format!("closed pane {name} returned"))
+        .find(|(name, ..)| leaves(tabs).iter().any(|row| row.1 == *name))
+        .map(|(name, ..)| format!("closed pane {name} returned"))
 }
 
 /// Shows that J's checker catches what the resume claim prevents.
