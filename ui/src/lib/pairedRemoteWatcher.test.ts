@@ -412,8 +412,8 @@ describe("paired panes whose owner restores them", () => {
     const owner = {
       context: { hostId: HOST_ID, generation: "1" },
       capabilities: vi.fn(async () => ({})),
-      sessions: vi.fn(async () => ({ sessions: rows })),
-      session: vi.fn(async () => ({ status: "expired" })),
+      sessions: vi.fn(async () => ({ sessions: rows, completeness: "complete" })),
+      session: vi.fn(async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; }),
     };
     let emit: (status: TerminalRemoteStatus) => void = () => {};
     const stop = startPairedRemoteWatcher({
