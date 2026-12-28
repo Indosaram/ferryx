@@ -540,9 +540,6 @@ impl Default for ServiceInner {
 #[derive(Clone)]
 pub struct RemoteApprovalService {
     inner: Arc<Mutex<ServiceInner>>,
-    /// Held from reading the broker's approvals until they are applied, so a sync holding an older
-    /// list cannot drop an offer a newer sync has made.
-    broker_sync: Arc<tokio::sync::Mutex<()>>,
     vault: Arc<RwLock<Option<Arc<VaultBrokerSlot>>>>,
     machine_events: Arc<RwLock<Option<Arc<MachineEvents>>>>,
     paired_hosts: Arc<RwLock<Option<PairedHostService>>>,
@@ -565,7 +562,6 @@ impl RemoteApprovalService {
         let (resolved_tx, _) = broadcast::channel(64);
         Self {
             inner: Arc::new(Mutex::new(ServiceInner::default())),
-            broker_sync: Arc::new(tokio::sync::Mutex::new(())),
             vault: Arc::new(RwLock::new(None)),
             machine_events: Arc::new(RwLock::new(None)),
             paired_hosts: Arc::new(RwLock::new(None)),
@@ -805,7 +801,6 @@ impl RemoteApprovalService {
     /// nonces, and broadcasts `remoteApprovalResolved` for any vault approval decided locally or
     /// timed out.
     pub async fn sync_broker_approvals(&self, broker: &Arc<Broker>) {
-        let _sync = self.broker_sync.lock().await;
         let broker_for_read = Arc::clone(broker);
         let read = ferryx_foundation::task::spawn_blocking(move || {
             let approvals = broker_for_read.owner_approvals_list()?;
