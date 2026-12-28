@@ -253,6 +253,11 @@ trait ContinuityFile:
     Clone + Default + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static
 {
     fn schema_version(&self) -> u32;
+
+    /// What can be kept of a file that does not parse as a whole, or `None` for nothing.
+    fn salvage(_bytes: &[u8]) -> Option<Self> {
+        None
+    }
 }
 
 impl ContinuityFile for PaneLayouts {
@@ -270,6 +275,20 @@ impl ContinuityFile for WorkspaceViews {
 impl ContinuityFile for PaneRecords {
     fn schema_version(&self) -> u32 {
         self.header.schema_version
+    }
+
+    /// Every record that parses on its own, under a header that parses.
+    fn salvage(bytes: &[u8]) -> Option<Self> {
+        let mut file: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let records = file.get_mut("records")?.as_object_mut()?;
+        records.retain(|id, record| {
+            let parsed = PaneRecord::deserialize(&*record);
+            if let Err(error) = &parsed {
+                tracing::warn!(session_id = %id, %error, "Leaving out an unreadable pane record");
+            }
+            parsed.is_ok()
+        });
+        serde_json::from_value(file).ok()
     }
 }
 
@@ -332,13 +351,18 @@ impl<T: ContinuityFile> Document<T> {
 }
 
 fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
+    let mut kept = None;
     let problem = match std::fs::read(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
         Err(error) => error.to_string(),
         Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
             Ok(value) if value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION => return value,
             Ok(value) => format!("unsupported schema version {}", value.schema_version()),
-            Err(error) => error.to_string(),
+            Err(error) => {
+                kept = T::salvage(&bytes)
+                    .filter(|value| value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION);
+                error.to_string()
+            }
         },
     };
     let now_ms = SystemTime::now()
@@ -360,7 +384,14 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
             "pane continuity file unusable and not set aside; starting empty"
         ),
     }
-    T::default()
+    let Some(kept) = kept else {
+        return T::default();
+    };
+    // Written back at once: a daemon that changes nothing must not leave the good part only aside.
+    if let Err(error) = write_private_json(path, &kept) {
+        tracing::warn!(%error, path = %path.display(), "Could not rewrite the readable pane records");
+    }
+    kept
 }
 
 /// The daemon's durable pane layouts and pane records.

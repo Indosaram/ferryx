@@ -181,6 +181,41 @@ impl Daemon {
         Arc::clone(&self.service).run_pane_restores().await;
     }
 
+    /// Ends the daemon with its records as they are and starts the next one on the same state.
+    async fn crash(self) -> Self {
+        self.service.pane_continuity.set_writes_closed(true);
+        for session_id in self.service.terminal_service.list_sessions() {
+            self.service
+                .terminal_service
+                .close_session(&session_id)
+                .await
+                .unwrap();
+        }
+        let server = DaemonServer::new_with_paths(
+            Some(self.home.join("state/config")),
+            Some(self.home.join("state/auth")),
+        );
+        server
+            .handle_register_workspace("ws", self.repo.to_str().unwrap())
+            .unwrap();
+        Self {
+            service: server.session_service.clone(),
+            server,
+            home: self.home,
+            repo: self.repo,
+        }
+    }
+
+    /// Makes the pane's recorded process one that no longer runs.
+    async fn lose(&self, session_id: &str) {
+        let mut record = self.current(session_id);
+        record.processes = vec![PaneProcess {
+            pid: u32::MAX,
+            start_time: Some(1),
+        }];
+        self.seed(vec![record]).await;
+    }
+
     pub(super) fn current(&self, session_id: &str) -> PaneRecord {
         let id = self.service.pane_records.current_id(session_id);
         self.service.pane_continuity.records().records[&id].clone()
@@ -459,6 +494,37 @@ fn retrying_an_agent_pane_resumes_its_conversation() {
             daemon.ready(&record.session_id).await;
             assert!(daemon.launches()[0].contains(&id));
             daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn an_agent_lost_in_two_crashes_fails_while_others_return() {
+    isolated(
+        "resume::an_agent_lost_in_two_crashes_fails_while_others_return",
+        |mut daemon| async move {
+            let bad = daemon.agent("bad", &uuid());
+            daemon.seed(vec![bad]).await;
+            for attempt in 1..=2 {
+                daemon.lose("bad").await;
+                daemon.plan().await;
+                daemon.restore().await;
+                let bad = daemon.current("bad");
+                assert_eq!((bad.state, bad.attempts), (PaneState::Running, attempt));
+                daemon = daemon.crash().await;
+            }
+            daemon.lose("bad").await;
+            let good = daemon.agent("good", &uuid());
+            daemon.seed(vec![good]).await;
+            daemon.lose("good").await;
+
+            daemon.plan().await;
+            daemon.restore().await;
+
+            let bad = daemon.current("bad");
+            assert_eq!(bad.state, PaneState::NotRunning);
+            assert_eq!(bad.continuity.state, PaneContinuityState::Failed);
+            assert_eq!(daemon.current("good").state, PaneState::Running);
         },
     );
 }
