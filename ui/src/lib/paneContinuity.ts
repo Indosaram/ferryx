@@ -70,5 +70,5 @@ export function paneRetryRefusal(code: unknown, details: unknown, fallback: stri
     typeof survivorPid === "number" ? `pid ${survivorPid}` : "",
   ].filter(Boolean).join(", ");
   if (!named) return "This terminal cannot be restored right now.";
-  return `An agent (${named}) is still running. Close this pane to end it, or end it yourself, then Retry.`;
+  return `An agent (${named}) is still running. End that process, then Retry. Closing this pane ends it only if the process is this pane's own.`;
 }
