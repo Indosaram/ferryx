@@ -918,17 +918,76 @@ export function rdInput(rdSessionId: string, events: RdInputEvent[]): Promise<vo
   return rdInvoke<void>("cmd_rd_input", { rdSessionId, events });
 }
 
+let activeInputCaptureOwner: symbol | null = null;
+let inputCaptureQueue: Promise<void> = Promise.resolve();
+
+function enqueueInputCaptureSync(task: () => Promise<void>): Promise<void> {
+  const next = inputCaptureQueue.catch(() => undefined).then(task);
+  inputCaptureQueue = next.catch(() => undefined);
+  return next;
+}
+
 export async function rdSetInputCapture(
   sessionId: string | null,
   captureShortcuts: boolean,
   remapCmdToCtrl: boolean,
+  fullscreen = false,
 ): Promise<void> {
   if (!isTauri()) return;
-  await rdInvoke<void>("cmd_rd_set_input_capture", {
+  const args: Record<string, unknown> = {
     sessionId,
     captureShortcuts,
     remapCmdToCtrl,
-  });
+  };
+  if (fullscreen) args.fullscreen = true;
+  await rdInvoke<void>("cmd_rd_set_input_capture", args);
+}
+
+/**
+ * Coordinates `cmd_rd_set_input_capture` across multiple mounted `RemoteDesktopPane` instances
+ * (e.g. hidden tabs kept alive by `GlobalRemoteDesktopCanvas` alongside an active pane) so an
+ * inactive or unmounting pane never clears the active pane's native shortcut capture. IPC writes
+ * are serialized in FIFO order so tab switches never reorder a stale clear behind a new claim.
+ */
+export function claimRdInputCapture(
+  ownerId: symbol,
+  sessionId: string | null,
+  captureShortcuts: boolean,
+  remapCmdToCtrl: boolean,
+  fullscreen = false,
+): Promise<void> {
+  const active = sessionId !== null && (captureShortcuts || fullscreen);
+  if (active) {
+    activeInputCaptureOwner = ownerId;
+    return enqueueInputCaptureSync(() =>
+      rdSetInputCapture(sessionId, captureShortcuts, remapCmdToCtrl, fullscreen),
+    );
+  }
+  if (activeInputCaptureOwner !== null && activeInputCaptureOwner !== ownerId) {
+    return Promise.resolve();
+  }
+  activeInputCaptureOwner = null;
+  return enqueueInputCaptureSync(() =>
+    rdSetInputCapture(null, false, remapCmdToCtrl, false),
+  );
+}
+
+export function releaseRdInputCapture(
+  ownerId: symbol,
+  remapCmdToCtrl = false,
+): Promise<void> {
+  if (activeInputCaptureOwner !== null && activeInputCaptureOwner !== ownerId) {
+    return Promise.resolve();
+  }
+  activeInputCaptureOwner = null;
+  return enqueueInputCaptureSync(() =>
+    rdSetInputCapture(null, false, remapCmdToCtrl, false),
+  );
+}
+
+export function __resetRdInputCaptureForTests(): void {
+  activeInputCaptureOwner = null;
+  inputCaptureQueue = Promise.resolve();
 }
 
 export async function rdReadLocalClipboard(): Promise<string> {

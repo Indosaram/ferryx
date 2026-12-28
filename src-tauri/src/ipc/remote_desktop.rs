@@ -9,7 +9,9 @@ pub fn cmd_rd_supported() -> bool {
 }
 
 #[cfg(feature = "remote-desktop")]
-pub use ferryx_rd_viewer::{transport, viewer, wire, RdCaptureTarget, RdPage, RemoteDesktopState};
+pub use ferryx_rd_viewer::{
+    transport, viewer, wire, RdCaptureMode, RdCaptureTarget, RdPage, RemoteDesktopState,
+};
 
 #[cfg(feature = "remote-desktop")]
 pub mod mic;
@@ -64,6 +66,7 @@ pub mod commands {
         session_id: Option<String>,
         capture_shortcuts: bool,
         remap_cmd_to_ctrl: bool,
+        fullscreen: Option<bool>,
     ) -> Result<(), IpcError> {
         ferryx_rd_viewer::commands::set_input_capture(
             window,
@@ -71,6 +74,7 @@ pub mod commands {
             session_id,
             capture_shortcuts,
             remap_cmd_to_ctrl,
+            fullscreen,
         )
         .await
     }

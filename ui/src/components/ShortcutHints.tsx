@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { formatBindingLabel, isMacShortcutPlatform, matchesBinding, resolveBinding, resolvedShortcuts, type ShortcutActionId, type ShortcutPreset } from "../lib/shortcuts";
+import { formatBindingLabel, isMacShortcutPlatform, isRemoteDesktopCapturingKeys, matchesBinding, resolveBinding, resolvedShortcuts, type ShortcutActionId, type ShortcutPreset } from "../lib/shortcuts";
 import { useShortcutOverrides } from "../lib/shortcutOverrides";
 
 export type ShortcutHintContext = {
@@ -138,7 +138,7 @@ export function ShortcutHints(props: ShortcutHintsProps) {
       setHints(next);
     };
     const update = (event: KeyboardEvent) => {
-      if (composing || event.isComposing || event.keyCode === 229 || event.getModifierState("AltGraph")
+      if (isRemoteDesktopCapturingKeys() || composing || event.isComposing || event.keyCode === 229 || event.getModifierState("AltGraph")
         || !["Meta", "Control", "Alt", "Shift"].includes(event.key)) {
         clear();
         return;

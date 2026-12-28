@@ -41,6 +41,7 @@ import { toIpcError } from "../lib/tauri";
 import { isMacHost } from "../lib/platform";
 import {
   classifyWheelEvent,
+  claimRdInputCapture,
   domEventModifiersMask,
   formatRdDisplayMode,
   isCrossOsRemapApplicable,
@@ -71,7 +72,6 @@ import {
   rdSetAudioDevice,
   rdSetAudioMuted,
   rdSetDisplayMode,
-  rdSetInputCapture,
   rdSetOptions,
   rdSetStreamOptions,
   rdSpecialKey,
@@ -82,6 +82,7 @@ import {
   rdWriteLocalClipboard,
   readRdInputPreferences,
   registerRemoteDesktopShortcutCapture,
+  releaseRdInputCapture,
   splitUnicodeTextChunks,
   writeRdInputPreference,
   type RdConnectionState,
@@ -134,6 +135,8 @@ export type RemoteDesktopPaneProps = {
   visible: boolean;
   /** True while pane drop feedback covers this pane; input is suspended so the drop wins. */
   occluded?: boolean;
+  /** True in dedicated full-canvas Remote Desktop mode so keyboard focus moves to remote input automatically. */
+  autoFocus?: boolean;
 };
 
 type OpenMenu = "display" | "keys" | "quality" | "clipboard" | "files" | null;
@@ -253,9 +256,74 @@ const updateSurfaceBounds = rdSurfaceUpdateBounds as (
   visible: boolean,
 ) => Promise<void>;
 
+type RdDomKeyEvent = {
+  key: string;
+  code: string;
+  keyCode: number;
+  repeat: boolean;
+  isComposing: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+  getModifierState?: (key: "CapsLock") => boolean;
+  preventDefault: () => void;
+  stopPropagation: () => void;
+};
+
 /** `Ctrl+Shift+Alt+S` toggles the stats HUD and is never forwarded to the remote host. */
-function isStatsShortcut(event: KeyboardEvent<HTMLElement>): boolean {
-  return event.ctrlKey && event.shiftKey && event.altKey && !event.metaKey && event.nativeEvent.code === "KeyS";
+function isStatsShortcut(event: Pick<RdDomKeyEvent, "ctrlKey" | "shiftKey" | "altKey" | "metaKey" | "code">): boolean {
+  return event.ctrlKey && event.shiftKey && event.altKey && !event.metaKey && event.code === "KeyS";
+}
+
+/** `Ctrl+Shift+Alt+F` exits fullscreen mode locally even while fullscreen captures all other keys. */
+function isFullscreenExitShortcut(
+  event: Pick<RdDomKeyEvent, "ctrlKey" | "shiftKey" | "altKey" | "metaKey" | "code">,
+): boolean {
+  return event.ctrlKey && event.shiftKey && event.altKey && !event.metaKey && event.code === "KeyF";
+}
+
+const NON_TEXT_SPECIAL_CODE_RE =
+  /^(F([1-9]|1[0-9]|2[0-4])|Insert|PrintScreen|ScrollLock|Pause|ContextMenu|CapsLock|NumLock|Shift(Left|Right)|Control(Left|Right)|Alt(Left|Right)|Meta(Left|Right)|OS(Left|Right)|Lang[1-5]|Convert|NonConvert|KanaMode|(Audio)?Volume(Up|Down|Mute))$/;
+
+function fallbackDomCodeFromKey(key: string): string {
+  switch (key) {
+    case "HangulMode":
+      return "Lang1";
+    case "HanjaMode":
+      return "Lang2";
+    case "KanjiMode":
+    case "KanaMode":
+      return "KanaMode";
+    case "Convert":
+    case "NonConvert":
+    case "PrintScreen":
+    case "Pause":
+    case "ContextMenu":
+    case "Escape":
+    case "Tab":
+    case "CapsLock":
+    case "NumLock":
+    case "ScrollLock":
+    case "Insert":
+      return key;
+    case "AudioVolumeUp":
+      return "VolumeUp";
+    case "AudioVolumeDown":
+      return "VolumeDown";
+    case "AudioVolumeMute":
+      return "VolumeMute";
+    default:
+      return /^F([1-9]|1[0-9]|2[0-4])$/.test(key) ? key : "";
+  }
+}
+
+function isEditableElementOutsidePane(element: Element | null, imeProxy: HTMLTextAreaElement | null): boolean {
+  if (!element || element === imeProxy) return false;
+  const tag = element.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((element as HTMLElement).isContentEditable) return true;
+  return element.closest?.("[role='dialog'], [role='alertdialog'], [role='menu'], [aria-modal='true'], [data-shortcut-recorder]") !== null;
 }
 
 let crcTable: Uint32Array | null = null;
@@ -374,8 +442,16 @@ type CursorShape = { shapeId: number | null; url: string | null; css: string | u
  * motion while Pointer Lock holds the mouse. A modal dialog suspends all input; on Windows/Linux it
  * also hides the native child surface, which would otherwise paint over the dialog.
  */
-export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: RemoteDesktopPaneProps) {
+export function RemoteDesktopPane({
+  hostId,
+  label,
+  visible,
+  occluded = false,
+  autoFocus = false,
+}: RemoteDesktopPaneProps) {
   const session = useRemoteDesktopSession(hostId);
+  const inputCaptureOwnerIdRef = useRef<symbol | null>(null);
+  if (!inputCaptureOwnerIdRef.current) inputCaptureOwnerIdRef.current = Symbol("rd-pane");
   const rootRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const controlsRef = useRef<HTMLDivElement | null>(null);
@@ -402,6 +478,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const isFullscreenRef = useRef(false);
   const nativeFullscreenRef = useRef(false);
   const fullscreenSeqRef = useRef(0);
+  const fullscreenCapturingRef = useRef(false);
+  const previousOpenMenuRef = useRef<OpenMenu>(null);
   const hoverExpandBlockedRef = useRef(false);
   const pointerInsideControlsRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
@@ -1219,14 +1297,85 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   }), [hostId, enterFullscreen]);
 
   const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive;
-  const capturingKeys = inputEnabled && captureShortcuts && !openMenu;
+  // Fullscreen mode always captures all keyboard shortcuts (leaving only local escape hatches).
+  const effectiveCaptureShortcuts = captureShortcuts || isFullscreen;
+  const capturingKeys = inputEnabled && effectiveCaptureShortcuts && !openMenu && !confirmDisconnect;
+  const fullscreenCapturing = isFullscreen && capturingKeys && !detailsOpen;
+  fullscreenCapturingRef.current = fullscreenCapturing;
+
+  // Auto-focus remote keyboard input when entering dedicated RD mode, switching RD tabs, or
+  // entering fullscreen so shortcuts immediately go to the remote desktop instead of leaking.
+  useEffect(() => {
+    if (!inputEnabled || detailsOpen || confirmDisconnect) return;
+    if (!autoFocus && !isFullscreen) return;
+    const active = document.activeElement;
+    if (active === imeProxyRef.current || active === canvasRef.current) return;
+    if (!isFullscreen) {
+      if (controlsRef.current && active && controlsRef.current.contains(active)) return;
+      if (isEditableElementOutsidePane(active, imeProxyRef.current)) return;
+    } else if (active?.closest?.("[role='dialog'], [aria-modal='true']")) {
+      return;
+    }
+    focusRemoteInput();
+  }, [inputEnabled, autoFocus, isFullscreen, detailsOpen, confirmDisconnect, focusRemoteInput]);
+
+  // Return keyboard focus to the remote desktop when a toolbar menu closes.
+  useEffect(() => {
+    const prev = previousOpenMenuRef.current;
+    previousOpenMenuRef.current = openMenu;
+    if (prev !== null && openMenu === null && inputEnabled && (autoFocus || isFullscreen) && !detailsOpen && !confirmDisconnect) {
+      focusRemoteInput();
+    }
+  }, [openMenu, inputEnabled, autoFocus, isFullscreen, detailsOpen, confirmDisconnect, focusRemoteInput]);
+
+  // Restore remote input focus when the app window regains OS focus in dedicated or fullscreen RD.
+  useEffect(() => {
+    if (!inputEnabled || detailsOpen || confirmDisconnect) return;
+    if (!autoFocus && !isFullscreen) return;
+    const onWindowFocus = () => {
+      const active = document.activeElement;
+      if (active === imeProxyRef.current || active === canvasRef.current) return;
+      if (controlsRef.current && active && controlsRef.current.contains(active)) return;
+      if (isEditableElementOutsidePane(active, imeProxyRef.current)) return;
+      focusRemoteInput();
+    };
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
+  }, [inputEnabled, autoFocus, isFullscreen, detailsOpen, confirmDisconnect, focusRemoteInput]);
+
+  // Best-effort browser Keyboard Lock API in fullscreen (WebView2 / Chromium runtimes).
+  useEffect(() => {
+    if (!fullscreenCapturing || typeof navigator === "undefined") return;
+    const kb = (navigator as Navigator & {
+      keyboard?: { lock?: (keyCodes?: string[]) => Promise<void>; unlock?: () => void };
+    }).keyboard;
+    if (typeof kb?.lock !== "function") return;
+    void Promise.resolve(kb.lock()).catch(() => undefined);
+    return () => {
+      try {
+        kb.unlock?.();
+      } catch {
+        // Ignore unlock failures when the runtime has already released the keyboard lock.
+      }
+    };
+  }, [fullscreenCapturing]);
 
   // Forward native menu shortcuts (e.g. macOS AppKit Cmd+W/Cmd+T/Cmd+N) to the remote host while capturing.
   useEffect(() => {
     if (!capturingKeys) return;
     return registerRemoteDesktopShortcutCapture((action) => {
       const sid = sessionIdRef.current;
-      if (!sid || !isInputTargetFocused()) return false;
+      if (!sid) return false;
+      if (!isInputTargetFocused()) {
+        if (!fullscreenCapturingRef.current) return false;
+        const active = document.activeElement;
+        if (
+          (controlsRef.current && active && controlsRef.current.contains(active))
+          || isEditableElementOutsidePane(active, imeProxyRef.current)
+        ) {
+          return false;
+        }
+      }
       void rdSpecialKey(sid, action).catch((error: unknown) => {
         showNotice("error", rdErrorMessage(toIpcError(error)));
       });
@@ -1234,25 +1383,30 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     });
   }, [capturingKeys, isInputTargetFocused, showNotice]);
 
-  // Sync the native input capture gate so OS-level monitors yield app shortcuts and apply
-  // cross-OS Cmd ↔ Ctrl remapping while the remote desktop surface holds focus.
+  // Sync the native input capture gate so OS-level monitors yield app shortcuts, apply cross-OS
+  // Cmd ↔ Ctrl remapping, and enable fullscreen all-keys capture while this pane owns input.
   useEffect(() => {
-    const activeCapture = capturingKeys && inputFocused && rdSessionId !== null;
-    void rdSetInputCapture(
+    const ownerId = inputCaptureOwnerIdRef.current!;
+    const activeCapture = capturingKeys && (inputFocused || fullscreenCapturing) && rdSessionId !== null;
+    void claimRdInputCapture(
+      ownerId,
       activeCapture ? rdSessionId : null,
       activeCapture,
       remapCmdToCtrl,
+      activeCapture && fullscreenCapturing,
     ).catch((error: unknown) => {
       console.warn("Remote desktop input capture sync failed", error);
     });
-  }, [capturingKeys, inputFocused, rdSessionId, remapCmdToCtrl]);
+  }, [capturingKeys, inputFocused, fullscreenCapturing, rdSessionId, remapCmdToCtrl]);
 
   useEffect(() => () => {
     if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(imeClearRafRef.current);
       imeClearRafRef.current = null;
     }
-    void rdSetInputCapture(null, false, false).catch(() => undefined);
+    if (inputCaptureOwnerIdRef.current) {
+      void releaseRdInputCapture(inputCaptureOwnerIdRef.current, false).catch(() => undefined);
+    }
   }, []);
 
   useEffect(() => {
@@ -1678,29 +1832,58 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     sendPointerPosition(event.clientX, event.clientY);
   };
 
-  const handleKey = (event: KeyboardEvent<HTMLElement>, down: boolean) => {
+  const processKeyEvent = (event: RdDomKeyEvent, down: boolean) => {
     if (isStatsShortcut(event)) {
       event.preventDefault();
       event.stopPropagation();
-      if (down && !event.nativeEvent.repeat) {
+      if (down && !event.repeat) {
         writeRdPreference("statsOpen", !statsOpen);
         toggleStats();
       }
       return;
     }
+    if (isFullscreenRef.current && isFullscreenExitShortcut(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (down && !event.repeat) {
+        exitFullscreen();
+      }
+      return;
+    }
     if (!inputEnabled) return;
 
+    const code = event.code || fallbackDomCodeFromKey(event.key);
+    const hasCommandModifier = event.ctrlKey || event.metaKey || event.altKey;
+    const releasingTrackedKey = !down && code !== "" && pressedKeysRef.current.has(code);
+
     if (imeMode === "local") {
-      // Let active IME composition and dead keys pass through without preventDefault() so the
-      // local IME commits cleanly via compositionend.
+      // Let unmodified active IME composition and unmodified dead keys pass through without
+      // preventDefault() so the local IME commits cleanly via compositionend. Modified chords
+      // (Option+E/N/U/I/`, Korean-IME Ctrl/Cmd/Alt shortcuts), non-text special keys when idle,
+      // and key-ups for already-pressed keys must still forward to the remote host.
+      const activelyComposing = imeComposingRef.current || event.isComposing;
+      const imeTagged = event.keyCode === 229 || event.key === "Process" || event.key === "Dead";
       if (
-        imeComposingRef.current
-        || event.nativeEvent.isComposing
-        || event.nativeEvent.keyCode === 229
-        || event.key === "Process"
-        || event.key === "Dead"
+        !releasingTrackedKey
+        && !hasCommandModifier
+        && (activelyComposing || (imeTagged && !NON_TEXT_SPECIAL_CODE_RE.test(code)))
       ) {
         return;
+      }
+      if (down && hasCommandModifier && activelyComposing) {
+        // Interrupting an active local IME composition with a modified chord calls preventDefault()
+        // below, which can suppress compositionend on WebView2/WebKitGTK; reset local IME state
+        // immediately so subsequent typing is never wedged.
+        imeComposingRef.current = false;
+        setPreeditText("");
+        lastComposedTextRef.current = null;
+        compositionTailCharRef.current = null;
+        suppressedTailCodeRef.current = null;
+        if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(imeClearRafRef.current);
+          imeClearRafRef.current = null;
+        }
+        if (imeProxyRef.current) imeProxyRef.current.value = "";
       }
       if (down) {
         lastComposedTextRef.current = null;
@@ -1712,7 +1895,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
         }
         if (compositionTailCharRef.current !== null) {
           if (
-            !event.nativeEvent.repeat
+            !event.repeat
             && !event.ctrlKey
             && !event.altKey
             && !event.metaKey
@@ -1722,23 +1905,21 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
             // Suppress WKWebView's duplicate post-compositionend keydown so a spurious raw
             // KeyDown or second UnicodeText is never sent after the committed syllable.
             compositionTailCharRef.current = null;
-            suppressedTailCodeRef.current = event.nativeEvent.code || null;
+            suppressedTailCodeRef.current = code || null;
             event.preventDefault();
             event.stopPropagation();
             return;
           }
           compositionTailCharRef.current = null;
         }
-      } else if (suppressedTailCodeRef.current && event.nativeEvent.code === suppressedTailCodeRef.current) {
+      } else if (suppressedTailCodeRef.current && code === suppressedTailCodeRef.current) {
         suppressedTailCodeRef.current = null;
         event.preventDefault();
         event.stopPropagation();
         return;
       }
       if (
-        !event.ctrlKey
-        && !event.metaKey
-        && !event.altKey
+        !hasCommandModifier
         && event.key.length > 0
         && hasNonAsciiPrintable(event.key)
       ) {
@@ -1748,7 +1929,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           sendUnicodeChunks(event.key);
           return;
         }
-        if (!event.nativeEvent.code || !pressedKeysRef.current.has(event.nativeEvent.code)) {
+        if (!code || !pressedKeysRef.current.has(code)) {
           return;
         }
       }
@@ -1757,10 +1938,9 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       compositionTailCharRef.current = null;
     }
 
-    if (!event.nativeEvent.code) return;
+    if (!code) return;
     event.preventDefault();
     event.stopPropagation();
-    const code = event.nativeEvent.code;
     if (pointerLocked && code === "Escape") {
       // Escape is the user's way out of the lock; it is never forwarded while locked.
       if (down) {
@@ -1771,7 +1951,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     }
     const modifiers = domEventModifiersMask(event);
     if (down) {
-      if (event.nativeEvent.repeat && pressedKeysRef.current.has(code)) {
+      if (event.repeat && pressedKeysRef.current.has(code)) {
         send({ kind: "key", code, down: true, modifiers });
         return;
       }
@@ -1791,6 +1971,59 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
         send({ kind: "key", code: held, down: false, modifiers: releaseMods });
       }
     }
+  };
+
+  const processKeyEventRef = useRef(processKeyEvent);
+  processKeyEventRef.current = processKeyEvent;
+
+  // Fullscreen safety net: if toolbar auto-hide or window re-activation drops DOM focus onto
+  // `document.body`, intercept the keystroke at `window`, refocus the IME proxy, and forward it.
+  useEffect(() => {
+    if (!fullscreenCapturing) return;
+    const handleWindowKey = (down: boolean) => (event: globalThis.KeyboardEvent) => {
+      if (event.target === imeProxyRef.current || event.target === canvasRef.current) return;
+      const active = document.activeElement;
+      const localEscapeHatch = isFullscreenExitShortcut(event) || isStatsShortcut(event);
+      if (!localEscapeHatch) {
+        if (controlsRef.current && active && controlsRef.current.contains(active)) return;
+        if (isEditableElementOutsidePane(active, imeProxyRef.current)) return;
+        if (
+          active
+          && active !== document.body
+          && active !== document.documentElement
+          && active !== rootRef.current
+        ) {
+          return;
+        }
+        focusRemoteInput();
+      }
+      processKeyEventRef.current(event, down);
+    };
+    const onKeyDown = handleWindowKey(true);
+    const onKeyUp = handleWindowKey(false);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+    };
+  }, [fullscreenCapturing, focusRemoteInput]);
+
+  const handleKey = (event: KeyboardEvent<HTMLElement>, down: boolean) => {
+    processKeyEvent({
+      key: event.key,
+      code: event.nativeEvent.code,
+      keyCode: event.nativeEvent.keyCode,
+      repeat: event.nativeEvent.repeat,
+      isComposing: event.nativeEvent.isComposing,
+      ctrlKey: event.ctrlKey,
+      shiftKey: event.shiftKey,
+      altKey: event.altKey,
+      metaKey: event.metaKey,
+      getModifierState: (key) => event.getModifierState(key),
+      preventDefault: () => event.preventDefault(),
+      stopPropagation: () => event.stopPropagation(),
+    }, down);
   };
 
   const handleCompositionStart = () => {
@@ -2223,6 +2456,9 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (active instanceof HTMLElement && controlsRef.current?.contains(active)) {
       active.blur();
     }
+    if (inputEnabled) {
+      focusRemoteInput();
+    }
   };
 
   const toggleMenu = (menu: Exclude<OpenMenu, null>, trigger: HTMLElement | null) => {
@@ -2341,6 +2577,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       data-testid="remote-desktop-pane"
       data-rd-state={status}
       data-rd-fullscreen={isFullscreen ? "true" : "false"}
+      data-rd-fullscreen-capture={fullscreenCapturing ? "true" : "false"}
       data-rd-native={presentBackend === "wgpu" ? "true" : "false"}
       data-rd-presented={nativePresented ? "true" : "false"}
       data-rd-interactive={paneInteractive ? "true" : "false"}
@@ -3303,7 +3540,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 data-testid="rd-fullscreen-toggle"
                 aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
                 aria-pressed={isFullscreen}
-                title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                title={isFullscreen ? "Exit fullscreen (Ctrl+Shift+Alt+F)" : "Fullscreen"}
                 className={toolbarBtn(isFullscreen)}
                 onClick={handleToggleFullscreen}
               >

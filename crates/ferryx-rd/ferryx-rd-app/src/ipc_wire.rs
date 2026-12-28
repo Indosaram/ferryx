@@ -420,10 +420,10 @@ pub fn dom_code_to_key(code: &str) -> Option<u16> {
         "NumpadDecimal" => 65,
         "NumpadMultiply" => 67,
         "NumpadAdd" => 69,
-        "NumLock" => 71,
-        "AudioVolumeUp" => 72,
-        "AudioVolumeDown" => 73,
-        "AudioVolumeMute" => 74,
+        "NumLock" | "NumpadClear" => 71,
+        "AudioVolumeUp" | "VolumeUp" => 72,
+        "AudioVolumeDown" | "VolumeDown" => 73,
+        "AudioVolumeMute" | "VolumeMute" => 74,
         "NumpadDivide" => 75,
         "NumpadEnter" => 76,
         "NumpadSubtract" => 78,
@@ -747,8 +747,21 @@ impl InputMapper {
             }
         });
         if key == 57 {
-            // Caps Lock toggles on press; the release carries no state.
+            // Windows/Linux fire keydown+keyup on every CapsLock press, so keyup carries no
+            // transition. macOS fires only keydown when turning CapsLock ON and only keyup
+            // (with CAPS_LOCK cleared in modifiers) when turning CapsLock OFF.
             if !down {
+                if self.local_is_macos
+                    && self.caps_lock
+                    && target_mods.is_some_and(|target| !target.contains(Modifiers::CAPS_LOCK))
+                {
+                    let mut out = target_mods
+                        .map(|target| self.sync_held_modifiers(target, None))
+                        .unwrap_or_default();
+                    self.caps_lock = false;
+                    out.push(self.event(InputEventType::FlagsChanged, key, 0.0, 0.0));
+                    return out;
+                }
                 return Vec::new();
             }
             let mut out = target_mods
@@ -1538,6 +1551,59 @@ mod tests {
         assert_eq!(dom_code_to_key("Convert"), Some(104));
         assert_eq!(dom_code_to_key("KanaMode"), Some(104));
         assert_eq!(dom_code_to_key("Help"), Some(114));
+        assert_eq!(dom_code_to_key("NumpadClear"), Some(71));
+        assert_eq!(dom_code_to_key("VolumeUp"), Some(72));
+        assert_eq!(dom_code_to_key("VolumeDown"), Some(73));
+        assert_eq!(dom_code_to_key("VolumeMute"), Some(74));
+
+        // macOS CapsLock OFF arrives as keyup with CAPS_LOCK cleared; Windows/Linux must not
+        // double-toggle on keyup.
+        let mut mac_caps = InputMapper::default();
+        mac_caps.set_local_is_macos(true);
+        let on = mac_caps.map_events(&RdInputEvent::Key {
+            code: "CapsLock".into(),
+            down: true,
+            modifiers: Some(Modifiers::CAPS_LOCK.bits()),
+        });
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].event_type, InputEventType::FlagsChanged);
+        assert_eq!(on[0].key_code, 57);
+        assert!(on[0].modifiers.contains(Modifiers::CAPS_LOCK));
+
+        // If a runtime also emits keyup while CAPS_LOCK is still active, ignore it.
+        assert!(mac_caps
+            .map_events(&RdInputEvent::Key {
+                code: "CapsLock".into(),
+                down: false,
+                modifiers: Some(Modifiers::CAPS_LOCK.bits()),
+            })
+            .is_empty());
+
+        // macOS CapsLock OFF emits FlagsChanged(57) with CAPS_LOCK cleared.
+        let off = mac_caps.map_events(&RdInputEvent::Key {
+            code: "CapsLock".into(),
+            down: false,
+            modifiers: Some(0),
+        });
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].event_type, InputEventType::FlagsChanged);
+        assert_eq!(off[0].key_code, 57);
+        assert!(!off[0].modifiers.contains(Modifiers::CAPS_LOCK));
+
+        let mut pc_caps = InputMapper::default();
+        pc_caps.set_local_is_macos(false);
+        let _ = pc_caps.map_events(&RdInputEvent::Key {
+            code: "CapsLock".into(),
+            down: true,
+            modifiers: Some(Modifiers::CAPS_LOCK.bits()),
+        });
+        assert!(pc_caps
+            .map_events(&RdInputEvent::Key {
+                code: "CapsLock".into(),
+                down: false,
+                modifiers: Some(0),
+            })
+            .is_empty());
 
         let mut mapper = InputMapper::default();
         // Legacy peer (supports_wheel_unit == false) always emits pixel wheel unit.

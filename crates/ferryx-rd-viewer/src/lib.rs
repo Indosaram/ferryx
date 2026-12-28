@@ -34,7 +34,7 @@ pub mod viewer;
 pub mod viewer_mic;
 
 #[cfg(all(feature = "desktop", feature = "remote-desktop"))]
-pub use state::{end_pages_before, RdCaptureTarget, RdPage, RemoteDesktopState};
+pub use state::{end_pages_before, RdCaptureMode, RdCaptureTarget, RdPage, RemoteDesktopState};
 
 #[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 const _: () = assert!(wire::FRAME_KIND_CURSOR == media::FRAME_KIND_CURSOR);
