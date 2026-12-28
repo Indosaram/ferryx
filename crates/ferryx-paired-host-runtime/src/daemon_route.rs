@@ -687,15 +687,126 @@ pub fn classify_replacement(
     })
 }
 
-/// Asks the target what became of `lost`, after it refused an attach as gone.
+/// What the target's list alone says about `lost`. While the target still runs it, the refusal that
+/// brought us here is out of date, or says that another device controls it.
+fn settled_by_list(
+    sessions: &ferryx_daemon_client::remote::machine_protocol::Sessions,
+    lost: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+) -> Option<LostSession> {
+    if sessions
+        .sessions
+        .iter()
+        .any(|row| row.running && row.target == *lost)
+    {
+        return Some(LostSession::Pending);
+    }
+    classify_replacement(sessions, &lost.session_id, None)
+}
+
+type SessionList = Option<Arc<ferryx_daemon_client::remote::machine_protocol::Sessions>>;
+
+/// Everything the target lists; `None` when it could not be asked.
+pub async fn list_target_sessions(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+) -> SessionList {
+    use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    let request = OperationRequest {
+        host_id: host_id.to_owned(),
+        generation,
+        operation: Operation::Sessions { workspace_id: None },
+    };
+    match MachineClient::new().execute(service, request).await {
+        Ok(listed) => match listed.result {
+            OperationResult::Sessions(sessions) => Some(Arc::new(sessions)),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// How long one list answers for the panes of a host. A desktop asks for its held panes one after
+/// another, every 30 s: long enough for one such round, too short to reach into the next.
+const HELD_LIST_TTL: Duration = Duration::from_secs(10);
+
+/// The last list of each host, shared by the panes another device controls there. A host that
+/// announces a change is listed again, and one that did not answer is not asked once per pane.
+#[derive(Default)]
+pub struct HeldSessionLists(Mutex<HeldLists>);
+
+#[derive(Default)]
+struct HeldLists {
+    changes: u64,
+    by_host: HashMap<String, HeldList>,
+}
+
+struct HeldList {
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+    listed_at: tokio::time::Instant,
+    sessions: SessionList,
+}
+
+impl HeldSessionLists {
+    pub async fn get<F: Future<Output = SessionList>>(
+        &self,
+        host_id: &str,
+        generation: ferryx_foundation::scoped_contracts::Epoch,
+        list: impl FnOnce() -> F,
+    ) -> SessionList {
+        let changes = {
+            let lists = self.lock();
+            if let Some(known) = lists.by_host.get(host_id).filter(|known| {
+                known.generation == generation && known.listed_at.elapsed() < HELD_LIST_TTL
+            }) {
+                return known.sessions.clone();
+            }
+            lists.changes
+        };
+        let sessions = list().await;
+        let mut lists = self.lock();
+        // A change announced meanwhile may be missing from this list.
+        if lists.changes == changes {
+            lists.by_host.insert(
+                host_id.to_owned(),
+                HeldList {
+                    generation,
+                    listed_at: tokio::time::Instant::now(),
+                    sessions: sessions.clone(),
+                },
+            );
+        }
+        sessions
+    }
+
+    /// The host announced that its sessions changed.
+    pub fn forget(&self, host_id: &str) {
+        let mut lists = self.lock();
+        lists.changes += 1;
+        lists.by_host.remove(host_id);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HeldLists> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Asks the target what became of `lost`, whose attach it refused, given what it lists. Only a
+/// session that list does not settle is looked up by itself.
 pub async fn locate_lost_session(
     service: &PairedHostService,
     host_id: &str,
     generation: ferryx_foundation::scoped_contracts::Epoch,
     lost: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    sessions: &ferryx_daemon_client::remote::machine_protocol::Sessions,
 ) -> LostSession {
     use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
     use ferryx_daemon_client::remote::machine_protocol as m;
+    if let Some(found) = settled_by_list(sessions, lost) {
+        return found;
+    }
     let client = MachineClient::new();
     let execute = |operation| {
         client.execute(
@@ -707,15 +818,6 @@ pub async fn locate_lost_session(
             },
         )
     };
-    let Ok(listed) = execute(Operation::Sessions { workspace_id: None }).await else {
-        return LostSession::Pending;
-    };
-    let OperationResult::Sessions(sessions) = listed.result else {
-        return LostSession::Pending;
-    };
-    if let Some(found) = classify_replacement(&sessions, &lost.session_id, None) {
-        return found;
-    }
     use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
     let mut ended = None;
     match execute(Operation::Session {
@@ -739,7 +841,7 @@ pub async fn locate_lost_session(
                 .and_then(|refusal| refusal.details.get("replacementSessionId"))
                 .and_then(serde_json::Value::as_str);
             if let Some(named) = named {
-                return classify_replacement(&sessions, &lost.session_id, Some(named))
+                return classify_replacement(sessions, &lost.session_id, Some(named))
                     .unwrap_or(LostSession::Pending);
             }
             if !close_answer_means_gone(&error.code) {

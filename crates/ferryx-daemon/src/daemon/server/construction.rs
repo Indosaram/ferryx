@@ -229,6 +229,7 @@ impl DaemonServer {
                 .unwrap_or_else(daemon_ssh_store_path),
             paired_hosts: Mutex::new(None),
             ssh_pane_moves: Default::default(),
+            held_ssh_lists: Default::default(),
             ssh_documents: Default::default(),
             session_metadata: Arc::new(RwLock::new(SessionMetaTable::default())),
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),

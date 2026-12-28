@@ -369,7 +369,16 @@ export function startSshRecovery(options: {
     if (slowProbeTimers.has(backendId)) return;
     const timer = clock.setTimeout(() => {
       slowProbeTimers.delete(backendId);
-      void runSlowProbe(backendId);
+      if (!held.has(backendId)) {
+        void runSlowProbe(backendId);
+        return;
+      }
+      // Held panes are checked in one round, which the daemon answers from one list per host.
+      for (const id of [...held.keys()]) {
+        if (heldChecks.has(id)) continue;
+        clearSlowProbe(id);
+        void checkHeld(id);
+      }
     }, interval);
     slowProbeTimers.set(backendId, timer);
   };

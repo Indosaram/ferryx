@@ -3407,7 +3407,7 @@ function WorkspaceApp({
 
       if (project.target?.kind === "ssh" || isRemoteWorkspaceId(project.workspaceId)) {
         if (!session?.backendSessionId) { onResult({ kind: "cancelled" }); return () => {}; }
-        let captured = {
+        const captured = {
           backendSessionId: session.backendSessionId,
           daemonEpoch: session.daemonEpoch,
           incarnation: session.incarnation,
@@ -3421,7 +3421,8 @@ function WorkspaceApp({
           release = started?.acquire();
           return started;
         };
-        // A takeover is one attach, so it waits until the pane's binding is known to be current.
+        // A takeover waits until the pane's binding is known to be current. On a stale one it is not
+        // sent: who holds the pane may have changed too, so the refreshed notice asks again.
         let operation = takesOver ? null : startRetry();
         if (!takesOver && !operation) { onResult({ kind: "cancelled" }); return () => {}; }
         let live = true;
@@ -3442,21 +3443,9 @@ function WorkspaceApp({
         const moved = isPairedProxySessionId(captured.backendSessionId)
           ? movedProxyBinding(captured) : Promise.resolve(null);
         void moved.then(async (binding) => {
-          if (takesOver) {
-            if (!live) return;
-            if (binding && currentOwner()) {
-              dispatchToWorkspace(session.workspaceId, {
-                type: "REBIND_SESSION_BACKEND",
-                sessionId,
-                backendSessionId: captured.backendSessionId,
-                ...binding,
-              });
-              const rebound = stateRef.current.sessions[sessionId];
-              captured = { ...captured, ...binding, recoveryKey: rebound?.recoveryKey, recoveryToken: rebound?.recoveryToken };
-            }
-            operation = currentOwner() ? startRetry() : null;
-          }
-          const status = (binding && !takesOver) || !operation ? null : await operation.promise;
+          if (!live) return;
+          if (takesOver && !binding && currentOwner()) operation = startRetry();
+          const status = binding || !operation ? null : await operation.promise;
           if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
           const current = currentOwner();
           if (!current) {
@@ -3464,7 +3453,7 @@ function WorkspaceApp({
             return;
           }
           if (!status) {
-            if (takesOver) {
+            if (!binding) {
               onResult({ kind: "cancelled" });
               return;
             }

@@ -472,3 +472,66 @@ fn a_replacement_that_is_not_running_is_waited_for_or_reported_gone() {
         })
     );
 }
+
+#[test]
+fn a_listed_session_needs_no_lookup_of_its_own() {
+    let sessions = listed(vec![
+        pane_row("held", true, serde_json::Value::Null),
+        pane_row("stopped", false, serde_json::Value::Null),
+    ]);
+    let mut lost = sessions.sessions[0].target.clone();
+    assert_eq!(
+        settled_by_list(&sessions, &lost),
+        Some(LostSession::Pending)
+    );
+    lost.daemon_epoch.0 += 1;
+    assert_eq!(settled_by_list(&sessions, &lost), None);
+    assert_eq!(
+        settled_by_list(&sessions, &sessions.sessions[1].target),
+        None
+    );
+}
+
+/// The desktop asks for each held pane in turn, over one connection.
+#[tokio::test(start_paused = true)]
+async fn twenty_held_panes_of_a_host_cost_one_list_a_round() {
+    use ferryx_foundation::scoped_contracts::Epoch;
+    let lists = HeldSessionLists::default();
+    let calls = std::cell::Cell::new(0);
+    let round = |host: &'static str, generation: u64, reachable: bool| {
+        let (lists, calls) = (&lists, &calls);
+        async move {
+            calls.set(0);
+            for _ in 0..20 {
+                let answer = lists
+                    .get(host, Epoch(generation), || async {
+                        calls.set(calls.get() + 1);
+                        reachable.then(|| Arc::new(listed(Vec::new())))
+                    })
+                    .await;
+                assert_eq!(answer.is_some(), reachable);
+            }
+            calls.get()
+        }
+    };
+
+    assert_eq!(round("a", 1, true).await, 1);
+    assert_eq!(round("b", 1, true).await, 1, "each host answers for itself");
+    lists.forget("a");
+    assert_eq!(round("b", 1, true).await, 0, "only the host that changed");
+    // An unreachable host is asked once a round too, not once per pane.
+    assert_eq!(round("a", 1, false).await, 1, "a change is read at once");
+    assert_eq!(round("a", 2, true).await, 1, "the host was paired again");
+    tokio::time::advance(HELD_LIST_TTL).await;
+    assert_eq!(round("a", 2, true).await, 1, "the next round lists again");
+
+    // A list that was under way when the change came may miss it.
+    lists.forget("a");
+    let _ = lists
+        .get("a", Epoch(2), || async {
+            lists.forget("a");
+            Some(Arc::new(listed(Vec::new())))
+        })
+        .await;
+    assert_eq!(round("a", 2, true).await, 1);
+}
