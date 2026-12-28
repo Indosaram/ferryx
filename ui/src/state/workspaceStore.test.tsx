@@ -2643,3 +2643,187 @@ describe("ensureTabForNewWorktree", () => {
     expect(Object.values(result.current.state.sessions).some((session) => session.setupCommand)).toBe(false);
   });
 });
+
+describe("optimistic openTab connecting lifecycle", () => {
+  it("opens the tab in spawning state before spawn resolves and rebinds in place", async () => {
+    let resolveSpawn!: (value: { sessionId: string; daemonEpoch: string; session: { cwd: string; incarnation: string } }) => void;
+    let notifySpawnStarted!: () => void;
+    const spawnStarted = new Promise<void>((resolve) => { notifySpawnStarted = resolve; });
+    const { services } = createServices();
+    services.spawnTerminalDetailed = vi.fn(() => {
+      notifySpawnStarted();
+      return new Promise<{ sessionId: string; daemonEpoch: string; session: { cwd: string; incarnation: string } }>((resolve) => {
+        resolveSpawn = resolve;
+      });
+    });
+    const pairedWorkspaceId = `daemon:${"b".repeat(64)}`;
+    const { result } = renderHook(() =>
+      useWorkspaceStore({ workspaceId: pairedWorkspaceId, initialWorktrees: [worktree], services }),
+    );
+
+    let openedPromise!: Promise<string | null>;
+    act(() => {
+      openedPromise = result.current.openTab(worktree);
+    });
+
+    // Tab and session exist immediately before the backend answers.
+    expect(result.current.state.layout.tabs).toHaveLength(1);
+    const pendingTab = result.current.state.layout.tabs[0];
+    expect(pendingTab.kind).not.toBe("browser");
+    const sessionId = "sessionId" in pendingTab ? pendingTab.sessionId : "";
+    expect(result.current.state.sessions[sessionId]).toMatchObject({
+      backendSessionId: null,
+      lifecycle: "working",
+      reconnectLifecycle: "spawning",
+    });
+
+    await act(async () => {
+      await spawnStarted;
+    });
+
+    let tabId: string | null = null;
+    await act(async () => {
+      resolveSpawn({
+        sessionId: "daemon-session:paired-1",
+        daemonEpoch: "epoch-42",
+        session: { cwd: worktree.path, incarnation: "inc-42" },
+      });
+      tabId = await openedPromise;
+    });
+
+    expect(tabId).toBe(pendingTab.id);
+    expect(result.current.state.layout.tabs).toHaveLength(1);
+    expect(result.current.state.sessions[sessionId]).toMatchObject({
+      backendSessionId: "daemon-session:paired-1",
+      daemonEpoch: "epoch-42",
+      incarnation: "inc-42",
+      lifecycle: "running",
+      reconnectLifecycle: "idle",
+      remoteConnectionState: "connected",
+    });
+  });
+
+  it("marks the opened tab as startFailed when spawn rejects", async () => {
+    const { services } = createServices();
+    services.spawnTerminalDetailed = vi.fn().mockRejectedValue({ code: "TIMEOUT", message: "Relay timed out" });
+    const pairedWorkspaceId = `daemon:${"c".repeat(64)}`;
+    const { result } = renderHook(() =>
+      useWorkspaceStore({ workspaceId: pairedWorkspaceId, initialWorktrees: [worktree], services }),
+    );
+
+    await act(async () => {
+      await expect(result.current.openTab(worktree)).rejects.toMatchObject({ code: "TIMEOUT" });
+    });
+
+    expect(result.current.state.layout.tabs).toHaveLength(1);
+    const session = Object.values(result.current.state.sessions)[0];
+    expect(session).toMatchObject({
+      backendSessionId: null,
+      lifecycle: "exited",
+      reconnectLifecycle: "idle",
+      recoveryState: { phase: "startFailed", reason: "Relay timed out" },
+    });
+  });
+
+  it("falls back to typing fallbackCommand only on UNSUPPORTED and never on other startup errors", async () => {
+    const { services } = createServices();
+    const writeTerminal = vi.fn(async () => undefined);
+    services.writeTerminal = writeTerminal;
+    services.spawnTerminalDetailed = vi.fn(async (req) => {
+      if (req.startup) throw { code: "UNSUPPORTED", message: "older daemon" };
+      return { sessionId: "spawn-fallback", daemonEpoch: "ep-1", session: { cwd: req.cwd ?? worktree.path, incarnation: "inc-1" } };
+    });
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+
+    await act(async () => {
+      await result.current.openTab(worktree, "Claude", undefined, undefined, undefined, {
+        startup: { kind: "agentLaunch", command: "claude", args: [] },
+        fallbackCommand: "claude",
+      });
+    });
+
+    expect(services.spawnTerminalDetailed).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(services.spawnTerminalDetailed).mock.calls[1][0]).not.toHaveProperty("startup");
+    expect(writeTerminal).toHaveBeenCalledWith({ sessionId: "spawn-fallback", data: "claude\r" });
+
+    writeTerminal.mockClear();
+    vi.mocked(services.spawnTerminalDetailed).mockReset();
+    vi.mocked(services.spawnTerminalDetailed).mockRejectedValueOnce({
+      code: "AGENT_RESUME_INVALID",
+      message: "Malformed request: unknown variant `agentLaunch`",
+    });
+
+    await act(async () => {
+      await expect(
+        result.current.openTab(worktree, "Claude", undefined, undefined, undefined, {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          fallbackCommand: "claude",
+        }),
+      ).rejects.toMatchObject({ code: "AGENT_RESUME_INVALID" });
+    });
+
+    expect(services.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
+    expect(writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it("allows markBackendSessionUnavailable after optimistic openTab on local, SSH, and paired workspaces", async () => {
+    for (const [workspaceId, backendSessionId] of [
+      ["ws-local-open", "backend-local-1"],
+      ["ssh:host-1:proj-1", "ssh-session:1"],
+      [`daemon:${"d".repeat(64)}`, "daemon-session:1"],
+    ] as const) {
+      const { services } = createServices();
+      services.spawnTerminalDetailed = vi.fn().mockResolvedValue({
+        sessionId: backendSessionId,
+        daemonEpoch: "epoch-1",
+        session: { cwd: worktree.path, incarnation: "inc-1" },
+      });
+      const { result } = renderHook(() =>
+        useWorkspaceStore({ workspaceId, initialWorktrees: [worktree], services }),
+      );
+
+      await act(async () => {
+        await result.current.openTab(worktree);
+      });
+
+      const session = Object.values(result.current.state.sessions)[0];
+      expect(session.backendSessionId).toBe(backendSessionId);
+      expect(session.recoveryKey).toBeUndefined();
+      expect(session.recoveryToken).toBeUndefined();
+
+      act(() => {
+        result.current.markBackendSessionUnavailable(session.id, backendSessionId, "daemon_disconnected");
+      });
+
+      const updated = result.current.state.sessions[session.id];
+      expect(updated.backendUnavailableReason).toBe("daemon_disconnected");
+      expect(updated.recoveryState).toMatchObject({ phase: "recovering", reason: "daemon_disconnected" });
+    }
+  });
+
+  it("does not silently respawn startFailed paired sessions in ensureSessionBackends", async () => {
+    const { services } = createServices();
+    services.spawnTerminalDetailed = vi.fn().mockRejectedValue({ code: "TIMEOUT", message: "Relay timed out" });
+    const pairedWorkspaceId = `daemon:${"e".repeat(64)}`;
+    const { result } = renderHook(() =>
+      useWorkspaceStore({ workspaceId: pairedWorkspaceId, initialWorktrees: [worktree], services }),
+    );
+
+    await act(async () => {
+      await expect(result.current.openTab(worktree)).rejects.toMatchObject({ code: "TIMEOUT" });
+    });
+
+    const session = Object.values(result.current.state.sessions)[0];
+    expect(session.recoveryState).toMatchObject({ phase: "startFailed" });
+
+    await act(async () => {
+      await result.current.ensureSessionBackends([session.id], { fallbackToShell: true });
+    });
+
+    expect(services.spawnTerminal).not.toHaveBeenCalled();
+    expect(result.current.state.sessions[session.id].recoveryState).toMatchObject({
+      phase: "startFailed",
+      reason: "Relay timed out",
+    });
+  });
+});

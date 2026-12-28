@@ -87,4 +87,32 @@ describe("TerminalPane on a slow paired tunnel", () => {
     expect(screen.queryByTestId("paired-terminal-spawning")).toBeNull();
     expect(screen.getByTestId("native-terminal-pane")).toBeInTheDocument();
   });
+
+  it("shows an immediate connecting state while an SSH terminal tab is spawning and attaches on resolution", () => {
+    const s: TerminalSession = {
+      id: "ssh-slow",
+      workspaceId: "ssh:host-one:project",
+      cwd: "/remote/repo",
+      worktree: null,
+      backendSessionId: null,
+      lifecycle: "working",
+      reconnectLifecycle: "spawning",
+    };
+
+    const { rerender } = render(<TerminalPane session={s} active={true} />);
+
+    const spawning = screen.getByTestId("ssh-terminal-spawning");
+    expect(spawning).toHaveAttribute("role", "status");
+    expect(spawning).toHaveTextContent("Connecting to remote terminal...");
+
+    rerender(
+      <TerminalPane
+        session={{ ...s, backendSessionId: "backend-ssh-slow", lifecycle: "running", reconnectLifecycle: "idle" }}
+        active={true}
+      />,
+    );
+
+    expect(screen.queryByTestId("ssh-terminal-spawning")).toBeNull();
+    expect(screen.getByTestId("native-terminal-pane")).toBeInTheDocument();
+  });
 });

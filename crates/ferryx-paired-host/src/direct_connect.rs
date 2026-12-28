@@ -293,7 +293,22 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
     let metrics = routes.metrics();
     let mut failures: u32 = 0;
     let mut network_seen = network_epoch();
+    let mut http = http.clone();
+    let mut http_epoch = network_seen;
     loop {
+        let current_epoch = network_epoch();
+        if current_epoch != http_epoch {
+            if let Ok(fresh) = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(65))
+                .build()
+            {
+                http = fresh;
+            }
+            http_epoch = current_epoch;
+        }
         let Some(epoch) = routes.begin_attempt(host_id, Instant::now()) else {
             if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
                 failures = 0;
@@ -302,7 +317,7 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
         };
         let phase = Phase::default();
         let outcome =
-            tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt, &phase)).await;
+            tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(&http, attempt, &phase)).await;
         // A symmetric-NAT skip is a predicted relay outcome (D1.14), not an attempt: M5 counts
         // it apart from real failures.
         if !matches!(outcome, Ok(Err(DirectConnectError::SymmetricNat))) {

@@ -908,6 +908,13 @@ export type SplitPaneOptions = {
   startup?: SpawnTerminalRequest["startup"];
 };
 
+export type OpenTabOptions = {
+  cwd?: string | null;
+  startup?: SpawnTerminalRequest["startup"];
+  agentType?: string;
+  fallbackCommand?: string;
+};
+
 export type TabSplitEdge = "left" | "right" | "top" | "bottom";
 
 /** A backend session spawned by the caller before opening its tab. The daemon epoch and
@@ -1923,7 +1930,8 @@ function useWorkspaceStoreCore({
       shell?: string,
       view?: PaneView,
       setup?: WorktreeSetupSpawn,
-    ): Promise<{ tabId: string; backendSessionId: string | null } | null> => {
+      options?: OpenTabOptions,
+    ): Promise<{ tabId: string; backendSessionId: string | null; typeSetupCommand?: boolean } | null> => {
       const capturedWorktreePath = worktree.path;
       switchDebug("terminal.open.start", {
         workspaceId,
@@ -1932,54 +1940,248 @@ function useWorkspaceStoreCore({
         sessionCount: Object.keys(stateRef.current.sessions).length,
         backendOverride: backendOverride?.sessionId ?? null,
       });
-      const binding = await createSpawnedTab(worktree, label, backendOverride, shell, setup);
-      // The active project can change while the spawn is in flight; landing this
-      // tab now would inject one project's worktree into another's state, and
-      // dropping it silently would orphan the backend PTY we just created.
-      if (mountedWorkspaceIdRef.current !== workspaceId) {
-        if (isRemoteWorkspaceId(workspaceId)) {
-          const originSnapshot = getWorkspaceSnapshot(workspaceId);
-          if (originSnapshot) {
-            if (!originSnapshot.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-              dispatchToOwner({ type: "SET_WORKTREES", worktrees: [...originSnapshot.worktrees, worktree] }, workspaceId);
+
+      if (backendOverride !== undefined) {
+        const binding = await createSpawnedTab(worktree, label, backendOverride, shell, setup);
+        // The active project can change while the spawn is in flight; landing this
+        // tab now would inject one project's worktree into another's state, and
+        // dropping it silently would orphan the backend PTY we just created.
+        if (mountedWorkspaceIdRef.current !== workspaceId) {
+          if (isRemoteWorkspaceId(workspaceId)) {
+            const originSnapshot = getWorkspaceSnapshot(workspaceId);
+            if (originSnapshot) {
+              if (!originSnapshot.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
+                dispatchToOwner({ type: "SET_WORKTREES", worktrees: [...originSnapshot.worktrees, worktree] }, workspaceId);
+              }
+              dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view }, workspaceId);
+              dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
+              return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
             }
-            dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view }, workspaceId);
-            dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
-            return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
           }
+          switchDebug("terminal.open.discarded", {
+            requestedWorkspaceId: workspaceId,
+            mountedWorkspaceId: mountedWorkspaceIdRef.current,
+            worktreePath: capturedWorktreePath,
+            backendSessionId: binding.session.backendSessionId,
+          });
+          return null;
         }
-        switchDebug("terminal.open.discarded", {
-          requestedWorkspaceId: workspaceId,
-          mountedWorkspaceId: mountedWorkspaceIdRef.current,
+        if (!stateRef.current.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
+          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+        }
+        dispatch({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view });
+        dispatch({ type: "SELECT_WORKTREE", path: capturedWorktreePath });
+        switchDebug("terminal.open.complete", {
+          workspaceId,
           worktreePath: capturedWorktreePath,
+          tabId: binding.tab.id,
+          sessionId: binding.session.id,
           backendSessionId: binding.session.backendSessionId,
+          tabCount: stateRef.current.layout.tabs.length,
         });
-        if (backendOverride === undefined) {
-          await closeBackendSession(binding.session, services);
-        }
+        return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
+      }
+
+      const sessionId = createId("session");
+      const tabId = createId("tab");
+      const leafId = createId("leaf");
+      const isRemote = isRemoteWorkspaceId(workspaceId);
+      const isPaired = isPairedWorkspaceId(workspaceId);
+      const owningWorkspaceId = workspaceId;
+      const effectiveCwd = options?.cwd || worktree.path;
+      const session: TerminalSession = {
+        id: sessionId,
+        cwd: effectiveCwd,
+        worktreePath: capturedWorktreePath,
+        workspaceId,
+        worktree: worktreeIdentity(worktree),
+        backendSessionId: null,
+        ...(options?.agentType ? { agentType: options.agentType } : {}),
+        ...(setup ? { setupCommand: setup.command } : {}),
+        lifecycle: "working",
+        reconnectLifecycle: "spawning",
+      };
+      const tab: TerminalTab = {
+        id: tabId,
+        label: label ?? nextTabLabel(worktree),
+        sessionId,
+      };
+
+      const isMountedOwner = mountedWorkspaceIdRef.current === workspaceId;
+      const originSnapshot = !isMountedOwner && (isRemote || isPaired)
+        ? getWorkspaceSnapshot(workspaceId)
+        : null;
+      if (!isMountedOwner && !originSnapshot) {
         return null;
       }
-      if (!stateRef.current.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-        dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+
+      spawningSessionIdsRef.current.add(sessionId);
+      if (isMountedOwner) {
+        if (!stateRef.current.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
+          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+        }
+        dispatch({ type: "ADD_TAB_WITH_SESSION", tab, session, targetWorktreePath: capturedWorktreePath, view, leafId });
+        dispatch({ type: "SELECT_WORKTREE", path: capturedWorktreePath });
+      } else if (originSnapshot) {
+        if (!originSnapshot.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
+          dispatchToOwner({ type: "SET_WORKTREES", worktrees: [...originSnapshot.worktrees, worktree] }, workspaceId);
+        }
+        dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", tab, session, targetWorktreePath: capturedWorktreePath, view, leafId }, workspaceId);
+        dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
       }
-      dispatch({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view });
-      dispatch({ type: "SELECT_WORKTREE", path: capturedWorktreePath });
-      switchDebug("terminal.open.complete", {
-        workspaceId,
-        worktreePath: capturedWorktreePath,
-        tabId: binding.tab.id,
-        sessionId: binding.session.id,
-        backendSessionId: binding.session.backendSessionId,
-        tabCount: stateRef.current.layout.tabs.length,
-      });
-      return { tabId: binding.tab.id, backendSessionId: binding.session.backendSessionId };
+
+      let backendSessionId: string | null = null;
+      let daemonEpoch: string | null = null;
+      let incarnation: string | null = null;
+      let spawnedCwd = effectiveCwd;
+      let typeSetupCommand = false;
+      let typedAgentCommand: string | null = null;
+      const requestedStartup = options?.startup ?? setup?.startup ?? undefined;
+      const fallbackCommand = options?.fallbackCommand?.trim() ? options.fallbackCommand.trim() : "";
+
+      try {
+        await services.ensureTerminalEvents();
+        const grid = await measureFor(services, {
+          kind: "newTab",
+          groupId: getFocusedGroupId(stateRef.current.layout),
+        });
+        const baseRequest = {
+          workspaceId,
+          worktree: worktreeIdentity(worktree),
+          cwd: effectiveCwd,
+          shell,
+          ...initialGridFields(grid),
+        };
+        const runSpawn = async (startup: SpawnTerminalRequest["startup"]) => {
+          if (services.spawnTerminalDetailed) {
+            const detailed = await spawnDetailedForLogicalAction(services, {
+              ...baseRequest,
+              ...(startup ? { startup } : {}),
+            });
+            backendSessionId = detailed.sessionId;
+            daemonEpoch = detailed.daemonEpoch ?? null;
+            incarnation = detailed.session?.incarnation ?? null;
+            spawnedCwd = detailed.session?.cwd ?? spawnedCwd;
+          } else {
+            backendSessionId = await spawnTerminalForLogicalAction(services, {
+              ...baseRequest,
+              ...(startup ? { startup } : {}),
+            });
+          }
+        };
+
+        try {
+          await runSpawn(requestedStartup);
+        } catch (error) {
+          const unsupported = toIpcError(error).code === "UNSUPPORTED";
+          if (unsupported && setup?.startup && !options?.startup) {
+            // An older daemon refuses the startup kind: spawn a plain shell and let the caller
+            // type the command, as an agent launch does.
+            typeSetupCommand = true;
+            await runSpawn(undefined);
+          } else if (unsupported && fallbackCommand) {
+            await runSpawn(undefined);
+            typedAgentCommand = fallbackCommand;
+          } else {
+            throw error;
+          }
+        }
+
+        if (!isRemote && !isPaired && mountedWorkspaceIdRef.current !== workspaceId) {
+          switchDebug("terminal.open.discarded", {
+            requestedWorkspaceId: workspaceId,
+            mountedWorkspaceId: mountedWorkspaceIdRef.current,
+            worktreePath: capturedWorktreePath,
+            backendSessionId,
+          });
+          dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
+          if (backendSessionId) {
+            terminalEventBus.clearSession(backendSessionId);
+            await services.closeTerminal(backendSessionId).catch(() => undefined);
+          }
+          return null;
+        }
+
+        const ownerState = owningWorkspaceId === mountedWorkspaceIdRef.current
+          ? stateRef.current
+          : getWorkspaceSnapshot(owningWorkspaceId);
+        const currentSession = ownerState?.sessions[sessionId];
+        if (currentSession && currentSession.backendSessionId === null && backendSessionId) {
+          dispatchToOwner({
+            type: "REBIND_SESSION_BACKEND",
+            sessionId,
+            backendSessionId,
+            cwd: spawnedCwd,
+            clearAgent: false,
+            recoveryKey: null,
+            ...(daemonEpoch !== null ? { daemonEpoch } : {}),
+            ...(incarnation !== null ? { incarnation } : {}),
+          }, owningWorkspaceId);
+          if (typedAgentCommand) {
+            const write = services.writeTerminal ?? tauriIpc.writeTerminal;
+            await write({ sessionId: backendSessionId, data: `${typedAgentCommand}\r` }).catch(() => undefined);
+            if (view === "chat" && (isRemote || isPaired) && !isPairedProxySessionId(backendSessionId)) {
+              dispatchToOwner({
+                type: "SET_PANE_VIEW",
+                tabId,
+                leafId,
+                view: "terminal",
+              }, owningWorkspaceId);
+            }
+          }
+          switchDebug("terminal.open.complete", {
+            workspaceId,
+            worktreePath: capturedWorktreePath,
+            tabId,
+            sessionId,
+            backendSessionId,
+            tabCount: stateRef.current.layout.tabs.length,
+          });
+          return { tabId, backendSessionId, typeSetupCommand };
+        }
+
+        if (backendSessionId) {
+          terminalEventBus.clearSession(backendSessionId);
+          await services.closeTerminal(backendSessionId).catch(() => undefined);
+        }
+        return null;
+      } catch (error) {
+        if (backendSessionId) {
+          terminalEventBus.clearSession(backendSessionId);
+          await services.closeTerminal(backendSessionId).catch(() => undefined);
+        }
+        if (!isRemote && !isPaired && mountedWorkspaceIdRef.current !== workspaceId) {
+          dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
+          throw error;
+        }
+        if (view === "chat" && requestedStartup?.kind === "agentLaunch" && toIpcError(error).code === "UNSUPPORTED") {
+          dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
+          throw error;
+        }
+        dispatchToOwner({
+          type: "SESSION_BACKEND_UNAVAILABLE",
+          sessionId,
+          backendSessionId: null,
+          spawnFailed: true,
+          reason: spawnFailureReason(toIpcError(error)),
+        }, owningWorkspaceId);
+        throw error;
+      } finally {
+        spawningSessionIdsRef.current.delete(sessionId);
+      }
     },
     [createSpawnedTab, dispatch, dispatchToOwner, services, workspaceId],
   );
 
   const openTab = useCallback(
-    async (worktree: Worktree, label?: string, backendOverride?: PreSpawnedBackend, shell?: string, view?: PaneView) =>
-      (await openTabBinding(worktree, label, backendOverride, shell, view))?.tabId ?? null,
+    async (
+      worktree: Worktree,
+      label?: string,
+      backendOverride?: PreSpawnedBackend,
+      shell?: string,
+      view?: PaneView,
+      options?: OpenTabOptions,
+    ) => (await openTabBinding(worktree, label, backendOverride, shell, view, undefined, options))?.tabId ?? null,
     [openTabBinding],
   );
 
@@ -2170,12 +2372,18 @@ function useWorkspaceStoreCore({
     async (sessionIds: string[], options?: { fallbackToShell?: boolean }) => {
       const targets = sessionIds.filter((sessionId) => {
         const session = stateRef.current.sessions[sessionId];
-        if (!session || session.backendSessionId != null || localSplitIntent(session)) return false;
+        if (
+          !session ||
+          session.backendSessionId != null ||
+          localSplitIntent(session) ||
+          session.recoveryState?.phase === "startFailed"
+        ) return false;
         if (isRemoteWorkspaceId(session.workspaceId)) return false;
         const isAgent = Boolean(session.agentType || session.providerSession || session.agentSessionId);
         const isReconnecting = session.reconnectLifecycle === "validating" || session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "binding";
+        if (isReconnecting) return false;
         const canReconnect = isAgent && getAgentReconnectAffordance(session, stateRef.current.sessions).canReconnect;
-        if (!options?.fallbackToShell && session.lifecycle === "exited" && (canReconnect || isReconnecting)) {
+        if (!options?.fallbackToShell && session.lifecycle === "exited" && canReconnect) {
           return false;
         }
         if (spawningSessionIdsRef.current.has(sessionId)) return false;
@@ -2406,8 +2614,10 @@ function useWorkspaceStoreCore({
           workspaceId,
           worktreePath: worktree.path,
         });
-        const adoptedActive = await tryAdoptRunningSession();
-        if (adoptedActive !== null) return adoptedActive;
+        if (!isRemoteWorkspaceId(workspaceId) && !isPairedWorkspaceId(workspaceId)) {
+          const adoptedActive = await tryAdoptRunningSession();
+          if (adoptedActive !== null) return adoptedActive;
+        }
         return openNew(worktree);
       }
 
@@ -2478,8 +2688,10 @@ function useWorkspaceStoreCore({
         workspaceId,
         worktreePath: worktree.path,
       });
-      const adoptedNew = await tryAdoptRunningSession();
-      if (adoptedNew !== null) return adoptedNew;
+      if (!isRemoteWorkspaceId(workspaceId) && !isPairedWorkspaceId(workspaceId)) {
+        const adoptedNew = await tryAdoptRunningSession();
+        if (adoptedNew !== null) return adoptedNew;
+      }
       return openNew(worktree);
     },
     [adoptBackendSession, dispatch, openTab, services, workspaceId],
@@ -2521,16 +2733,8 @@ function useWorkspaceStoreCore({
       if (existing) return { tabId: await existing, createdBackendSessionId, typeSetupCommand };
       const pending = ensureTabForWorktreeOnce(worktree, {
         openNew: async (target) => {
-          let opened;
-          try {
-            opened = await openTabBinding(target, undefined, undefined, undefined, undefined, setup);
-          } catch (error) {
-            // An older daemon refuses the startup kind: spawn a plain shell and let the caller
-            // type the command, as an agent launch does.
-            if (!setup.startup || toIpcError(error).code !== "UNSUPPORTED") throw error;
-            typeSetupCommand = true;
-            opened = await openTabBinding(target, undefined, undefined, undefined, undefined, { ...setup, startup: null });
-          }
+          const opened = await openTabBinding(target, undefined, undefined, undefined, undefined, setup);
+          typeSetupCommand = opened?.typeSetupCommand === true;
           createdBackendSessionId = opened?.backendSessionId ?? null;
           return opened?.tabId ?? null;
         },
@@ -5787,12 +5991,16 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         cwd: action.cwd && isAbsoluteTerminalCwd(action.cwd) ? action.cwd : session.cwd,
         daemonEpoch: action.daemonEpoch ?? null,
         ...(action.incarnation != null ? { incarnation: action.incarnation } : {}),
-        recoveryKey: action.recoveryKey ?? session.recoveryKey ?? formatRecoveryKey({
-          kind: isRemoteWorkspaceId(session.workspaceId) ? "ssh" : "local",
-          frontendSessionId: action.sessionId,
-          backendSessionId: action.backendSessionId,
-          expectedIncarnation: action.incarnation ?? session.incarnation ?? null,
-        }),
+        ...(action.recoveryKey === null
+          ? {}
+          : {
+              recoveryKey: action.recoveryKey ?? session.recoveryKey ?? formatRecoveryKey({
+                kind: isRemoteWorkspaceId(session.workspaceId) ? "ssh" : "local",
+                frontendSessionId: action.sessionId,
+                backendSessionId: action.backendSessionId,
+                expectedIncarnation: action.incarnation ?? session.incarnation ?? null,
+              }),
+            }),
         ...(action.recoveryToken != null
           ? { recoveryToken: action.recoveryToken }
           : session.recoveryToken != null

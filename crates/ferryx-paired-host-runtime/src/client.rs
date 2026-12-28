@@ -908,13 +908,9 @@ impl MachineClient {
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
         };
-        super::direct_client::ensure_direct(
-            &self.http,
-            &host,
-            &lease,
-            REMOTE_DESKTOP_DIRECT_BUDGET,
-        )
-        .await;
+        let http = self.http_client();
+        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
+            .await;
         let (bytes, _rotated) = self.http_rotating(&host, &lease, &route).await?;
         Ok(bytes)
     }
@@ -933,13 +929,9 @@ impl MachineClient {
         if host.grant_scope != GrantScope::Machine {
             return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
         }
-        super::direct_client::ensure_direct(
-            &self.http,
-            &host,
-            &lease,
-            REMOTE_DESKTOP_DIRECT_BUDGET,
-        )
-        .await;
+        let http = self.http_client();
+        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
+            .await;
         let segments = ["api", "v1", "remote-desktop", "stream"].map(str::to_owned);
         let base = super::direct_client::request_base(&host)?;
         let direct = match base.direct_epoch {
@@ -1091,40 +1083,50 @@ const CAPABILITIES_CACHE_MAX_ENTRIES: usize = 128;
 
 type CapabilitiesCacheKey = (String, String, u64);
 
-static SHARED_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-static SUPERVISOR_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static SHARED_HTTP: std::sync::LazyLock<parking_lot::Mutex<Option<(u64, reqwest::Client)>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+static SUPERVISOR_HTTP: std::sync::LazyLock<parking_lot::Mutex<Option<(u64, reqwest::Client)>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
 static CAPABILITIES_CACHE: std::sync::LazyLock<
     parking_lot::Mutex<
         std::collections::HashMap<CapabilitiesCacheKey, (m::Capabilities, std::time::Instant)>,
     >,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-fn shared_http() -> reqwest::Client {
-    SHARED_HTTP
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(65))
-                .build()
-                .expect("native machine HTTP")
-        })
-        .clone()
+fn build_http_client(timeout: Duration, label: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .build()
+        .expect(label)
+}
+
+pub(crate) fn shared_http() -> reqwest::Client {
+    let mut guard = SHARED_HTTP.lock();
+    let epoch = super::direct_route::network_epoch();
+    if let Some((cached_epoch, client)) = guard.as_ref() {
+        if *cached_epoch == epoch {
+            return client.clone();
+        }
+    }
+    let fresh = build_http_client(Duration::from_secs(65), "native machine HTTP");
+    *guard = Some((epoch, fresh.clone()));
+    fresh
 }
 
 fn supervisor_http() -> reqwest::Client {
-    SUPERVISOR_HTTP
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(120))
-                .build()
-                .expect("native supervisor HTTP")
-        })
-        .clone()
+    let mut guard = SUPERVISOR_HTTP.lock();
+    let epoch = super::direct_route::network_epoch();
+    if let Some((cached_epoch, client)) = guard.as_ref() {
+        if *cached_epoch == epoch {
+            return client.clone();
+        }
+    }
+    let fresh = build_http_client(Duration::from_secs(120), "native supervisor HTTP");
+    *guard = Some((epoch, fresh.clone()));
+    fresh
 }
 
 fn capabilities_cache_key(host: &HostView) -> CapabilitiesCacheKey {
@@ -1163,20 +1165,16 @@ fn evict_capabilities_for_host(host_id: &str, generation: Epoch) {
     });
 }
 
-#[derive(Clone)]
-pub struct MachineClient {
-    http: reqwest::Client,
-}
-impl Default for MachineClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Clone, Default)]
+pub struct MachineClient;
+
 impl MachineClient {
     pub fn new() -> Self {
-        Self {
-            http: shared_http(),
-        }
+        Self
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        shared_http()
     }
     /// Reattach never creates a session. Authorization and target validation use
     /// the same executor as native HTTP operations before acquiring the socket.
@@ -1726,8 +1724,9 @@ impl MachineClient {
             .max_frame_size(Some(max_frame));
         let bearer = lease.token()?.to_owned();
         let relay_origin = ferryx_remote_core::relay_url::live_relay_url(&host.relay_origin);
+        let http = self.http_client();
         let target = super::secure_http::SecureTarget {
-            http: &self.http,
+            http: &http,
             host_id: &host.host_id,
             generation: lease.generation().0,
             relay_origin: &relay_origin,
@@ -1824,7 +1823,7 @@ impl MachineClient {
             .extend(["api", "v1", "socket-ticket"]);
         let body = serde_json::json!({ "target": target }).to_string();
         let mut request = self
-            .http
+            .http_client()
             .post(url)
             .bearer_auth(lease.token()?)
             .header("content-type", "application/json")
@@ -1997,8 +1996,9 @@ impl MachineClient {
         };
         let budget = route.budget();
         let relay_origin = ferryx_remote_core::relay_url::live_relay_url(&host.relay_origin);
+        let http = self.http_client();
         let target = super::secure_http::SecureTarget {
-            http: &self.http,
+            http: &http,
             host_id: &host.host_id,
             generation: lease.generation().0,
             relay_origin: &relay_origin,
@@ -2085,7 +2085,7 @@ impl MachineClient {
                 .extend_pairs(route.query.iter().map(|(k, v)| (k, v)));
         }
         let mut request = self
-            .http
+            .http_client()
             .request(route.method.clone(), url)
             .bearer_auth(lease.token()?);
         if is_relay {
@@ -2354,7 +2354,8 @@ impl MachineClient {
             store_cached_capabilities(cache_key, caps.clone());
         }
         // Identity and scope are confirmed: negotiate the direct path in the background.
-        super::direct_client::kick(&self.http, &host, &lease);
+        let http = self.http_client();
+        super::direct_client::kick(&http, &host, &lease);
         let satisfies_capability = |required: &str| -> bool {
             if caps.capabilities.iter().any(|v| v == required) {
                 return true;
@@ -3660,5 +3661,20 @@ mod websocket_upgrade_error_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn shared_http_rebuilds_pool_when_network_epoch_advances() {
+        let _initial = super::shared_http();
+        let before_epoch = super::SHARED_HTTP.lock().as_ref().map(|(epoch, _)| *epoch);
+        assert_eq!(before_epoch, Some(crate::direct_route::network_epoch()));
+
+        crate::direct_route::DirectRoutes::new().clear_backoff_all();
+        let new_epoch = crate::direct_route::network_epoch();
+        assert_ne!(before_epoch, Some(new_epoch));
+
+        let _rotated = super::shared_http();
+        let after_epoch = super::SHARED_HTTP.lock().as_ref().map(|(epoch, _)| *epoch);
+        assert_eq!(after_epoch, Some(new_epoch));
     }
 }

@@ -1062,7 +1062,7 @@ impl PairedHostService {
 
     async fn mint_enrollment_code(&self, origin: &str, token: &str) -> Result<String, String> {
         let response = self
-            .http
+            .http()
             .post(format!("{origin}/api/account/v1/enrollment-codes"))
             .bearer_auth(token)
             .send()
@@ -1086,7 +1086,7 @@ impl PairedHostService {
 
     async fn account_machines(&self, credential: &Credential) -> Result<MachineList, String> {
         let response = self
-            .http
+            .http()
             .get(format!("{}/api/account/v1/machines", credential.origin))
             .bearer_auth(&credential.token)
             .send()
@@ -1152,7 +1152,7 @@ impl PairedHostService {
             requester_machine: None,
         };
         let response = self
-            .http
+            .http()
             .post(format!(
                 "{}/api/account/v1/machines/{record_id}/grants",
                 credential.origin

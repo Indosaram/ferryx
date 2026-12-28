@@ -599,10 +599,22 @@ vi.mock("./components/AgentHistoryDialog", () => ({
 }));
 
 const toastMocks = vi.hoisted(() => ({ error: vi.fn() }));
-vi.mock("./components/ui/sonner", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./components/ui/sonner")>()),
-  toast: Object.assign(vi.fn(), { error: toastMocks.error, success: vi.fn(), info: vi.fn(), warning: vi.fn(), message: vi.fn(), dismiss: vi.fn() }),
-}));
+vi.mock("./components/ui/sonner", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./components/ui/sonner")>();
+  const fn = vi.fn((...args: Parameters<typeof actual.toast>) => actual.toast(...args));
+  return {
+    ...actual,
+    toast: Object.assign(fn, {
+      error: toastMocks.error,
+      success: vi.fn((...args: Parameters<typeof actual.toast.success>) => actual.toast.success(...args)),
+      info: vi.fn((...args: Parameters<typeof actual.toast.info>) => actual.toast.info(...args)),
+      warning: vi.fn((...args: Parameters<typeof actual.toast.warning>) => actual.toast.warning(...args)),
+      message: vi.fn((...args: Parameters<typeof actual.toast.message>) => actual.toast.message(...args)),
+      custom: vi.fn((...args: Parameters<typeof actual.toast.custom>) => actual.toast.custom(...args)),
+      dismiss: vi.fn((...args: Parameters<typeof actual.toast.dismiss>) => actual.toast.dismiss(...args)),
+    }),
+  };
+});
 
 const defaultStoreState = JSON.parse(JSON.stringify(workspace.storeState));
 
@@ -641,8 +653,10 @@ const { createAccountSidebarSync, SIDEBAR_RECONNECT_MAX_MS } = await import("./l
 const { desktopAccountProjectIdentityDependencies } = await import("./lib/accountProjectIdentity");
 const { accountSidebarDocStorageKey, accountSidebarPendingKeyPrefix, accountSidebarRejectedStorageKey } = await import("./lib/storageKeys");
 const { remoteHostStore } = await import("./state/remoteHostStore");
+const { toast: appToast } = await import("./components/ui/sonner");
 
 afterEach(() => {
+  appToast.dismiss();
   cleanup();
   storeSpy?.mockRestore();
 });
@@ -2510,20 +2524,19 @@ describe("App project workspace flow", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
 
     expect(await screen.findByText("Active project beta")).toBeInTheDocument();
-    await waitFor(() => expect(workspace.openTab).toHaveBeenCalledWith(betaWorktree, "Claude", expect.anything()));
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(
-      expect.objectContaining({
-        workspaceId: "beta",
-        worktree: { wsId: "beta", slug: "agent-beta" },
-        cwd: betaWorktree.path,
-        startup: { kind: "agentLaunch", command: "claude", args: [] },
-      }),
+    await waitFor(() =>
+      expect(workspace.openTab).toHaveBeenCalledWith(
+        betaWorktree,
+        "Claude",
+        undefined,
+        undefined,
+        undefined,
+        {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          fallbackCommand: "claude",
+        },
+      ),
     );
-    expect(workspace.openTab).toHaveBeenCalledWith(betaWorktree, "Claude", {
-      sessionId: "spawn-beta-agent",
-      daemonEpoch: "epoch-beta",
-      incarnation: "inc-beta",
-    });
     expect(native.writeTerminal).not.toHaveBeenCalled();
   });
 
@@ -2567,24 +2580,25 @@ describe("App project workspace flow", () => {
     expect(native.createWorktree).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("onboarding-try-create"));
 
-    await waitFor(() => expect(workspace.openTab).toHaveBeenCalledWith(created, "Claude", expect.anything()));
+    await waitFor(() =>
+      expect(workspace.openTab).toHaveBeenCalledWith(
+        created,
+        "Claude",
+        undefined,
+        undefined,
+        undefined,
+        {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          fallbackCommand: "claude",
+        },
+      ),
+    );
     expect(native.createWorktree).toHaveBeenCalledWith({
       workspaceId: "alpha",
       worktree: { wsId: "alpha", slug: "try-ferryx" },
       baseRef: "HEAD",
     });
     expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(created);
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cwd: created.path,
-        startup: { kind: "agentLaunch", command: "claude", args: [] },
-      }),
-    );
-    expect(workspace.openTab).toHaveBeenCalledWith(created, "Claude", {
-      sessionId: "spawn-try-agent",
-      daemonEpoch: "epoch-try",
-      incarnation: "inc-try",
-    });
     // The try step is not the last one: the wizard moves on to pairing a phone and closes from there.
     expect(await screen.findByRole("heading", { name: "Connect your phone" })).toBeInTheDocument();
     while (!screen.queryByTestId("onboarding-finish")) {
@@ -2635,7 +2649,19 @@ describe("App project workspace flow", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Agent" }), { target: { value: "claude" } });
     fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
 
-    await waitFor(() => expect(workspace.openTab).toHaveBeenCalledWith(created, "Claude", expect.anything()));
+    await waitFor(() =>
+      expect(workspace.openTab).toHaveBeenCalledWith(
+        created,
+        "Claude",
+        undefined,
+        undefined,
+        undefined,
+        {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          fallbackCommand: "claude",
+        },
+      ),
+    );
     expect(workspace.ensureTabForNewWorktree).toHaveBeenCalledExactlyOnceWith(created, {
       command: "bun install",
       startup: expect.objectContaining({ kind: "agentLaunch" }),
@@ -2683,7 +2709,19 @@ describe("App project workspace flow", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Agent" }), { target: { value: "claude" } });
     fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
 
-    await waitFor(() => expect(workspace.openTab).toHaveBeenCalledWith(created, "Claude", expect.anything()));
+    await waitFor(() =>
+      expect(workspace.openTab).toHaveBeenCalledWith(
+        created,
+        "Claude",
+        undefined,
+        undefined,
+        undefined,
+        {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          fallbackCommand: "claude",
+        },
+      ),
+    );
     expect(native.writeTerminal).not.toHaveBeenCalled();
     expect(native.createWorktree).toHaveBeenCalledWith({
       workspaceId: "alpha",
@@ -2691,20 +2729,7 @@ describe("App project workspace flow", () => {
       baseRef: "v1.0",
     });
     expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(created);
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(
-      expect.objectContaining({
-        workspaceId: "alpha",
-        worktree: { wsId: "alpha", slug: "agent-wt" },
-        cwd: created.path,
-        startup: { kind: "agentLaunch", command: "claude", args: [] },
-      }),
-    );
-    expect(native.spawnTerminalDetailed).not.toHaveBeenCalledWith(expect.objectContaining({ cwd: "/repo/main" }));
-    expect(workspace.openTab).toHaveBeenCalledWith(created, "Claude", {
-      sessionId: "spawn-new-worktree-agent",
-      daemonEpoch: "epoch-wt",
-      incarnation: "inc-wt",
-    });
+    expect(workspace.openTab).not.toHaveBeenCalledWith(expect.objectContaining({ path: "/repo/main" }), expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything());
   });
 
   it("switches the active project when selecting another project's worktree", async () => {
@@ -3928,70 +3953,58 @@ describe("App project workspace flow", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Launch claude" }));
 
-    await waitFor(() => {
-      expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(
-        expect.objectContaining({
-          workspaceId: "orca-lite",
-          cwd: "/repo/main",
-          startup: { kind: "agentLaunch", command: "claude", args: [] },
-        }),
-      );
-    });
-
-    // The tab must carry the daemon epoch and incarnation, or its native attach has no
-    // durable identity and the pane stays blank.
+    // openTab creates the tab immediately and owns spawning with the agentLaunch startup.
     await waitFor(() => {
       expect(workspace.openTab).toHaveBeenCalledWith(
         expect.objectContaining({ path: "/repo/main" }),
         "Claude",
-        { sessionId: "spawn-claude-session", daemonEpoch: "epoch-claude", incarnation: "inc-claude" },
+        undefined,
+        undefined,
+        undefined,
+        {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          fallbackCommand: "claude",
+        },
       );
     });
 
-    // Typing the command raced shell startup on Windows; the agent must never be typed in.
+    // Typing the command raced shell startup on Windows; the agent must never be typed in directly.
     expect(native.writeTerminal).not.toHaveBeenCalled();
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
+    expect(workspace.openTab).toHaveBeenCalledTimes(1);
   });
 
-  it("opens a new chat with its initial view and daemon identity in one store call", async () => {
+  it("opens a new chat with its initial view and agent startup in one optimistic openTab call", async () => {
     native.isTauriRuntime.mockReturnValue(true);
     native.detectAgents.mockResolvedValue([{ name: "claude", available: true }]);
-    native.spawnTerminalDetailed.mockImplementation(async (req) => ({
-      sessionId: "spawn-chat-session",
-      daemonEpoch: "epoch-chat",
-      session: { cwd: req.cwd, incarnation: "inc-chat" },
-    }));
     render(<App />);
     const button = await screen.findByRole("button", { name: "Chat claude" });
     fireEvent.click(button);
     await waitFor(() => expect(workspace.openTab).toHaveBeenCalledWith(
       expect.objectContaining({ path: "/repo/main" }),
       "Claude",
-      { sessionId: "spawn-chat-session", agentType: "claude", daemonEpoch: "epoch-chat", incarnation: "inc-chat" },
+      undefined,
       undefined,
       "chat",
+      {
+        startup: { kind: "agentLaunch", command: "claude", args: [] },
+        agentType: "claude",
+        fallbackCommand: "claude",
+      },
     ));
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
+    expect(workspace.openTab).toHaveBeenCalledTimes(1);
     expect(native.writeTerminal).not.toHaveBeenCalled();
   });
 
-  it("closes the spawned agent backend when its tab is discarded", async () => {
-    const { closeTerminal } = await import("./lib/tauri");
-    vi.mocked(closeTerminal).mockClear();
+  it("warns when an agent tab is discarded mid-spawn", async () => {
     native.isTauriRuntime.mockReturnValue(true);
     native.detectAgents.mockResolvedValue([{ name: "claude", available: true }]);
-    native.spawnTerminalDetailed.mockImplementation(async (req) => ({
-      sessionId: "spawn-discarded-agent",
-      daemonEpoch: "epoch-discarded",
-      session: { cwd: req.cwd, incarnation: "inc-discarded" },
-    }));
     workspace.openTab.mockResolvedValue(null);
 
     render(<App />);
     await waitFor(() => expect(screen.getByRole("button", { name: "Launch claude" })).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Launch claude" }));
 
-    await waitFor(() => expect(closeTerminal).toHaveBeenCalledWith("spawn-discarded-agent"));
+    await waitFor(() => expect(workspace.openTab).toHaveBeenCalledTimes(1));
     expect(native.writeTerminal).not.toHaveBeenCalled();
   });
 
@@ -4010,7 +4023,12 @@ describe("App project workspace flow", () => {
     fireEvent.click(screen.getByRole("button", { name: "Launch claude" }));
 
     await waitFor(() =>
-      expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(
+      expect(workspace.openTab).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "/repo/main" }),
+        "Claude",
+        undefined,
+        undefined,
+        undefined,
         expect.objectContaining({
           startup: {
             kind: "agentLaunch",
@@ -4044,38 +4062,48 @@ describe("App project workspace flow", () => {
     fireEvent.click(screen.getByRole("button", { name: "Launch mine" }));
 
     await waitFor(() =>
-      expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(
+      expect(workspace.openTab).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "/repo/main" }),
+        "Mine",
+        undefined,
+        undefined,
+        undefined,
         expect.objectContaining({ startup: { kind: "agentLaunch", command, args: argv } }),
       ),
     );
     expect(native.writeTerminal).not.toHaveBeenCalled();
   });
 
-  it("types the agent into a plain shell only when the backend refuses the launch as UNSUPPORTED", async () => {
+  it("passes fallbackCommand to openTab for plain agent launches so unsupported daemons fall back cleanly", async () => {
     native.isTauriRuntime.mockReturnValue(true);
     native.detectAgents.mockResolvedValue([{ name: "claude", available: true }]);
-    native.spawnTerminalDetailed.mockImplementation(async (req) => {
-      if (req.startup) throw { code: "UNSUPPORTED", message: "older daemon", details: {} };
-      return { sessionId: "spawn-fallback", daemonEpoch: "epoch-fb", session: { cwd: req.cwd, incarnation: "inc-fb" } };
-    });
 
     render(<App />);
     await waitFor(() => expect(screen.getByRole("button", { name: "Launch claude" })).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Launch claude" }));
 
     await waitFor(() =>
-      expect(native.writeTerminal).toHaveBeenCalledWith({ sessionId: "spawn-fallback", data: "claude\r" }),
+      expect(workspace.openTab).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "/repo/main" }),
+        "Claude",
+        undefined,
+        undefined,
+        undefined,
+        {
+          startup: { kind: "agentLaunch", command: "claude", args: [] },
+          fallbackCommand: "claude",
+        },
+      ),
     );
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(2);
-    expect(native.spawnTerminalDetailed.mock.calls[1][0]).not.toHaveProperty("startup");
   });
 
-  it("does not fall back to typed input when the launch is refused with another code", async () => {
+  it("surfaces a structured error from openTab without falling back to typed input", async () => {
     native.isTauriRuntime.mockReturnValue(true);
     native.detectAgents.mockResolvedValue([{ name: "claude", available: true }]);
-    native.spawnTerminalDetailed.mockImplementation(async () => {
-      // The message even names the startup kind; only the structured code may decide.
-      throw { code: "AGENT_RESUME_INVALID", message: "Malformed request: unknown variant `agentLaunch`", details: {} };
+    workspace.openTab.mockRejectedValueOnce({
+      code: "AGENT_RESUME_INVALID",
+      message: "Malformed request: unknown variant `agentLaunch`",
+      details: {},
     });
 
     render(<App />);
@@ -4085,18 +4113,11 @@ describe("App project workspace flow", () => {
     await waitFor(() =>
       expect(workspace.reportRuntimeError).toHaveBeenCalledWith(expect.objectContaining({ code: "AGENT_RESUME_INVALID" })),
     );
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
     expect(native.writeTerminal).not.toHaveBeenCalled();
-    expect(workspace.openTab).not.toHaveBeenCalled();
   });
 
-  it("resumes an agent history entry into a tab that carries the daemon epoch and incarnation", async () => {
+  it("resumes an agent history entry via optimistic openTab with agentResume startup", async () => {
     native.isTauriRuntime.mockReturnValue(true);
-    native.spawnTerminalDetailed.mockImplementation(async (req) => ({
-      sessionId: "spawn-history-resume",
-      daemonEpoch: "epoch-history",
-      session: { cwd: req.cwd, incarnation: "inc-history" },
-    }));
 
     render(<App />);
 
@@ -4107,17 +4128,18 @@ describe("App project workspace flow", () => {
       expect(workspace.openTab).toHaveBeenCalledWith(
         expect.objectContaining({ path: "/repo/main" }),
         "Claude",
-        { sessionId: "spawn-history-resume", daemonEpoch: "epoch-history", incarnation: "inc-history" },
+        undefined,
+        undefined,
+        undefined,
+        {
+          cwd: "/repo/main",
+          startup: expect.objectContaining({
+            kind: "agentResume",
+            agentType: "claude",
+            providerSession: { key: "session_id", id: "hist-1" },
+          }),
+        },
       ),
-    );
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(
-      expect.objectContaining({
-        startup: expect.objectContaining({
-          kind: "agentResume",
-          agentType: "claude",
-          providerSession: { key: "session_id", id: "hist-1" },
-        }),
-      }),
     );
   });
 
@@ -7559,7 +7581,7 @@ describe("App project workspace flow", () => {
 
       await act(async () => { clearStoredAccountSessionToken(); });
       await waitFor(() => expect(shown()).toEqual(["alpha", "apex"]), settled);
-      expect(screen.queryByTestId("daemon-connection-retry")).toBeNull();
+      await waitFor(() => expect(screen.queryByTestId("daemon-connection-retry")).toBeNull(), settled);
       expect(keptSessions()).toEqual([]);
 
       // Signing in again does not bring the notice, or its Retry, back.

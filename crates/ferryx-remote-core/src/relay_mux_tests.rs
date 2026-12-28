@@ -659,6 +659,49 @@ async fn back_to_back_probe_liveness_now_after_pong_still_evicts_when_peer_goes_
     server_task.abort();
 }
 
+#[tokio::test]
+async fn probe_liveness_now_evicts_mux_ignoring_ping_even_while_sibling_data_streams() {
+    let (client_secure, mut server_secure) = encrypted_pair().await;
+    // Simulate a mux where an already-open sibling pane keeps streaming Data frames from host ->
+    // client, while the peer stops answering Ping with Pong (unidirectional/wedged outbound path).
+    let server_task = tokio::spawn(async move {
+        let hello = server_secure.recv_frame().await.unwrap();
+        assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+        server_secure.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            if server_secure
+                .send_frame(&encode_mux_frame(1, MuxKind::Data, b"sibling-output"))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let client = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_millis(240),
+    )
+    .await
+    .expect("handshake succeeds");
+    let _sibling = client.open_stream().expect("sibling channel opens");
+
+    client.probe_liveness_now();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.is_live() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("sibling Data frames must not satisfy a Ping reprobe without an actual Pong");
+
+    server_task.abort();
+}
+
 fn resume_host(enabled: bool) -> Arc<ResumeHost> {
     Arc::new(ResumeHost {
         streams: ResumeRegistry::default(),

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LayoutState, TerminalSession, TerminalTab } from "../lib/types";
 import { TerminalSplitView } from "./TerminalSplitView";
+import { Toaster, toast } from "./ui/sonner";
 
 vi.mock("./TerminalPane", () => ({
   TerminalPane: ({ session }: { session: TerminalSession }) => (
@@ -11,7 +12,10 @@ vi.mock("./TerminalPane", () => ({
   ),
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  toast.dismiss();
+  cleanup();
+});
 
 function tab(id: string, sessionId: string): TerminalTab {
   return { id, label: id, sessionId };
@@ -88,49 +92,110 @@ describe("TerminalSplitView pane restart", () => {
     await waitFor(() => expect(screen.getAllByTestId("pane-restart")[0].hasAttribute("disabled")).toBe(false));
   });
 
-  it("keeps the pane mounted and offers Retry when the restart fails", async () => {
+  it("keeps the pane mounted and surfaces restart failure in a Retry toast without a top banner", async () => {
     const onRestartPane = vi.fn()
       .mockRejectedValueOnce(new Error("daemon unreachable"))
       .mockResolvedValueOnce(undefined);
-    render(<TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={onRestartPane} />);
+    render(
+      <>
+        <TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={onRestartPane} />
+        <Toaster />
+      </>,
+    );
 
     fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
 
-    const banner = await screen.findByTestId("pane-restart-error");
-    expect(banner.textContent).toContain("daemon unreachable");
+    expect(await screen.findByText("daemon unreachable")).toBeInTheDocument();
+    expect(screen.queryByTestId("pane-restart-error")).toBeNull();
     expect(screen.getAllByTestId("pane-leaf")).toHaveLength(2);
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(onRestartPane).toHaveBeenCalledTimes(2);
-    await waitFor(() => expect(screen.queryByTestId("pane-restart-error")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("daemon unreachable")).toBeNull());
   });
 
   it("leaves a failed start to the pane's own status bar when no process exists", async () => {
     const onRestartPane = vi.fn().mockRejectedValue(new Error("install failed"));
     const unstarted = { ...sessions, "session-1": { ...session("session-1"), backendSessionId: null } };
-    render(<TerminalSplitView layout={splitLayout()} sessions={unstarted} onRestartPane={onRestartPane} />);
+    render(
+      <>
+        <TerminalSplitView layout={splitLayout()} sessions={unstarted} onRestartPane={onRestartPane} />
+        <Toaster />
+      </>,
+    );
 
     fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
 
     await waitFor(() => expect(screen.getAllByTestId("pane-restart")[0].hasAttribute("disabled")).toBe(false));
     expect(onRestartPane).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("pane-restart-error")).toBeNull();
+    expect(screen.queryByText("install failed")).toBeNull();
   });
 
-  it("shows the message of a structured rejection instead of [object Object]", async () => {
+  it("shows the message of a structured rejection in the toast instead of [object Object]", async () => {
     // The restart path rejects with the structured { code, message, details } shape, which is not
     // an Error instance. Stringifying it rendered "[object Object]" and hid the real reason.
     const onRestartPane = vi.fn().mockRejectedValue({
       code: "AGENT_RESUME_INVALID",
       message: "Terminal session cannot be restarted",
     });
-    render(<TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={onRestartPane} />);
+    render(
+      <>
+        <TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={onRestartPane} />
+        <Toaster />
+      </>,
+    );
 
     fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
 
-    const banner = await screen.findByTestId("pane-restart-error");
-    expect(banner.textContent).toContain("Terminal session cannot be restarted");
-    expect(banner.textContent).not.toContain("[object Object]");
+    expect(await screen.findByText("Terminal session cannot be restarted")).toBeInTheDocument();
+    expect(screen.queryByTestId("pane-restart-error")).toBeNull();
+    expect(screen.queryByText(/\[object Object\]/)).toBeNull();
+  });
+
+  it("invokes the latest onRestartPane handler from Retry and drops late rejections after unmount", async () => {
+    const firstRestart = vi.fn().mockRejectedValueOnce(new Error("first failure"));
+    const secondRestart = vi.fn().mockResolvedValueOnce(undefined);
+    const { rerender, unmount } = render(
+      <>
+        <TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={firstRestart} />
+        <Toaster />
+      </>,
+    );
+
+    fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
+    expect(await screen.findByText("first failure")).toBeInTheDocument();
+
+    rerender(
+      <>
+        <TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={secondRestart} />
+        <Toaster />
+      </>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(firstRestart).toHaveBeenCalledTimes(1);
+    expect(secondRestart).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByText("first failure")).toBeNull());
+
+    let rejectPending!: (error: Error) => void;
+    const pendingRestart = vi.fn().mockImplementation(
+      () => new Promise<void>((_resolve, reject) => { rejectPending = reject; }),
+    );
+    rerender(
+      <>
+        <TerminalSplitView layout={splitLayout()} sessions={sessions} onRestartPane={pendingRestart} />
+        <Toaster />
+      </>,
+    );
+    fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
+    unmount();
+
+    render(<Toaster />);
+    await act(async () => {
+      rejectPending(new Error("late failure after unmount"));
+    });
+    expect(screen.queryByText("late failure after unmount")).toBeNull();
   });
 });

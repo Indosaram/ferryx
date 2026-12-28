@@ -48,6 +48,12 @@ pub const CLIENT_BUILD: &str = concat!("ferryx/", env!("FERRYX_APP_VERSION"));
 pub const CLIENT_BUILD_HEADER: &str = "x-ferryx-client-build";
 /// Bound on one allocation + tunnel dial + handshake.
 pub const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on one `POST /api/v1/attach/session?e2e=1` allocation round trip so a half-open pooled
+/// socket cannot burn the caller's entire 30 s establishment budget before failing.
+const ALLOCATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time a synchronous Direct mux promotion (`promote_mux_to_direct`) may spend before
+/// letting the caller proceed on the already-live Relay mux.
+const DIRECT_PROMOTE_BUDGET: Duration = Duration::from_secs(5);
 /// Maximum time a single mux dial attempt may spend inside `shared_request` or
 /// `open_secure_websocket_with_path`, leaving room inside `ESTABLISH_TIMEOUT` for the legacy
 /// single-stream fallback when a mux dial stalls.
@@ -358,6 +364,7 @@ async fn allocate_e2e_session(
     bearer: &str,
     machine_id: &str,
     kind: SessionKind,
+    deadline: tokio::time::Instant,
 ) -> Result<String, ClientError> {
     let origin = dial.origin.trim_end_matches('/');
     // A machine the relay just reported offline is not asked again until its pause expires:
@@ -367,7 +374,7 @@ async fn allocate_e2e_session(
     {
         return Err(ClientError::local("HOST_UNAVAILABLE"));
     }
-    allocate_past_offline_pause(http, dial, host_id, bearer, machine_id, kind).await
+    allocate_past_offline_pause(http, dial, host_id, bearer, machine_id, kind, deadline).await
 }
 
 async fn allocate_for_dial(
@@ -378,11 +385,12 @@ async fn allocate_for_dial(
     bearer: &str,
     machine_id: &str,
     kind: SessionKind,
+    deadline: tokio::time::Instant,
 ) -> Result<String, ClientError> {
     if past_offline_pause {
-        allocate_past_offline_pause(http, dial, host_id, bearer, machine_id, kind).await
+        allocate_past_offline_pause(http, dial, host_id, bearer, machine_id, kind, deadline).await
     } else {
-        allocate_e2e_session(http, dial, host_id, bearer, machine_id, kind).await
+        allocate_e2e_session(http, dial, host_id, bearer, machine_id, kind, deadline).await
     }
 }
 
@@ -396,11 +404,17 @@ async fn allocate_past_offline_pause(
     bearer: &str,
     machine_id: &str,
     kind: SessionKind,
+    deadline: tokio::time::Instant,
 ) -> Result<String, ClientError> {
     let origin = dial.origin.trim_end_matches('/');
     if rate_limit_active(origin, std::time::Instant::now()) {
         return Err(ClientError::local("RATE_LIMITED"));
     }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ClientError::local("TIMEOUT"));
+    }
+    let request_timeout = remaining.min(ALLOCATE_TIMEOUT);
     let request = if kind == SessionKind::default() {
         serde_json::json!({ "machineId": machine_id })
     } else {
@@ -412,6 +426,7 @@ async fn allocate_past_offline_pause(
         .bearer_auth(bearer)
         .header("content-type", "application/json")
         .header(CLIENT_BUILD_HEADER, CLIENT_BUILD)
+        .timeout(request_timeout)
         .body(body)
         .send()
         .await
@@ -431,11 +446,13 @@ async fn allocate_past_offline_pause(
         record_rate_limit(origin, retry_after, std::time::Instant::now());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| ClientError::local("HOST_UNAVAILABLE"))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        ClientError::local(if error.is_timeout() {
+            "TIMEOUT"
+        } else {
+            "HOST_UNAVAILABLE"
+        })
+    })? {
         if bytes.len() + chunk.len() > MAX_ALLOCATION_BODY {
             return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
         }
@@ -992,6 +1009,7 @@ async fn establish_stream_with_path(
                     allocation_bearer,
                     machine_id,
                     kind,
+                    deadline,
                 )
                 .await?;
                 let attached = super::attach::attach_relay_session(
@@ -1089,6 +1107,7 @@ async fn establish_stream_with_path(
                                     bearer,
                                     machine_id,
                                     kind,
+                                    deadline,
                                 )
                                 .await
                                 .inspect_err(|error| {
@@ -1455,6 +1474,9 @@ fn has_non_relay_candidates(target: &SecureTarget<'_>) -> bool {
 /// An owned [`SecureTarget`], for dials that may outlive the request that asked for them.
 struct HostRoute {
     http: reqwest::Client,
+    /// `direct_route::network_epoch()` captured alongside `http`, so a route outliving a local
+    /// network switch builds a fresh pool instead of reusing dead sockets from the old interface.
+    http_epoch: u64,
     host_id: String,
     generation: u64,
     relay_origin: String,
@@ -1471,11 +1493,12 @@ struct HostRoute {
 }
 
 impl HostRoute {
-    fn of(target: &SecureTarget<'_>, scope: CandidateScope) -> Arc<Self> {
+    fn of(target: &SecureTarget<'_>, scope: CandidateScope, http_epoch: u64) -> Arc<Self> {
         Arc::new(Self {
             scope,
             direct_epoch: Mutex::new(None),
             http: target.http.clone(),
+            http_epoch,
             host_id: target.host_id.to_owned(),
             generation: target.generation,
             relay_origin: target.relay_origin.to_owned(),
@@ -1553,6 +1576,10 @@ impl Redial for HostRoute {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<(RelayAttachedStream, DialedVia), ClientError> {
+        if super::direct_route::network_epoch() != self.http_epoch {
+            let fresh = super::client::shared_http();
+            return self.session(&fresh, self.scope, deadline, false).await;
+        }
         self.session(&self.http, self.scope, deadline, false).await
     }
 
@@ -1604,14 +1631,19 @@ impl Redial for HostRoute {
     }
 }
 
-fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, lane: MuxLane, key: &MuxKey) {
+fn maybe_spawn_relay_promotion(
+    target: &SecureTarget<'_>,
+    lane: MuxLane,
+    key: &MuxKey,
+    http_epoch: u64,
+) {
     if !has_non_relay_candidates(target) {
         return;
     }
     let Some(permit) = relay_mux::try_begin_promotion(lane, key) else {
         return;
     };
-    let route = HostRoute::of(target, CandidateScope::NonRelayOnly);
+    let route = HostRoute::of(target, CandidateScope::NonRelayOnly, http_epoch);
 
     ferryx_foundation::task::spawn(async move {
         let deadline = establish_deadline();
@@ -1670,6 +1702,7 @@ async fn open_mux_channel(
     target: &SecureTarget<'_>,
     lane: MuxLane,
     wait_deadline: tokio::time::Instant,
+    http_epoch: u64,
 ) -> Result<OpenChannelOutcome, ClientError> {
     if tokio::time::Instant::now() >= wait_deadline {
         return Err(ClientError::local("TIMEOUT"));
@@ -1678,7 +1711,7 @@ async fn open_mux_channel(
         host_id: target.host_id.to_owned(),
         generation: target.generation,
     };
-    let route = HostRoute::of(target, CandidateScope::All);
+    let route = HostRoute::of(target, CandidateScope::All, http_epoch);
     let open = relay_mux::open_lane_channel_with(lane, key.clone(), move || async move {
         route.dial_mux(establish_deadline()).await
     });
@@ -1691,13 +1724,13 @@ async fn open_mux_channel(
                 .record_active_transport(target.host_id, *path);
         }
         if *path == AttachPath::Relay {
-            maybe_spawn_relay_promotion(target, lane, &key);
+            maybe_spawn_relay_promotion(target, lane, &key, http_epoch);
         } else if *path != AttachPath::Direct
             && super::direct_route::GLOBAL_DIRECT_ROUTES
                 .origin_for(target.host_id)
                 .is_some()
         {
-            maybe_spawn_direct_promotion(target, lane, &key);
+            maybe_spawn_direct_promotion(target, lane, &key, http_epoch);
         }
     }
     Ok(outcome)
@@ -1722,13 +1755,18 @@ async fn dial_direct_promotion_mux(
     }
 }
 
-fn maybe_spawn_direct_promotion(target: &SecureTarget<'_>, lane: MuxLane, key: &MuxKey) {
+fn maybe_spawn_direct_promotion(
+    target: &SecureTarget<'_>,
+    lane: MuxLane,
+    key: &MuxKey,
+    http_epoch: u64,
+) {
     let relay_mux::DirectPromotionAction::Dial(permit) =
         relay_mux::begin_or_wait_direct_promotion(lane, key)
     else {
         return;
     };
-    let route = HostRoute::of(target, CandidateScope::DirectOnly);
+    let route = HostRoute::of(target, CandidateScope::DirectOnly, http_epoch);
 
     ferryx_foundation::task::spawn(async move {
         let deadline = establish_deadline();
@@ -1764,14 +1802,14 @@ pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
             false
         }
         relay_mux::DirectPromotionAction::Wait(mut rx) => {
-            let _ =
-                tokio::time::timeout_at(establish_deadline(), rx.wait_for(|done| done.is_some()))
-                    .await;
+            let deadline = tokio::time::Instant::now() + DIRECT_PROMOTE_BUDGET;
+            let _ = tokio::time::timeout_at(deadline, rx.wait_for(|done| done.is_some())).await;
             relay_mux::active_path(target.host_id) == Some(AttachPath::Direct)
         }
         relay_mux::DirectPromotionAction::Dial(permit) => {
-            let deadline = establish_deadline();
-            let route = HostRoute::of(target, CandidateScope::DirectOnly);
+            let entry_epoch = super::direct_route::network_epoch();
+            let deadline = tokio::time::Instant::now() + DIRECT_PROMOTE_BUDGET;
+            let route = HostRoute::of(target, CandidateScope::DirectOnly, entry_epoch);
             let dialed = dial_direct_promotion_mux(&route, deadline).await;
             let promoted = permit.finish_with_epoch(dialed);
             if let Some(promoted_path) = promoted {
@@ -1891,11 +1929,12 @@ pub async fn shared_request(
     // Every establishment below - the mux, its one fresh redial and the legacy tunnel - shares
     // ONE deadline: each mux step is capped below the total budget so a stalled mux leaves room
     // for the legacy tunnel without outlasting the caller's 30 s budget.
+    let entry_epoch = super::direct_route::network_epoch();
     let deadline = establish_deadline();
     let initial_mux_deadline = deadline.min(tokio::time::Instant::now() + MUX_ESTABLISH_BUDGET);
     let mut mux_error: Option<ClientError> = None;
     let lane = mux_lane(path_and_query);
-    match open_mux_channel(target, lane, initial_mux_deadline).await {
+    match open_mux_channel(target, lane, initial_mux_deadline, entry_epoch).await {
         Ok(OpenChannelOutcome::Stream {
             mut stream,
             path,
@@ -1919,7 +1958,8 @@ pub async fn shared_request(
                         if reused {
                             let redial_deadline =
                                 deadline.min(tokio::time::Instant::now() + MUX_REDIAL_BUDGET);
-                            match open_mux_channel(target, lane, redial_deadline).await {
+                            match open_mux_channel(target, lane, redial_deadline, entry_epoch).await
+                            {
                                 Ok(OpenChannelOutcome::Stream {
                                     stream: mut fresh,
                                     path: fresh_path,
@@ -1995,8 +2035,11 @@ pub async fn shared_request(
         .await
         .map_err(|_| ClientError::local("TIMEOUT"))?;
     let establish = || async {
+        let refreshed =
+            (super::direct_route::network_epoch() != entry_epoch).then(super::client::shared_http);
+        let http = refreshed.as_ref().unwrap_or(target.http);
         establish_stream(
-            target.http,
+            http,
             Some(target.host_id),
             target.relay_origin,
             target.bearer,
@@ -2127,12 +2170,13 @@ pub async fn open_secure_websocket_with_path(
         Ok(request)
     };
 
+    let entry_epoch = super::direct_route::network_epoch();
     let deadline = establish_deadline();
     let lane = mux_lane(path_and_query);
     let mut mux_error: Option<ClientError> = None;
     if target.session_kind != SessionKind::RemoteDesktop {
         let initial_mux_deadline = deadline.min(tokio::time::Instant::now() + MUX_ESTABLISH_BUDGET);
-        match open_mux_channel(target, lane, initial_mux_deadline).await {
+        match open_mux_channel(target, lane, initial_mux_deadline, entry_epoch).await {
             Ok(OpenChannelOutcome::Stream {
                 stream,
                 path,
@@ -2179,7 +2223,8 @@ pub async fn open_secure_websocket_with_path(
                         if reused && (evicted.is_some() || !timed_out) {
                             let redial_deadline =
                                 deadline.min(tokio::time::Instant::now() + MUX_REDIAL_BUDGET);
-                            match open_mux_channel(target, lane, redial_deadline).await {
+                            match open_mux_channel(target, lane, redial_deadline, entry_epoch).await
+                            {
                                 Ok(OpenChannelOutcome::Stream {
                                     stream,
                                     path,
@@ -2266,8 +2311,11 @@ pub async fn open_secure_websocket_with_path(
         );
     }
 
+    let refreshed =
+        (super::direct_route::network_epoch() != entry_epoch).then(super::client::shared_http);
+    let http = refreshed.as_ref().unwrap_or(target.http);
     let (secure, DialedVia { path, .. }) = establish_stream_with_path(
-        target.http,
+        http,
         Some(target.host_id),
         target.relay_origin,
         target.bearer,
@@ -2370,9 +2418,17 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let relay = DialOrigin::canonical(&origin);
         for kind in [SessionKind::Http, SessionKind::RemoteDesktop] {
-            let id = allocate_e2e_session(&http, &relay, None, "token", "machine-a", kind)
-                .await
-                .unwrap();
+            let id = allocate_e2e_session(
+                &http,
+                &relay,
+                None,
+                "token",
+                "machine-a",
+                kind,
+                establish_deadline(),
+            )
+            .await
+            .unwrap();
             assert_eq!(id, "rd-session-1");
         }
         let bodies = bodies.lock().unwrap();
@@ -2381,6 +2437,46 @@ mod tests {
             bodies[1],
             serde_json::json!({ "machineId": "machine-a", "sessionKind": "remoteDesktop" })
         );
+    }
+
+    #[tokio::test]
+    async fn allocate_e2e_session_respects_tight_deadline_on_hung_relay() {
+        let app = axum::Router::new().route(
+            "/api/v1/attach/session",
+            axum::routing::post(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                axum::http::StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(65))
+            .build()
+            .unwrap();
+        let relay = DialOrigin::canonical(&origin);
+        let tight_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+
+        let started = std::time::Instant::now();
+        let err = allocate_e2e_session(
+            &http,
+            &relay,
+            None,
+            "token",
+            "hung-relay-machine",
+            SessionKind::Http,
+            tight_deadline,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "TIMEOUT");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung relay allocation must end at caller deadline, not 65s pool timeout"
+        );
+        server.abort();
     }
 
     /// A known host that has published a verified direct route must race it, not fall back to a
@@ -2526,9 +2622,17 @@ mod tests {
 
         let relay = DialOrigin::canonical(&origin);
         for _ in 0..3 {
-            let error = allocate_e2e_session(&http, &relay, None, "token", "m1", SessionKind::Http)
-                .await
-                .unwrap_err();
+            let error = allocate_e2e_session(
+                &http,
+                &relay,
+                None,
+                "token",
+                "m1",
+                SessionKind::Http,
+                establish_deadline(),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.code, "RATE_LIMITED");
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2595,6 +2699,7 @@ mod tests {
                 "token",
                 "sleeping-machine",
                 SessionKind::Http,
+                establish_deadline(),
             )
             .await
             .unwrap_err();
@@ -2721,9 +2826,17 @@ mod tests {
         ));
 
         let relay = DialOrigin::canonical(&origin);
-        allocate_e2e_session(&http, &relay, None, "token", machine, SessionKind::Http)
-            .await
-            .unwrap();
+        allocate_e2e_session(
+            &http,
+            &relay,
+            None,
+            "token",
+            machine,
+            SessionKind::Http,
+            establish_deadline(),
+        )
+        .await
+        .unwrap();
         assert!(!MACHINE_OFFLINE_UNTIL
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3033,9 +3146,14 @@ mod tests {
             published_origins: &[],
             session_kind: SessionKind::Http,
         };
-        let outcome = open_mux_channel(&target, MuxLane::Interactive, establish_deadline())
-            .await
-            .unwrap();
+        let outcome = open_mux_channel(
+            &target,
+            MuxLane::Interactive,
+            establish_deadline(),
+            crate::direct_route::network_epoch(),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             outcome,
             OpenChannelOutcome::Stream {

@@ -2259,6 +2259,15 @@ mod tests {
             let ipc = map_client_error(&err, None, None);
             assert_eq!(ipc.code, expected);
             assert_ne!(ipc.code, IpcErrorCode::InternalError);
+            if matches!(
+                code,
+                "TIMEOUT" | "HOST_UNAVAILABLE" | "OPERATION_OUTCOME_UNKNOWN"
+            ) {
+                assert_ne!(
+                    ipc.message, code,
+                    "local transport error {code} must carry a readable message, not duplicate its code"
+                );
+            }
         }
 
         // Test unknown code keeps stable passthrough mapping (not INTERNAL_ERROR)

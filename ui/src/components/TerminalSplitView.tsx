@@ -43,6 +43,7 @@ import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalize
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { toast } from "./ui/sonner";
 import { accountProviderOf, useAgentAccountProfiles, type AgentAccountProfile } from "../lib/agentAccounts";
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
@@ -1868,7 +1869,24 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const handleFocusedByPointerRef = React.useRef(false);
   const [continuationHeld, setContinuationHeld] = React.useState(false);
   const [restartBusy, setRestartBusy] = React.useState(false);
-  const [restartError, setRestartError] = React.useState<string | null>(null);
+  const mountedRef = React.useRef(true);
+  const restartBusyRef = React.useRef(false);
+  const restartAttemptRef = React.useRef(0);
+  const sessionRef = React.useRef(session);
+  sessionRef.current = session;
+  const runRestartRef = React.useRef<() => void>(() => {});
+  const restartErrorToastId = session ? `pane-restart-error:${session.id}` : null;
+  React.useEffect(() => {
+    mountedRef.current = true;
+    restartBusyRef.current = false;
+    setRestartBusy(false);
+    return () => {
+      mountedRef.current = false;
+      restartAttemptRef.current += 1;
+      restartBusyRef.current = false;
+      if (restartErrorToastId) toast.dismiss(restartErrorToastId);
+    };
+  }, [restartErrorToastId]);
   const leafRef = React.useRef<HTMLDivElement | null>(null);
   const focusFrameRef = React.useRef<number | null>(null);
   const focusTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2078,22 +2096,48 @@ const PaneLeafView = React.memo(function PaneLeafView({
       })
     : null;
   const runRestart = () => {
-    if (!onRestartPane || !session || restartBusy) return;
+    const currentSession = sessionRef.current;
+    if (!onRestartPane || !currentSession || restartBusyRef.current) return;
+    const attempt = ++restartAttemptRef.current;
+    restartBusyRef.current = true;
     setRestartBusy(true);
-    setRestartError(null);
-    void Promise.resolve(onRestartPane(session.id)).then(
-      () => setRestartError(null),
-      (error: unknown) => {
-        // A pane without a process shows the failed start in its own status bar.
-        if (session.backendSessionId === null) return;
-        // The pane keeps its original process: surface the failure here instead of closing it.
-        // The restart path rejects with the structured { code, message, details } shape, which is
-        // not an Error instance, so read the message through the shared parser rather than
-        // stringifying the object.
-        setRestartError(toIpcError(error).message);
+    const toastId = `pane-restart-error:${currentSession.id}`;
+    toast.dismiss(toastId);
+    void Promise.resolve(onRestartPane(currentSession.id)).then(
+      () => {
+        toast.dismiss(toastId);
       },
-    ).finally(() => setRestartBusy(false));
+      (error: unknown) => {
+        // Ignore rejections after unmount, after the leaf swapped to another session, or once
+        // the pane no longer owns a live process (failed starts show in the pane's status bar).
+        if (
+          !mountedRef.current ||
+          restartAttemptRef.current !== attempt ||
+          sessionRef.current?.id !== currentSession.id ||
+          sessionRef.current?.backendSessionId === null
+        ) {
+          return;
+        }
+        // The pane keeps its original process: surface the failure as a toast with Retry instead
+        // of closing the pane or overlaying a top strip.
+        const ipcError = toIpcError(error);
+        const message = ipcError.message.trim() || ipcError.code;
+        toast.error(message, {
+          id: toastId,
+          duration: Infinity,
+          action: {
+            label: "Retry",
+            onClick: () => runRestartRef.current(),
+          },
+        });
+      },
+    ).finally(() => {
+      if (restartAttemptRef.current !== attempt) return;
+      restartBusyRef.current = false;
+      if (mountedRef.current) setRestartBusy(false);
+    });
   };
+  runRestartRef.current = runRestart;
 
   const continueInNewPane = (mode: AgentContinueMode) => {
     if (!continuation || continuationHeld) return;
@@ -2531,21 +2575,6 @@ const PaneLeafView = React.memo(function PaneLeafView({
         </div>
       </div>
 
-      {restartError ? (
-        <div
-          data-testid="pane-restart-error"
-          role="alert"
-          className="absolute inset-x-0 top-5 z-30 flex items-center gap-2 border-b border-destructive/40 bg-card px-2 py-1 text-[11px] text-destructive"
-        >
-          <span className="min-w-0 flex-1 truncate">{restartError}</span>
-          <button type="button" className="rounded px-1.5 py-0.5 underline hover:bg-destructive/20" onClick={() => { setRestartError(null); runRestart(); }}>
-            Retry
-          </button>
-          <button type="button" className="rounded px-1.5 py-0.5 hover:bg-destructive/20" onClick={() => setRestartError(null)}>
-            Dismiss
-          </button>
-        </div>
-      ) : null}
       {/* Browser panes keep their own toolbar at the top; clear the h-5 hover overlay off it. */}
       <div
         className={`relative box-border h-full w-full min-h-0 flex-1 overflow-hidden ${content.kind === "browser" ? "pt-5" : ""}`}
