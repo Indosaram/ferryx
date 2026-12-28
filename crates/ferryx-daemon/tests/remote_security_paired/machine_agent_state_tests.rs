@@ -1025,6 +1025,170 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
     outcome.unwrap();
 }
 
+/// A desktop daemon with one paired pane on `fixture`'s host.
+async fn pane_on_host(
+    fixture: &Fixture,
+    root: &Path,
+) -> anyhow::Result<(DaemonServer, String, String)> {
+    let workspace = std::fs::canonicalize(root)?.join("intent-project");
+    std::fs::create_dir_all(&workspace)?;
+    let host = fixture.pair().await?;
+    let workspace_id = register_workspace(&fixture.host_state, &workspace).await?;
+    let created = MachineClient::new()
+        .execute(
+            &fixture.paired_service,
+            OperationRequest {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                operation: Operation::CreateSession {
+                    request: m::CreateSessionRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        workspace_id,
+                        worktree: None,
+                        worktree_path: None,
+                        cols: 80,
+                        rows: 24,
+                        inherit_from_session_id: None,
+                        cwd_relative: None,
+                        startup: m::Startup::Shell,
+                        shell: None,
+                    },
+                },
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+    let OperationResult::CreateSession(session) = created.result else {
+        anyhow::bail!("expected a session, got {:?}", created.result);
+    };
+    let remote = session.target.session_id.clone();
+    let desktop = desktop_daemon(fixture, root);
+    let terminal = desktop.terminal_service();
+    let proxy = Proxy::new(
+        Descriptor {
+            host_id: host.host_id,
+            generation: host.generation,
+            target: session.target,
+            after_sequence: None,
+        },
+        terminal.output_hub().clone(),
+    )?;
+    let local = terminal.paired().install(proxy)?;
+    Ok((desktop, local, remote))
+}
+
+fn desktop_daemon(fixture: &Fixture, root: &Path) -> DaemonServer {
+    let desktop_root = root.join("desktop-daemon");
+    let mut desktop = DaemonServer::new_with_paths(
+        Some(desktop_root.join("config")),
+        Some(desktop_root.join("auth")),
+    );
+    desktop.set_paired_hosts_for_test(fixture.paired_service.clone());
+    desktop
+}
+
+fn set_host_online(fixture: &Fixture, online: bool) -> anyhow::Result<()> {
+    let mode = if online {
+        crate::remote::state::RemoteNetworkMode::Relay
+    } else {
+        crate::remote::state::RemoteNetworkMode::Off
+    };
+    fixture
+        .host
+        .configure_gateway(crate::remote::state::RemoteGatewayConfig {
+            mode,
+            port: 0,
+            relay_url: Some(fixture.origin.clone()),
+            ..Default::default()
+        })
+        .map(drop)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[tokio::test]
+async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        set_host_online(&fixture, false)?;
+
+        desktop
+            .session_service()
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+        let pending = desktop.session_service().close_intents().await;
+        anyhow::ensure!(pending.len() == 1);
+        drop(desktop);
+
+        let desktop = desktop_daemon(&fixture, root.path());
+        let sessions = desktop.session_service();
+        set_host_online(&fixture, true)?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !sessions.close_intents().await.is_empty() {
+                sessions.flush_close_intents().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_close_drops_its_intent_and_keeps_the_owner_session() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        for device in fixture.host_state.auth_manager.list_devices() {
+            fixture
+                .host_state
+                .auth_manager
+                .revoke_device(&device.id)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+
+        let closed = desktop.session_service().close_with(&local, true).await;
+
+        anyhow::ensure!(closed.is_err(), "the owner refused: {closed:?}");
+        let sessions = desktop.session_service();
+        anyhow::ensure!(sessions.close_intents().await.is_empty());
+        let mut tabs = vec![m::SharedTab {
+            id: "t".into(),
+            kind: "terminal".into(),
+            label: "t".into(),
+            pinned: false,
+            pane_tree: Some(m::SharedPane::Leaf {
+                leaf_id: "l".into(),
+                backend_session_id: remote.clone(),
+                pane_kind: None,
+                browser_id: None,
+                url: None,
+                file_rel_path: None,
+                dag_run_id: None,
+                host_id: None,
+                agent_type: None,
+                provider_session: None,
+            }),
+        }];
+        sessions.hide_closing(&mut tabs).await;
+        anyhow::ensure!(tabs.len() == 1, "the pane is served again");
+        anyhow::ensure!(fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// A desktop daemon holding one SSH pane on a session that its target has since replaced with
 /// `restored`.
 struct RestoredPane {

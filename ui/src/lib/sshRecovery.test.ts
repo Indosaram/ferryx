@@ -26,6 +26,27 @@ describe("SSH recovery", () => {
     expect(recovered.layout).toBe(state.layout);
   });
 
+  it("applies events again after a refused close resumes the session", async () => {
+    let emit: (status: any) => void = () => {};
+    const dispatch = vi.fn();
+    const recovery = startSshRecovery({ sessions: [session], dispatch,
+      subscribe: async handler => { emit = handler; return () => {}; },
+      status: async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: true }) as any,
+      list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
+      onError: error => { throw error; },
+    });
+    await recovery.ready;
+    const event = { ...sshAuthority, sessionId: "stable", state: "connected" as const, failure: null, replayGap: null };
+    const resume = recovery.suspendSession("stable");
+    dispatch.mockClear();
+    emit({ ...event, generation: 7 });
+    expect(dispatch).not.toHaveBeenCalled();
+    resume();
+    emit({ ...event, generation: 8 });
+    expect(dispatch.mock.calls.at(-1)?.[0]).toMatchObject({ status: { state: "connected", generation: 8 } });
+    recovery.stop();
+  });
+
   it("subscribes before querying, ignores a stale query after an event, and reconciles epoch", async () => {
     let emit: (status: any) => void = () => {};
     let resolve!: (value: any) => void;

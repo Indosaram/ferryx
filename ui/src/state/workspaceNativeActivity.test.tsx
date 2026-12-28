@@ -21,6 +21,7 @@ const nativeListeners = vi.hoisted(() => ({
 }));
 
 vi.mock("../lib/tauri", () => ({
+  onPairedCloseRefused: vi.fn(async () => () => {}),
   DEFAULT_WORKSPACE_ID: "default",
   isTauriRuntime: vi.fn(() => true),
   spawnTerminal: vi.fn(async () => "backend-1"),

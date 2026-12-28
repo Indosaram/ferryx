@@ -47,6 +47,7 @@ pub use ferryx_daemon_protocol::manifest;
 #[cfg(feature = "mail")]
 pub use ferryx_remote_gateway::daemon::mail_watcher_host;
 pub mod owner_admission;
+pub mod paired_close;
 pub mod paired_ssh_panes;
 pub mod pane_continuity;
 mod ssh_layouts;

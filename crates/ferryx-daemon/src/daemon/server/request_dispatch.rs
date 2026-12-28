@@ -1574,7 +1574,16 @@ impl DaemonServer {
                     self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
-                    let response = if self.session_router.is_local_session(&session_id) {
+                    let pending = self
+                        .session_service
+                        .close_pending_pane(&session_id, remove_panes)
+                        .await;
+                    let response = if let Some(closed) = pending {
+                        match closed {
+                            Ok(()) => DaemonResponse::CloseOk,
+                            Err(code) => daemon_error(format!("REMOTE_CLOSE_FAILED: {code}")),
+                        }
+                    } else if self.session_router.is_local_session(&session_id) {
                         match self.session_service.close_with(&session_id, remove_panes).await {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
@@ -1625,7 +1634,11 @@ impl DaemonServer {
                             Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
                         }
                     };
-                    if remove_panes && matches!(response, DaemonResponse::CloseOk) {
+                    // A paired session's leaves stay stored until its owner answers.
+                    if remove_panes
+                        && matches!(response, DaemonResponse::CloseOk)
+                        && !crate::terminal::paired_runtime::Runtime::owns(&session_id)
+                    {
                         self.session_service
                             .remove_panes_of(vec![requested, session_id])
                             .await;
@@ -2218,10 +2231,12 @@ impl DaemonServer {
                     let descriptor = self.terminal_service.paired().descriptor(&session_id);
                     DaemonResponse::PairedTerminalDescriptorOk { descriptor }
                 }
-                Ok(DaemonRequest::PairedHostOperation { request }) => match crate::paired_host::client::MachineClient::new().execute(&self.paired_hosts, request).await {
-                    Ok(response) => DaemonResponse::PairedHostOperationOk { response },
-                    Err(error) => DaemonResponse::PairedHostOperationError { error },
-                },
+                Ok(DaemonRequest::PairedHostOperation { request }) => {
+                    match self.session_service.paired_operation(&self.paired_hosts, request).await {
+                        Ok(response) => DaemonResponse::PairedHostOperationOk { response },
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedExecAttach { host_id, generation }) => {
                     match crate::paired_host::client::MachineClient::new()
                         .attach_exec(&self.paired_hosts, host_id, generation)

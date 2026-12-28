@@ -467,7 +467,20 @@ pub async fn close_session(
     target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
     remove_panes: bool,
 ) -> Result<(), crate::client::ClientError> {
-    let error = match close_once(service, host_id, generation, target, remove_panes).await {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    close_session_as(service, host_id, generation, target, remove_panes, &request_id).await
+}
+
+/// [`close_session`] under a request id the caller keeps, so a resend is the same close.
+pub async fn close_session_as(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+    target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    remove_panes: bool,
+    request_id: &str,
+) -> Result<(), crate::client::ClientError> {
+    let error = match close_once(service, host_id, generation, target, remove_panes, request_id).await {
         Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => error,
         other => return other,
     };
@@ -481,7 +494,7 @@ pub async fn close_session(
     match current {
         None => Ok(()),
         Some(current) if current != generation => {
-            close_once(service, host_id, current, target, remove_panes).await
+            close_once(service, host_id, current, target, remove_panes, request_id).await
         }
         Some(_) => Err(error),
     }
@@ -493,6 +506,7 @@ async fn close_once(
     generation: ferryx_foundation::scoped_contracts::Epoch,
     target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
     remove_panes: bool,
+    request_id: &str,
 ) -> Result<(), crate::client::ClientError> {
     use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
     use ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
@@ -521,7 +535,7 @@ async fn close_once(
                 operation: Operation::CloseSession {
                     session_id: target.session_id.clone(),
                     request: ferryx_daemon_client::remote::machine_protocol::CloseSessionRequest {
-                        request_id: uuid::Uuid::new_v4().to_string(),
+                        request_id: request_id.to_owned(),
                         daemon_epoch: target.daemon_epoch,
                         remove_panes,
                     },

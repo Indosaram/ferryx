@@ -19,7 +19,7 @@ import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrows
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
 import { browserStore } from "./browserStore";
-import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalFocus, onNativeTerminalTitle, replacementSessionId, retryPaneRestore, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
+import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalFocus, onNativeTerminalTitle, onPairedCloseRefused, replacementSessionId, retryPaneRestore, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
 import * as tauriIpc from "../lib/tauri";
 import { onAgentSpawned, type AgentSpawnedEvent } from "../lib/agentSpawned";
 import { ensureTerminalEvents, terminalEventBus } from "../lib/terminalEvents";
@@ -3187,6 +3187,16 @@ function useWorkspaceStoreCore({
     [dispatch, dispatchToOwner],
   );
 
+  // The daemon sends a close again when an unreachable owner returns; only a refusal comes back.
+  useEffect(() => {
+    const listening = onPairedCloseRefused((reason) => {
+      toast.error(`The session could not be closed and is shown again: ${reason}`);
+    });
+    return () => {
+      void listening.then((unlisten) => unlisten());
+    };
+  }, []);
+
   const closeTab = useCallback(
     async (tabId: string) => {
       const snapshot = stateRef.current;
@@ -3227,12 +3237,7 @@ function useWorkspaceStoreCore({
       });
       const refused = awaited.filter((_, index) => errors[index] != null);
       if (refused.length > 0) {
-        showCloseError(errors.find((error) => error != null), () => {
-          for (const session of refused) {
-            if (session.backendSessionId) sshRecoveryRef.current?.closeSession(session.backendSessionId);
-            removeSessionPanes(session);
-          }
-        });
+        showCloseError(errors.find((error) => error != null));
         for (const session of awaited) {
           if (!refused.includes(session)) removeSessionPanes(session);
         }
@@ -3291,10 +3296,7 @@ function useWorkspaceStoreCore({
         );
         if (error != null) {
           resume?.();
-          showCloseError(error, () => {
-            if (backendId) sshRecoveryRef.current?.closeSession(backendId);
-            removeSessionPanes(closingSession);
-          });
+          showCloseError(error);
           return;
         }
       }
@@ -5429,7 +5431,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           const tabLayout = layout.layoutsByTabId[tab.id];
           const all = tabLayout ? collectLeafIds(tabLayout.root) : [];
           const leafIds = all.filter((leafId) => closed.has(tabLayout?.sessionIdsByLeafId[leafId] ?? ""));
-          const ownsSession = tab.sessionId != null && closed.has(tab.sessionId);
+          const ownsSession = isTerminalTab(tab) && closed.has(tab.sessionId);
           if (leafIds.length === 0 && !(ownsSession && all.length === 0)) continue;
           // A pinned tab left with no pane would only be blank, so it closes too.
           if (leafIds.length === all.length) {
@@ -7298,11 +7300,8 @@ async function refusedClose(close: Promise<void>, onLateRefusal: (error: unknown
   }
 }
 
-/** `removeHere` drops the panes from this view only, for a host that cannot be reached to close. */
-function showCloseError(error: unknown, removeHere?: () => void) {
-  const message = `Could not close the session, it may still be running: ${toIpcError(error).message}`;
-  if (removeHere) toast.error(message, { action: { label: "Remove from this view", onClick: removeHere } });
-  else toast.error(message);
+function showCloseError(error: unknown) {
+  toast.error(`Could not close the session, it may still be running: ${toIpcError(error).message}`);
 }
 
 async function closeBackendSession(
