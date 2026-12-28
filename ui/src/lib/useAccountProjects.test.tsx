@@ -1,3 +1,4 @@
+import { accountSidebarSyncedKeysStorageKey } from "./storageKeys";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegisteredProject } from "./tauri";
@@ -194,6 +195,24 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
 
     expect(latest?.active).toBe(true);
     expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f", "ssh:omarchy"]);
+  });
+
+  it("lists a live folded ssh:* row whose twin's key is already synced, without a key of its own", async () => {
+    let latest = null as AccountProjects | null;
+    const onResult = (value: AccountProjects) => { latest = value; };
+    const local = [duplicateSsh];
+    const view = render(<Harness localProjects={local} liveSshWorkspaceIds={new Set()} onResult={onResult} />);
+    await waitFor(() => expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f"]));
+    const twinKey = latest!.keyOf(duplicateSsh)!;
+    localStorage.setItem(accountSidebarSyncedKeysStorageKey("acct-1"), JSON.stringify([twinKey]));
+    act(() => { window.dispatchEvent(new StorageEvent("storage")); });
+
+    view.rerender(<Harness localProjects={local} liveSshWorkspaceIds={new Set(["ssh:a2e5"])} onResult={onResult} />);
+    await waitFor(() => expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f", "ssh:a2e5"]));
+    expect(latest!.keyOf(duplicateSsh)).toBeNull();
+
+    view.rerender(<Harness localProjects={local} liveSshWorkspaceIds={new Set()} onResult={onResult} />);
+    await waitFor(() => expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f"]));
   });
 
   it("preserves duplicate local ssh:* during live-PTY holdover when listed in liveSshWorkspaceIds", async () => {
