@@ -178,11 +178,16 @@ impl DaemonSessionService {
         let held_back = self.settle_pending_restores();
         tokio::pin!(held_back);
         let mut settled = false;
+        // Lets the continuity harness keep restores queued for as long as this daemon lives.
+        let hold = cfg!(feature = "test-support")
+            && std::env::var_os("FERRYX_TEST_RESTORE_ONE_THEN_HOLD").is_some();
+        let mut allowed = if hold { 1 } else { usize::MAX };
         loop {
-            while running.len() < MAX_CONCURRENT_RESTORES {
+            while allowed > 0 && running.len() < MAX_CONCURRENT_RESTORES {
                 let Some(queued) = self.recovery.take_next() else {
                     break;
                 };
+                allowed -= 1;
                 let service = Arc::clone(&self);
                 running.push(
                     async move {
