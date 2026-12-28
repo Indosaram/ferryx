@@ -256,18 +256,25 @@ impl DaemonSessionService {
 
     /// Makes parked clients read the session list again.
     pub(super) fn publish_pane_change(&self, workspace_id: &str, session_id: &str) {
-        self.workspace_service.machine_events.publish(
-            "inventoryInvalidated",
-            Some(workspace_id),
-            Some(session_id),
-            serde_json::json!({ "sessionId": session_id, "workspaceId": workspace_id }),
-        );
-        // This machine's own windows hear it too: the retry may come from another machine.
-        let _ = self
-            .remote_event_tx
-            .send(crate::daemon::protocol::DaemonRemoteEvent {
+        (self.pane_change_publisher())(workspace_id, session_id);
+    }
+
+    /// [`Self::publish_pane_change`] for work that outlives its borrow of the service.
+    pub(crate) fn pane_change_publisher(&self) -> impl Fn(&str, &str) + Clone + Send + 'static {
+        let machine_events = self.workspace_service.machine_events.clone();
+        let remote_event_tx = self.remote_event_tx.clone();
+        move |workspace_id: &str, session_id: &str| {
+            machine_events.publish(
+                "inventoryInvalidated",
+                Some(workspace_id),
+                Some(session_id),
+                serde_json::json!({ "sessionId": session_id, "workspaceId": workspace_id }),
+            );
+            // This machine's own windows hear it too: the retry may come from another machine.
+            let _ = remote_event_tx.send(crate::daemon::protocol::DaemonRemoteEvent {
                 event: "local_panes_changed".into(),
                 payload: serde_json::json!({ "sessionId": session_id }),
             });
+        }
     }
 }

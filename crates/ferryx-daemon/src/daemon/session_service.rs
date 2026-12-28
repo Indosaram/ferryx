@@ -3565,7 +3565,7 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
-                continuity: None,
+                continuity: self.pane_continuity_of(session_id),
             });
         }
 
@@ -6504,6 +6504,7 @@ impl DaemonSessionService {
             }
         }
         let pane_records = Arc::clone(&self.pane_records);
+        let publish_pane_change = self.pane_change_publisher();
         let account_id = pane_options.account_id.clone();
         let unsaved_restore = Arc::new(AtomicBool::new(false));
         let unsaved_restore_flag = Arc::clone(&unsaved_restore);
@@ -7460,14 +7461,24 @@ impl DaemonSessionService {
                                 %session_id,
                                 "This pane will not be restored after a crash until it is saved"
                             );
-                            if let Some(meta) = session_metadata.write().get_mut(&session_id) {
+                            // Each statement releases the table before clients are told to read it.
+                            let marked = session_metadata.write().get_mut(&session_id).map(|meta| {
                                 meta.continuity_not_saved = true;
+                                meta.workspace_id.clone()
+                            });
+                            if let Some(workspace_id) = marked {
+                                publish_pane_change(&workspace_id, &session_id);
                             }
                             let metadata = Arc::clone(&session_metadata);
+                            let publish = publish_pane_change.clone();
                             let saved_id = session_id.clone();
                             pane_records.retry_until_saved(session_id, move || {
-                                if let Some(meta) = metadata.write().get_mut(&saved_id) {
+                                let cleared = metadata.write().get_mut(&saved_id).map(|meta| {
                                     meta.continuity_not_saved = false;
+                                    meta.workspace_id.clone()
+                                });
+                                if let Some(workspace_id) = cleared {
+                                    publish(&workspace_id, &saved_id);
                                 }
                             });
                         }
@@ -8212,7 +8223,7 @@ impl DaemonSessionService {
                     generation: Some(details.generation.to_string()),
                     stream_attachments: None,
                     target_epoch: None,
-                    continuity: None,
+                    continuity: self.pane_continuity_of(session_id),
                 },
             };
         }

@@ -461,7 +461,11 @@ mod spawned {
     use ferryx_daemon::daemon::protocol::{
         AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
     };
-    use ferryx_daemon::daemon::session_service::SpawnOptions;
+    use ferryx_daemon::daemon::protocol::DaemonResponse;
+    use ferryx_daemon::daemon::session_service::{
+        SpawnOptions, SpawnRequestFingerprint, StoredSessionMeta,
+    };
+    use ferryx_foundation::scoped_contracts::Epoch;
     use ferryx_daemon_client::remote::machine_protocol::SharedTab;
 
     fn options() -> SpawnOptions {
@@ -1199,9 +1203,25 @@ mod spawned {
     async fn a_user_spawn_that_cannot_be_saved_stays_open_and_is_saved_later() {
         let daemon = daemon_running("exec sleep 60");
         daemon.block_writes();
+        let mut machine = daemon.service.workspace_service.machine_events.subscribe();
+        let mut desktop = daemon.service.remote_event_tx.subscribe();
         let id = spawn(&daemon).await;
         assert!(daemon.service.session_is_live(&id));
         assert!(daemon.service.session_metadata.read()[&id].continuity_not_saved);
+        let mut announced = || {
+            let machine = std::iter::from_fn(|| machine.try_recv().ok())
+                .filter(|event| {
+                    event["type"] == "inventoryInvalidated" && event["sessionId"] == id.as_str()
+                })
+                .count();
+            let desktop = std::iter::from_fn(|| desktop.try_recv().ok())
+                .filter(|event| {
+                    event.event == "local_panes_changed" && event.payload["sessionId"] == id.as_str()
+                })
+                .count();
+            (machine, desktop)
+        };
+        assert_eq!(announced(), (1, 1), "the reason appeared");
 
         let mut changed = daemon.service.pane_records.subscribe();
         daemon.unblock_writes();
@@ -1213,7 +1233,87 @@ mod spawned {
         .await
         .expect("the write is retried");
         assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Running);
+        // The retry task clears the flag and announces it without yielding in between.
+        assert_eq!(announced(), (1, 1), "the reason cleared");
         daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_ssh_pane_says_that_it_is_not_saved() {
+        let daemon = Daemon::new();
+        let descriptor: ferryx_daemon::terminal::remote::RemoteSessionDescriptor =
+            serde_json::from_value(serde_json::json!({
+                "backendSessionId": "ssh-pane",
+                "target": {"hostId": "h", "ownerId": "o", "epoch": "1", "backendSessionId": "t"},
+                "config": {
+                    "host": {"id": "h", "label": "h", "hostname": "127.0.0.1", "port": 22,
+                             "source": "manual", "authMethod": "agent"},
+                    "environment": {"platform": "posix", "executor": "sh", "version": "1",
+                                    "home": "/tmp", "temp": "/tmp", "git": true},
+                    "helper": {"executable": "/bin/true", "root": "/tmp"},
+                    "projectId": "ssh:1",
+                    "projectPath": "/tmp",
+                    "worktree": null,
+                    "agentIdentity": null
+                },
+                "clientRequestId": "req-ssh",
+                "remoteCursor": "0",
+                "cols": 80,
+                "rows": 24
+            }))
+            .unwrap();
+        daemon
+            .service
+            .terminal_service
+            .remote()
+            .restore(descriptor)
+            .unwrap();
+        daemon.seed(pane("ssh-pane")).await;
+        daemon.service.session_metadata.write().insert(
+            "ssh-pane".into(),
+            StoredSessionMeta {
+                lineage: None,
+                spawned_agent: None,
+                continuity_not_saved: true,
+                client_request_id: "req-ssh".into(),
+                machine_session: None,
+                workspace_id: "ssh:1".into(),
+                worktree: None,
+                cwd: "/tmp".into(),
+                provider_claim: None,
+                spawn_fingerprint: SpawnRequestFingerprint {
+                    workspace_id: "ssh:1".into(),
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                    provider_claim: None,
+                    startup: None,
+                    requested_session_id: None,
+                },
+            },
+        );
+
+        let DaemonResponse::DescribeSessionOk { session, .. } =
+            daemon.service.handle_describe_session("ssh-pane")
+        else {
+            panic!("the SSH pane is described");
+        };
+        let rows = daemon
+            .service
+            .machine_sessions_routed(Epoch(1))
+            .await
+            .unwrap()
+            .sessions;
+        let row = rows
+            .iter()
+            .find(|row| row.target.session_id == "ssh-pane")
+            .expect("the SSH pane is listed");
+
+        for continuity in [session.continuity, row.continuity.clone()] {
+            assert_eq!(continuity.unwrap().reason.as_deref(), Some("notSaved"));
+        }
     }
 
     fn restore() -> RestoreSpawn {
