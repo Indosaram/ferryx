@@ -159,7 +159,7 @@ impl Drop for Process {
 pub struct Machine {
     pub root: PathBuf,
     stubs_address: String,
-    ignore_hup: bool,
+    switches: Vec<&'static str>,
     boot_ms: u64,
     process: Option<Process>,
 }
@@ -174,7 +174,7 @@ impl Machine {
         Self {
             root,
             stubs_address: stubs_address.to_string(),
-            ignore_hup: false,
+            switches: Vec::new(),
             boot_ms: 1_700_000_000_000,
             process: None,
         }
@@ -227,8 +227,8 @@ impl Machine {
         command.env("SHELL", bin.join("stub-shell"));
         #[cfg(windows)]
         command.env("COMSPEC", bin.join("stub-shell.cmd"));
-        if self.ignore_hup {
-            command.env(STUB_IGNORE_HUP_ENV, "1");
+        for switch in &self.switches {
+            command.env(switch, "1");
         }
         command
     }
@@ -274,8 +274,9 @@ impl Machine {
         self.boot_ms += 60_000_000;
     }
 
-    pub fn ignore_hangup(&mut self) {
-        self.ignore_hup = true;
+    /// Sets a test switch for every daemon started from now on, and the processes it spawns.
+    pub fn switch_on(&mut self, switch: &'static str) {
+        self.switches.push(switch);
     }
 
     #[cfg(unix)]
@@ -478,6 +479,21 @@ impl Pair {
 
     fn publish_route(&self) {
         *self.route.port.lock().unwrap() = self.owner.ready()["port"].as_u64().unwrap() as u16;
+    }
+
+    /// Attaches the second machine to an owner session the way its desktop does, and returns
+    /// the local proxy session.
+    pub async fn attach_on_viewer(&self, target: &Value) -> String {
+        let response = self
+            .viewer
+            .request(json!({"type": "pairedTerminalReattach", "descriptor": {
+                "hostId": self.host_id, "generation": self.generation, "target": target,
+                "afterSequence": null}}))
+            .await;
+        let DaemonResponse::PairedTerminalReattachOk { session_id, .. } = response else {
+            panic!("attach: {response:?}");
+        };
+        session_id
     }
 
     /// Starts the owner again and points the relay at its new gateway.

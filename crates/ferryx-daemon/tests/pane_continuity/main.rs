@@ -26,8 +26,9 @@ fn daemon_child() {
             let data = std::path::PathBuf::from(std::env::var_os("FERRYX_DATA_DIR").unwrap());
             let mut server = ferryx_daemon::daemon::server::DaemonServer::new_for_daemon_boot();
             // The pairing relay of these tests is plain loopback.
-            server.paired_hosts =
-                ferryx_paired_host_runtime::service::PairedHostService::open_test_loopback(data);
+            server.set_paired_hosts_for_test(
+                ferryx_paired_host_runtime::service::PairedHostService::open_test_loopback(data),
+            );
             let server = Arc::new(server);
             let state = server.remote_state().clone();
             let pin = state
@@ -40,7 +41,7 @@ fn daemon_child() {
                 .unwrap();
             let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = gateway.local_addr().unwrap().port();
-            let router = ferryx_remote_gateway::remote::server::create_remote_router(state);
+            let router = ferryx_daemon::remote::server::create_remote_router(state);
             tokio::spawn(async move {
                 axum::serve(
                     gateway,
