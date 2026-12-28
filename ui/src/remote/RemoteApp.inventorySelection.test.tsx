@@ -40,7 +40,7 @@ type SessionRow = {
   running: boolean;
   title: string;
   agentType?: string;
-  continuity?: { state: "restoring" | "restored" | "failed"; owned: boolean; reason?: string; recoveredFrom?: string };
+  continuity?: { state: "none" | "restoring" | "restored" | "failed"; owned: boolean; reason?: string; recoveredFrom?: string };
 };
 
 type SessionsPayload = { revision: string; completeness: string; sessions: SessionRow[] };
@@ -1050,6 +1050,58 @@ describe("RemoteApp machine inventory selection", () => {
 
     expect(await screen.findByRole("button", { name: "Retry" })).toBeDefined();
     expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it("offers no Retry on a pane whose agent the machine can never resume", async () => {
+    hostAnswers.set("/api/v1/capabilities", () => respond({ daemonEpoch: EPOCH, machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"] }));
+    await mountAccountHarness([
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true, reason: "agentNotResumable" } }),
+    ]);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("failed-session row not rendered");
+      return found;
+    });
+    act(() => { fireEvent.click(row); });
+
+    expect(await screen.findByTestId("remote-pane-continuity")).toHaveTextContent("This agent cannot be resumed automatically.");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("says that a running pane will not survive a crash until the machine saved it", async () => {
+    const unsaved = [
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { continuity: { state: "none", owned: false, reason: "notSaved" } }),
+    ];
+    const harness = await mountAccountHarness(unsaved);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("unsaved-session row not rendered");
+      return found;
+    });
+    // The repeated read is what clears the notice, so only its interval is driven by hand.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await act(async () => { fireEvent.click(row); });
+      expect(await screen.findByTestId("remote-pane-continuity"))
+        .toHaveTextContent("This terminal will not be restored after a crash.");
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+      harness.setSessions([
+        session(SID_FIRST, "alpha-shell"),
+        session(SID_SECOND, "beta-agent", { continuity: { state: "none", owned: true } }),
+      ]);
+      const read = harness.sessionsQueryCount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(harness.sessionsQueryCount()).toBeGreaterThan(read);
+      await waitFor(() => expect(screen.queryByTestId("remote-pane-continuity")).toBeNull());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("opens a worktree whose only shell failed without starting another", async () => {

@@ -88,13 +88,37 @@ function seedPairedProject(): void {
 }
 
 describe("TerminalPane native routing contract", () => {
+  it("offers no Retry on a pane whose agent its daemon can never resume", () => {
+    render(<TerminalPane session={createExitedSession({ lastBackendSessionId: "lost-backend",
+      continuity: { state: "failed", owned: true, reason: "agentNotResumable" } })} active={true} />);
+
+    expect(screen.getByTestId("pane-restore-failed")).toHaveTextContent("This agent cannot be resumed automatically.");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("says beside a running terminal that it will not survive a crash, until it is saved", () => {
+    const running = createSession("session-unsaved");
+    const view = render(<TerminalPane active={true}
+      session={{ ...running, continuity: { state: "none", owned: false, reason: "notSaved" } }} />);
+
+    const notice = screen.getByTestId("pane-not-saved");
+    expect(notice).toHaveTextContent("This terminal will not be restored after a crash.");
+    // The terminal starts where the notice ends.
+    expect(screen.getByTestId("terminal-native-viewport").style.top).toBe(notice.style.height);
+    expect(screen.getByTestId("native-terminal-pane")).toBeInTheDocument();
+
+    view.rerender(<TerminalPane active={true} session={{ ...running, continuity: { state: "none", owned: true } }} />);
+    expect(screen.queryByTestId("pane-not-saved")).toBeNull();
+    expect(parseFloat(screen.getByTestId("terminal-native-viewport").style.top)).toBe(0);
+  });
+
   it("offers Retry on a pane its daemon could not restore and starts nothing itself", () => {
     const session = createExitedSession({ lastBackendSessionId: "lost-backend",
-      continuity: { state: "failed", owned: true, reason: "spawn_failed" } });
+      continuity: { state: "failed", owned: true, reason: "spawnFailed" } });
     const onReconnect = vi.fn(async () => undefined);
     render(<TerminalPane session={session} active={true} onReconnect={onReconnect} />);
 
-    expect(screen.getByTestId("pane-restore-failed")).toHaveTextContent("spawn_failed");
+    expect(screen.getByTestId("pane-restore-failed")).toHaveTextContent("This terminal could not be started again.");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(retryPaneRestore).toHaveBeenCalledWith("lost-backend");
     expect(onReconnect).not.toHaveBeenCalled();

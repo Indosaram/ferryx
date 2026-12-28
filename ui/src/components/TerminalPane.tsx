@@ -13,7 +13,7 @@ import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
-import { isOwnerManagedPane, isPaneEnded, isPaneRestoring, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
+import { canRetryPane, isOwnerManagedPane, isPaneEnded, isPaneRestoring, isPaneUnsaved, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -50,6 +50,9 @@ import { TerminalSearchOverlay } from "./TerminalSearchOverlay";
 import { DagPaneBadge } from "./dag/DagPaneBadge";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { remoteHostStore } from "../state/remoteHostStore";
+
+/** The native terminal draws above the page, so a notice beside a running one takes its own rows. */
+const UNSAVED_NOTICE_HEIGHT = 28;
 
 type TerminalPaneProps = {
   hostId?: string;
@@ -726,14 +729,16 @@ export function TerminalPane({
 
   const continuityNotice = paneContinuityNotice(session);
   const paneEnded = session.lifecycle === "exited" && isPaneEnded(session.continuity);
-  const retryablePaneId = paneEnded &&
+  const unsavedNotice = session.lifecycle !== "exited" && isPaneUnsaved(session.continuity) && !isPaneRestoring(session);
+  const canRetryRestore = paneEnded && canRetryPane(session.continuity);
+  const retryablePaneId = canRetryRestore &&
     (!isRemoteWorkspaceId(session.workspaceId) || localPaneSessionId(session)?.startsWith("ssh-pending:")) &&
     !isPairedWorkspaceId(session.workspaceId)
     ? localPaneSessionId(session)
     : null;
   const retryPane = retryablePaneId
     ? () => retryLocalPaneRestore(retryablePaneId)
-    : paneEnded && isPairedWorkspaceId(session.workspaceId) ? pairedPaneRetry(session) : null;
+    : canRetryRestore && isPairedWorkspaceId(session.workspaceId) ? pairedPaneRetry(session) : null;
 
   // If the native paired proxy session has not been established or expired,
   // do not mount local path/PTY tooling or offer SSH/agent respawn.
@@ -820,11 +825,22 @@ export function TerminalPane({
           {continuityNotice}
         </div>
       ) : null}
+      {unsavedNotice ? (
+        <div
+          role="status"
+          data-testid="pane-not-saved"
+          className="absolute inset-x-0 z-10 truncate border-b border-border bg-card px-3 text-[12px] leading-[27px] text-muted-foreground"
+          style={{ top: dockSearch ? TERMINAL_SEARCH_DOCK_HEIGHT : 0, height: UNSAVED_NOTICE_HEIGHT }}
+        >
+          {continuityNotice}
+        </div>
+      ) : null}
       <div
         data-testid="terminal-native-viewport"
         className="absolute inset-x-0 bottom-0 min-h-0 min-w-0"
         style={{
-          top: (dockSearch ? TERMINAL_SEARCH_DOCK_HEIGHT : 0) + (topDocked ? statusBarHeight : 0),
+          top: (dockSearch ? TERMINAL_SEARCH_DOCK_HEIGHT : 0) + (topDocked ? statusBarHeight : 0)
+            + (unsavedNotice ? UNSAVED_NOTICE_HEIGHT : 0),
           bottom: topDocked ? 0 : statusBarHeight,
         }}
       >

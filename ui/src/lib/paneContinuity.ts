@@ -19,6 +19,41 @@ export function isPaneRestoring(session: Pick<TerminalSession, "continuity">): b
 /** The owner no longer lists a pane it would have restored: it was closed or exited there. */
 export const OWNER_ENDED_REASON = "endedByOwner";
 
+/** The owner could not save its record of a running pane yet; it keeps trying. */
+const NOT_SAVED_REASON = "notSaved";
+
+export function isPaneUnsaved(continuity: PaneContinuity | null | undefined): boolean {
+  return continuity?.reason === NOT_SAVED_REASON;
+}
+
+/** The daemon can never resume this agent, so it refuses every Retry. */
+const AGENT_NOT_RESUMABLE_REASON = "agentNotResumable";
+
+/** Whether an ended pane has a Retry the owner may accept. */
+export function canRetryPane(continuity: PaneContinuity | null | undefined): boolean {
+  return isPaneEnded(continuity) && continuity?.reason !== AGENT_NOT_RESUMABLE_REASON;
+}
+
+/** Every reason the daemon gives (its `pane_continuity` module), in plain words. */
+const REASON_NOTICES = new Map<string, string>([
+  [OWNER_ENDED_REASON, "This terminal ended on the computer that ran it."],
+  [NOT_SAVED_REASON, "This terminal stopped before it could be saved."],
+  [AGENT_NOT_RESUMABLE_REASON, "This agent cannot be resumed automatically."],
+  ["accountMissing", "The account this agent used is no longer available."],
+  ["agentNotInstalled", "The agent is not installed on this computer."],
+  ["conversationMissing", "The agent's conversation could not be found."],
+  ["cwdMismatch", "The agent's conversation belongs to a different folder."],
+  ["cwdMissing", "The folder this terminal was in no longer exists."],
+  ["endedAtShutdown", "The agent ended when Ferryx shut down."],
+  ["noRecord", "Ferryx has no saved record of this terminal."],
+  ["olderVersionRan", "An older version of Ferryx ran since, so this terminal was not restored."],
+  ["processSurvived", "The previous process of this terminal is still running."],
+  ["restoreAttemptsExhausted", "This terminal could not be restored after several attempts."],
+  ["spawnFailed", "This terminal could not be started again."],
+  ["workspaceMissing", "The project of this terminal is no longer available."],
+  ["worktreeMissing", "The worktree of this terminal no longer exists."],
+]);
+
 /** The owner keeps the pane but could not bring its process back. */
 export function isPaneEnded(continuity: PaneContinuity | null | undefined): boolean {
   return continuity?.state === "failed" || continuity?.state === "interrupted";
@@ -41,12 +76,12 @@ export function paneContinuityNotice(
   const continuity = session.continuity;
   if (!continuity) return null;
   if (continuity.state === "restoring") return "Restoring this terminal...";
-  if (session.lifecycle !== "exited") return null;
-  if (continuity.reason === OWNER_ENDED_REASON) return "This terminal ended on the computer that ran it.";
-  const reason = continuity.reason ? ` (${continuity.reason})` : "";
-  if (continuity.state === "failed") return `This terminal could not be restored${reason}.`;
-  if (continuity.state === "interrupted") return `This terminal was interrupted${reason}.`;
-  return null;
+  if (session.lifecycle !== "exited") {
+    return isPaneUnsaved(continuity) ? "This terminal will not be restored after a crash." : null;
+  }
+  if (!isPaneEnded(continuity) && continuity.reason !== OWNER_ENDED_REASON) return null;
+  return REASON_NOTICES.get(continuity.reason ?? "") ??
+    (continuity.state === "failed" ? "This terminal could not be restored." : "This terminal was interrupted.");
 }
 
 // What each owner host last advertised, so a host without the capability keeps the old behavior
