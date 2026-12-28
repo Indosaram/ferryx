@@ -132,7 +132,8 @@ impl Stubs {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
-                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                // No final newline: the peer died before finishing. A complete line must parse.
+                if reader.read_line(&mut line).is_err() || !line.ends_with('\n') {
                     continue;
                 }
                 let hello: Value = serde_json::from_str(&line).unwrap();

@@ -115,7 +115,8 @@ fn stub_process() {
         "args": std::env::var(harness::STUB_ARGS_ENV).unwrap_or_default(),
         "cwd": std::env::current_dir().unwrap(),
     });
-    writeln!(stream, "{hello}").unwrap();
+    // One write, so that a killed stub is either seen or never sent anything.
+    stream.write_all(format!("{hello}\n").as_bytes()).unwrap();
     // Answers a probe typed into the pane, so that a test sees input arrive and output return.
     std::thread::spawn(|| {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
