@@ -101,7 +101,6 @@ describe("closeUnusedSession", () => {
     const machineId = "machine-a";
     const hostId = remoteHostKey("https://relay.test", machineId);
     const workspaceId = "daemon:paired:project";
-    const before = remoteHostStore.getState();
 
     function serve(answer: { capabilities?: string[]; shown?: string | null; owner?: string | null }) {
       const { capabilities = ["layoutSyncV1"], shown = null, owner = "owner-late" } = answer;
@@ -117,7 +116,7 @@ describe("closeUnusedSession", () => {
 
     beforeEach(() => {
       ipc.invoke.mockReset();
-      remoteHostStore.getState().setHosts([{
+      remoteHostStore.setHosts([{
         hostId, machineId, generation: "7", name: machineId, address: "https://relay.test", relayOrigin: "https://relay.test",
         transport: "relay", authStatus: "paired", grantScope: "machine", online: true,
       }]);
@@ -126,10 +125,8 @@ describe("closeUnusedSession", () => {
         workspaceId, repoRoot: "/repo", remoteWorkspaceId: "project-a", target: { kind: "pairedDaemon", hostId },
       } as unknown as RegisteredProject]);
     });
-    afterEach(() => {
-      setEffectiveProjects(null);
-      remoteHostStore.setState(() => before);
-    });
+    // The host stays in the store: a desktop store never takes a removed host back at its old generation.
+    afterEach(() => setEffectiveProjects(null));
 
     const settle = () => closeUnusedSession("proxy-late", { place: { ...place, workspaceId }, getSessions: () => ({}), close });
 
