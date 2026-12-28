@@ -1027,11 +1027,7 @@ mod spawned {
     async fn the_store_files_hold_no_environment_arguments_or_output() {
         let daemon = Daemon::new();
         let mut command = portable_pty::CommandBuilder::new("/bin/sh");
-        command.args([
-            "-c",
-            "printf 'out-%s\n' marker; read _",
-            "argument-marker",
-        ]);
+        command.args(["-c", "printf 'out-%s\n' marker; read _", "argument-marker"]);
         command.env("FERRYX_TEST_SECRET", "environment-marker");
         daemon.service.set_test_shell_command(command);
         let id = spawn(&daemon).await;
@@ -1074,7 +1070,11 @@ mod spawned {
             .put_layout(
                 "ws",
                 0,
-                vec![tab("t", false, serde_json::json!({ "type": "leaf", "leafId": id, "backendSessionId": id }))],
+                vec![tab(
+                    "t",
+                    false,
+                    serde_json::json!({ "type": "leaf", "leafId": id, "backendSessionId": id }),
+                )],
             )
             .await
             .unwrap();

@@ -3099,10 +3099,11 @@ async fn a_close_an_older_generation_refuses_is_asked_again_without_remove_panes
         (first, second)
     };
     let close = backend.try_close_legacy_peer_http(refused, "token", &body);
-    let ((first, second), closed) =
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, close) })
-            .await
-            .unwrap();
+    let ((first, second), closed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serve, close)
+    })
+    .await
+    .unwrap();
     assert_eq!(first, asked);
     assert_eq!(second, bare);
     assert_eq!(closed, Some(Ok((204, Vec::new()))));
@@ -3112,10 +3113,11 @@ async fn a_close_an_older_generation_refuses_is_asked_again_without_remove_panes
     let reply = r#"{"error":{"code":"CONTROL_CONFLICT"}}"#;
     let serve = older_owner_delete(&owner, kept, "409 Conflict", reply);
     let close = backend.try_close_legacy_peer_http(kept, "token", &body);
-    let (first, closed) =
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, close) })
-            .await
-            .unwrap();
+    let (first, closed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serve, close)
+    })
+    .await
+    .unwrap();
     assert_eq!(first, asked);
     assert_eq!(closed, Some(Ok((409, reply.as_bytes().to_vec()))));
     assert!(backend.has_legacy_peer_for_session(kept));

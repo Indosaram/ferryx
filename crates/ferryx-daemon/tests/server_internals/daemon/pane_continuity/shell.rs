@@ -243,7 +243,10 @@ async fn a_deleted_directory_falls_back_to_the_root_and_says_so() {
         .output(&record.session_id, |text| text.contains("shell-started"))
         .await;
     assert!(text.contains("deleted-directory"), "{text:?}");
-    assert!(text.contains(" UTC)."), "the notice names the time: {text:?}");
+    assert!(
+        text.contains(" UTC)."),
+        "the notice names the time: {text:?}"
+    );
     daemon.close_all().await;
 }
 
@@ -254,7 +257,16 @@ async fn a_deleted_directory_in_a_worktree_falls_back_to_that_worktree() {
     let tree = repo.join(".ferryx-worktrees").join("ws").join("feature");
     let tree_arg = tree.to_str().unwrap();
     for args in [
-        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "i"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "i",
+        ][..],
         &["worktree", "add", "-b", "ferryx/ws/feature", tree_arg][..],
     ] {
         let done = std::process::Command::new("git")
@@ -289,11 +301,11 @@ async fn input_to_a_replaced_id_is_refused_and_not_redirected() {
     daemon.plan().await;
     daemon.restore().await;
 
-    let written = daemon.service.terminal_service.write_input_operation(
-        "lost",
-        0,
-        b"stale-input\n".to_vec(),
-    );
+    let written =
+        daemon
+            .service
+            .terminal_service
+            .write_input_operation("lost", 0, b"stale-input\n".to_vec());
     let refused = match written {
         Ok(pending) => pending.await.is_err(),
         Err(_) => true,

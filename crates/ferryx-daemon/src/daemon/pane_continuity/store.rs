@@ -376,8 +376,8 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
     if let Some((kept, damaged)) = kept {
         // The original stays until the replacement is on disk, so whatever fails here, the next
         // start finds the readable records again.
-        let replaced = write_aside(&quarantine, &damaged)
-            .and_then(|()| write_private_json(path, &kept));
+        let replaced =
+            write_aside(&quarantine, &damaged).and_then(|()| write_private_json(path, &kept));
         match replaced {
             Ok(()) => tracing::warn!(
                 %problem,
