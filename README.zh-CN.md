@@ -111,7 +111,8 @@ ferryx-cli account login --email you@example.com --origin https://your-account-s
 - 服务无法续接的代理（例如 antigravity、opencode 和 pi）要等应用打开后才会恢复。
 - 仅当各机器登录同一账户时，项目列表及顺序才会同步。
 - 旧版应用可能丢弃它无法显示的文件或浏览器标签页，关闭共享窗格时只关闭自己的那一份，
-  替换被中断的 shell 时还可能多留下一个空闲 shell。
+  替换被中断的 shell 时还可能多留下一个空闲 shell。仍显示被它关闭的会话的其他窗格，
+  会在后台服务下次启动时消失。
 - 回退到旧版本后如果该版本崩溃，你在其中关闭的窗格可能会重新出现。
 
 ## Ferryx 适合你吗？

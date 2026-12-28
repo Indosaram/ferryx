@@ -131,7 +131,8 @@ limits:
 - Agents the service cannot resume (such as antigravity, opencode and pi) wait until an app is open.
 - Project list and order sync across machines only while they are signed in to one account.
 - An older app may drop file or browser tabs it cannot show, closes only its own copy of a shared
-  pane, and may leave an extra idle shell when it replaces an interrupted one.
+  pane, and may leave an extra idle shell when it replaces an interrupted one. Other panes showing
+  the session it closed disappear the next time the background service starts.
 - After rolling back to an older version that then crashes, panes you closed there may return.
 
 ## Is Ferryx for you?
