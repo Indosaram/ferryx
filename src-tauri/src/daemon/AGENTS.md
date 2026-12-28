@@ -67,6 +67,14 @@ Standalone background daemon managing persistent terminal PTY processes, session
   `removePanes` close key, so advertise it only when the daemon does both. `workspaceViewV1`
   covers worktree order and pane marks. Wire fields are optional; no protocol version bump.
 
+### Pending paired closes
+
+A user close of a paired session is saved in `paired-close-intents.v1.json` (beside the paired SSH
+aliases, 0600, atomic replace; a file that does not parse is renamed `.corrupt-<ms>`) and sent with
+one request id until the owner answers. A daemon that does this advertises `pairedCloseIntentV1`;
+clients send the deferred close only then, because an older daemon just detaches the proxy. See
+`crates/ferryx-daemon/src/daemon/paired_close.rs`.
+
 ## KEEPER DATA PATH
 - The daemon opens every new PTY master itself (`terminal/pty.rs`), and a rolling handover moves
   it to the successor over SCM_RIGHTS (`handover_socket.rs`). The keeper only serves sessions an

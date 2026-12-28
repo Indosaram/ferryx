@@ -201,6 +201,15 @@ fn clear_machine_offline(origin: &str, machine_id: &str) {
         .remove(&offline_gate_key(origin, machine_id));
 }
 
+/// Lets the next dial of `machine_id` reach the relay again. The caller paces itself: the pause
+/// exists so that nothing asks about an offline machine more often than this.
+pub fn forget_offline_pause(machine_id: &str) {
+    MACHINE_OFFLINE_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(_, machine), _| machine != machine_id);
+}
+
 /// The byte stream under a paired-host WebSocket: a network socket (direct or legacy
 /// relay, TLS is layered by `MaybeTlsStream`) or the plaintext end of an encrypted tunnel.
 pub enum PairedStream {

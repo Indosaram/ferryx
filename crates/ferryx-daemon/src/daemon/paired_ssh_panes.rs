@@ -98,7 +98,7 @@ fn update(path: &Path, change: impl FnOnce(&mut BTreeMap<String, String>)) -> Re
 
 /// Writes and flushes through one handle opened for writing: `sync_all` is `FlushFileBuffers` on
 /// Windows, which refuses a read-only handle.
-pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .write(true)

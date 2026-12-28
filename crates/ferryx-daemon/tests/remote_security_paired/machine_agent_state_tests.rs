@@ -1709,7 +1709,12 @@ async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
             .put_layout_for(
                 &pane.workspace_id,
                 None,
-                0,
+                // The target's own restore has already written this document.
+                fixture
+                    .host
+                    .session_service()
+                    .layout_for(&pane.workspace_id, None)
+                    .revision,
                 one_leaf(&pane.restored.target.session_id),
             )
             .await

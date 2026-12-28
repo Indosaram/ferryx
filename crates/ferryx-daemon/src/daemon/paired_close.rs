@@ -95,13 +95,12 @@ fn update(path: &Path, change: impl FnOnce(&mut Vec<CloseIntent>)) -> Result<(),
     let _lock = lock(path)?;
     let mut intents = load_locked(path)?;
     change(&mut intents);
-    let bytes = serde_json::to_vec(&intents).map_err(|error| error.to_string())?;
-    let staged = path.with_extension("tmp");
-    super::paired_ssh_panes::write_synced(&staged, &bytes)
-        .and_then(|()| std::fs::rename(&staged, path))
+    ferryx_foundation::remote_paths::write_private_json_unlocked(path, &intents)
         .map_err(|error| format!("PAIRED_CLOSE_WRITE: {error}"))
 }
 
+const FORCED_DIAL_GAP: Duration = Duration::from_secs(5);
+const SEND_BUDGET: Duration = Duration::from_secs(45);
 const CLOSE_ANSWER_BUDGET: Duration = Duration::from_secs(5);
 pub const RETRY_MIN: Duration = Duration::from_secs(1);
 pub const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -165,6 +164,8 @@ pub(super) struct CloseGate {
     sending: tokio::sync::Mutex<()>,
     flushing: tokio::sync::Mutex<()>,
     flush_waiting: AtomicBool,
+    /// When a send last dialed past the host's offline pause.
+    forced: parking_lot::Mutex<Option<std::time::Instant>>,
 }
 
 fn shows(tree: &SharedPane, intent: &CloseIntent) -> bool {
@@ -367,6 +368,15 @@ impl DaemonSessionService {
         let Some(service) = self.paired_hosts.lock().clone() else {
             return Ok(());
         };
+        // A close the user is owed must not sit out the pause of a machine that has returned.
+        // No more often than the pause's own first step.
+        if let Some(target) = &intent.target {
+            let mut forced = gate.forced.lock();
+            if forced.is_none_or(|at| at.elapsed() >= FORCED_DIAL_GAP) {
+                *forced = Some(std::time::Instant::now());
+                crate::paired_host::secure_http::forget_offline_pause(&target.machine_id);
+            }
+        }
         let Ok(hosts) = service.list().await else {
             return Ok(());
         };
@@ -384,15 +394,23 @@ impl DaemonSessionService {
         let refused = if let Some(mut target) = target {
             let mut resent = false;
             loop {
-                let sent = crate::ssh::daemon_route::close_session_as(
-                    &service,
-                    &intent.host_id,
-                    intent.generation,
-                    &target,
-                    true,
-                    &request_id,
+                // Bounded: a send that hangs would hold the host's gate against later ones.
+                // The next one reuses the request id.
+                let Ok(sent) = tokio::time::timeout(
+                    SEND_BUDGET,
+                    crate::ssh::daemon_route::close_session_as(
+                        &service,
+                        &intent.host_id,
+                        intent.generation,
+                        &target,
+                        true,
+                        &request_id,
+                    ),
                 )
-                .await;
+                .await
+                else {
+                    return self.close_stays_pending();
+                };
                 let Err(error) = sent else {
                     break None;
                 };
