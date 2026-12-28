@@ -16,7 +16,7 @@ use ferryx_daemon::daemon::protocol::{
     AgentProviderSession, AgentProviderSessionKey, PaneContinuityState, TerminalStartup,
 };
 use ferryx_daemon::daemon::server::DaemonServer;
-use ferryx_daemon::daemon::session_service::DaemonSessionService;
+use ferryx_daemon::daemon::session_service::{DaemonSessionService, LayoutPutError};
 use ferryx_daemon::remote::machine_protocol::{
     SharedLayout, SharedPane, SharedPaneDirection, SharedTab, SharedTabContent,
 };
@@ -835,6 +835,63 @@ async fn nothing_is_planned_until_the_generation_is_opened() {
             assert_eq!(queued.len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn a_layout_put_waits_for_the_generation_and_survives_the_open() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.publish(tabs(&["old"])).await;
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_records_blocking(|file| {
+            file.header.daemon_epoch = 1;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    // An older version handed over, so the open empties the saved layouts.
+    let start = GenerationStart {
+        epoch: daemon.service.epoch,
+        start: DaemonStart::Handover {
+            predecessor_epoch: 2,
+        },
+        crash_log: None,
+        remote_sessions: host.root.path().join("remote_sessions.json"),
+        previous_owner: None,
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let pending = Arc::new(read_generation(&daemon.service.pane_continuity, start));
+    let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(daemon
+        .service
+        .open_pane_generation_or_defer(pending)
+        .await
+        .is_none());
+
+    let base = daemon.layout().revision;
+    assert!(matches!(
+        daemon
+            .service
+            .put_layout_for("ws", None, base, tabs(&["new"]))
+            .await,
+        Err(LayoutPutError::Unavailable)
+    ));
+    assert_eq!(sessions(&daemon.layout()), ["old"]);
+
+    std::fs::remove_dir(&path).unwrap();
+    daemon.settle().await;
+    assert_eq!(daemon.layout().revision, 0);
+    daemon
+        .service
+        .put_layout_for("ws", None, 0, tabs(&["new"]))
+        .await
+        .expect("a first document applies after the open");
+
+    assert_eq!(sessions(&daemon.layout()), ["new"]);
 }
 
 #[cfg(unix)]
