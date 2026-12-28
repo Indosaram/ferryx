@@ -408,18 +408,18 @@ export async function writeRemoteViewReads(
   return { view, conflict };
 }
 
-/** The leaves of one worktree's shared layout; an unreadable layout has none. */
+/** The leaves of one worktree's shared layout; null when it could not be read. */
 async function layoutLeaves(
   fetchLike: SidebarFetch,
   workspaceId: string,
   worktreeKey: string | undefined,
-): Promise<UnknownRecord[]> {
+): Promise<UnknownRecord[] | null> {
   if (!worktreeKey) return [];
   const answer = await request(
     fetchLike,
     `/api/v1/workspace/layout?workspaceId=${encodeURIComponent(workspaceId)}&worktreeKey=${encodeURIComponent(worktreeKey)}`,
   ).catch(() => null);
-  if (!answer || !ok(answer)) return [];
+  if (!answer || !ok(answer)) return null;
   const leavesOf = (pane: unknown): UnknownRecord[] => {
     const node = objectOf(pane);
     if (!node) return [];
@@ -436,27 +436,31 @@ async function showsLeaf(
   worktreeKey: string | undefined,
   leafIds: ReadonlySet<string>,
 ): Promise<boolean> {
-  return (await layoutLeaves(fetchLike, workspaceId, worktreeKey)).some((leaf) => leafIds.has(String(leaf.leafId)));
+  return (await layoutLeaves(fetchLike, workspaceId, worktreeKey))?.some((leaf) => leafIds.has(String(leaf.leafId))) ?? false;
 }
 
 /**
  * The leaves that show `sessionId` in the selected worktree's shared layout, else in the main
  * checkout's: a session row's folder follows `cd`, so a pane of the main checkout can name another worktree.
+ * Null when no layout names it and one of them could not be read.
  */
 export async function sessionLeafIds(
   fetchLike: SidebarFetch,
   { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
   sessionId: string,
-): Promise<ReadonlySet<string>> {
+): Promise<ReadonlySet<string> | null> {
   // Without a slug the selection is the main checkout or an external worktree.
   const keys = worktreeSlug
     ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" }), "main"]
     : ["main", worktreePath ? wireWorktreeKey({ identity: null, path: worktreePath }) : undefined];
+  let unread = false;
   for (const key of keys) {
-    const shown = (await layoutLeaves(fetchLike, workspaceId, key)).filter((leaf) => leaf.backendSessionId === sessionId);
+    const leaves = await layoutLeaves(fetchLike, workspaceId, key);
+    unread ||= leaves === null;
+    const shown = (leaves ?? []).filter((leaf) => leaf.backendSessionId === sessionId);
     if (shown.length > 0) return new Set(shown.map((leaf) => String(leaf.leafId)));
   }
-  return new Set();
+  return unread ? null : new Set();
 }
 
 /**

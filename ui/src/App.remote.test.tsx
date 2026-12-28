@@ -859,6 +859,28 @@ describe("App SSH project lifecycle", () => {
       expect(openedPaths()).toEqual([managed("bravo"), managed("bravo")]);
     });
 
+    it("stays on a file opened after a queued worktree", async () => {
+      await openBravo();
+      const terminal = screen.getByTestId("active-tab").textContent;
+      const { sessionId } = await native.spawnTerminalDetailed.mock.results.at(-1)!.value;
+      await setOtherLayout("loading");
+      await clickRow("charlie");
+      act(() => {
+        window.dispatchEvent(new CustomEvent("ferryx:open-file-preview", {
+          detail: {
+            source: { leafId: "", sessionId: "", backendSessionId: sessionId, workspaceId: "local" },
+            request: { path: `${managed("bravo")}/notes.txt`, backendSessionId: sessionId, line: null, col: null },
+          },
+        }));
+      });
+      const file = screen.getByTestId("active-tab").textContent;
+      expect(file).not.toBe(terminal);
+
+      await setOtherLayout("restored");
+      expect(screen.getByTestId("active-tab").textContent).toBe(file);
+      expect(openedPaths()).toEqual([managed("bravo")]);
+    });
+
     it("opens a worktree at once when the project was already restored", async () => {
       let gate: Promise<unknown> | undefined;
       await openBravo(() => gate);

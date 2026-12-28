@@ -1,8 +1,8 @@
-// Marks the pane on this screen as read on the daemon that owns it, through the same view store the
-// desktop uses. The owner announces the change, which makes this device's sidebar read it again.
-import { useEffect, useRef, useSyncExternalStore } from "react";
+// Marks the pane on this screen as read on the daemon that owns it, through a view store of its
+// own: the shared one follows the workspaces this window shows. The owner announces the change, which makes this device's sidebar read it again.
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { workspaceViewStore, type WorkspaceViewTransport } from "../state/workspaceViewSync";
+import { createWorkspaceViewStore, type WorkspaceViewTransport } from "../state/workspaceViewSync";
 import type { RemoteSidebarSelection } from "./remoteSidebarLive";
 import { readRemoteView, sessionLeafIds, writeRemoteViewReads, type SidebarFetch } from "./remoteSidebarSource";
 import { assignSessionsToWorktrees } from "./RemoteSidebar";
@@ -74,6 +74,7 @@ function eventViewTransport(fetchLike: SidebarFetch, workspaceId: string): Works
 }
 
 export function useRemotePaneMarks({ machine, selection, sessionId, supported, viewing }: RemotePaneMarksInput): void {
+  const [store] = useState(createWorkspaceViewStore);
   const machineRef = useRef(machine);
   machineRef.current = machine;
   const foreground = useSyncExternalStore(subscribeVisibility, pageVisible);
@@ -91,33 +92,41 @@ export function useRemotePaneMarks({ machine, selection, sessionId, supported, v
     let stopped = false;
     // One attempt per episode while the pane stays on screen, so a refused write is not repeated.
     const attempted = new Set<string>();
-    const unread = () => (workspaceViewStore.getSnapshot().views[workspaceId]?.marks ?? [])
+    const unread = () => (store.getSnapshot().views[workspaceId]?.marks ?? [])
       .filter((mark) => mark.readAt === undefined && !attempted.has(`${mark.leafId}\u0000${mark.episodeId}`));
+    // The leaves last read; a failed read keeps them and is made again on the owner's next event.
+    let leaves: ReadonlySet<string> = new Set();
+    let failed = false;
     const readViewed = async () => {
       if (unread().length === 0) return;
-      const leaves = await sessionLeafIds(fetchLike, { workspaceId, worktreeSlug, worktreePath }, sessionId);
+      const read = await sessionLeafIds(fetchLike, { workspaceId, worktreeSlug, worktreePath }, sessionId);
       if (stopped) return;
+      if (!read && !failed) console.warn("Could not read which pane shows the viewed session");
+      failed = read === null;
+      leaves = read ?? leaves;
       for (const mark of unread()) {
         if (!leaves.has(mark.leafId)) continue;
         attempted.add(`${mark.leafId}\u0000${mark.episodeId}`);
-        workspaceViewStore.markRead(workspaceId, mark.leafId).catch((error) =>
+        store.markRead(workspaceId, mark.leafId).catch((error) =>
           console.warn("Could not mark a viewed pane as read:", error));
       }
     };
-    const unsubscribeStore = workspaceViewStore.subscribe(() => void readViewed());
+    const unsubscribeStore = store.subscribe(() => void readViewed());
     const unsubscribeFrames = current.subscribe((frame) => {
       const event = frameOf(frame);
+      // Any owner event proves it answers again, whichever workspace it is about.
+      if (failed && (event?.type === SIDEBAR_CHANGED_FRAME || event?.type === "inventoryInvalidated")) void readViewed();
       // Marks kept on an SSH target raise no event here; a connected desktop that shows them republishes.
       if (event?.type === SIDEBAR_CHANGED_FRAME && workspaceId.startsWith("ssh:")) transport.changed();
       if (event?.type !== "inventoryInvalidated") return;
       if (typeof event.workspaceId !== "string" || event.workspaceId === workspaceId) transport.changed();
     });
-    workspaceViewStore.follow([{ workspaceId, ownerKey: connection, connect: () => transport }]);
+    store.follow([{ workspaceId, ownerKey: connection, connect: () => transport }]);
     return () => {
       stopped = true;
       unsubscribeStore();
       unsubscribeFrames();
-      workspaceViewStore.follow([]);
+      store.follow([]);
     };
-  }, [active, connection, sessionId, workspaceId, worktreePath, worktreeSlug]);
+  }, [active, connection, sessionId, store, workspaceId, worktreePath, worktreeSlug]);
 }

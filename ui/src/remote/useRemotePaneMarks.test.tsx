@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
+import { workspaceViewStore } from "../state/workspaceViewSync";
 import type { PaneMark, PaneMarkRead } from "../lib/workspaceView";
 import { RemoteApp } from "./RemoteApp";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
@@ -195,6 +196,48 @@ describe("useRemotePaneMarks", () => {
     owner.change([mark("done:2"), mark("done:9", "other")]);
     await waitFor(() => expect(owner.answered).toBeGreaterThan(0));
     expect(writtenEpisodes(owner)).toEqual(["done:2"]);
+  });
+
+  it("leaves the views this window shows to the shared store", async () => {
+    const follow = vi.spyOn(workspaceViewStore, "follow");
+    const owner = fakeOwner([mark("done:1")]);
+    const { unmount } = show(owner);
+    await waitFor(() => expect(writtenEpisodes(owner)).toEqual(["done:1"]));
+    unmount();
+    expect(follow).not.toHaveBeenCalled();
+    follow.mockRestore();
+  });
+
+  it("reads a layout that could not be read again on the owner's next event", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const owner = fakeOwner([mark("done:1")]);
+    const { fetchLike, subscribe } = owner.machine;
+    const handlers = new Set<(frame: unknown) => void>();
+    let refused = 0;
+    let broken = true;
+    const machine: RemoteSidebarMachine = {
+      ...owner.machine,
+      fetchLike: async (...args: Parameters<SidebarFetch>) => {
+        if (!broken || !String(args[0]).includes("/workspace/layout")) return fetchLike!(...args);
+        refused += 1;
+        throw new Error("lost");
+      },
+      subscribe: (handler: Parameters<typeof subscribe>[0]) => {
+        handlers.add(handler as (frame: unknown) => void);
+        return subscribe(handler);
+      },
+    };
+    show(owner, { machine });
+    await waitFor(() => expect(console.warn).toHaveBeenCalledTimes(1));
+    expect(refused).toBeGreaterThan(0);
+    expect(owner.writes).toEqual([]);
+
+    // The marks did not change, so only the failed read asks for this.
+    broken = false;
+    act(() => {
+      for (const handler of handlers) handler({ type: "inventoryInvalidated", workspaceId: "beta", payload: { workspaceId: "beta" } });
+    });
+    await waitFor(() => expect(writtenEpisodes(owner)).toEqual(["done:1"]));
   });
 
   it("does not repeat a refused write when the owner reports another change", async () => {
