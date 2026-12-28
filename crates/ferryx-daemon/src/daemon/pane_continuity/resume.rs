@@ -255,7 +255,7 @@ impl DaemonSessionService {
     }
 
     /// Makes parked clients read the session list again.
-    fn publish_pane_change(&self, workspace_id: &str, session_id: &str) {
+    pub(super) fn publish_pane_change(&self, workspace_id: &str, session_id: &str) {
         self.workspace_service.machine_events.publish(
             "inventoryInvalidated",
             Some(workspace_id),

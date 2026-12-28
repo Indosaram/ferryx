@@ -448,6 +448,15 @@ impl DaemonSessionService {
         Some(continuity)
     }
 
+    /// For a plan written after clients were served: their rows still say `restoring`.
+    pub(super) fn publish_processless_panes(&self) {
+        for id in self.processless_ids() {
+            if let Some(pane) = self.processless_pane(&id) {
+                self.publish_pane_change(&pane.workspace_id, &id);
+            }
+        }
+    }
+
     pub(crate) fn processless_ids(&self) -> Vec<String> {
         let mut ids: BTreeSet<String> = self
             .pane_continuity
