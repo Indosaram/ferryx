@@ -33,8 +33,8 @@ use crate::ipc_terminal::{
     reconcile_ambiguous_create, require_agent_launch, require_setup_command,
     require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
     send_paired_create_session, should_attempt_paired_workspace_recovery,
-    should_reconcile_create_error, spawn_dimension, strip_paired_remote_prefix,
-    DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
+    should_reconcile_create_error, spawn_dimension, strip_paired_remote_prefix, DEFAULT_SPAWN_COLS,
+    DEFAULT_SPAWN_ROWS,
 };
 
 /// Runs the non-`create_only` SSH / paired-host / local daemon spawn orchestration and returns the
