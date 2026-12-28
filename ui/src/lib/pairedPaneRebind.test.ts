@@ -87,7 +87,8 @@ describe("paired pane loss and rebind", () => {
 
     await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("lost");
 
-    expect(sessions).toHaveBeenCalledTimes(2);
+    // The owner's record of the end is the proof, so the first answer settles it.
+    expect(sessions).toHaveBeenCalledTimes(1);
     expect(context.session()).toMatchObject({ lifecycle: "exited", backendSessionId: "proxy-old",
       backendUnavailableReason: null, continuity: { state: "none", owned: true, reason: "endedByOwner" } });
     expect(collectAutoResumeCandidates(context.getState())).toEqual([]);

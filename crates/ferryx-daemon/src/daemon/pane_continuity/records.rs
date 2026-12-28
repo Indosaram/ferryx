@@ -679,6 +679,11 @@ impl PaneRecorder {
         });
     }
 
+    /// Later PTY exits do not change records; nothing is written.
+    pub(crate) fn stop_recording_exits(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
     /// The daemon entered shutdown: later PTY exits do not change records.
     pub async fn mark_stopping(self: &Arc<Self>) {
         self.stopping.store(true, Ordering::Release);

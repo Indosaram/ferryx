@@ -133,7 +133,7 @@ describe("SSH recovery", () => {
   it.each([
     ["a recorded end", "restored", true, "ended"],
     ["no record", "restored", false, "lost"],
-    ["a restore in progress", "restoring", false, "kept"],
+    ["a restore that lost the pane", "restoring", false, "lost"],
     ["a failed restore", "failed", false, "kept"],
   ] as const)("settles an owned pane with %s", (_case, continuity, endRecorded, outcome) => {
     const owned = { ...session, continuity: { state: continuity, owned: true } };

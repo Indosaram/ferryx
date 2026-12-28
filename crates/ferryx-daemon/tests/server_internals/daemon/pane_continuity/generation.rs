@@ -162,7 +162,7 @@ fn continuity_generation_gap_a_daemon_killed_before_its_stamp_still_restores() {
     let fixture = after_new_daemon();
     let before = fixture.record("a");
     let paths = AdmissionPaths::for_endpoint(&fixture.directory.path().join("daemon.sock"));
-    publish_owner(&paths, "newer", 7).expect("publish owner record");
+    publish_owner(&paths, "newer", 7, None).expect("publish owner record");
     std::fs::File::options()
         .write(true)
         .open(&paths.owner)
@@ -174,6 +174,32 @@ fn continuity_generation_gap_a_daemon_killed_before_its_stamp_still_restores() {
 
     assert_eq!(generation.gap, GenerationGap::None);
     assert_eq!(fixture.record("a"), before);
+}
+
+#[test]
+fn continuity_generation_gap_a_daemon_dying_before_its_first_write_keeps_the_older_owner() {
+    let fixture = after_new_daemon();
+    let paths = AdmissionPaths::for_endpoint(&fixture.directory.path().join("daemon.sock"));
+    std::fs::write(
+        &paths.owner,
+        r#"{"pid":1,"startTime":1,"generationKey":"older","epoch":7}"#,
+    )
+    .expect("write owner record");
+    std::fs::File::options()
+        .write(true)
+        .open(&paths.owner)
+        .expect("open owner record")
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .expect("date the owner record");
+    let older = read_previous_owner(&paths.owner);
+
+    // The next daemon publishes itself over that record and dies before stamping.
+    publish_owner(&paths, "newer", 2, older).expect("publish owner record");
+
+    assert_eq!(read_previous_owner(&paths.owner), older);
+    let generation = fixture.open_after(3, read_previous_owner(&paths.owner));
+    assert_eq!(generation.gap, GenerationGap::OlderVersionRan);
+    assert_interrupted_by_gap(&fixture, "a");
 }
 
 #[test]

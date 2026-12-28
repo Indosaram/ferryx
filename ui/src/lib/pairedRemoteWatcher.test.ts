@@ -403,6 +403,7 @@ describe("paired panes whose owner restores them", () => {
     rows: unknown[],
     awaited: WorkspaceAction["type"],
     capabilities: string[] = ["paneContinuityV1"],
+    paneEnded?: "closed" | "exited",
   ) {
     notePaneContinuitySupport(HOST_ID, capabilities);
     let state = { ...makeState([session]), activityBySessionId: {} } as WorkspaceState;
@@ -413,8 +414,10 @@ describe("paired panes whose owner restores them", () => {
       context: { hostId: HOST_ID, generation: "1" },
       capabilities: vi.fn(async () => ({})),
       sessions: vi.fn(async () => ({ sessions: rows, completeness: "complete" })),
-      // The owner holds the lost pane as closed.
-      session: vi.fn(async () => { throw { code: "SESSION_NOT_FOUND", message: "gone", details: { paneEnded: "closed" } }; }),
+      // Without `paneEnded` the owner has no record of the pane at all.
+      session: vi.fn(async () => {
+        throw { code: "SESSION_NOT_FOUND", message: "gone", ...(paneEnded ? { details: { paneEnded } } : {}) };
+      }),
     };
     let emit: (status: TerminalRemoteStatus) => void = () => {};
     const stop = startPairedRemoteWatcher({
@@ -594,7 +597,17 @@ describe("paired panes whose owner restores them", () => {
   it("shows a pane as lost only after two answers without it", async () => {
     const result = await reportGone(pairedSession(), [], "REMOTE_SESSION_GONE");
 
+    // No record proves nothing, so one stale list cannot lose the pane; lost, it stays resumable.
     expect(result.owner.sessions).toHaveBeenCalledTimes(2);
+    expect(result.session).toMatchObject({ lifecycle: "exited", continuity: null,
+      backendUnavailableReason: "remote_session_gone" });
+  });
+
+  it.each(["closed", "exited"] as const)("ends a pane its owner recorded as %s on the first answer", async (end) => {
+    const result = await reportGone(pairedSession(), [], "REMOTE_SESSION_GONE", ["paneContinuityV1"], end);
+
+    // The record is the proof, so no second list is asked for, and the pane is never resumed.
+    expect(result.owner.sessions).toHaveBeenCalledTimes(1);
     expect(result.session).toMatchObject({ lifecycle: "exited", backendUnavailableReason: null,
       continuity: { state: "none", owned: true, reason: "endedByOwner" } });
   });

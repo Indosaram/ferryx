@@ -185,7 +185,15 @@ impl DaemonServer {
     pub async fn shutdown_gracefully(&self, reason: &str) {
         tracing::warn!(reason, "Daemon shutting down");
         // First, so PTYs that exit because the machine is going down keep their records.
-        self.session_service.pane_records.mark_stopping().await;
+        // Records another daemon stamped, with no stamp of ours held, have not been judged yet:
+        // writing them would hide from the next start that an older daemon ran in between.
+        let store = Arc::clone(&self.session_service.pane_continuity);
+        let header_epoch = store.records().header.daemon_epoch;
+        if header_epoch != 0 && header_epoch != self.epoch && !store.holds_generation() {
+            self.session_service.pane_records.stop_recording_exits();
+        } else {
+            self.session_service.pane_records.mark_stopping().await;
+        }
         // Runs beside the other steps; the exit waits for it below.
         let cron = crate::hub_runtime::settle_cron_before_exit();
         // Stop the daemon browser agent endpoint and flush/release the single-writer authority
@@ -1204,7 +1212,7 @@ impl DaemonServer {
         })
         .await
         .unwrap_or_default();
-        Arc::clone(&self).spawn_owner_publication(admission_paths);
+        Arc::clone(&self).spawn_owner_publication(admission_paths, previous_owner);
 
         // Durable admission opens before a single listener exists: the data listener, the
         // one-release legacy listener and the control endpoint all start accepting below, and a
@@ -1980,6 +1988,7 @@ impl DaemonServer {
     pub(super) fn spawn_owner_publication(
         self: Arc<Self>,
         paths: crate::daemon::owner_admission::AdmissionPaths,
+        unmarked: Option<PreviousOwner>,
     ) -> tokio::task::JoinHandle<u32> {
         use crate::daemon::owner_admission::{
             current_generation_key, publish_owner, publish_owner_until_published,
@@ -2006,7 +2015,7 @@ impl DaemonServer {
                                     "Injected owner.json publication hold",
                                 ));
                             }
-                            publish_owner(&paths, &generation_key, epoch)
+                            publish_owner(&paths, &generation_key, epoch, unmarked)
                                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
                         })
                         .await

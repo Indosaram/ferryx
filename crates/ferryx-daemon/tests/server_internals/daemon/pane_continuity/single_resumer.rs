@@ -344,6 +344,26 @@ fn the_gateway_names_the_replacement_of_a_replaced_id() {
                 let (status, body) = gateway.refused_attach("lost", epoch, false).await;
                 assert_eq!((status, body.as_str()), (404, "SESSION_NOT_FOUND"));
             }
+
+            // Once the replacement is closed, the old id answers with that end: no list names it.
+            tokio::time::timeout(BOUND, daemon.service.handle_close(&current))
+                .await
+                .expect("close in time")
+                .expect("close the replacement");
+            // A replacement nothing has heard of is not named either.
+            let mut dangling = daemon.agent("dangling", &uuid());
+            dangling.state = PaneState::Restoring;
+            dangling.replacement_id = Some("never-recorded".into());
+            daemon.seed(vec![dangling]).await;
+            for (lost, ended) in [("lost", Some("closed")), ("dangling", None)] {
+                let (status, body) = gateway
+                    .get(&format!("/api/v1/sessions/{lost}?daemonEpoch={EPOCH}"))
+                    .await;
+                assert_eq!(status, 404, "{body}");
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["error"]["details"]["paneEnded"].as_str(), ended);
+                assert!(body["error"]["details"]["replacementSessionId"].is_null(), "{body}");
+            }
             daemon.close_all().await;
         },
     );
@@ -374,13 +394,25 @@ fn a_machine_resume_of_a_live_conversation_names_its_session() {
             });
             let url = format!("http://{}/api/v1/sessions", gateway.address);
             let (status, body) = gateway
-                .answer(reqwest::Client::new().post(url).json(&request))
+                .answer(reqwest::Client::new().post(url.clone()).json(&request))
                 .await;
 
             assert_eq!(status, 409, "{body}");
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(body["error"]["code"], "AGENT_SESSION_CONFLICT");
             assert_eq!(body["error"]["details"]["existingSessionId"], live.as_str());
+
+            // Once the live one has ended, the same conversation may be named again.
+            tokio::time::timeout(BOUND, daemon.service.handle_close(&live))
+                .await
+                .expect("close in time")
+                .expect("close the live pane");
+            let mut request = request;
+            request["requestId"] = uuid().into();
+            let (status, body) = gateway
+                .answer(reqwest::Client::new().post(url.clone()).json(&request))
+                .await;
+            assert!(status < 300, "{status} {body}");
             daemon.close_all().await;
         },
     );

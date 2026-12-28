@@ -618,17 +618,17 @@ async fn read(
                         None => json(200, SessionDetail::Expired { target }),
                     },
                     Ok(detail) => json(200, detail),
-                    Err(code) => match sessions.replaced_session(&path) {
-                        Some(replacement) if code == "SESSION_NOT_FOUND" => {
-                            replaced_failure(replacement, &request_id)
-                        }
-                        _ => match sessions.ended_pane(&path) {
-                            Some(end) if code == "SESSION_NOT_FOUND" => {
-                                ended_failure(end, &request_id)
+                    // A recorded end outranks a replacement: no list names an ended pane.
+                    Err(code) if code == "SESSION_NOT_FOUND" => {
+                        match (sessions.ended_pane(&path), sessions.replaced_session(&path)) {
+                            (Some(end), _) => ended_failure(end, &request_id),
+                            (None, Some(replacement)) => {
+                                replaced_failure(replacement, &request_id)
                             }
-                            _ => return Err(code),
-                        },
-                    },
+                            (None, None) => return Err(code),
+                        }
+                    }
+                    Err(code) => return Err(code),
                 }
             }
             None => {

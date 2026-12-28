@@ -465,7 +465,7 @@ mod qa_probe_fault_tests {
         let paths = paths_in(dir);
         let file = crate::daemon::server::open_secure_lock_file(&paths.legacy_lock).unwrap();
         let held = crate::daemon::server::DaemonLockFile::try_lock(file).unwrap();
-        publish_owner(&paths, "gen", 9).unwrap();
+        publish_owner(&paths, "gen", 9, None).unwrap();
         (paths, held)
     }
 
@@ -548,7 +548,7 @@ fn runtime_probe_sees_held_lock_and_live_owner_as_alive() {
     let paths = paths_in(dir.path());
     let file = crate::daemon::server::open_secure_lock_file(&paths.legacy_lock).unwrap();
     let _held = crate::daemon::server::DaemonLockFile::try_lock(file).unwrap();
-    publish_owner(&paths, "gen", 9).unwrap();
+    publish_owner(&paths, "gen", 9, None).unwrap();
     assert!(matches!(
         classify_owner(&RuntimeProbe { paths: &paths }),
         OwnerState::Alive { pid, .. } if pid == std::process::id()
@@ -569,7 +569,7 @@ fn publish_owner_clears_starting_record() {
         },
     )
     .unwrap();
-    publish_owner(&paths, "gen", 1).unwrap();
+    publish_owner(&paths, "gen", 1, None).unwrap();
     assert!(!paths.starting.exists());
     assert!(paths.owner.exists());
 }
@@ -711,7 +711,7 @@ fn d_fake_daemon_entry() {
     wait_for_file(&dir.join("release"));
     let file = crate::daemon::server::open_secure_lock_file(&paths.legacy_lock).unwrap();
     let _held = crate::daemon::server::DaemonLockFile::try_lock(file).unwrap();
-    publish_owner(&paths, "gen", 1).unwrap();
+    publish_owner(&paths, "gen", 1, None).unwrap();
     wait_for_file(&dir.join("stop"));
 }
 
@@ -901,7 +901,7 @@ async fn owner_publication_retries_until_published_and_admits_nothing_meanwhile(
                         if failing {
                             Err("injected owner.json failure".to_string())
                         } else {
-                            publish_owner(&paths, "gen-successor", 2)
+                            publish_owner(&paths, "gen-successor", 2, None)
                         }
                     }
                 },
