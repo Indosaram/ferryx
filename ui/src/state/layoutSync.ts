@@ -9,6 +9,7 @@ import {
   isTerminalTab,
   type LayoutState,
   type PaneContent,
+  type PaneContinuity,
   type PersistedTab,
   type TabPaneLayout,
   type TerminalSession,
@@ -18,11 +19,9 @@ import {
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { mapLimit } from "../lib/mapLimit";
-import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
-import { isPaneEnded } from "../lib/paneContinuity";
 import type { MachineSession } from "../lib/pairedDaemonContracts";
-import { redactUrl } from "../remote/redactUrl";
 import { defaultContentForTab, normalizeLayout } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
 
@@ -352,18 +351,42 @@ export function sharedUrl(url: string): string {
   const hash = url.indexOf("#");
   const page = hash < 0 ? url : url.slice(0, hash);
   const fragment = hash < 0 ? "" : url.slice(hash);
-  const redacted = redactUrl(page);
-  let kept = redacted;
+  let kept = page;
   try {
-    if (redacted === new URL(page).toString()) kept = page;
+    const parsed = new URL(page);
+    // `code` alone is an ordinary page parameter; with `state` the address is an OAuth callback.
+    const callback = parsed.searchParams.has("code") && parsed.searchParams.has("state");
+    const secret = [...parsed.searchParams.keys()].filter((name) =>
+      SECRET_PAGE_PARAMS.has(name.toLowerCase()) || (callback && name === "code"));
+    if (secret.length > 0 || parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      for (const name of secret) parsed.searchParams.delete(name);
+      kept = parsed.toString();
+    }
   } catch {
-    // Not an absolute URL: the redacted text stands.
+    // Not an absolute URL: it carries no parameters this can name.
   }
   // A plain route stays; a fragment that carries a token goes whole.
-  return SECRET_FRAGMENT.test(fragment) ? kept : kept + fragment;
+  const secretFragment = SECRET_FRAGMENT.test(fragment) || (/[#&?]code=/i.test(fragment) && /[#&?]state=/i.test(fragment));
+  return secretFragment ? kept : kept + fragment;
 }
 
-const SECRET_FRAGMENT = /[#&?;/](token|ticket|pin|code|key|access_token|id_token|refresh_token|client_secret|api_key|apikey|password|secret|sig|signature)=|\/\/[^/]*:[^/]*@/i;
+const SECRET_PAGE_PARAMS = new Set([
+  "token", "ticket", "pin", "access_token", "auth_token", "jwt", "id_token", "refresh_token",
+  "client_secret", "api_key", "apikey", "password", "secret", "sig", "signature",
+  "x-amz-signature", "x-amz-security-token",
+]);
+
+const SECRET_FRAGMENT = /[#&?;/](token|ticket|pin|access_token|auth_token|jwt|id_token|refresh_token|client_secret|api_key|apikey|password|secret|sig|signature)=|\/\/[^/]*:[^/]*@/i;
+
+/** The owner refuses a whole put beyond these; mirrors the Rust layout validation. */
+function fitsOwnerLimits(tabs: SharedTab[]): boolean {
+  const depth = (pane: SharedPane): number =>
+    pane.type === "leaf" ? 1 : 1 + Math.max(depth(pane.first), depth(pane.second));
+  return tabs.length <= 128
+    && tabs.every((tab) => !tab.paneTree || (paneLeaves(tab.paneTree).length <= 32 && depth(tab.paneTree) <= 16));
+}
 
 /** The host refuses a whole put over one content string outside these bounds. */
 function fitsContent(value: string, maxBytes: number): boolean {
@@ -1149,6 +1172,7 @@ export type LayoutSyncLoopOptions = {
    * tabs, or `null` while that would not be the whole of it. Absent for an owner that cannot take it.
    */
   firstDocument?: (local: SharedTab[]) => Promise<SharedTab[] | null>;
+  // `null` means "not known yet" and is asked again; an empty list means there is nothing to write.
   /** The sessions the owner still runs or is starting, or `null` when it cannot say. */
   liveSessions?: () => Promise<ReadonlySet<string> | null>;
   /** Reads the current local document (already stripped of view state). */
@@ -1215,6 +1239,7 @@ const MAX_UNANSWERED_PUTS = 8;
 
 /** Consecutive conflicts an edit is re-sent over before it waits for the next local change. */
 const MAX_REBASES = 4;
+const MAX_UNKNOWN_RETRY_MS = 30_000;
 
 /** Failures that mean the document's owner was not reached, so the edit is still worth sending. */
 const CONNECTION_LOSS_CODES: ReadonlySet<unknown> = new Set([
@@ -1280,13 +1305,21 @@ export type OwnerLayoutSession = {
   providerSession?: AgentProviderSession | null;
 };
 
+/**
+ * A pane the owner keeps: a failed or interrupted restore still shows its notice and Retry. A
+ * closed or ended pane is not listed at all, and a restored one that no longer runs has ended.
+ */
+export function isHeldPane(continuity: PaneContinuity | null | undefined): boolean {
+  return continuity?.owned === true && continuity.state !== "restored" && continuity.state !== "none";
+}
+
 /** The owner's session list as the documents of the worktree `wireKey` see it. */
 export function ownerLayoutSessions(rows: readonly MachineSession[], wireKey: string, repoRoot: string): OwnerLayoutSession[] {
   const root = repoRoot.replace(/\\/g, "/").replace(/\/+$/, "");
   return rows.map((row) => ({
     sessionId: row.target.sessionId,
     running: row.running,
-    held: Boolean(row.continuity) && !isPaneEnded(row.continuity),
+    held: isHeldPane(row.continuity),
     recoveredFrom: row.continuity?.recoveredFrom,
     inWorktree: row.worktree
       ? wireKey === `wt:${row.worktree.slug}`
@@ -1302,14 +1335,16 @@ export function ownerLayoutSessions(rows: readonly MachineSession[], wireKey: st
 /**
  * The first document of a worktree, written by a window that does not own it: its tabs without
  * the panes the owner no longer runs, plus every live pane of the worktree it did not name.
- * `null` while a pane here still waits for its process, or when nothing is left to say.
+ * `null` while a pane here is not yet known to the owner; empty when there is nothing to say.
  */
 export function firstSharedTabs(local: SharedTab[], rows: readonly OwnerLayoutSession[]): SharedTab[] | null {
   const live = rows.filter((row) => row.running || row.held);
   const current = new Map(live.map((row) => [row.sessionId, row.sessionId]));
   for (const row of live) if (row.recoveredFrom) current.set(row.recoveredFrom, row.sessionId);
   const unstarted = local.some((tab) => paneLeaves(tab.paneTree).some((leaf) =>
-    !leaf.paneKind && (!leaf.backendSessionId || isStandbyBackendSessionId(leaf.backendSessionId))));
+    !leaf.paneKind && (!leaf.backendSessionId || isStandbyBackendSessionId(leaf.backendSessionId)
+      // The owner's id of a proxy pane is not known yet.
+      || isPairedProxySessionId(leaf.backendSessionId))));
   if (unstarted) return null;
   const named = new Set<string>();
   const rename = (pane: SharedPane): SharedPane => {
@@ -1340,7 +1375,7 @@ export function firstSharedTabs(local: SharedTab[], rows: readonly OwnerLayoutSe
       },
     });
   }
-  return tabs.length === 0 ? null : tabs;
+  return tabs;
 }
 
 /**
@@ -1397,7 +1432,7 @@ export function mergeSharedTabs(
       !closed(leaf.leafId) && !placed.has(leaf.leafId)
       // Only here: put back only while it runs, or another window's close would be undone.
       && !(live && !leaf.paneKind && leaf.backendSessionId && !isStandbyBackendSessionId(leaf.backendSessionId)
-        && !live.has(leaf.backendSessionId))
+        && !isPairedProxySessionId(leaf.backendSessionId) && !live.has(leaf.backendSessionId))
       && !(leaf.backendSessionId && sessions.has(leaf.backendSessionId)));
     const target = at >= 0 ? merged[at].paneTree : null;
     if (own.paneTree && target) {
@@ -1445,6 +1480,8 @@ export function createLayoutSyncLoop({
   // A local change that still has to be published.
   let pending = false;
   let rebases = 0;
+  // First-document attempts in a row that could not be judged yet.
+  let unknown = 0;
   let publishedRevision: number | null = null;
   // Settles once the put request now in flight has been answered and recorded.
   let putAnswered: Promise<void> | null = null;
@@ -1490,9 +1527,13 @@ export function createLayoutSyncLoop({
   async function rebase(theirs: SharedLayout, read: () => SharedTab[] | null): Promise<{ doc: SharedLayout; ahead: boolean }> {
     const base = knownTabs;
     if (base === null) return { doc: theirs, ahead: false };
-    const live = liveSessions ? await liveSessions().catch(() => null) : null;
+    const sessionIds = (tabs: SharedTab[]) => tabs.flatMap((tab) => paneLeaves(tab.paneTree)).map((leaf) => leaf.backendSessionId);
+    const before = new Set(sessionIds(read() ?? []));
+    const listed = liveSessions ? await liveSessions().catch(() => null) : null;
     const mine = read();
     if (mine === null) return { doc: theirs, ahead: false };
+    // The listing can only judge panes that were here when it was asked for.
+    const live = listed && new Set([...listed, ...sessionIds(mine).filter((id) => !before.has(id))]);
     const tabs = mergeSharedTabs(JSON.parse(base) as SharedTab[], mine, theirs.tabs, live);
     const ahead = canonicalJson(tabs) !== canonicalJson(theirs.tabs);
     return { doc: ahead ? { ...theirs, tabs } : theirs, ahead };
@@ -1560,7 +1601,17 @@ export function createLayoutSyncLoop({
           pending = true;
           return;
         }
-        if (!tabs || tabs.length === 0) return;
+        if (!tabs) {
+          schedulePublish(Math.min(POLL_RETRY_MS * 2 ** unknown++, MAX_UNKNOWN_RETRY_MS));
+          return;
+        }
+        unknown = 0;
+        if (tabs.length === 0) return;
+      }
+      if (!fitsOwnerLimits(tabs)) {
+        // The owner would refuse it every time: say so once and wait for a smaller layout.
+        fail(Object.assign(new Error("SHARED_LAYOUT_TOO_LARGE"), { code: "SHARED_LAYOUT_TOO_LARGE" }));
+        return;
       }
       remember(baseRevision + 1, canonicalJson(tabs));
       const request = transport.put(baseRevision, tabs);
@@ -1642,6 +1693,7 @@ export function createLayoutSyncLoop({
   function localChanged() {
     if (stopped) return;
     rebases = 0;
+    unknown = 0;
     schedulePublish(debounceMs);
   }
 
@@ -1663,6 +1715,8 @@ export function createLayoutSyncLoop({
     if (!doc) return null;
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
+    // An owner with no document gets this window's without waiting for an edit.
+    if (!discovered && doc.revision === 0 && isPaired && firstDocument) schedulePublish(0);
     discovered = true;
     // This window's own write whose answer was lost; an edit made since goes on top of it.
     if (savedUnanswered(doc)) {
@@ -1699,6 +1753,7 @@ export function createLayoutSyncLoop({
       // paired client must not publish over revision 0, and applying the empty document would
       // only blank its view until the host's publish arrives.
       if (!isPaired) await publishNow().catch(() => {});
+      else if (firstDocument) schedulePublish(debounceMs);
       return doc;
     }
     const applied = own ? null : apply(rebased?.doc ?? doc);

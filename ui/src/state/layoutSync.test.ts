@@ -1015,7 +1015,8 @@ function ownerMock(initial: SharedLayout = emptyDoc(0)) {
       return { layout: stored, conflict: false };
     },
   });
-  return { transport, stored: () => stored };
+  const running = new Set(["a", "b", "c", "near", "offline", "mine", "other"]);
+  return { transport, stored: () => stored, running };
 }
 
 const pane = (id: string): SharedPane => ({ type: "leaf", leafId: `leaf-${id}`, backendSessionId: id });
@@ -1036,6 +1037,8 @@ function windowOn(owner: ReturnType<typeof ownerMock>, initial: SharedTab[] = []
   const loop = createLayoutSyncLoop({
     isPaired: true,
     transport: owner.transport(offline),
+    liveSessions: async () => new Set(owner.running),
+    firstDocument: async (tabs) => firstSharedTabs(tabs, [...owner.running].map((id) => row(id))),
     readLocal: () => shown.tabs,
     applyRemote: (doc) => { shown.tabs = doc.tabs; },
   });
@@ -1075,7 +1078,7 @@ describe("layouts that converge", () => {
 
   it("writes no first document while a pane is still starting or nothing runs", () => {
     expect(firstSharedTabs([paneTab("a", pane(""))], [row("b")])).toBeNull();
-    expect(firstSharedTabs([paneTab("a")], [row("a", false)])).toBeNull();
+    expect(firstSharedTabs([paneTab("a")], [row("a", false)])).toEqual([]);
   });
 
   it("leaves out a pane another machine closed after its put answer was lost", () => {
@@ -1125,12 +1128,75 @@ describe("layouts that converge", () => {
       listed("main", "/repo/src"),
       listed("outside", "/other"),
       listed("managed", "/repo/.ferryx-worktrees/ws/x", { worktree: { wsId: "ws", slug: "x" } }),
-      listed("ended", "/repo", { running: false, continuity: { state: "failed", recoveredFrom: "old" } }),
+      listed("failed", "/repo", { running: false, continuity: { state: "failed", owned: true, recoveredFrom: "old" } }),
     ] as unknown as Parameters<typeof ownerLayoutSessions>[0];
 
     expect(ownerLayoutSessions(rows, "main", "/repo").map((item) => [item.sessionId, item.inWorktree, item.held]))
-      .toEqual([["main", true, false], ["outside", false, false], ["managed", false, false], ["ended", true, false]]);
+      .toEqual([["main", true, false], ["outside", false, false], ["managed", false, false], ["failed", true, true]]);
     expect(ownerLayoutSessions(rows, "wt:x", "/repo")[2].inWorktree).toBe(true);
+  });
+
+  it("keeps a pane started while the session list was being read", () => {
+    const mine = [paneTab("a"), paneTab("daemon-session:new")];
+    const merged = mergeSharedTabs([paneTab("a")], mine, [paneTab("a")], new Set(["a"]));
+    expect(ids({ ...emptyDoc(2), tabs: merged })).toEqual(["a", "daemon-session:new"]);
+  });
+
+  it("waits for a proxy pane's owner id instead of splitting its tab up", () => {
+    const tabs = [paneTab("a", split(pane("a"), pane("daemon-session:b")))];
+    expect(firstSharedTabs(tabs, [row("a"), row("b")])).toBeNull();
+  });
+
+  it("asks again while the first document is unknown, and writes it without an edit", async () => {
+    const owner = ownerMock();
+    let asked = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: true,
+      transport: owner.transport(),
+      firstDocument: async (tabs) => (++asked < 3 ? null : tabs),
+      readLocal: () => [paneTab("a")],
+      applyRemote: () => {},
+    });
+    void loop.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ids(owner.stored())).toEqual(["a"]);
+    expect(asked).toBe(3);
+    loop.stop();
+  });
+
+  it("keeps a plain code or key parameter and strips an OAuth callback's code", () => {
+    expect(sharedUrl("https://a.test/?code=42&key=k")).toBe("https://a.test/?code=42&key=k");
+    expect(sharedUrl("https://a.test/cb?code=42&state=s&auth_token=x&jwt=y")).toBe("https://a.test/cb?state=s");
+  });
+
+  it("does not put a document the owner would refuse", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const one = windowOn(owner);
+    void one.loop.start();
+    await settle();
+    one.edit(Array.from({ length: 129 }, (_, index) => paneTab(`p${index}`)));
+    await settle();
+    await settle();
+    expect(owner.stored().revision).toBe(1);
+    one.loop.stop();
+  });
+
+  it("settles three windows adding, closing and moving a pane with every pane once", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a"), paneTab("b"), paneTab("c")] });
+    const windows = [windowOn(owner), windowOn(owner), windowOn(owner)];
+    for (const one of windows) void one.loop.start();
+    await settle();
+    owner.running.delete("c");
+    windows[0].edit([paneTab("a"), paneTab("b"), paneTab("c"), paneTab("near")]);
+    windows[1].edit([paneTab("a"), paneTab("b")]);
+    windows[2].edit([paneTab("a", split(pane("a"), pane("b"))), paneTab("c")]);
+    for (let round = 0; round < 4; round += 1) await settle();
+
+    expect(ids(owner.stored())).toEqual(["a", "b", "near"]);
+    for (const one of windows) {
+      expect(ids({ ...owner.stored(), tabs: one.shown.tabs })).toEqual(["a", "b", "near"]);
+      one.loop.stop();
+    }
   });
 
   it("keeps both panes two windows add at once", async () => {

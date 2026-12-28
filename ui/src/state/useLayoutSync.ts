@@ -20,6 +20,7 @@ import {
   createLeafSessionResolver,
   firstSharedTabs,
   forEachSharedLeaf,
+  isHeldPane,
   mergeSharedTabs,
   ownerLayoutSessions,
   leafAgentIdentity,
@@ -462,7 +463,9 @@ export function useLayoutSync({
      */
     const firstDocument = async (local: SharedTab[]): Promise<SharedTab[] | null> => {
       const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
-      if (!adapter || !remoteWorkspaceId || !wireKey || !hostId || paneContinuitySupport(hostId) !== true) return null;
+      if (!adapter || !remoteWorkspaceId || !wireKey || !hostId || paneContinuitySupport(hostId) === false) return [];
+      // Not negotiated yet, like a partial list below: asked again later.
+      if (paneContinuitySupport(hostId) !== true) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
       if (listed.completeness !== "complete") return null;
       return firstSharedTabs(local, ownerLayoutSessions(listed.sessions, wireKey, project.repoRoot));
@@ -472,7 +475,7 @@ export function useLayoutSync({
       const listed = await adapter.sessions(remoteWorkspaceId);
       if (listed.completeness !== "complete") return null;
       return new Set(listed.sessions
-        .filter((row) => row.running || (row.continuity && !isPaneEnded(row.continuity)))
+        .filter((row) => row.running || isHeldPane(row.continuity))
         .flatMap((row) => [row.target.sessionId, ...(row.continuity?.recoveredFrom ? [row.continuity.recoveredFrom] : [])]));
     };
     let received = 0;

@@ -5,11 +5,7 @@
  */
 
 /** Query parameter names whose values are credentials, compared case-insensitively. */
-const SECRET_QUERY_PARAMS = new Set([
-  "token", "ticket", "pin", "code", "key", "access_token", "password", "secret",
-  "id_token", "refresh_token", "client_secret", "api_key", "apikey", "sig", "signature",
-  "x-amz-signature", "x-amz-security-token",
-]);
+const SECRET_QUERY_PARAMS = new Set(["token", "ticket", "pin", "code", "key", "access_token", "password", "secret"]);
 
 const REDACTED = "[redacted]";
 
