@@ -1119,8 +1119,17 @@ async fn set_host_online(fixture: &Fixture, online: bool) -> anyhow::Result<()> 
             ..Default::default()
         })
         .await
-        .map(drop)
-        .map_err(|error| anyhow::anyhow!("{error}"))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if online {
+        let relay = fixture
+            .host_state
+            .relay_client
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("relay client not published"))?;
+        crate::paired_host::test_e2e_relay::relay_ready(&relay).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1131,11 +1140,13 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
         let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
         set_host_online(&fixture, false).await?;
 
-        desktop
-            .session_service()
-            .close_with(&local, true)
-            .await
-            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+        // The user is answered once the intent is on disk, however long the host takes.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            desktop.session_service().close_with(&local, true),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
         let pending = desktop.session_service().close_intents().await;
         anyhow::ensure!(pending.len() == 1);
         drop(desktop);
@@ -1144,12 +1155,11 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
         let sessions = desktop.session_service();
         set_host_online(&fixture, true).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
-            while !sessions.close_intents().await.is_empty() {
-                sessions.flush_close_intents().await;
-                tokio::task::yield_now().await;
-            }
+            sessions.flush_close_intents().await;
         })
         .await?;
+        let left = sessions.close_intents().await;
+        anyhow::ensure!(left.is_empty(), "still pending: {left:?}");
         anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
@@ -1242,8 +1252,8 @@ async fn a_host_that_reconnects_without_an_inventory_event_gets_the_close() {
         set_host_online(&fixture, true).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             // Only contact with the host is announced; no inventory event is.
+            contacts.send_modify(|count| *count += 1);
             while !sessions.close_intents().await.is_empty() {
-                contacts.send_modify(|count| *count += 1);
                 tokio::task::yield_now().await;
             }
         })
@@ -1388,9 +1398,10 @@ async fn a_close_racing_a_flush_reaches_the_owner_once() {
             let sessions = sessions.clone();
             async move { sessions.flush_close_intents().await }
         });
-        // The first sender, the repeated close, and the flush with its send all wait on the host.
+        // The first sender and the flush with its send wait on the host; the repeated close
+        // waits for the pane, or has already joined them.
         tokio::time::timeout(Duration::from_secs(30), async {
-            while sessions.close_senders_for_test(&host_id) < 4 {
+            while sessions.close_senders_for_test(&host_id) < 3 {
                 tokio::task::yield_now().await;
             }
         })
@@ -1653,6 +1664,9 @@ async fn a_dropped_tab_keeps_its_hidden_leaf_as_its_own_tab() {
     outcome.unwrap();
 }
 
+/// The target has restored the pane under a new id that this desktop has not rebound, and
+/// refuses its close: showing the pane again reads the layout, which rebinds that same pane.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
     let root = tempfile::tempdir().unwrap();
@@ -1661,23 +1675,85 @@ async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
     let outcome = async {
         let store = root.path().join("descriptors.json");
         let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
-        for device in fixture.host_state.auth_manager.list_devices() {
-            fixture
-                .host_state
-                .auth_manager
-                .revoke_device(&device.id)
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-        }
+        let host = fixture
+            .paired_service
+            .list()
+            .await
+            .map_err(|error| anyhow::anyhow!("list: {}", error.code))?
+            .remove(0);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("first"), &workspace);
+        let lost = pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&pane.old)
+            .expect("descriptor");
+        let terminal = desktop.terminal_service();
+        let old = terminal
+            .paired()
+            .install(
+                Proxy::new(lost, terminal.output_hub().clone())
+                    .map_err(|error| anyhow::anyhow!("proxy: {error:?}"))?,
+            )
+            .map_err(anyhow::Error::msg)?;
+        let sessions = desktop.session_service();
+        sessions.record_ssh_paired_pane_for_test(&old, &ssh_id);
+        fixture
+            .host
+            .session_service()
+            .put_layout_for(
+                &pane.workspace_id,
+                None,
+                0,
+                one_leaf(&pane.restored.target.session_id),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
 
-        let closed = tokio::time::timeout(
-            Duration::from_secs(60),
-            pane.desktop.session_service().close_with(&pane.old, true),
+        let (_, closed) = answer_until(
+            &mut held,
+            Err("PERMISSION_DENIED".into()),
+            sessions.close_with(&old, true),
         )
         .await?;
         anyhow::ensure!(closed.is_err(), "{closed:?}");
-        tokio::time::timeout(Duration::from_secs(60), rebind(&pane))
-            .await?
-            .ok();
+        // With the pane lock held across the read, the rebind waits for it while holding the
+        // spawn lock, and neither of these returns.
+        let shown = tokio::time::timeout(
+            Duration::from_secs(30),
+            sessions.read_layout(&ssh_id, None),
+        )
+        .await?;
+        anyhow::ensure!(leaf_session(&shown) != old, "the pane was not rebound");
+        let local = std::fs::canonicalize(root.path())?.join("local-project");
+        std::fs::create_dir_all(&local)?;
+        desktop
+            .handle_register_workspace("local", local.to_str().expect("utf-8 path"))
+            .map_err(anyhow::Error::msg)?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            sessions.handle_spawn_requested(
+                "after-refusal",
+                "local",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+                None,
+            ),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("new terminal: {error:?}"))?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1686,6 +1762,31 @@ async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
     outcome.unwrap();
 }
 
+/// The retry timer doubles up to its bound while intents remain, runs only then, and a host
+/// contact starts it over.
+#[tokio::test(start_paused = true)]
+async fn pending_closes_are_retried_with_a_bounded_backoff() {
+    use crate::daemon::paired_close::{next_attempt, RETRY_MAX, RETRY_MIN};
+    let (contacts, mut heard) = tokio::sync::watch::channel(0_u64);
+    let (_hosts, mut changed) = tokio::sync::watch::channel(0_u64);
+    let pending = tokio::sync::Notify::new();
+    let mut delay = RETRY_MIN;
+
+    for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+        let started = tokio::time::Instant::now();
+        assert!(next_attempt(&mut delay, true, &mut heard, &mut changed, &pending).await);
+        assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+    }
+    contacts.send_modify(|count| *count += 1);
+    assert!(next_attempt(&mut delay, true, &mut heard, &mut changed, &pending).await);
+    assert_eq!(delay, RETRY_MIN);
+    let idle = tokio::time::timeout(
+        RETRY_MAX * 10,
+        next_attempt(&mut delay, false, &mut heard, &mut changed, &pending),
+    )
+    .await;
+    assert!(idle.is_err(), "a timer ran with nothing pending");
+}
 /// A desktop daemon holding one SSH pane on a session that its target has since replaced with
 /// `restored`.
 #[cfg(unix)]
