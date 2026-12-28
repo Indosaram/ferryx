@@ -54,6 +54,10 @@ const SPAWN_REQUEST_TTL: Duration = Duration::from_secs(30);
 /// reports TIMEOUT instead of blocking indefinitely.
 const LOCAL_SPAWN_GATE_BUDGET: Duration = Duration::from_secs(10);
 
+/// The request id of a held close, and the answer that lets it go on or refuses it.
+#[cfg(any(test, feature = "test-support"))]
+pub type HeldClose = (String, tokio::sync::oneshot::Sender<Result<(), String>>);
+
 pub use ferryx_remote_gateway::machine_backend::{
     acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
     validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
@@ -1214,7 +1218,9 @@ pub struct DaemonSessionService {
     /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
     pub(super) layout_recency: LayoutRecency,
     /// Sessions closed with `removePanes`, including those that have no pane record.
-    pub(super) close_sending: tokio::sync::Mutex<()>,
+    pub(super) close_gates: Mutex<HashMap<String, Arc<super::paired_close::CloseGate>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) machine_close_hook: Mutex<Option<tokio::sync::mpsc::UnboundedSender<HeldClose>>>,
     pub(super) removed_panes: Arc<Mutex<VecDeque<String>>>,
     /// Ticked by every saved layout write (including eviction); layout long-polls park on this
     /// shared channel, so no per-bucket notifier survives an evicted/forgotten document.
@@ -4080,6 +4086,16 @@ impl DaemonSessionService {
     }
 
     pub async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self.machine_close_hook.lock().clone();
+            if let Some(hook) = hook {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                if hook.send((close.request.to_owned(), reply)).is_ok() {
+                    answer.await.unwrap_or(Ok(()))?;
+                }
+            }
+        }
         let this = self.owned();
         let (device, request) = (close.device.to_owned(), close.request.to_owned());
         let (digest, id) = (close.digest.to_owned(), close.id.to_owned());
@@ -7651,6 +7667,16 @@ impl DaemonSessionService {
     #[cfg(feature = "test-support")]
     pub async fn close_for_test(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
         self.handle_close(session_id).await
+    }
+
+    /// Every close a paired desktop sends here waits for the test's answer.
+    #[cfg(feature = "test-support")]
+    pub fn hold_machine_closes_for_test(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<HeldClose> {
+        let (hook, held) = tokio::sync::mpsc::unbounded_channel();
+        *self.machine_close_hook.lock() = Some(hook);
+        held
     }
 
     /// What a daemon restart leaves of a pane: its durable records, but no in-memory one.

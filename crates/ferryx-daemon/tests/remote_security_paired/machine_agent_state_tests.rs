@@ -1030,13 +1030,27 @@ async fn pane_on_host(
     fixture: &Fixture,
     root: &Path,
 ) -> anyhow::Result<(DaemonServer, String, String)> {
+    let host = fixture.pair().await?;
+    let desktop = desktop_daemon(fixture, root);
+    let (local, remote) =
+        pane_on(&desktop, &fixture.paired_service, &fixture.host_state, host, root).await?;
+    Ok((desktop, local, remote))
+}
+
+/// One more paired pane of `desktop`, on the host `host` that `host_state` serves.
+async fn pane_on(
+    desktop: &DaemonServer,
+    service: &PairedHostService,
+    host_state: &Arc<crate::remote::state::RemoteGatewayState>,
+    host: crate::paired_host::inventory::HostView,
+    root: &Path,
+) -> anyhow::Result<(String, String)> {
     let workspace = std::fs::canonicalize(root)?.join("intent-project");
     std::fs::create_dir_all(&workspace)?;
-    let host = fixture.pair().await?;
-    let workspace_id = register_workspace(&fixture.host_state, &workspace).await?;
+    let workspace_id = register_workspace(host_state, &workspace).await?;
     let created = MachineClient::new()
         .execute(
-            &fixture.paired_service,
+            service,
             OperationRequest {
                 host_id: host.host_id.clone(),
                 generation: host.generation,
@@ -1062,7 +1076,6 @@ async fn pane_on_host(
         anyhow::bail!("expected a session, got {:?}", created.result);
     };
     let remote = session.target.session_id.clone();
-    let desktop = desktop_daemon(fixture, root);
     let terminal = desktop.terminal_service();
     let proxy = Proxy::new(
         Descriptor {
@@ -1074,7 +1087,7 @@ async fn pane_on_host(
         terminal.output_hub().clone(),
     )?;
     let local = terminal.paired().install(proxy)?;
-    Ok((desktop, local, remote))
+    Ok((local, remote))
 }
 
 fn desktop_daemon(fixture: &Fixture, root: &Path) -> DaemonServer {
@@ -1190,6 +1203,7 @@ fn leaf_tab(id: &str, session: &str) -> m::SharedTab {
         kind: "terminal".into(),
         label: id.into(),
         pinned: false,
+        content: None,
         pane_tree: Some(m::SharedPane::Leaf {
             leaf_id: format!("leaf-{id}"),
             backend_session_id: session.into(),
@@ -1309,6 +1323,208 @@ async fn removing_the_host_drops_its_pending_close() {
 
         anyhow::ensure!(sessions.close_intents().await.is_empty());
         anyhow::ensure!(desktop.terminal_service().paired().descriptor(&local).is_none());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// Answers every held close with `answer` until `closing` finishes; returns their request ids.
+async fn answer_until<T>(
+    held: &mut tokio::sync::mpsc::UnboundedReceiver<crate::daemon::session_service::HeldClose>,
+    answer: Result<(), String>,
+    closing: impl std::future::Future<Output = T>,
+) -> anyhow::Result<(Vec<String>, T)> {
+    tokio::pin!(closing);
+    let mut seen = Vec::new();
+    let done = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                biased;
+                Some((request, reply)) = held.recv() => {
+                    seen.push(request);
+                    let _ = reply.send(answer.clone());
+                }
+                done = &mut closing => return done,
+            }
+        }
+    })
+    .await?;
+    Ok((seen, done))
+}
+
+#[tokio::test]
+async fn a_close_racing_a_flush_reaches_the_owner_once() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service().clone();
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let close = |sessions: Arc<crate::daemon::session_service::DaemonSessionService>| {
+            let local = local.clone();
+            tokio::spawn(async move {
+                sessions
+                    .close_with(&local, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        };
+        let first = close(sessions.clone());
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        let host_id = sessions.close_intents().await.remove(0).host_id;
+
+        let again = close(sessions.clone());
+        let flush = tokio::spawn({
+            let sessions = sessions.clone();
+            async move { sessions.flush_close_intents().await }
+        });
+        // The first sender, the repeated close, and the flush with its send all wait on the host.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while sessions.close_senders_for_test(&host_id) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let _ = reply.send(Ok(()));
+
+        let (more, done) = answer_until(&mut held, Ok(()), async {
+            (first.await, again.await, flush.await)
+        })
+        .await?;
+        done.0?.map_err(anyhow::Error::msg)?;
+        done.1?.map_err(anyhow::Error::msg)?;
+        done.2?;
+        anyhow::ensure!(more.is_empty(), "sent again: {more:?}");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_retry_after_an_unreachable_answer_reuses_the_request_id() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+
+        let (first, closed) = answer_until(
+            &mut held,
+            Err("HOST_UNAVAILABLE".into()),
+            sessions.close_with(&local, true),
+        )
+        .await?;
+        closed.map_err(|error| anyhow::anyhow!("close: {error}"))?;
+        anyhow::ensure!(!first.is_empty());
+        anyhow::ensure!(sessions.close_intents().await.len() == 1);
+
+        let (second, ()) =
+            answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+        anyhow::ensure!(second.len() == 1, "{second:?}");
+        anyhow::ensure!(first.iter().all(|request| request == &second[0]));
+        anyhow::ensure!(sessions.close_intents().await.is_empty());
+
+        let (third, ()) = answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+        anyhow::ensure!(third.is_empty(), "an answered close was sent again: {third:?}");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_host_that_does_not_answer_does_not_delay_a_close_on_another() {
+    let root = tempfile::tempdir().unwrap();
+    let other_root = tempfile::tempdir().unwrap();
+    let slow = Fixture::new(root.path()).await.unwrap();
+    let other = Fixture::new(other_root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, slow_pane, _) = pane_on_host(&slow, root.path()).await?;
+        let other_host = crate::paired_host::test_e2e_relay::pair_gateway(
+            &slow.paired_service,
+            &other.host_state,
+            &other.origin,
+        )
+        .await?;
+        let (other_pane, _) = pane_on(
+            &desktop,
+            &slow.paired_service,
+            &other.host_state,
+            other_host,
+            other_root.path(),
+        )
+        .await?;
+        let sessions = desktop.session_service().clone();
+        let mut held = slow.host.session_service().hold_machine_closes_for_test();
+        let stuck = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                sessions
+                    .close_with(&slow_pane, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+
+        tokio::time::timeout(Duration::from_secs(30), sessions.close_with(&other_pane, true))
+            .await?
+            .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+        anyhow::ensure!(sessions.close_intents().await.len() == 1, "only the slow one waits");
+
+        let _ = reply.send(Ok(()));
+        let (_, stuck) = answer_until(&mut held, Ok(()), stuck).await?;
+        stuck?.map_err(anyhow::Error::msg)?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    slow.close().await;
+    other.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_corrupt_intent_file_is_set_aside_and_an_unreadable_one_refuses_the_close() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        set_host_online(&fixture, false)?;
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+        let path = sessions.close_intents_path();
+        std::fs::write(&path, b"{")?;
+
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("close over a corrupt file: {error}"))?;
+        anyhow::ensure!(sessions.close_intents().await.len() == 1);
+        let kept = std::fs::read_dir(path.parent().expect("parent"))?
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".json.corrupt-"));
+        anyhow::ensure!(kept);
+
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        anyhow::ensure!(sessions.close_with(&local, true).await.is_err());
         Ok::<_, anyhow::Error>(())
     }
     .await;
