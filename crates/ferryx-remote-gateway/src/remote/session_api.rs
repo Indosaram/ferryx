@@ -16,6 +16,21 @@ use std::{
 };
 
 pub fn failure(code: &str, request: &str) -> Response {
+    failure_with(code, request, Default::default())
+}
+
+/// The not-found answer for a session id that `replacement` took over.
+pub(crate) fn replaced_failure(replacement: String, request: &str) -> Response {
+    let mut details = serde_json::Map::new();
+    details.insert("replacementSessionId".into(), replacement.into());
+    failure_with("SESSION_NOT_FOUND", request, details)
+}
+
+fn failure_with(
+    code: &str,
+    request: &str,
+    details: serde_json::Map<String, serde_json::Value>,
+) -> Response {
     let status = match code {
         "UNAUTHORIZED" => 401,
         "MACHINE_ACCESS_REQUIRED" | "PROCESS_PROTECTED" | "PERMISSION_DENIED" => 403,
@@ -53,7 +68,7 @@ pub fn failure(code: &str, request: &str) -> Response {
                 message: code.into(),
                 retryable: matches!(status, 429 | 503 | 504),
                 request_id: request.into(),
-                details: Default::default(),
+                details: details.into_iter().collect(),
             },
         },
     )
@@ -535,6 +550,7 @@ async fn read(
         Arc::new(tokio::sync::Notify::new()),
     );
     let cancelled = cancel.0.clone();
+    let request_id = id.clone();
     let task = ferryx_foundation::task::spawn(async move {
         let check = || {
             if *admission.revoked.borrow() {
@@ -552,10 +568,15 @@ async fn read(
                     .filter(|requested| *requested != 0 && *requested <= epoch.0)
                     .map(crate::scoped_contracts::Epoch)
                     .unwrap_or(epoch);
-                json(
-                    200,
-                    sessions.machine_detail_routed(&path, detail_epoch).await?,
-                )
+                match sessions.machine_detail_routed(&path, detail_epoch).await {
+                    Ok(detail) => json(200, detail),
+                    Err(code) => match sessions.replaced_session(&path) {
+                        Some(replacement) if code == "SESSION_NOT_FOUND" => {
+                            replaced_failure(replacement, &request_id)
+                        }
+                        _ => return Err(code),
+                    },
+                }
             }
             None => {
                 let mut rows = sessions.machine_sessions_routed(epoch).await?;

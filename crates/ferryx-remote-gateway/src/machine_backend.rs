@@ -420,6 +420,9 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn retry_pane_restore<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
 
+    /// The id that replaced a lost session.
+    fn replaced_session(&self, session_id: &str) -> Option<String>;
+
     fn machine_detail_routed<'a>(
         &'a self,
         id: &'a str,

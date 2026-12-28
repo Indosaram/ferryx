@@ -55,7 +55,7 @@ impl DaemonSessionService {
         }
     }
 
-    pub(crate) async fn machine_detail_routed(
+    pub async fn machine_detail_routed(
         self: &Arc<Self>,
         id: &str,
         epoch: Epoch,
@@ -63,9 +63,19 @@ impl DaemonSessionService {
         if let Some(peer) = self.session_router.find_legacy_peer_for_session(id) {
             return Self::legacy_peer_machine_detail(&peer, id).await;
         }
+        if self.replaced_session(id).is_some() {
+            return Err("SESSION_NOT_FOUND".into());
+        }
         let service = self.clone();
         let id = id.to_owned();
-        ferryx_foundation::blocking::run_blocking(move || Ok(service.machine_detail(&id, epoch)))
+        ferryx_foundation::blocking::run_blocking(move || {
+            if let Ok(catalog) = service.workspace_service.catalog() {
+                if let Some(session) = service.processless_session(&id, epoch, &catalog) {
+                    return Ok(Ok(SessionDetail::Running { session }));
+                }
+            }
+            Ok(service.machine_detail(&id, epoch))
+        })
             .await
             .map_err(machine_service_join_failed)?
     }
@@ -320,6 +330,14 @@ impl DaemonSessionService {
                                     completeness = Completeness::Partial;
                                 }
                                 Err(_) => {}
+                            }
+                        }
+                        for session_id in service.processless_ids() {
+                            if let Some(row) =
+                                service.processless_session(&session_id, epoch, &catalog)
+                            {
+                                sessions.retain(|s| s.target.session_id != session_id);
+                                sessions.push(row);
                             }
                         }
                     }

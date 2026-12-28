@@ -30,15 +30,15 @@ use std::{
 const BOUND: Duration = Duration::from_secs(60);
 const CHILD_ROOT: &str = "FERRYX_PANE_RESUME_ROOT";
 
-struct Daemon {
-    service: Arc<DaemonSessionService>,
-    _server: DaemonServer,
+pub(super) struct Daemon {
+    pub(super) service: Arc<DaemonSessionService>,
+    pub(super) server: DaemonServer,
     home: PathBuf,
-    repo: PathBuf,
+    pub(super) repo: PathBuf,
 }
 
 /// Runs `body` in a child process of this test binary with a private home and `PATH`.
-fn isolated<F: Future<Output = ()>>(name: &str, body: impl FnOnce(Daemon) -> F) {
+pub(super) fn isolated<F: Future<Output = ()>>(name: &str, body: impl FnOnce(Daemon) -> F) {
     let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
         let root = tempfile::Builder::new()
             .prefix("fx-res-")
@@ -61,7 +61,7 @@ fn isolated<F: Future<Output = ()>>(name: &str, body: impl FnOnce(Daemon) -> F) 
         .unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
-                &format!("daemon::pane_continuity::resume::{name}"),
+                &format!("daemon::pane_continuity::{name}"),
                 "--exact",
                 "--nocapture",
             ])
@@ -104,7 +104,7 @@ fn isolated<F: Future<Output = ()>>(name: &str, body: impl FnOnce(Daemon) -> F) 
                 .unwrap();
             let daemon = Daemon {
                 service: server.session_service.clone(),
-                _server: server,
+                server,
                 repo: repo.canonicalize().unwrap(),
                 home: root.clone(),
             };
@@ -114,7 +114,7 @@ fn isolated<F: Future<Output = ()>>(name: &str, body: impl FnOnce(Daemon) -> F) 
         });
 }
 
-fn conversation(id: &str) -> AgentProviderSession {
+pub(super) fn conversation(id: &str) -> AgentProviderSession {
     AgentProviderSession {
         launcher: None,
         key: AgentProviderSessionKey::SessionId,
@@ -125,7 +125,7 @@ fn conversation(id: &str) -> AgentProviderSession {
 
 impl Daemon {
     /// Writes the store record that proves conversation `id` ran in `cwd`.
-    fn store(&self, id: &str, cwd: &Path) {
+    pub(super) fn store(&self, id: &str, cwd: &Path) {
         let directory = self.home.join(".claude/projects/-project");
         std::fs::create_dir_all(&directory).unwrap();
         let row = serde_json::json!({
@@ -136,7 +136,7 @@ impl Daemon {
         std::fs::write(directory.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
     }
 
-    fn agent(&self, session_id: &str, conversation_id: &str) -> PaneRecord {
+    pub(super) fn agent(&self, session_id: &str, conversation_id: &str) -> PaneRecord {
         let startup = TerminalStartup::AgentResume {
             agent_type: "claude".into(),
             provider_session: conversation(conversation_id),
@@ -156,7 +156,7 @@ impl Daemon {
         .into_record()
     }
 
-    async fn seed(&self, records: Vec<PaneRecord>) {
+    pub(super) async fn seed(&self, records: Vec<PaneRecord>) {
         let Ok(()) = self
             .service
             .pane_continuity
@@ -170,22 +170,22 @@ impl Daemon {
             .unwrap();
     }
 
-    async fn plan(&self) {
+    pub(super) async fn plan(&self) {
         self.service
             .plan_pane_recovery(false, Some(PaneRecordsHeader::default()))
             .await;
     }
 
-    async fn restore(&self) {
+    pub(super) async fn restore(&self) {
         Arc::clone(&self.service).run_pane_restores().await;
     }
 
-    fn current(&self, session_id: &str) -> PaneRecord {
+    pub(super) fn current(&self, session_id: &str) -> PaneRecord {
         let id = self.service.pane_records.current_id(session_id);
         self.service.pane_continuity.records().records[&id].clone()
     }
 
-    async fn ready(&self, session_id: &str) {
+    pub(super) async fn ready(&self, session_id: &str) {
         let mut attachment = self
             .service
             .terminal_service
@@ -198,7 +198,7 @@ impl Daemon {
         }
     }
 
-    fn launches(&self) -> Vec<String> {
+    pub(super) fn launches(&self) -> Vec<String> {
         std::fs::read_to_string(self.home.join("argv.log"))
             .unwrap_or_default()
             .lines()
@@ -206,20 +206,20 @@ impl Daemon {
             .collect()
     }
 
-    async fn close_all(&self) {
+    pub(super) async fn close_all(&self) {
         for session_id in self.service.terminal_service.list_sessions() {
             self.service.handle_close(&session_id).await.unwrap();
         }
     }
 }
 
-fn uuid() -> String {
+pub(super) fn uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
 #[test]
 fn lost_agent_panes_resume_once_each_three_at_a_time() {
-    isolated("lost_agent_panes_resume_once_each_three_at_a_time", |daemon| async move {
+    isolated("resume::lost_agent_panes_resume_once_each_three_at_a_time", |daemon| async move {
         let panes: Vec<(String, String)> = (0..5).map(|n| (format!("lost-{n}"), uuid())).collect();
         for (_, id) in &panes {
             daemon.store(id, &daemon.repo);
@@ -274,7 +274,7 @@ fn lost_agent_panes_resume_once_each_three_at_a_time() {
 
 #[test]
 fn two_panes_on_one_conversation_get_one_session() {
-    isolated("two_panes_on_one_conversation_get_one_session", |daemon| async move {
+    isolated("resume::two_panes_on_one_conversation_get_one_session", |daemon| async move {
         let id = uuid();
         daemon.store(&id, &daemon.repo);
         daemon
@@ -294,7 +294,7 @@ fn two_panes_on_one_conversation_get_one_session() {
 
 #[test]
 fn a_conversation_that_is_already_live_takes_the_pane() {
-    isolated("a_conversation_that_is_already_live_takes_the_pane", |daemon| async move {
+    isolated("resume::a_conversation_that_is_already_live_takes_the_pane", |daemon| async move {
         let id = uuid();
         daemon.store(&id, &daemon.repo);
         let live = daemon
@@ -329,7 +329,7 @@ fn a_conversation_that_is_already_live_takes_the_pane() {
 
 #[test]
 fn every_unresumable_pane_says_why_and_keeps_no_claim() {
-    isolated("every_unresumable_pane_says_why_and_keeps_no_claim", |daemon| async move {
+    isolated("resume::every_unresumable_pane_says_why_and_keeps_no_claim", |daemon| async move {
         let elsewhere = daemon.home.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let mismatched = uuid();
@@ -387,7 +387,7 @@ fn every_unresumable_pane_says_why_and_keeps_no_claim() {
 
 #[test]
 fn retrying_an_agent_pane_resumes_its_conversation() {
-    isolated("retrying_an_agent_pane_resumes_its_conversation", |daemon| async move {
+    isolated("resume::retrying_an_agent_pane_resumes_its_conversation", |daemon| async move {
         let id = uuid();
         daemon.store(&id, &daemon.repo);
         let mut failed = daemon.agent("lost", &id);
