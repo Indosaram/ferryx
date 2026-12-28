@@ -172,6 +172,82 @@ async fn a_close_whose_process_survives_returns_the_record_to_running() {
 }
 
 #[tokio::test]
+async fn an_exit_during_a_close_that_fails_is_recorded() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    let recorder = &daemon.service.pane_records;
+    let ticket = recorder.begin("p", PaneState::Closing).await.unwrap();
+    recorder.process_ended("p", Some(3), false).await;
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Closing);
+    recorder.settle(ticket, true).await;
+    let record = daemon.on_disk("p").unwrap();
+    assert_eq!((record.state, record.exit_code), (PaneState::Exited, Some(3)));
+}
+
+#[tokio::test]
+async fn an_exit_during_a_close_that_succeeds_ends_closed() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    let recorder = &daemon.service.pane_records;
+    let ticket = recorder.begin("p", PaneState::Closing).await.unwrap();
+    recorder.process_ended("p", Some(3), false).await;
+    recorder.settle(ticket, false).await;
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Closed);
+}
+
+#[tokio::test]
+async fn a_begin_whose_write_fails_leaves_no_transition_behind() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    let recorder = &daemon.service.pane_records;
+    daemon.block_writes();
+    assert!(recorder.begin("p", PaneState::Closing).await.is_err());
+    daemon.unblock_writes();
+
+    let ticket = recorder.begin("p", PaneState::Closing).await.unwrap();
+    recorder.process_ended("p", Some(3), false).await;
+    recorder.settle(ticket, true).await;
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Exited);
+
+    // A registration left over would hand that exit to the next transition of this id.
+    daemon.seed(pane("p")).await;
+    let ticket = recorder.begin("p", PaneState::Closing).await.unwrap();
+    recorder.settle(ticket, true).await;
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Running);
+}
+
+#[tokio::test]
+async fn overlapping_closes_end_closed_when_one_of_them_succeeds() {
+    let daemon = Daemon::new();
+    let recorder = &daemon.service.pane_records;
+    for (id, first_fails) in [("failed-first", true), ("succeeded-first", false)] {
+        daemon.seed(pane(id)).await;
+        let first = recorder.begin(id, PaneState::Closing).await.unwrap();
+        let second = recorder.begin(id, PaneState::Closing).await.unwrap();
+        if first_fails {
+            recorder.settle(first, true).await;
+            recorder.settle(second, false).await;
+        } else {
+            recorder.settle(second, false).await;
+            recorder.settle(first, true).await;
+        }
+        assert_eq!(daemon.on_disk(id).unwrap().state, PaneState::Closed, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn an_exit_during_a_hibernation_that_succeeds_stays_hibernated() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    let recorder = &daemon.service.pane_records;
+    let ticket = recorder.begin("p", PaneState::Hibernated).await.unwrap();
+    recorder.process_ended("p", Some(3), false).await;
+    // A successful hibernation never settles its ticket.
+    drop(ticket);
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Hibernated);
+}
+
+#[tokio::test]
 async fn close_on_failed_interrupted_and_restoring_panes_records_closed() {
     let daemon = Daemon::new();
     let cases = [
@@ -378,19 +454,22 @@ mod spawned {
     async fn a_relinquished_pty_records_nothing() {
         let daemon = daemon_running("exec sleep 60");
         let id = spawn(&daemon).await;
+        let manager = daemon.service.terminal_service.pty_manager();
+        let pid = manager.get_session(&id).unwrap().pid().unwrap();
+        // As in a handover: the export pauses the reader, which the relinquish then releases.
+        let export = manager.export_session_off_runtime(&id).await.unwrap();
         let mut changed = daemon.service.pane_records.subscribe();
-        daemon
-            .service
-            .terminal_service
-            .pty_manager()
-            .relinquish_transferred_session(&id)
-            .await
-            .unwrap();
+        manager.relinquish_transferred_session(&id).await.unwrap();
         tokio::time::timeout(BOUND, changed.changed())
             .await
             .expect("the lifecycle watcher ran")
             .unwrap();
         assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Running);
+        // SAFETY: signals only the child this test spawned.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        drop(export);
     }
 
     #[tokio::test]
@@ -451,8 +530,6 @@ mod spawned {
             )
             .await
             .unwrap();
-        // Calls: entry, journal intent, before the close, the PTY manager's entry, then the one
-        // right before the kill, reached only because the child ignores the gentle signals.
         let (history, mut output) = service
             .terminal_service
             .output_hub()
@@ -466,6 +543,8 @@ mod spawned {
         })
         .await
         .expect("the trap is installed");
+        // Calls: entry, journal intent, before the close, the PTY manager's entry, then the one
+        // right before the kill, reached only because the child ignores the gentle signals.
         let calls = AtomicUsize::new(0);
         let closed = service
             .close_machine(ferryx_daemon::daemon::session_service::MachineClose {

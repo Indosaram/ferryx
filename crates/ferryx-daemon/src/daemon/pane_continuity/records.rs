@@ -261,11 +261,34 @@ fn prune(records: &mut BTreeMap<String, PaneRecord>, now: u64) {
 }
 
 /// A `closing` or `hibernated` transition that is not settled yet.
-#[derive(Debug)]
 #[must_use = "settle the ticket once the process is known to be gone or alive"]
 pub struct PaneTicket {
+    recorder: Arc<PaneRecorder>,
+    session_id: String,
     target: PaneState,
     previous: Vec<(String, PaneState)>,
+}
+
+impl Drop for PaneTicket {
+    fn drop(&mut self) {
+        let mut transitions = self.recorder.transitions.lock();
+        for (id, _) in &self.previous {
+            if let Some(transition) = transitions.get_mut(id) {
+                transition.tickets -= 1;
+                if transition.tickets == 0 {
+                    transitions.remove(id);
+                }
+            }
+        }
+    }
+}
+
+/// A pane with a `closing` or `hibernated` transition in flight.
+#[derive(Default)]
+struct Transition {
+    tickets: usize,
+    /// Code and time of a process end seen meanwhile.
+    exit: Option<(Option<i32>, u64)>,
 }
 
 #[derive(Default)]
@@ -282,6 +305,8 @@ pub struct PaneRecorder {
     unsaved: Mutex<BTreeMap<String, PaneRecord>>,
     stopping: AtomicBool,
     retry: Mutex<Retry>,
+    /// Lives as long as the tickets. Changed only under the store's writer or on ticket drop.
+    transitions: Mutex<BTreeMap<String, Transition>>,
     changed: watch::Sender<u64>,
 }
 
@@ -292,6 +317,7 @@ impl PaneRecorder {
             unsaved: Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
             retry: Mutex::new(Retry::default()),
+            transitions: Mutex::new(BTreeMap::new()),
             changed: watch::channel(0).0,
         }
     }
@@ -504,12 +530,16 @@ impl PaneRecorder {
                 if recorder.stopping.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(record) = file.records.get_mut(&id) {
-                    if record.state == PaneState::Running {
-                        record.state = PaneState::Exited;
-                        record.exit_code = code;
-                        record.updated_at_ms = now;
-                    }
+                let Some(record) = file.records.get_mut(&id) else {
+                    return;
+                };
+                if record.state == PaneState::Running {
+                    record.state = PaneState::Exited;
+                    record.exit_code = code;
+                    record.updated_at_ms = now;
+                } else if let Some(transition) = recorder.transitions.lock().get_mut(&id) {
+                    // A transition that fails has to end `exited`, not `running`.
+                    transition.exit = Some((code, now));
                 }
             })
             .await;
@@ -525,13 +555,21 @@ impl PaneRecorder {
         target: PaneState,
     ) -> Result<PaneTicket, PaneStoreError> {
         let id = session_id.to_string();
-        let previous = match self
-            .apply(move |file| set_state(&mut file.records, &id, target))
+        let recorder = Arc::clone(self);
+        // The ticket is built under the writer, with the registration: whatever discards it (a
+        // failed write, a caller that went away) also unregisters.
+        match self
+            .apply(move |file| recorder.enter(&mut file.records, &id, target))
             .await
         {
-            Ok(previous) => previous,
+            Ok(ticket) => Ok(ticket),
             // The successor owns the records now.
-            Err(PaneStoreError::HandedOver) => Vec::new(),
+            Err(PaneStoreError::HandedOver) => Ok(PaneTicket {
+                recorder: Arc::clone(self),
+                session_id: session_id.to_string(),
+                target,
+                previous: Vec::new(),
+            }),
             Err(error) => {
                 let committed = self.store.records();
                 if chain_of(&self.view(), session_id)
@@ -542,29 +580,72 @@ impl PaneRecorder {
                 }
                 // Nothing on disk could bring this pane back.
                 let mut unsaved = self.unsaved.lock();
-                set_state(&mut unsaved, session_id, target)
+                Ok(Arc::clone(self).enter(&mut unsaved, session_id, target))
             }
-        };
-        Ok(PaneTicket { target, previous })
+        }
     }
 
-    /// Finishes a transition: a pane whose process survived gets its old state back, otherwise
-    /// `closing` becomes `closed`.
+    /// [`set_state`], registering the moved panes so that their process end is remembered.
+    fn enter(
+        self: Arc<Self>,
+        records: &mut BTreeMap<String, PaneRecord>,
+        id: &str,
+        target: PaneState,
+    ) -> PaneTicket {
+        let previous = set_state(records, id, target);
+        {
+            let mut transitions = self.transitions.lock();
+            for (key, _) in &previous {
+                transitions.entry(key.clone()).or_default().tickets += 1;
+            }
+        }
+        PaneTicket {
+            recorder: self,
+            session_id: id.to_string(),
+            target,
+            previous,
+        }
+    }
+
+    /// Finishes a transition. `alive` means it failed: the pane gets its old state back, or
+    /// `exited` when its process ended meanwhile. A close that succeeded closes the pane whatever
+    /// another close of it did.
     pub async fn settle(self: &Arc<Self>, ticket: PaneTicket, alive: bool) {
-        let PaneTicket { target, previous } = ticket;
-        if previous.is_empty() || (!alive && target != PaneState::Closing) {
+        let target = ticket.target;
+        let previous = ticket.previous.clone();
+        let closed = !alive && target == PaneState::Closing;
+        if !closed && (!alive || previous.is_empty()) {
             return;
         }
+        let recorder = Arc::clone(self);
+        let session_id = ticket.session_id.clone();
         self.record(move |file| {
+            if closed {
+                set_state(&mut file.records, &session_id, PaneState::Closed);
+                return;
+            }
+            let transitions = recorder.transitions.lock();
             for (id, state) in &previous {
-                if let Some(record) = file.records.get_mut(id) {
-                    if record.state == target {
-                        record.state = if alive { *state } else { PaneState::Closed };
+                let Some(record) = file.records.get_mut(id) else {
+                    continue;
+                };
+                if record.state != target {
+                    continue;
+                }
+                let exit = transitions.get(id).and_then(|transition| transition.exit);
+                match exit {
+                    Some((code, ended_at)) if *state == PaneState::Running => {
+                        record.state = PaneState::Exited;
+                        record.exit_code = code;
+                        record.updated_at_ms = ended_at;
                     }
+                    _ => record.state = *state,
                 }
             }
         })
         .await;
+        // Held until here: the write above reads what the ticket keeps registered.
+        drop(ticket);
     }
 
     /// Runs `close` between `closing` and its outcome on a task of its own, so a caller that goes
@@ -895,15 +976,17 @@ impl DaemonSessionService {
                 // The sender is only ever dropped.
                 let _ = ended.changed().await;
                 let relinquished = pty.as_ref().is_some_and(|pty| pty.is_relinquished());
-                let code = exit_slot.and_then(|slot| {
-                    let code = *slot.read();
-                    code
-                }).or_else(|| {
-                    pty.and_then(|pty| match pty.state() {
-                        crate::terminal::PtySessionState::Exited { code } => code,
-                        _ => None,
+                let code = exit_slot
+                    .and_then(|slot| {
+                        let code = *slot.read();
+                        code
                     })
-                });
+                    .or_else(|| {
+                        pty.and_then(|pty| match pty.state() {
+                            crate::terminal::PtySessionState::Exited { code } => code,
+                            _ => None,
+                        })
+                    });
                 records.process_ended(&session_id, code, relinquished).await;
             });
         }

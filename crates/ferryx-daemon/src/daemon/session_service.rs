@@ -3997,9 +3997,9 @@ impl DaemonSessionService {
             Ok::<(), String>(())
         }
         .await;
-        self.pane_records
-            .settle(ticket, self.session_is_live(id))
-            .await;
+        // A failed close whose process has ended must still end `exited`, not `closed`.
+        let alive = outcome.is_err() || self.session_is_live(id);
+        self.pane_records.settle(ticket, alive).await;
         outcome
     }
 
@@ -6365,15 +6365,17 @@ impl DaemonSessionService {
                             tracing::warn!(%error, "Machine metadata subscription failed")
                         }
                     }
-                    let exit_code = exit_slot.and_then(|slot| {
-                    let code = *slot.read();
-                    code
-                }).or_else(|| {
-                        exited_pty.as_ref().and_then(|p| match p.state() {
-                            PtySessionState::Exited { code } => code,
-                            _ => None,
+                    let exit_code = exit_slot
+                        .and_then(|slot| {
+                            let code = *slot.read();
+                            code
                         })
-                    });
+                        .or_else(|| {
+                            exited_pty.as_ref().and_then(|p| match p.state() {
+                                PtySessionState::Exited { code } => code,
+                                _ => None,
+                            })
+                        });
                     let had_durable_exit = durable_exit.is_some();
                     let gui_exit_workspaces = Arc::clone(&lifecycle_workspaces);
                     if let Some(mut record) = durable_exit.filter(|_| !handed_over) {
@@ -6724,9 +6726,8 @@ impl DaemonSessionService {
                 crate::terminal::PtyError::Other(format!("PANE_HIBERNATE_NOT_SAVED: {error}"))
             })?;
         if let Err(error) = self.terminal_service.hibernate_session(session_id).await {
-            self.pane_records
-                .settle(ticket, self.session_is_live(session_id))
-                .await;
+            // The record decides between its old state and an exit seen meanwhile.
+            self.pane_records.settle(ticket, true).await;
             return Err(error);
         }
         self.release_session_ownership(session_id);
