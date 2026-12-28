@@ -2310,7 +2310,10 @@ mod git_backing_and_delete_tests {
         fs::rename(&away, parent).unwrap();
         fs::remove_dir_all(&path).unwrap();
         assert_eq!(manager.list_worktrees().unwrap().len(), 1);
-        assert!(manager.find_worktree_by_slug("ws", "held").unwrap().is_none());
+        assert!(manager
+            .find_worktree_by_slug("ws", "held")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

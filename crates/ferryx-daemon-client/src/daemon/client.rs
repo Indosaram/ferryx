@@ -7020,9 +7020,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
-    pub async fn list_session_summaries(
-        &self,
-    ) -> Result<Option<SessionSummaries>, IpcError> {
+    pub async fn list_session_summaries(&self) -> Result<Option<SessionSummaries>, IpcError> {
         let mut slot = self.connection.lock().await;
         let cached = slot.take();
         let from_cache = cached.is_some();
