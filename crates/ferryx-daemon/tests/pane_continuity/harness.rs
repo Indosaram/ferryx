@@ -1,0 +1,523 @@
+//! Daemon child processes, stub agents and the pairing relay the scenarios share.
+
+use ferryx_daemon::daemon::client::DaemonClient;
+use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse};
+use ferryx_daemon_client::paired_host::client::OperationRequest;
+use ferryx_paired_host_runtime::service::{RedeemGrantRequest, Secret};
+use ferryx_paired_host_runtime::test_e2e_relay::MockE2eRelay;
+use serde_json::{json, Value};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+pub const CHILD_ENV: &str = "PCH_CHILD";
+pub const HANDOVER_ENV: &str = "PCH_HANDOVER_FROM";
+pub const READY_PREFIX: &str = "PCH_READY ";
+pub const STUB_ADDR_ENV: &str = "PCH_STUB_ADDR";
+pub const STUB_ROLE_ENV: &str = "PCH_STUB_ROLE";
+pub const STUB_ARGS_ENV: &str = "PCH_STUB_ARGS";
+pub const STUB_IGNORE_HUP_ENV: &str = "PCH_STUB_IGNORE_HUP";
+pub const WAIT: Duration = Duration::from_secs(45);
+/// How fast a change must reach the other machine (IS-2).
+pub const PROPAGATION: Duration = Duration::from_secs(2);
+pub const WORKSPACE: &str = "continuity";
+const MACHINE: &str = "owner-machine";
+
+#[derive(Debug, Clone)]
+pub struct Stub {
+    pub pid: u64,
+    pub role: String,
+    pub args: String,
+    pub cwd: String,
+    pub alive: bool,
+}
+
+/// Every stub process that ever connected. Readers wait on `changed`.
+pub struct Stubs {
+    address: String,
+    list: Arc<Mutex<Vec<(Stub, TcpStream)>>>,
+    changed: watch::Receiver<u64>,
+}
+
+impl Stubs {
+    fn listen() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let list: Arc<Mutex<Vec<(Stub, TcpStream)>>> = Arc::default();
+        let (bump, changed) = watch::channel(0u64);
+        let bump = Arc::new(bump);
+        let accepted = Arc::clone(&list);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                let hello: Value = serde_json::from_str(&line).unwrap();
+                let text = |key: &str| hello[key].as_str().unwrap_or_default().to_string();
+                let stub = Stub {
+                    pid: hello["pid"].as_u64().unwrap(),
+                    role: text("role"),
+                    args: text("args"),
+                    cwd: text("cwd"),
+                    alive: true,
+                };
+                let index = {
+                    let mut list = accepted.lock().unwrap();
+                    list.push((stub, stream));
+                    list.len() - 1
+                };
+                bump.send_modify(|value| *value += 1);
+                let list = Arc::clone(&accepted);
+                let bump = Arc::clone(&bump);
+                std::thread::spawn(move || {
+                    let mut rest = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut reader, &mut rest);
+                    list.lock().unwrap()[index].0.alive = false;
+                    bump.send_modify(|value| *value += 1);
+                });
+            }
+        });
+        Self {
+            address,
+            list,
+            changed,
+        }
+    }
+
+    pub fn all(&self) -> Vec<Stub> {
+        let list = self.list.lock().unwrap();
+        list.iter().map(|(stub, _)| stub.clone()).collect()
+    }
+
+    /// Live processes running conversation `conversation`.
+    pub fn live(&self, conversation: &str) -> Vec<Stub> {
+        let mut all = self.all();
+        all.retain(|stub| stub.alive && stub.args.contains(conversation));
+        all
+    }
+
+    pub fn starts(&self, conversation: &str) -> usize {
+        let all = self.all();
+        all.iter()
+            .filter(|stub| stub.args.contains(conversation))
+            .count()
+    }
+
+    pub async fn until(&self, what: &str, done: impl Fn(&[Stub]) -> bool) {
+        let mut changed = self.changed.clone();
+        tokio::time::timeout(WAIT, async {
+            while !done(&self.all()) {
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}: {:?}", self.all()));
+    }
+
+    pub fn tell(&self, pid: u64, line: &str) {
+        let mut list = self.list.lock().unwrap();
+        let (_, stream) = list
+            .iter_mut()
+            .find(|(stub, _)| stub.pid == pid && stub.alive)
+            .unwrap_or_else(|| panic!("no live stub {pid}"));
+        writeln!(stream, "{line}").unwrap();
+    }
+}
+
+impl Drop for Stubs {
+    /// Also reaches a stub that outlived its killed daemon.
+    fn drop(&mut self) {
+        for (stub, stream) in self.list.lock().unwrap().iter_mut() {
+            if stub.alive {
+                let _ = writeln!(stream, "exit 0");
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+struct Process {
+    child: Child,
+    ready: Value,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One machine: its directories and at most one serving daemon (two during a handover).
+pub struct Machine {
+    pub root: PathBuf,
+    stubs_address: String,
+    ignore_hup: bool,
+    boot_ms: u64,
+    process: Option<Process>,
+}
+
+impl Machine {
+    fn new(root: PathBuf, stubs_address: &str) -> Self {
+        for dir in ["data", "runtime", "sessions", "home", "tmp", "bin", "project"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        write_stubs(&root.join("bin"), &exe, stubs_address);
+        Self {
+            root,
+            stubs_address: stubs_address.to_string(),
+            ignore_hup: false,
+            boot_ms: 1_700_000_000_000,
+            process: None,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let root = &self.root;
+        let bin = root.join("bin");
+        let mut paths = vec![bin.clone()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .env_clear()
+            .args(["--exact", "daemon_child", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env(STUB_ADDR_ENV, &self.stubs_address)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("FERRYX_TEST_HOME", root.join("home"))
+            .env("FERRYX_DATA_DIR", root.join("data"))
+            .env("FERRYX_RUNTIME_DIR", root.join("runtime"))
+            .env("FERRYX_SESSION_DIR", root.join("sessions"))
+            .env("FERRYX_AGENT_STATE_SOCKET", root.join("runtime/agent.sock"))
+            .env("XDG_CONFIG_HOME", root.join("home/.config"))
+            .env("XDG_CACHE_HOME", root.join("home/.cache"))
+            .env("XDG_DATA_HOME", root.join("home/.local/share"))
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("TMP", root.join("tmp"))
+            .env("TEMP", root.join("tmp"))
+            .env("FERRYX_QA_RUN_ID", "pane-continuity")
+            .env("FERRYX_QA_HOST_BOOT_TIME_MS", self.boot_ms.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        for key in [
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "LD_LIBRARY_PATH",
+            "SystemRoot",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        #[cfg(unix)]
+        command.env("SHELL", bin.join("stub-shell"));
+        #[cfg(windows)]
+        command.env("COMSPEC", bin.join("stub-shell.cmd"));
+        if self.ignore_hup {
+            command.env(STUB_IGNORE_HUP_ENV, "1");
+        }
+        command
+    }
+
+    async fn launch(mut command: Command) -> Process {
+        let mut child = command.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        // Owned by `Process` from here on, so a failed readiness wait still reaps it.
+        let mut process = Process {
+            child,
+            ready: Value::Null,
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut sender = Some(sender);
+            // Keep draining so the child never blocks on a full pipe.
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(json) = line.strip_prefix(READY_PREFIX) {
+                    if let Some(sender) = sender.take() {
+                        let _ = sender.send(serde_json::from_str::<Value>(json).unwrap());
+                    }
+                }
+            }
+        });
+        process.ready = tokio::time::timeout(WAIT, receiver)
+            .await
+            .expect("daemon readiness timed out")
+            .expect("daemon exited before readiness");
+        process
+    }
+
+    pub async fn start(&mut self) {
+        assert!(self.process.is_none(), "daemon already running");
+        self.process = Some(Self::launch(self.command()).await);
+    }
+
+    /// SIGKILL on Unix, TerminateProcess on Windows.
+    pub fn kill(&mut self) {
+        drop(self.process.take().expect("a running daemon"));
+    }
+
+    pub fn reboot_clock(&mut self) {
+        self.boot_ms += 60_000_000;
+    }
+
+    pub fn ignore_hangup(&mut self) {
+        self.ignore_hup = true;
+    }
+
+    #[cfg(unix)]
+    pub fn terminate(&mut self) {
+        let mut process = self.process.take().expect("a running daemon");
+        // SAFETY: signals the child this harness spawned and has not reaped.
+        unsafe { libc::kill(process.child.id() as i32, libc::SIGTERM) };
+        process.child.wait().unwrap();
+    }
+
+    /// Starts a successor that takes the running daemon's sessions over.
+    #[cfg(unix)]
+    pub async fn handover(&mut self) {
+        let mut command = self.command();
+        command.env(HANDOVER_ENV, self.socket());
+        let mut predecessor = self.process.take().expect("a running daemon");
+        self.process = Some(Self::launch(command).await);
+        tokio::time::timeout(WAIT, async {
+            tokio::task::spawn_blocking(move || predecessor.child.wait().map(|_| predecessor))
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await
+        .expect("predecessor did not exit");
+    }
+
+    fn ready(&self) -> &Value {
+        &self.process.as_ref().expect("a running daemon").ready
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        PathBuf::from(self.ready()["socket"].as_str().unwrap())
+    }
+
+    pub fn client(&self) -> DaemonClient {
+        DaemonClient::new_with_socket(self.socket())
+    }
+
+    pub fn project(&self) -> PathBuf {
+        self.root.join("project")
+    }
+
+    pub async fn request(&self, request: Value) -> DaemonResponse {
+        let request: DaemonRequest = serde_json::from_value(request).expect("daemon request");
+        self.client()
+            .send_request(request)
+            .await
+            .expect("daemon answer")
+    }
+}
+
+fn write_stubs(bin: &Path, exe: &Path, address: &str) {
+    let exe = exe.display();
+    for (name, role) in [("claude", "agent"), ("stub-shell", "shell")] {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // The daemon also asks the login shell for PATH with `-c`; answer that for real.
+            let script = format!(
+                "#!/bin/sh\ncase \" $* \" in *\" -c \"*|*\" -lc \"*|*\" -ilc \"*) exec /bin/sh \"$@\";; esac\n{STUB_ADDR_ENV}='{address}' {STUB_ROLE_ENV}={role} {STUB_ARGS_ENV}=\"$*\" exec '{exe}' --exact stub_process --nocapture\n"
+            );
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(
+            bin.join(format!("{name}.cmd")),
+            format!(
+                "@set {STUB_ADDR_ENV}={address}\r\n@set {STUB_ROLE_ENV}={role}\r\n@set {STUB_ARGS_ENV}=%*\r\n@\"{exe}\" --exact stub_process --nocapture\r\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// Where the relay forwards to: the owner gateway of the moment, or nowhere while cut.
+#[derive(Default)]
+pub struct Route {
+    port: Mutex<u16>,
+    token: Mutex<String>,
+    pub cut: AtomicBool,
+}
+
+fn relay_router(route: Arc<Route>) -> axum::Router {
+    axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let route = Arc::clone(&route);
+        async move {
+            use axum::http::StatusCode;
+            use axum::response::IntoResponse as _;
+            if route.cut.load(Ordering::SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let (parts, body) = request.into_parts();
+            if parts.uri.path() == "/api/v1/pair/exchange" {
+                let token = route.token.lock().unwrap().clone();
+                return axum::Json(json!({"token": token, "machineId": MACHINE, "device": {
+                    "id": "viewer", "name": "viewer", "permission": "control",
+                    "accessScope": "machine", "createdAt": 1, "lastSeenAt": 1}}))
+                .into_response();
+            }
+            let port = *route.port.lock().unwrap();
+            let url = format!(
+                "http://127.0.0.1:{port}{}",
+                parts
+                    .uri
+                    .path_and_query()
+                    .map_or("/", |value| value.as_str())
+            );
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let mut forward = reqwest::Client::new()
+                .request(parts.method.as_str().parse().unwrap(), url)
+                .body(body.to_vec());
+            for (name, value) in &parts.headers {
+                if name != "host" && name != "content-length" {
+                    forward = forward.header(name.as_str(), value.as_bytes());
+                }
+            }
+            let Ok(answer) = forward.send().await else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let status = StatusCode::from_u16(answer.status().as_u16()).unwrap();
+            let kind = answer
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let bytes = answer.bytes().await.unwrap_or_default();
+            let mut response = (status, bytes.to_vec()).into_response();
+            if let Some(kind) = kind {
+                response
+                    .headers_mut()
+                    .insert("content-type", kind.parse().unwrap());
+            }
+            response
+        }
+    })
+}
+
+/// The owner machine, a second machine paired to it through the relay, and the stubs.
+pub struct Pair {
+    // Field order is drop order: daemons first, then the stubs that may outlive them.
+    pub owner: Machine,
+    pub viewer: Machine,
+    pub stubs: Stubs,
+    pub route: Arc<Route>,
+    _relay: MockE2eRelay,
+    host_id: String,
+    generation: Value,
+    _root: tempfile::TempDir,
+}
+
+impl Pair {
+    pub async fn start() -> Self {
+        // Short, so the daemon socket fits in a Unix socket address.
+        let root = tempfile::Builder::new().prefix("pc").tempdir().unwrap();
+        let stubs = Stubs::listen();
+        let mut owner = Machine::new(root.path().join("a"), &stubs.address);
+        let mut viewer = Machine::new(root.path().join("b"), &stubs.address);
+        owner.start().await;
+        viewer.start().await;
+        let route = Arc::new(Route::default());
+        *route.token.lock().unwrap() = owner.ready()["token"].as_str().unwrap().to_string();
+        *route.port.lock().unwrap() = owner.ready()["port"].as_u64().unwrap() as u16;
+        let relay =
+            MockE2eRelay::spawn_enrolled(MACHINE, "1", relay_router(Arc::clone(&route))).await;
+        let response = owner
+            .request(json!({"type": "registerWorkspace", "workspaceId": WORKSPACE,
+                "repoRoot": owner.project()}))
+            .await;
+        assert!(
+            matches!(response, DaemonResponse::RegisterWorkspaceOk),
+            "{response:?}"
+        );
+        let host = viewer
+            .client()
+            .paired_host_redeem_grant(RedeemGrantRequest {
+                relay_origin: relay.origin.clone(),
+                machine_id: MACHINE.into(),
+                display_label: "owner".into(),
+                pairing_token: Secret("grant".into()),
+                machine_attach_public_key: relay.attach_public_key.clone(),
+                enrollment_epoch: "1".into(),
+                account_session_token: Secret("session".into()),
+            })
+            .await
+            .expect("pairing");
+        Self {
+            owner,
+            viewer,
+            stubs,
+            route,
+            _relay: relay,
+            host_id: host.host_id.clone(),
+            generation: serde_json::to_value(host.generation).unwrap(),
+            _root: root,
+        }
+    }
+
+    fn publish_route(&self) {
+        *self.route.port.lock().unwrap() = self.owner.ready()["port"].as_u64().unwrap() as u16;
+    }
+
+    /// Starts the owner again and points the relay at its new gateway.
+    pub async fn restart_owner(&mut self) {
+        self.owner.start().await;
+        self.publish_route();
+    }
+
+    #[cfg(unix)]
+    pub async fn handover_owner(&mut self) {
+        self.owner.handover().await;
+        self.publish_route();
+    }
+
+    /// One paired operation from the second machine, as the UI sends it.
+    pub async fn operation(&self, operation: Value) -> Result<Value, String> {
+        let request: OperationRequest = serde_json::from_value(json!({
+            "hostId": self.host_id, "generation": self.generation, "operation": operation,
+        }))
+        .expect("operation request JSON");
+        self.viewer
+            .client()
+            .paired_host_operation(request)
+            .await
+            .map(|response| serde_json::to_value(response).unwrap())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    /// A request on the owner's gateway, as a client connecting for the first time.
+    pub async fn gateway(&self, path: &str) -> (u16, Value) {
+        let port = *self.route.port.lock().unwrap();
+        let token = self.owner.ready()["token"].as_str().unwrap().to_string();
+        let answer = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}{path}"))
+            .bearer_auth(token)
+            .timeout(WAIT)
+            .send()
+            .await
+            .expect("gateway answer");
+        let status = answer.status().as_u16();
+        (status, answer.json().await.unwrap_or(Value::Null))
+    }
+}

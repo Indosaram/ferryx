@@ -206,6 +206,11 @@ path = "tests/hub_runtime_daemon/main.rs"
 required-features = ["test-support", "hub", "mail", "remote-desktop"]
 
 [[test]]
+name = "pane_continuity"
+path = "tests/pane_continuity/main.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "paired_and_agent_daemon"
 path = "tests/paired_and_agent_daemon/main.rs"
 required-features = ["test-support", "hub", "mail", "remote-desktop"]
