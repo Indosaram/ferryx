@@ -367,25 +367,37 @@ it("shows the restored pane of a held pick the desktop never focused", async () 
 });
 
 /** A direct phone after the computer rebooted: no desktop window has published a worktree or a tab. */
-async function openWithoutDesktop() {
+async function openWithoutDesktop(restoreRefused = true) {
   localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
   vi.stubGlobal("WebSocket", EventSocket);
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  // The gateway's session row (machine_protocol::Session).
   const row = (sessionId: string, extra: Record<string, unknown>) => ({
-    target: { machineId: "direct-host", sessionId, daemonEpoch: "7" }, workspaceId: "ws-direct", sessionId, ...extra,
+    target: { machineId: "direct-host", sessionId, daemonEpoch: "7" }, workspaceId: "ws-direct", worktree: null,
+    cwd: "/repo", cols: 80, rows: 24, startSequence: "0", endSequence: "0", ...extra,
   });
   const live = row("s-live", { running: true, continuity: { state: "restoring", owned: true } });
   let rows = [live, row("s-failed", { running: false, continuity: { state: "failed", owned: true } })];
   vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
-    if (path.endsWith("/restore")) return json({ error: { code: "PANE_NOT_RESTORABLE",
+    if (path.endsWith("/restore") && restoreRefused) return json({ error: { code: "PANE_NOT_RESTORABLE",
       details: { survivorPid: 4242, survivorCommand: "codex" } } }, 409);
     if (init?.method === "POST") return json({});
     if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", machineId: "direct-host",
       capabilities: ["paneContinuityV1"] });
-    if (path === "/api/v1/sessions") return json({ sessions: rows, completeness: "complete", revision: "1" });
-    if (path === "/api/v1/workspace/projects") return json({ projects: [
-      { workspaceId: "ws-direct", repoRoot: "/repo", worktrees: [{ path: "/repo", branch: "main", isMain: true }] },
+    if (path === "/api/v1/sessions") return json({
+      revision: "1", completeness: "complete", sessions: rows, unavailableWorkspaceIds: [],
+    });
+    // No desktop has published a sidebar, so the phone builds it from projects and worktrees.
+    if (path === "/api/v1/workspace/sidebar") return json({ model: null });
+    if (path === "/api/v1/workspace/projects") return json({
+      revision: "1", completeness: "complete", unavailableWorkspaceIds: [],
+      projects: [{ workspaceId: "ws-direct", repoRoot: "/repo", gitRoot: "/repo", gitCommonDir: null, gitRemote: null,
+        gitBranch: "main", gitHead: "111", availability: "ready", revision: "1" }],
+    });
+    if (path === "/api/v1/workspace/worktrees") return json({ revision: "1", worktrees: [
+      { workspaceId: "ws-direct", identity: null, path: "/repo", head: "111", branch: "main", bare: false,
+        detached: false, locked: null, prunable: null, managed: false, root: true },
     ] });
     if (path === "/api/v1/workspace/state") return json({
       activeContext: { sessionId: "s-live", terminalTabs: [{ id: "s-live", sessionId: "s-live", label: "Terminal" }] },
@@ -422,8 +434,10 @@ it("lists a failed pane with no desktop window and keeps a refused Retry in plai
   expect(refusal.textContent).not.toContain("PANE_NOT_RESTORABLE");
 });
 
-it("keeps the restored pane open with no desktop window", async () => {
-  const { row, live, report } = await openWithoutDesktop();
+it("retries a failed pane with no desktop window and keeps the restored pane open", async () => {
+  const { row, live, report } = await openWithoutDesktop(false);
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  await act(async () => { retry.click(); });
 
   await report([live, row("s-new", { running: true,
     continuity: { state: "restored", owned: true, recoveredFrom: "s-failed" } })]);
