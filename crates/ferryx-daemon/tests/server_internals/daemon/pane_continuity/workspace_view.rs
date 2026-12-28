@@ -5,7 +5,7 @@ use crate::remote::machine_protocol::{PaneMark, PaneMarkRead, PaneMarkState, Wor
 use ferryx_agent_control::events::ObservationDraft;
 use ferryx_agent_control::{AgentControlState, AgentStateSource, AgentTier};
 use ferryx_daemon::daemon::pane_continuity::store::{
-    PaneContinuity, PaneKind, PaneRecord, PaneState,
+    PaneContinuity, PaneContinuityStore, PaneKind, PaneRecord, PaneState,
 };
 use ferryx_daemon::daemon::pane_continuity::view::model_holds_order;
 use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse};
@@ -313,6 +313,33 @@ async fn workspace_view_mark_leaves_with_its_pane() {
     });
     recorder.close_absent("s1").await.expect("close recorded");
     view_where(&server, |view| view.marks.is_empty()).await;
+}
+
+/// A handover that fails reopens the writes and announces nothing else, so the follower has to
+/// save the refused mark by itself.
+#[tokio::test]
+async fn workspace_view_refused_mark_is_saved_once_writes_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let server = daemon_in(root.path());
+    publish_layout(&server, 0, vec![tab("leaf-1", "s1")]).await;
+    let service = server.session_service();
+    let before = service.workspace_views.view("ws").await;
+
+    // Paused time passes only when every task and blocking write is done, so this long-poll
+    // cannot end before the follower was refused.
+    tokio::time::pause();
+    service.pane_continuity.set_writes_closed(true);
+    finish_a_turn(&server, "s1");
+    let refused = service
+        .workspace_views
+        .wait_view("ws", before.revision, BOUND)
+        .await;
+    assert_eq!(refused, before);
+
+    service.pane_continuity.set_writes_closed(false);
+    let saved = view_where(&server, |view| mark(view, "leaf-1").is_some()).await;
+    let on_disk = PaneContinuityStore::load(root.path()).views();
+    assert_eq!(on_disk.views["ws"].marks, saved.marks);
 }
 
 #[tokio::test]

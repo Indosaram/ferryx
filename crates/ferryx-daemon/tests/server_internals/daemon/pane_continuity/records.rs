@@ -983,19 +983,19 @@ mod spawned {
         }
         assert_eq!(*passes.borrow(), (1, 1), "the panes did nothing");
         daemon.service.resize_session(&id, 100, 30).await.unwrap();
-        tokio::time::resume();
-
         daemon
             .committed(&id, |record| (record.cols, record.rows) == (100, 30))
             .await;
-        // Counted as a pass begins, so one that ran before the resize would show here.
+        // Counted as a pass begins, so one that ran before the resize would show here. Time is
+        // still paused, so the settling pass cannot have begun however slow the machine is.
         assert_eq!(passes.borrow().0, 2);
+        tokio::time::resume();
         let record = daemon.on_disk(&id).unwrap();
         assert_eq!((record.cols, record.rows), (100, 30));
         daemon.service.handle_close(&id).await.unwrap();
     }
 
-    // The next two wait less than the fallback pass takes, so the signal alone must record them.
+    // The next three wait less than the fallback pass takes, so the signal alone must record them.
     #[tokio::test]
     async fn a_directory_change_is_recorded_after_output() {
         let daemon = daemon_running("read _; cd /; printf moved; exec sleep 60");
@@ -1006,6 +1006,38 @@ mod spawned {
             .service
             .terminal_service
             .write_input(&id, b"go\n")
+            .unwrap();
+        daemon.committed(&id, |record| record.cwd == "/").await;
+        assert_eq!(daemon.on_disk(&id).unwrap().cwd, "/");
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    /// A phone's keys reach the pane through the router, not through a daemon request.
+    #[tokio::test]
+    async fn a_directory_change_after_silent_input_from_a_phone_is_recorded() {
+        use crate::remote::backend::RemoteSessionBackend as _;
+        let daemon = daemon_running("stty -echo; printf ready; read _; cd /; exec sleep 60");
+        let id = spawn(&daemon).await;
+        let (mut seen, mut output) = daemon
+            .service
+            .terminal_service
+            .output_hub()
+            .subscribe(&id)
+            .unwrap();
+        tokio::time::timeout(BOUND, async {
+            while !seen.windows(5).any(|window| window == b"ready") {
+                seen.extend_from_slice(&output.recv().await.unwrap().bytes);
+            }
+        })
+        .await
+        .expect("the shell stopped echoing");
+        start_sync(&daemon).await;
+        assert_ne!(daemon.on_disk(&id).unwrap().cwd, "/");
+        daemon
+            .service
+            .router()
+            .write_input(&id, b"go\n")
+            .await
             .unwrap();
         daemon.committed(&id, |record| record.cwd == "/").await;
         assert_eq!(daemon.on_disk(&id).unwrap().cwd, "/");

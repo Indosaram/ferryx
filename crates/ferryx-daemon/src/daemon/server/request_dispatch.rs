@@ -924,8 +924,6 @@ impl DaemonServer {
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) if self.serves_paired_here(&session_id) => {
                     // Raw input: marked before it is written, so no supervisor delivery claims its turn.
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match self.terminal_service.write_input_operation(&session_id, generation, data) {
                         Ok(op) => match op.await {
                             Ok(()) => if qa_hold_write_ack(&session_id, &mut reader).await { DaemonResponse::WriteOk } else { break },
@@ -943,8 +941,6 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::RemoteWrite { session_id, generation, data }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     match (!self.terminal_service.remote().contains(&session_id))
                         .then(|| self.session_service.router().find_legacy_peer_for_session(&session_id))
                         .flatten()
@@ -1409,8 +1405,6 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Write { session_id, data }) if self.serves_paired_here(&session_id) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     // The draft tracker reads the exact bytes once they went through.
                     let observed = data.clone();
                     let typed = crate::hub_runtime::panel_autonomy::typed_answer_of(&session_id, &data);
@@ -1442,8 +1436,6 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::Write { session_id, data }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     // The draft tracker reads the exact bytes once they went through.
                     let observed = data.clone();
                     // The owner's digit on a tracked prompt is learned once it went through.
@@ -1496,8 +1488,6 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::PasteWrite { session_id, paste_id, data, final_chunk }) => {
                     crate::remote::server::agent_control_service::note_raw_write(&self.remote_state.agent_events, &session_id);
-                    // Input may start or end a program: the foreground observer looks at this pane.
-                    self.terminal_service.output_hub().touch_activity(&session_id);
                     // The draft tracker reads the exact bytes once they went through.
                     let observed = data.clone();
                     let served_here = self.serves_paired_here(&session_id);
