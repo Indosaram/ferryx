@@ -1362,6 +1362,8 @@ export async function retryPairedSession(request: {
   backendSessionId: string;
   daemonEpoch: string;
   incarnation: string;
+  /** Displaces the device that controls the pane, on the one attach this retry starts. */
+  takeover?: boolean;
 }): Promise<PairedSessionRetryResult> {
   return invokeCommand<PairedSessionRetryResult>("cmd_retry_paired_session", request);
 }

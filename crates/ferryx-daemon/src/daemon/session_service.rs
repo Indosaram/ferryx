@@ -4941,10 +4941,10 @@ impl DaemonSessionService {
                         state: crate::terminal::remote::RemoteConnectionState::Expired,
                         generation: 0,
                         attempts: 0,
-                        failure: Some(crate::terminal::remote::RemoteFailure {
-                            kind: crate::terminal::remote::RemoteFailureKind::Expired,
-                            message: "Remote target exited before this daemon started".into(),
-                        }),
+                        failure: Some(crate::terminal::remote::RemoteFailure::new(
+                            crate::terminal::remote::RemoteFailureKind::Expired,
+                            "Remote target exited before this daemon started",
+                        )),
                         replay_gap: None,
                         pid: None,
                     },
@@ -5794,10 +5794,7 @@ impl DaemonSessionService {
                 ended_on_target: ended,
                 state: RemoteConnectionState::Expired,
                 // Not an `expired` failure: that would make the client resume the pane.
-                failure: Some(RemoteFailure {
-                    kind: RemoteFailureKind::Disconnected,
-                    message: refusal.to_owned(),
-                }),
+                failure: Some(RemoteFailure::new(RemoteFailureKind::Disconnected, refusal)),
                 ..waiting
             }),
             LostSession::Gone {
@@ -8091,6 +8088,8 @@ impl DaemonSessionService {
             generation: None,
             state: "blocked".into(),
             blocked_reason: Some(refusal.to_owned()),
+            holder: None,
+            takeover: false,
             exit_code: None,
         };
         self.restored_ssh_pane_status(session_id, Some(&outcome))

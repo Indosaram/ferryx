@@ -61,6 +61,7 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
     backend_session_id: String,
     daemon_epoch: String,
     incarnation: String,
+    takeover: Option<bool>,
 ) -> std::result::Result<PairedSessionRetryResult, crate::ipc::IpcError> {
     use crate::daemon::protocol::DaemonResponse;
 
@@ -69,6 +70,7 @@ pub async fn cmd_retry_paired_session<R: tauri::Runtime>(
             backend_session_id.clone(),
             daemon_epoch.clone(),
             incarnation.clone(),
+            takeover.unwrap_or(false),
         )
         .await?;
     let retry_res = match res {

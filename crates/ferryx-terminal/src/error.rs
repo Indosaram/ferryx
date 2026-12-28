@@ -144,12 +144,20 @@ pub enum RemoteFailureKind {
 pub struct RemoteFailure {
     pub kind: RemoteFailureKind,
     pub message: String,
+    /// Who controls the pane instead, when a paired host refused it with `CONTROL_CONFLICT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// The host lets this client take the pane over when the user asks for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover: bool,
 }
 impl RemoteFailure {
     pub fn new(kind: RemoteFailureKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
+            holder: None,
+            takeover: false,
         }
     }
 }

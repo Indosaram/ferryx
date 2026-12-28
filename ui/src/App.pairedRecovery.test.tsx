@@ -173,7 +173,7 @@ vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: () => null }));
 let triggerUnavailable: ((sessionId: string, backendSessionId: string, reason: string | null, bindingKey: string | null) => void) | null = null;
 let reconnectPairedSession: ((sessionId: string) => Promise<void> | void) | null = null;
 let reconnectSshSession: ((sessionId: string) => Promise<void> | void) | null = null;
-let requestRecoveryAdmission: ((frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void) | null = null;
+let requestRecoveryAdmission: ((frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void) | null = null;
 const admissionCancellations = new Set<() => void>();
 
 function nextFixtureEvent(name: string) {
@@ -210,7 +210,10 @@ async function renderRestoredApp() {
   }
 }
 
-async function requestPairedAdmission(onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) {
+async function requestPairedAdmission(
+  onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void,
+  takeover?: boolean,
+) {
   const entered = nextFixtureEvent("retry-entered");
   const original = native.retryPairedSession.getMockImplementation();
   native.retryPairedSession.mockImplementationOnce((...args: unknown[]) => {
@@ -221,7 +224,7 @@ async function requestPairedAdmission(onResult: (result: import("./state/workspa
   try {
     let cancel = () => {};
     await act(async () => {
-      cancel = requestRecoveryAdmission!("paired-session", onResult);
+      cancel = requestRecoveryAdmission!("paired-session", onResult, undefined, takeover);
       await entered.promise;
     });
     return cancel;
@@ -238,7 +241,7 @@ vi.mock("./components/TerminalSplitView", () => ({
     onReconnectSshSession,
   }: {
     onBackendSessionUnavailable?: (sessionId: string, backendSessionId: string, reason: string | null, bindingKey: string | null) => void;
-    onRefreshSessionIdentity?: (frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
+    onRefreshSessionIdentity?: (frontendSessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void;
     onReconnectPairedSession?: (sessionId: string) => Promise<void> | void;
     onReconnectSshSession?: (sessionId: string) => Promise<void> | void;
   }) => {
@@ -246,8 +249,8 @@ vi.mock("./components/TerminalSplitView", () => ({
       triggerUnavailable = onBackendSessionUnavailable ?? null;
       reconnectPairedSession = onReconnectPairedSession ?? null;
       reconnectSshSession = onReconnectSshSession ?? null;
-      requestRecoveryAdmission = onRefreshSessionIdentity ? (sessionId, onResult) => {
-        const cancel = onRefreshSessionIdentity(sessionId, onResult);
+      requestRecoveryAdmission = onRefreshSessionIdentity ? (sessionId, onResult, targetWorkspaceId, takeover) => {
+        const cancel = onRefreshSessionIdentity(sessionId, onResult, targetWorkspaceId, takeover);
         admissionCancellations.add(cancel);
         return () => { admissionCancellations.delete(cancel); cancel(); };
       } : null;
@@ -622,6 +625,38 @@ describe("App paired recovery boundary", () => {
       expect(native.spawnTerminal).not.toHaveBeenCalled();
       expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
     } finally { cancel(); }
+  });
+
+  it("asks for the takeover once, past the conflict it answers, and an ordinary retry never asks", async () => {
+    let release!: (result: import("./lib/types").PairedSessionRetryResult) => void;
+    const response = new Promise<import("./lib/types").PairedSessionRetryResult>(resolve => { release = resolve; });
+    native.retryPairedSession.mockReturnValue(response);
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    const cancel = await requestPairedAdmission(result => outcomes.push(result), true);
+    const identity = { backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired" };
+    expect(native.retryPairedSession.mock.calls).toEqual([[{ ...identity, takeover: true }]]);
+    const emit = native.terminalRemoteStatusHandler;
+    if (!emit) throw new Error("Retry started without a status subscription");
+    const descriptor = { ...identity, hostId: PAIRED_HOST_ID,
+      target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" } };
+    const conflict = { sessionId: "paired-proxy-123", descriptor, generation: 0, state: "disconnected" as const,
+      failure: { kind: "disconnected" as const, message: "CONTROL_CONFLICT", holder: "Studio", takeover: true }, replayGap: null };
+    try {
+      await act(async () => { emit(conflict); });
+      expect(outcomes).toEqual([{ kind: "pending" }]);
+      await act(async () => {
+        release({ admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false,
+          actorIdentity: { ...identity, generation: 8 } });
+        await response;
+        emit({ ...conflict, generation: 8, state: "connected", failure: null });
+      });
+      expect(outcomes.at(-1)?.kind).toBe("ready");
+      expect(native.retryPairedSession).toHaveBeenCalledTimes(1);
+    } finally { cancel(); }
+
+    const stop = await requestPairedAdmission(() => undefined);
+    expect(native.retryPairedSession.mock.calls.at(-1)).toEqual([identity]);
+    stop();
   });
 
   it.each(([

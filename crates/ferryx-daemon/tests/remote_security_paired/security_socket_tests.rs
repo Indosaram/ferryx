@@ -425,14 +425,14 @@ async fn ssh_machine_exit_status_does_not_infer_exit_from_connection_state() {
         {
             details.state = state;
             details.failure = match state {
-                RemoteConnectionState::Disconnected => Some(RemoteFailure {
-                    kind: RemoteFailureKind::Authentication,
-                    message: "Authentication refused while the remote process may remain alive".into(),
-                }),
-                RemoteConnectionState::Expired => Some(RemoteFailure {
-                    kind: RemoteFailureKind::Expired,
-                    message: "Helper no longer owns the target".into(),
-                }),
+                RemoteConnectionState::Disconnected => Some(RemoteFailure::new(
+                    RemoteFailureKind::Authentication,
+                    "Authentication refused while the remote process may remain alive",
+                )),
+                RemoteConnectionState::Expired => Some(RemoteFailure::new(
+                    RemoteFailureKind::Expired,
+                    "Helper no longer owns the target",
+                )),
                 _ => None,
             };
             terminal.remote().record_settled(id, details.clone());

@@ -788,11 +788,11 @@ impl DaemonServer {
                         let result = match operation.as_str() {
                             "write" => match generation {
                                 Some(generation) => remote.transport_qa_write(&session_id, generation, data).await,
-                                None => Err(crate::terminal::remote::RemoteFailure { kind: crate::terminal::remote::RemoteFailureKind::Protocol, message: "write requires generation".into() }),
+                                None => Err(crate::terminal::remote::RemoteFailure::new(crate::terminal::remote::RemoteFailureKind::Protocol, "write requires generation")),
                             },
                             "close" => remote.transport_qa_close(&session_id).await,
                             "recover" => remote.transport_qa_recover(&session_id),
-                            _ => Err(crate::terminal::remote::RemoteFailure { kind: crate::terminal::remote::RemoteFailureKind::Protocol, message: "unsupported QA owner mutation".into() }),
+                            _ => Err(crate::terminal::remote::RemoteFailure::new(crate::terminal::remote::RemoteFailureKind::Protocol, "unsupported QA owner mutation")),
                         };
                         match result {
                             Ok(()) => match remote.details(&session_id) {
@@ -2076,8 +2076,8 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
-                Ok(DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }) => {
-                    match Box::pin(self.retry_owned_paired_session(&backend_session_id, &daemon_epoch, &incarnation)).await {
+                Ok(DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation, takeover }) => {
+                    match Box::pin(self.retry_owned_paired_session(&backend_session_id, &daemon_epoch, &incarnation, takeover)).await {
                         Ok(result) => DaemonResponse::RetryPairedSessionResult {
                             admitted: result.admitted,
                             owner_unavailable: result.owner_unavailable,
@@ -2206,7 +2206,7 @@ impl DaemonServer {
                     if !active_transport_qa_profile() {
                         daemon_error("QA_ISOLATION_REQUIRED")
                     } else {
-                        match self.terminal_service.paired().retry_owned(&backend_session_id, &daemon_epoch, &incarnation).await {
+                        match self.terminal_service.paired().retry_owned(&backend_session_id, &daemon_epoch, &incarnation, false).await {
                             Ok(result) => DaemonResponse::QaPairedOwnerRetryOk { result },
                             Err(code) => daemon_error(code),
                         }

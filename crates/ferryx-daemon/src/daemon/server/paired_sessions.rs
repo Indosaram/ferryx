@@ -183,6 +183,7 @@ impl DaemonServer {
                     backend_session_id: session_id.to_owned(),
                     daemon_epoch: outcome.daemon_epoch,
                     incarnation: outcome.incarnation,
+                    takeover: false,
                 })
                 .await
             {
@@ -240,6 +241,7 @@ impl DaemonServer {
         session_id: &str,
         daemon_epoch: &str,
         incarnation: &str,
+        takeover: bool,
     ) -> Result<crate::terminal::paired_runtime::RetryOwnedResult, &'static str> {
         use crate::terminal::paired_runtime::RetryOwnedResult;
         let paired = self.terminal_service.paired();
@@ -259,7 +261,7 @@ impl DaemonServer {
             }
         }
         let result = paired
-            .retry_owned(session_id, daemon_epoch, incarnation)
+            .retry_owned(session_id, daemon_epoch, incarnation, takeover)
             .await?;
         if !result.admitted {
             return Ok(result);
@@ -282,8 +284,9 @@ impl DaemonServer {
         if !settled {
             return Ok(result);
         }
+        // Reads how the attach above ended; it must never start a second takeover.
         paired
-            .retry_owned(session_id, daemon_epoch, incarnation)
+            .retry_owned(session_id, daemon_epoch, incarnation, false)
             .await
     }
 

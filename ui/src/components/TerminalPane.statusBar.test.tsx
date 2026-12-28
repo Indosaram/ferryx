@@ -339,4 +339,56 @@ describe("TerminalPane docked status bar", () => {
     expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "docked");
     expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "36px", bottom: "0px" });
   });
+
+  function heldPane(failure: Partial<NonNullable<TerminalSession["remoteFailure"]>>, overrides: Partial<TerminalSession> = {}) {
+    return sshSession({
+      workspaceId: `daemon:${"a".repeat(64)}`,
+      backendSessionId: "daemon-session:pro-3",
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      remoteFailure: { kind: "disconnected", message: "CONTROL_CONFLICT", ...failure },
+      ...overrides,
+    });
+  }
+
+  it.each([
+    ["shell", {}], ["agent", { agentType: "claude" }],
+  ] as const)("names who holds a paired %s pane and takes it over with one press", (_kind, overrides) => {
+    const onRefresh = vi.fn((..._args: unknown[]) => () => undefined);
+    const view = render(
+      <TerminalPane session={heldPane({ holder: "Studio", takeover: true }, overrides)} active onRefreshSessionIdentity={onRefresh} onOpenNewShell={vi.fn()} />,
+    );
+    const bar = screen.getByTestId("terminal-pane-overlay");
+    expect(screen.getByRole("heading")).toHaveTextContent("Open on Studio");
+    expect(bar).not.toHaveTextContent(/connection|recovery|down /i);
+    expect(screen.getAllByRole("button")).toEqual([screen.getByRole("button", { name: "Use here" })]);
+    expect(screen.getByTestId("native-terminal")).toBeInTheDocument();
+
+    // Enter typed for the shell the moment it was taken must not take it back.
+    fireEvent.keyDown(screen.getByTestId("native-terminal"), { key: "Enter" });
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Use here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use here" }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledWith("pane", expect.any(Function), undefined, true);
+
+    view.rerender(<TerminalPane session={heldPane({ takeover: true }, overrides)} active onRefreshSessionIdentity={onRefresh} />);
+    expect(screen.getByRole("heading")).toHaveTextContent("Open on another device");
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the ordinary block for a machine that offers no takeover, and for an SSH target", () => {
+    const onRefresh = vi.fn((..._args: unknown[]) => () => undefined);
+    const view = render(<TerminalPane session={heldPane({})} active onRefreshSessionIdentity={onRefresh} />);
+    expect(screen.queryByRole("button", { name: "Use here" })).toBeNull();
+    expect(screen.getByRole("heading")).toHaveTextContent("Session recovery blocked");
+    fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" }));
+    expect(onRefresh.mock.calls).toEqual([["pane", expect.any(Function)]]);
+
+    view.rerender(
+      <TerminalPane session={heldPane({ takeover: true }, { workspaceId: "ssh:host-one:project" })} active onRefreshSessionIdentity={onRefresh} />,
+    );
+    expect(screen.queryByRole("button", { name: "Use here" })).toBeNull();
+  });
 });

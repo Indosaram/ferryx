@@ -1214,7 +1214,7 @@ async fn gatefix_create_only_peer_receives_zero_socket_requests() {
         after_sequence: None,
     };
     let result = MachineClient::new()
-        .attach_terminal(&service, &descriptor)
+        .attach_terminal(&service, &descriptor, false)
         .await;
     cleanup(root, task).await;
     assert_eq!(
@@ -1228,6 +1228,63 @@ async fn gatefix_create_only_peer_receives_zero_socket_requests() {
     };
     assert_eq!(error.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
     assert_eq!(serde_json::to_value(error).unwrap()["ambiguous"], false);
+}
+
+/// A host that refuses a pane another device controls names the holder and offers the takeover
+/// only to a client that asks for the typed refusal; the flag is on the one attach that wants it.
+#[tokio::test]
+async fn a_control_conflict_keeps_its_holder_and_only_a_takeover_attach_says_so() {
+    type Seen = Vec<(Option<String>, String)>;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen::new()));
+    let recorded = seen.clone();
+    let route = Router::new()
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"0","endSequence":"0"}})) }))
+        .route("/api/v1/terminal/s", get(move |headers: axum::http::HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery| { let recorded = recorded.clone(); async move {
+            let format = headers.get("x-ferryx-refusal-format").and_then(|value| value.to_str().ok()).map(str::to_owned);
+            recorded.lock().unwrap().push((format, query.unwrap_or_default()));
+            (axum::http::StatusCode::CONFLICT, Json(json!({"code":"CONTROL_CONFLICT","message":"fixture-secret","details":{"holder":"Studio\n","takeover":true,"token":"fixture-secret"}})))
+        }}));
+    let (root, service, host, task) = fixture_identity_capabilities(
+        route,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        vec!["terminalStreamV1"],
+    )
+    .await;
+    let descriptor = crate::terminal_transport::Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let mut refusals = Vec::new();
+    for takeover in [true, false] {
+        refusals.push(
+            MachineClient::new()
+                .attach_terminal(&service, &descriptor, takeover)
+                .await
+                .err(),
+        );
+    }
+    cleanup(root, task).await;
+    for refusal in refusals {
+        let refusal = refusal.expect("the host refuses both attaches");
+        assert_eq!(refusal.code, "CONTROL_CONFLICT");
+        let details = refusal.machine_error.unwrap().details;
+        assert_eq!(details.get("holder"), Some(&json!("Studio")));
+        assert_eq!(details.get("takeover"), Some(&json!(true)));
+        assert_eq!(details.get("token"), None);
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one dial per attach");
+    assert!(seen
+        .iter()
+        .all(|(format, _)| format.as_deref() == Some("json")));
+    assert!(seen[0].1.contains("takeover=1"), "{}", seen[0].1);
+    assert!(!seen[1].1.contains("takeover"), "{}", seen[1].1);
 }
 
 /// A create that names a shell needs a host that reads `shell`; an older host is refused before
@@ -1615,7 +1672,7 @@ async fn gatefix_p06_relay_allocation_failure_surfaces_typed_error_without_ws_re
         };
 
         let result = MachineClient::new()
-            .attach_terminal(&service, &descriptor)
+            .attach_terminal(&service, &descriptor, false)
             .await;
         cleanup(root, relay).await;
 
@@ -3151,7 +3208,7 @@ async fn sockets_without_an_attach_key_open_no_socket() {
         after_sequence: None,
     };
     let terminal = MachineClient::new()
-        .attach_terminal(&service, &descriptor)
+        .attach_terminal(&service, &descriptor, false)
         .await;
     assert_eq!(
         terminal.err().map(|error| error.code),

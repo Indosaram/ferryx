@@ -438,7 +438,9 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
         if (
           current.recoveryState?.phase === "blocked" &&
           current.recoveryState.reason === failureMessage &&
-          current.remoteConnectionState === "disconnected"
+          current.remoteConnectionState === "disconnected" &&
+          (current.remoteFailure?.holder ?? null) === (status.failure?.holder ?? null) &&
+          (current.remoteFailure?.takeover ?? false) === (status.failure?.takeover ?? false)
         ) {
           return null;
         }
