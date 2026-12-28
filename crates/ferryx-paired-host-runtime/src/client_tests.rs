@@ -2634,6 +2634,48 @@ fn view_operations_route_to_the_workspace_view_capability() {
     assert_eq!(body["worktreeOrder"], json!(["main"]));
 }
 
+/// The fixture is the exact `operation` object the UI test asserts it passes to
+/// `paired_host_operation`.
+#[test]
+fn ui_revision_operations_deserialize_at_the_command_boundary() {
+    let operations: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../docs/evidence/paired-daemon/fixtures/revision-operations.json"
+    ))
+    .expect("fixture parses");
+    let parsed: Vec<Operation> = operations
+        .into_iter()
+        .map(|operation| {
+            serde_json::from_value::<OperationRequest>(
+                json!({"hostId": "host-1", "generation": "7", "operation": operation}),
+            )
+            .expect("the UI's request deserializes")
+            .operation
+        })
+        .collect();
+
+    assert!(matches!(
+        parsed.as_slice(),
+        [
+            Operation::LayoutGet {
+                after_revision: Some(4),
+                ..
+            },
+            Operation::LayoutPut {
+                base_revision: 4,
+                ..
+            },
+            Operation::ViewGet {
+                after_revision: Some(2),
+                ..
+            },
+            Operation::ViewPut {
+                base_revision: 2,
+                ..
+            },
+        ]
+    ));
+}
+
 #[test]
 fn layout_operations_carry_their_contract_kind_names() {
     let read = Operation::LayoutGet {

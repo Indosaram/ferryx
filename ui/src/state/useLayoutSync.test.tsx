@@ -200,13 +200,13 @@ function pairedAdapter(
   let reads = 0;
   return {
     context: { hostId: "host-1", generation: "3" },
-    layoutGet: vi.fn(async (_workspaceId: string, _afterRevision?: string, worktreeKey?: string) => {
+    layoutGet: vi.fn(async (_workspaceId: string, _afterRevision?: number, worktreeKey?: string) => {
       reads += 1;
       if (reads > 1) return new Promise<never>(() => {});
       return { layout: { ...layout, ...(worktreeKey ? { worktreeKey } : {}) } };
     }),
-    layoutPut: vi.fn(async (_workspaceId: string, baseRevision: string, tabs: unknown, worktreeKey?: string) => ({
-      layout: doc(Number(baseRevision) + 1, tabs as SharedTab[], worktreeKey),
+    layoutPut: vi.fn(async (_workspaceId: string, baseRevision: number, tabs: unknown, worktreeKey?: string) => ({
+      layout: doc(baseRevision + 1, tabs as SharedTab[], worktreeKey),
       conflict: false,
     })),
     sessions: vi.fn(sessions),

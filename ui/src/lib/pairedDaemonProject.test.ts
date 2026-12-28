@@ -4,6 +4,7 @@ import { createPairedDaemonProjectAdapter, type PairedHostOperationRequest } fro
 import fixtures from "../../../docs/evidence/paired-daemon/fixtures/contracts.json";
 import lifecycle from "../../../docs/evidence/paired-daemon/fixtures/lifecycle.json";
 import identities from "../../../docs/evidence/paired-daemon/fixtures/identities.json";
+import revisionOperations from "../../../docs/evidence/paired-daemon/fixtures/revision-operations.json";
 
 function fixture(kind: string) {
   const row = [...fixtures, ...lifecycle].find(row => row.kind === kind);
@@ -45,6 +46,35 @@ function setup() {
 }
 
 describe("paired desktop operation boundary", () => {
+  // The same file is deserialized into `OperationRequest` by the Rust client tests.
+  it("sends layout and view revisions exactly as the native boundary reads them", async () => {
+    const [layoutRead, layoutWrite, viewRead, viewWrite] = revisionOperations;
+    const layout = { workspaceId: "project-a", worktreeKey: "main", revision: 5, tabs: [] };
+    const view = { workspaceId: "project-a", revision: 3, worktreeOrder: ["main"], marks: [] };
+    const host = setup().hosts[0];
+    const store = createRemoteHostStore(undefined, undefined);
+    store.setHosts([host]);
+    store.setState(s => ({ ...s, nativeStatus: "ready" }));
+    const invoke = vi.fn(async (_command: "paired_host_operation", { request }: { request: PairedHostOperationRequest }) => {
+      const { kind } = request.operation;
+      const answer = kind === "capabilities"
+        ? { kind, data: { ...fixture("capabilities"), machineId: host.machineId, capabilities: ["layoutSyncV1", "workspaceViewV1"] } }
+        : kind === "layoutGet" || kind === "layoutPut" ? { kind: "layout", data: layout } : { kind: "view", data: view };
+      return { hostId: request.hostId, generation: request.generation, result: answer };
+    });
+    const adapter = createPairedDaemonProjectAdapter(host, { store, invoke, isNative: () => true });
+    await adapter.capabilities();
+
+    await adapter.layoutGet("project-a", 4, "main");
+    await adapter.layoutPut("project-a", 4, layoutWrite.tabs, "main");
+    await adapter.viewGet("project-a", 2);
+    await adapter.viewPut("project-a", 2, { worktreeOrder: viewWrite.worktreeOrder, read: viewWrite.read! });
+
+    expect(invoke.mock.calls.slice(1).map(([, args]) => args.request)).toStrictEqual(
+      [layoutRead, layoutWrite, viewRead, viewWrite].map(operation => ({ hostId: host.hostId, generation: "7", operation })),
+    );
+  });
+
   it("captures equal-path owners independently of selection and preserves Rust IDs", async () => {
     const s = setup();
     await Promise.all(s.adapters.map(a => a.capabilities()));
