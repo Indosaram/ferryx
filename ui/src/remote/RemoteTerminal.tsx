@@ -1008,6 +1008,7 @@ export function RemoteTerminal({
   const [connected, setConnected] = useState(false);
   const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcomeFrame | null>(null);
   const [grid, setGrid] = useState<TerminalGridState | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(0);
   const [cellMetrics, setCellMetrics] = useState<CellMetrics>({ width: 0, height: 0 });
   const [preedit, setPreedit] = useState<string | null>(null);
   const outboundBufferRef = useRef<Array<{ readonly data: OutboundPayload; readonly byteLength: number }>>([]);
@@ -1412,6 +1413,9 @@ export function RemoteTerminal({
           }
         : { cols: 80, rows: 24 };
 
+      const nextViewportWidth = surfaceRect.width > 0 ? surfaceRect.width : 0;
+      setViewportWidth((current) => (current === nextViewportWidth ? current : nextViewportWidth));
+
       if (nextCellMetrics) {
         setCellMetrics((current) => (
           current.width === nextCellMetrics.width && current.height === nextCellMetrics.height
@@ -1505,6 +1509,18 @@ export function RemoteTerminal({
       if (requestResizeRef.current === measureAndResize) requestResizeRef.current = () => {};
     };
   }, [sessionId, settings.fontFamily, activeFontSize, token, followHostSize, showKeyDock]);
+
+  const renderedGridWidth = grid && cellMetrics.width > 0 ? grid.cols * cellMetrics.width : 0;
+  const isOverflowingX = viewportWidth > 0 && renderedGridWidth > viewportWidth + 0.5;
+  const allowHorizontalScroll = followHostSize || isOverflowingX;
+
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface || allowHorizontalScroll) return;
+    if (surface.scrollLeft !== 0) {
+      surface.scrollLeft = 0;
+    }
+  }, [allowHorizontalScroll]);
 
   useLayoutEffect(() => {
     // With the host size held under an open keyboard, keep the cursor row in view
@@ -2625,6 +2641,11 @@ export function RemoteTerminal({
       return;
     }
     if (event.touches.length >= 2 && pinchStartRef.current) {
+      // Guard multi-touch pinch-zoom and two-finger scroll against browser horizontal pan when
+      // `touchAction: "pan-x"` is active for overflowing or host-sized grids.
+      if (event.cancelable) {
+        event.preventDefault();
+      }
       const t1 = event.touches[0];
       const t2 = event.touches[1];
       const currentPair: TwoFingerPair = [
@@ -2778,10 +2799,11 @@ export function RemoteTerminal({
         const deltaX = endX - touchStartRef.current.x;
         const deltaY = endY - touchStartRef.current.y;
 
-        // A wide host grid scrolls sideways, so horizontal swipes there belong to the scroller.
-        // Horizontal gestures starting inside the left-edge back-swipe zone belong to useEdgeSwipeBack.
+        // A wide host or transiently overflowing grid scrolls sideways, so horizontal swipes there
+        // belong to the scroller. Horizontal gestures starting inside the left-edge back-swipe zone
+        // belong to useEdgeSwipeBack.
         if (
-          !followHostSize &&
+          !allowHorizontalScroll &&
           touchStartRef.current.x > EDGE_SWIPE_START_MAX_X &&
           Math.abs(deltaX) >= SWIPE_THRESHOLD_PX &&
           Math.abs(deltaX) > Math.abs(deltaY)
@@ -3666,7 +3688,7 @@ export function RemoteTerminal({
             "",
           );
         }}
-        className={`relative min-h-0 flex-1 ${followHostSize ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
+        className={`relative min-h-0 flex-1 ${allowHorizontalScroll ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
         style={{
           backgroundColor: settings.theme.background,
           color: settings.theme.foreground,
@@ -3674,7 +3696,7 @@ export function RemoteTerminal({
           fontSize: `${activeFontSize}px`,
           lineHeight: 1,
           whiteSpace: "pre",
-          touchAction: followHostSize ? "pan-x" : "none",
+          touchAction: allowHorizontalScroll ? "pan-x" : "none",
         }}
       >
         {outcomeVisible ? (
