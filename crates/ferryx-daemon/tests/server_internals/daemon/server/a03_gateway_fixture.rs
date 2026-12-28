@@ -131,6 +131,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY);
     capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY);
     capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
     // Mirrors the daemon's GetCapabilities surface: handover advertises ownership transfer.
     #[cfg(unix)]
     capabilities.push("sessionOwnershipTransferV1");
@@ -213,6 +214,8 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY);
     capabilities.push(crate::daemon::control::CONTROL_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::PAIRED_CLOSE_INTENT_CAPABILITY);
     capabilities
 }
 
@@ -320,7 +323,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
         ensure!(value["accessScope"] == serde_json::to_value(expected)?, "capability scope mismatch");
         let machine_terminal_ready = server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok() && services.workspaces.journal.session_revision().is_ok());
         let expected_capabilities = if machine {
-            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "vaultCausalV1", "remoteApprovalV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1", "workspaceViewV1"];
+            let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "vaultCausalV1", "remoteApprovalV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1", "workspaceViewV1", "paneContinuityV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
