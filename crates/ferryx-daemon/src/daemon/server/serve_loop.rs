@@ -1429,15 +1429,6 @@ impl DaemonServer {
         }
         self.spawn_workspace_boot_scan();
 
-        // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}. This
-        // listener accepts at once, so a cold start opens it only after recovery is planned.
-        #[cfg(unix)]
-        {
-            if handover_from.is_some() {
-                Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
-            }
-        }
-
         // control-v1: bound right after the data listener, only while this process holds the
         // daemon locks. A committed HandoverCandidate binds it here too: without it the next GUI
         // would see a pre-plan daemon and could never upgrade it again.
@@ -1510,12 +1501,10 @@ impl DaemonServer {
                 generation.map(|generation| generation.previous),
             )
             .await;
+        // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}. This
+        // listener accepts at once, so it opens only now that recovery is planned.
         #[cfg(unix)]
-        {
-            if handover_from.is_none() {
-                Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
-            }
-        }
+        Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
 
         // Both platform listeners share this call site: unix binds the socket path, every other
         // platform binds a loopback TCP port. This runs before the readiness signal below: a

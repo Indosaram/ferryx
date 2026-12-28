@@ -20,9 +20,14 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     convert::Infallible,
     path::Path,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "test-support")]
+use tokio::sync::oneshot;
 
 /// An exit this close before a shutdown or reboot is taken to be caused by it.
 const SHUTDOWN_WINDOW_MS: u64 = 30_000;
@@ -32,6 +37,8 @@ const BOOT_TIME_JITTER_MS: u64 = 10_000;
 const SURVIVAL_MS: u64 = 10 * 60 * 1000;
 /// Restores without surviving [`SURVIVAL_MS`] after which only the user starts one.
 pub const MAX_RESTORE_ATTEMPTS: u32 = 2;
+const FIRST_WRITE_RETRY: Duration = Duration::from_millis(200);
+const MAX_WRITE_RETRY: Duration = Duration::from_secs(30);
 
 pub const REASON_WORKSPACE_MISSING: &str = "workspaceMissing";
 pub const REASON_WORKTREE_MISSING: &str = "worktreeMissing";
@@ -58,6 +65,16 @@ pub struct QueuedRestore {
 pub struct RecoveryPlan {
     queue: Mutex<VecDeque<QueuedRestore>>,
     orphans: Mutex<HashSet<String>>,
+    /// Restores whose workspace or worktree was not there; judged again after the boot scan.
+    pending: Mutex<Vec<QueuedRestore>>,
+    /// Hibernated panes in the same situation.
+    absent_hibernated: Mutex<Vec<String>>,
+    /// The plan, while its records could not be written.
+    unwritten_records: Mutex<Option<Arc<PlanInput>>>,
+    unwritten_layouts: AtomicBool,
+    /// Holds the next planning until the test releases it.
+    #[cfg(feature = "test-support")]
+    pub planning_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Held over one user retry, so two retries of a pane give one session.
     pub(super) retry: tokio::sync::Mutex<()>,
 }
@@ -90,9 +107,16 @@ impl RecoveryPlan {
     }
 }
 
-enum Workspace {
+pub(super) enum Workspace {
     Present,
     Missing(&'static str),
+}
+
+/// What a plan is made from, kept so a failed write can be tried again.
+struct PlanInput {
+    evidence: Evidence,
+    /// The records of earlier daemons; panes opened since are not judged.
+    ids: HashSet<String>,
 }
 
 /// What the planner knows about this start besides the record itself.
@@ -102,6 +126,7 @@ struct Evidence {
     stopped_at_ms: Option<u64>,
     /// This boot, when the previous daemon ran under another one.
     rebooted_at_ms: Option<u64>,
+    boot_time_ms: Option<u64>,
     now_ms: u64,
 }
 
@@ -162,6 +187,14 @@ fn restore_ended_agent(record: &mut PaneRecord, evidence: &Evidence) -> bool {
     ended
 }
 
+fn parked_as_missing(record: &PaneRecord) -> bool {
+    record.continuity.state == PaneContinuityState::Failed
+        && matches!(
+            record.continuity.reason.as_deref(),
+            Some(REASON_WORKSPACE_MISSING | REASON_WORKTREE_MISSING)
+        )
+}
+
 /// Applies the loss rules to one record that no live session stands behind.
 fn classify(
     record: &mut PaneRecord,
@@ -185,12 +218,15 @@ fn classify(
             return Verdict::Keep;
         }
         PaneState::Running | PaneState::Restoring => {}
-        PaneState::Hibernated | PaneState::NotRunning => {
-            if let Workspace::Missing(reason) = workspace(record) {
-                park(record, PaneContinuityState::Failed, reason);
+        // Parked because its directory was away, which may have been for that start only.
+        PaneState::NotRunning if !evidence.handover && parked_as_missing(record) => {}
+        PaneState::Hibernated => {
+            if parked_as_missing(record) && matches!(workspace(record), Workspace::Present) {
+                record.continuity = PaneContinuity::default();
             }
             return Verdict::Keep;
         }
+        PaneState::NotRunning => return Verdict::Keep,
     }
     let alive = record.processes.iter().any(process_alive);
     // A handover only continues the restores its predecessor had not started.
@@ -211,15 +247,13 @@ fn classify(
         park(record, PaneContinuityState::Interrupted, REASON_ENDED_AT_SHUTDOWN);
         return Verdict::Keep;
     }
-    if let Workspace::Missing(reason) = workspace(record) {
-        park(record, PaneContinuityState::Failed, reason);
-        return Verdict::Keep;
-    }
     if !resumable(record) {
         park(record, PaneContinuityState::Interrupted, REASON_AGENT_NOT_RESUMABLE);
         return Verdict::Keep;
     }
-    let never_started = record.state == PaneState::Restoring
+    let planned = record.state == PaneState::Restoring
+        || (record.state == PaneState::NotRunning && record.recovered_from.is_some());
+    let never_started = planned
         && record.processes.is_empty()
         && record.last_attempt_at_ms.is_none();
     // A handover takes the planned id and attempt count over as they are.
@@ -290,11 +324,17 @@ fn plan_records(
     file: &mut PaneRecords,
     evidence: &Evidence,
     held: &HashSet<String>,
+    ids: &HashSet<String>,
     workspace: &dyn Fn(&PaneRecord) -> Workspace,
 ) -> Vec<String> {
     let mut queued = Vec::new();
-    let ids: Vec<String> = file.records.keys().cloned().collect();
-    for id in ids {
+    let ordered: Vec<String> = file
+        .records
+        .keys()
+        .filter(|id| ids.contains(*id))
+        .cloned()
+        .collect();
+    for id in ordered {
         let Some(record) = file.records.get_mut(&id) else {
             continue;
         };
@@ -503,7 +543,7 @@ fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> QueuedRestore
 
 impl DaemonSessionService {
     /// Blocking. A check that fails for another reason than absence leaves the pane to its spawn.
-    fn pane_workspace(
+    pub(super) fn pane_workspace(
         workspaces: &crate::daemon::workspace_service::DaemonWorkspaceService,
         record: &PaneRecord,
     ) -> Workspace {
@@ -552,32 +592,67 @@ impl DaemonSessionService {
 
     /// Plans the recovery of this start. Call it after adopted sessions and routes are in place
     /// and before any client is accepted. `previous` is the records header the previous daemon
-    /// left, when the generation check could stamp over it. A failed write is logged and nothing
-    /// is queued; the next start plans again.
+    /// left, when the generation check could stamp over it. A write that fails is tried again by
+    /// [`Self::settle_pending_restores`].
     pub async fn plan_pane_recovery(&self, handover: bool, previous: Option<PaneRecordsHeader>) {
+        #[cfg(feature = "test-support")]
+        {
+            let gate = self.recovery.planning_gate.lock().take();
+            if let Some((reached, release)) = gate {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+        }
+        let store = Arc::clone(&self.pane_continuity);
+        let input = ferryx_foundation::task::spawn_blocking(move || {
+            let records = store.records();
+            let previous = previous.unwrap_or_else(|| records.header.clone());
+            let boot = ferryx_foundation::host_boot::host_boot_time_ms();
+            PlanInput {
+                evidence: Evidence {
+                    handover,
+                    stopped_at_ms: previous.stopping_at_ms,
+                    boot_time_ms: boot,
+                    rebooted_at_ms: previous
+                        .host_boot_time_ms
+                        .zip(boot)
+                        .filter(|(before, now)| {
+                            *now > before.saturating_add(BOOT_TIME_JITTER_MS)
+                        })
+                        .map(|(_, now)| now),
+                    now_ms: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_millis() as u64),
+                },
+                ids: records.records.keys().cloned().collect(),
+            }
+        })
+        .await;
+        let input = match input {
+            Ok(input) => Arc::new(input),
+            Err(error) => {
+                tracing::warn!(%error, "Planning pane recovery failed");
+                return;
+            }
+        };
+        if let Err(error) = self.write_plan(Arc::clone(&input)).await {
+            tracing::warn!(%error, "Could not write the pane recovery plan");
+            *self.recovery.unwritten_records.lock() = Some(input);
+        }
+    }
+
+    /// Writes the records and then the layouts, and queues what they describe. An error means
+    /// that nothing was written or queued.
+    async fn write_plan(&self, input: Arc<PlanInput>) -> Result<(), PaneStoreError> {
         let store = Arc::clone(&self.pane_continuity);
         let workspaces = Arc::clone(&self.workspace_service);
         let terminals = Arc::clone(&self.terminal_service);
         let router = Arc::clone(&self.session_router);
         let metadata = Arc::clone(&self.session_metadata);
         let claims = Arc::clone(&self.spawn_claims);
-        let generation = self.layout_generation.clone();
         let ssh_panes = self.remote_sessions_path.with_file_name("paired_ssh_panes.json");
         let planned = ferryx_foundation::task::spawn_blocking(move || {
-            let previous = previous.unwrap_or_else(|| store.records().header.clone());
-            let boot = ferryx_foundation::host_boot::host_boot_time_ms();
-            let evidence = Evidence {
-                handover,
-                stopped_at_ms: previous.stopping_at_ms,
-                rebooted_at_ms: previous
-                    .host_boot_time_ms
-                    .zip(boot)
-                    .filter(|(before, now)| *now > before.saturating_add(BOOT_TIME_JITTER_MS))
-                    .map(|(_, now)| now),
-                now_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |elapsed| elapsed.as_millis() as u64),
-            };
+            let evidence = &input.evidence;
             let mut held: HashSet<String> = terminals.list_sessions().into_iter().collect();
             for peer in router.legacy_peers() {
                 held.extend(peer.session_ids());
@@ -591,31 +666,29 @@ impl DaemonSessionService {
                     .filter(|id| terminals.keeper_holds(id))
                     .cloned(),
             );
-            let written = store.update_records_blocking(|file| {
-                file.header.host_boot_time_ms = boot.or(file.header.host_boot_time_ms);
-                let queued = plan_records(file, &evidence, &held, &|record| {
-                    Self::pane_workspace(&workspaces, record)
-                });
-                let records: Vec<PaneRecord> = queued
+            let workspace = |record: &PaneRecord| Self::pane_workspace(&workspaces, record);
+            let Ok((restores, absent)) = store.update_records_blocking(|file| {
+                file.header.host_boot_time_ms =
+                    evidence.boot_time_ms.or(file.header.host_boot_time_ms);
+                let queued = plan_records(file, evidence, &held, &input.ids, &workspace);
+                let restores: Vec<PaneRecord> = queued
                     .iter()
                     .filter_map(|id| file.records.get(id).cloned())
                     .collect();
-                Ok::<_, Infallible>(records)
-            });
-            let restores = match written {
-                Ok(Ok(restores)) => restores,
-                Err(error) => {
-                    tracing::warn!(%error, "Could not write the pane recovery plan");
-                    return None;
-                }
-            };
+                let absent: Vec<PaneRecord> = file
+                    .records
+                    .values()
+                    .filter(|record| {
+                        record.state == PaneState::Hibernated && !held.contains(&record.session_id)
+                    })
+                    .cloned()
+                    .collect();
+                Ok::<_, Infallible>((restores, absent))
+            })?;
             let records = store.records();
-            if let Err(error) = rewrite_layouts(&store) {
-                // The records hold the mapping; the next start applies it.
-                tracing::warn!(%error, "Could not write the recovered pane layouts");
-            }
-            generation.send_modify(|value| *value = value.wrapping_add(1));
-            let orphans = if handover {
+            // The records hold the mapping, so a failure here loses nothing.
+            let layouts = rewrite_layouts(&store);
+            let orphans = if evidence.handover {
                 HashSet::new()
             } else {
                 let ssh_panes = crate::daemon::paired_ssh_panes::load(&ssh_panes)
@@ -633,28 +706,153 @@ impl DaemonSessionService {
                         || terminals.keeper_holds(id)
                 })
             };
-            let queue: VecDeque<QueuedRestore> = restores
+            let (queue, pending): (Vec<QueuedRestore>, Vec<QueuedRestore>) = restores
                 .into_iter()
                 .map(|record| queue_restore(&claims, record))
+                .partition(|queued| matches!(workspace(&queued.record), Workspace::Present));
+            let absent: Vec<String> = absent
+                .into_iter()
+                .filter(|record| matches!(workspace(record), Workspace::Missing(_)))
+                .map(|record| record.session_id)
                 .collect();
-            Some((queue, orphans))
+            Ok::<_, PaneStoreError>((queue, pending, absent, orphans, layouts))
+        })
+        .await??;
+        let (queue, pending, absent, orphans, layouts) = planned;
+        match layouts {
+            Ok(()) => self
+                .layout_generation
+                .send_modify(|value| *value = value.wrapping_add(1)),
+            Err(error) => {
+                tracing::warn!(%error, "Could not write the recovered pane layouts");
+                self.recovery.unwritten_layouts.store(true, Ordering::Release);
+            }
+        }
+        if !queue.is_empty() || !pending.is_empty() || !orphans.is_empty() {
+            tracing::info!(
+                restores = queue.len(),
+                waiting = pending.len(),
+                unrecorded = orphans.len(),
+                "Planned pane recovery"
+            );
+        }
+        self.recovery.queue.lock().extend(queue);
+        self.recovery.pending.lock().extend(pending);
+        self.recovery.absent_hibernated.lock().extend(absent);
+        *self.recovery.orphans.lock() = orphans;
+        Ok(())
+    }
+
+    /// Finishes what the plan could not do before clients were served: writes that failed, and
+    /// panes whose directory was away until the boot scan had run.
+    pub async fn settle_pending_restores(&self) {
+        let mut delay = FIRST_WRITE_RETRY;
+        loop {
+            if self.pane_records.is_stopping() {
+                return;
+            }
+            let unwritten = self.recovery.unwritten_records.lock().clone();
+            let written = if let Some(input) = unwritten {
+                let written = self.write_plan(input).await;
+                if written.is_ok() {
+                    *self.recovery.unwritten_records.lock() = None;
+                }
+                written
+            } else if self.recovery.unwritten_layouts.swap(false, Ordering::AcqRel) {
+                let written = self.write_layouts().await;
+                if written.is_err() {
+                    self.recovery.unwritten_layouts.store(true, Ordering::Release);
+                }
+                written
+            } else {
+                break;
+            };
+            match written {
+                Ok(()) => {}
+                Err(PaneStoreError::HandedOver) => return,
+                Err(error) => {
+                    tracing::debug!(%error, "Pane recovery is still not written");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_WRITE_RETRY);
+                }
+            }
+        }
+        self.workspace_service.boot_scan_finished().await;
+        self.judge_absent_panes().await;
+    }
+
+    /// Queues the waiting restores whose directory is there now and parks the others.
+    async fn judge_absent_panes(&self) {
+        let pending = std::mem::take(&mut *self.recovery.pending.lock());
+        let hibernated = std::mem::take(&mut *self.recovery.absent_hibernated.lock());
+        if pending.is_empty() && hibernated.is_empty() {
+            return;
+        }
+        let records: Vec<PaneRecord> = hibernated
+            .iter()
+            .filter_map(|id| self.pane_records.get(id))
+            .collect();
+        let workspaces = Arc::clone(&self.workspace_service);
+        let judged = ferryx_foundation::task::spawn_blocking(move || {
+            let mut present = Vec::new();
+            let mut missing = Vec::new();
+            for queued in pending {
+                match Self::pane_workspace(&workspaces, &queued.record) {
+                    Workspace::Present => present.push(queued),
+                    // Dropping the restore releases its claim.
+                    Workspace::Missing(reason) => {
+                        missing.push((queued.record.session_id.clone(), reason));
+                    }
+                }
+            }
+            for record in records {
+                if let Workspace::Missing(reason) = Self::pane_workspace(&workspaces, &record) {
+                    missing.push((record.session_id, reason));
+                }
+            }
+            (present, missing)
         })
         .await;
-        match planned {
-            Ok(Some((queue, orphans))) => {
-                if !queue.is_empty() || !orphans.is_empty() {
-                    tracing::info!(
-                        restores = queue.len(),
-                        unrecorded = orphans.len(),
-                        "Planned pane recovery"
-                    );
-                }
-                *self.recovery.queue.lock() = queue;
-                *self.recovery.orphans.lock() = orphans;
+        let (present, missing) = match judged {
+            Ok(judged) => judged,
+            Err(error) => {
+                tracing::warn!(%error, "Checking absent pane directories failed");
+                return;
             }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "Planning pane recovery failed"),
+        };
+        self.recovery.queue.lock().extend(present);
+        if missing.is_empty() {
+            return;
         }
+        self.pane_records
+            .record(move |file| {
+                for (session_id, reason) in &missing {
+                    let Some(record) = file.records.get_mut(session_id) else {
+                        continue;
+                    };
+                    match record.state {
+                        PaneState::Restoring => {
+                            park(record, PaneContinuityState::Failed, reason);
+                        }
+                        PaneState::Hibernated => {
+                            record.continuity = PaneContinuity {
+                                state: PaneContinuityState::Failed,
+                                reason: Some((*reason).into()),
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn write_layouts(&self) -> Result<(), PaneStoreError> {
+        let store = Arc::clone(&self.pane_continuity);
+        ferryx_foundation::task::spawn_blocking(move || rewrite_layouts(&store)).await??;
+        self.layout_generation
+            .send_modify(|value| *value = value.wrapping_add(1));
+        Ok(())
     }
 
     /// Spawns a queued restore, which takes over the claim the plan holds for it.
