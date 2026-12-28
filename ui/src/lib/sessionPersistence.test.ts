@@ -6,6 +6,7 @@ import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { saveBrowserSettings } from "./browserSettings";
 import { resetSessionLifecycleForTests, restoreSessionRecentScrollback } from "./sessionLifecycle";
 import { buildResumeArgv } from "./agentResume";
+import { resolveReplacedSessions } from "./localPaneRebind";
 import {
   deserializeWorkspaceState,
   migrateLegacyAgentType,
@@ -2243,5 +2244,40 @@ describe("host boot time as exit evidence for local sessions", () => {
     const restored = deserializeWorkspaceState(workspaceId, saved, [], { hostBootMs: BOOT_MS });
     expectRetained(restored, PRE_BOOT);
     expect(restored).toEqual(deserializeWorkspaceState(workspaceId, saved, []));
+  });
+});
+
+describe("a saved pane the daemon replaced", () => {
+  const persisted = {
+    version: 2, timestamp: 1, activeWorkspaceId: "ws",
+    workspaces: { ws: {
+      workspaceId: "ws", repoRoot: "/repo", worktrees: [], activeWorktreePath: "/repo",
+      layout: { splitMode: "none", primaryTabId: "tab", secondaryTabId: null, activeTabId: "tab",
+        tabs: [{ id: "tab", sessionId: "pane", label: "shell", kind: "terminal" }] },
+      terminalSessions: { pane: { localSessionId: "pane", backendSessionId: "old-id", worktreePath: "/repo",
+        cwd: "/repo", createdAt: 1, daemonEpoch: "100", incarnation: "inc-old" } },
+    } },
+  } as unknown as Parameters<typeof deserializeWorkspaceState>[1];
+
+  it("restores a desktop started after the recovery onto the current session, across a reboot", () => {
+    const restored = deserializeWorkspaceState("ws", persisted, [{ sessionId: "new-id", daemonEpoch: "900",
+      incarnation: "inc-new", running: true, continuity: { state: "interrupted", owned: true, recoveredFrom: "old-id" } }],
+    { hostBootMs: 500 });
+
+    expect(restored?.sessions.pane).toMatchObject({ backendSessionId: "new-id", daemonEpoch: "900",
+      incarnation: "inc-new", lifecycle: "working", continuity: { owned: true } });
+  });
+
+  it("asks the daemon once for a replacement that is not listed yet", async () => {
+    const describeSaved = vi.fn(async () => {
+      throw { code: "SESSION_NOT_FOUND", message: "replaced", details: { replacementSessionId: "planned-id" } };
+    });
+
+    const inventory = await resolveReplacedSessions("ws", persisted, [], describeSaved);
+    const restored = deserializeWorkspaceState("ws", persisted, inventory, { hostBootMs: 500 });
+
+    expect(describeSaved).toHaveBeenCalledOnce();
+    expect(restored?.sessions.pane).toMatchObject({ backendSessionId: "planned-id",
+      remoteConnectionState: "reconnecting", continuity: { state: "restoring", owned: true } });
   });
 });

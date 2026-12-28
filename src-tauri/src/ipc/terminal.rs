@@ -1605,6 +1605,15 @@ pub async fn cmd_terminal_remote_status(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+pub async fn cmd_terminal_retry_pane_restore(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    session_id: String,
+) -> Result<(), IpcError> {
+    daemon_client.retry_pane_restore(&session_id).await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub async fn cmd_terminal_remote_retry(
     daemon_client: State<'_, Arc<DaemonClient>>,
     session_id: String,

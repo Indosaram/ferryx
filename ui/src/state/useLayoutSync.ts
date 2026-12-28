@@ -398,7 +398,8 @@ export function useLayoutSync({
         const resolved = resolveLeaf(backendSessionId, leaf);
         const bound = current.sessions[boundByLeafId.get(leaf.leafId) ?? ""];
         const shown = bound && (ownerSessionIdOf(bound) ?? adoptedHostIdsRef.current.get(bound.id));
-        if (!bound || !shown || shown === backendSessionId || moved.has(bound.id)) return resolved;
+        // A leaf that resolves to no session has nothing to move to.
+        if (resolved === null || !bound || !shown || shown === backendSessionId || moved.has(bound.id)) return resolved;
         if (resolved !== bound.id && !minted.delete(resolved)) return resolved;
         moved.set(bound.id, backendSessionId);
         return bound.id;

@@ -13,6 +13,7 @@ import {
   localRecoveryBlockReason,
   requestLocalRecoveryAdmission,
   resetLocalRecoveryForTests,
+  retryLocalPaneRestore,
   setLocalRecoveryClockForTests,
   setLocalRecoveryPersistence,
   workspaceReducer,
@@ -23,9 +24,13 @@ import {
 import type { RecoveryClock } from "../lib/sessionRecovery";
 
 const describeTerminalMock = vi.fn();
+const listTerminalSessionsMock = vi.fn(async (): Promise<unknown[]> => []);
+const retryPaneRestoreMock = vi.fn(async (_id: string): Promise<void> => undefined);
 vi.mock("../lib/tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/tauri")>()),
   describeTerminal: (id: string) => describeTerminalMock(id),
+  listTerminalSessions: () => listTerminalSessionsMock(),
+  retryPaneRestore: (id: string) => retryPaneRestoreMock(id),
   isTauriRuntime: () => true,
 }));
 
@@ -799,6 +804,69 @@ describe("local recovery retry identity_conflict revalidation", () => {
 
       clearWorkspaceSnapshot("ssh:server-1");
     });
+  });
+});
+
+describe("restored local panes", () => {
+  const restored = (from: string, to: string, overrides: Record<string, unknown> = {}) => ({
+    sessionId: to,
+    daemonEpoch: "epoch-new",
+    incarnation: `incarnation-${to}`,
+    running: true,
+    continuity: { state: "restored", owned: true, recoveredFrom: from },
+    ...overrides,
+  });
+
+  afterEach(() => {
+    describeTerminalMock.mockReset();
+    listTerminalSessionsMock.mockReset();
+    listTerminalSessionsMock.mockResolvedValue([]);
+    retryPaneRestoreMock.mockClear();
+  });
+
+  it("moves the open and the parked workspace's panes without either being viewed", async () => {
+    setLocalRecoveryClockForTests(virtualRecoveryClock());
+    setWorkspaceSnapshot("local", stateWith([session("open-s", "local", "open-old")]));
+    setWorkspaceSnapshot("parked", stateWith([{ ...session("parked-s", "parked", "parked-old"), remoteConnectionState: undefined }], "parked"));
+    describeTerminalMock.mockRejectedValue({ code: "SESSION_NOT_FOUND",
+      details: { source: "daemon_describe", kind: "session_not_found" } });
+    listTerminalSessionsMock.mockResolvedValue([restored("open-old", "open-new"), restored("parked-old", "parked-new")]);
+    const moved = waitForSnapshotUpdate(() =>
+      getWorkspaceSnapshot("local")?.sessions["open-s"]?.backendSessionId === "open-new" &&
+      getWorkspaceSnapshot("parked")?.sessions["parked-s"]?.backendSessionId === "parked-new");
+
+    setLocalRecoveryPersistence(async () => {});
+    await moved;
+
+    expect(getWorkspaceSnapshot("parked")?.sessions["parked-s"]).toMatchObject({
+      daemonEpoch: "epoch-new", incarnation: "incarnation-parked-new", lifecycle: "running",
+      lastOutputSequence: null, continuity: { state: "restored", owned: true },
+    });
+  });
+
+  it("sends one retry for a double click and binds the pane to the reopened session", async () => {
+    const failed: TerminalSession = { ...session("failed-s", "local", null), lifecycle: "exited",
+      lastBackendSessionId: "failed-old", remoteConnectionState: undefined,
+      continuity: { state: "failed", owned: true, reason: "spawn_failed" } };
+    setWorkspaceSnapshot("local", stateWith([failed]));
+    listTerminalSessionsMock.mockResolvedValue([restored("failed-old", "failed-new")]);
+
+    await Promise.all([retryLocalPaneRestore("failed-old"), retryLocalPaneRestore("failed-old")]);
+
+    expect(retryPaneRestoreMock).toHaveBeenCalledTimes(1);
+    expect(getWorkspaceSnapshot("local")?.sessions["failed-s"]).toMatchObject({
+      backendSessionId: "failed-new", lifecycle: "running",
+    });
+  });
+
+  it("leaves panes alone when the daemon reports no continuity", async () => {
+    const state = stateWith([session("old-s", "local", "old-b")]);
+    setWorkspaceSnapshot("local", state);
+    listTerminalSessionsMock.mockResolvedValue([{ sessionId: "old-b", running: true, incarnation: "other" }]);
+
+    await retryLocalPaneRestore("old-b");
+
+    expect(getWorkspaceSnapshot("local")).toBe(state);
   });
 });
 

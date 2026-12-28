@@ -39,7 +39,8 @@ import { toIpcError, type AgentContinueMode } from "../lib/tauri";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import type { TerminalSession } from "../lib/types";
-import type { LocalRecoveryAdmissionResult } from "../state/workspaceStore";
+import { retryLocalPaneRestore, type LocalRecoveryAdmissionResult } from "../state/workspaceStore";
+import { localPaneSessionId } from "../lib/localPaneRebind";
 import { NativeTerminalPane, type TerminalPaneContextActions } from "./NativeTerminalPane";
 import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
 import { CompatibilityTerminal } from "./CompatibilityTerminal";
@@ -693,6 +694,11 @@ export function TerminalPane({
   }
 
   const continuityNotice = paneContinuityNotice(session);
+  const retryablePaneId = session.lifecycle === "exited" &&
+    (session.continuity?.state === "failed" || session.continuity?.state === "interrupted") &&
+    !isRemoteWorkspaceId(session.workspaceId) && !isPairedWorkspaceId(session.workspaceId)
+    ? localPaneSessionId(session)
+    : null;
 
   // If the native paired proxy session has not been established or expired,
   // do not mount local path/PTY tooling or offer SSH/agent respawn.
@@ -767,6 +773,22 @@ export function TerminalPane({
           agentPresent={activity?.isAgent === true}
           agentWorking={activity?.isAgent === true && activity.state === "working"}
         />
+      ) : null}
+      {retryablePaneId ? (
+        <div role="status" data-testid="pane-restore-failed" className="absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
+          <span className="min-w-0 flex-1">{continuityNotice}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            className="h-7 text-[11px]"
+            onClick={() => {
+              retryLocalPaneRestore(retryablePaneId).catch((error: unknown) => console.error("Pane restore retry failed:", error));
+            }}
+          >
+            Retry
+          </Button>
+        </div>
       ) : null}
       {isPaneRestoring(session) ? (
         <div role="status" data-testid="pane-restoring" className="pointer-events-none absolute inset-x-0 top-0 z-20 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
