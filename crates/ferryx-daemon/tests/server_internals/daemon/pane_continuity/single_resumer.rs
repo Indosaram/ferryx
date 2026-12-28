@@ -998,13 +998,10 @@ fn a_close_removes_the_pane_a_retry_opened_while_it_waited() {
             daemon.seed(vec![record]).await;
             let tab = SharedTab {
                 id: "tab".into(),
-                title: "tab".into(),
+                kind: "terminal".into(),
+                label: "tab".into(),
                 pinned: false,
-                pane_tree: Some(SharedPane::Leaf {
-                    leaf_id: "leaf".into(),
-                    session_id: Some("survivor".into()),
-                    cwd: None,
-                }),
+                pane_tree: Some(SharedPane::leaf("leaf", "survivor")),
                 content: None,
             };
             daemon
@@ -1098,9 +1095,9 @@ fn a_close_that_races_a_running_restore_leaves_nothing_behind() {
             }
 
             assert!(daemon.service.terminal_service.list_sessions().is_empty());
-            let records = daemon.service.pane_continuity.records().records;
-            assert_eq!(records[replacement.as_str()].state, PaneState::Closed);
-            assert_eq!(records["parked"].state, PaneState::Closed);
+            let file = daemon.service.pane_continuity.records();
+            assert_eq!(file.records[replacement.as_str()].state, PaneState::Closed);
+            assert_eq!(file.records["parked"].state, PaneState::Closed);
         },
     );
 }
