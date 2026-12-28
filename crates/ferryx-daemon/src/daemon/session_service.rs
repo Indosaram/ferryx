@@ -5652,6 +5652,10 @@ impl DaemonSessionService {
                 };
                 if let Some(mark) = super::paired_ssh_panes::load(&adopted)?.get(&from) {
                     super::paired_ssh_panes::insert(&adopted, &to, mark)?;
+                } else if super::paired_ssh_panes::load(&panes)?.contains_key(&from) {
+                    // What replaces a pane of this desktop is its own too, even when a layout
+                    // read opened the replacement first and took it for another desktop's.
+                    super::paired_ssh_panes::remove(&adopted, &to)?;
                 }
                 if let Some(workspace) = &workspace {
                     super::paired_ssh_panes::insert(&panes, &to, workspace)?;
@@ -7353,7 +7357,7 @@ impl DaemonSessionService {
         removing_project: bool,
     ) -> Result<(), crate::terminal::PtyError> {
         // A pending SSH leaf has neither a pane record nor a paired proxy here.
-        if let Some(closed) = self.close_pending_pane(session_id, remove_panes).await {
+        if let Some(closed) = self.close_pending_pane(session_id).await {
             return closed.map_err(|code| {
                 crate::terminal::PtyError::Other(format!("REMOTE_CLOSE_FAILED: {code}"))
             });

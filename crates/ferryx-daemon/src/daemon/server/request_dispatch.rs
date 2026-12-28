@@ -1574,10 +1574,7 @@ impl DaemonServer {
                     self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
-                    let pending = self
-                        .session_service
-                        .close_pending_pane(&session_id, remove_panes)
-                        .await;
+                    let pending = self.session_service.close_pending_pane(&session_id).await;
                     let response = if let Some(closed) = pending {
                         match closed {
                             Ok(()) => DaemonResponse::CloseOk,
