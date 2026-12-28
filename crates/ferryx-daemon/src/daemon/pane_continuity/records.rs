@@ -188,7 +188,7 @@ fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObse
 }
 
 /// The id that now stands for `id`, following replacements.
-fn current_id_in(records: &BTreeMap<String, PaneRecord>, id: &str) -> String {
+pub(super) fn current_id_in(records: &BTreeMap<String, PaneRecord>, id: &str) -> String {
     let mut current = id.to_string();
     let mut seen = HashSet::new();
     while seen.insert(current.clone()) {
@@ -610,7 +610,9 @@ impl DaemonSessionService {
         &self,
         session_id: &str,
     ) -> Option<crate::daemon::protocol::PaneContinuity> {
-        let record = self.pane_records.get(session_id)?;
+        let Some(record) = self.pane_records.get(session_id) else {
+            return self.recovery.orphan_continuity(session_id);
+        };
         let not_saved = self
             .session_metadata
             .try_read()

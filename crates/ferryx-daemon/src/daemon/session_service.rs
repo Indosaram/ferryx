@@ -8,6 +8,7 @@ pub mod predecessor_retire;
 mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
 use crate::daemon::pane_continuity::records::{PaneRecorder, RestoreSpawn, SpawnedPane};
+use crate::daemon::pane_continuity::recovery::{self, RecoveryPlan};
 use crate::daemon::pane_continuity::store::{PaneState, PaneStoreError};
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
@@ -246,6 +247,8 @@ tokio::task_local! { pub(crate) static MACHINE_SPAWN: Arc<MachineSpawn>; }
 tokio::task_local! { static LOCAL_SPLIT_SPAWN: tokio::time::Instant; }
 tokio::task_local! { static REQUESTED_SESSION_ID: Option<String>; }
 tokio::task_local! { pub(crate) static RESTORE_SPAWN: RestoreSpawn; }
+// The claim the recovery plan holds for a restore spawn, which uses it instead of claiming.
+tokio::task_local! { pub(crate) static RESTORE_CLAIM: Mutex<Option<SpawnClaim>>; }
 
 #[cfg(feature = "test-support")]
 pub struct SettlementTestBarrier {
@@ -422,9 +425,24 @@ impl SpawnClaims {
     pub fn in_flight(&self) -> usize {
         self.inflight.lock().len()
     }
+
+    /// Takes a claim without waiting; `None` while a colliding one is held.
+    pub(crate) fn hold(self: &Arc<Self>, keys: SpawnClaimKeys) -> Option<SpawnClaim> {
+        let mut inflight = self.inflight.lock();
+        if inflight.iter().any(|(_, held)| held.collides(&keys)) {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        inflight.push((id, keys));
+        Some(SpawnClaim {
+            claims: Arc::clone(self),
+            id,
+        })
+    }
 }
 
-struct SpawnClaim {
+/// A held spawn claim, released on drop.
+pub struct SpawnClaim {
     claims: Arc<SpawnClaims>,
     id: u64,
 }
@@ -1071,6 +1089,8 @@ pub struct DaemonSessionService {
     pub pane_continuity: Arc<crate::daemon::pane_continuity::store::PaneContinuityStore>,
     /// Writes each daemon-owned pane's life into `pane_continuity`.
     pub pane_records: Arc<PaneRecorder>,
+    /// What this start restores; filled before any client is accepted.
+    pub recovery: RecoveryPlan,
     pub(super) ssh_store_path: PathBuf,
     /// The paired-host inventory new SSH panes open their target daemon session through. Set once
     /// the daemon has installed the inventory's event sinks.
@@ -1715,6 +1735,7 @@ impl DaemonSessionService {
         let metadata = Arc::clone(&self.session_metadata);
         let terminals = Arc::clone(&self.terminal_service);
         let generation = self.layout_generation.clone();
+        let mut tabs = drop_retired_shared_panes(tabs);
         // The waiters are woken from the writing task, so a caller that goes away cannot leave a
         // saved revision unannounced.
         let written = ferryx_foundation::task::spawn_blocking(move || {
@@ -1733,11 +1754,13 @@ impl DaemonSessionService {
                 if current.revision != base_revision {
                     return Err(current);
                 }
+                // A client that has not seen a recovery still names the replaced ids.
+                recovery::name_current_ids(&mut tabs, &store.records().records);
                 let next = SharedLayout {
                     workspace_id: key.0.clone(),
                     worktree_key: key.1.clone(),
                     revision: current.revision.saturating_add(1),
-                    tabs: drop_retired_shared_panes(tabs),
+                    tabs,
                 };
                 if let Some(index) = position {
                     file.layouts.remove(index);
@@ -5206,11 +5229,11 @@ impl DaemonSessionService {
         }
         let local_split = LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_ok();
         // A local spawn is admitted per workspace before it touches the global lock or a claim,
-        // in the same order a local split takes (split_admission -> spawn_lock -> claim): a claim
-        // holder then never waits for admission, so no claim wait can close a cycle. Untimed, like
-        // the global lock it replaces; the spawn's own budgets start once it is admitted. A local
-        // split already holds this gate for its whole create.
-        let admission = if machine.is_none() && remote.is_none() && !local_split {
+        // in the same order a local split takes (split_admission -> spawn_lock -> claim). A claim
+        // waiter gives the gates back, because a recovery spawn holds its claim before it is
+        // admitted. Untimed, like the global lock it replaces; the spawn's own budgets start once
+        // it is admitted. A local split already holds this gate for its whole create.
+        let mut admission = if machine.is_none() && remote.is_none() && !local_split {
             Some(self.split_admission.gate(workspace_id).lock_owned().await)
         } else {
             None
@@ -5305,6 +5328,9 @@ impl DaemonSessionService {
                     .map(|machine| tokio::time::Instant::from_std(machine.deadline))
             });
         let request_claim = loop {
+            if let Ok(Some(claim)) = RESTORE_CLAIM.try_with(|held| held.lock().take()) {
+                break claim;
+            }
             let mut released = {
                 let mut inflight = self.spawn_claims.inflight.lock();
                 if let Some(session_id) =
@@ -5357,8 +5383,9 @@ impl DaemonSessionService {
                     };
                 }
             };
-            // A local spawn does not keep the global lock while it waits for another spawn.
-            let relock = machine.is_none() && remote.is_none() && _spawn_guard.take().is_some();
+            // A waiter keeps neither gate: the holder may be a recovery spawn that needs both.
+            let readmit = admission.take().is_some();
+            let relock = _spawn_guard.take().is_some();
             // The sender lives as long as `self`, so `changed` only ends on a release.
             match claim_deadline {
                 Some(deadline) => {
@@ -5370,8 +5397,23 @@ impl DaemonSessionService {
                     let _ = released.changed().await;
                 }
             }
+            if readmit {
+                admission = Some(self.split_admission.gate(workspace_id).lock_owned().await);
+            }
             if relock {
-                _spawn_guard = Some(Arc::clone(&self.spawn_lock).lock_owned().await);
+                let lock = Arc::clone(&self.spawn_lock).lock_owned();
+                _spawn_guard = Some(match &machine {
+                    Some(machine) => tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(machine.deadline),
+                        lock,
+                    )
+                    .await
+                    .map_err(|_| SpawnError::Other("TIMEOUT".into()))?,
+                    None => lock.await,
+                });
+            }
+            if let Some(machine) = &machine {
+                (machine.check)()?;
             }
         };
         // Machine and SSH spawns keep the global lock for their whole life (journal order,

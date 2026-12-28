@@ -1429,9 +1429,14 @@ impl DaemonServer {
         }
         self.spawn_workspace_boot_scan();
 
-        // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}.
+        // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}. This
+        // listener accepts at once, so a cold start opens it only after recovery is planned.
         #[cfg(unix)]
-        Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
+        {
+            if handover_from.is_some() {
+                Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
+            }
+        }
 
         // control-v1: bound right after the data listener, only while this process holds the
         // daemon locks. A committed HandoverCandidate binds it here too: without it the next GUI
@@ -1463,10 +1468,10 @@ impl DaemonServer {
             }
         }
 
-        // Before anything below writes `remote_sessions.json`. Recovery planning takes the
-        // returned gap from here.
+        // Before anything below writes `remote_sessions.json`.
         let identity = predecessor.and_then(|peer| peer.handshake_identity());
-        self.open_pane_generation(handover_from.is_some(), identity)
+        let generation = self
+            .open_pane_generation(handover_from.is_some(), identity)
             .await;
         #[cfg(unix)]
         self.session_service
@@ -1496,6 +1501,20 @@ impl DaemonServer {
         }
         if handover_from.is_some() {
             self.import_input_ack_snapshots().await;
+        }
+
+        // Every session this daemon has is known by now, and nothing has been accepted yet.
+        self.session_service
+            .plan_pane_recovery(
+                handover_from.is_some(),
+                generation.map(|generation| generation.previous),
+            )
+            .await;
+        #[cfg(unix)]
+        {
+            if handover_from.is_none() {
+                Arc::clone(&self).spawn_legacy_socket_listener(inherited_legacy_compat.take());
+            }
         }
 
         // Both platform listeners share this call site: unix binds the socket path, every other

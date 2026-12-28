@@ -203,6 +203,7 @@ impl DaemonServer {
                 Arc::clone(&pane_continuity),
             )),
             pane_continuity,
+            recovery: Default::default(),
             ssh_store_path: isolated_dir
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
