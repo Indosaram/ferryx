@@ -740,14 +740,19 @@ describe("App SSH project lifecycle", () => {
     native.registerRemoteProject.mockReturnValueOnce(registration.promise);
     await mount();
     expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
-    // Switch the project alone, without opening a worktree: the sidebar no longer has such a path.
+    // Switch through a remote selection; the local project opens its own first terminal.
     await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
+    const localTab = screen.getByTestId("active-tab").textContent;
     await act(async () => {
       registration.reject({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
       await registration.promise.catch(() => undefined);
     });
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
-    expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Connection refused/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("active-tab").textContent).toBe(localTab);
+    expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local");
+    expect(native.spawnTerminalDetailed.mock.calls.map(([request]) => request.workspaceId)).toEqual(["local"]);
   });
 
   it("focuses the existing SSH terminal addressed by its backend identity", async () => {
