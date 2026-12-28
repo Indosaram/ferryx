@@ -312,7 +312,7 @@ pub const ADD_AGAIN_MESSAGE: &str =
 #[derive(Clone)]
 pub struct PairedHostService {
     inventory: Arc<Mutex<Owner>>,
-    pub(crate) http: reqwest::Client,
+    http: Arc<Mutex<(u64, reqwest::Client)>>,
     pub(crate) event_sink: Option<InventoryEventSink>,
     pub reachability: Arc<Mutex<ReachabilityBook>>,
     pub(crate) reachability_sink: Option<ReachabilitySink>,
@@ -336,13 +336,10 @@ impl PairedHostService {
                 #[cfg(any(test, feature = "test-support"))]
                 loopback_http: false,
             })),
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(12))
-                .build()
-                .expect("native HTTP client"),
+            http: Arc::new(Mutex::new((
+                super::direct_route::network_epoch(),
+                Self::build_http_client(),
+            ))),
             event_sink: None,
             reachability: Arc::new(Mutex::new(ReachabilityBook::default())),
             reachability_sink: None,
@@ -356,6 +353,28 @@ impl PairedHostService {
             loopback_http: false,
         }
     }
+    fn build_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .expect("native HTTP client")
+    }
+
+    pub(crate) fn http(&self) -> reqwest::Client {
+        let mut guard = self
+            .http
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let epoch = super::direct_route::network_epoch();
+        if guard.0 != epoch {
+            *guard = (epoch, Self::build_http_client());
+        }
+        guard.1.clone()
+    }
+
     pub fn set_event_sink(&mut self, sink: InventoryEventSink) {
         self.event_sink = Some(sink);
     }
@@ -1086,8 +1105,9 @@ impl PairedHostService {
         };
         // Grant redemption creates the host record, so there is no host id to race a direct
         // route with yet: this attach is relay-only by construction.
+        let http = self.http();
         let mut session = SecureHttpSession::establish(
-            &self.http,
+            &http,
             None,
             &origin,
             &request.account_session_token.0,
@@ -1124,8 +1144,9 @@ impl PairedHostService {
         // Verify the issued credential inside the same tunnel, or a fresh one if the
         // gateway closed the connection after the exchange.
         if !reusable {
+            let http = self.http();
             session = SecureHttpSession::establish(
-                &self.http,
+                &http,
                 None,
                 &origin,
                 &exchanged.token.0,

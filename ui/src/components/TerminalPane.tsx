@@ -677,6 +677,18 @@ export function TerminalPane({
     continuationHeld,
   ]);
 
+  if (isRemoteWorkspaceId(session.workspaceId) && !session.backendSessionId && (session.reconnectLifecycle === "spawning" || session.lifecycle === "working")) {
+    return (
+      <div data-testid="ssh-terminal-spawning" role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
+        <div className="flex flex-col items-center gap-2">
+          <span className="inline-block size-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+          <h2 className="font-medium text-foreground">{sshInstallTitle(sshInstallPhase) ?? "Connecting to remote terminal..."}</h2>
+          <p>Establishing remote terminal session.</p>
+        </div>
+      </div>
+    );
+  }
+
   // If the native paired proxy session has not been established or expired,
   // do not mount local path/PTY tooling or offer SSH/agent respawn.
   if (isPairedWorkspaceId(session.workspaceId) && (!session.backendSessionId || session.remoteConnectionState === "expired")) {

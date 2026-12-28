@@ -151,6 +151,7 @@ const split = vi.hoisted(() => ({ props: null as null | {
   onNewChat?: (agent: { name: string; command: string; args: string }) => Promise<void>;
   onSetPaneView?: (tabId: string, leafId: string, view: "terminal" | "chat") => void;
   onSplitPane?: (tabId: string, leafId: string, direction: "horizontal" | "vertical", options?: { startup?: import("./lib/tauri").SpawnTerminalRequest["startup"]; agentType?: string }) => void;
+  onOpenNewShell?: (sessionId: string) => Promise<void>;
   chatViewAvailable?: boolean;
   chatRemoteProject?: boolean;
   remoteHostLabel?: string;
@@ -235,13 +236,17 @@ describe("App paired desktop shell", () => {
     expect(deletion.deleteWorktreeDestructive).not.toHaveBeenCalled();
   });
 
-  it("preserves paired ownership and reports disabled native support without local registration", async () => {
+  it("preserves paired ownership and reports disabled native support via toast without local registration", async () => {
     seed([paired]);
     await mount();
     expect(native.registerProject).not.toHaveBeenCalled();
     expect(native.registerRemoteProject).not.toHaveBeenCalled();
     expect(screen.getByRole("main")).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(toastMocks.warning).toHaveBeenCalledWith(
+      "Paired daemon terminal support is unavailable.",
+      expect.objectContaining({ id: "paired-terminals-unavailable", duration: Infinity }),
+    );
     expect(JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY)!)[0]).toMatchObject(paired);
     await act(async () => {
       fireEvent.keyDown(window, { key: "t", code: "KeyT", metaKey: isMacShortcutPlatform(), ctrlKey: !isMacShortcutPlatform() });
@@ -402,7 +407,7 @@ describe("App paired desktop shell", () => {
     );
   });
 
-  it("shows connecting/opening status while a paired terminal spawns and offers Retry on failure", async () => {
+  it("opens the paired terminal tab immediately in connecting state while spawning and retries inline on failure", async () => {
     remoteHostStore.setState(s => ({
       ...s,
       nativeStatus: "ready",
@@ -433,24 +438,35 @@ describe("App paired desktop shell", () => {
       fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" }));
     });
 
-    const pendingStatus = screen.getByTestId("paired-workspace-status");
-    expect(pendingStatus).toHaveAttribute("aria-busy", "true");
-    expect(pendingStatus).toHaveTextContent("Opening terminal...");
+    // Tab opens immediately before spawn finishes so TerminalPane renders its connecting screen.
+    expect(screen.queryByTestId("paired-workspace-status")).not.toBeInTheDocument();
+    const activeTabId = split.props!.layout.activeTabId!;
+    expect(activeTabId).toBeTruthy();
+    const tabLayout = split.props!.layout.layoutsByTabId![activeTabId];
+    const sessionId = tabLayout.sessionIdsByLeafId[tabLayout.activeLeafId!];
+    expect(split.props!.sessions[sessionId]).toMatchObject({
+      backendSessionId: null,
+      lifecycle: "working",
+      reconnectLifecycle: "spawning",
+    });
 
     await act(async () => {
       rejectSpawn({ code: "TIMEOUT", message: "Relay timed out", details: {} });
       await Promise.resolve();
     });
 
-    const errorStatus = screen.getByTestId("paired-workspace-status");
-    expect(errorStatus).toHaveAttribute("aria-busy", "false");
-    expect(errorStatus).toHaveTextContent("Could not connect to Host A");
-    expect(errorStatus).toHaveTextContent("TIMEOUT: Relay timed out");
+    expect(split.props!.sessions[sessionId]).toMatchObject({
+      backendSessionId: null,
+      lifecycle: "exited",
+      reconnectLifecycle: "idle",
+      recoveryState: { phase: "startFailed", reason: "Relay timed out" },
+    });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+      await split.props!.onOpenNewShell!(sessionId);
     });
     expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(2);
+    expect(split.props!.sessions[sessionId].backendSessionId).toBeTruthy();
     expect(screen.queryByTestId("paired-workspace-status")).not.toBeInTheDocument();
   });
 

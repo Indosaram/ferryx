@@ -249,7 +249,6 @@ import {
   takePendingWindowAdoptions,
   type WindowSessionsAdoptPayload,
   toIpcError,
-  writeTerminal,
   bootTrace,
   browserRemoteReclaim,
   discoverDagWatchRoots,
@@ -538,6 +537,13 @@ function triggerSshRegistrationHeal(projects: RegisteredProject[]): void {
 }
 
 const healedLocalWorkspaceIds = new Set<string>();
+
+function formatIpcErrorSummary(error: { code: string; message: string }): string {
+  const code = error.code.trim();
+  const message = error.message.trim();
+  if (!code) return message || "UNKNOWN";
+  return message && message !== code ? `${code}: ${message}` : code;
+}
 
 // Terminals in a project whose registration failed cannot spawn (WORKSPACE_NOT_FOUND), so
 // the failure is shown with its reason and a retry instead of only reaching the console.
@@ -2052,6 +2058,11 @@ function WorkspaceApp({
               // failure here so its Retry and settings actions remain available.
               if (activeProjectRef.current.workspaceId === activeProject.workspaceId) {
                 const ipcError = toIpcError(error);
+                suppressedRegistrationRuntimeErrorRef.current = {
+                  workspaceId: activeProject.workspaceId,
+                  code: ipcError.code,
+                  message: ipcError.message,
+                };
                 setRegistrationError({ workspaceId: activeProject.workspaceId, code: ipcError.code,
                   message: ipcError.message, details: ipcError.details });
               }
@@ -2100,15 +2111,39 @@ function WorkspaceApp({
     sshTabOperationRef.current = request;
     const retry = () => runTabOperation(operation);
     setSshTabOperation({ workspaceId: project.workspaceId, retry });
-    void operation().then(() => {
+    const pending = operation();
+    // If opening the tab already committed a tab synchronously, the pane owns its connecting and
+    // failure UI; clear the empty-workspace overlay so closing that tab never surfaces a stale error.
+    if (stateRef.current.layout.tabs.length > 0) {
+      if (sshTabOperationRef.current === request) {
+        sshTabOperationRef.current = null;
+        setSshTabOperation(null);
+      }
+      void pending.catch(reportRuntimeError);
+      return;
+    }
+    void pending.then(() => {
       if (sshTabOperationRef.current === request) setSshTabOperation(null);
     }).catch((error: unknown) => {
       if (sshTabOperationRef.current !== request || activeProjectRef.current.workspaceId !== project.workspaceId) return;
+      if (stateRef.current.layout.tabs.length > 0) {
+        sshTabOperationRef.current = null;
+        setSshTabOperation(null);
+        reportRuntimeError(error);
+        return;
+      }
       const ipcError = toIpcError(error);
-      setSshTabOperation({ workspaceId: project.workspaceId, error: `${ipcError.code}: ${ipcError.message}`, retry });
+      setSshTabOperation({ workspaceId: project.workspaceId, error: formatIpcErrorSummary(ipcError), retry });
       reportRuntimeError(error);
     });
   }, [reportRuntimeError]);
+
+  useEffect(() => {
+    if (state.layout.tabs.length > 0 && sshTabOperationRef.current !== null) {
+      sshTabOperationRef.current = null;
+      setSshTabOperation(null);
+    }
+  }, [state.layout.tabs.length]);
 
   const inactiveProjectWorktrees = useMemo(() => {
     if (!activeProject.workspaceId || state.worktrees.length === 0) return rawInactiveProjectWorktrees;
@@ -2178,9 +2213,28 @@ function WorkspaceApp({
     return initUpdateToasts();
   }, []);
 
+  const suppressedRegistrationRuntimeErrorRef = useRef<{
+    workspaceId: string;
+    code: string;
+    message: string;
+  } | null>(null);
+
   useEffect(() => {
     if (!runtimeError) return;
-    const text = `${runtimeError.code}: ${runtimeError.message}`;
+    // Active-project registration errors render their own persistent toast with Retry/Settings
+    // (or the empty-workspace status surface), so suppress the duplicate generic error toast once.
+    const suppressed = suppressedRegistrationRuntimeErrorRef.current;
+    suppressedRegistrationRuntimeErrorRef.current = null;
+    if (
+      !activeRemoteHostRef.current &&
+      suppressed &&
+      suppressed.workspaceId === activeProjectRef.current.workspaceId &&
+      suppressed.code === runtimeError.code &&
+      suppressed.message === runtimeError.message
+    ) {
+      return;
+    }
+    const text = formatIpcErrorSummary(runtimeError);
     const details =
       runtimeError.details && Object.keys(runtimeError.details).length > 0
         ? JSON.stringify(runtimeError.details, null, 2)
@@ -2217,6 +2271,7 @@ function WorkspaceApp({
       registrationRetryStateRef.current = null;
     }
     setRegisteredProjectId(null);
+    suppressedRegistrationRuntimeErrorRef.current = null;
     setRegistrationError(null);
     const isPlaceholder =
       projects.length === 1 &&
@@ -2363,6 +2418,11 @@ function WorkspaceApp({
             dismissed: false,
           };
           const ipcError = toIpcError(error);
+          suppressedRegistrationRuntimeErrorRef.current = {
+            workspaceId: activeProject.workspaceId,
+            code: ipcError.code,
+            message: ipcError.message,
+          };
           setRegistrationError({
             workspaceId: activeProject.workspaceId,
             code: ipcError.code,
@@ -4611,10 +4671,14 @@ function WorkspaceApp({
     if (targetWorktree) {
       recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, worktreePath: targetWorktree.path });
     }
+    const startedWorkspaceId = activeProjectRef.current.workspaceId;
     runTabOperation(async () => {
       const tabId = await openTab(activeWt, undefined, undefined, shell);
-      // openTab discards the new terminal when the workspace changed while it was spawning.
-      if (tabId === null) toast.warning("Terminal was not opened because the workspace changed while it was starting. Try again.");
+      // openTab discards the new terminal when the workspace changed while it was spawning;
+      // closing the pending tab intentionally also returns null and needs no warning.
+      if (tabId === null && activeProjectRef.current.workspaceId !== startedWorkspaceId) {
+        toast.warning("Terminal was not opened because the workspace changed while it was starting. Try again.");
+      }
       return tabId;
     });
   }, [openTab, recordContinuityIntent, refuseTerminalOpen, runTabOperation]);
@@ -4652,57 +4716,32 @@ function WorkspaceApp({
         return;
       }
       try {
-        await ensureTerminalEvents().catch(() => undefined);
-        const agentGrid = await measureInitialGeometry({
-          kind: "newTab",
-          groupId: stateRef.current.layout.focusedGroupId ?? null,
-        }).catch(() => null);
-        const spawnRequest = {
-          workspaceId: activeProjectRef.current.workspaceId,
-          worktree: worktreeIdentity(targetWorktree),
-          cwd: targetWorktree.path,
-          ...initialGridFields(agentGrid),
-        };
         const fullCommand = `${agent.command} ${agent.args}`.trim();
         // argv[0] is the configured command verbatim (it may be a path with spaces or
         // backslashes); only the argument string is split.
         const command = agent.command.trim();
         const args = splitAgentArgs(agent.args);
-        // The agent is the pane's startup command, so it cannot race the shell's own startup the
-        // way typed input does (PSReadLine drops early keystrokes). A backend that refuses the
-        // startup kind (an older daemon, a paired host) still gets the agent typed into a shell.
-        let typeCommand = false;
-        let spawned;
-        try {
-          spawned = await spawnTerminalDetailed(
-            command
-              ? { ...spawnRequest, startup: { kind: "agentLaunch", command, args, ...(accountId ? { accountId } : {}) } }
-              : spawnRequest,
-          );
-        } catch (error) {
-          // Typing the command into a shell would start the default account, not the picked one.
-          if (!command || accountId || toIpcError(error).code !== "UNSUPPORTED") throw error;
-          spawned = await spawnTerminalDetailed(spawnRequest);
-          typeCommand = true;
-        }
-        const backendSessionId = spawned.sessionId;
         const label = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
-        // The pane needs the daemon epoch and incarnation to form its attach tuple; a bare id
-        // leaves the tab blank and unable to accept input.
-        const tabId = await openTab(targetWorktree, label, {
-          sessionId: backendSessionId,
-          ...(options.view === "chat" ? { agentType: agent.name } : {}),
-          daemonEpoch: spawned.daemonEpoch ?? null,
-          incarnation: spawned.session?.incarnation ?? null,
-        }, ...(options.view === "chat" ? [undefined, "chat"] as const : [] as const));
-        // openTab does not own a pre-spawned backend, so a discarded tab would orphan the PTY.
+        const startedWorkspaceId = activeProjectRef.current.workspaceId;
+        const tabId = await openTab(
+          targetWorktree,
+          label,
+          undefined,
+          undefined,
+          options.view,
+          {
+            ...(command
+              ? { startup: { kind: "agentLaunch", command, args, ...(accountId ? { accountId } : {}) } }
+              : {}),
+            ...(options.view === "chat" ? { agentType: agent.name } : {}),
+            ...(command && !accountId ? { fallbackCommand: fullCommand } : {}),
+          },
+        );
         if (tabId === null) {
-          await closeTerminal(backendSessionId);
-          toast.warning("Terminal was not opened because the workspace changed while it was starting. Try again.");
+          if (activeProjectRef.current.workspaceId !== startedWorkspaceId) {
+            toast.warning("Terminal was not opened because the workspace changed while it was starting. Try again.");
+          }
           return;
-        }
-        if (typeCommand) {
-          await writeTerminal({ sessionId: backendSessionId, data: `${fullCommand}\r` });
         }
         if (options.view === "chat") {
           saveLastChatAgentId(agent.name);
@@ -7550,8 +7589,16 @@ function WorkspaceApp({
     filter: activeProject.target?.kind === "pairedDaemon" ? "paired" : "ssh",
     machine: sshHostId ? { kind: "ssh", hostId: sshHostId } : undefined,
   });
+  const openRemoteMachineSettingsRef = useRef(openRemoteMachineSettings);
+  openRemoteMachineSettingsRef.current = openRemoteMachineSettings;
+  const triggerManualRegistrationRetryRef = useRef(triggerManualRegistrationRetry);
+  triggerManualRegistrationRetryRef.current = triggerManualRegistrationRetry;
+  const dismissRegistrationErrorRef = useRef(dismissRegistrationError);
+  dismissRegistrationErrorRef.current = dismissRegistrationError;
+  const closeAccountProjectSessionsRef = useRef(closeAccountProjectSessions);
+  closeAccountProjectSessionsRef.current = closeAccountProjectSessions;
   const activeRegistrationError = registrationError?.workspaceId === activeProject.workspaceId
-    ? `${registrationError.code}: ${registrationError.message}`
+    ? formatIpcErrorSummary(registrationError)
     : undefined;
   const permissionsSummary = useMemo(() => {
     if (!onboardingPermissions) return null;
@@ -7572,6 +7619,190 @@ function WorkspaceApp({
     pairedMachineFeaturesEnabled &&
     (state.workspaceId !== activeProject.workspaceId || state.layout.tabs.length === 0) &&
     (sshInitializing || Boolean(activeRegistrationError));
+
+  // Surface workspace-level errors via the unified Sonner toast stack instead of top banners.
+  const showPairedTerminalsUnavailableToast = !activeRemoteHost && pairedTerminalsUnavailable;
+  useEffect(() => {
+    const toastId = "paired-terminals-unavailable";
+    if (!showPairedTerminalsUnavailableToast) {
+      toast.dismiss(toastId);
+      return;
+    }
+    toast.warning("Paired daemon terminal support is unavailable.", {
+      id: toastId,
+      description: "Enable paired projects in Settings with a compatible native proxy. Saved tabs and panes are preserved.",
+      duration: Infinity,
+    });
+    return () => {
+      toast.dismiss(toastId);
+    };
+  }, [showPairedTerminalsUnavailableToast]);
+
+  const showLocalRegistrationToast =
+    !activeRemoteHost &&
+    activeProject.target?.kind !== "ssh" &&
+    activeProject.target?.kind !== "pairedDaemon" &&
+    registrationError?.workspaceId === activeProject.workspaceId;
+  useEffect(() => {
+    const toastId = "daemon-connection-error";
+    if (!showLocalRegistrationToast || !registrationError) {
+      toast.dismiss(toastId);
+      return;
+    }
+    const capturedWorkspaceId = registrationError.workspaceId;
+    const errorPayload = {
+      code: registrationError.code,
+      message: registrationError.message,
+      details: registrationError.details,
+    };
+    let programmaticDismiss = false;
+    toast.custom(
+      (id) => (
+        <DaemonConnectionBanner
+          variant="toast"
+          error={errorPayload}
+          onRetry={() => {
+            programmaticDismiss = true;
+            toast.dismiss(id);
+            triggerManualRegistrationRetryRef.current();
+          }}
+          onDismiss={() => {
+            programmaticDismiss = true;
+            toast.dismiss(id);
+            if (activeProjectRef.current.workspaceId === capturedWorkspaceId) {
+              setRegistrationError((current) =>
+                current?.workspaceId === capturedWorkspaceId ? null : current,
+              );
+            }
+          }}
+        />
+      ),
+      {
+        id: toastId,
+        duration: Infinity,
+        onDismiss: () => {
+          if (!programmaticDismiss && activeProjectRef.current.workspaceId === capturedWorkspaceId) {
+            setRegistrationError((current) =>
+              current?.workspaceId === capturedWorkspaceId ? null : current,
+            );
+          }
+        },
+      },
+    );
+    return () => {
+      programmaticDismiss = true;
+      toast.dismiss(toastId);
+    };
+  }, [showLocalRegistrationToast, registrationError]);
+
+  const showDaemonUpgradeToast = !activeRemoteHost && isPrimary && accountProjects.sessionsKept.length > 0;
+  useEffect(() => {
+    const toastId = "daemon-upgrade-required";
+    if (!showDaemonUpgradeToast) {
+      toast.dismiss(toastId);
+      return;
+    }
+    toast.custom(
+      (id) => (
+        <DaemonConnectionBanner
+          variant="toast"
+          error={{ code: "DAEMON_UPGRADE_REQUIRED", message: "The background service cannot end a removed project's sessions yet." }}
+          onRetry={() => {
+            for (const entry of accountProjectsRef.current.sessionsKept) {
+              closeAccountProjectSessionsRef.current(entry);
+            }
+          }}
+          onDismiss={() => toast.dismiss(id)}
+        />
+      ),
+      { id: toastId, duration: Infinity },
+    );
+    return () => {
+      toast.dismiss(toastId);
+    };
+  }, [showDaemonUpgradeToast]);
+
+  const showRemoteRegistrationToast =
+    !activeRemoteHost &&
+    registrationError?.workspaceId === activeProject.workspaceId &&
+    ((activeProject.target?.kind === "ssh" && !showSshStatus) || activeProject.target?.kind === "pairedDaemon");
+  const remoteRegistrationTargetKind = activeProject.target?.kind;
+  useEffect(() => {
+    const toastId = "remote-registration-error";
+    if (!showRemoteRegistrationToast || !registrationError) {
+      toast.dismiss(toastId);
+      return;
+    }
+    const capturedWorkspaceId = registrationError.workspaceId;
+    const title = remoteRegistrationTargetKind === "ssh" ? "SSH connection failed" : "Paired machine unavailable";
+    const summary = formatIpcErrorSummary(registrationError);
+    let programmaticDismiss = false;
+    toast.custom(
+      (id) => (
+        <div
+          role="alert"
+          data-testid="remote-registration-error"
+          data-native-terminal-yield="off"
+          className="flex w-[min(26rem,calc(100vw-2rem))] flex-col gap-2 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-2xl"
+        >
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-foreground">{title}</div>
+            <div className="mt-0.5 select-text break-words text-[12px] text-muted-foreground">{summary}</div>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="h-7 shrink-0 text-[11px]"
+              onClick={() => {
+                programmaticDismiss = true;
+                toast.dismiss(id);
+                triggerManualRegistrationRetryRef.current();
+              }}
+            >
+              Retry
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 text-[11px]"
+              onClick={() => openRemoteMachineSettingsRef.current()}
+            >
+              Open Remote Settings
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 shrink-0 text-[11px]"
+              onClick={() => {
+                programmaticDismiss = true;
+                toast.dismiss(id);
+                dismissRegistrationErrorRef.current();
+              }}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </div>
+      ),
+      {
+        id: toastId,
+        duration: Infinity,
+        onDismiss: () => {
+          if (!programmaticDismiss && activeProjectRef.current.workspaceId === capturedWorkspaceId) {
+            dismissRegistrationErrorRef.current();
+          }
+        },
+      },
+    );
+    return () => {
+      programmaticDismiss = true;
+      toast.dismiss(toastId);
+    };
+  }, [showRemoteRegistrationToast, registrationError, remoteRegistrationTargetKind]);
 
   // The worktree/terminal workspace stays mounted in every mode: unmounting it would tear down
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
@@ -7915,79 +8146,10 @@ function WorkspaceApp({
           isSharing={remoteBrowserSharingActive}
           onReclaim={handleReclaimRemoteBrowser}
         />
-        {!activeRemoteHost && pairedTerminalsUnavailable ? <div role="alert" className="px-4 py-3 text-sm text-muted-foreground">
-          Paired daemon terminal support is unavailable. Enable paired projects in Settings with a compatible native proxy. Saved tabs and panes are preserved.
-        </div> : null}
-        {!activeRemoteHost &&
-        activeProject.target?.kind !== "ssh" &&
-        activeProject.target?.kind !== "pairedDaemon" &&
-        registrationError?.workspaceId === activeProject.workspaceId ? (
-          <DaemonConnectionBanner
-            error={{
-              code: registrationError.code,
-              message: registrationError.message,
-              details: registrationError.details,
-            }}
-            onRetry={triggerManualRegistrationRetry}
-          />
-        ) : null}
-        {!activeRemoteHost && isPrimary && accountProjects.sessionsKept.length > 0 ? (
-          <DaemonConnectionBanner
-            error={{ code: "DAEMON_UPGRADE_REQUIRED", message: "The background service cannot end a removed project's sessions yet." }}
-            onRetry={() => { for (const entry of accountProjectsRef.current.sessionsKept) closeAccountProjectSessions(entry); }}
-          />
-        ) : null}
         {!activeRemoteHost ? (
           <DaemonSupervisionBanner
             refreshKey={`${registrationError?.code ?? ""}:${registrationAttempt}`}
           />
-        ) : null}
-        {/* An SSH project with saved tabs keeps its panes on screen instead of the full-pane status,
-            and a paired project has no such status at all: both still need a retryable error. */}
-        {!activeRemoteHost &&
-        registrationError?.workspaceId === activeProject.workspaceId &&
-        ((activeProject.target?.kind === "ssh" && !showSshStatus) || activeProject.target?.kind === "pairedDaemon") ? (
-          <div
-            role="alert"
-            data-testid="remote-registration-error"
-            className="flex items-start gap-3 border-b border-border bg-card px-4 py-3"
-          >
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-foreground">
-                {activeProject.target?.kind === "ssh" ? "SSH connection failed" : "Paired machine unavailable"}
-              </div>
-              <div className="mt-0.5 select-text break-words text-[12px] text-muted-foreground">
-                {registrationError.code}: {registrationError.message}
-              </div>
-            </div>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              className="h-7 shrink-0 text-[11px]"
-              onClick={triggerManualRegistrationRetry}
-            >
-              Retry
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 shrink-0 text-[11px]"
-              onClick={openRemoteMachineSettings}
-            >
-              Open Remote Settings
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-7 shrink-0 text-[11px]"
-              onClick={dismissRegistrationError}
-            >
-              Dismiss
-            </Button>
-          </div>
         ) : null}
         {!activeRemoteHost ? (
           <BroadcastBanner
@@ -8520,6 +8682,31 @@ function WorkspaceApp({
                 (project.workspaceId === activeProjectRef.current.workspaceId ? activeWorktreeRef.current : null) ??
                 stateRef.current.worktrees.find((wt) => resolveWorktreeOwnerId(wt, projectsRef.current, project.workspaceId) === project.workspaceId) ??
                 stateRef.current.worktrees[0];
+              const resumeStartup = {
+                kind: "agentResume" as const,
+                agentType: entry.provider,
+                // AgentProviderSession rejects an explicit null transcriptPath, so drop it
+                // rather than widening the wire type for one optional field.
+                providerSession: {
+                  key: entry.providerSession.key,
+                  id: entry.providerSession.id,
+                  ...(typeof entry.providerSession.transcriptPath === "string"
+                    ? { transcriptPath: entry.providerSession.transcriptPath }
+                    : {}),
+                },
+              };
+              const label = agentHistoryProviderLabel(entry.provider);
+              if (targetWorktree && project.workspaceId === activeProjectRef.current.workspaceId) {
+                setHistoryProject(null);
+                const tabId = await openTab(targetWorktree, label, undefined, undefined, undefined, {
+                  cwd: entry.cwd || targetWorktree.path || project.repoRoot,
+                  startup: resumeStartup,
+                });
+                if (tabId === null) {
+                  toast.warning("The agent could not be resumed into a tab, so its session was closed.");
+                }
+                return;
+              }
               await ensureTerminalEvents().catch(() => undefined);
               const grid = await measureInitialGeometry({
                 kind: "newTab",
@@ -8530,21 +8717,8 @@ function WorkspaceApp({
                 worktree: targetWorktree ? worktreeIdentity(targetWorktree) : null,
                 cwd: entry.cwd || targetWorktree?.path || project.repoRoot,
                 ...initialGridFields(grid),
-                startup: {
-                  kind: "agentResume",
-                  agentType: entry.provider,
-                  // AgentProviderSession rejects an explicit null transcriptPath, so drop it
-                  // rather than widening the wire type for one optional field.
-                  providerSession: {
-                    key: entry.providerSession.key,
-                    id: entry.providerSession.id,
-                    ...(typeof entry.providerSession.transcriptPath === "string"
-                      ? { transcriptPath: entry.providerSession.transcriptPath }
-                      : {}),
-                  },
-                },
+                startup: resumeStartup,
               });
-              const label = agentHistoryProviderLabel(entry.provider);
               const tabId = targetWorktree
                 ? await openTab(targetWorktree, label, {
                     sessionId: spawned.sessionId,

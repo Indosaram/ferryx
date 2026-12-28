@@ -1,4 +1,4 @@
-import { AlertCircle } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 import { useState } from "react";
 
 import {
@@ -94,7 +94,7 @@ function UpdatePendingActions(props: {
       </div>
       {notice ? <div className="text-[12px] text-status-warning">{notice}</div> : null}
       {confirming && pending.liveSessions !== null ? (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="text-[12px]" data-testid="daemon-restart-confirm-text">
             {restartConfirmMessage(pending.liveSessions)}
           </span>
@@ -122,8 +122,10 @@ function UpdatePendingActions(props: {
 export function DaemonConnectionBanner(props: {
   error: ProjectConnectionError;
   onRetry: () => void;
+  variant?: "banner" | "toast";
+  onDismiss?: () => void;
 }): JSX.Element {
-  const { error, onRetry } = props;
+  const { error, onRetry, variant = "banner", onDismiss } = props;
 
   let title = "Couldn't open this project";
   let body = error.message;
@@ -140,7 +142,12 @@ export function DaemonConnectionBanner(props: {
     <div
       role="alert"
       data-testid="daemon-connection-banner"
-      className="flex items-start gap-3 border-b border-border bg-card px-4 py-3"
+      data-native-terminal-yield={variant === "toast" ? "off" : undefined}
+      className={
+        variant === "toast"
+          ? "flex w-[min(26rem,calc(100vw-2rem))] items-start gap-3 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-2xl"
+          : "flex items-start gap-3 border-b border-border bg-card px-4 py-3"
+      }
     >
       <AlertCircle
         aria-hidden="true"
@@ -160,16 +167,28 @@ export function DaemonConnectionBanner(props: {
         </div>
       </div>
 
-      <Button
-        type="button"
-        variant="secondary"
-        size="sm"
-        className="h-7 shrink-0 text-[11px]"
-        data-testid="daemon-connection-retry"
-        onClick={onRetry}
-      >
-        Retry
-      </Button>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          className="h-7 shrink-0 text-[11px]"
+          data-testid="daemon-connection-retry"
+          onClick={onRetry}
+        >
+          Retry
+        </Button>
+        {onDismiss ? (
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={onDismiss}
+            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <X className="size-3.5" />
+          </button>
+        ) : null}
+      </div>
     </div>
   );
 }

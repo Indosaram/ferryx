@@ -122,14 +122,22 @@ pub async fn attest_and_pin(
     .map_err(|_| AutoTrustError::Timeout)?
 }
 
-/// Shared HTTP client for account attestation requests (bounded per request).
+/// Shared HTTP client for account attestation requests (bounded per request), rebuilt when the
+/// local network epoch changes so idle keep-alive sockets on a dead interface are dropped.
 pub fn account_http() -> reqwest::Client {
-    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(AUTO_TRUST_TIMEOUT)
-            .build()
-            .unwrap_or_default()
-    })
-    .clone()
+    static HTTP: std::sync::LazyLock<parking_lot::Mutex<Option<(u64, reqwest::Client)>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+    let mut guard = HTTP.lock();
+    let epoch = super::direct_route::network_epoch();
+    if let Some((cached_epoch, client)) = guard.as_ref() {
+        if *cached_epoch == epoch {
+            return client.clone();
+        }
+    }
+    let fresh = reqwest::Client::builder()
+        .timeout(AUTO_TRUST_TIMEOUT)
+        .build()
+        .unwrap_or_default();
+    *guard = Some((epoch, fresh.clone()));
+    fresh
 }

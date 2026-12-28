@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegisteredProject } from "./lib/tauri";
 import type { RegisteredRemoteProject } from "./lib/remoteProject";
@@ -13,6 +13,8 @@ const native = vi.hoisted(() => ({
   onTerminalRemoteStatus: vi.fn(),
   remoteStatusHandler: null as null | ((status: import("./lib/types").TerminalRemoteStatus) => void),
   reconnect: null as null | ((sessionId: string) => Promise<void>),
+  openNewShell: null as null | ((sessionId: string) => Promise<void>),
+  sessions: {} as Record<string, import("./lib/types").TerminalSession>,
   refresh: null as null | ((sessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void),
   remoteSelection: null as null | ((payload: import("./lib/tauri").RemoteSelectionRequestedPayload) => void),
   closeGuard: null as null | (() => Promise<void>),
@@ -99,9 +101,10 @@ vi.mock("./lib/sessionLifecycle", async (importOriginal) => {
     },
   };
 });
-const toastMocks = vi.hoisted(() => ({ warning: vi.fn() }));
+const toastMocks = vi.hoisted(() => ({ warning: vi.fn(), dismiss: null as null | (() => void) }));
 vi.mock("./components/ui/sonner", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./components/ui/sonner")>();
+  toastMocks.dismiss = () => actual.toast.dismiss();
   return { ...actual, toast: Object.assign(actual.toast, { warning: toastMocks.warning }) };
 });
 vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: ({ initialSection, remoteContext, onClose, onOpenMachineProject }: {
@@ -115,14 +118,16 @@ vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: ({ initialSectio
   <button onClick={onClose}>Close settings</button>
   <button onClick={() => onOpenMachineProject?.({ kind: "pairedDaemon", hostId: "h", generation: "1" }, { page: "machines", filter: "all" })}>Open paired project</button>
 </div> }));
-vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTab, onCloseTab, onSplitPane, layout, onReconnectSshSession, onRefreshSessionIdentity }: {
+vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTab, onCloseTab, onSplitPane, layout, sessions, onReconnectSshSession, onOpenNewShell, onRefreshSessionIdentity }: {
   onAddTab: () => void;
   onCloseTab: (tabId: string) => void;
   onSplitPane: (tabId: string, leafId: string, direction: "horizontal") => void;
   layout: import("./lib/types").LayoutState;
+  sessions: Record<string, import("./lib/types").TerminalSession>;
   onReconnectSshSession: (sessionId: string) => Promise<void>;
+  onOpenNewShell: (sessionId: string) => Promise<void>;
   onRefreshSessionIdentity: (sessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void;
-}) => { native.reconnect = onReconnectSshSession; native.refresh = onRefreshSessionIdentity; return <div>
+}) => { native.reconnect = onReconnectSshSession; native.openNewShell = onOpenNewShell; native.sessions = sessions; native.refresh = onRefreshSessionIdentity; return <div>
   <output data-testid="active-tab">{layout.activeTabId}</output>
   <button onClick={() => onAddTab()}>New remote tab</button>
   <button onClick={() => { if (layout.activeTabId) onCloseTab(layout.activeTabId); }}>Close remote tab</button>
@@ -203,6 +208,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  toastMocks.dismiss?.();
   cleanup();
   remoteHostStore.reset(); clearWorkspaceSnapshot(); clearHmrWorkspaceState();
   resetAttentionStoreForTests();
@@ -565,34 +571,49 @@ describe("App SSH project lifecycle", () => {
     expect(screen.queryByTestId("empty-workspace-view")).not.toBeInTheDocument();
     await act(async () => { restore.resolve(null); await restore.promise; });
     expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
+    // First tab opens immediately in connecting state while spawn is in flight.
+    expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
     expect(screen.queryByTestId("empty-workspace-view")).not.toBeInTheDocument();
+    const pendingTabId = screen.getByTestId("active-tab").textContent;
+    expect(pendingTabId).toBeTruthy();
+    const pendingSession = Object.values(native.sessions)[0];
+    expect(pendingSession).toMatchObject({ backendSessionId: null, lifecycle: "working", reconnectLifecycle: "spawning" });
     await act(async () => { spawn.resolve({ sessionId: "connected", daemonEpoch: "epoch", session: { sessionId: "connected", incarnation: "life:connected", cwd: remote.repoRoot, cols: 80, rows: 24, running: true } }); await spawn.promise; });
 
-    // Then the terminal replaces progress, without an extra tab.
+    // Then the same tab binds to the spawned session without an extra tab.
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
-    expect(screen.getByTestId("active-tab")).not.toBeEmptyDOMElement();
+    expect(screen.getByTestId("active-tab").textContent).toBe(pendingTabId);
+    expect(native.sessions[pendingSession.id]).toMatchObject({ backendSessionId: "connected", reconnectLifecycle: "idle" });
     expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
   });
 
-  it("shows progress for manual first-tab creation and allows retry after failure", async () => {
+  it("opens a connecting tab immediately for manual first-tab creation and allows inline retry after failure", async () => {
     seed([remote]);
     await mount();
     expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
     const spawn = deferred<Awaited<ReturnType<typeof import("./lib/tauri").spawnTerminalDetailed>>>();
     native.spawnTerminalDetailed.mockReturnValueOnce(spawn.promise);
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
-    expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
     expect(screen.queryByTestId("empty-workspace-view")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
+    const tabId = screen.getByTestId("active-tab").textContent;
+    expect(tabId).toBeTruthy();
+    const pendingSession = Object.values(native.sessions)[0];
+    expect(pendingSession).toMatchObject({ backendSessionId: null, lifecycle: "working", reconnectLifecycle: "spawning" });
     await act(async () => {
       spawn.reject({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
       await spawn.promise.catch(() => undefined);
     });
-    expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "false");
-    expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("SSH_CONNECT_FAILED");
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry connection" })); });
+    expect(native.sessions[pendingSession.id]).toMatchObject({
+      backendSessionId: null,
+      lifecycle: "exited",
+      reconnectLifecycle: "idle",
+      recoveryState: { phase: "startFailed", reason: "Connection refused" },
+    });
+    await act(async () => { await native.openNewShell!(pendingSession.id); });
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
-    expect(screen.getByTestId("active-tab")).not.toBeEmptyDOMElement();
+    expect(screen.getByTestId("active-tab").textContent).toBe(tabId);
+    expect(native.sessions[pendingSession.id].backendSessionId).toBeTruthy();
   });
 
   it("replaces registration failure with progress on explicit retry", async () => {
@@ -618,14 +639,14 @@ describe("App SSH project lifecycle", () => {
     await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
     native.registerRemoteProject.mockRejectedValueOnce({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
     await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
-    const banner = screen.getByTestId("remote-registration-error");
+    const banner = await screen.findByTestId("remote-registration-error");
     expect(banner).toHaveAttribute("role", "alert");
     expect(banner).toHaveTextContent("SSH_CONNECT_FAILED");
     expect(screen.getByTestId("active-tab").textContent).toBe(savedTab);
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
     const attempts = native.registerRemoteProject.mock.calls.length;
 
-    // When: the user invokes the banner action.
+    // When: the user invokes the toast action.
     await act(async () => {
       fireEvent.click(within(banner).getByRole("button", { name: action === "retry" ? "Retry" : "Open Remote Settings" }));
       if (action === "settings") await import("./components/SettingsDialog");
@@ -635,7 +656,7 @@ describe("App SSH project lifecycle", () => {
     if (action === "retry") {
       expect(native.registerRemoteProject).toHaveBeenCalledTimes(attempts + 1);
       expect(native.registerRemoteProject).toHaveBeenLastCalledWith({ workspaceId: remote.workspaceId, hostId: "build", repoPath: remote.repoRoot });
-      expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument());
       expect(screen.getByTestId("active-tab").textContent).toBe(savedTab);
     } else {
       expect(screen.getByTestId("settings-section")).toHaveTextContent("remote");
@@ -651,13 +672,13 @@ describe("App SSH project lifecycle", () => {
     seed([paired]);
     native.listPairedProjectWorktrees.mockRejectedValue({ code: "PAIRED_HOST_UNAVAILABLE", message: "Machine offline" });
     await mount();
-    const banner = screen.getByTestId("remote-registration-error");
+    const banner = await screen.findByTestId("remote-registration-error");
     expect(banner).toHaveAttribute("role", "alert");
     expect(banner).toHaveTextContent("PAIRED_HOST_UNAVAILABLE");
     const attempts = native.listPairedProjectWorktrees.mock.calls.length;
     native.listPairedProjectWorktrees.mockResolvedValue([]);
 
-    // When: the user invokes the banner action.
+    // When: the user invokes the toast action.
     await act(async () => {
       fireEvent.click(within(banner).getByRole("button", { name: action === "retry" ? "Retry" : "Open Remote Settings" }));
       if (action === "settings") await import("./components/SettingsDialog");
@@ -667,7 +688,7 @@ describe("App SSH project lifecycle", () => {
     if (action === "retry") {
       expect(native.listPairedProjectWorktrees.mock.calls.length).toBeGreaterThan(attempts);
       expect(native.listPairedProjectWorktrees).toHaveBeenLastCalledWith(expect.objectContaining({ workspaceId: paired.workspaceId, target: paired.target }));
-      expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument());
       expect(native.registerProject).not.toHaveBeenCalled();
       expect(native.registerRemoteProject).not.toHaveBeenCalled();
     } else {
@@ -990,13 +1011,13 @@ describe("App SSH project lifecycle", () => {
     await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
     native.registerRemoteProject.mockRejectedValue({ code: "IO_ERROR", message: "SSH operation timed out" });
     await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
-    const banner = screen.getByTestId("remote-registration-error");
+    const banner = await screen.findByTestId("remote-registration-error");
     const attemptsAfterFail = native.registerRemoteProject.mock.calls.length;
 
     await act(async () => {
       fireEvent.click(within(banner).getByRole("button", { name: "Dismiss" }));
     });
-    expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument());
 
     await act(async () => { window.dispatchEvent(new Event("focus")); });
     expect(native.registerRemoteProject).toHaveBeenCalledTimes(attemptsAfterFail);

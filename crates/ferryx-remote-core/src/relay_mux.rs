@@ -903,7 +903,7 @@ struct ClientChannels {
     inbound: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
     dead: bool,
     last_inbound: Instant,
-    inbound_seq: u64,
+    pong_seq: u64,
     /// When a channel was last opened or closed.
     last_channel_change: tokio::time::Instant,
     tasks: Vec<tokio::task::AbortHandle>,
@@ -1003,7 +1003,7 @@ impl RelayMuxClient {
                 inbound: HashMap::new(),
                 dead: false,
                 last_inbound: Instant::now(),
-                inbound_seq: 0,
+                pong_seq: 0,
                 last_channel_change: tokio::time::Instant::now(),
                 tasks: Vec::new(),
             }),
@@ -1117,7 +1117,7 @@ impl RelayMuxClient {
         !self.channels.lock().unwrap_or_else(|p| p.into_inner()).dead
     }
 
-    /// Triggers an immediate `Ping` probe; if no inbound frame arrives within the short reprobe
+    /// Triggers an immediate `Ping` probe; if no `Pong` arrives within the short reprobe
     /// grace, the mux is marked dead so callers redial on the new network interface promptly.
     pub fn probe_liveness_now(&self) {
         if self.is_live() {
@@ -1293,7 +1293,6 @@ async fn client_read_task<R: AsyncRead + Unpin>(
         {
             let mut state = mux.channels.lock().unwrap_or_else(|p| p.into_inner());
             state.last_inbound = Instant::now();
-            state.inbound_seq = state.inbound_seq.wrapping_add(1);
             match kind {
                 MuxKind::Data => {
                     if let Some(sender) = state.inbound.get(&channel) {
@@ -1310,6 +1309,7 @@ async fn client_read_task<R: AsyncRead + Unpin>(
                         .push_control(encode_mux_frame(0, MuxKind::Pong, payload));
                 }
                 MuxKind::Pong => {
+                    state.pong_seq = state.pong_seq.wrapping_add(1);
                     // An empty or foreign payload answers no measurement. Sending fails only
                     // when nothing is measuring.
                     if let Ok(sequence) = <[u8; 8]>::try_from(payload) {
@@ -1332,7 +1332,7 @@ async fn client_ping_task(
     probe_now: Arc<Notify>,
 ) {
     struct ReprobeWindow {
-        baseline_seq: u64,
+        baseline_pong_seq: u64,
         deadline: tokio::time::Instant,
     }
     let mut ticker = tokio::time::interval(ping_interval);
@@ -1356,13 +1356,13 @@ async fn client_ping_task(
                 return;
             }
             if let Some(window) = &reprobe {
-                if state.inbound_seq != window.baseline_seq {
+                if state.pong_seq != window.baseline_pong_seq {
                     reprobe = None;
                 }
             }
             if woke_by_probe && reprobe.is_none() {
                 reprobe = Some(ReprobeWindow {
-                    baseline_seq: state.inbound_seq,
+                    baseline_pong_seq: state.pong_seq,
                     deadline: tokio::time::Instant::now() + reprobe_grace,
                 });
             }

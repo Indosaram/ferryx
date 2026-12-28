@@ -14,6 +14,9 @@ const REASON_COPY: Record<string, string> = {
   owner_unknown: "Waiting for the machine to confirm this session.",
   owner_unavailable: "The machine isn't answering yet. Ferryx keeps trying.",
   timeout: "The machine took too long to answer. Ferryx keeps trying.",
+  TIMEOUT: "The machine took too long to answer. Retry to reconnect.",
+  HOST_UNAVAILABLE: "The machine isn't answering yet. Retry to reconnect.",
+  OPERATION_OUTCOME_UNKNOWN: "The request timed out before the machine confirmed the result.",
   stream_ended: "The output stream ended. Ferryx keeps trying.",
   SESSION_EXPIRED: "This session expired on the machine.",
   SESSION_NOT_FOUND: "This session is no longer running on the machine.",
@@ -64,7 +67,7 @@ function sshInstallFailureReason(details: Record<string, unknown> | undefined): 
 export function spawnFailureReason(error: { code: string; message: string; details?: Record<string, unknown> }): string {
   if (error.code === "SSH_NODE_INSTALL_FAILED") return sshInstallFailureReason(error.details);
   const copy = SSH_ROUTE_COPY[error.code];
-  if (!copy) return error.message;
+  if (!copy) return error.message.trim() || error.code;
   const running = error.details?.runningVersion;
   const installed = error.details?.installedVersion;
   if (error.code === "SSH_DAEMON_UPGRADE_REQUIRED" && typeof running === "string" && typeof installed === "string") {

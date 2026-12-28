@@ -271,7 +271,7 @@ impl HostTunnel {
 impl OfferTunnel for HostTunnel {
     fn request<'a>(
         &'a self,
-        http: &'a reqwest::Client,
+        _http: &'a reqwest::Client,
         method: &'static str,
         route: &'a [&'a str],
         body: Option<Vec<u8>>,
@@ -288,8 +288,9 @@ impl OfferTunnel for HostTunnel {
             }
             let relay_origin =
                 ferryx_remote_core::relay_url::live_relay_url(&self.host.relay_origin);
+            let http = super::client::shared_http();
             let target = SecureTarget {
-                http,
+                http: &http,
                 host_id: &self.host.host_id,
                 generation: self.generation,
                 relay_origin: &relay_origin,

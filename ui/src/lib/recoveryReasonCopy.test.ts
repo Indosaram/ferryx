@@ -9,6 +9,11 @@ describe("recoveryReasonCopy", () => {
     expect(recoveryReasonCode("PAIRED_HOST_UNAUTHORIZED")).toBe("PAIRED_HOST_UNAUTHORIZED");
     expect(recoveryReasonCopy("SESSION_NOT_FOUND")).not.toContain("SESSION_NOT_FOUND");
     expect(recoveryReasonCopy("STALE_EPOCH")).not.toContain("STALE_EPOCH");
+    expect(recoveryReasonCopy("TIMEOUT")).not.toContain("TIMEOUT");
+    expect(recoveryReasonCopy("TIMEOUT")).not.toBe("Recovery stopped for an unexpected reason.");
+    expect(recoveryReasonCode("TIMEOUT")).toBe("TIMEOUT");
+    expect(recoveryReasonCopy("HOST_UNAVAILABLE")).not.toBe("Recovery stopped for an unexpected reason.");
+    expect(recoveryReasonCopy("OPERATION_OUTCOME_UNKNOWN")).not.toBe("Recovery stopped for an unexpected reason.");
   });
 
   it("hides unknown code-like tokens behind a generic sentence and preserves plain sentences", () => {
