@@ -73,6 +73,8 @@ const MAX_ARGS = 24_000;
 // A process in which no new test starts for this long is stuck. A whole library shard takes one to
 // three minutes; an integration target may take longer in total than this, one test at a time.
 const CHUNK_TIMEOUT_MS = 600_000;
+// Tests that take at least this long are named in the result, to keep the slices even.
+const SLOW_SECONDS = 5;
 // Integration targets that spawn `ferryx-relay` from the split `crates/ferryx-relay` crate.
 export const RELAY_BIN_TARGETS = new Set(["relay_two_node", "relay_node_processes", "relay_mixed_versions", "relay_resume_matrix"]);
 
@@ -117,6 +119,35 @@ export function osOnly(source, platform) {
 
 export function shardOf(tests, shards, index) {
   return tests.filter((_, i) => i % shards === index);
+}
+
+// Suites too slow for one machine, and the number of parts their tests are dealt into.
+const SUITE_PARTS = { relay_two_node: 6 };
+// Measured seconds of the integration units on a hosted Linux runner; one that is not here takes a few.
+export const UNIT_SECONDS = { relay_two_node: 120 };
+
+export const suiteOf = unit => unit.split("/")[0];
+
+export function unitsOf(suites) {
+  return suites.flatMap(s => (SUITE_PARTS[s] ? Array.from({ length: SUITE_PARTS[s] }, (_, i) => `${s}/${i}`) : [s]));
+}
+
+// The tests of a unit, out of all the tests of its suite.
+export function unitTests(unit, names) {
+  const [suite, part] = unit.split("/");
+  return part === undefined ? names : shardOf(names, SUITE_PARTS[suite], Number(part));
+}
+
+// Longest first, each to the slice with the least work so far. Every machine computes the same slices.
+export function balance(units, slices, index, seconds = UNIT_SECONDS) {
+  const cost = u => seconds[u] ?? seconds[suiteOf(u)] ?? 3;
+  const load = Array(slices).fill(0), mine = [];
+  for (const u of units.toSorted((a, b) => cost(b) - cost(a) || (a < b ? -1 : 1))) {
+    const to = load.indexOf(Math.min(...load));
+    load[to] += cost(u);
+    if (to === index) mine.push(u);
+  }
+  return mine;
 }
 
 const listHash = tests => createHash("sha256").update(tests.join("\n")).digest("hex");
@@ -284,23 +315,30 @@ async function build(out, bundle, triple) {
 
 // Runs the named tests of one libtest binary; a test that hangs or kills the process is failed by name.
 export async function runNames(bin, tests, env, limit = CHUNK_TIMEOUT_MS) {
-  const r = { passed: 0, ignored: 0, failed: [], complete: true, log: "" };
+  const r = { passed: 0, ignored: 0, failed: [], complete: true, log: "", slow: [] };
   for (let names of chunk(tests)) {
     for (;;) {
       const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", env, stdout: "pipe", stderr: "pipe" });
       // The limit starts again each time libtest announces the next test.
-      let stuck = setTimeout(() => p.kill("SIGKILL"), limit), running, scanned = 0;
+      let stuck = setTimeout(() => p.kill("SIGKILL"), limit), running, since, scanned = 0;
+      const ended = () => {
+        const seconds = Math.round((Date.now() - since) / 1000);
+        if (running && seconds >= SLOW_SECONDS) r.slow.push({ name: running, seconds });
+      };
       const progress = text => {
         const started = lastStarted(text.slice(text.lastIndexOf("\n", scanned) + 1), names);
         scanned = text.length;
         if (!started || started === running) return;
+        ended();
         running = started;
+        since = Date.now();
         clearTimeout(stuck);
         stuck = setTimeout(() => p.kill("SIGKILL"), limit);
       };
       const [so, se] = await Promise.all([readUntilExit(p.stdout, p.exited, progress), readUntilExit(p.stderr, p.exited)]);
       // The pipes can close before the process is reaped, and only then is its status known.
       await p.exited;
+      ended();
       clearTimeout(stuck);
       r.log += so + se;
       const c = parseRun(so, names.length);
@@ -352,9 +390,10 @@ async function integration({ index, of, from, concurrency }) {
         return existsSync(srcPath) ? osOnly(readFileSync(srcPath, "utf8"), process.platform) : true;
       })
       .sort();
-    const mine = shardOf(allSuites, of, index);
+    const units = unitsOf(allSuites);
+    const mine = balance(units, of, index);
     const jobs = totalmem() < 24 * 2 ** 30 ? ["--jobs", "2"] : [];
-    const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(allSuites), total: allSuites.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine, ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
+    const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(units), total: units.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine, ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], slow: [], unitSeconds: {}, complete: true };
     const started = Date.now();
     const mineStandalone = mine.map(n => standaloneByName.get(n)).filter(Boolean);
     const mineConsolidated = mine.filter(n => !standaloneByName.has(n));
@@ -372,6 +411,7 @@ async function integration({ index, of, from, concurrency }) {
     r.seconds = (Date.now() - started) / 1000;
     for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
     for (const s of r.skipped) console.log(`fleet: SKIPPED ${s.name}: ${s.reason}`);
+    for (const s of r.slow.toSorted((a, b) => b.seconds - a.seconds)) console.log(`fleet: SLOW ${s.seconds}s ${s.name}`);
     console.log(`FLEET_RESULT ${gzipSync(JSON.stringify(r)).toString("base64")}`);
     return !r.complete || r.failed.length ? 1 : 0;
   }
@@ -394,7 +434,7 @@ async function integration({ index, of, from, concurrency }) {
   return !r.complete || r.failed.length ? 1 : 0;
 }
 
-async function runConsolidatedSuites(r, suiteNames, exe, concurrency, compile) {
+async function runConsolidatedSuites(r, units, exe, concurrency, compile) {
   const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   if (process.platform === "darwin" && !env.A12_PROVIDER_FIXTURE_SHELL) {
@@ -403,43 +443,37 @@ async function runConsolidatedSuites(r, suiteNames, exe, concurrency, compile) {
     env.A12_PROVIDER_FIXTURE_SHELL = shell;
   }
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await compile("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
-  if (suiteNames.some(name => RELAY_BIN_TARGETS.has(name))) {
+  if (units.some(u => RELAY_BIN_TARGETS.has(suiteOf(u)))) {
     env.FERRYX_RELAY_BIN = (await compile("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
   }
   const bin = exe("integration", "test");
   const list = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri", env });
-  const rawAll = listed(list.text);
-  const keptAll = parseList(list.text);
-  const bySuiteRaw = new Map(), bySuiteKept = new Map();
-  for (const n of rawAll) {
-    const suite = n.split("::")[0];
-    (bySuiteRaw.get(suite) ?? (bySuiteRaw.set(suite, []), bySuiteRaw.get(suite))).push(n);
-  }
-  for (const n of keptAll) {
-    const suite = n.split("::")[0];
-    (bySuiteKept.get(suite) ?? (bySuiteKept.set(suite, []), bySuiteKept.get(suite))).push(n);
-  }
+  const bySuite = Map.groupBy(listed(list.text).sort(), n => n.split("::")[0]);
 
   const defaultWorkers = process.env.GITHUB_ACTIONS ? 2 : Math.min(hostCpus(), 4);
-  const workers = Math.max(1, Math.min(suiteNames.length || 1, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, defaultWorkers)));
+  const workers = Math.max(1, Math.min(units.length || 1, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, defaultWorkers)));
 
-  const runOne = async suite => {
+  const runOne = async unit => {
+    const suite = suiteOf(unit);
     if (suite === "relay_mixed_versions" && !env.FERRYX_BASE_BIN_DIR) {
       return { skipped: [{ name: suite, reason: "needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR)" }], names: [], listed: 0, passed: 0, ignored: 0, failed: [], complete: true, ran: false, log: "" };
     }
-    const raw = bySuiteRaw.get(suite) ?? [];
-    const names = bySuiteKept.get(suite) ?? [];
+    const raw = unitTests(unit, bySuite.get(suite) ?? []);
+    const names = parseList(raw.map(n => `${n}: test`).join("\n"));
     const skipped = raw.filter(n => !names.includes(n)).map(n => ({ name: n, reason: "needs a real GPU or the omo CLI" }));
     if (!names.length) {
       return { skipped, names: [], listed: 0, passed: 0, ignored: 0, failed: [], complete: list.code === 0, ran: false, log: "" };
     }
     const execWith = async targetEnv => {
+      const started = Date.now();
       const done = await runNames(bin, names, targetEnv);
       done.complete &&= list.code === 0;
       for (const m of done.log.matchAll(/^test (\S+)(?: - should panic)? \.\.\. ignored(?:, (.*))?$/gm)) {
         skipped.push({ name: m[1], reason: m[2] ?? "#[ignore]" });
       }
       return {
+        seconds: Math.round((Date.now() - started) / 1000),
+        slow: done.slow,
         skipped,
         names,
         listed: names.length,
@@ -454,10 +488,12 @@ async function runConsolidatedSuites(r, suiteNames, exe, concurrency, compile) {
     return workers > 1 ? withIsolatedTemp(env, execWith) : execWith(env);
   };
 
-  const outcomes = await runPool(suiteNames, workers, runOne);
-  for (let idx = 0; idx < suiteNames.length; idx++) {
-    const suite = suiteNames[idx], o = outcomes[idx];
+  const outcomes = await runPool(units, workers, runOne);
+  for (let idx = 0; idx < units.length; idx++) {
+    const unit = units[idx], o = outcomes[idx];
     r.skipped.push(...o.skipped);
+    r.slow.push(...(o.slow ?? []));
+    if (o.seconds) r.unitSeconds[unit] = o.seconds;
     r.listed += o.listed;
     r.names.push(...o.names);
     r.passed += o.passed;
