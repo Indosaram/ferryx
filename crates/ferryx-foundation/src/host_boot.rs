@@ -28,7 +28,7 @@ pub fn host_boot_time_ms() -> Option<u64> {
 /// The QA boot-time override from the marker and override values: `None` outside a
 /// `local-split-qa` build, without a non-empty QA run marker, or for an unparsable value.
 pub fn qa_host_boot_override(run_id: Option<&str>, value: Option<&str>) -> Option<u64> {
-    if !cfg!(feature = "local-split-qa") {
+    if !cfg!(any(feature = "local-split-qa", feature = "test-support")) {
         return None;
     }
     if !matches!(run_id, Some(id) if !id.trim().is_empty()) {
@@ -176,7 +176,7 @@ softirq 1277516 0 362035 0 104 46281 0 2 340871 0 528223
 
     #[test]
     fn qa_boot_override_applies_with_the_marker_only_in_qa_builds() {
-        let expected = if cfg!(feature = "local-split-qa") {
+        let expected = if cfg!(any(feature = "local-split-qa", feature = "test-support")) {
             Some(1_769_212_345_000)
         } else {
             None
