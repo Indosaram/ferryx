@@ -60,7 +60,7 @@ describe("moving the panes of a closed window", () => {
         getState: () => view.result.current.state,
         dispatch: view.result.current.dispatchWorkspaceAction,
       }).dispatch(action);
-      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch, { project: (workspaceId) => ({ workspaceId, repoRoot: "/repo" }) }));
+      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch, { projects: ["open", "other", "ended"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo" })) }));
     };
     return { move, state: () => view.result.current.state, dispatch: (action: WorkspaceAction) => view.result.current.dispatchWorkspaceAction(action) };
   }
@@ -97,7 +97,7 @@ describe("moving the panes of a closed window", () => {
       { sessionId: "b-failed", worktreePath: "/repo", running: false, continuity: { state: "failed", owned: true } },
     ]);
     const main = await openMain([{ id: "main", backend: "b-main" }]);
-    const project = (workspaceId: string) => (workspaceId === "removed" ? undefined : { workspaceId, repoRoot: "/repo" });
+    const projects = [{ workspaceId: "open", repoRoot: "/repo" }];
     const answer = (completeness: "complete" | "partial") => async () =>
       Object.assign([...await tauriMocks.listTerminalSessions()], { completeness });
     const closed = saved({
@@ -110,14 +110,35 @@ describe("moving the panes of a closed window", () => {
       dispatch: main.dispatch,
     }).dispatch(action);
 
-    const partial = await moveClosedWindowPanes(closed, async () => null, dispatch, { project, listTerminalSessions: answer("partial") });
+    const partial = await moveClosedWindowPanes(closed, async () => null, dispatch, { projects, listTerminalSessions: answer("partial") });
     expect(partial).toMatchObject({ unknown: true, changed: [] });
     expect(shown(main.state())).toEqual(["main@/repo"]);
 
-    const result = await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { project, listTerminalSessions: answer("complete") }));
+    const result = await act(() => moveClosedWindowPanes(closed, async () => null, dispatch, { projects, listTerminalSessions: answer("complete") }));
     expect(result.changed).toEqual(["open"]);
     expect(shown(main.state())).toEqual(["failed@/repo", "main@/repo", "running@/repo"]);
     expect(getWorkspaceSnapshot("removed")).toBeNull();
+  });
+
+  it("still asks for a save when a retry finds the panes already shown", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const main = await openMain([{ id: "main", backend: "b-main" }]);
+    const closed = saved({ open: [{ id: "theirs", backend: "b-theirs" }] });
+    expect((await main.move(closed)).changed).toEqual(["open"]);
+    expect((await main.move(closed)).changed).toEqual(["open"]);
+    expect(shown(main.state())).toEqual(["main@/repo", "theirs@/repo"]);
+  });
+
+  it("waits while an account placeholder may be the project, and drops its panes once the key is gone", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const closed = saved({ "paired-local": [{ id: "theirs", backend: "b-theirs" }] });
+    closed.workspaces["paired-local"]!.remoteWorkspaceId = "there";
+    const dispatch = vi.fn();
+    const move = (projects: { workspaceId: string; repoRoot: string }[]) =>
+      moveClosedWindowPanes(closed, async () => null, dispatch, { projects });
+    expect(await move([{ workspaceId: "account:machine/there", repoRoot: "" }])).toMatchObject({ unknown: true, changed: [] });
+    expect(await move([])).toMatchObject({ unknown: false, changed: [] });
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("adds them beside this window's own saved panes in a project it has not opened", async () => {

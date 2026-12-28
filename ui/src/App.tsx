@@ -5851,7 +5851,7 @@ function WorkspaceApp({
       window.removeEventListener("ferryx:window-focused", retryTakeover);
     };
   }, [isNativeRuntime, retryTakeover]);
-  useEffect(retryTakeover, [accountProjects.ownProjects, retryTakeover]);
+  useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, retryTakeover]);
   useEffect(() => {
     if (!isNativeRuntime || takingOverRef.current || takenRequestRef.current === takeoverRequest) return;
     // Panes added before the open project's own tabs are restored would take their place.
@@ -5878,7 +5878,7 @@ function WorkspaceApp({
         saved,
         async () => cachedLoadedSessionRef.current ?? await loadSession(),
         dispatchToWorkspace,
-        { project, listTerminalSessions: closedNow ? undefined : listTerminalInventory },
+        { projects: registered, listTerminalSessions: closedNow ? undefined : listTerminalInventory },
       );
       if (moved.unknown) return wait(label);
       moved.named.forEach((sessionId) => named.add(sessionId));
