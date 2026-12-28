@@ -344,6 +344,7 @@ import { emptySidebarWorkspaceIds } from "./state/sidebarWorkspaceState";
 import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./state/shortcutLadder";
 import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
+import { useUnsavedPanes } from "./state/useUnsavedPanes";
 import { publishPersistedLayouts } from "./state/layoutSync";
 import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
@@ -2614,6 +2615,17 @@ function WorkspaceApp({
       && workspaceRestoreStatus === "restored"
       && (activeProject.target?.kind !== "pairedDaemon" || pairedMachineFeaturesEnabled),
     onError: (error) => console.error("Layout sync failed:", error),
+  });
+  useUnsavedPanes({
+    project: activeProject,
+    state,
+    getState: () => stateRef.current,
+    dispatch: dispatchWorkspaceAction,
+    adapter: pairedLayoutAdapterForSync,
+    enabled: isNativeRuntime
+      && registeredProjectId === activeProject.workspaceId
+      && workspaceRestoreStatus === "restored"
+      && (activeProject.target?.kind !== "pairedDaemon" || pairedMachineFeaturesEnabled),
   });
 
   useEffect(() => {
