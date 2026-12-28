@@ -1279,6 +1279,48 @@ describe("Activity Bar shell integration", () => {
       window.removeEventListener("ferryx:browser-shortcut", onShortcut);
     }
   });
+
+  it("drops hidden worktree layout chords and native menu handlers while Remote Desktop mode is active and restores them in Worktrees", async () => {
+    render(<App />);
+    await screen.findByTestId("workspace-surface");
+    await waitFor(() => expect(native.splitRightMenuHandler).toBeTypeOf("function"));
+
+    act(() => { railTab("Remote Desktop").click(); });
+    expect(screen.getByTestId("global-rd-canvas")).toHaveAttribute("data-active", "true");
+    expect(screen.getByTestId("workspace-surface")).toHaveAttribute("hidden");
+
+    workspace.openTab.mockClear();
+    workspace.closeTab.mockClear();
+    workspace.closePane.mockClear();
+    workspace.splitPane.mockClear();
+    workspace.activateTab.mockClear();
+
+    await act(async () => {
+      native.newTerminalMenuHandler?.();
+      native.splitRightMenuHandler?.();
+      native.splitDownMenuHandler?.();
+      native.selectTabMenuHandler?.(1);
+      fireEvent.keyDown(window, { key: "t", code: "KeyT", metaKey: true });
+      fireEvent.keyDown(window, { key: "w", code: "KeyW", metaKey: true });
+      fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true });
+      fireEvent.keyDown(window, { key: "d", code: "KeyD", metaKey: true, shiftKey: true });
+      fireEvent.keyDown(window, { key: "1", code: "Digit1", ctrlKey: true });
+      fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true });
+    });
+
+    expect(workspace.openTab).not.toHaveBeenCalled();
+    expect(workspace.closeTab).not.toHaveBeenCalled();
+    expect(workspace.closePane).not.toHaveBeenCalled();
+    expect(workspace.splitPane).not.toHaveBeenCalled();
+    expect(workspace.activateTab).not.toHaveBeenCalled();
+
+    // Returning to Worktrees restores worktree layout shortcuts.
+    act(() => { railTab("Worktrees").click(); });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "t", code: "KeyT", metaKey: true });
+    });
+    expect(workspace.openTab).toHaveBeenCalled();
+  });
   // Rendering the whole App under jsdom takes several seconds on a cold shared runner, and this
   // case additionally waits on a lazy dynamic import. The deadline only moves past what a loaded
   // machine can exceed; it does not change what the case asserts.

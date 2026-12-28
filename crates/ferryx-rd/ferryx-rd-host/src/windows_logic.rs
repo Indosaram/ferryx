@@ -860,13 +860,18 @@ const KEY_MAP: &[(u16, u16)] = &[
     (90, 0x83),
     (91, 0x68),
     (92, 0x69),
+    (93, 0xDC),
+    (94, 0xC1),
+    (95, 0xC2),
     (96, 0x74),
     (97, 0x75),
     (98, 0x76),
     (99, 0x72),
     (100, 0x77),
     (101, 0x78),
+    (102, 0x1D),
     (103, 0x7A),
+    (104, 0x1C),
     (105, 0x7C),
     (106, 0x7F),
     (107, 0x7D),
@@ -961,6 +966,11 @@ mod input_identity_tests {
             (72, 0xAF),
             (73, 0xAE),
             (74, 0xAD),
+            (93, 0xDC),
+            (94, 0xC1),
+            (95, 0xC2),
+            (102, 0x1D),
+            (104, 0x1C),
             (105, 0x7C),
             (107, 0x7D),
             (113, 0x7E),
@@ -972,6 +982,12 @@ mod input_identity_tests {
         ] {
             assert_eq!(macos_keycode_to_vk(wire), Some(vk));
         }
+        // Backslash (42) remains the canonical reverse lookup for VK_OEM_5 (0xDC).
+        assert_eq!(vk_to_macos_keycode(0xDC), Some(42));
+        assert_eq!(vk_to_macos_keycode(0xC1), Some(94));
+        assert_eq!(vk_to_macos_keycode(0xC2), Some(95));
+        assert_eq!(vk_to_macos_keycode(0x1D), Some(102));
+        assert_eq!(vk_to_macos_keycode(0x1C), Some(104));
     }
 }
 

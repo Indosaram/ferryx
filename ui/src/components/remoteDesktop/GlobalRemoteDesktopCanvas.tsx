@@ -524,6 +524,7 @@ export function GlobalRemoteDesktopCanvas({
                 hostId={session.hostId}
                 label={session.label || session.hostId}
                 visible={selected && active}
+                autoFocus={selected && active}
               />
             </div>
           );

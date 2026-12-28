@@ -872,23 +872,29 @@ pub async fn set_input_capture<R: tauri::Runtime>(
     session_id: Option<String>,
     capture_shortcuts: bool,
     remap_cmd_to_ctrl: bool,
+    fullscreen: Option<bool>,
 ) -> Result<(), IpcError> {
     let label = window.label().to_owned();
+    let fullscreen = fullscreen.unwrap_or(false);
     if let Some(ref sid) = session_id {
         if let Some(entry) = find_session(sid) {
             entry.mapper.lock().set_remap_cmd_to_ctrl(remap_cmd_to_ctrl);
             *entry.capture_state.lock() = Some(state.clone());
+            if (capture_shortcuts || fullscreen) && window.is_focused().unwrap_or(false) {
+                state.note_window_focus(&label, true);
+            }
             state.set_capture(
                 label,
                 Some(sid.clone()),
                 capture_shortcuts,
                 remap_cmd_to_ctrl,
+                fullscreen,
             );
         } else {
             state.clear_session(sid);
         }
     } else {
-        state.set_capture(label, None, false, remap_cmd_to_ctrl);
+        state.set_capture(label, None, false, remap_cmd_to_ctrl, false);
     }
     Ok(())
 }
@@ -1941,6 +1947,7 @@ mod tests {
                 Some(session_id.to_owned()),
                 true,
                 true,
+                None,
             )
         };
         capture(&other.session_id).await.unwrap();
@@ -1952,6 +1959,123 @@ mod tests {
         assert_eq!(state.page("main"), page);
         assert!(is_microphone_there(&other));
         remove_session(&other.session_id);
+    }
+
+    #[tokio::test]
+    async fn capture_state_isolates_windows_tracks_fullscreen_and_focus_and_protects_active_owner()
+    {
+        use crate::state::RdCaptureMode;
+        use std::sync::atomic::AtomicUsize;
+
+        let app = tauri::test::mock_app();
+        app.manage(RemoteDesktopState::default());
+        let win_a = tauri::WebviewWindowBuilder::new(&app, "win-a", Default::default())
+            .build()
+            .unwrap();
+        let win_b = tauri::WebviewWindowBuilder::new(&app, "win-b", Default::default())
+            .build()
+            .unwrap();
+        let state = app.state::<RemoteDesktopState>();
+        let observer_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&observer_calls);
+        state.set_capture_observer(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let (sess_a, ..) = session_of(&state.page("win-a"));
+        let (sess_a2, ..) = session_of(&state.page("win-a"));
+        let (sess_b, ..) = session_of(&state.page("win-b"));
+        register_session(&state, &sess_a).unwrap();
+        register_session(&state, &sess_a2).unwrap();
+        register_session(&state, &sess_b).unwrap();
+
+        // Fullscreen capture on win-a and windowed capture on win-b coexist independently.
+        set_input_capture(
+            win_a.as_ref().window(),
+            state.inner(),
+            Some(sess_a.session_id.clone()),
+            true,
+            true,
+            Some(true),
+        )
+        .await
+        .unwrap();
+        set_input_capture(
+            win_b.as_ref().window(),
+            state.inner(),
+            Some(sess_b.session_id.clone()),
+            true,
+            true,
+            Some(false),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            state.capture_mode_for_window("win-a"),
+            RdCaptureMode::Fullscreen
+        );
+        assert_eq!(
+            state.capture_mode_for_window("win-b"),
+            RdCaptureMode::Windowed
+        );
+        assert!(state.is_window_capturing_fullscreen("win-a"));
+        assert!(!state.is_window_capturing_fullscreen("win-b"));
+
+        // Non-owning session disabling capture in win-a must not clobber sess_a.
+        set_input_capture(
+            win_a.as_ref().window(),
+            state.inner(),
+            Some(sess_a2.session_id.clone()),
+            false,
+            true,
+            Some(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.capture_mode_for_window("win-a"),
+            RdCaptureMode::Fullscreen
+        );
+
+        // Fullscreen active label tracks OS window focus strictly.
+        assert_eq!(state.active_fullscreen_window_label(), None);
+        state.note_window_focus("win-a", true);
+        assert_eq!(
+            state.active_fullscreen_window_label().as_deref(),
+            Some("win-a")
+        );
+        state.note_window_focus("win-b", true);
+        assert_eq!(state.active_fullscreen_window_label(), None);
+        state.note_window_focus("win-a", true);
+        assert_eq!(
+            state.active_fullscreen_window_label().as_deref(),
+            Some("win-a")
+        );
+        state.note_window_focus("win-a", false);
+        assert_eq!(state.active_fullscreen_window_label(), None);
+
+        // Clearing win-b leaves win-a untouched.
+        set_input_capture(
+            win_b.as_ref().window(),
+            state.inner(),
+            None,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.capture_mode_for_window("win-b"), RdCaptureMode::Off);
+        assert_eq!(
+            state.capture_mode_for_window("win-a"),
+            RdCaptureMode::Fullscreen
+        );
+        assert!(observer_calls.load(Ordering::SeqCst) > 0);
+
+        remove_session(&sess_a.session_id);
+        remove_session(&sess_a2.session_id);
+        remove_session(&sess_b.session_id);
     }
 
     #[test]

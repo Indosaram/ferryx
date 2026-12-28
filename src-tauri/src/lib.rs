@@ -48,6 +48,8 @@ pub mod power;
 /// Front end of the remote desktop host, reached as `ferryx rd-host`.
 #[cfg(feature = "remote-desktop")]
 pub mod rd_host;
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
+mod rd_input_capture;
 pub mod remote;
 pub use ferryx_foundation::scoped_contracts;
 pub mod session;
@@ -1175,9 +1177,11 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         .inner()
         .clone();
     #[cfg(feature = "remote-desktop")]
-    let captured_cmd_keys = std::cell::RefCell::new(std::collections::HashSet::<u16>::new());
+    let captured_rd_keys = std::cell::RefCell::new(std::collections::HashSet::<u16>::new());
     #[cfg(feature = "remote-desktop")]
-    let rd_prev_cmd_ctrl = Cell::new((false, false));
+    let rd_prev_mods = Cell::new(0u16);
+    #[cfg(feature = "remote-desktop")]
+    let rd_used_mods = Cell::new(0u16);
     #[cfg(feature = "native-terminal")]
     let surface_host = app
         .state::<NativeTerminalSurfaceHostState>()
@@ -1198,71 +1202,96 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         let flags = event.modifierFlags();
         let key_code = event.keyCode();
 
-        // Remote desktop shortcut capture intercepts Command/Control chords before AppKit
-        // menus, Ferryx monitor_action, and native terminal copy/paste handlers.
+        // Remote desktop shortcut capture intercepts Command/Control/Option chords (and
+        // fullscreen special keys) before AppKit menus, Ferryx monitor_action, and native
+        // terminal copy/paste handlers.
         #[cfg(feature = "remote-desktop")]
         {
+            use crate::ipc::remote_desktop::RdCaptureMode;
+            use crate::rd_input_capture::{
+                should_capture_macos_local_key, KEY_ALT_LEFT, KEY_CTRL_LEFT, KEY_META_LEFT,
+                KEY_SHIFT_LEFT, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
+            };
+
             let capturing_window = macos_app_window_by_number(&app_handle, event.windowNumber())
-                .filter(|window| rd_state.is_window_capturing(window.label()));
-            if let Some(window) = capturing_window {
-                // Preserve local Korean/CJK IME composition untouched.
-                if macos_first_responder_has_marked_text(event) {
-                    return event_ptr.as_ptr();
-                }
+                .and_then(|window| {
+                    let mode = rd_state.capture_mode_for_window(window.label());
+                    (mode != RdCaptureMode::Off).then_some((window, mode))
+                });
+            if let Some((window, capture_mode)) = capturing_window {
                 let label = window.label();
                 let mod_bits = macos_flags_to_rd_modifiers(flags);
-                let cmd_down = flags.contains(NSEventModifierFlags::Command);
-                let ctrl_down = flags.contains(NSEventModifierFlags::Control);
                 match event_type {
                     NSEventType::FlagsChanged => {
-                        let (prev_cmd, prev_ctrl) = rd_prev_cmd_ctrl.get();
-                        rd_prev_cmd_ctrl.set((cmd_down, ctrl_down));
-                        // macOS omits KeyUp for keys pressed under Command; release any
-                        // captured keys when Command or Control transitions down -> up.
-                        if (prev_cmd && !cmd_down) || (prev_ctrl && !ctrl_down) {
-                            let stuck: Vec<u16> = captured_cmd_keys.borrow_mut().drain().collect();
-                            for stuck_code in stuck {
-                                let _ = rd_state
-                                    .handle_macos_captured_key(label, stuck_code, false, mod_bits);
+                        let prev_mods = rd_prev_mods.get();
+                        rd_prev_mods.set(mod_bits);
+                        let released_mask =
+                            (prev_mods & !mod_bits) & (MOD_META | MOD_CTRL | MOD_ALT | MOD_SHIFT);
+                        // macOS omits KeyUp for keys pressed under Command; release stuck keys
+                        // with `prev_mods` FIRST so KeyUp precedes FlagsChanged(mod up), then
+                        // drop any modifier used by a captured chord so InputMapper never sticks.
+                        if released_mask != 0 {
+                            let stuck: Vec<u16> = captured_rd_keys.borrow_mut().drain().collect();
+                            if !stuck.is_empty() {
+                                rd_state.release_captured_keys(label, &stuck, prev_mods);
                             }
+                            let mut used = rd_used_mods.get();
+                            for (bit, key) in [
+                                (MOD_META, KEY_META_LEFT),
+                                (MOD_CTRL, KEY_CTRL_LEFT),
+                                (MOD_ALT, KEY_ALT_LEFT),
+                                (MOD_SHIFT, KEY_SHIFT_LEFT),
+                            ] {
+                                if (released_mask & bit != 0) && (used & bit != 0) {
+                                    used &= !bit;
+                                    let _ =
+                                        rd_state.handle_captured_key(label, key, false, mod_bits);
+                                }
+                            }
+                            rd_used_mods.set(used);
                         }
                         return event_ptr.as_ptr();
                     }
                     NSEventType::KeyUp => {
-                        if captured_cmd_keys.borrow_mut().remove(&key_code) {
-                            let _ = rd_state
-                                .handle_macos_captured_key(label, key_code, false, mod_bits);
+                        if captured_rd_keys.borrow_mut().remove(&key_code) {
+                            let _ = rd_state.handle_captured_key(label, key_code, false, mod_bits);
                             return ptr::null_mut();
                         }
                         return event_ptr.as_ptr();
                     }
                     NSEventType::KeyDown => {
-                        rd_prev_cmd_ctrl.set((cmd_down, ctrl_down));
-                        // Keep local stats overlay toggle (Cmd/Ctrl+Opt+Shift+I) local.
-                        const ANSI_KEY_CODE_I: u16 = 34;
-                        if key_code == ANSI_KEY_CODE_I
-                            && (cmd_down || ctrl_down)
-                            && flags.contains(NSEventModifierFlags::Option)
-                            && flags.contains(NSEventModifierFlags::Shift)
-                        {
-                            return event_ptr.as_ptr();
-                        }
-                        if cmd_down || ctrl_down {
-                            if rd_state.handle_macos_captured_key(label, key_code, true, mod_bits) {
-                                captured_cmd_keys.borrow_mut().insert(key_code);
+                        rd_prev_mods.set(mod_bits);
+                        let has_marked = macos_first_responder_has_marked_text(event);
+                        if should_capture_macos_local_key(
+                            capture_mode,
+                            key_code,
+                            mod_bits,
+                            has_marked,
+                        ) {
+                            if has_marked {
+                                crate::rd_input_capture::macos::unmark_first_responder_text(event);
+                            }
+                            if rd_state.handle_captured_key(label, key_code, true, mod_bits) {
+                                captured_rd_keys.borrow_mut().insert(key_code);
+                                rd_used_mods.set(
+                                    rd_used_mods.get()
+                                        | (mod_bits & (MOD_META | MOD_CTRL | MOD_ALT | MOD_SHIFT)),
+                                );
                                 return ptr::null_mut();
                             }
                             return event_ptr.as_ptr();
                         }
-                        // Plain typing, Option dead keys/accents, arrows, F-keys go straight
-                        // to WKWebView, bypassing Ferryx monitor_action and terminal steals.
+                        // Plain typing, unmodified IME composition, and local escape hatches
+                        // (`Ctrl+Shift+Alt+S` / fullscreen `Ctrl+Shift+Alt+F`) go straight to
+                        // WKWebView, bypassing Ferryx monitor_action and terminal steals.
                         return event_ptr.as_ptr();
                     }
                     _ => return event_ptr.as_ptr(),
                 }
-            } else if !captured_cmd_keys.borrow().is_empty() {
-                captured_cmd_keys.borrow_mut().clear();
-                rd_prev_cmd_ctrl.set((false, false));
+            } else if !captured_rd_keys.borrow().is_empty() || rd_used_mods.get() != 0 {
+                captured_rd_keys.borrow_mut().clear();
+                rd_prev_mods.set(0);
+                rd_used_mods.set(0);
             }
         }
 
@@ -1537,6 +1566,17 @@ pub(crate) fn configure_app_window<R: tauri::Runtime>(
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = window.set_focus();
+    }
+    #[cfg(feature = "remote-desktop")]
+    {
+        crate::rd_input_capture::register_window(window);
+        if window.is_focused().unwrap_or(false) {
+            if let Some(rd_state) =
+                window.try_state::<crate::ipc::remote_desktop::RemoteDesktopState>()
+            {
+                rd_state.note_window_focus(window.label(), true);
+            }
+        }
     }
     Ok(())
 }
@@ -2475,6 +2515,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         if window_registry::is_app_window_label(window.label()) {
             match event {
                 tauri::WindowEvent::Focused(focused) => {
+                    #[cfg(feature = "remote-desktop")]
+                    if let Some(rd_state) =
+                        window.try_state::<crate::ipc::remote_desktop::RemoteDesktopState>()
+                    {
+                        rd_state.note_window_focus(window.label(), *focused);
+                    }
                     if let Some(actor) = window.try_state::<DesktopNotificationActor>() {
                         actor.observe_window_focus(window.label(), *focused);
                     }
@@ -2675,6 +2721,11 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             install_macos_key_monitor(app)?;
             #[cfg(target_os = "macos")]
             install_macos_browser_focus_monitor(app)?;
+            #[cfg(feature = "remote-desktop")]
+            crate::rd_input_capture::init(
+                app.handle(),
+                app.state::<ipc::remote_desktop::RemoteDesktopState>().inner(),
+            );
             // The initial window keeps today's setup: chrome, first responder, focus and the
             // macOS file drop destination. Every later window runs the same function on creation.
             match app.get_webview_window(window_registry::PRIMARY_WINDOW_LABEL) {
@@ -4487,6 +4538,8 @@ fn end_macos_dialog_sheets<R: tauri::Runtime>(window: &tauri::Window<R>) {
 /// Window-destroy hook. Closing a window releases only GUI-side resources; it never stops,
 /// unloads or signals the daemon, which owns every PTY (pinned by `quit_path_tests`).
 fn handle_window_destroyed<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    #[cfg(feature = "remote-desktop")]
+    crate::rd_input_capture::unregister_window(window);
     #[cfg(target_os = "macos")]
     evict_macos_window_number_cache(window.label());
     #[cfg(target_os = "macos")]

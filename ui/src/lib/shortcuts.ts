@@ -1096,7 +1096,21 @@ export function isRemoteDesktopCapturingKeys(
   doc: Document | undefined = typeof document !== "undefined" ? document : undefined,
 ): boolean {
   if (!doc) return false;
-  return doc.activeElement instanceof Element && doc.activeElement.closest("[data-rd-capture-keys='true']") !== null;
+  if (doc.activeElement instanceof Element && doc.activeElement.closest("[data-rd-capture-keys='true']") !== null) {
+    return true;
+  }
+  const fullscreenCapture = doc.querySelector("[data-rd-fullscreen-capture='true']");
+  if (!fullscreenCapture) return false;
+  const active = doc.activeElement;
+  if (active instanceof Element && active !== doc.body && active !== doc.documentElement) {
+    if (
+      active.closest('[role="dialog"], [role="alertdialog"], [role="menu"], [data-shortcut-recorder]') !== null
+      || (active instanceof HTMLElement && (active.isContentEditable || active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT"))
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function useShortcuts(
@@ -1166,7 +1180,10 @@ export function useShortcuts(
         trace("reject", { reason: "shortcut-recorder" });
         return;
       }
-      if (event.target instanceof Element && event.target.closest("[data-rd-capture-keys='true']")) {
+      if (
+        (event.target instanceof Element && event.target.closest("[data-rd-capture-keys='true']"))
+        || isRemoteDesktopCapturingKeys()
+      ) {
         trace("reject", { reason: "remote-desktop-capture" });
         return;
       }

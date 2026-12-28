@@ -38,6 +38,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { remoteDesktopStore } from "../state/remoteDesktopStore";
 import {
+  __resetRdInputCaptureForTests,
   forwardCapturedRemoteDesktopShortcut,
   RD_FRAME_KIND_CLIPBOARD,
   RD_FRAME_KIND_CURSOR,
@@ -48,6 +49,7 @@ import {
   RD_FRAME_KIND_VIDEO,
   RD_IME_MODE_STORAGE_KEY,
   RD_MAX_UNICODE_TEXT_UNITS,
+  RD_MOD_ALT,
   RD_MOD_CTRL,
   RD_MOD_SHIFT,
   RD_REMAP_CMD_TO_CTRL_STORAGE_KEY,
@@ -1991,5 +1993,149 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_write_local_clipboard", {
       text: "from-remote-host",
     }));
+  });
+
+  it("auto-focuses when autoFocus is set, forces all-keys capture in fullscreen with Ctrl+Shift+Alt+F exit, and keeps focus after minimizing controls", async () => {
+    __resetRdInputCaptureForTests();
+    const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible autoFocus />);
+    await waitFor(() => expect(channels.length).toBeGreaterThanOrEqual(1));
+    act(() => channels[0].onmessage(statusFrame("connected")));
+    act(() => channels[0].onmessage(nativePresentedFrame(1280, 720)));
+    const pane = screen.getByTestId("remote-desktop-pane");
+    const imeProxy = screen.getByTestId("remote-desktop-ime-proxy") as HTMLTextAreaElement;
+
+    // Dedicated RD canvas auto-focuses remote input and claims native shortcut capture immediately.
+    await waitFor(() => expect(document.activeElement).toBe(imeProxy));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: "rd-1",
+      captureShortcuts: true,
+      remapCmdToCtrl: true,
+    }));
+
+    // Even if user turns captureShortcuts off, fullscreen mode forces full capture (`fullscreen: true`).
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    fireEvent.click(screen.getByTestId("rd-capture-shortcuts-toggle"));
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    await waitFor(() => expect(invoke).toHaveBeenLastCalledWith("cmd_rd_set_input_capture", {
+      sessionId: null,
+      captureShortcuts: false,
+      remapCmdToCtrl: true,
+    }));
+
+    fireEvent.click(screen.getByTestId("rd-fullscreen-toggle"));
+    expect(pane).toHaveAttribute("data-rd-fullscreen", "true");
+    expect(pane).toHaveAttribute("data-rd-fullscreen-capture", "true");
+    await waitFor(() => expect(document.activeElement).toBe(imeProxy));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: "rd-1",
+      captureShortcuts: true,
+      remapCmdToCtrl: true,
+      fullscreen: true,
+    }));
+
+    // Minimizing controls returns focus to remote input instead of dropping it to document.body.
+    fireEvent.click(screen.getByTestId("rd-controls-minimize"));
+    expect(document.activeElement).toBe(imeProxy);
+
+    // Even if focus momentarily lands on document.body in fullscreen, keys forward via the window fallback.
+    invoke.mockClear();
+    imeProxy.blur();
+    fireEvent.keyDown(document.body, { key: "Escape", code: "Escape" });
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({
+      kind: "key",
+      code: "Escape",
+      down: true,
+      modifiers: 0,
+    }));
+
+    // An external shortcut recorder (data-shortcut-recorder="") must not have keys stolen in fullscreen.
+    const recorder = document.createElement("button");
+    recorder.setAttribute("data-shortcut-recorder", "");
+    document.body.appendChild(recorder);
+    try {
+      invoke.mockClear();
+      recorder.focus();
+      fireEvent.keyDown(recorder, { key: "k", code: "KeyK", metaKey: true });
+      expect(sentInputEvents().some((event) => event.kind === "key" && event.code === "KeyK")).toBe(false);
+    } finally {
+      recorder.remove();
+    }
+
+    // Ctrl+Shift+Alt+F exits fullscreen locally and is never forwarded to the remote host.
+    invoke.mockClear();
+    fireEvent.keyDown(imeProxy, { key: "f", code: "KeyF", ctrlKey: true, shiftKey: true, altKey: true });
+    expect(pane).toHaveAttribute("data-rd-fullscreen", "false");
+    expect(sentInputEvents().some((event) => event.kind === "key" && event.code === "KeyF")).toBe(false);
+    view.unmount();
+  });
+
+  it("forwards Option dead-key chords, Korean-IME modified chords, idle function keys, and tracked keyups in local IME mode", async () => {
+    await renderConnected();
+    const imeProxy = screen.getByTestId("remote-desktop-ime-proxy") as HTMLTextAreaElement;
+    act(() => { imeProxy.focus(); });
+    invoke.mockClear();
+
+    // 1. macOS Option+E produces key="Dead" with altKey=true: must forward physical KeyE + ALT.
+    const optE = new KeyboardEvent("keydown", { key: "Dead", code: "KeyE", altKey: true, bubbles: true, cancelable: true });
+    imeProxy.dispatchEvent(optE);
+    expect(optE.defaultPrevented).toBe(true);
+
+    // Releasing KeyE after Alt was already released (key="Dead", altKey=false) still forwards keyup so it never sticks.
+    const optEUp = new KeyboardEvent("keyup", { key: "Dead", code: "KeyE", altKey: false, bubbles: true, cancelable: true });
+    imeProxy.dispatchEvent(optEUp);
+
+    // 2. Interrupting active Korean IME composition with Ctrl+C must forward Ctrl+C and reset
+    // local IME state so subsequent non-modified keys are not wedged.
+    fireEvent.compositionStart(imeProxy);
+    imeProxy.value = "ㅎ";
+    fireEvent.keyDown(imeProxy, { key: "Process", keyCode: 229, code: "KeyC", ctrlKey: true });
+    expect(imeProxy.value).toBe("");
+    fireEvent.keyDown(imeProxy, { key: "a", code: "KeyA" });
+
+    // 3. Idle non-text function key tagged with keyCode=229 forwards cleanly.
+    fireEvent.keyDown(imeProxy, { key: "Process", keyCode: 229, code: "F5" });
+
+    await waitFor(() => expect(sentInputEvents()).toEqual([
+      { kind: "key", code: "KeyE", down: true, modifiers: RD_MOD_ALT },
+      { kind: "key", code: "KeyE", down: false, modifiers: 0 },
+      { kind: "key", code: "KeyC", down: true, modifiers: RD_MOD_CTRL },
+      { kind: "key", code: "KeyA", down: true, modifiers: 0 },
+      { kind: "key", code: "F5", down: true, modifiers: 0 },
+    ]));
+  });
+
+  it("prevents a hidden or unmounting sibling RemoteDesktopPane from clobbering the active pane's native capture", async () => {
+    __resetRdInputCaptureForTests();
+    let connectIndex = 0;
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_connect") {
+        connectIndex += 1;
+        return { rdSessionId: `rd-${connectIndex}` };
+      }
+      if (command === "cmd_rd_surface_attach") return { backend: "canvas2d", reason: null };
+      return undefined;
+    });
+
+    const first = render(<RemoteDesktopPane hostId="host-a" label="Alpha" visible autoFocus />);
+    await waitFor(() => expect(channels.length).toBe(1));
+    act(() => channels[0].onmessage(statusFrame("connected")));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: "rd-1",
+      captureShortcuts: true,
+      remapCmdToCtrl: true,
+    }));
+
+    invoke.mockClear();
+    // Mount a second hidden pane and unmount it: must never send sessionId: null over Alpha's capture.
+    const second = render(<RemoteDesktopPane hostId="host-b" label="Beta" visible={false} />);
+    await waitFor(() => expect(channels.length).toBe(2));
+    act(() => channels[1].onmessage(statusFrame("connected")));
+    second.unmount();
+
+    const clearedCalls = invoke.mock.calls.filter(
+      ([cmd, args]) => cmd === "cmd_rd_set_input_capture" && (args as { sessionId?: unknown })?.sessionId === null,
+    );
+    expect(clearedCalls).toEqual([]);
+    first.unmount();
   });
 });

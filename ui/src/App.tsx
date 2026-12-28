@@ -2816,6 +2816,7 @@ function WorkspaceApp({
   );
 
   const restartFocusedPane = useCallback((targetTabId?: string) => {
+    if (!targetTabId && (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop")) return;
     const current = stateRef.current;
     const tabId = targetTabId ?? current.layout.activeTabId;
     const candidate = tabId ? current.layout.tabs.find((tab) => tab.id === tabId) : undefined;
@@ -4643,9 +4644,9 @@ function WorkspaceApp({
   }, []);
 
   const handleAddTerminalTab = useCallback((shell?: string, targetWorktree?: Worktree) => {
-    // Mail mode hides the worktree layout, so a terminal-tab shortcut must not mutate it invisibly
-    // unless a caller explicitly targeted a worktree (e.g. Command Palette switching to Worktrees).
-    if (!targetWorktree && activityModeRef.current === "mail") return;
+    // Mail and Remote Desktop modes hide the worktree layout, so a terminal-tab shortcut must not
+    // mutate it invisibly unless a caller explicitly targeted a worktree (e.g. Command Palette).
+    if (!targetWorktree && (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop")) return;
     // Every refusal below used to return silently, so a click on "New Terminal" could do nothing
     // with no trace. Say why, and record it so a release log shows which guard fired.
     if (activeRemoteHostRef.current) {
@@ -4799,6 +4800,7 @@ function WorkspaceApp({
   );
 
   const handleNewChatShortcut = useCallback(() => {
+    if (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     if (!chatLaunchAvailableRef.current) {
       refuseTerminalOpen("chat-unavailable", REMOTE_HOST_CHAT_REFUSAL);
       return;
@@ -5089,7 +5091,7 @@ function WorkspaceApp({
   );
 
   const handleCloseActiveSurface = useCallback(() => {
-    if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTabId = currentState.layout.activeTabId;
     if (!activeTabId) return;
@@ -5156,7 +5158,7 @@ function WorkspaceApp({
 
   const handleCycleTab = useCallback(
     (offset: number) => {
-      if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
       const currentState = stateRef.current;
       const focusedGroup = currentState.layout.focusedGroupId
         ? currentState.layout.tabGroups?.[currentState.layout.focusedGroupId]
@@ -5175,7 +5177,7 @@ function WorkspaceApp({
 
   const handleSplitActive = useCallback(
     (direction: PaneDirection) => {
-      if (activityModeRef.current === "mail") return;
+      if (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
       if (activeRemoteHostRef.current) {
         switchDebug("split.active.refused.remote-host", { reason: `direction=${direction}` });
         return;
@@ -5214,7 +5216,7 @@ function WorkspaceApp({
    * zoom works identically for a terminal, browser, remote desktop or mail pane.
    */
   const handleToggleExpandedActive = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
     if (!activeTab) return;
@@ -5226,7 +5228,7 @@ function WorkspaceApp({
   }, [togglePaneExpanded]);
 
   const handleUnsplitActive = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
     if (!activeTab || activeTab.kind === "browser") return;
@@ -5238,7 +5240,7 @@ function WorkspaceApp({
 
   const handleCyclePaneFocus = useCallback(
     (offset: number) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
       const currentState = stateRef.current;
       const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
       if (!activeTab || activeTab.kind === "browser") return;
@@ -5256,7 +5258,7 @@ function WorkspaceApp({
 
   const handleDirectionalPaneFocus = useCallback(
     (direction: PaneFocusDirection) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
       const currentState = stateRef.current;
       const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
       if (!activeTab || activeTab.kind === "browser") return;
@@ -5270,7 +5272,7 @@ function WorkspaceApp({
   );
 
   const handleOpenTerminalSearch = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
     if (!activeTab || activeTab.kind === "browser") return;
@@ -5281,7 +5283,7 @@ function WorkspaceApp({
 
   // Desktop only: the mobile app has no native surface to select on.
   const handleToggleTerminalCopyMode = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTab = currentState.layout.tabs.find((tab) => tab.id === currentState.layout.activeTabId) ?? currentState.layout.tabs[0];
     if (!activeTab || !isTerminalTab(activeTab)) return;
@@ -5385,7 +5387,7 @@ function WorkspaceApp({
 
   const handleSelectTerminalTabByIndex = useCallback(
     (index: number) => {
-      if (activeRemoteHostRef.current || activityModeRef.current === "mail") return;
+      if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
       const currentState = stateRef.current;
       const focusedGroup = currentState.layout.focusedGroupId
         ? currentState.layout.tabGroups?.[currentState.layout.focusedGroupId]
@@ -6316,7 +6318,7 @@ function WorkspaceApp({
   );
 
   const handleToggleActivePaneChatView = useCallback(() => {
-    if (activeRemoteHostRef.current) return;
+    if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const live = stateRef.current;
     const focusedGroup = live.layout.focusedGroupId
       ? live.layout.tabGroups?.[live.layout.focusedGroupId]
@@ -7294,8 +7296,14 @@ function WorkspaceApp({
         // as the page-focused native path and the menu: new tab, close tab, command bar.
         "tab.newTerminal": inLayoutMode("tab-new-browser", handleAddTerminalTab),
         "tab.newChat": chatLaunchAvailable ? handleNewChatShortcut : undefined,
-        "tab.newBrowser": () => void createBrowserTab(newBrowserTabUrl()).catch(reportRuntimeError),
-        "tab.reopenClosed": handleReopenClosedBrowserTab,
+        "tab.newBrowser": () => {
+          if (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
+          void createBrowserTab(newBrowserTabUrl()).catch(reportRuntimeError);
+        },
+        "tab.reopenClosed": () => {
+          if (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
+          handleReopenClosedBrowserTab();
+        },
         "tab.close": inLayoutMode("tab-close", handleCloseActiveSurface),
         "browser.focusAddress": browserShortcutsActive || activityMode === "browser"
           ? inLayoutMode("focus-address", () => dispatchBrowserShortcut("focus-address"))
@@ -7414,20 +7422,24 @@ function WorkspaceApp({
   );
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset();
+  const worktreeLayoutHidden = activityMode === "mail" || activityMode === "remoteDesktop";
   const shortcutContext = useMemo<ShortcutCommandContext>(() => ({
     isMac: isMacShortcutPlatform(),
     isDesktop: isNativeRuntime,
     // Browser mode closes its own tab on screen and runs browser chords on it, so there the
-    // hidden worktree layout must not decide whether those commands are available.
-    hasActiveTab: activityMode === "browser" ? Boolean(visibleBrowserId) : Boolean(state.layout.activeTabId),
-    hasBrowserTarget: activityMode === "browser" || browserShortcutsActive,
+    // hidden worktree layout must not decide whether those commands are available. Mail and
+    // Remote Desktop hide the worktree layout too, so its tab/pane commands stay disabled there.
+    hasActiveTab: activityMode === "browser"
+      ? Boolean(visibleBrowserId)
+      : !worktreeLayoutHidden && Boolean(state.layout.activeTabId),
+    hasBrowserTarget: activityMode === "browser" || (!worktreeLayoutHidden && browserShortcutsActive),
     // In Browser mode tab.next/previous step the Maho tabs (a single tab is a no-op there), so the
     // worktree layout's tab count must not disable them.
-    hasMultipleTabs: activityMode === "browser" || state.layout.tabs.length > 1,
-    hasActiveWorktree: Boolean(activeWorktree),
-    canSplitActiveLeaf: Boolean(activeWorktree) && state.layout.tabs.length > 0,
+    hasMultipleTabs: activityMode === "browser" || (!worktreeLayoutHidden && state.layout.tabs.length > 1),
+    hasActiveWorktree: !worktreeLayoutHidden && Boolean(activeWorktree),
+    canSplitActiveLeaf: !worktreeLayoutHidden && Boolean(activeWorktree) && state.layout.tabs.length > 0,
     hasRemoteConnection: Boolean(activeRemoteHost),
-  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId]);
+  }), [activeRemoteHost, activeWorktree, activityMode, browserShortcutsActive, isNativeRuntime, state.layout.activeTabId, state.layout.tabs.length, visibleBrowserId, worktreeLayoutHidden]);
   useShortcuts(shortcutHandlers, {
     overrides: shortcutOverrides,
     preset: shortcutPreset,

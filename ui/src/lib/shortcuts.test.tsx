@@ -306,6 +306,45 @@ describe("remote desktop shortcut capture", () => {
       rdContainer.remove();
     }
   });
+
+  it("suppresses window shortcuts and menu actions during fullscreen RD capture even when body is focused, while allowing local dialogs", () => {
+    const closeTab = vi.fn();
+    const newTerminal = vi.fn();
+    const fsPane = document.createElement("div");
+    fsPane.setAttribute("data-rd-fullscreen-capture", "true");
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    const dialogInput = document.createElement("input");
+    dialog.appendChild(dialogInput);
+    document.body.append(fsPane, dialog);
+
+    const { unmount } = renderHook(() => useShortcuts({
+      "tab.close": closeTab,
+      "tab.newTerminal": newTerminal,
+    }, { isMac: true, isTauriRuntime: true, context: { hasActiveTab: true }, now: () => 20 }));
+    try {
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      expect(isRemoteDesktopCapturingKeys()).toBe(true);
+
+      const cmdT = new KeyboardEvent("keydown", { key: "t", code: "KeyT", metaKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(cmdT);
+      window.dispatchEvent(new CustomEvent("ferryx://menu-action", { detail: { id: "tab.close" } }));
+      expect(newTerminal).not.toHaveBeenCalled();
+      expect(closeTab).not.toHaveBeenCalled();
+
+      // Focusing a local dialog input yields capture back so local modal interactions still work.
+      dialogInput.focus();
+      expect(isRemoteDesktopCapturingKeys()).toBe(false);
+
+      fsPane.setAttribute("data-rd-fullscreen-capture", "false");
+      dialogInput.blur();
+      expect(isRemoteDesktopCapturingKeys()).toBe(false);
+    } finally {
+      unmount();
+      fsPane.remove();
+      dialog.remove();
+    }
+  });
 });
 describe("shortcut registry", () => {
   it.each([1, 2, 3, 4, 5, 6, 7, 8, 9] as const)("routes digit %s exclusively by platform modifier", (digit) => {
