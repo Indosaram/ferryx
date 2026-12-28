@@ -1043,6 +1043,15 @@ pub fn observe_with_snapshot(
     platform::observe_with_snapshot(session, snapshot)
 }
 
+/// [`observe_with_snapshot`], and whether no agent can be left in the pane.
+#[cfg(windows)]
+pub fn observe_for_quit(
+    session: &PtySession,
+    snapshot: &ProcessSnapshot,
+) -> std::io::Result<Option<(Observation, bool)>> {
+    platform::observe_for_quit(session, snapshot)
+}
+
 /// Runners whose first non-flag argument names what the pane is doing (`bun dev`, `cargo test`).
 const TASK_RUNNERS: [&str; 11] = [
     "bun", "npm", "pnpm", "yarn", "npx", "bunx", "cargo", "make", "go", "deno", "just",
@@ -1508,6 +1517,13 @@ mod platform {
         session: &PtySession,
         snapshot: &ProcessSnapshot,
     ) -> std::io::Result<Option<Observation>> {
+        Ok(observe_for_quit(session, snapshot)?.map(|(observed, _)| observed))
+    }
+
+    pub(super) fn observe_for_quit(
+        session: &PtySession,
+        snapshot: &ProcessSnapshot,
+    ) -> std::io::Result<Option<(Observation, bool)>> {
         /// Each pane's [`Lineage`], keyed by its shell's pid. A shell no longer listed has
         /// exited, and its memory with it.
         static LINEAGES: parking_lot::Mutex<Vec<(u32, Lineage)>> =
@@ -1521,7 +1537,7 @@ mod platform {
             Some(index) => lineages.swap_remove(index).1,
             None => Lineage::default(),
         };
-        let observed = classify(&snapshot.processes, shell, &mut own, &lineages);
+        let observed = classify_quit(&snapshot.processes, shell, &mut own, &lineages);
         lineages.push((shell, own));
         Ok(observed)
     }
@@ -1732,14 +1748,58 @@ mod platform {
         same_session && after_shell && orphaned
     }
 
-    /// Classifies the pane whose shell is `shell` against the whole process table, with the
-    /// memory of its own earlier listings and those of the `others` panes (keyed by shell pid).
+    #[cfg(test)]
     fn classify(
         processes: &[Process],
         shell: u32,
         lineage: &mut Lineage,
         others: &[(u32, Lineage)],
     ) -> Option<Observation> {
+        classify_quit(processes, shell, lineage, others).map(|(observed, _)| observed)
+    }
+
+    /// Whether `orphan` or anything under it is an agent, or cannot be read and so may be one.
+    fn may_hold_agent(processes: &[Process], orphan: &Process) -> bool {
+        let mut tree = vec![orphan];
+        let mut next = 0;
+        while let Some(&process) = tree.get(next) {
+            next += 1;
+            if !is_named(executable_name(&process.name), &["conhost", "OpenConsole"])
+                && (agent_identity(&process.name).is_some()
+                    || process
+                        .command()
+                        .is_none_or(|command| agent_identity(command).is_some()))
+            {
+                return true;
+            }
+            for child in processes {
+                if child_of(child, process) && !tree.iter().any(|seen| seen.pid == child.pid) {
+                    tree.push(child);
+                }
+            }
+        }
+        false
+    }
+
+    /// A reused parent pid is not this parent: a child is never older.
+    fn child_of(child: &Process, parent: &Process) -> bool {
+        child.parent == parent.pid
+            && child
+                .created
+                .zip(parent.created)
+                .is_none_or(|(child, parent)| child >= parent)
+    }
+
+    /// Classifies the pane whose shell is `shell` against the whole process table, with the
+    /// memory of its own earlier listings and those of the `others` panes (keyed by shell pid).
+    /// The flag says that no agent can be left in the pane: unlike `shell_alone`, it ignores an
+    /// orphan that is readably something else.
+    fn classify_quit(
+        processes: &[Process],
+        shell: u32,
+        lineage: &mut Lineage,
+        others: &[(u32, Lineage)],
+    ) -> Option<(Observation, bool)> {
         // A complete descendant snapshot supplies positive child-exit evidence;
         // shell-with-no-descendants is the conservative fallback.
         let shell_row = processes
@@ -1755,7 +1815,10 @@ mod platform {
         loop {
             let before = descendants.len();
             for p in processes {
-                if descendants.contains(&p.parent) && !descendants.contains(&p.pid) {
+                let linked = processes
+                    .iter()
+                    .any(|parent| descendants.contains(&parent.pid) && child_of(p, parent));
+                if linked && !descendants.contains(&p.pid) {
                     descendants.push(p.pid);
                 }
             }
@@ -1807,19 +1870,25 @@ mod platform {
         }
         lineage.record(processes, shell, &descendants, &orphans, &elsewhere);
         if let Some((pid, agent)) = agent {
-            return Some(Observation {
+            let observed = Observation {
                 foreground: Foreground::Agent { pid, agent },
                 shell_alone: false,
-            });
+            };
+            return Some((observed, false));
         }
-        Some(Observation {
+        let observed = Observation {
             foreground: if in_front {
                 Foreground::Shell
             } else {
                 Foreground::Other
             },
             shell_alone: in_front && orphans.is_empty(),
-        })
+        };
+        let no_agent = in_front
+            && !orphans
+                .iter()
+                .any(|orphan| may_hold_agent(processes, orphan));
+        Some((observed, no_agent))
     }
 
     #[cfg(test)]
@@ -1853,6 +1922,32 @@ mod platform {
                 foreground: Foreground::Shell,
                 shell_alone: alone,
             })
+        }
+
+        #[test]
+        fn a_process_older_than_the_shell_is_not_its_child() {
+            // 40 outlived a dead shell whose pid the pane's shell now has.
+            let listing = [at(100, 30, "pwsh.exe", 200), at(40, 100, "claude.exe", 100)];
+            assert_eq!(first(&listing, 100), shell(true));
+        }
+
+        #[test]
+        fn only_an_orphan_that_may_be_an_agent_keeps_a_quit_unproven() {
+            let gone = |orphan: Process| {
+                let listing = [row(100, 30, "pwsh.exe"), orphan];
+                classify_quit(&listing, 100, &mut Lineage::default(), &[])
+                    .map(|(observed, no_agent)| (observed.shell_alone, no_agent))
+            };
+            let readable = |name: &str, command: &str| {
+                let mut process = row(500, 400, name);
+                process.command = std::sync::OnceLock::from(Some(command.to_string()));
+                process
+            };
+            let server = readable("node.exe", "node server.js");
+            assert_eq!(gone(server), Some((false, true)));
+            let agent = readable("claude.exe", "claude --resume x");
+            assert_eq!(gone(agent), Some((false, false)));
+            assert_eq!(gone(row(500, 400, "node.exe")), Some((false, false)));
         }
 
         #[test]
