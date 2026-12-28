@@ -1153,13 +1153,17 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
 
         let desktop = desktop_daemon(&fixture, root.path());
         let sessions = desktop.session_service();
+        // The daemon's own retry loop: one request may be spent on a connection that died
+        // while the host was away.
+        let (_contacts, heard) = tokio::sync::watch::channel(0_u64);
+        sessions.spawn_close_intent_sender_for_test(heard);
         set_host_online(&fixture, true).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
-            sessions.flush_close_intents().await;
+            while !sessions.close_intents().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
         })
         .await?;
-        let left = sessions.close_intents().await;
-        anyhow::ensure!(left.is_empty(), "still pending: {left:?}");
         anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
         Ok::<_, anyhow::Error>(())
     }

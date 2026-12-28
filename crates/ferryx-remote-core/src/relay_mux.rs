@@ -201,9 +201,37 @@ pub fn mux_resume_enabled() -> bool {
     )
 }
 
+/// A gateway connection, whatever type the attach session that dials it produces.
+trait GatewayIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> GatewayIo for T {}
+
+type GatewayDial =
+    Pin<Box<dyn Future<Output = io::Result<Box<dyn GatewayIo>>> + Send + 'static>>;
+type GatewayConnector = Arc<dyn Fn() -> GatewayDial + Send + Sync>;
+
+/// Where each resumable mux dials the gateway. A mux outlives the gateway listener it was opened
+/// through (remote access turned off and on may bind another port), so every resuming session
+/// replaces the connector.
+#[derive(Default)]
+pub struct ResumeGateways(Mutex<HashMap<String, watch::Sender<GatewayConnector>>>);
+
+fn gateway_connector<G, F, Fut>(connect_gateway: F) -> GatewayConnector
+where
+    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<G>> + Send + 'static,
+{
+    Arc::new(move || -> GatewayDial {
+        let dial = connect_gateway();
+        Box::pin(async move { Ok(Box::new(dial.await?) as Box<dyn GatewayIo>) })
+    })
+}
+
 /// The resumable streams this process serves and whether it accepts FXMUX2 at all.
 pub struct ResumeHost {
     pub streams: ResumeRegistry,
+    pub gateways: ResumeGateways,
     pub enabled: bool,
 }
 
@@ -213,6 +241,7 @@ impl ResumeHost {
         static HOST: LazyLock<Arc<ResumeHost>> = LazyLock::new(|| {
             Arc::new(ResumeHost {
                 streams: ResumeRegistry::default(),
+                gateways: ResumeGateways::default(),
                 enabled: mux_resume_enabled(),
             })
         });
@@ -286,14 +315,28 @@ where
             .streams
             .open(id, owner)
             .map(|(pipe, io)| {
-                tokio::spawn(serve_stream_mux(io, connect_gateway));
+                let (connector, current) = watch::channel(gateway_connector(connect_gateway));
+                let mut gateways = host.gateways.0.lock().unwrap_or_else(|p| p.into_inner());
+                // An ended mux dropped its receiver.
+                gateways.retain(|_, connector| !connector.is_closed());
+                gateways.insert(id.to_owned(), connector);
+                tokio::spawn(serve_stream_mux(io, move || {
+                    let connect = current.borrow().clone();
+                    connect()
+                }));
                 (ResumeOp::Open, pipe)
             })
             .map_err(ResumeDenial::from),
         Some((ResumeOp::Resume, id)) => host
             .streams
             .resume(id, &owner)
-            .map(|pipe| (ResumeOp::Resume, pipe))
+            .map(|pipe| {
+                let gateways = host.gateways.0.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(connector) = gateways.get(id) {
+                    connector.send_replace(gateway_connector(connect_gateway));
+                }
+                (ResumeOp::Resume, pipe)
+            })
             .map_err(ResumeDenial::from),
     };
     let (op, pipe) = match opened {
