@@ -262,8 +262,13 @@ impl DaemonSessionService {
         change: impl FnOnce(&mut Vec<CloseIntent>) + Send + 'static,
     ) -> Result<(), String> {
         let path = self.close_intents_path();
+        let store = Arc::clone(&self.pane_continuity);
         ferryx_foundation::blocking::run_blocking(move || {
-            update(&path, change).map_err(IpcError::internal)
+            // The successor of a handover owns the file.
+            store
+                .while_writes_open(|| update(&path, change))
+                .unwrap_or_else(|| Err("HANDED_OVER".into()))
+                .map_err(IpcError::internal)
         })
         .await
         .map_err(|error| error.to_string())
@@ -335,6 +340,8 @@ impl DaemonSessionService {
     /// refusal has nothing to rebuild.
     async fn drop_closed_proxy(&self, session_id: &str) {
         if self.terminal_service.paired().descriptor(session_id).is_none() {
+            // A repeat: only this record outlives the daemon that dropped the proxy.
+            self.forget_paired_ssh_pane(session_id).await;
             return;
         }
         if let Err(error) = self.terminal_service.close_session(session_id).await {
@@ -365,6 +372,10 @@ impl DaemonSessionService {
         // One sender per host: a close that was answered is never sent again.
         let gate = self.close_gate(&intent.host_id);
         let _sending = gate.sending.lock().await;
+        // After a handover the successor sends, with the same request id.
+        if self.pane_continuity.writes_closed() {
+            return Ok(());
+        }
         let pending = self.close_intents().await;
         if !pending.iter().any(|other| other.request_id == intent.request_id) {
             return Ok(());
@@ -449,12 +460,18 @@ impl DaemonSessionService {
                     let old = std::mem::replace(&mut request_id, uuid::Uuid::new_v4().to_string());
                     let fresh = request_id.clone();
                     // On disk before it is sent, so that a restart resends the same id.
-                    self.change_intents(move |intents| {
-                        for other in intents.iter_mut().filter(|other| other.request_id == old) {
-                            other.request_id = fresh.clone();
-                        }
-                    })
-                    .await?;
+                    let renamed = self
+                        .change_intents(move |intents| {
+                            for other in intents.iter_mut().filter(|other| other.request_id == old)
+                            {
+                                other.request_id = fresh.clone();
+                            }
+                        })
+                        .await;
+                    if let Err(error) = renamed {
+                        tracing::warn!(%error, "Could not save the new id of a pending close");
+                        return self.close_stays_pending();
+                    }
                     continue;
                 }
                 let unanswered = matches!(
@@ -479,19 +496,31 @@ impl DaemonSessionService {
         } else {
             None
         };
-        let done = request_id;
-        self.change_intents(move |intents| intents.retain(|other| other.request_id != done))
-            .await?;
-        match refused {
-            None => {
-                let mut ids = intent.local_ids.clone();
-                for id in &intent.local_ids {
-                    self.drop_closed_proxy(id).await;
-                }
-                ids.push(intent.session_id.clone());
-                self.remove_panes_of(ids).await;
-                Ok(())
+        // The intent goes last: a death or a handover before that sends the close again, and
+        // every effect of its answer is safe to repeat.
+        if refused.is_none() {
+            if self.pane_continuity.writes_closed() {
+                return Ok(());
             }
+            let mut ids = intent.local_ids.clone();
+            for id in &intent.local_ids {
+                self.drop_closed_proxy(id).await;
+            }
+            ids.push(intent.session_id.clone());
+            if !self.remove_panes_of(ids).await {
+                return self.close_stays_pending();
+            }
+        }
+        let done = request_id;
+        let removed = self
+            .change_intents(move |intents| intents.retain(|other| other.request_id != done))
+            .await;
+        if let Err(error) = removed {
+            tracing::warn!(%error, "Could not drop an answered close");
+            return self.close_stays_pending();
+        }
+        match refused {
+            None => Ok(()),
             Some(code) => {
                 self.show_again_later(intent.clone());
                 Err(code)

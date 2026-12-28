@@ -398,6 +398,16 @@ impl PaneContinuityStore {
         *self.writes_closed.write() = closed;
     }
 
+    pub fn writes_closed(&self) -> bool {
+        *self.writes_closed.read()
+    }
+
+    /// Blocking: runs `write` unless writes are closed, and keeps them open until it returns.
+    pub(crate) fn while_writes_open<R>(&self, write: impl FnOnce() -> R) -> Option<R> {
+        let closed = self.writes_closed.read();
+        (!*closed).then(write)
+    }
+
     /// Blocking: hands `read` the committed records while holding the writer, so no write can
     /// commit until it returns. Works while writes are closed.
     pub(super) fn with_records_held<R>(&self, read: impl FnOnce(&PaneRecords) -> R) -> R {

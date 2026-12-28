@@ -226,6 +226,16 @@ pub(super) fn current_id_in(records: &BTreeMap<String, PaneRecord>, id: &str) ->
     current
 }
 
+/// Puts the records held in memory over the stored ones. `closed` is final: a restore staged
+/// after its pane was closed must not open it again.
+fn overlay(records: &mut BTreeMap<String, PaneRecord>, held: BTreeMap<String, PaneRecord>) {
+    for (id, record) in held {
+        if records.get(&id).map(|stored| stored.state) != Some(PaneState::Closed) {
+            records.insert(id, record);
+        }
+    }
+}
+
 /// Whether a restore or Retry made `id` out of `ancestor`, directly or through others.
 fn descends_from(records: &BTreeMap<String, PaneRecord>, id: &str, ancestor: &str) -> bool {
     let mut current = id;
@@ -468,13 +478,16 @@ impl PaneRecorder {
 
     fn view(&self) -> BTreeMap<String, PaneRecord> {
         let mut records = self.store.records().records.clone();
-        records.extend(self.unsaved.lock().clone());
+        overlay(&mut records, self.unsaved.lock().clone());
         records
     }
 
     pub fn get(&self, session_id: &str) -> Option<PaneRecord> {
         let unsaved = self.unsaved.lock().get(session_id).cloned();
-        unsaved.or_else(|| self.store.records().records.get(session_id).cloned())
+        match self.store.records().records.get(session_id) {
+            Some(stored) if stored.state == PaneState::Closed => Some(stored.clone()),
+            stored => unsaved.or_else(|| stored.cloned()),
+        }
     }
 
     pub fn current_id(&self, session_id: &str) -> String {
@@ -535,7 +548,7 @@ impl PaneRecorder {
         let mut included = BTreeMap::new();
         let Ok(value) = self.store.update_records_blocking(|file| {
             included = self.unsaved.lock().clone();
-            file.records.extend(included.clone());
+            overlay(&mut file.records, included.clone());
             let value = change(file);
             prune(&mut file.records, now_ms());
             Ok::<_, Infallible>(value)

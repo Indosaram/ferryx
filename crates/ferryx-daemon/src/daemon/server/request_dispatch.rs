@@ -1615,9 +1615,9 @@ impl DaemonServer {
                             // A user close of a pane with no process is still recorded, so
                             // its leaves can go.
                             Err(crate::terminal::PtyError::SessionNotFound(_)) if remove_panes => {
-                                match self.session_service.pane_records.close_absent(&session_id).await {
+                                match self.session_service.close_absent_pane(&session_id, remove_panes).await {
                                     Ok(()) => DaemonResponse::CloseOk,
-                                    Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
+                                    Err(error) => daemon_error(error),
                                 }
                             }
                             Err(crate::terminal::PtyError::SessionNotFound(_)) => daemon_session_not_found(&session_id, "daemon_close"),
@@ -1647,13 +1647,13 @@ impl DaemonServer {
                     } else {
                         // Idempotent close: closing an already closed or non-existent session is a
                         // success. A pane with no process still has its close recorded.
-                        match self.session_service.pane_records.close_absent(&session_id).await {
+                        match self.session_service.close_absent_pane(&session_id, remove_panes).await {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                                 DaemonResponse::CloseOk
                             }
-                            Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
+                            Err(error) => daemon_error(error),
                         }
                     };
                     // A paired session's leaves stay stored until its owner answers.
