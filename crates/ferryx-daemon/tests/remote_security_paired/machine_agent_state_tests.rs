@@ -1028,6 +1028,46 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
     outcome.unwrap();
 }
 
+/// A paired proxy pane is the owner's to record: no record path of this daemon writes one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_proxy_pane_is_not_recorded() {
+    use ferryx_daemon::daemon::pane_continuity::store::PaneContinuityStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let desktop_root = root.path().join("desktop-daemon");
+        let recorded = || {
+            let on_disk = PaneContinuityStore::load(&desktop_root)
+                .records()
+                .records
+                .contains_key(&local);
+            on_disk || sessions.pane_records.get(&local).is_some()
+        };
+        assert!(!recorded(), "installing a proxy wrote a record");
+
+        let (_output, ended) = tokio::sync::watch::channel(());
+        sessions
+            .record_adopted_panes(vec![(local.clone(), ended)])
+            .await;
+        sessions.sync_pane_records().await;
+        assert!(!recorded(), "adoption or the record sync wrote a record");
+
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("close: {error:?}"))?;
+        assert!(!recorded(), "closing a proxy wrote a record");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// A desktop daemon with one paired pane on `fixture`'s host.
 async fn pane_on_host(
     fixture: &Fixture,
