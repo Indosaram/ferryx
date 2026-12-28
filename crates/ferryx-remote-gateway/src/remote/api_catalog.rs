@@ -76,6 +76,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/sessions/{sessionId}", Device, "Session detail."),
     route("DELETE", "/api/v1/sessions/{sessionId}", Device, "Close a session."),
     route("POST", "/api/v1/sessions/{sessionId}/stop", Device, "Send the provider's interrupt key to an agent session."),
+    route("POST", "/api/v1/sessions/{sessionId}/restore", Device, "Retry restoring a failed or interrupted pane (machine Control devices)."),
     route("GET", "/api/v1/terminal/{sessionId}", Ticket, "WebSocket: terminal output and input, resumable with daemonEpoch and afterSequence."),
     route("GET", "/api/v1/terminal/preferences", Device, "Terminal preferences."),
     route("GET", "/api/v1/events", Ticket, "WebSocket: workspace and session event stream."),

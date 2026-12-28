@@ -1875,6 +1875,7 @@ mod tests {
                                         daemon_epoch: Some("9007199254740993".into()),
                                         incarnation: Some("owner-incarnation".into()),
                                         target_epoch: Some("5".into()),
+                                        continuity: None,
                                     },
                                     SessionSummaryEntry {
                                         session_id: "legacy".into(),
@@ -1883,6 +1884,7 @@ mod tests {
                                         daemon_epoch: None,
                                         incarnation: Some("legacy-incarnation".into()),
                                         target_epoch: None,
+                                        continuity: None,
                                     },
                                 ],
                             }

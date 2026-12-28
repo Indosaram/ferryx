@@ -66,6 +66,63 @@ pub struct SessionSummaryEntry {
     /// See `DaemonSessionDetails::target_epoch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
+    /// See [`PaneContinuity`]. Absent from older daemons.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<PaneContinuity>,
+}
+
+/// Capability name of a host that restores its own panes after an abnormal loss.
+pub const PANE_CONTINUITY_CAPABILITY: &str = "paneContinuityV1";
+
+/// Error code of a `RetryPaneRestore` for a pane that cannot be restored.
+pub const PANE_NOT_RESTORABLE: &str = "PANE_NOT_RESTORABLE";
+
+/// How the owning daemon's recovery of one pane stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneContinuityState {
+    None,
+    Restoring,
+    Restored,
+    Interrupted,
+    Failed,
+}
+
+/// The owning daemon's continuity record of one pane, as its session rows carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneContinuity {
+    pub state: PaneContinuityState,
+    /// The owning daemon restores this pane itself, so a client must not resume it.
+    pub owned: bool,
+    /// The lost session this one replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `deserialize_with` of every `continuity` field. A malformed value, or a state added by a newer
+/// host, reads as absent so that it never takes the session row or its list down with it.
+pub fn deserialize_lenient_continuity<'de, D>(
+    deserializer: D,
+) -> Result<Option<PaneContinuity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// `details` of the not-found answer for a session id that another one replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementSessionDetails {
+    pub replacement_session_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

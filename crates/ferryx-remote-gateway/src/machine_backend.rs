@@ -405,6 +405,8 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn close_machine<'a>(&'a self, close: MachineClose<'a>) -> BoxFuture<'a, Result<(), String>>;
 
+    fn retry_pane_restore<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+
     fn machine_detail_routed<'a>(
         &'a self,
         id: &'a str,

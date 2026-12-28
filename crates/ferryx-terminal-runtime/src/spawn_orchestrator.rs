@@ -773,6 +773,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
                 generation,
                 stream_attachments: None,
                 target_epoch: Some(target_epoch.to_string()),
+                continuity: remote_session.continuity,
             },
         })
     } else {

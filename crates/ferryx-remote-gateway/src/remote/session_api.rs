@@ -32,7 +32,8 @@ pub fn failure(code: &str, request: &str) -> Response {
         | "PARENT_SESSION_MISMATCH"
         | "AGENT_SESSION_CONFLICT"
         | "AGENT_CONTINUE_CONFLICT"
-        | "PROCESS_IDENTITY_MISMATCH" => 409,
+        | "PROCESS_IDENTITY_MISMATCH"
+        | crate::daemon::protocol::PANE_NOT_RESTORABLE => 409,
         "AGENT_RESUME_UNSUPPORTED"
         | "AGENT_CONTINUE_UNSUPPORTED"
         | "AGENT_LAUNCH_UNSUPPORTED"
@@ -225,6 +226,41 @@ pub async fn close(
 ) -> Result<Response, Refusal> {
     // Keep malformed path rejection behind authenticated admission too.
     mutation(state, headers, request, Some(path.map(|p| p.0))).await
+}
+/// `RetryPaneRestore`, admitted exactly as session create is.
+pub async fn restore(
+    State(state): State<Arc<RemoteGatewayState>>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let admission = workspace_api::admit(state.clone(), headers, true, &id).await?;
+    let Path(session_id) = path.map_err(|_| failure("INVALID_REQUEST", &id))?;
+    let sessions = state
+        .machine_services
+        .as_ref()
+        .expect("admitted")
+        .sessions
+        .clone();
+    let mut revoked = admission.revoked.clone();
+    let deadline = tokio::time::Instant::from_std(admission.deadline);
+    // A restore that has started is not cancelled with its request.
+    let task =
+        ferryx_foundation::task::spawn(
+            async move { sessions.retry_pane_restore(&session_id).await },
+        );
+    tokio::select! {
+        biased;
+        _ = revoked.wait_for(|v| *v) => Err(failure("UNAUTHORIZED", &id).into()),
+        result = tokio::time::timeout_at(deadline, task) => match result {
+            Ok(Ok(Ok(()))) => Ok(
+                (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
+            ),
+            Ok(Ok(Err(code))) => Err(failure(&code, &id).into()),
+            Ok(Err(_)) => Err(failure("OPERATION_OUTCOME_UNKNOWN", &id).into()),
+            Err(_) => Err(failure("TIMEOUT", &id).into()),
+        }
+    }
 }
 async fn mutation(
     state: Arc<RemoteGatewayState>,

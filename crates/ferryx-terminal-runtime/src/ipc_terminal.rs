@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use ferryx_daemon_client::daemon::client::{DaemonClient, DaemonLifecycle, DaemonSpawnResult};
 use ferryx_daemon_client::daemon::protocol::{
-    clip_stage_budget, DaemonSessionDetails, PaneAttachTuple, SplitOperationResult, TerminalStartup,
+    clip_stage_budget, DaemonSessionDetails, PaneAttachTuple, PaneContinuity, SplitOperationResult,
+    TerminalStartup,
 };
 use ferryx_daemon_client::remote::machine_protocol;
 use ferryx_foundation::blocking::run_blocking;
@@ -423,6 +424,13 @@ pub struct TerminalSessionSummary {
     /// See `DaemonSessionDetails::target_epoch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
+    /// See `DaemonSessionDetails::continuity`.
+    #[serde(
+        default,
+        deserialize_with = "ferryx_daemon_client::daemon::protocol::deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<PaneContinuity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1824,6 +1832,7 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
                 daemon_epoch: entry.daemon_epoch,
                 incarnation: entry.incarnation,
                 target_epoch: entry.target_epoch,
+                continuity: entry.continuity,
             })
             .collect());
     }
@@ -1842,6 +1851,7 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
                 daemon_epoch,
                 incarnation: details.incarnation,
                 target_epoch: details.target_epoch,
+                continuity: details.continuity,
             })
         })
         .buffered(DESCRIBE_CONCURRENCY)

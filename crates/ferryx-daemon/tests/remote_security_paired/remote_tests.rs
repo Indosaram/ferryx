@@ -3680,6 +3680,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                                     generation: None,
                                     stream_attachments: None,
                                     target_epoch: None,
+                                    continuity: None,
                                 },
                             })
                             .unwrap()
@@ -4020,6 +4021,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                                     generation: None,
                                     stream_attachments: None,
                                     target_epoch: None,
+                                    continuity: None,
                                 },
                             })
                             .unwrap()

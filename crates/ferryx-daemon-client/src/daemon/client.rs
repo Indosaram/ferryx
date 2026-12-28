@@ -678,6 +678,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::UpgradeBinary { .. }
             | DaemonRequest::RemoteSessionDetails { .. }
             | DaemonRequest::RetryRemoteSession { .. }
+            | DaemonRequest::RetryPaneRestore { .. }
             | DaemonRequest::SupervisorSnapshot { .. }
             | DaemonRequest::SupervisorReadV1 { .. }
             | DaemonRequest::SupervisorSetup {
@@ -789,6 +790,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::MachineGateway => "machineGateway",
         DaemonRequest::MachineMetadataSubscribe { .. } => "machineMetadataSubscribe",
         DaemonRequest::RetryRemoteSession { .. } => "retryRemoteSession",
+        DaemonRequest::RetryPaneRestore { .. } => "retryPaneRestore",
         DaemonRequest::RemoteSessionDetails { .. } => "remoteSessionDetails",
         DaemonRequest::DetectManualSsh { .. } => "detectManualSsh",
         DaemonRequest::RemoteWrite { .. } => "remoteWrite",

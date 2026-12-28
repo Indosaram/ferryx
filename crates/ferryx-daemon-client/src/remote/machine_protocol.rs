@@ -407,6 +407,13 @@ pub struct Session {
     /// hosts and for an agent pane). Read live when the inventory is listed, never journaled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<ForegroundProgram>,
+    /// The host's continuity record of this pane. Never journaled; absent from older hosts.
+    #[serde(
+        default,
+        deserialize_with = "crate::daemon::protocol::deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<crate::daemon::protocol::PaneContinuity>,
 }
 pub use ferryx_terminal::foreground::ForegroundProgram;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

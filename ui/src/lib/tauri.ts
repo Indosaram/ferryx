@@ -76,6 +76,7 @@ import type {
   PreparedLocalSplit,
   PairedRecoveryStatus,
   PairedSessionRetryResult,
+  PaneContinuity,
   SetBadgeCountResult,
   SplitAttachAttempt,
   SplitOperationRequest,
@@ -287,6 +288,7 @@ export type TerminalDescribeResult = {
   targetEpoch?: string | null;
   /** Whether this describes a paired proxy actor whose running=false is connection loss (INV-4). */
   isPairedProxy?: boolean | null;
+  continuity?: PaneContinuity | null;
 };
 
 function isTauri() {
@@ -1666,6 +1668,12 @@ export function toIpcError(error: unknown): StructuredIpcError {
     message: error instanceof Error ? error.message : "Unknown IPC error",
     details: {},
   };
+}
+
+/** The session that replaced the one a not-found answer names, if the owner recorded one. */
+export function replacementSessionId(error: unknown): string | null {
+  const id = toIpcError(error).details?.replacementSessionId;
+  return typeof id === "string" && id ? id : null;
 }
 
 export function isStructuredIpcError(error: unknown): error is StructuredIpcError {

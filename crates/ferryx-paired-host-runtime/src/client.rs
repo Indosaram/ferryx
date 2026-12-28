@@ -100,6 +100,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "OPERATION_RESULT_EXPIRED"
         | "SESSION_EXPIRED"
         | "SESSION_NOT_FOUND"
+        | "PANE_NOT_RESTORABLE"
         | "SESSION_OWNERSHIP_CHANGED"
         | "AGENT_RESUME_UNSUPPORTED"
         | "AGENT_LAUNCH_UNSUPPORTED"
@@ -174,6 +175,23 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
             ferryx_agent_control_proto::policy::AGENT_CONTROL_REFUSAL.into(),
         );
+    }
+    // The id that replaced a lost session, kept only when it has a session id's shape.
+    if code == "SESSION_NOT_FOUND" {
+        let replacement = error
+            .details
+            .get("replacementSessionId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            });
+        if let Some(id) = replacement {
+            details.insert("replacementSessionId".into(), id.into());
+        }
     }
     if matches!(
         code,

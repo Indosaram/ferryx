@@ -233,6 +233,19 @@ export type TerminalSignal = "interrupt" | "terminate" | "kill";
 
 export type SessionProcessState = "standby" | "running" | "suspended" | "hibernated";
 
+/** Capability of a host that restores its own panes after an abnormal loss. */
+export const PANE_CONTINUITY_CAPABILITY = "paneContinuityV1";
+
+/** The owning daemon's continuity record of one pane. Absent from older hosts. */
+export type PaneContinuity = {
+  state: "none" | "restoring" | "restored" | "interrupted" | "failed";
+  /** The owning daemon restores this pane itself, so a client must not resume it. */
+  owned: boolean;
+  /** The lost session this one replaces. */
+  recoveredFrom?: string | null;
+  reason?: string | null;
+};
+
 export type TerminalSessionSummary = {
   sessionId: string;
   incarnation?: string | null;
@@ -242,6 +255,7 @@ export type TerminalSessionSummary = {
   targetEpoch?: string | null;
   running?: boolean;
   processState?: SessionProcessState;
+  continuity?: PaneContinuity | null;
 };
 
 export type AgentProviderSessionKey = "session_id" | "conversation_id";

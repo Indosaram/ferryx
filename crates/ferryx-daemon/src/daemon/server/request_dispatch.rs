@@ -876,6 +876,16 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
+                Ok(DaemonRequest::RetryPaneRestore { session_id }) => {
+                    match self.session_service.retry_pane_restore(&session_id).await {
+                        Ok(()) => DaemonResponse::RetryPaneRestoreOk,
+                        Err(code) => DaemonResponse::Error {
+                            message: code.clone(),
+                            code: Some(code),
+                            details: None,
+                        },
+                    }
+                }
                 Ok(DaemonRequest::RetryRemoteSession { session_id })
                     if crate::terminal::paired_runtime::Runtime::owns(&session_id) =>
                 {
@@ -1620,6 +1630,7 @@ impl DaemonServer {
                                         daemon_epoch,
                                         incarnation: session.incarnation,
                                         target_epoch: session.target_epoch,
+                                        continuity: session.continuity,
                                     })
                                 }
                                 _ => None,

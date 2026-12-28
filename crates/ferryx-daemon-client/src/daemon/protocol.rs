@@ -205,6 +205,13 @@ pub struct DaemonSessionDetails {
     /// The serving daemon's own epoch is a different value and changes when it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
+    /// See [`PaneContinuity`]. Absent from older daemons.
+    #[serde(
+        default,
+        deserialize_with = "ferryx_daemon_protocol::protocol::deserialize_lenient_continuity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuity: Option<PaneContinuity>,
 }
 
 pub struct DaemonSessionDetailsParams {
@@ -282,6 +289,7 @@ impl DaemonSessionDetails {
             generation: None,
             stream_attachments: None,
             target_epoch: None,
+            continuity: None,
         }
     }
 }
@@ -971,6 +979,11 @@ pub enum DaemonRequest {
     },
     #[serde(rename_all = "camelCase")]
     RetryRemoteSession {
+        session_id: String,
+    },
+    /// Restores a `failed` or `interrupted` pane. Repeating it is harmless.
+    #[serde(rename_all = "camelCase")]
+    RetryPaneRestore {
         session_id: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -2361,6 +2374,7 @@ pub enum DaemonResponse {
         failure: crate::terminal::remote::RemoteFailure,
     },
     RetryRemoteSessionOk,
+    RetryPaneRestoreOk,
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
     QaPairedOwnerAuditOk {
@@ -3334,6 +3348,7 @@ mod tests {
                 daemon_epoch: Some("7".into()),
                 incarnation: Some("inc-1".into()),
                 target_epoch: Some("41".into()),
+                continuity: None,
             },
             SessionSummaryEntry {
                 session_id: "legacy".into(),
@@ -3342,6 +3357,7 @@ mod tests {
                 daemon_epoch: None,
                 incarnation: None,
                 target_epoch: None,
+                continuity: None,
             },
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
@@ -5633,6 +5649,7 @@ mod tests {
                 generation: None,
                 stream_attachments: None,
                 target_epoch: None,
+                continuity: None,
             },
         };
         let desc_resp_json = serde_json::to_string(&desc_resp).expect("serialize describe resp");

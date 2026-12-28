@@ -203,6 +203,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                     super::machine_protocol::MACHINE_JSON_MAX_BYTES,
                 )),
         )
+        .route(
+            "/api/v1/sessions/{sessionId}/restore",
+            post(super::session_api::restore),
+        )
         .route("/api/v1/workspace/state", get(get_workspace_state))
         .route("/api/v1/agent-history/{sessionId}", get(get_agent_history))
         // Reference chat. The same authenticated gateway, listener, and bearer policy as the

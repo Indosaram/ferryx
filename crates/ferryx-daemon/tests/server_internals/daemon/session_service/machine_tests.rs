@@ -845,6 +845,7 @@ async fn recover_keeper_session(
         thread_title: None,
         foreground: None,
         launch_provider_session: None,
+        continuity: None,
     };
     service
         .workspace_service

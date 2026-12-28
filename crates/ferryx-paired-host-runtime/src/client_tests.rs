@@ -1000,6 +1000,36 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
     assert!(not_forbidden.details.is_empty());
 }
 
+#[test]
+fn a_replacement_session_id_survives_the_projection_only_on_not_found() {
+    let project = |code: &str, replacement: serde_json::Value| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"replacementSessionId": replacement, "secret": "fixture-secret"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(project("SESSION_NOT_FOUND", json!("new-session")).details).unwrap(),
+        json!({"replacementSessionId": "new-session"})
+    );
+    for malformed in [json!(""), json!(7), json!("../etc"), json!("a".repeat(129))] {
+        assert!(project("SESSION_NOT_FOUND", malformed).details.is_empty());
+    }
+    assert!(project("NOT_FOUND", json!("new-session"))
+        .details
+        .is_empty());
+    assert_eq!(
+        project("PANE_NOT_RESTORABLE", json!("new-session")).code,
+        "PANE_NOT_RESTORABLE"
+    );
+}
+
 /// A holder's typed supervisor refusal reaches the standby as its code; a standby refusal keeps
 /// only the holder it names. A code outside the supervisor contract stays generic.
 #[test]

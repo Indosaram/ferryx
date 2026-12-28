@@ -1410,6 +1410,13 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         Box::pin(self.0.close_machine(close))
     }
 
+    fn retry_pane_restore<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.retry_pane_restore(session_id))
+    }
+
     fn machine_detail_routed<'a>(
         &'a self,
         id: &'a str,
@@ -3139,6 +3146,7 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
+                continuity: None,
             });
         }
 
@@ -3171,6 +3179,7 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
+                continuity: None,
             });
         }
 
@@ -3269,6 +3278,7 @@ impl DaemonSessionService {
                     thread_title: None,
                     foreground: None,
                     launch_provider_session: None,
+                    continuity: None,
                 });
             }
         };
@@ -3294,6 +3304,7 @@ impl DaemonSessionService {
             thread_title: None,
             foreground: None,
             launch_provider_session: None,
+            continuity: None,
         })
     }
 
@@ -3760,6 +3771,11 @@ impl DaemonSessionService {
         Ok(SessionDetail::Running {
             session: record.session,
         })
+    }
+
+    /// `RetryPaneRestore`. The daemon does not restore panes yet, so every id is refused.
+    pub async fn retry_pane_restore(&self, _session_id: &str) -> Result<(), String> {
+        Err(crate::daemon::protocol::PANE_NOT_RESTORABLE.into())
     }
 
     pub async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
@@ -6053,6 +6069,7 @@ impl DaemonSessionService {
                             thread_title: None,
                             foreground: None,
                             launch_provider_session: None,
+                            continuity: None,
                         },
                         exit: None,
                         agent_stamps: None,
@@ -6967,6 +6984,7 @@ impl DaemonSessionService {
                     generation: Some(details.generation.to_string()),
                     stream_attachments: None,
                     target_epoch: None,
+                    continuity: None,
                 },
             };
         }
@@ -7021,6 +7039,7 @@ impl DaemonSessionService {
                         generation: generation.map(|g| g.0.to_string()),
                         stream_attachments: None,
                         target_epoch: Some(descriptor.target.daemon_epoch.0.to_string()),
+                        continuity: None,
                     },
                 };
             }
@@ -7157,6 +7176,7 @@ impl DaemonSessionService {
                 generation: None,
                 stream_attachments: None,
                 target_epoch: None,
+                continuity: None,
             },
         }
     }
@@ -7236,6 +7256,7 @@ fn keeper_describe_ok(
             generation: Some(status.epoch.to_string()),
             stream_attachments: None,
             target_epoch: None,
+            continuity: None,
         },
     }
 }

@@ -81,6 +81,7 @@ import {
   supervisorAnswer,
   startSupervisor,
   enableAgentControlOwner,
+  replacementSessionId,
 } from "./tauri";
 import { registerDurableNativeBinding, resetNativeTerminalLifecycleForTest } from "./nativeTerminalLifecycle";
 
@@ -1239,5 +1240,15 @@ describe("supervisor panel IPC wrappers", () => {
       "cmd_agent_control_enable_owner",
       "cmd_supervisor_start",
     ]);
+  });
+});
+
+describe("replacementSessionId", () => {
+  it("reads the replacing session from a not-found error and ignores a missing or malformed one", () => {
+    const notFound = (details?: Record<string, unknown>) => ({ code: "SESSION_NOT_FOUND", message: "gone", details });
+    expect(replacementSessionId(notFound({ replacementSessionId: "new-session" }))).toBe("new-session");
+    expect(replacementSessionId(notFound())).toBeNull();
+    expect(replacementSessionId(notFound({ replacementSessionId: "" }))).toBeNull();
+    expect(replacementSessionId(notFound({ replacementSessionId: 7 }))).toBeNull();
   });
 });
