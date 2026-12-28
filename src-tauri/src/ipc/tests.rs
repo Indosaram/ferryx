@@ -2719,6 +2719,151 @@ async fn test_p10_pending_create_reaper_resolves_still_pending_records() {
 }
 
 #[tokio::test]
+async fn test_reaper_never_closes_a_session_a_pane_took_over() {
+    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
+    use crate::ipc::terminal::{
+        clear_pending_cleanups_for_test, execute_cleanup_close, get_pending_cleanups,
+        reap_cleanup_unknowns, CleanupOutcome,
+    };
+    use crate::paired_host::client::{ClientError, Operation};
+    use crate::scoped_contracts::Epoch;
+    use ferryx_terminal_runtime::ipc_terminal::forget_pending_cleanups;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _serial = serialize_registry_test().await;
+
+    clear_pending_cleanups_for_test();
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("taken_over.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let closes = Arc::new(AtomicUsize::new(0));
+    let served_closes = closes.clone();
+    let journal_queries = Arc::new(AtomicUsize::new(0));
+
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let closes = served_closes.clone();
+            let journal_queries = journal_queries.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let req: DaemonRequest = match serde_json::from_str(line.trim()) {
+                        Ok(r) => r,
+                        Err(error) => {
+                            let bytes = serde_json::to_vec(&DaemonResponse::Error {
+                                message: format!("unparsable request: {error}"),
+                                code: None,
+                                details: None,
+                            })
+                            .unwrap();
+                            line.clear();
+                            let _ = write.write_all(&bytes).await;
+                            let _ = write.write_all(b"\n").await;
+                            let _ = write.flush().await;
+                            continue;
+                        }
+                    };
+                    line.clear();
+                    let resp = match req {
+                        DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
+                            version: DAEMON_PROTOCOL_VERSION,
+                            pid: std::process::id(),
+                            epoch: 1,
+                            binary_path: None,
+                            binary_mtime_ms: None,
+                            daemon_version: None,
+                            capabilities: Vec::new(), // Legacy handshake fixture.
+                            admission_time_unix_ms: None,
+                        },
+                        DaemonRequest::GetCapabilities => DaemonResponse::CapabilitiesOk {
+                            capabilities: vec!["pairedHostInventoryV1".into()],
+                        },
+                        DaemonRequest::PairedHostOperation { request } => match request.operation {
+                            Operation::CloseSession { .. } => {
+                                closes.fetch_add(1, Ordering::SeqCst);
+                                DaemonResponse::PairedHostOperationError {
+                                    error: ClientError {
+                                        code: "TIMEOUT".into(),
+                                        machine_error: None,
+                                        ambiguous: true,
+                                        request_id: Some("req-taken-over".into()),
+                                    },
+                                }
+                            }
+                            Operation::Operation { request_id } => {
+                                // The second query is the reaper's: the pane takes the session
+                                // over while the reaper waits for this answer.
+                                if journal_queries.fetch_add(1, Ordering::SeqCst) == 1 {
+                                    forget_pending_cleanups("host-1", "remote-s-taken").await;
+                                }
+                                DaemonResponse::PairedHostOperationError {
+                                    error: ClientError {
+                                        code: "OPERATION_NOT_FOUND".into(),
+                                        machine_error: None,
+                                        ambiguous: false,
+                                        request_id: Some(request_id),
+                                    },
+                                }
+                            }
+                            _ => DaemonResponse::Error {
+                                message: "unexpected op".into(),
+                                code: None,
+                                details: None,
+                            },
+                        },
+                        _ => DaemonResponse::Error {
+                            message: "unexpected req".into(),
+                            code: None,
+                            details: None,
+                        },
+                    };
+                    let bytes = serde_json::to_vec(&resp).unwrap();
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.write_all(b"\n").await;
+                    let _ = write.flush().await;
+                }
+            });
+        }
+    });
+
+    let client = DaemonClient::new_with_socket(socket);
+    let cleanup_req_id = "req-taken-over".to_string();
+
+    let outcome = execute_cleanup_close(
+        &client,
+        "host-1",
+        Epoch(1),
+        "remote-s-taken",
+        Epoch(1),
+        cleanup_req_id,
+    )
+    .await;
+
+    assert!(matches!(outcome, CleanupOutcome::Unknown { .. }));
+    assert_eq!(get_pending_cleanups().len(), 1);
+
+    reap_cleanup_unknowns(&client).await;
+
+    assert_eq!(
+        closes.load(Ordering::SeqCst),
+        1,
+        "The close must not be repeated for a session a pane holds"
+    );
+    assert!(get_pending_cleanups().is_empty());
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn test_p11_start_cleanup_reaper_schedules_background_resolution() {
     use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
     use crate::ipc::terminal::{

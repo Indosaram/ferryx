@@ -146,6 +146,20 @@ pub async fn cmd_layout_get(
 }
 
 #[cfg(feature = "desktop")]
+/// Reads one layout document only if it is the current one; `None` when the daemon predates
+/// layouts. An SSH target that does not answer is an error.
+#[tauri::command]
+pub async fn cmd_layout_get_current(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    workspace_id: String,
+    worktree_key: Option<String>,
+) -> Result<Option<crate::remote::machine_protocol::SharedLayout>, IpcError> {
+    daemon_client
+        .layout_get_current(&workspace_id, worktree_key.as_deref())
+        .await
+}
+
+#[cfg(feature = "desktop")]
 /// Publishes this desktop's layout. A stale base answers the stored document with
 /// `conflict: true` instead of failing, so the caller rebases without a second read.
 #[tauri::command]

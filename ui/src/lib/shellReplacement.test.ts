@@ -48,6 +48,21 @@ describe("shell replacement", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it("keeps the new shell when another pane adopted it before the replacement was given up", async () => {
+    const session: TerminalSession = { id: "pane", workspaceId: "local-ws", cwd: "/repo", worktree: null, backendSessionId: "live-pty", lifecycle: "running", remoteConnectionState: "reconnecting" };
+    let sessions: Record<string, TerminalSession> = { pane: session };
+    const spawn = vi.fn().mockImplementation(async () => {
+      sessions = {
+        pane: { ...session, remoteConnectionState: undefined },
+        adopted: { ...session, id: "adopted", backendSessionId: "new-pty", remoteConnectionState: undefined },
+      };
+      return { sessionId: "new-pty", session: { cwd: "/repo" }, daemonEpoch: "epoch-1" };
+    });
+    const close = vi.fn().mockResolvedValue(undefined);
+    await expect(replaceExitedShellSession("pane", { getSessions: () => sessions, spawn, dispatch: vi.fn(), close })).rejects.toMatchObject({ code: "AGENT_RESUME_INVALID" });
+    expect(close).not.toHaveBeenCalled();
+  });
+
   it.each([null, "claude"])("never replaces an SSH shell or agent (%s)", async agentType => {
     const session: TerminalSession = { id: "pane", workspaceId: "ssh:host:project", cwd: "/srv", worktree: null, backendSessionId: null, lifecycle: "exited", agentType };
     const spawn = vi.fn();

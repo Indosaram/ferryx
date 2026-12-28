@@ -1358,6 +1358,7 @@ async fn terminal_attach<R: Runtime>(
                 // and `after_seq` one in the local hub's, so neither may stand in for the other.
                 let host_id = descriptor.host_id.clone();
                 let generation = descriptor.generation;
+                let owner_session_id = descriptor.target.session_id.clone();
 
                 let (proxy_session_id, proxy_gen) = daemon_client
                     .paired_terminal_reattach(descriptor)
@@ -1365,6 +1366,11 @@ async fn terminal_attach<R: Runtime>(
                     .map_err(|client_err| {
                         map_client_error(&client_err, Some(&host_id), Some(generation))
                     })?;
+                ferryx_terminal_runtime::ipc_terminal::forget_pending_cleanups(
+                    &host_id,
+                    &owner_session_id,
+                )
+                .await;
 
                 let timeout_duration = hub_attach_retry_deadline();
                 let attach_deadline = tokio::time::Instant::now() + timeout_duration;

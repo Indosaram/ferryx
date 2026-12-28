@@ -10,6 +10,14 @@ pub(super) fn daemon_error(message: impl ToString) -> DaemonResponse {
     }
 }
 
+fn machine_service_unavailable() -> DaemonResponse {
+    DaemonResponse::Error {
+        message: "MACHINE_SERVICE_UNAVAILABLE".into(),
+        code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
+        details: Some(serde_json::json!({ "retryable": true })),
+    }
+}
+
 pub(super) fn daemon_session_not_found(session_id: &str, source: &'static str) -> DaemonResponse {
     DaemonResponse::Error {
         message: format!("Session '{session_id}' not found"),
@@ -1064,6 +1072,7 @@ impl DaemonServer {
                     worktree_key,
                     after_revision,
                     pending_leaves,
+                    must_be_current,
                 }) => match after_revision {
                     Some(after) => DaemonResponse::LayoutOk {
                         layout: Box::pin(self.session_service.await_layout(
@@ -1075,6 +1084,15 @@ impl DaemonServer {
                         ))
                         .await,
                     },
+                    None if must_be_current => {
+                        let read = self
+                            .session_service
+                            .read_current_layout(&workspace_id, worktree_key.as_deref());
+                        match Box::pin(read).await {
+                            Some(layout) => DaemonResponse::LayoutOk { layout },
+                            None => machine_service_unavailable(),
+                        }
+                    }
                     None => DaemonResponse::LayoutOk {
                         layout: Box::pin(
                             self.session_service
@@ -1100,11 +1118,7 @@ impl DaemonServer {
                     Err(LayoutPutError::Conflict(layout)) => {
                         DaemonResponse::LayoutConflict { layout }
                     }
-                    Err(LayoutPutError::Unavailable) => DaemonResponse::Error {
-                        message: "MACHINE_SERVICE_UNAVAILABLE".into(),
-                        code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
-                        details: Some(serde_json::json!({ "retryable": true })),
-                    },
+                    Err(LayoutPutError::Unavailable) => machine_service_unavailable(),
                 },
                 Ok(DaemonRequest::WorkspaceViewGet {
                     workspace_id,
@@ -1148,11 +1162,7 @@ impl DaemonServer {
                         code: Some("INVALID_REQUEST".into()),
                         details: None,
                     },
-                    Err(ViewPutError::Unavailable) => DaemonResponse::Error {
-                        message: "MACHINE_SERVICE_UNAVAILABLE".into(),
-                        code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
-                        details: Some(serde_json::json!({ "retryable": true })),
-                    },
+                    Err(ViewPutError::Unavailable) => machine_service_unavailable(),
                 },
                 Ok(DaemonRequest::Spawn {
                     client_request_id,

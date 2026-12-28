@@ -3137,6 +3137,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_project_close_sessions_supported,
         cmd_sync_desktop_sidebar,
         cmd_layout_get,
+        cmd_layout_get_current,
         cmd_layout_put,
         cmd_layout_wait,
         cmd_workspace_view_get,

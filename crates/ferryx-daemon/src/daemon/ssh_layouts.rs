@@ -722,14 +722,27 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> m::SharedLayout {
+        if let Some(layout) = self.read_current_layout(workspace_id, worktree_key).await {
+            return layout;
+        }
+        let mut kept = self.layout_for(workspace_id, worktree_key);
+        self.hide_closing(&mut kept.tabs).await;
+        kept
+    }
+
+    /// The document its owner holds now; `None` when that is an SSH target that does not answer.
+    pub async fn read_current_layout(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) -> Option<m::SharedLayout> {
         let mut layout = match self.forward_layout(workspace_id, worktree_key).await {
             Forwarded::Answer(layout) => layout,
-            Forwarded::Local | Forwarded::Unreachable => {
-                self.layout_for(workspace_id, worktree_key)
-            }
+            Forwarded::Local => self.layout_for(workspace_id, worktree_key),
+            Forwarded::Unreachable => return None,
         };
         self.hide_closing(&mut layout.tabs).await;
-        layout
+        Some(layout)
     }
 
     /// The long-poll of [`Self::read_layout`]. With the target unreachable it parks on the last

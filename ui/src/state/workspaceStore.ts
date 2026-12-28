@@ -28,6 +28,7 @@ import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
+import { closeUnusedSession, type SessionPlace } from "../lib/unusedSession";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { isPaneEnded, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
@@ -39,6 +40,7 @@ import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "../lib/sshRecove
 import { spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
+import { beginConversationAttempt } from "../lib/agentReconnect";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import {
   getAttentionSnapshot,
@@ -2147,8 +2149,10 @@ function useWorkspaceStoreCore({
       let typedAgentCommand: string | null = null;
       const requestedStartup = options?.startup ?? setup?.startup ?? undefined;
       const fallbackCommand = options?.fallbackCommand?.trim() ? options.fallbackCommand.trim() : "";
+      const attempt = beginConversationAttempt(requestedStartup);
 
       try {
+        if (attempt.closing) await attempt.closing;
         await services.ensureTerminalEvents();
         const grid = await measureFor(services, {
           kind: "newTab",
@@ -2205,8 +2209,7 @@ function useWorkspaceStoreCore({
           });
           dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
           if (backendSessionId) {
-            terminalEventBus.clearSession(backendSessionId);
-            await services.closeTerminal(backendSessionId).catch(() => undefined);
+            await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
           }
           return null;
         }
@@ -2250,14 +2253,12 @@ function useWorkspaceStoreCore({
         }
 
         if (backendSessionId) {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
         }
         return null;
       } catch (error) {
         if (backendSessionId) {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
         }
         if (!isRemote && !isPaired && mountedWorkspaceIdRef.current !== workspaceId) {
           dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
@@ -2277,6 +2278,7 @@ function useWorkspaceStoreCore({
         throw error;
       } finally {
         spawningSessionIdsRef.current.delete(sessionId);
+        void attempt.finish();
       }
     },
     [createSpawnedTab, dispatch, dispatchToOwner, services, workspaceId],
@@ -2508,6 +2510,8 @@ function useWorkspaceStoreCore({
       // transport supports it. Per-session fallback keeps mock services working.
       if (services.spawnTerminalsBatch && targets.length > 1) {
         await services.ensureTerminalEvents();
+        const places = targets.map((sessionId): SessionPlace =>
+          stateRef.current.sessions[sessionId] ?? { workspaceId, worktree: null });
         const requests = await Promise.all(targets.map(async (sessionId) => {
           const session = stateRef.current.sessions[sessionId];
           const startup = resolvePairedStartup(workspaceId);
@@ -2541,7 +2545,9 @@ function useWorkspaceStoreCore({
             for (const entry of entries) {
               const sessionId = targets[entry.index];
               if (sessionId === undefined) {
-                if (entry.sessionId) await closeOrphanBackend(entry.sessionId, services);
+                if (entry.sessionId) {
+                  void closeOrphanBackend(entry.sessionId, services, { workspaceId, worktree: null }, () => stateRef.current.sessions);
+                }
                 continue;
               }
               spawningSessionIdsRef.current.delete(sessionId);
@@ -2558,7 +2564,8 @@ function useWorkspaceStoreCore({
               // Recovery spawns can outlive a project switch, a pane close, or a newer
               // binding; in each case this PTY has no owner and must not leak.
               if (mountedWorkspaceIdRef.current !== workspaceId || !session || session.backendSessionId != null) {
-                await closeOrphanBackend(entry.sessionId, services);
+                // In the background: its layout read must not hold up the panes that follow.
+                void closeOrphanBackend(entry.sessionId, services, places[entry.index], () => stateRef.current.sessions);
                 continue;
               }
               const isAgent = Boolean(session.agentType || session.providerSession || session.agentSessionId);
@@ -2597,7 +2604,7 @@ function useWorkspaceStoreCore({
               // binding; in each case this PTY has no owner and must not leak.
               const current = stateRef.current.sessions[sessionId];
               if (mountedWorkspaceIdRef.current !== workspaceId || !current || current.backendSessionId != null) {
-                await closeOrphanBackend(backendSessionId, services);
+                await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions);
                 return;
               }
               const isAgent = Boolean(current.agentType || current.providerSession || current.agentSessionId);
@@ -3095,14 +3102,12 @@ function useWorkspaceStoreCore({
             }
           }
         } else {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, sourceSession, () => stateRef.current.sessions);
         }
       } catch (error) {
         if (continueStartup && continuationOutcomeUnknown(error)) holdContinuationUnknown(continueStartup);
         if (backendSessionId) {
-          terminalEventBus.clearSession(backendSessionId);
-          await services.closeTerminal(backendSessionId).catch(() => undefined);
+          await closeOrphanBackend(backendSessionId, services, sourceSession, () => stateRef.current.sessions);
         }
         if (options.view === "chat" && options.startup?.kind === "agentLaunch" && toIpcError(error).code === "UNSUPPORTED") {
           dispatchToOwner({ type: "CLOSE_PANE", tabId: targetTab.id, leafId: newLeafId }, owningWorkspaceId);
@@ -7465,15 +7470,27 @@ async function closeBackendSession(
   }
 }
 
-/** Closes a PTY that never became bound to a pane, clearing its buffered events. */
-async function closeOrphanBackend(backendSessionId: string, services: WorkspaceServices) {
-  try {
-    await services.closeTerminal(backendSessionId);
-  } catch (error) {
-    console.warn("Failed to close unowned terminal session:", backendSessionId, error);
-  } finally {
-    terminalEventBus.clearSession(backendSessionId);
-  }
+/** Closes a PTY that never became bound to its pane, clearing its buffered events. */
+async function closeOrphanBackend(
+  backendSessionId: string,
+  services: WorkspaceServices,
+  place: SessionPlace,
+  getSessions: () => WorkspaceState["sessions"],
+  closeUnused: typeof closeUnusedSession = closeUnusedSession,
+) {
+  await closeUnused(backendSessionId, {
+    place,
+    getSessions,
+    close: async () => {
+      try {
+        await services.closeTerminal(backendSessionId);
+      } catch (error) {
+        console.warn("Failed to close unowned terminal session:", backendSessionId, error);
+      } finally {
+        terminalEventBus.clearSession(backendSessionId);
+      }
+    },
+  });
 }
 
 function isHealthyLocalPty(session: TerminalSession): boolean {

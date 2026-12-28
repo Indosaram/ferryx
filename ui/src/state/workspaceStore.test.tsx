@@ -645,6 +645,37 @@ describe("useWorkspaceStore terminal ownership", () => {
     expect(services.closeTerminal).toHaveBeenCalledWith("backend-orphaned");
   });
 
+  it("keeps a session another tab adopted before the closed tab's spawn answered", async () => {
+    let answerSpawn!: (backendId: string) => void;
+    const spawned = new Promise<string>((resolve) => { answerSpawn = resolve; });
+    let notifySpawn!: () => void;
+    const spawnStarted = new Promise<void>((resolve) => { notifySpawn = resolve; });
+    const { services } = createServices();
+    vi.mocked(services.spawnTerminal).mockImplementation(async () => {
+      notifySpawn();
+      return spawned;
+    });
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+
+    let opening!: ReturnType<typeof result.current.openTab>;
+    await act(async () => {
+      opening = result.current.openTab(worktree);
+      await spawnStarted;
+    });
+    const pendingTabId = result.current.state.layout.activeTabId!;
+    await act(async () => {
+      await result.current.openTab(worktree, undefined, { sessionId: "backend-late", daemonEpoch: null, incarnation: null });
+      await result.current.closeTab(pendingTabId);
+    });
+    await act(async () => {
+      answerSpawn("backend-late");
+      await opening;
+    });
+
+    expect(services.closeTerminal).not.toHaveBeenCalled();
+    expect(Object.values(result.current.state.sessions).map((session) => session.backendSessionId)).toContain("backend-late");
+  });
+
   it("uses the target leaf session when splitting restored independent panes", async () => {
     const { services } = createServices();
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));

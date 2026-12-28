@@ -1612,6 +1612,7 @@ mod boot {
                 worktree_key: None,
                 after_revision: None,
                 pending_leaves: Vec::new(),
+                must_be_current: false,
             },
         ] {
             let mut line = serde_json::to_string(&request).unwrap();
