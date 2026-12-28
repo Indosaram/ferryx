@@ -124,7 +124,11 @@ impl DaemonSessionService {
     /// The end the pane records hold for the pane that now stands for `session_id`, restored
     /// from it or pointed at; `None` for a pane they do not know.
     pub fn ended_pane(&self, session_id: &str) -> Option<&'static str> {
-        let current = self.pane_records.current_id(session_id);
+        let mut current = self.pane_records.current_id(session_id);
+        // A closed pane stays closed, whatever it had been pointed at.
+        if self.pane_is_closed(session_id) {
+            current = session_id.to_owned();
+        }
         match self.pane_records.get(&current)?.state {
             PaneState::Closed => Some("closed"),
             PaneState::Exited => Some("exited"),
@@ -144,10 +148,24 @@ impl DaemonSessionService {
     /// [`Self::replaced_session`] for another machine: a replacement nothing here has heard of
     /// is not named, or its asker would wait for it for ever.
     pub(crate) fn known_replacement(&self, session_id: &str) -> Option<String> {
+        if self.pane_is_closed(session_id) {
+            return None;
+        }
         self.replaced_session(session_id).filter(|current| {
             self.terminal_service.get_session(current).is_some()
+                || self.session_is_live(current)
+                || self
+                    .router()
+                    .find_legacy_peer_for_session(current)
+                    .is_some()
                 || self.pane_records.get(current).is_some()
         })
+    }
+
+    fn pane_is_closed(&self, session_id: &str) -> bool {
+        self.pane_records
+            .get(session_id)
+            .is_some_and(|record| record.state == PaneState::Closed)
     }
 
     /// Agent panes, not running here, whose recorded process is still alive and on the
@@ -386,7 +404,7 @@ impl DaemonSessionService {
         }
         let mut pane = self.pane_records.get(session_id);
         // Nothing has been judged yet: a pane whose process is gone is still to be restored.
-        if self.recovery_unopened() {
+        if self.recovery_unplanned() {
             if let Some(record) = pane
                 .as_mut()
                 .filter(|record| record.state == PaneState::Running)

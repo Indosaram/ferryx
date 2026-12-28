@@ -347,7 +347,7 @@ impl DaemonSessionService {
                 }
 
                 // Until the earlier panes have been looked at, an absent pane proves nothing.
-                if service.recovery_unopened() {
+                if service.recovery_unplanned() {
                     completeness = Completeness::Partial;
                 }
 

@@ -347,14 +347,10 @@ pub fn stamp_generation(
         ids,
     } = pending;
     let gap = *gap;
-    // Before the header: a crash in between leaves the old epoch, so the gap is found again.
-    if gap == GenerationGap::OlderVersionHandedOver {
-        let Ok(()) = store.update_layouts_blocking(|file| {
-            file.layouts.clear();
-            Ok::<_, Infallible>(())
-        })?;
-    }
+    // Layouts are emptied only after the stamp is on disk; the flag makes a later start finish it.
+    let clear_layouts = gap == GenerationGap::OlderVersionHandedOver || previous.layouts_stale;
     let Ok(()) = store.write_records(|file| {
+        file.header.layouts_stale = clear_layouts;
         mark_gap(file, gap, ids, &start.held);
         file.header.daemon_epoch = start.epoch;
         // The marker belonged to the previous daemon; `Generation::previous` still carries it.
@@ -377,6 +373,16 @@ pub fn stamp_generation(
         }
         Ok::<_, Infallible>(())
     })?;
+    if clear_layouts {
+        let Ok(()) = store.update_layouts_blocking(|file| {
+            file.layouts.clear();
+            Ok::<_, Infallible>(())
+        })?;
+        let Ok(()) = store.write_records(|file| {
+            file.header.layouts_stale = false;
+            Ok::<_, Infallible>(())
+        })?;
+    }
     Ok(pending.generation())
 }
 

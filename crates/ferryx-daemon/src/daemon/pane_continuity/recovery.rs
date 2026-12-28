@@ -448,6 +448,7 @@ pub(super) fn file_restore(
         next.processes.clear();
         next.last_attempt_at_ms = None;
         next.recovered_from = Some(id.to_string());
+        let restoring = next.continuity.clone();
         // Earlier ids of this pane point straight at the new one.
         for earlier in file.records.values_mut() {
             if earlier.replacement_id.as_deref() == Some(id) {
@@ -456,6 +457,8 @@ pub(super) fn file_restore(
         }
         if let Some(replaced) = file.records.get_mut(id) {
             replaced.state = PaneState::Restoring;
+            // Also drops the mark of a pane that was waiting for its processes.
+            replaced.continuity = restoring;
             replaced.updated_at_ms = now_ms;
             replaced.replacement_id = Some(next_id.clone());
         }
@@ -1087,6 +1090,11 @@ impl DaemonSessionService {
     /// Whether the panes of earlier daemons are still waiting to be looked at.
     pub(crate) fn recovery_unopened(&self) -> bool {
         self.recovery.unopened.lock().is_some()
+    }
+
+    /// Whether those panes are still missing from the records: not opened, or not planned.
+    pub(crate) fn recovery_unplanned(&self) -> bool {
+        self.recovery_unopened() || self.recovery.unwritten_records.lock().is_some()
     }
 
     async fn judge_absent_panes(&self) {

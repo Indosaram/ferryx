@@ -13,7 +13,8 @@ use ferryx_daemon::daemon::pane_continuity::store::{
     PANE_LAYOUTS_FILE_NAME, PANE_RECORDS_FILE_NAME,
 };
 use ferryx_daemon::daemon::protocol::{
-    AgentProviderSession, AgentProviderSessionKey, PaneContinuityState, TerminalStartup,
+    AgentProviderSession, AgentProviderSessionKey, DaemonResponse, PaneContinuityState,
+    TerminalStartup,
 };
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::{DaemonSessionService, LayoutPutError};
@@ -938,6 +939,61 @@ async fn a_late_stamp_leaves_a_pane_recorded_since_the_read() {
         daemon.record("a").continuity.reason.as_deref(),
         Some(OLDER_VERSION_RAN)
     );
+}
+
+#[tokio::test]
+async fn stopping_before_the_generation_is_opened_writes_no_record() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.seed(vec![host.pane("a")]).await;
+    let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
+    deferred_older_generation(&host, &daemon).await;
+    let deferred = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    daemon.service.pane_records.mark_stopping().await;
+    drop(daemon);
+
+    assert!(path.is_dir(), "nothing replaced the records");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, &deferred).unwrap();
+    let next = host.start_registered();
+    assert_eq!(next.record("a").state, PaneState::Running);
+}
+
+#[tokio::test]
+async fn a_closed_pane_stays_closed_when_it_points_at_a_live_one() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut closed = host.pane("a");
+    closed.state = PaneState::Closed;
+    closed.replacement_id = Some("live".into());
+    daemon.seed(vec![closed, host.pane("live")]).await;
+
+    assert_eq!(daemon.service.ended_pane("a"), Some("closed"));
+}
+
+#[tokio::test]
+async fn a_pane_stays_restoring_while_its_plan_is_not_written() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.seed(vec![host.pane("a")]).await;
+    // A file cannot be renamed over a directory.
+    let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    assert!(daemon.plan().await.is_empty());
+
+    let row = daemon.service.processless_details_for_test("a");
+    assert!(matches!(
+        row,
+        Some(DaemonResponse::DescribeSessionOk { session, .. })
+            if session.continuity.as_ref().is_some_and(|continuity| {
+                continuity.state == PaneContinuityState::Restoring
+            })
+    ));
 }
 
 #[tokio::test]

@@ -517,14 +517,14 @@ pub fn publish_owner(
         &PublishedOwner {
             unmarked,
             owner: OwnerRecord {
-            pid,
-            start_time,
-            generation_key: generation_key.to_string(),
-            epoch,
-            supervisor_pid: supervisor.map(|(pid, _)| pid),
-            supervisor_start_time: supervisor.map(|(_, start_time)| start_time),
-            audit_session_id: current_audit_session_id(),
-            continuity: true,
+                pid,
+                start_time,
+                generation_key: generation_key.to_string(),
+                epoch,
+                supervisor_pid: supervisor.map(|(pid, _)| pid),
+                supervisor_start_time: supervisor.map(|(_, start_time)| start_time),
+                audit_session_id: current_audit_session_id(),
+                continuity: true,
             },
         },
     )?;

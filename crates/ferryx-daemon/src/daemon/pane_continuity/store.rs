@@ -121,6 +121,9 @@ pub struct PaneRecordsHeader {
     /// When `stopping` was set: the shutdown marker that late exits are compared with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopping_at_ms: Option<u64>,
+    /// Set by a stamp that leaves the layouts to be emptied, until they are.
+    #[serde(default)]
+    pub layouts_stale: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_sessions_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +140,7 @@ impl Default for PaneRecordsHeader {
             host_boot_time_ms: None,
             stopping: false,
             stopping_at_ms: None,
+            layouts_stale: false,
             remote_sessions_digest: None,
             remote_sessions_mtime_ms: None,
             draining_predecessors: Vec::new(),
