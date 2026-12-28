@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { remoteHostStore, type RemoteHostStore } from "../state/remoteHostStore";
 import { decodeMachineJson, decodePairedProject, decodeU64, type DiscoveredRepositories } from "./pairedDaemonContracts";
 import { decodeSharedLayout, isValidSharedWorktreeKey, type SharedLayout } from "../state/layoutSync";
+import { decodeWorkspaceView, type WorkspaceView } from "./workspaceView";
 import type { AgentContinueStartup } from "./tauri";
 import type { AgentProviderSession } from "./types";
 import type { BrowserSessionSummary } from "../remote/headlessBrowserApi";
@@ -34,6 +35,8 @@ export type PairedHostOperation =
   | { kind: "operation"; requestId: string }
   | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: string }
   | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: string; tabs: unknown }
+  | { kind: "viewGet"; workspaceId: string; afterRevision?: number }
+  | { kind: "viewPut"; workspaceId: string; baseRevision: number; worktreeOrder?: string[]; read: { leafId: string; episodeId: string }[] }
   | { kind: "browserSessions" } | { kind: "browserOpen"; url: string } | { kind: "browserClose"; browserId: string };
 export interface PairedHostOperationRequest extends PairedHostContext { operation: PairedHostOperation }
 export type PairedHostInvoke = (command: "paired_host_operation", args: { request: PairedHostOperationRequest }) => Promise<unknown>;
@@ -94,6 +97,7 @@ const requiredCapability = {
   createWorktree: "managedWorktreesV1", deleteWorktree: "managedWorktreesV1", sessions: "terminalCreateV1",
   session: "terminalCreateV1", createSession: "terminalCreateV1", closeSession: "terminalCreateV1", operation: "machineWorkspaceV1",
   layoutGet: "layoutSyncV1", layoutPut: "layoutSyncV1",
+  viewGet: "workspaceViewV1", viewPut: "workspaceViewV1",
   browserSessions: "browserRemoteV1", browserOpen: "browserHeadlessV1", browserClose: "browserHeadlessV1",
 };
 function browserSession(value: unknown): BrowserSessionSummary {
@@ -239,6 +243,13 @@ export function createPairedDaemonProjectAdapter(
     layoutPut: (workspaceId: string, baseRevision: string, tabs: unknown, worktreeKey?: string) =>
       execute({ kind: "layoutPut", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), baseRevision, tabs },
         (value, kind) => layoutDocument(value, kind)),
+    /** One workspace's worktree order and pane marks; `afterRevision` parks until it changes. */
+    viewGet: (workspaceId: string, afterRevision?: number) =>
+      execute({ kind: "viewGet", workspaceId, ...(afterRevision === undefined ? {} : { afterRevision }) },
+        (value, kind) => viewDocument(value, kind).view),
+    /** Writes order and reads against `baseRevision`; a stale base answers the current document. */
+    viewPut: (workspaceId: string, baseRevision: number, change: { worktreeOrder?: string[]; read: { leafId: string; episodeId: string }[] }) =>
+      execute({ kind: "viewPut", workspaceId, baseRevision, ...change }, viewDocument),
     /** The browser tabs this host shares right now. */
     browserSessions: () => execute({ kind: "browserSessions" }, browserSessions),
     /** Opens a tab in the host's own background browser. */
@@ -256,8 +267,15 @@ function acceptedKinds(operation: PairedHostOperation): string[] {
   // A read never conflicts, so a conflict answer to one is a host bug worth rejecting.
   if (operation.kind === "layoutGet") return ["layout"];
   if (operation.kind === "layoutPut") return ["layout", "layoutConflict"];
+  if (operation.kind === "viewGet") return ["view"];
+  if (operation.kind === "viewPut") return ["view", "viewConflict"];
   if (operation.kind === "browserSessions" || operation.kind === "browserOpen" || operation.kind === "browserClose") return ["browser"];
   return [operation.kind];
+}
+function viewDocument(value: unknown, kind: string): { view: WorkspaceView; conflict: boolean } {
+  const view = decodeWorkspaceView(value);
+  if (!view) return invalid();
+  return { view, conflict: kind === "viewConflict" };
 }
 /**
  * A layout answer carries the document itself; `layoutConflict` is the host saying the caller's

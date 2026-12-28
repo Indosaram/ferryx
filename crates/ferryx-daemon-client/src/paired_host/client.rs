@@ -100,6 +100,23 @@ pub enum Operation {
         base_revision: u64,
         tabs: Vec<m::SharedTab>,
     },
+    /// The host's view document for one workspace (`workspaceViewV1`): worktree order and pane
+    /// marks. With `after_revision` this long-polls until the host's revision differs.
+    ViewGet {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_revision: Option<u64>,
+    },
+    /// Writes worktree order and reads. Never journaled: a stale base is answered with the
+    /// host's stored document.
+    ViewPut {
+        workspace_id: String,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_order: Option<Vec<String>>,
+        #[serde(default)]
+        read: Vec<m::PaneMarkRead>,
+    },
     /// Writes one byte range of a host file. Offset writes are idempotent and are not journaled.
     FileWrite {
         request: m::FileWriteRequest,
@@ -289,6 +306,10 @@ pub enum OperationResult {
     Layout(m::SharedLayout),
     /// A layout write whose base revision the host had already moved past.
     LayoutConflict(m::SharedLayout),
+    /// The host's stored view document.
+    View(m::WorkspaceView),
+    /// A view write the host refused; the document is the one it kept.
+    ViewConflict(m::WorkspaceView),
     AgentControl(serde_json::Value),
     /// The paired host's answer to a browser command, tab listing or tab open.
     Browser(serde_json::Value),
@@ -399,6 +420,7 @@ impl Operation {
             Self::RegisterProject { .. }
                 | Self::UnregisterProject { .. }
                 | Self::LayoutPut { .. }
+                | Self::ViewPut { .. }
                 | Self::CreateWorktree { .. }
                 | Self::DeleteWorktree { .. }
                 | Self::CreateSession { .. }
@@ -740,6 +762,23 @@ impl Operation {
                 path = "workspace/layout";
                 r.capability = Some(m::LAYOUT_SYNC_CAPABILITY);
             }
+            Self::ViewGet {
+                workspace_id,
+                after_revision,
+            } => {
+                path = "workspace/view";
+                r.capability = Some(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
+                r.query.push(("workspaceId".into(), workspace_id.clone()));
+                if let Some(revision) = after_revision {
+                    r.query.push(("afterRevision".into(), revision.to_string()));
+                    // The host parks up to 25 s before it answers; outlast that park.
+                    r.budget_secs = Some(40);
+                }
+            }
+            Self::ViewPut { .. } => {
+                path = "workspace/view";
+                r.capability = Some(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
+            }
             Self::DagStream { .. } => {
                 path = "capabilities";
                 r.capability = Some(crate::remote::dag_api::DAG_STREAM_CAPABILITY);
@@ -1027,6 +1066,24 @@ impl Operation {
                     serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
+            Self::ViewPut {
+                workspace_id,
+                base_revision,
+                worktree_order,
+                read,
+            } => {
+                r.conflict_is_answer = true;
+                r.method = Method::PUT;
+                let body = m::WorkspaceViewPutRequest {
+                    workspace_id: workspace_id.clone(),
+                    base_revision: *base_revision,
+                    worktree_order: worktree_order.clone(),
+                    read: read.clone(),
+                };
+                r.body = Some(
+                    serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
             Self::SupervisorRequest { envelope: body }
             | Self::SupervisorObserve { observation: body } => {
                 r.method = Method::POST;
@@ -1209,6 +1266,7 @@ impl Operation {
                 // A layout write is a base-revision compare-and-set, so replaying it can only
                 // produce the same accepted revision or the same conflict document.
                 Self::LayoutPut { .. }
+                    | Self::ViewPut { .. }
                     | Self::FileRead { .. }
                     | Self::FileWrite { .. }
                     | Self::FileList { .. }

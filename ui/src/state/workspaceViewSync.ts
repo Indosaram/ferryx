@@ -1,0 +1,275 @@
+// Follows each project's view document on the daemon that owns its panes: the worktree order and
+// the unread and needs-input marks every desktop of that owner shares.
+import { useSyncExternalStore } from "react";
+
+import { createPairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
+import { workspaceViewGet, workspaceViewPut, type RegisteredProject } from "../lib/tauri";
+import type { PaneMarkRead, WorkspaceView } from "../lib/workspaceView";
+import type { RemoteHostState } from "./remoteHostStore";
+
+export type ViewChange = { worktreeOrder?: string[]; read: PaneMarkRead[] };
+
+export interface WorkspaceViewTransport {
+  /** `null`: the owner has no `workspaceViewV1`. With `afterRevision` it parks until a change. */
+  read(afterRevision?: number): Promise<WorkspaceView | null>;
+  write(baseRevision: number, change: ViewChange): Promise<{ view: WorkspaceView; conflict: boolean }>;
+}
+
+export type ViewOwner = {
+  /** This desktop's workspace id. */
+  readonly workspaceId: string;
+  /** Changes when the owner does (another pairing), which restarts the follow. */
+  readonly ownerKey: string;
+  readonly connect: () => WorkspaceViewTransport;
+};
+
+export type WorkspaceViewSnapshot = {
+  /** By desktop workspace id; a workspace whose owner has no view document is absent. */
+  readonly views: Readonly<Record<string, WorkspaceView>>;
+  /** The non-empty owner orders, the sidebar's input. */
+  readonly orders: Readonly<Record<string, readonly string[]>>;
+  /** Worktree paths with an unread mark in a pane this window has a layout for. */
+  readonly unreadPaths: Readonly<Record<string, boolean>>;
+};
+
+const UNSUPPORTED_REPROBE_MS = 10 * 60_000;
+const RECONNECT_MAX_MS = 30_000;
+const MIN_POLL_INTERVAL_MS = 1_000;
+const MAX_WRITE_ROUNDS = 4;
+
+type Follow = {
+  readonly ownerKey: string;
+  readonly transport: WorkspaceViewTransport;
+  view?: WorkspaceView;
+  /** A dropped order shown while its write is in flight. */
+  pendingOrder?: string[];
+  writes: Promise<void>;
+  importing: boolean;
+  stopped: boolean;
+  wake?: () => void;
+};
+
+export function createWorkspaceViewStore() {
+  const follows = new Map<string, Follow>();
+  const listeners = new Set<() => void>();
+  let snapshot: WorkspaceViewSnapshot = { views: {}, orders: {}, unreadPaths: {} };
+
+  const notify = () => {
+    for (const listener of [...listeners]) listener();
+  };
+
+  const publish = () => {
+    const views: Record<string, WorkspaceView> = {};
+    const orders: Record<string, readonly string[]> = {};
+    for (const [workspaceId, follow] of follows) {
+      if (!follow.view) continue;
+      const view = follow.pendingOrder && follow.view.worktreeOrder
+        ? { ...follow.view, worktreeOrder: follow.pendingOrder }
+        : follow.view;
+      views[workspaceId] = view;
+      if (view.worktreeOrder && view.worktreeOrder.length > 0) orders[workspaceId] = view.worktreeOrder;
+    }
+    const sameOrders = JSON.stringify(orders) === JSON.stringify(snapshot.orders);
+    snapshot = { ...snapshot, views, orders: sameOrders ? snapshot.orders : orders };
+    notify();
+  };
+
+  const pause = (follow: Follow, ms: number) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      follow.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+
+  const run = async (follow: Follow) => {
+    let after: number | undefined;
+    let backoff = MIN_POLL_INTERVAL_MS;
+    while (!follow.stopped) {
+      try {
+        const startedAt = Date.now();
+        const view = await follow.transport.read(after);
+        if (follow.stopped) return;
+        if (!view) {
+          follow.view = undefined;
+          after = undefined;
+          publish();
+          await pause(follow, UNSUPPORTED_REPROBE_MS);
+          continue;
+        }
+        const unchanged = view.revision === after;
+        after = view.revision;
+        backoff = MIN_POLL_INTERVAL_MS;
+        if (!unchanged) {
+          follow.view = view;
+          publish();
+        } else if (Date.now() - startedAt < MIN_POLL_INTERVAL_MS) {
+          await pause(follow, MIN_POLL_INTERVAL_MS);
+        }
+      } catch (error) {
+        if (follow.stopped) return;
+        console.warn("Workspace view read failed:", error);
+        await pause(follow, backoff);
+        backoff = Math.min(backoff * 2, RECONNECT_MAX_MS);
+      }
+    }
+  };
+
+  const stop = (follow: Follow) => {
+    follow.stopped = true;
+    follow.wake?.();
+  };
+
+  /** Compare-and-set, rebuilt against the returned document after a conflict. Ordered per workspace. */
+  const write = (follow: Follow, changeFor: (view: WorkspaceView) => ViewChange | null): Promise<void> => {
+    const next = follow.writes.then(async () => {
+      for (let round = 0; round < MAX_WRITE_ROUNDS; round += 1) {
+        if (follow.stopped || !follow.view) return;
+        const change = changeFor(follow.view);
+        if (!change) return;
+        const result = await follow.transport.write(follow.view.revision, change);
+        if (follow.stopped) return;
+        follow.view = result.view;
+        publish();
+        if (!result.conflict) return;
+      }
+      throw new Error("Workspace view write kept conflicting");
+    });
+    follow.writes = next.catch(() => undefined);
+    return next;
+  };
+
+  return {
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => snapshot,
+
+    /** Follows exactly these owners. */
+    follow(owners: readonly ViewOwner[]): void {
+      const wanted = new Map(owners.map((owner) => [owner.workspaceId, owner]));
+      let dropped = false;
+      for (const [workspaceId, follow] of follows) {
+        if (wanted.get(workspaceId)?.ownerKey === follow.ownerKey) continue;
+        stop(follow);
+        follows.delete(workspaceId);
+        dropped = true;
+      }
+      for (const [workspaceId, owner] of wanted) {
+        if (follows.has(workspaceId)) continue;
+        const follow: Follow = {
+          ownerKey: owner.ownerKey,
+          transport: owner.connect(),
+          writes: Promise.resolve(),
+          importing: false,
+          stopped: false,
+        };
+        follows.set(workspaceId, follow);
+        void run(follow);
+      }
+      if (dropped) publish();
+    },
+
+    /** A drag. Ignored without an owner order: an older owner, or a hub holds it. */
+    async reorder(workspaceId: string, rowKeys: readonly string[]): Promise<void> {
+      const follow = follows.get(workspaceId);
+      if (!follow?.view?.worktreeOrder) return;
+      // The owner refuses repeated keys.
+      const keys = [...new Set(rowKeys)];
+      follow.pendingOrder = keys;
+      publish();
+      try {
+        await write(follow, (view) => (view.worktreeOrder ? { worktreeOrder: keys, read: [] } : null));
+      } finally {
+        if (follow.pendingOrder === keys) {
+          follow.pendingOrder = undefined;
+          publish();
+        }
+      }
+    },
+
+    /** Hands this desktop's local order to an owner that stores none. */
+    async importOrder(workspaceId: string, rowKeys: readonly string[]): Promise<void> {
+      const keys = [...new Set(rowKeys)];
+      const follow = follows.get(workspaceId);
+      if (!follow || follow.importing || keys.length === 0 || follow.view?.worktreeOrder?.length !== 0) return;
+      follow.importing = true;
+      try {
+        await write(follow, (view) => (view.worktreeOrder?.length === 0 ? { worktreeOrder: keys, read: [] } : null));
+      } finally {
+        follow.importing = false;
+      }
+    },
+
+    /** Marks the episode a viewed pane shows as read; a newer episode stays unread. */
+    async markRead(workspaceId: string, leafId: string): Promise<void> {
+      const follow = follows.get(workspaceId);
+      const seen = follow?.view?.marks.find((mark) => mark.leafId === leafId && mark.readAt === undefined);
+      if (!follow || !seen) return;
+      const read = { leafId, episodeId: seen.episodeId };
+      await write(follow, (view) =>
+        view.marks.some((mark) => mark.leafId === leafId && mark.episodeId === read.episodeId && mark.readAt === undefined)
+          ? { read: [read] }
+          : null);
+    },
+
+    setUnreadPaths(unreadPaths: Readonly<Record<string, boolean>>): void {
+      const keys = Object.keys(unreadPaths);
+      if (keys.length === Object.keys(snapshot.unreadPaths).length && keys.every((key) => snapshot.unreadPaths[key])) return;
+      snapshot = { ...snapshot, unreadPaths };
+      notify();
+    },
+  };
+}
+
+export type WorkspaceViewStore = ReturnType<typeof createWorkspaceViewStore>;
+
+export const workspaceViewStore = createWorkspaceViewStore();
+
+export function useWorkspaceViews(): WorkspaceViewSnapshot {
+  return useSyncExternalStore(workspaceViewStore.subscribe, workspaceViewStore.getSnapshot);
+}
+
+/** Local and SSH projects are read through this machine's daemon; paired ones through their host. */
+export function viewOwnersOf(projects: readonly RegisteredProject[], remoteState: RemoteHostState): ViewOwner[] {
+  return projects.flatMap((project): ViewOwner[] => {
+    const { workspaceId, target, remoteWorkspaceId } = project;
+    if (target?.kind !== "pairedDaemon") {
+      return [{ workspaceId, ownerKey: "local", connect: () => localViewTransport(workspaceId) }];
+    }
+    const hostId = target.hostId;
+    const generation = remoteState.hosts[hostId]?.generation;
+    if (!generation || !remoteWorkspaceId) return [];
+    return [{
+      workspaceId,
+      ownerKey: `${hostId}\0${generation}\0${remoteWorkspaceId}`,
+      connect: () => pairedViewTransport(hostId, generation, remoteWorkspaceId),
+    }];
+  });
+}
+
+function localViewTransport(workspaceId: string): WorkspaceViewTransport {
+  return {
+    read: (afterRevision) => workspaceViewGet(workspaceId, afterRevision),
+    write: (baseRevision, change) => workspaceViewPut(workspaceId, baseRevision, change),
+  };
+}
+
+function pairedViewTransport(hostId: string, generation: string, remoteWorkspaceId: string): WorkspaceViewTransport {
+  const adapter = createPairedDaemonProjectAdapter({ hostId, generation });
+  let supported = false;
+  return {
+    async read(afterRevision) {
+      if (!supported) {
+        supported = (await adapter.capabilities()).capabilities.includes("workspaceViewV1");
+        if (!supported) return null;
+      }
+      return adapter.viewGet(remoteWorkspaceId, afterRevision);
+    },
+    write: (baseRevision, change) => adapter.viewPut(remoteWorkspaceId, baseRevision, change),
+  };
+}

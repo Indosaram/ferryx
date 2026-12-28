@@ -2869,6 +2869,21 @@ fn map_result(
                 OperationResult::Layout(row.layout)
             }
         }
+        Operation::ViewGet { workspace_id, .. } | Operation::ViewPut { workspace_id, .. } => {
+            #[derive(Deserialize)]
+            struct ViewAnswer {
+                view: m::WorkspaceView,
+            }
+            let row: ViewAnswer = decode(bytes)?;
+            if row.view.workspace_id != *workspace_id {
+                return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
+            }
+            if conflict {
+                OperationResult::ViewConflict(row.view)
+            } else {
+                OperationResult::View(row.view)
+            }
+        }
         // The capability probe returns this host's advertised capabilities; the stream
         // is opened separately over a socket.
         Operation::DagStream { .. } => OperationResult::Capabilities(decode(bytes)?),

@@ -13,6 +13,7 @@ import { shortcutContext, traceShortcutAction } from "./shortcutDiagnostics";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
 import { currentWindowLabel } from "./windowIdentity";
 import { decodeSharedLayout, type SharedLayout, type SharedTab } from "../state/layoutSync";
+import { decodeWorkspaceView, type PaneMarkRead, type WorkspaceView } from "./workspaceView";
 import {
   EMPTY_ATTENTION_SNAPSHOT,
   type AttentionAction,
@@ -2212,6 +2213,34 @@ export async function layoutPut(
   const envelope = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
   const conflict = envelope?.conflict === true;
   return { layout: decodeSharedLayout(envelope && 'layout' in envelope ? envelope.layout : raw), conflict };
+}
+
+/** One workspace's view document; `null` when the local daemon predates `workspaceViewV1`. */
+export async function workspaceViewGet(workspaceId: string, afterRevision?: number): Promise<WorkspaceView | null> {
+  const raw = await invokeCommand<unknown>('cmd_workspace_view_get', {
+    workspaceId,
+    ...(afterRevision === undefined ? {} : { afterRevision }),
+  });
+  if (raw === null || raw === undefined) return null;
+  const view = decodeWorkspaceView(raw);
+  if (!view) throw new Error('Malformed workspace view');
+  return view;
+}
+
+/** Writes order and reads against `baseRevision`; a stale base answers the stored document. */
+export async function workspaceViewPut(
+  workspaceId: string,
+  baseRevision: number,
+  change: { worktreeOrder?: string[]; read: PaneMarkRead[] },
+): Promise<{ view: WorkspaceView; conflict: boolean }> {
+  const raw = await invokeCommand<{ view?: unknown; conflict?: unknown }>('cmd_workspace_view_put', {
+    workspaceId,
+    baseRevision,
+    ...change,
+  });
+  const view = decodeWorkspaceView(raw?.view);
+  if (!view) throw new Error('Malformed workspace view');
+  return { view, conflict: raw.conflict === true };
 }
 
 export async function clearSession(): Promise<void> {

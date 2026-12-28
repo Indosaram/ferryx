@@ -54,6 +54,8 @@ import {
   type WorktreeOrder,
 } from "../lib/sidebarPersistence";
 import { laneOwnerLookup } from "../lib/accountProjectIdentity";
+import { useWorkspaceViews, workspaceViewStore } from "../state/workspaceViewSync";
+import { applyOwnerOrder, localOrdersByOwner, ownerRowKey } from "./sidebar/ownerOrder";
 import {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_WIDTH_STORAGE_KEY,
@@ -255,7 +257,7 @@ export function Sidebar({
   agents,
   activePath,
   statuses = {},
-  unreadWorktreePaths,
+  unreadWorktreePaths: localUnreadWorktreePaths,
   activityByWorktreePath,
   activityByWorktreeKey,
   syncStatus,
@@ -331,6 +333,11 @@ export function Sidebar({
   const [worktreeOrder, setWorktreeOrder] = useState<WorktreeOrder>(loadWorktreeOrder);
   const worktreeOrderRef = useRef(worktreeOrder);
   worktreeOrderRef.current = worktreeOrder;
+  const { views: ownerViews, orders: ownerOrders, unreadPaths: ownerUnreadPaths } = useWorkspaceViews();
+  const unreadWorktreePaths = useMemo(
+    () => ({ ...localUnreadWorktreePaths, ...ownerUnreadPaths }),
+    [localUnreadWorktreePaths, ownerUnreadPaths],
+  );
   const [activeDrag, setActiveDrag] = useState<SidebarDragData | null>(null);
   const [laneOrderError, setLaneOrderError] = useState<string | null>(null);
   const [optimisticLaneOrder, setOptimisticLaneOrder] = useState<Record<string, readonly string[]>>({});
@@ -495,6 +502,7 @@ export function Sidebar({
       worktreeOrder: renderedLaneOrder
         ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
         : worktreeOrder,
+      ownerOrders,
       collapsedGroupIds: shownCollapsed,
       ...(renderedLaneOrder ? { laneOrder: renderedLaneOrder } : {}),
       ...(laneLifecycles ? { laneLifecycles } : {}),
@@ -518,13 +526,29 @@ export function Sidebar({
       ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
       : worktreeOrder;
     const local = applyWorktreeOrder(naturalWorktreesByProject, localOrder);
+    for (const [workspaceId, rows] of local) {
+      local.set(workspaceId, applyOwnerOrder(rows, workspaceId, dedupedProjects, ownerOrders));
+    }
     if (!renderedLaneOrder || Object.keys(renderedLaneOrder).length === 0) return local;
     const ordered = new Map<string, Worktree[]>();
     for (const [workspaceId, rows] of local) {
       ordered.set(workspaceId, applyLaneOrder(rows, workspaceId, renderedLaneOrder, laneScopes.get(workspaceId)));
     }
     return ordered;
-  }, [laneScopes, naturalWorktreesByProject, renderedLaneOrder, worktreeOrder]);
+  }, [dedupedProjects, laneScopes, naturalWorktreesByProject, ownerOrders, renderedLaneOrder, worktreeOrder]);
+
+  // An owner that stores no order yet takes this desktop's, one workspace at a time.
+  useEffect(() => {
+    const listed = (workspaceId: string) => (workspaceId === activeProjectId
+      ? worktrees.length > 0
+      : (inactiveProjectWorktrees?.[workspaceId]?.length ?? 0) > 0);
+    const orders = localOrdersByOwner(worktreeOrder, naturalWorktreesByProject, dedupedProjects, listed);
+    for (const [workspaceId, keys] of Object.entries(orders)) {
+      void workspaceViewStore.importOrder(workspaceId, keys).catch((error: unknown) => {
+        console.warn("Could not hand the worktree order to its owner:", error);
+      });
+    }
+  }, [activeProjectId, dedupedProjects, inactiveProjectWorktrees, naturalWorktreesByProject, ownerViews, worktreeOrder, worktrees]);
 
   useEffect(() => {
     if (previousLaneOrder.current === laneOrder) return;
@@ -908,6 +932,16 @@ export function Sidebar({
     worktreeOrderRef.current = nextOrder;
     setWorktreeOrder(nextOrder);
     setLaneOrderError(null);
+    // Each member workspace's owner takes its own rows' new order.
+    const moved = arrayMove([...rows], fromIndex, toIndex);
+    const movedWorkspaceId = rows[fromIndex].workspaceId ?? active.workspaceId;
+    const ownerKeys = moved
+      .filter((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId)
+      .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
+    void workspaceViewStore.reorder(movedWorkspaceId, ownerKeys).catch((error: unknown) => {
+      console.error("Worktree order write to its owner failed.", error);
+      setLaneOrderError("Could not save worktree order. The displayed order is temporary.");
+    });
     // After the one-time import the order is server-owned: the write goes to the server in
     // lifecycle keys and `localStorage` is left alone. Before it, the local copy still stands and
     // the next start's import hands this order over.

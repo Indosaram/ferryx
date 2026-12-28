@@ -314,6 +314,7 @@ import { assessClose, reassessConfirmedClose, type CloseTarget } from "./lib/clo
 import { switchDebug } from "./lib/switchDebug";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
 import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
+import { useOwnerPaneMarks } from "./state/useOwnerPaneMarks";
 import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle } from "./lib/sidebarPersistence";
 import { worktreeLifecycleIdentity, type LaneOwner } from "./lib/sidebarPersistence";
 import { laneOwnerLookup } from "./lib/accountProjectIdentity";
@@ -1903,6 +1904,7 @@ function WorkspaceApp({
     ensureSessionBackends,
     dispatchWorkspaceAction,
     markBackendSessionUnavailable,
+    markSessionActivitySeen,
     beginLaneLifecycle,
     cancelLaneLifecycle,
     refreshLaneLifecycles,
@@ -3823,6 +3825,16 @@ function WorkspaceApp({
   const [diskManageProject, setDiskManageProject] = useState<RegisteredProject | null>(null);
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
   const attention = useAttentionStore();
+
+  useOwnerPaneMarks({
+    enabled: isNativeRuntime,
+    projects,
+    workspaceId: activeProject.workspaceId,
+    state,
+    parked: useWorkspaceActivity(activity, (views) => views.parkedSnapshots),
+    viewing: activityMode === "worktrees" && !activeRemoteHost,
+    markSessionSeen: markSessionActivitySeen,
+  });
 
   const pairedProxyKey = useWorkspaceActivity(activity, pairedProxyKeyOf);
   useEffect(() => {
