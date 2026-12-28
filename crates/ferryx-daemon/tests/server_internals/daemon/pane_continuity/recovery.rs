@@ -940,13 +940,9 @@ fn add_older_daemon(
     let socket = sockets.path().join("older.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    daemon
-        ._server
-        .session_router
-        .add_legacy_peer(Arc::new(ferryx_daemon::daemon::proxy::LegacyPeer::new(
-            socket,
-            vec![pane.into()],
-        )));
+    daemon._server.session_router.add_legacy_peer(Arc::new(
+        ferryx_daemon::daemon::proxy::LegacyPeer::new(socket, vec![pane.into()]),
+    ));
     (sockets, listener)
 }
 
