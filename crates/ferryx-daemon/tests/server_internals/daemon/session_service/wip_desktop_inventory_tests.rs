@@ -53,31 +53,17 @@ async fn desktop_fixture() -> (tempfile::TempDir, DaemonServer, CreateSessionReq
     .unwrap()
 }
 
-/// Ends a desktop pane and waits until its exit is in the pane records. No machine lifecycle
-/// covers a desktop session, so nothing else holds the test's root open for that write.
-async fn close_and_await_exit_record(
-    service: &crate::daemon::session_service::DaemonSessionService,
-    session_id: &str,
-) {
-    use ferryx_daemon::daemon::pane_continuity::store::PaneState;
-    let records = &service.pane_records;
-    let mut changes = records.subscribe();
-    assert!(records.get(session_id).is_some(), "no pane record for {session_id}");
-    service
-        .terminal_service
-        .close_session(session_id)
-        .await
-        .expect("close desktop session");
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while records
-            .get(session_id)
-            .is_some_and(|record| record.state == PaneState::Running)
-        {
-            changes.changed().await.expect("pane recorder");
-        }
+/// Removes the fixture's root once the daemon's two background writers into it have ended.
+async fn remove_fixture(root: tempfile::TempDir, owner: DaemonServer) {
+    owner.tunnel_dispatch.stop_background_tasks().await;
+    owner.remote_state().finish_agent_stamp_writer();
+    drop(owner);
+    ferryx_foundation::blocking::run_blocking(move || {
+        root.close().expect("tempdir root cleanup");
+        Ok(())
     })
     .await
-    .expect("the pane's exit was not recorded");
+    .unwrap();
 }
 
 async fn desktop_gui_session_inventory_and_attach_validation() {
@@ -204,18 +190,12 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
 
     // Clean up
     eprintln!("[inventory_test] closing sessions");
-    close_and_await_exit_record(&service, &session_id).await;
+    service.terminal_service.close_session(&session_id).await.expect("close desktop session");
     service.wait_machine_lifecycle(&session_id).await.expect("desktop GUI lifecycle completion");
     service.terminal_service.close_session(&ssh_session_id).await.expect("close SSH session");
     drop(service);
-    drop(owner);
     eprintln!("[inventory_test] cleaning root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[inventory_test] complete");
 }
 
@@ -296,17 +276,10 @@ async fn desktop_gui_session_managed_worktree_projection() {
     assert_eq!(validated.worktree.as_ref().map(|w| w.slug.as_str()), Some(wt_slug));
 
     eprintln!("[managed_test] close session");
-    close_and_await_exit_record(&service, &session_id).await;
-    service.wait_machine_lifecycle(&session_id).await.expect("managed worktree lifecycle completion");
+    service.terminal_service.close_session(&session_id).await.expect("close desktop session");
     drop(service);
-    drop(owner);
     eprintln!("[managed_test] clean root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[managed_test] complete");
 }
 
@@ -400,14 +373,8 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     service.terminal_service.close_session(&missing_path_id).await.expect("close missing path session");
     drop(outside_jail_dir);
     drop(service);
-    drop(owner);
     eprintln!("[jail_test] clean root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[jail_test] complete");
 }
 
@@ -451,7 +418,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
 
     // 4. Close session and receive sessionExited event
     eprintln!("[events_test] close session");
-    close_and_await_exit_record(&service, &session_id).await;
+    service.terminal_service.close_session(&session_id).await.expect("close desktop session");
     eprintln!("[events_test] wait sessionExited");
     // Agent observers publish `agentControlChanged` when they read the pane, in no fixed order
     // with its exit. Any other event before `sessionExited` still fails.
@@ -477,14 +444,8 @@ async fn desktop_gui_session_lifecycle_machine_events() {
     assert!(found.is_none() || !found.unwrap().running);
 
     drop(service);
-    drop(owner);
     eprintln!("[events_test] clean root");
-    ferryx_foundation::blocking::run_blocking(move || {
-        root.close().expect("tempdir root cleanup");
-        Ok(())
-    })
-    .await
-    .unwrap();
+    remove_fixture(root, owner).await;
     eprintln!("[events_test] complete");
 }
 

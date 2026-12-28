@@ -1284,6 +1284,8 @@ pub struct DaemonSessionService {
     pub(super) spawn_prune_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Sole authority shared by socket replacement, input, resize and HTTP close.
     pub machine_controllers: tokio::sync::Mutex<HashMap<String, MachineController>>,
+    /// Turns true once everything a spawned session's end sets off, its pane record included, is
+    /// done. Every session spawned here has one until then, a desktop pane too.
     pub machine_lifecycles: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>>,
     pub remote_persistence_lock: Arc<tokio::sync::Mutex<()>>,
     pub remote_sessions_path: PathBuf,
@@ -7207,15 +7209,10 @@ impl DaemonSessionService {
                 let lifecycle_workspaces = workspace_service.clone();
                 let durable_exit = durable.clone();
                 let metadata_target = durable.as_ref().map(|record| record.session.target.clone());
-                let lifecycle_done = if machine.is_some() {
-                    let (done, receiver) = tokio::sync::watch::channel(false);
-                    machine_lifecycles
-                        .lock()
-                        .insert(session_id.clone(), receiver);
-                    Some(done)
-                } else {
-                    None
-                };
+                let (lifecycle_done, lifecycle) = tokio::sync::watch::channel(false);
+                machine_lifecycles
+                    .lock()
+                    .insert(session_id.clone(), lifecycle);
                 // Persist before starting exit publication, so a fast exit cannot be overwritten
                 // by the initial running record. Even on failure, install lifecycle cleanup.
                 let persisted = match (&machine, durable) {
@@ -7420,10 +7417,8 @@ impl DaemonSessionService {
                     if let Some(manager) = handover_manager.upgrade() {
                         manager.check_retirement_if_empty(&terminal_service);
                     }
-                    if let Some(done) = lifecycle_done {
-                        done.send_replace(true);
-                        machine_lifecycles.lock().remove(&cleanup_session_id);
-                    }
+                    lifecycle_done.send_replace(true);
+                    machine_lifecycles.lock().remove(&cleanup_session_id);
                 });
 
                 if persisted.is_ok() {
