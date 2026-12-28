@@ -198,7 +198,7 @@ export function auditAccountSqliteZeroPlaintext(dbPath, forbiddenNeedles) {
         }
       }
     }
-    const db = new Database(snapshotDbPath, { create: false });
+    const db = new Database(snapshotDbPath, { readwrite: true });
     try {
       const tables = db
         .query("SELECT name FROM sqlite_master WHERE type = 'table'")
