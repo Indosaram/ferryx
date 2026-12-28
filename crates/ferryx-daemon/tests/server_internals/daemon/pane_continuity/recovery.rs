@@ -65,6 +65,8 @@ impl Host {
             Some(self.root.path().join("config")),
             Some(self.root.path().join("auth")),
         );
+        // A process that survives is judged at once; a test that waits for an exit extends this.
+        *server.session_service.recovery.dying_bound.lock() = Some(std::time::Duration::ZERO);
         Daemon {
             service: server.session_service.clone(),
             _server: server,
@@ -156,6 +158,11 @@ impl Daemon {
         self._server
             .handle_register_workspace("ws", host.repo.path().to_str().unwrap())
             .unwrap();
+    }
+
+    /// Waits for a dying process longer than any test runs.
+    fn wait_for_exits(&self) {
+        *self.service.recovery.dying_bound.lock() = Some(std::time::Duration::from_secs(3600));
     }
 
     async fn settle(&self) -> Vec<QueuedRestore> {
@@ -729,6 +736,7 @@ async fn a_missing_workspace_is_judged_while_a_pane_waits_for_an_exit() {
         pid: std::process::id(),
         start_time: ferryx_foundation::util::process_start_time(std::process::id()),
     }];
+    daemon.wait_for_exits();
     judged_beside(&daemon, shell).await;
 }
 
@@ -1805,6 +1813,7 @@ pub(super) fn lost_leader(
 async fn unreadable_processes_get_time_to_end_and_hold_up_no_other_pane() {
     let host = Host::new();
     let daemon = host.start();
+    daemon.wait_for_exits();
     let mut children = Vec::new();
     let mut panes = vec![host.pane("plain")];
     for name in ["ending", "stuck"] {
@@ -1834,24 +1843,32 @@ async fn unreadable_processes_get_time_to_end_and_hold_up_no_other_pane() {
     assert_eq!(queued[0].restore.recovered_from, "plain");
     // Not reaped until the end of the test, like a child of a daemon that is gone.
     drop(children[0].stdin.take());
-    let settling = daemon.service.settle_pending_restores();
-    tokio::pin!(settling);
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let settling = daemon.service.settle_pending_restores();
+        tokio::pin!(settling);
         while daemon.record("ending").replacement_id.is_none() {
             tokio::select! {
                 () = &mut settling => panic!("the ended pane waited for the other one"),
                 event = events.recv() => drop(event.unwrap()),
             }
         }
-        assert_eq!(daemon.record("stuck").state, PaneState::Running);
-        (&mut settling).await;
     })
     .await
-    .expect("settled in time");
+    .expect("restored in time");
 
     let restored = daemon.service.recovery.take_next().expect("queued");
     assert_eq!(restored.restore.recovered_from, "ending");
     assert!(daemon.service.recovery.take_next().is_none());
+    assert_eq!(daemon.record("stuck").state, PaneState::Running);
+    drop((queued, restored, daemon));
+
+    // The same pane at the end of the bound.
+    let daemon = host.start();
+    let unreadable = &daemon.service.recovery.unreadable_processes;
+    unreadable.lock().insert(children[1].id());
+    daemon.plan().await;
+    assert_eq!(daemon.record("stuck").state, PaneState::Running);
+    assert!(daemon.settle().await.is_empty());
     assert_eq!(
         continuity(&daemon.record("stuck")),
         (
@@ -1864,6 +1881,155 @@ async fn unreadable_processes_get_time_to_end_and_hold_up_no_other_pane() {
         drop(child.stdin.take());
         child.wait().unwrap();
     }
+}
+
+/// A shell pane whose process ends only when its input is closed or it is signalled.
+#[cfg(unix)]
+fn waiting_shell(host: &Host) -> (PaneRecord, std::process::Child) {
+    let child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pane = host.pane("waiting");
+    pane.processes = vec![PaneProcess {
+        pid: child.id(),
+        start_time: ferryx_foundation::util::process_start_time(child.id()),
+    }];
+    (pane, child)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_close_during_the_wait_for_an_exit_ends_the_pane_for_good() {
+    let bound = std::time::Duration::from_secs(30);
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.wait_for_exits();
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    daemon.service.set_test_shell_command(command);
+    let (pane, mut child) = waiting_shell(&host);
+    daemon.seed(vec![pane]).await;
+    assert!(daemon.plan().await.is_empty());
+    let restoring = tokio::spawn(Arc::clone(&daemon.service).run_pane_restores());
+    tokio::time::timeout(bound, daemon.service.recovery.awaiting_exits.notified())
+        .await
+        .expect("waiting for the exit");
+
+    // Keeps its input open, so that only the close ends it.
+    let input = child.stdin.take();
+    let reaped = tokio::task::spawn_blocking(move || child.wait().unwrap());
+    let closed =
+        daemon
+            .service
+            .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
+                device: "phone",
+                request: "close-waiting",
+                digest: "close",
+                id: "waiting",
+                expected_epoch: Epoch(daemon.service.epoch),
+                remove_panes: true,
+                check: Arc::new(|| Ok(())),
+            });
+    tokio::time::timeout(bound, closed)
+        .await
+        .expect("the close returned")
+        .unwrap();
+    tokio::time::timeout(bound, reaped)
+        .await
+        .expect("the process ended")
+        .unwrap();
+    tokio::time::timeout(bound, restoring)
+        .await
+        .expect("nothing is left to restore")
+        .unwrap();
+    drop(input);
+
+    let current = daemon.service.pane_records.current_id("waiting");
+    assert_eq!(daemon.record(&current).state, PaneState::Closed);
+    assert!(daemon.service.terminal_service.list_sessions().is_empty());
+    drop(daemon);
+    let next = host.start();
+    assert!(next.plan().await.is_empty());
+    assert!(next.settle().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_or_handover_during_the_wait_leaves_the_pane_to_the_next_start() {
+    let bound = std::time::Duration::from_secs(30);
+    for handover in [false, true] {
+        let host = Host::new();
+        let daemon = host.start();
+        daemon.wait_for_exits();
+        let (pane, mut child) = waiting_shell(&host);
+        daemon.seed(vec![pane]).await;
+        assert!(daemon.plan().await.is_empty());
+        let recovery = &daemon.service.recovery;
+        tokio::time::timeout(bound, async {
+            let settling = daemon.service.settle_pending_restores();
+            tokio::pin!(settling);
+            tokio::select! {
+                () = &mut settling => panic!("settled beside a living process"),
+                () = recovery.awaiting_exits.notified() => {}
+            }
+            if handover {
+                let manager = &daemon._server.handover_manager;
+                manager.force_prepared_for_test(host.root.path().join("legacy.sock"));
+                daemon.service.pane_continuity.set_writes_closed(true);
+            } else {
+                daemon.service.pane_records.mark_stopping().await;
+            }
+            drop(child.stdin.take());
+            if handover {
+                tokio::select! {
+                    () = &mut settling => panic!("settled during the handover"),
+                    () = recovery.awaiting_reopen.notified() => {}
+                }
+            } else {
+                settling.await;
+            }
+        })
+        .await
+        .expect("the wait ended");
+        assert!(recovery.take_next().is_none(), "handover {handover}");
+        child.wait().unwrap();
+        drop(daemon);
+
+        let next = host.start();
+        let previous = next.service.pane_continuity.records().header.clone();
+        let queued = next.plan_after(handover, previous).await;
+
+        assert_eq!(queued.len(), 1, "handover {handover}");
+        assert_eq!(queued[0].restore.recovered_from, "waiting");
+    }
+}
+
+/// With nobody to reap it, an agent that exited is still listed in its pane's session.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_seen_to_exit_is_no_survivor_while_the_session_still_lists_it() {
+    let host = Host::new();
+    let daemon = host.start();
+    let bin = tempfile::tempdir().unwrap();
+    let (leader, _running) = lost_leader(bin.path(), Some("claude"));
+    let snapshot = ferryx_terminal::foreground::capture_process_snapshot().unwrap();
+    let pid = snapshot
+        .agents_in_session(leader.pid, "claude")
+        .next()
+        .expect("the agent is listed");
+    daemon.service.recovery.exited.lock().push(PaneProcess {
+        pid,
+        start_time: ferryx_foundation::util::process_start_time(pid),
+    });
+    let mut lost = host.pane("lost");
+    lost.kind = PaneKind::Agent;
+    lost.agent_type = Some("claude".into());
+    lost.provider_session = Some(conversation("11111111-1111-4111-8111-111111111111"));
+    lost.processes = vec![leader];
+    daemon.seed(vec![lost]).await;
+
+    assert_eq!(daemon.plan().await.len(), 1);
 }
 
 #[cfg(unix)]

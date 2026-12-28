@@ -89,7 +89,13 @@ pub struct RecoveryPlan {
     /// process listing.
     dying: Mutex<Option<Dying>>,
     /// Recorded processes this daemon saw exit. One nobody has reaped yet still looks alive.
-    exited: Arc<Mutex<Vec<PaneProcess>>>,
+    pub exited: Arc<Mutex<Vec<PaneProcess>>>,
+    /// Replaces [`DYING_PROCESS_BOUND`].
+    #[cfg(feature = "test-support")]
+    pub dying_bound: Mutex<Option<Duration>>,
+    /// Told when settling starts to wait for processes to exit.
+    #[cfg(feature = "test-support")]
+    pub awaiting_exits: tokio::sync::Notify,
     /// The records header this daemon could not stamp yet. While set, nothing is planned or
     /// restored.
     pub(super) unopened: Mutex<Option<Arc<PendingGeneration>>>,
@@ -138,6 +144,14 @@ impl RecoveryPlan {
     /// Holds a restore back until the processes can be listed.
     pub(super) fn await_listing(&self, restore: QueuedRestore) {
         self.unlisted.lock().push(restore);
+    }
+
+    fn dying_bound(&self) -> Duration {
+        #[cfg(feature = "test-support")]
+        if let Some(bound) = *self.dying_bound.lock() {
+            return bound;
+        }
+        DYING_PROCESS_BOUND
     }
 
     fn awaits_directories(&self) -> bool {
@@ -216,7 +230,7 @@ impl Evidence {
     }
 }
 
-const DYING_PROCESS_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+const DYING_PROCESS_BOUND: Duration = Duration::from_secs(5);
 
 enum Verdict {
     Keep,
@@ -363,13 +377,15 @@ fn session_agent(record: &PaneRecord, listing: &Listing) -> Result<Option<PanePr
     {
         return Ok(None);
     }
-    let found = listing.get()?.agent_in_session(leader.pid, agent);
-    Ok(found.and_then(|pid| {
+    let mut found = listing.get()?.agents_in_session(leader.pid, agent);
+    Ok(found.find_map(|pid| {
         let started = ferryx_foundation::util::process_start_time(pid)?;
-        (started >= leader_started).then_some(PaneProcess {
+        let process = PaneProcess {
             pid,
             start_time: Some(started),
-        })
+        };
+        // One seen to exit stays listed by name until somebody reaps it.
+        (started >= leader_started && !listing.exited.lock().contains(&process)).then_some(process)
     }))
 }
 
@@ -1340,8 +1356,10 @@ impl DaemonSessionService {
                 let dying = self.recovery.dying.lock().take();
                 let input = match dying {
                     Some(mut dying) if !dying.processes.is_empty() => {
-                        let bound = tokio::time::Instant::now() + DYING_PROCESS_BOUND;
+                        let bound = tokio::time::Instant::now() + self.recovery.dying_bound();
                         let until = *dying.until.get_or_insert(bound);
+                        #[cfg(feature = "test-support")]
+                        self.recovery.awaiting_exits.notify_one();
                         let done = tokio::select! {
                             done = panes_done_waiting(&dying.processes, until) => Some(done),
                             // A pane whose directory was away does not wait for these.

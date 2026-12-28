@@ -873,10 +873,14 @@ impl ListingIndex {
 
 #[cfg(unix)]
 impl ProcessSnapshot {
-    /// A process of `agent`'s family in the session `leader` started. Every pane child leads a
+    /// The processes of `agent`'s family in the session `leader` started. Every pane child leads a
     /// session of its own, which its foreground and background jobs stay in after it is gone.
-    pub fn agent_in_session(&self, leader: u32, agent: &str) -> Option<u32> {
-        self.processes.iter().find_map(|process| {
+    pub fn agents_in_session<'a>(
+        &'a self,
+        leader: u32,
+        agent: &'a str,
+    ) -> impl Iterator<Item = u32> + 'a {
+        self.processes.iter().filter_map(move |process| {
             let pid = process.pid.filter(|pid| *pid != leader)?;
             // SAFETY: getsid takes a plain pid and only reads kernel state.
             let session = unsafe { libc::getsid(pid as libc::pid_t) };

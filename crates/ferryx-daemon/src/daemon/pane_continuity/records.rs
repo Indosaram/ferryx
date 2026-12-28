@@ -1101,7 +1101,8 @@ impl DaemonSessionService {
                         listing
                             .get_or_init(snapshot)
                             .as_ref()?
-                            .agent_in_session(leader, agent)
+                            .agents_in_session(leader, agent)
+                            .next()
                     });
                     // Whether the pane's shell was listed with nothing under it, when listed.
                     #[cfg(windows)]

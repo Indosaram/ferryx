@@ -602,6 +602,7 @@ fn a_conversation_whose_agent_survived_is_not_started_again() {
                 pid: std::process::id(),
                 start_time: None,
             }];
+            *daemon.service.recovery.dying_bound.lock() = Some(Duration::ZERO);
             daemon.seed(vec![survivor, daemon.agent("twin", &id)]).await;
             daemon.plan().await;
             daemon.restore().await;
@@ -872,6 +873,7 @@ fn an_agent_that_ends_after_the_start_is_resumed_without_a_retry() {
             let (mut lost, mut agent) = survivor(&daemon, &id, &["/bin/cat"]);
             lost.state = PaneState::Running;
             lost.continuity = Default::default();
+            *daemon.service.recovery.dying_bound.lock() = Some(Duration::from_secs(3600));
             daemon.seed(vec![lost]).await;
             daemon.plan().await;
             assert_eq!(daemon.current("survivor").session_id, "survivor");
