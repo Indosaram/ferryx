@@ -380,6 +380,8 @@ pub struct PaneContinuityStore {
     /// A generation read but not stamped yet. A records write would hide the evidence of an
     /// older daemon from the next start, so it stamps this first or is refused.
     unstamped: Arc<Mutex<Option<Arc<PendingGeneration>>>>,
+    /// Held across the disk writes of the one stamp.
+    stamping: Arc<Mutex<()>>,
 }
 
 impl PaneContinuityStore {
@@ -402,6 +404,7 @@ impl PaneContinuityStore {
             writes_closed,
             closed_changes: tokio::sync::watch::Sender::new(false),
             unstamped: Arc::default(),
+            stamping: Arc::default(),
         }
     }
 
@@ -415,11 +418,16 @@ impl PaneContinuityStore {
 
     /// Blocking: stamps the held generation, if one is left.
     pub(super) fn stamp_held_generation(&self) -> Result<(), PaneStoreError> {
-        let mut unstamped = self.unstamped.lock();
-        if let Some(pending) = unstamped.as_ref() {
-            stamp_generation(self, pending, &ferryx_foundation::util::process_start_time)?;
-            *unstamped = None;
+        if !self.holds_generation() {
+            return Ok(());
         }
+        // Writers queue here; `unstamped` stays readable without waiting for the disk.
+        let _stamping = self.stamping.lock();
+        let Some(pending) = self.unstamped.lock().clone() else {
+            return Ok(());
+        };
+        stamp_generation(self, &pending, &ferryx_foundation::util::process_start_time)?;
+        *self.unstamped.lock() = None;
         Ok(())
     }
 

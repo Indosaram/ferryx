@@ -10,7 +10,8 @@ use crate::daemon::protocol::{
     DaemonResponse, DaemonSessionDetails, PaneContinuity, PaneContinuityState, TerminalStartup,
 };
 use crate::daemon::session_service::{
-    launched_conversation, wire_worktree, DaemonSessionService, SpawnError, RESTORE_SPAWN,
+    command_name, launched_conversation, wire_worktree, DaemonSessionService, SpawnError,
+    RESTORE_SPAWN,
 };
 use crate::terminal::foreground::same_agent_family;
 use crate::worktree::WorktreeIdentity;
@@ -195,10 +196,7 @@ impl DaemonSessionService {
                 match &launched {
                     Some((agent, id)) => (*agent, Some(id.as_str())),
                     None => {
-                        let agent = Path::new(command)
-                            .file_stem()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or(command);
+                        let agent = command_name(command);
                         if !continues_latest(agent, args) {
                             return Vec::new();
                         }

@@ -606,6 +606,14 @@ pub struct SpawnRequestFingerprint {
     pub requested_session_id: Option<String>,
 }
 
+/// The program a launch command names, without its directory or extension.
+pub(crate) fn command_name(command: &str) -> &str {
+    std::path::Path::new(command)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command)
+}
+
 /// The agent and the conversation that launch arguments name with one of the agent's resume
 /// flags. A fork starts a new conversation, so it names none.
 pub(crate) fn launched_conversation(
@@ -618,11 +626,7 @@ pub(crate) fn launched_conversation(
     if args.iter().any(forks) {
         return None;
     }
-    let name = std::path::Path::new(command)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or(command);
-    let agent = ferryx_agent_detect::registry::resolve(name)?.id;
+    let agent = ferryx_agent_detect::registry::resolve(command_name(command))?.id;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let id = ferryx_scope::agent_discovery::resume_id_from_tokens(agent, &args)?;
     Some((agent, id))
