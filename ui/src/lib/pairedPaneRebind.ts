@@ -4,9 +4,11 @@
  */
 import { remoteHostStore } from "../state/remoteHostStore";
 import type { WorkspaceAction, WorkspaceState } from "../state/workspaceStore";
+import { getInPlaceRestartStartup } from "./agentResumeAffordance";
 import {
   findReplacementRow,
   isPaneEnded,
+  isPaneUnrecorded,
   isRemoteSessionGoneCode,
   OWNER_ENDED_REASON,
   paneContinuitySupport,
@@ -169,6 +171,30 @@ export function isAwaitingOwner(session: TerminalSession): boolean {
   return session.continuity.state === "restoring" || !isPairedProxySessionId(session.backendSessionId);
 }
 
+/**
+ * Hands an agent pane its owner has no record of to the auto-resume, like a local one. The owner
+ * admits one resume of a conversation and answers any other with the session that runs it, so
+ * several desktops may ask. A resume the owner would refuse is not tried: the pane keeps its notice.
+ */
+function resumeUnrecordedPane(
+  context: PairedPaneContext,
+  workspaceId: string,
+  pane: PairedPaneBinding & { backendSessionId: string },
+  row: OwnerSessionRow,
+): boolean {
+  const { sessionId, backendSessionId } = pane;
+  const session = context.getState(workspaceId)?.sessions[sessionId];
+  if (!session || session.backendSessionId !== backendSessionId || !isPaneUnrecorded(row.continuity) ||
+      session.continuity?.reason === OWNER_ENDED_REASON) return false;
+  const startup = getInPlaceRestartStartup(session);
+  if (!startup || startup.providerSession.transcriptPath) return false;
+  // An end shown earlier would keep the pane from being lost.
+  context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
+    continuity: null, ownerSessionId: row.target.sessionId, reconnecting: false });
+  context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId });
+  return true;
+}
+
 const follows = new Map<string, { again: boolean; done: Promise<void> }>();
 
 /**
@@ -222,6 +248,7 @@ async function readRestoringPane(
   } else if (row.running) {
     await followOwnerSession(context, owner, workspaceId, pane, row);
   } else if (row.continuity) {
+    if (resumeUnrecordedPane(context, workspaceId, pane, row)) return;
     const ended = isPaneEnded(row.continuity);
     const shown = context.getState(workspaceId)?.sessions[sessionId];
     if (ended && shown?.lifecycle === "exited" && shown.continuity?.state === row.continuity.state &&
@@ -305,6 +332,7 @@ export function settleLostPairedPane(
         return await followOwnerSession(context, owner, workspaceId, pane, row) ? "rebound" : "waiting";
       }
       if (row.continuity?.state === "restoring") return wait(row.continuity);
+      if (resumeUnrecordedPane(context, workspaceId, pane, row)) return "lost";
       // The owner keeps the pane but has no process for it: show why, do not lose it.
       if (row.continuity && isPaneEnded(row.continuity)) {
         context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,

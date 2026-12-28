@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ClipboardCopy, EllipsisVertical, Keyboard, SendHorizontal, Sun, Type } from "lucide-react";
 
@@ -53,6 +53,7 @@ import {
   type TwoFingerPair,
 } from "./touchGestureClassifier";
 import { fileLinkAtCell, parseFileLinkToken } from "./terminalFileLinks";
+import { TerminalLineDrafts } from "./terminalLineDrafts";
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
 import { userFacingError } from "./userFacingError";
@@ -150,6 +151,8 @@ type RemoteTerminalProps = {
    * alone when omitted. Read at each dial, so a refreshed list never tears down a live socket.
    */
   readonly attachRoutes?: readonly AttachRoute[];
+  /** Unsent lines held by the caller, so one can follow its pane to a replacement session. */
+  readonly lineDrafts?: TerminalLineDrafts;
 };
 
 export const MIN_TERMINAL_FONT_SIZE = 10;
@@ -933,6 +936,7 @@ export function RemoteTerminal({
   onOptionsClose,
   hostId,
   attachRoutes,
+  lineDrafts,
 }: RemoteTerminalProps) {
   const socketRef = useRef<WebSocket | WebSocketLike | null>(null);
   const dialEpochRef = useRef(0);
@@ -984,7 +988,10 @@ export function RemoteTerminal({
     setDockModifiersState(next);
   }, []);
   const [inputMode, setInputModeState] = useState<TerminalInputMode>(readStoredInputMode);
-  const [lineDraft, setLineDraft] = useState("");
+  const [ownLineDrafts] = useState(() => new TerminalLineDrafts(""));
+  const heldLines = lineDrafts ?? ownLineDrafts;
+  const lineDraft = useSyncExternalStore(heldLines.subscribe, () => heldLines.read(sessionId));
+  const setLineDraft = (line: string) => heldLines.set(sessionId, line);
   const lineInputRef = useRef<HTMLTextAreaElement | null>(null);
   const setInputMode = useCallback((next: TerminalInputMode) => {
     setInputModeState(next);
@@ -1389,7 +1396,6 @@ export function RemoteTerminal({
     setInputOverflow(false);
     setDroppedInputBytes(0);
     setHeldDroppedInput("");
-    setLineDraft("");
     setDockModifiers(NO_DOCK_MODIFIERS);
   }, [sessionId, activeTabId, stopMomentumScroll]);
 

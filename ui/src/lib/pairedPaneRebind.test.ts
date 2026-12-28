@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
-import { collectAutoResumeCandidates } from "./agentAutoResume";
+import { clearPendingAutoResumes, collectAutoResumeCandidates, startAgentAutoResumeWatcher } from "./agentAutoResume";
 import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./paneContinuity";
 import { followOwnerSession, followRestoringPane, isAwaitingOwner, settleLostPairedPane, type PairedOwnerAdapter } from "./pairedPaneRebind";
-import type { TerminalSession } from "./types";
+import type { PaneContinuity, TerminalSession } from "./types";
 
 vi.mock("./tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./tauri")>()),
@@ -164,6 +164,62 @@ describe("paired pane loss and rebind", () => {
     expect(context.session()).toMatchObject({ backendSessionId: "proxy-new", ownerSessionId: "remote-2",
       continuity: { state: "restored", owned: true } });
     expect(context.session().lifecycle).not.toBe("exited");
+  });
+
+  const unrecorded: PaneContinuity = { state: "interrupted", owned: false, reason: "noRecord" };
+  const endedOwner = (continuity: PaneContinuity) => ({ context: {}, capabilities: async () => ({}),
+    sessions: async () => ({ sessions: [{ target, cwd: "/srv/repo", running: false, continuity }], completeness: "complete" }),
+    session: vi.fn() }) as unknown as PairedOwnerAdapter;
+
+  it.each([
+    ["settling its loss", lost(), settleLostPairedPane],
+    ["following its restore", { ...lost(), lifecycle: "starting" as const, continuity: { state: "restoring" as const, owned: true } }, followRestoringPane],
+    ["reading a pane already shown as ended", { ...lost(), lifecycle: "exited" as const, continuity: unrecorded }, followRestoringPane],
+  ])("resumes an agent the owner has no record of exactly once, when %s", async (_how, session, read) => {
+    vi.useFakeTimers();
+    notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
+    const context = { ...workspace(session), ownerFor: () => endedOwner(unrecorded) };
+    const reconnect = vi.fn(async () => undefined);
+    let changed = () => {};
+    const stop = startAgentAutoResumeWatcher({
+      listWorkspaceIds: () => [WORKSPACE],
+      getState: context.getState,
+      mountedWorkspaceId: () => "another-workspace",
+      subscribe: (listener) => { changed = listener; return () => {}; },
+      reconnect,
+    });
+    try {
+      await read(context, project, binding);
+      changed();
+      await vi.runOnlyPendingTimersAsync();
+      changed();
+      await vi.runOnlyPendingTimersAsync();
+
+      expect(context.session()).toMatchObject({ lifecycle: "exited", continuity: null,
+        backendUnavailableReason: "remote_session_gone", providerSession: { id: "conversation" } });
+      expect(reconnect.mock.calls).toEqual([[WORKSPACE, "pane"]]);
+    } finally {
+      stop();
+      clearPendingAutoResumes();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["an agent the owner refuses to resume", { agentType: "opencode" }, unrecorded],
+    ["an agent the owner says it cannot resume", { agentType: "opencode" }, { ...unrecorded, reason: "agentNotResumable" }],
+    ["a conversation the owner holds no proof of", {}, { ...unrecorded, reason: "agentNotResumable" }],
+    ["a pane whose process survived", {}, { ...unrecorded, reason: "processSurvived" }],
+    ["a plain shell", { agentType: null, providerSession: null }, unrecorded],
+  ])("shows %s as ended and resumes nothing", async (_what, overrides, continuity) => {
+    notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
+    const context = { ...workspace({ ...lost(), ...overrides }), ownerFor: () => endedOwner(continuity as PaneContinuity) };
+
+    await settleLostPairedPane(context, project, binding);
+    await followRestoringPane(context, project, binding);
+
+    expect(context.session()).toMatchObject({ lifecycle: "exited", backendSessionId: "proxy-old", continuity });
+    expect(collectAutoResumeCandidates(context.getState())).toEqual([]);
   });
 
   it("drops the agent identity of a pane reopened as a plain shell", async () => {

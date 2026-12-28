@@ -122,6 +122,7 @@ import type { MobileChatComposerHandle } from "./chat/MobileChatComposer";
 import type { ComposerControlChange, ComposerControlNotice } from "./chat/MobileChatComposer";
 import { applyReferenceControl, REFERENCE_CONTROL_EFFORT_ID } from "./chat/referenceControl";
 import { referenceDrafts } from "./chat/referenceDraft";
+import { TerminalLineDrafts } from "./terminalLineDrafts";
 import { referenceQueues, type HeldMessage } from "./chat/referenceQueue";
 import { FOLLOW_UP_DROPPED_NOTICE, referenceFollowUps, type FollowUpMessage } from "./chat/referenceFollowUp";
 import {
@@ -3248,8 +3249,10 @@ export const RemoteHostConnection: React.FC<{
       ? inventory.entries.find((entry) => entry.sessionId === replacedBy)
       : undefined;
   }, []);
+  const terminalLineDrafts = useMemo(() => new TerminalLineDrafts(hostId), [hostId]);
   /** Moves what this phone holds for a pane to the session that replaced it. */
   const moveToReplacement = useCallback((heldSid: string, replacement: RemoteSessionInventory["entries"][number]) => {
+    terminalLineDrafts.move(heldSid, replacement.sessionId);
     const gateway = chatGatewayRef.current;
     if (gateway?.referenceOwnerId) {
       const draftOf = (backendSessionId: string) => ({
@@ -3267,7 +3270,7 @@ export const RemoteHostConnection: React.FC<{
     // A refused Retry stays with its pane under the new id.
     setPaneRetry((retry) => (retry?.sessionId === heldSid ? { ...retry, sessionId: replacement.sessionId } : retry));
     if (paneRetryInFlightRef.current === heldSid) paneRetryInFlightRef.current = replacement.sessionId;
-  }, []);
+  }, [terminalLineDrafts]);
 
   directConnectionRef.current = activeTunnelConnection ? null : `${transportBaseUrl}\n${token}`;
   // Learned after the first load; becoming true loads again, with the session rows.
@@ -10679,6 +10682,7 @@ export const RemoteHostConnection: React.FC<{
               daemonEpoch={terminalDaemonEpoch}
               onEpochUnknown={resolveTerminalEpoch}
               onAgentStateFrame={handleMachineAgentStateFrame}
+              lineDrafts={terminalLineDrafts}
               createWebSocket={terminalCreateWebSocket}
               takeover={terminalRetry.takeoverSessionId === effectiveSessionId}
               onTakeoverConsumed={() => setTerminalRetry((current) => current.generation === terminalRetry.generation

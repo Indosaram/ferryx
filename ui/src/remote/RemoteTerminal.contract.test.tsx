@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   RemoteTerminal,
@@ -11,6 +11,7 @@ import {
   PATH_FAILURE_SKIP_MS,
   terminalOutcomeCopy,
 } from "./RemoteTerminal";
+import { TerminalLineDrafts } from "./terminalLineDrafts";
 import { TunnelError } from "./attachTunnel";
 import { registerRelayE2E } from "./relayE2E";
 import { REMOTE_TERMINAL_FRAME_PREFIX, REMOTE_TERMINAL_FRAME_TERMINATOR } from "./remoteTerminalFrames";
@@ -1854,6 +1855,27 @@ describe("remote terminal grid contract", () => {
     // Then: the new session starts with an empty line and no latched modifier.
     expect((screen.getByTestId("remote-terminal-line-input") as HTMLTextAreaElement).value).toBe("");
     expect(screen.getByRole("button", { name: "Ctrl" })).toHaveAttribute("data-state", "off");
+  });
+
+  it("shows a held line only in its own session, and in the one that replaces it", () => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    localStorage.setItem(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY, "line");
+    onTestFinished(() => localStorage.removeItem(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY));
+    const lineDrafts = new TerminalLineDrafts("host");
+    const terminal = (sessionId: string) =>
+      <RemoteTerminal key={sessionId} sessionId={sessionId} token="token-abc" lineDrafts={lineDrafts} />;
+    const line = () => screen.getByTestId("remote-terminal-line-input");
+    const view = render(terminal("lost"));
+    fireEvent.change(line(), { target: { value: "git push --dry-run" } });
+
+    view.rerender(terminal("other"));
+    expect(line()).toHaveValue("");
+
+    // The replacement can be on screen before the move.
+    view.rerender(terminal("replacement"));
+    act(() => lineDrafts.move("lost", "replacement"));
+    expect(line()).toHaveValue("git push --dry-run");
+    expect(lineDrafts.read("lost")).toBe("");
   });
 
   it("renders and clears a local preedit overlay while composing", () => {
