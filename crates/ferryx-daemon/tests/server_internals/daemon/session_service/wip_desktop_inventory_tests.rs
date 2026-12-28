@@ -53,6 +53,33 @@ async fn desktop_fixture() -> (tempfile::TempDir, DaemonServer, CreateSessionReq
     .unwrap()
 }
 
+/// Ends a desktop pane and waits until its exit is in the pane records. No machine lifecycle
+/// covers a desktop session, so nothing else holds the test's root open for that write.
+async fn close_and_await_exit_record(
+    service: &crate::daemon::session_service::DaemonSessionService,
+    session_id: &str,
+) {
+    use crate::daemon::pane_continuity::store::PaneState;
+    let records = &service.pane_records;
+    let mut changes = records.subscribe();
+    assert!(records.get(session_id).is_some(), "no pane record for {session_id}");
+    service
+        .terminal_service
+        .close_session(session_id)
+        .await
+        .expect("close desktop session");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while records
+            .get(session_id)
+            .is_some_and(|record| record.state == PaneState::Running)
+        {
+            changes.changed().await.expect("pane recorder");
+        }
+    })
+    .await
+    .expect("the pane's exit was not recorded");
+}
+
 async fn desktop_gui_session_inventory_and_attach_validation() {
     eprintln!("[inventory_test] start");
     let (root, owner, request) = desktop_fixture().await;
@@ -177,7 +204,7 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
 
     // Clean up
     eprintln!("[inventory_test] closing sessions");
-    service.terminal_service.close_session(&session_id).await.expect("close desktop GUI session");
+    close_and_await_exit_record(&service, &session_id).await;
     service.wait_machine_lifecycle(&session_id).await.expect("desktop GUI lifecycle completion");
     service.terminal_service.close_session(&ssh_session_id).await.expect("close SSH session");
     drop(service);
@@ -269,7 +296,7 @@ async fn desktop_gui_session_managed_worktree_projection() {
     assert_eq!(validated.worktree.as_ref().map(|w| w.slug.as_str()), Some(wt_slug));
 
     eprintln!("[managed_test] close session");
-    service.terminal_service.close_session(&session_id).await.expect("close managed worktree session");
+    close_and_await_exit_record(&service, &session_id).await;
     service.wait_machine_lifecycle(&session_id).await.expect("managed worktree lifecycle completion");
     drop(service);
     drop(owner);
@@ -424,7 +451,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
 
     // 4. Close session and receive sessionExited event
     eprintln!("[events_test] close session");
-    service.terminal_service.close_session(&session_id).await.unwrap();
+    close_and_await_exit_record(&service, &session_id).await;
     eprintln!("[events_test] wait sessionExited");
     // Agent observers publish `agentControlChanged` when they read the pane, in no fixed order
     // with its exit. Any other event before `sessionExited` still fails.
