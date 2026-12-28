@@ -6,6 +6,7 @@ use ferryx_daemon::daemon::pane_continuity::store::{PaneProcess, PaneState};
 use ferryx_daemon::daemon::protocol::{
     ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
 };
+use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::{SpawnError, SpawnOptions};
 use ferryx_daemon::remote::machine_protocol::{
     CreateSessionRequest, RemoteTerminalTarget, SharedPane, SharedTab, Startup,
@@ -223,7 +224,7 @@ fn a_layout_leaf_without_a_record_is_listed_as_interrupted() {
 }
 
 /// The daemon's gateway on a loopback port, with a paired machine-control device.
-struct Gateway {
+pub(super) struct Gateway {
     address: SocketAddr,
     token: String,
     _served: tokio::task::JoinSet<()>,
@@ -234,8 +235,8 @@ const EPOCH: u64 = 5;
 const OLD_EPOCH: u64 = 2;
 
 impl Gateway {
-    async fn start(daemon: &Daemon) -> Self {
-        let state = Arc::clone(daemon.server.remote_state());
+    pub(super) async fn start(server: &DaemonServer) -> Self {
+        let state = Arc::clone(server.remote_state());
         state.daemon_epoch.store(EPOCH, Ordering::SeqCst);
         let pin = state
             .auth_manager
@@ -260,9 +261,16 @@ impl Gateway {
         }
     }
 
-    async fn answer(&self, request: reqwest::RequestBuilder) -> (u16, String) {
+    pub(super) async fn answer(&self, request: reqwest::RequestBuilder) -> (u16, String) {
         let response = request.bearer_auth(&self.token).send().await.unwrap();
         (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    pub(super) async fn select(&self, workspace_id: &str, session_id: &str) -> (u16, String) {
+        let url = format!("http://{}/api/v1/workspace/select", self.address);
+        let body = serde_json::json!({ "workspaceId": workspace_id, "sessionId": session_id });
+        self.answer(reqwest::Client::new().post(url).json(&body))
+            .await
     }
 
     async fn get(&self, path: &str) -> (u16, String) {
@@ -307,7 +315,7 @@ fn the_gateway_names_the_replacement_of_a_replaced_id() {
             daemon.plan().await;
             daemon.restore().await;
             let current = daemon.current("lost").session_id;
-            let gateway = Gateway::start(&daemon).await;
+            let gateway = Gateway::start(&daemon.server).await;
 
             for epoch in [EPOCH, OLD_EPOCH] {
                 let (status, body) = gateway
@@ -347,7 +355,7 @@ fn a_machine_resume_of_a_live_conversation_names_its_session() {
                 .unwrap()
                 .unwrap();
             daemon.ready(&live).await;
-            let gateway = Gateway::start(&daemon).await;
+            let gateway = Gateway::start(&daemon.server).await;
 
             let request = serde_json::json!({
                 "requestId": uuid(), "workspaceId": "ws", "worktree": null,
