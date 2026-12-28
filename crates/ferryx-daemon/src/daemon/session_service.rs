@@ -1719,7 +1719,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::SharedLayout> {
         Box::pin(
             self.0
-                .await_layout(workspace_id, worktree_key, after_revision, timeout),
+                .await_layout(workspace_id, worktree_key, after_revision, &[], timeout),
         )
     }
 

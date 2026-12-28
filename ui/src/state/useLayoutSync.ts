@@ -82,16 +82,43 @@ function detachedSession(
   };
 }
 
+function pendingLeafIds(tabs: SharedTab[]): string[] {
+  const ids: string[] = [];
+  const visit = (pane: SharedTab["paneTree"]): void => {
+    if (!pane) return;
+    if (pane.type === "split") {
+      visit(pane.first);
+      visit(pane.second);
+    } else if (pane.backendSessionId.startsWith("ssh-pending:")) {
+      ids.push(pane.backendSessionId);
+    }
+  };
+  for (const tab of tabs) visit(tab.paneTree);
+  return ids;
+}
+
 export function layoutSyncHostTransport(workspaceId: string, worktreeKey?: string): LayoutSyncTransport {
+  // Leaves of the document held here that still wait for a pane: naming them in the next poll
+  // gets an answer if the daemon renamed one since, without a new revision.
+  let pending: string[] = [];
+  const hold = (doc: SharedLayout): SharedLayout => {
+    pending = pendingLeafIds(doc.tabs);
+    return doc;
+  };
   return {
     get: async (afterRevision) => {
-      const doc = await layoutGet(workspaceId, afterRevision, worktreeKey);
+      const doc = await layoutGet(workspaceId, afterRevision, worktreeKey, pending);
       if (doc.workspaceId !== workspaceId) return null;
       // A legacy host answers the workspace-level document; anything else must be our bucket.
       if (worktreeKey !== undefined && doc.worktreeKey !== undefined && doc.worktreeKey !== worktreeKey) return null;
-      return doc;
+      return hold(doc);
     },
-    put: (baseRevision, tabs) => layoutPut(workspaceId, baseRevision, tabs, worktreeKey),
+    put: async (baseRevision, tabs) => {
+      const result = await layoutPut(workspaceId, baseRevision, tabs, worktreeKey);
+      // Only a conflict answer replaces the document held here.
+      if (result.conflict) hold(result.layout);
+      return result;
+    },
   };
 }
 

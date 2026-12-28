@@ -133,9 +133,15 @@ pub async fn cmd_layout_get(
     workspace_id: String,
     worktree_key: Option<String>,
     after_revision: Option<u64>,
+    pending_leaves: Option<Vec<String>>,
 ) -> Result<crate::remote::machine_protocol::SharedLayout, IpcError> {
     daemon_client
-        .layout_get(&workspace_id, worktree_key.as_deref(), after_revision)
+        .layout_get(
+            &workspace_id,
+            worktree_key.as_deref(),
+            after_revision,
+            pending_leaves.unwrap_or_default(),
+        )
         .await
 }
 
@@ -166,7 +172,12 @@ pub async fn cmd_layout_wait(
     after_revision: u64,
 ) -> Result<crate::remote::machine_protocol::SharedLayout, IpcError> {
     daemon_client
-        .layout_get(&workspace_id, worktree_key.as_deref(), Some(after_revision))
+        .layout_get(
+            &workspace_id,
+            worktree_key.as_deref(),
+            Some(after_revision),
+            Vec::new(),
+        )
         .await
 }
 

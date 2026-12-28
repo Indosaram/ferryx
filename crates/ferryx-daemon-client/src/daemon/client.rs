@@ -4767,6 +4767,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         workspace_id: &str,
         worktree_key: Option<&str>,
         after_revision: Option<u64>,
+        pending_leaves: Vec<String>,
     ) -> Result<crate::remote::machine_protocol::SharedLayout, IpcError> {
         // One shot: a long-poll parks up to 25 s and must not hold the shared connection.
         match self
@@ -4774,6 +4775,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 workspace_id: workspace_id.to_owned(),
                 worktree_key: worktree_key.map(str::to_owned),
                 after_revision,
+                pending_leaves,
             })
             .await?
         {

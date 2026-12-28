@@ -853,6 +853,7 @@ mod boot {
                 workspace_id: "ws".into(),
                 worktree_key: None,
                 after_revision: None,
+                pending_leaves: Vec::new(),
             },
         ] {
             let mut line = serde_json::to_string(&request).unwrap();

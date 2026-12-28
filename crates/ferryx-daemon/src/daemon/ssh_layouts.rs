@@ -29,9 +29,6 @@ const PENDING_PREFIX: &str = "ssh-pending:";
 /// listed yet. The target's layout revision does not move when the process starts, and it sends
 /// this daemon no session events. A failed or interrupted leaf waits for the long poll instead.
 const PENDING_RECHECK: Duration = Duration::from_secs(1);
-/// How long after a leaf was renamed under an unchanged revision a poll at that revision is
-/// answered at once: a client that was between two polls has no other way to learn of it.
-const RENAME_GRACE: Duration = Duration::from_secs(3);
 
 /// One layout document: the `ssh:` workspace and the worktree bucket.
 type DocumentKey = (String, Option<String>);
@@ -89,8 +86,6 @@ pub(super) struct SshDocuments {
     views: HashMap<String, m::WorkspaceView>,
     /// Pending leaf id -> what the target last said about its session.
     pub(super) pending: HashMap<String, PendingPane>,
-    /// Documents whose leaves were renamed without a new revision, and when.
-    renamed: HashMap<DocumentKey, Instant>,
     /// One re-check at a time per document; holds when the last one finished.
     checks: HashMap<DocumentKey, Arc<tokio::sync::Mutex<Option<Instant>>>>,
     recheck: Option<Duration>,
@@ -110,7 +105,6 @@ impl SshDocuments {
 
     pub(super) fn forget_workspace(&mut self, workspace_id: &str) {
         self.pending.retain(|_, pane| pane.workspace_id != workspace_id);
-        self.renamed.retain(|key, _| key.0 != workspace_id);
         self.checks.retain(|key, _| key.0 != workspace_id);
     }
 }
@@ -589,13 +583,6 @@ impl DaemonSessionService {
             &mut layout.tabs,
         )
         .await;
-        let cached = self.layout_for(workspace_id, worktree_key.as_deref());
-        if cached.revision == layout.revision && cached.tabs != layout.tabs {
-            self.ssh_documents.lock().renamed.insert(
-                document_key(workspace_id, worktree_key.as_deref()),
-                Instant::now(),
-            );
-        }
         self.cache_layout(layout.clone()).await;
         layout
     }
@@ -650,21 +637,22 @@ impl DaemonSessionService {
 
     /// The long-poll of [`Self::read_layout`]. With the target unreachable it parks on the last
     /// known document, so a client does not spin. It also answers when this daemon renames a
-    /// leaf under the client's revision.
+    /// leaf under the client's revision, including one of `pending_leaves` renamed before the
+    /// client polled.
     pub async fn await_layout(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
         after_revision: u64,
+        pending_leaves: &[String],
         timeout: Duration,
     ) -> m::SharedLayout {
         let deadline = Instant::now() + timeout;
         let mut changes = self.layout_generation.subscribe();
         let held = self.layout_for(workspace_id, worktree_key);
-        if held.revision == after_revision {
-            let key = document_key(workspace_id, worktree_key);
-            let renamed = self.ssh_documents.lock().renamed.get(&key).copied();
-            if renamed.is_some_and(|at| at.elapsed() < RENAME_GRACE) {
+        if held.revision == after_revision && !pending_leaves.is_empty() {
+            let shown = backend_ids(&mut held.tabs.clone());
+            if pending_leaves.iter().any(|id| !shown.contains(id)) {
                 return held;
             }
         }
