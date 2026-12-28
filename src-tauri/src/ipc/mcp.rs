@@ -574,6 +574,86 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     .map_err(ipc_to_mcp)?;
                     Ok(McpToolCallResult::ok_json(&json!({ "closed": true })))
                 }
+                "ferryx_browser_request_help" => {
+                    let browser_id = args
+                        .get("browserId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string();
+                    let reason = args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string();
+                    let session = browser_manager
+                        .list_sessions()
+                        .into_iter()
+                        .find(|s| s.browser_id == browser_id)
+                        .ok_or_else(|| {
+                            McpToolError::internal(
+                                "NOT_FOUND",
+                                format!("browser tab `{browser_id}` not found"),
+                            )
+                        })?;
+                    crate::browser::agent::service::request_help(
+                        &app,
+                        &browser_id,
+                        Some(reason.as_str()),
+                    )
+                    .map_err(ipc_to_mcp)?;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    Ok(McpToolCallResult::ok_json(&json!({
+                        "requestId": format!("handoff_{}", uuid::Uuid::new_v4()),
+                        "browserId": session.browser_id,
+                        "status": "pending",
+                        "reason": reason,
+                        "title": session.title,
+                        "url": session.url,
+                        "agentControlled": false,
+                        "requestedAtMs": now_ms,
+                        "updatedAtMs": now_ms,
+                    })))
+                }
+                "ferryx_browser_handoff_status" => {
+                    let browser_id = args
+                        .get("browserId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string();
+                    let session = browser_manager
+                        .list_sessions()
+                        .into_iter()
+                        .find(|s| s.browser_id == browser_id)
+                        .ok_or_else(|| {
+                            McpToolError::internal(
+                                "NOT_FOUND",
+                                format!("browser tab `{browser_id}` not found"),
+                            )
+                        })?;
+                    let overview = crate::browser::agent::service::agent_overview();
+                    let reclaimed = overview
+                        .reclaimed_tabs
+                        .iter()
+                        .any(|id| id == &browser_id);
+                    let leased = overview
+                        .leases
+                        .iter()
+                        .any(|lease| lease.browser_id == browser_id);
+                    let status = if reclaimed { "pending" } else { "idle" };
+                    Ok(McpToolCallResult::ok_json(&json!({
+                        "browserId": session.browser_id,
+                        "status": status,
+                        "title": session.title,
+                        "url": session.url,
+                        "agentControlled": leased && !reclaimed,
+                    })))
+                }
 
                 // --- Notifications ---
                 "ferryx_notification_send" => {

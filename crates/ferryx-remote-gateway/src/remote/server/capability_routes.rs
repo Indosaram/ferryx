@@ -151,6 +151,8 @@ pub fn gateway_capability_names(
         capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
+        // Dedicated browser handoff wire routes (`request-help`, `done-handoff`, `handoff-status`).
+        capabilities.push(BROWSER_HANDOFF_CAPABILITY);
         if supervisor {
             capabilities.extend_from_slice(
                 crate::supervisor_bridge::supervisor_gateway_bridge().supervisor_capabilities(),
@@ -226,6 +228,11 @@ pub async fn get_capabilities(
     // A Control device may open headless tabs on a daemon that serves them.
     let headless = state.headless_browser().is_some();
     capability_names.extend(headless_browser_capability(headless, device.permission));
+    if device.permission == DevicePermission::Control
+        && !capability_names.contains(&BROWSER_HANDOFF_CAPABILITY)
+    {
+        capability_names.push(BROWSER_HANDOFF_CAPABILITY);
+    }
     #[cfg(feature = "remote-desktop")]
     if device.access_scope == DeviceAccessScope::Machine
         && device.permission == DevicePermission::Control

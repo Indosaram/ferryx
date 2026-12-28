@@ -84,7 +84,7 @@ fn tool_def(name: &str, description: &str, input_schema: Value) -> McpToolDefini
 }
 
 pub fn tool_definitions() -> Vec<McpToolDefinition> {
-    vec![
+    let mut defs = vec![
         // Workspaces
         tool_def(
             "ferryx_workspace_list",
@@ -322,7 +322,9 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
                 "required": ["title"]
             }),
         ),
-    ]
+    ];
+    defs.extend(crate::tools_browser_handoff::browser_handoff_tool_definitions());
+    defs
 }
 
 fn require_non_empty_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpToolError> {
@@ -499,7 +501,10 @@ pub fn dispatch_tool_call<'a>(
             require_generation(&args).map(|_| ())
         }),
         "ferryx_notification_send" => require_non_empty_str(&args, "title").map(|_| ()),
-        other => Err(McpToolError::not_found(other)),
+        other => match crate::tools_browser_handoff::validate_browser_handoff_tool(other, &args) {
+            Some(result) => result,
+            None => Err(McpToolError::not_found(other)),
+        },
     };
 
     if let Err(err) = validation {

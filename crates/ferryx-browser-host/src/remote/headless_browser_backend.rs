@@ -1096,6 +1096,22 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         Box::pin(async move { backend.execute_command(ctx).await })
     }
 
+    fn request_help<'a>(
+        &'a self,
+        browser_id: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move { self.route(browser_id).request_help(browser_id, reason).await })
+    }
+
+    fn done_handoff<'a>(
+        &'a self,
+        browser_id: &'a str,
+        cancel: bool,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move { self.route(browser_id).done_handoff(browser_id, cancel).await })
+    }
+
     fn subscribe_frames<'a>(
         &'a self,
         browser_id: &'a str,

@@ -4,6 +4,7 @@ pub mod http;
 pub mod protocol;
 pub mod stdio;
 pub mod tools;
+pub mod tools_browser_handoff;
 
 use crate::audit::{McpAuditEntry, McpAuditLog};
 use crate::config::{generate_bearer_token, load_config, mask_token, save_config, McpConfig};

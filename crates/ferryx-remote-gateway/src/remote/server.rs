@@ -46,6 +46,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 mod agent_account_routes;
 mod agent_history_routes;
+mod browser_handoff_routes;
 mod browser_routes;
 pub mod capability_routes;
 mod cors_origins;
@@ -74,6 +75,7 @@ mod workspace_state;
 
 pub use agent_account_routes::*;
 pub use agent_history_routes::*;
+pub use browser_handoff_routes::*;
 pub use browser_routes::*;
 pub use capability_routes::*;
 pub use cors_origins::*;
@@ -544,6 +546,18 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/browser/command", post(browser_command))
         .route("/api/v1/browser/identify", get(identify_browser_session))
+        .route(
+            "/api/v1/browser/{browserId}/request-help",
+            post(browser_request_help),
+        )
+        .route(
+            "/api/v1/browser/{browserId}/done-handoff",
+            post(browser_done_handoff),
+        )
+        .route(
+            "/api/v1/browser/{browserId}/handoff-status",
+            get(browser_handoff_status),
+        )
         .route("/api/v1/browser/{browserId}", get(ws_browser_handler))
         .route("/api/v1/workspace/dag", get(super::dag_api::ws_dag_handler))
         .route(

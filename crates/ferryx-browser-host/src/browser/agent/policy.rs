@@ -473,6 +473,9 @@ pub fn classify_remote(
             Some(connection_id.as_str()),
             Some(subscription_id.as_str()),
         ),
+        O::RequestHelp { browser_id, .. } | O::DoneHandoff { browser_id, .. } => {
+            Classification::new(ToolId::RequestHelp, browser(browser_id))
+        }
     };
     Ok(classification)
 }

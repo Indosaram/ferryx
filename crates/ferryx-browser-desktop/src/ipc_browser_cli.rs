@@ -753,6 +753,24 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
                 Err(browser_unavailable("remote driver broker unavailable"))
             }
         }
+        RemoteBrowserOperation::RequestHelp { browser_id, reason } => {
+            manager.get_state(&browser_id)?;
+            crate::browser::agent::service::request_help(app, &browser_id, Some(&reason))?;
+            Ok(serde_json::json!({
+                "browserId": browser_id,
+                "handedOff": true,
+                "reason": reason,
+            }))
+        }
+        RemoteBrowserOperation::DoneHandoff { browser_id, cancel } => {
+            manager.get_state(&browser_id)?;
+            crate::browser::agent::service::done_handoff_remote(app, &browser_id, cancel)?;
+            Ok(serde_json::json!({
+                "browserId": browser_id,
+                "outcome": if cancel { "cancel" } else { "complete" },
+                "agentControlled": !cancel,
+            }))
+        }
         RemoteBrowserOperation::Snapshot { browser_id } => {
             let state = manager.get_state(&browser_id)?;
             // Both engines: the Chromium engine over its DevTools API, the webview directly.
