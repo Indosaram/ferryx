@@ -639,19 +639,46 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         name: "exec",
-        summary: "Run a non-interactive command on a paired host over the relay",
+        summary: "Run a non-interactive command or manage detached async jobs on a paired host over the relay",
         output: "streamed stdout/stderr or json (--json)",
-        subcommands: &[sub!(
-            "",
-            &[arg!("command", "string")],
-            &[value!("--host"), value!("--cwd"), value!("--workspace"), switch!("--no-stdin"), JSON]
-        )],
+        subcommands: &[
+            sub!(
+                "",
+                &[arg!("command", "string")],
+                &[value!("--host"), value!("--cwd"), value!("--workspace"), switch!("--no-stdin"), JSON]
+            ),
+            sub!(
+                "start",
+                &[arg!("command", "string")],
+                &[value!("--host"), value!("--cwd"), value!("--workspace"), value!("--env"), JSON]
+            ),
+            sub!(
+                "status",
+                &[arg!("job_id", "string")],
+                &[value!("--host"), JSON]
+            ),
+            sub!(
+                "logs",
+                &[arg!("job_id", "string")],
+                &[value!("--host"), value!("--offset"), value!("--limit"), switch!("--follow"), value!("--poll-ms"), JSON]
+            ),
+            sub!(
+                "signal",
+                &[arg!("job_id", "string"), arg!("signal", "string")],
+                &[value!("--host"), value!("--signal"), JSON]
+            ),
+            sub!(
+                "delete",
+                &[arg!("job_id", "string")],
+                &[value!("--host"), JSON]
+            ),
+        ],
         exit_codes: &[
             ("0", "ok"),
             ("1", "a local or remote error before the command ran"),
             ("2", "usage error"),
-            ("3", "the daemon or host was not found"),
-            ("4", "the host refused, lacks execV1, or the host name is ambiguous"),
+            ("3", "the daemon, host, or job was not found"),
+            ("4", "the host refused, lacks execV1/execJobsV1, or the host name is ambiguous"),
             ("130", "interrupted by a second Ctrl-C before the command exited"),
             ("255", "the connection was lost before the command exited"),
         ],

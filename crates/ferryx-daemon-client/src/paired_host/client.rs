@@ -124,6 +124,30 @@ pub enum Operation {
     /// Capability probe for non-interactive command execution (`execV1`). The stream itself is
     /// opened by [`MachineClient::attach_exec`].
     Exec,
+    /// Spawns a detached server-managed remote command job (`execJobsV1`); non-idempotent.
+    ExecJobStart {
+        request: crate::remote::exec_api::ExecJobStartRequest,
+    },
+    /// Polls status, exit code, elapsed time, and output byte cursor of a detached job (`execJobsV1`).
+    ExecJobStatus {
+        job_id: String,
+    },
+    /// Reads incremental stdout/stderr output from a detached job's ring buffer (`execJobsV1`).
+    ExecJobOutput {
+        job_id: String,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Delivers a signal (`INT`/`TERM`/`KILL`) to a running detached job (`execJobsV1`).
+    ExecJobSignal {
+        job_id: String,
+        signal: String,
+    },
+    /// Terminates (if running) and reclaims a detached job (`execJobsV1`).
+    ExecJobDelete {
+        job_id: String,
+    },
     /// Capability probe for generic TCP port forwarding (`tcp_forward_v1`). The stream itself
     /// is opened by [`MachineClient::attach_tcp_forward`].
     TcpForward,
@@ -295,6 +319,11 @@ pub enum OperationResult {
     KillProcess(()),
     /// The holder's answer to a supervisor request or observation.
     Supervisor(serde_json::Value),
+    ExecJobStart(crate::remote::exec_api::ExecJobSummary),
+    ExecJobStatus(crate::remote::exec_api::ExecJobSummary),
+    ExecJobOutput(crate::remote::exec_api::ExecJobOutputResponse),
+    ExecJobSignal(crate::remote::exec_api::ExecJobSignalResponse),
+    ExecJobDelete(crate::remote::exec_api::ExecJobDeleteResponse),
 }
 
 /// Desktop projection of [m::Repositories]: a registered row carries the desktop
@@ -402,6 +431,9 @@ impl Operation {
                 | Self::CreateSession { .. }
                 | Self::CloseSession { .. }
                 | Self::KillProcess { .. }
+                | Self::ExecJobStart { .. }
+                | Self::ExecJobSignal { .. }
+                | Self::ExecJobDelete { .. }
                 | Self::SupervisorRequest { .. }
                 | Self::SupervisorObserve { .. }
                 | Self::LaneLifecycle { .. }
@@ -749,6 +781,66 @@ impl Operation {
             Self::Exec => {
                 path = "capabilities";
                 r.capability = Some(crate::remote::exec_api::EXEC_CAPABILITY);
+            }
+            Self::ExecJobStart { request } => {
+                path = "exec/jobs";
+                r.method = Method::POST;
+                r.capability = Some(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
+                r.idempotent = false;
+                r.body = Some(
+                    serde_json::to_vec(request)
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::ExecJobStatus { job_id } => {
+                if !crate::remote::exec_api::valid_exec_job_id(job_id) {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                close_path = format!("exec/jobs/{job_id}");
+                path = &close_path;
+                r.capability = Some(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
+            }
+            Self::ExecJobOutput {
+                job_id,
+                offset,
+                limit,
+            } => {
+                if !crate::remote::exec_api::valid_exec_job_id(job_id) {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                close_path = format!("exec/jobs/{job_id}/output");
+                path = &close_path;
+                r.capability = Some(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
+                r.response_limit = crate::remote::exec_api::EXEC_JOB_OUTPUT_JSON_MAX_BYTES;
+                r.query.push(("offset".into(), offset.to_string()));
+                if let Some(limit) = limit {
+                    r.query.push(("limit".into(), limit.to_string()));
+                }
+            }
+            Self::ExecJobSignal { job_id, signal } => {
+                if !crate::remote::exec_api::valid_exec_job_id(job_id) {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                close_path = format!("exec/jobs/{job_id}/signal");
+                path = &close_path;
+                r.method = Method::POST;
+                r.capability = Some(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
+                r.idempotent = false;
+                r.body = Some(
+                    serde_json::to_vec(&crate::remote::exec_api::ExecJobSignalRequest {
+                        signal: signal.clone(),
+                    })
+                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::ExecJobDelete { job_id } => {
+                if !crate::remote::exec_api::valid_exec_job_id(job_id) {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                close_path = format!("exec/jobs/{job_id}");
+                path = &close_path;
+                r.method = Method::DELETE;
+                r.capability = Some(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
             }
             Self::TcpForward => {
                 path = "capabilities";

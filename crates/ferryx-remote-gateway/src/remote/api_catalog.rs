@@ -215,6 +215,11 @@ const ROUTES: &[RouteEntry] = &[
     // Machine channels
     route("GET", "/api/v1/cloud/socket", Ticket, "WebSocket: raw forward to the host's RPC socket (machine Control devices)."),
     route("GET", "/api/v1/exec/stream", Ticket, "WebSocket: run one non-interactive command and stream its output (machine Control devices)."),
+    route("POST", "/api/v1/exec/jobs", Device, "Spawn a detached async remote command job (machine Control devices)."),
+    route("GET", "/api/v1/exec/jobs/{id}", Device, "Poll status, exit code, elapsed ms, and output cursor for a detached exec job (machine Control devices)."),
+    route("DELETE", "/api/v1/exec/jobs/{id}", Device, "Terminate (if running) and reclaim a detached exec job (machine Control devices)."),
+    route("GET", "/api/v1/exec/jobs/{id}/output", Device, "Read incremental bounded stdout/stderr output from a detached exec job (machine Control devices)."),
+    route("POST", "/api/v1/exec/jobs/{id}/signal", Device, "Send INT/TERM/KILL signal to a running detached exec job (machine Control devices)."),
     route("GET", "/api/v1/tunnel/tcp", Ticket, "WebSocket: TCP port forward from the host (machine Control devices)."),
     route("GET", "/api/v1/tunnel/ssh", Ticket, "WebSocket: built-in SSHv2 server (shell, exec, sftp, port forwards) for OpenSSH clients (machine Control devices)."),
     // Vault

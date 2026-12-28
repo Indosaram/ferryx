@@ -7,6 +7,7 @@ pub mod ask;
 pub mod crash_report;
 pub mod dispatch;
 pub mod exec;
+pub mod exec_jobs;
 pub mod file_cp;
 pub mod ssh;
 pub mod tunnel;

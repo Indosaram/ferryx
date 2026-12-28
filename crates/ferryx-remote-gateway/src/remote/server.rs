@@ -552,6 +552,26 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/exec/stream", get(super::exec_api::ws_exec_handler))
         .route(
+            "/api/v1/exec/jobs",
+            post(super::exec_jobs::create_job_handler).layer(axum::extract::DefaultBodyLimit::max(
+                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/exec/jobs/{id}",
+            get(super::exec_jobs::get_job_handler).delete(super::exec_jobs::delete_job_handler),
+        )
+        .route(
+            "/api/v1/exec/jobs/{id}/output",
+            get(super::exec_jobs::get_job_output_handler),
+        )
+        .route(
+            "/api/v1/exec/jobs/{id}/signal",
+            post(super::exec_jobs::signal_job_handler).layer(axum::extract::DefaultBodyLimit::max(
+                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
             "/api/v1/tunnel/tcp",
             get(super::tcp_forward::ws_tcp_forward_handler),
         )

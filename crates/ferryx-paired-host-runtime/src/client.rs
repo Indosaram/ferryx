@@ -149,7 +149,14 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "BROWSER_INVALID_REQUEST"
         | "BROWSER_URL_SCHEME_DENIED"
         | "BROWSER_ENGINE_NOT_INSTALLED"
-        | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED" => error.code.as_str(),
+        | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED"
+        // Detached async exec job refusals (`execJobsV1`).
+        | "JOB_NOT_FOUND"
+        | "JOB_ACCESS_FORBIDDEN"
+        | "JOB_LIMIT_REACHED"
+        | "JOB_NOT_RUNNING"
+        | "INVALID_SIGNAL"
+        | "MACHINE_SERVICES_UNAVAILABLE" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
         // a code of the wire shape passes; the contract's prefix rules accept any suffix.
@@ -2811,6 +2818,11 @@ fn map_result(
         Operation::DagStream { .. } => OperationResult::Capabilities(decode(bytes)?),
         Operation::SocketForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::Exec => OperationResult::Capabilities(decode(bytes)?),
+        Operation::ExecJobStart { .. } => OperationResult::ExecJobStart(decode(bytes)?),
+        Operation::ExecJobStatus { .. } => OperationResult::ExecJobStatus(decode(bytes)?),
+        Operation::ExecJobOutput { .. } => OperationResult::ExecJobOutput(decode(bytes)?),
+        Operation::ExecJobSignal { .. } => OperationResult::ExecJobSignal(decode(bytes)?),
+        Operation::ExecJobDelete { .. } => OperationResult::ExecJobDelete(decode(bytes)?),
         Operation::TcpForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::Ssh => OperationResult::Capabilities(decode(bytes)?),
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),

@@ -873,6 +873,8 @@ pub struct RemoteGatewayState {
     pub supervisor_ext: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// Keeps the host out of system sleep while a remote client is active.
     pub activity_lease: crate::remote::activity_lease::ActivityLease,
+    /// Server-managed detached async remote command jobs (`execJobsV1`).
+    pub exec_jobs: Arc<crate::remote::exec_jobs::ExecJobRegistry>,
     /// The agent-stamp writer thread. It writes into the machine journal's directory, so the
     /// gateway ends and joins it when dropped rather than leaving it running past its owner.
     agent_stamp_writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -880,6 +882,7 @@ pub struct RemoteGatewayState {
 
 impl Drop for RemoteGatewayState {
     fn drop(&mut self) {
+        self.exec_jobs.shutdown_all();
         self.finish_agent_stamp_writer();
     }
 }
@@ -1184,6 +1187,13 @@ impl RemoteGatewayState {
                 remote_desktop.revoke_device(device_id);
             }));
         }
+        let exec_jobs = Arc::new(crate::remote::exec_jobs::ExecJobRegistry::new());
+        {
+            let exec_jobs = Arc::clone(&exec_jobs);
+            auth_manager.on_device_revoked(Arc::new(move |device_id: &str| {
+                exec_jobs.revoke_device(device_id);
+            }));
+        }
         let push_actor = Arc::new(crate::remote::push_actor::PushActor::new(
             push.store.muted_sessions(),
         ));
@@ -1202,6 +1212,7 @@ impl RemoteGatewayState {
             cloud_socket_target: RwLock::new(None),
             supervisor_ext: std::sync::OnceLock::new(),
             activity_lease: crate::remote::activity_lease::ActivityLease::new(),
+            exec_jobs,
             agent_stamp_writer: parking_lot::Mutex::new(None),
             auth_manager,
             terminal_service,

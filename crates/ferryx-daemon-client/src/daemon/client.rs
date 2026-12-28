@@ -3291,6 +3291,11 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             | Operation::DagStream { .. }
             | Operation::SocketForward
             | Operation::Exec
+            | Operation::ExecJobStart { .. }
+            | Operation::ExecJobStatus { .. }
+            | Operation::ExecJobOutput { .. }
+            | Operation::ExecJobSignal { .. }
+            | Operation::ExecJobDelete { .. }
             | Operation::TcpForward
             | Operation::Ssh
             | Operation::FileRead { .. }

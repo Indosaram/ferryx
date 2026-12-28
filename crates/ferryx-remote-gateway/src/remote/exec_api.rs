@@ -22,7 +22,9 @@ use tokio::sync::mpsc;
 
 use super::auth::{DeviceAccessScope, DevicePermission};
 use super::state::RemoteGatewayState;
-pub use ferryx_daemon_client::remote::exec_api::{EXEC_CAPABILITY, EXEC_SOCKET_TARGET};
+pub use ferryx_daemon_client::remote::exec_api::{
+    EXEC_CAPABILITY, EXEC_JOBS_CAPABILITY, EXEC_SOCKET_TARGET,
+};
 
 pub const EXEC_CHUNK_MAX_BYTES: usize = 32 * 1024;
 pub const EXEC_FRAME_STDIN: u8 = 0x01;
@@ -120,7 +122,7 @@ async fn send_server_control(tx: &mpsc::Sender<Message>, msg: ExecServerControl)
     }
 }
 
-fn resolve_exec_cwd(
+pub(crate) fn resolve_exec_cwd(
     machine: &crate::daemon::MachineServices,
     workspace_id: Option<&str>,
     cwd: Option<&str>,
@@ -215,7 +217,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The signals a client may ask for, by name with or without the `SIG` prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExecSignal {
+pub(crate) enum ExecSignal {
     Int,
     Term,
     Kill,
@@ -224,7 +226,7 @@ enum ExecSignal {
 }
 
 impl ExecSignal {
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         let upper = name.trim().to_ascii_uppercase();
         match upper.strip_prefix("SIG").unwrap_or(&upper) {
             "INT" => Some(Self::Int),
@@ -236,8 +238,18 @@ impl ExecSignal {
         }
     }
 
+    pub(crate) fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Int => "INT",
+            Self::Term => "TERM",
+            Self::Kill => "KILL",
+            Self::Hup => "HUP",
+            Self::Quit => "QUIT",
+        }
+    }
+
     #[cfg(unix)]
-    fn raw(self) -> libc::c_int {
+    pub(crate) fn raw(self) -> libc::c_int {
         match self {
             Self::Int => libc::SIGINT,
             Self::Term => libc::SIGTERM,
@@ -341,13 +353,13 @@ async fn send_child_signal(
 }
 
 #[cfg(unix)]
-fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+pub(crate) fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     status.signal()
 }
 
 #[cfg(not(unix))]
-fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+pub(crate) fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 

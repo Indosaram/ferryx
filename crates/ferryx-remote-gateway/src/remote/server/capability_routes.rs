@@ -131,6 +131,7 @@ pub fn gateway_capability_names(
         #[cfg(unix)]
         capabilities.push(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
         capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
+        capabilities.push(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
         capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
         capabilities.push(crate::remote::ssh_server::SSH_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
