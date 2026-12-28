@@ -3318,6 +3318,11 @@ async fn daemon_route_reports_a_pane_its_target_closed_as_ended() {
             .unwrap();
         let sessions = desktop.session_service();
         sessions.record_ssh_paired_pane_for_test(&proxy, &ssh_id);
+        // Another device controls the pane and it still runs: the refusal, with its holder, stays.
+        assert!(sessions
+            .restored_ssh_pane_status_for_test(&proxy, "CONTROL_CONFLICT")
+            .await
+            .is_none());
         fixture
             .host
             .session_service()
@@ -3325,12 +3330,15 @@ async fn daemon_route_reports_a_pane_its_target_closed_as_ended() {
             .await
             .map_err(|error| anyhow::anyhow!("close: {error}"))?;
 
-        let status = sessions
-            .restored_ssh_pane_status_for_test(&proxy, "SESSION_NOT_FOUND")
-            .await
-            .ok_or_else(|| anyhow::anyhow!("no status for the closed pane"))?;
-        assert!(status.ended_on_target.is_some(), "{status:?}");
-        assert!(status.replacement.is_none());
+        // A desktop kept out by another device learns of the end as well.
+        for refusal in ["SESSION_NOT_FOUND", "CONTROL_CONFLICT"] {
+            let status = sessions
+                .restored_ssh_pane_status_for_test(&proxy, refusal)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("no status for the closed pane: {refusal}"))?;
+            assert!(status.ended_on_target.is_some(), "{status:?}");
+            assert!(status.replacement.is_none());
+        }
         // A session the target has no record of may simply be lost: the pane stays resumable.
         let mut unknown = session.target.clone();
         unknown.session_id = "never-recorded".into();

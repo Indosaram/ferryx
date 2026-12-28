@@ -11,7 +11,7 @@ import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resol
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
-import { formatOutageDuration, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
+import { formatOutageDuration, isOpenElsewhere, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
 import { canRetryPane, isOwnerManagedPane, isPaneEnded, isPaneRestoring, isPaneUnsaved, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
 import {
@@ -195,6 +195,7 @@ export function TerminalPane({
   // measured height is taken out of the native viewport, so a native child surface (which stacks
   // above the webview on Windows/Linux) never hides it and the last frame stays readable.
   const statusBarRef = useRef<HTMLDivElement | null>(null);
+  const enterHintRef = useRef<HTMLElement | null>(null);
   const [statusBarHeight, setStatusBarHeight] = useState(0);
   const [statusBarHasAction, setStatusBarHasAction] = useState(false);
   const nativeRendererUnavailable = useSyncExternalStore(
@@ -252,7 +253,8 @@ export function TerminalPane({
     isSshSession && (isSpawning || (pendingLocal && session.recoveryState?.phase === "startFailed")),
   );
   const remoteState = session.remoteConnectionState;
-  const recoveryState = session.recoveryState;
+  const openElsewhere = isSshSession && isOpenElsewhere(session);
+  const recoveryState = openElsewhere ? { phase: "blocked" as const, reason: "CONTROL_CONFLICT" } : session.recoveryState;
   const isStartFailed = recoveryState?.phase === "startFailed" && !isSpawning;
   // Automatic SSH recovery gave up after its attempt limit: the pane shows the disconnected branch
   // with an enabled Reconnect instead of a spinner that no longer has a retry behind it.
@@ -271,7 +273,7 @@ export function TerminalPane({
   const isRecoveryRecovering = recoveryState?.phase === "recovering";
   const isRecoveryBlocked = recoveryState?.phase === "blocked";
   const isRecoveryExited = recoveryState?.phase === "exited";
-  const holder = isPairedSession ? paneHolder(session) : null;
+  const holder = paneHolder(session);
   const showSshOverlay = isSshSession && (isStartFailed || isRecoveryRecovering || isRecoveryBlocked || isRecoveryExited || isSshReconnecting || isSshDisconnected || isSshExpired || isSshLegacyLost);
 
   const affordance = getAgentReconnectAffordance(session, sessions);
@@ -670,6 +672,13 @@ export function TerminalPane({
       return;
     }
     const measureHeight = () => {
+      // The hint is only worth a place beside the button it stands for, never a line of its own.
+      const hint = enterHintRef.current;
+      if (hint) {
+        hint.style.display = "";
+        const button = hint.previousElementSibling?.getBoundingClientRect();
+        if (button && button.height > 0 && hint.getBoundingClientRect().top >= button.bottom) hint.style.display = "none";
+      }
       const next = Math.ceil(bar.getBoundingClientRect().height);
       setStatusBarHeight((prev) => (prev === next ? prev : next));
     };
@@ -680,7 +689,7 @@ export function TerminalPane({
     return () => {
       observer.disconnect();
     };
-  }, [statusBarShown, splitStatusShown, isExited, isSuspended, setupNoteShown]);
+  }, [statusBarShown, splitStatusShown, isExited, isSuspended, setupNoteShown, statusBarHasAction]);
 
   const hasOnReconnect = Boolean(onReconnect);
   const hasOnOpenNewShell = Boolean(onOpenNewShell);
@@ -1019,6 +1028,8 @@ export function TerminalPane({
                 ? pendingLocal
                   ? sshInstallTitle(sshInstallPhase) ?? (isSshSession ? "Starting remote session..." : "Starting session...")
                   : isSshSession ? "Couldn't start remote session" : "Couldn't start session"
+                : holder || openElsewhere
+                ? `Open on ${holder ?? "another device"}`
                 : isSshSession
                 ? isRecoveryBlocked
                   ? "Session recovery blocked"
@@ -1036,7 +1047,7 @@ export function TerminalPane({
                     ? "Starting shell..."
                     : "Reconnecting..."
                   : isRecoveryBlocked
-                    ? holder ? `Open on ${holder}` : "Session recovery blocked"
+                    ? "Session recovery blocked"
                     : isStandbyShell
                     ? replacementError
                       ? "Couldn't start shell"
@@ -1052,7 +1063,7 @@ export function TerminalPane({
                         : "Shell exited"}
             </h2>
 
-            {outageElapsed !== null && !holder ? (
+            {outageElapsed !== null && !holder && !openElsewhere ? (
               <span data-testid="terminal-pane-outage-elapsed" className="min-w-0 text-[12px] tabular-nums text-muted-foreground">
                 {isRecoveryBlocked ? `down ${outageElapsed}` : `for ${outageElapsed}`}
               </span>
@@ -1089,11 +1100,13 @@ export function TerminalPane({
                   <span>{isAgentSession ? "Open new shell" : "Retry"}</span>
                 </Button>
               ) : null
-            ) : isSshSession ? (
+            ) : isSshSession && !holder ? (
               <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
                 {isRecoveryBlocked ? (
                   <>
-                    <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground" title={blockedReasonCode ?? undefined}>{blockedReasonText}</p>
+                    {openElsewhere && retryState !== "failed" ? null : (
+                      <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground" title={blockedReasonCode ?? undefined}>{blockedReasonText}</p>
+                    )}
                     <div className="flex shrink-0 items-center gap-2">
                       {canRetryRecovery ? (
                         <Button
@@ -1547,7 +1560,7 @@ export function TerminalPane({
               </p>
             ) : null}
             {isPending || isTransientOutage || !statusBarHasAction || holder ? null : (
-              <kbd aria-hidden="true" className="hidden shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted-foreground sm:inline">
+              <kbd ref={enterHintRef} aria-hidden="true" className="hidden shrink-0 rounded border border-border px-1 font-mono text-[10px] text-muted-foreground sm:inline">
                 Enter
               </kbd>
             )}

@@ -1392,5 +1392,9 @@ describe("tab connection icon of a pane another device holds", () => {
     expect(screen.queryByTestId("tab-connection-indicator")).toBeNull();
     view.rerender(<TerminalSplitView layout={singleTabLayout()} sessions={{ "session-1": held(false) }} />);
     expect(screen.getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "blocked");
+    // An SSH pane carries the refusal in its connection state alone.
+    const ssh = { ...held(true), workspaceId: "ssh:host:project", recoveryState: null };
+    view.rerender(<TerminalSplitView layout={singleTabLayout()} sessions={{ "session-1": ssh }} />);
+    expect(screen.queryByTestId("tab-connection-indicator")).toBeNull();
   });
 });

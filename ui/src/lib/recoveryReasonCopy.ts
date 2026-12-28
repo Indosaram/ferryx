@@ -1,4 +1,6 @@
-import { isPairedWorkspaceId } from "./remoteProject";
+import { isPaneEnded } from "./paneContinuity";
+import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
+import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import type { TerminalSession } from "./types";
 
 /**
@@ -98,12 +100,27 @@ export function recoveryReasonCopy(reason: string | null | undefined): string | 
 }
 
 /**
- * Who controls a paired machine's pane that this computer may take over, or null when the pane is
- * not held or its machine doesn't offer that.
+ * Whether another device controls this pane of a paired machine or an SSH project, whose machine
+ * therefore refused to attach it here. An SSH pane carries the refusal only in its connection state.
+ */
+export function isOpenElsewhere(session: TerminalSession): boolean {
+  const { recoveryState, remoteFailure } = session;
+  if (isStandbyBackendSessionId(session.backendSessionId) ||
+      (session.lifecycle === "exited" && isPaneEnded(session.continuity))) return false;
+  if (recoveryState?.phase === "blocked") {
+    return recoveryState.reason === "CONTROL_CONFLICT" &&
+      (isPairedWorkspaceId(session.workspaceId) || isRemoteWorkspaceId(session.workspaceId));
+  }
+  return isRemoteWorkspaceId(session.workspaceId) && session.remoteConnectionState === "disconnected" &&
+    remoteFailure?.message === "CONTROL_CONFLICT" && (recoveryState == null || recoveryState.phase === "recovering");
+}
+
+/**
+ * Who controls a pane that this computer may take over, or null when the pane is not held or its
+ * machine doesn't offer that.
  */
 export function paneHolder(session: TerminalSession): string | null {
-  if (!isPairedWorkspaceId(session.workspaceId) || session.recoveryState?.phase !== "blocked" ||
-      session.recoveryState.reason !== "CONTROL_CONFLICT" || session.remoteFailure?.takeover !== true) return null;
+  if (!isOpenElsewhere(session) || session.remoteFailure?.takeover !== true) return null;
   return session.remoteFailure.holder?.trim() || "another device";
 }
 

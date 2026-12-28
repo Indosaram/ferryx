@@ -4,6 +4,7 @@ import { safeRandomUUID } from "./uuid";
 import type { SpawnTerminalRequest, SpawnTerminalResult } from "./tauri";
 import type { StructuredIpcError, TerminalSession } from "./types";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "./remoteProject";
+import { isOpenElsewhere } from "./recoveryReasonCopy";
 
 type RebindAction = {
   type: "REBIND_SESSION_BACKEND";
@@ -76,7 +77,8 @@ function hasConfirmedGoneBackend(session: TerminalSession): boolean {
 
 function isEscapableSshSession(session: TerminalSession): boolean {
   if (hasConfirmedGoneBackend(session)) return true;
-  if (session.recoveryState?.phase === "blocked") return false;
+  // Replacing a pane closes its old session, which another device may be using.
+  if (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session)) return false;
   if (session.backendSessionId === null) return true;
   if (session.remoteConnectionState === "connected") return false;
   return (

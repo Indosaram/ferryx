@@ -785,6 +785,32 @@ describe("paired panes whose owner restores them", () => {
       expect(b.refreshPaired).not.toHaveBeenCalled();
       b.stop();
     });
+
+    it("reads one list of the owner for all of its ended, waiting and held panes", async () => {
+      const { shared, owner } = sharedOwner();
+      const panes = (kind: string, overrides: Partial<TerminalSession>) => Array.from({ length: 5 }, (_, index) =>
+        pairedSession({ id: `${kind}-${index}`, backendSessionId: `proxy-${kind}-${index}`, ownerSessionId: `${kind}-${index}`, ...overrides }));
+      const waiting = panes("waiting", { lifecycle: "starting", remoteConnectionState: "reconnecting",
+        continuity: { state: "restoring", owned: true } });
+      const ended = panes("ended", { lifecycle: "exited", remoteConnectionState: "disconnected",
+        continuity: { state: "none", owned: true, reason: "endedByOwner" } });
+      const held = panes("held", { remoteConnectionState: "disconnected",
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" } });
+      const b = await desktop(owner, [...waiting, ...ended, ...held]);
+      shared.rows = [
+        ...waiting.map(({ id }) => ownerRow(id, { running: false, continuity: { state: "restoring", owned: true } })),
+        ...held.map(({ id }) => ownerRow(id, { continuity: { state: "none", owned: true } })),
+      ];
+
+      b.panesChanged();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(owner.sessions).toHaveBeenCalledTimes(1);
+      expect(owner.session).not.toHaveBeenCalled();
+      expect(b.pane("ended-0").lifecycle).toBe("exited");
+      expect(b.pane("held-0").recoveryState).toMatchObject({ reason: "CONTROL_CONFLICT" });
+      b.stop();
+    });
   });
 
   it("loses the pane at once on a host without the capability", async () => {

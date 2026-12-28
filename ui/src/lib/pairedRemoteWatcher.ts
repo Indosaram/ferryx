@@ -1,7 +1,6 @@
 import { isRemoteSessionGoneCode } from "./paneContinuity";
 import {
-  followHeldPanes,
-  followRestoringPane,
+  followUnattachedPanes,
   isAwaitingOwner,
   isHeldElsewhere,
   settleLostPairedPane,
@@ -486,27 +485,10 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     });
   };
 
-  const follow = (project: PairedRemoteWatcherProject, sessionId: string, backendSessionId: string) => {
-    void followRestoringPane(options, project, { sessionId, backendSessionId })
-      .catch((error: unknown) => console.warn("Restoring paired pane is not readable yet:", error));
-  };
-
-  const followHeld = (hostId: string) => {
-    void followHeldPanes(options, hostId, () => (stopped ? [] : options.listProjects()))
-      .catch((error: unknown) => console.warn("Panes open on another device are not readable yet:", error));
-  };
-
   const followChangedPanes = (hostId: string) => {
     if (stopped) return;
-    let held = false;
-    for (const project of options.listProjects()) {
-      if (pairedProjectHostId(project) !== hostId) continue;
-      for (const session of Object.values(options.getState(project.workspaceId)?.sessions ?? {})) {
-        if (isHeldElsewhere(session)) held = true;
-        else if (session.backendSessionId && isAwaitingOwner(session)) follow(project, session.id, session.backendSessionId);
-      }
-    }
-    if (held) followHeld(hostId);
+    void followUnattachedPanes(options, hostId, () => (stopped ? [] : options.listProjects()))
+      .catch((error: unknown) => console.warn("Panes this computer is not attached to are not readable yet:", error));
   };
 
   let unsubscribePanesChanged: (() => void) | null = null;
@@ -523,7 +505,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   ) => {
     if (stopped) return;
     const includeConnected = nudgeOptions?.includeConnected === true;
-    const heldHosts = new Set<string>();
+    const unattachedHosts = new Set<string>();
     for (const project of options.listProjects()) {
       if (!isPairedProject(project)) continue;
       const hostId = pairedProjectHostId(project);
@@ -532,14 +514,10 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       if (!state) continue;
       for (const session of Object.values(state.sessions)) {
         if (!session.backendSessionId || isStandbyBackendSessionId(session.backendSessionId)) continue;
-        // Never attached from here: the owner's rows say whether it ended or was replaced.
-        if (isHeldElsewhere(session)) {
-          if (hostId) heldHosts.add(hostId);
-          continue;
-        }
-        // A pane waiting for its owner has no connection to retry: read the owner's rows.
-        if (isAwaitingOwner(session)) {
-          follow(project, session.id, session.backendSessionId);
+        // Nothing to retry for a pane another device controls or one waiting for its owner: the
+        // owner's rows say what became of it.
+        if (isHeldElsewhere(session) || isAwaitingOwner(session)) {
+          if (hostId) unattachedHosts.add(hostId);
           continue;
         }
         if (session.lifecycle === "exited") continue;
@@ -585,7 +563,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
         }
       }
     }
-    heldHosts.forEach(followHeld);
+    unattachedHosts.forEach(followChangedPanes);
   };
 
   seedReachability();

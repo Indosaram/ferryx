@@ -5745,7 +5745,8 @@ impl DaemonSessionService {
     /// daemon restores its own panes, so this follows its answer: the pane moves to the restored
     /// session, waits while the target restores or cannot be asked, or is reported as ended
     /// without a client resume. `None` keeps the proxy's own status, which is all a pane of a
-    /// target that does not restore panes ever gets.
+    /// target that does not restore panes ever gets. A pane another device controls hears nothing
+    /// from its target, so it is looked up too, and keeps its refusal while it still runs there.
     pub(super) async fn restored_ssh_pane_status(
         &self,
         session_id: &str,
@@ -5754,12 +5755,15 @@ impl DaemonSessionService {
         use crate::ssh::daemon_route::LostSession;
         use crate::terminal::paired_runtime::PairedSessionStatus;
         use crate::terminal::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        use ferryx_daemon_client::terminal::paired_runtime::is_remote_session_gone_code;
         if let Some(current) = self.paired_ssh_alias(session_id).await {
             return self.replaced_ssh_status(&current, None);
         }
-        let refusal = outcome?.blocked_reason.as_deref().filter(|code| {
-            ferryx_daemon_client::terminal::paired_runtime::is_remote_session_gone_code(code)
-        })?;
+        let refusal = outcome?.blocked_reason.as_deref()?;
+        let held = refusal == "CONTROL_CONFLICT";
+        if !held && !is_remote_session_gone_code(refusal) {
+            return None;
+        }
         let descriptor = self.paired_ssh_descriptor(session_id).await?;
         let service = self.paired_hosts.lock().clone()?;
         let waiting = PairedSessionStatus {
@@ -5782,11 +5786,11 @@ impl DaemonSessionService {
                     Ok(current) => self.replaced_ssh_status(&current, session.continuity.clone()),
                     Err(error) => {
                         tracing::warn!(%session_id, error = %error.message, "Could not move an SSH pane to the session its target restored");
-                        Some(waiting)
+                        (!held).then_some(waiting)
                     }
                 }
             }
-            LostSession::Pending => Some(waiting),
+            LostSession::Pending => (!held).then_some(waiting),
             LostSession::Gone {
                 target_restores: true,
                 ended,

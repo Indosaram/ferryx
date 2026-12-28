@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { coalesceListCalls, SSH_AUTO_RETRY_LIMIT, SSH_MISSING_CONFIRMATIONS, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./sshRecovery";
 import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPersistence";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
@@ -353,6 +353,81 @@ describe("SSH recovery", () => {
     emit({ ...sshAuthority, sessionId: "stable", ...expired, replayGap: null });
     await vi.waitFor(() => expect(dispatch).toHaveBeenCalledWith(gone));
     recovery.stop();
+  });
+
+  describe("a pane another device controls", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    const heldBy = (holder: string) => ({ state: "disconnected" as const, generation: 0,
+      failure: { kind: "disconnected" as const, message: "CONTROL_CONFLICT", holder, takeover: true } });
+    const descriptor = { backendSessionId: "stable", hostId: "paired-host", incarnation: "life", daemonEpoch: "7",
+      target: { machineId: "m", daemonEpoch: "7", sessionId: "target" } };
+
+    function start(status: () => Promise<RemoteSessionStatusResponse>) {
+      const seams = { emit: (_status: object) => {}, panesChanged: (_hostId: string) => {} };
+      const dispatch = vi.fn();
+      const retry = vi.fn(async () => undefined);
+      const recovery = startSshRecovery({ sessions: [session], dispatch, retry, onError: error => { throw error; },
+        status, list: async () => [], slowProbeIntervalMs: SSH_PAUSED_PROBE_INTERVAL_MS,
+        subscribe: async listener => {
+          seams.emit = status => listener({ ...sshAuthority, sessionId: "stable", replayGap: null, descriptor, ...status } as TerminalRemoteStatus);
+          return () => {};
+        },
+        subscribePanesChanged: async listener => { seams.panesChanged = listener; return () => {}; } });
+      return { recovery, dispatch, retry, seams };
+    }
+
+    it("is never dialed from here, names a new holder, and recovers again once it was taken over", async () => {
+      let paired: object = heldBy("Studio");
+      const status = vi.fn(async () => answer(paired));
+      const { recovery, dispatch, retry, seams } = start(status);
+      await recovery.ready;
+      const shown = () => dispatch.mock.calls.map(([action]) => action).filter(action => action.type === "SESSION_REMOTE_STATUS").at(-1)?.status;
+      expect(shown()).toMatchObject(heldBy("Studio"));
+
+      await vi.advanceTimersByTimeAsync(SSH_PAUSED_PROBE_INTERVAL_MS);
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveBeenCalledTimes(3);
+      expect(retry).not.toHaveBeenCalled();
+
+      seams.emit(heldBy("Laptop"));
+      expect(shown()).toMatchObject(heldBy("Laptop"));
+      expect(retry).not.toHaveBeenCalled();
+
+      seams.emit({ state: "connected", generation: 2, failure: null });
+      paired = { state: "disconnected", generation: 2, failure: { kind: "transport", message: "link lost" } };
+      seams.emit(paired);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(retry).toHaveBeenCalled();
+      recovery.stop();
+    });
+
+    it.each([
+      ["ended", { ...expired, endedOnTarget: "ended" }, gone],
+      ["was replaced", { state: "reconnecting", generation: 0, failure: null,
+        replacement: { sessionId: "restored", daemonEpoch: "9", incarnation: "paired:restored" } },
+        { type: "REBIND_SESSION_BACKEND", sessionId: "pane", backendSessionId: "restored" }],
+    ])("learns that it %s when its machine announces the change", async (_what, after, expected) => {
+      let paired: object = heldBy("Studio");
+      const status = vi.fn(async () => answer(paired));
+      const { recovery, dispatch, retry, seams } = start(status);
+      await recovery.ready;
+      seams.emit(heldBy("Studio"));
+      const asked = status.mock.calls.length;
+
+      paired = after;
+      seams.panesChanged("another-host");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveBeenCalledTimes(asked);
+      seams.panesChanged("paired-host");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining(expected));
+      expect(retry).not.toHaveBeenCalled();
+      recovery.stop();
+    });
   });
 
   it("leaves a pane of a target that does not restore panes to the client", async () => {

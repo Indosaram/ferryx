@@ -1,4 +1,4 @@
-import { getTerminalRemoteStatus, isStructuredIpcError, listTerminalSessions, onTerminalRemoteStatus, retryTerminalRemoteSession } from "./tauri";
+import { getTerminalRemoteStatus, isStructuredIpcError, listTerminalSessions, onPairedHostPanesChanged, onTerminalRemoteStatus, retryTerminalRemoteSession } from "./tauri";
 import type { RemoteSessionStatusResponse, SshRecoveryStatus, TerminalRemoteStatus, TerminalSession } from "./types";
 import type { WorkspaceAction } from "../state/workspaceStore";
 import {
@@ -41,6 +41,8 @@ export function startSshRecovery(options: {
   dispatch: (action: WorkspaceAction) => void;
   onError: (error: unknown) => void;
   subscribe?: typeof onTerminalRemoteStatus;
+  /** Announces, by paired host id, that a host's panes changed. */
+  subscribePanesChanged?: typeof onPairedHostPanesChanged;
   status?: (id: string) => Promise<RemoteSessionStatusResponse>;
   retry?: (id: string) => Promise<unknown>;
   list?: () => Promise<Array<{ sessionId: string; daemonEpoch?: string | null }>>;
@@ -212,6 +214,12 @@ export function startSshRecovery(options: {
   const paused = new Set<string>();
   const slowProbing = new Set<string>();
   const slowProbeTimers = new Map<string, unknown>();
+  /** Panes another device controls, with their paired host once an event named it. */
+  const held = new Map<string, string | null>();
+  /** Checks of held panes in flight; true asks for one more. */
+  const heldChecks = new Map<string, boolean>();
+  let unlistenPanes: (() => void) | undefined;
+  let watchingPanes = false;
 
   const clearSlowProbe = (backendId: string) => {
     const timer = slowProbeTimers.get(backendId);
@@ -242,6 +250,11 @@ export function startSshRecovery(options: {
         setLatest(backendId, probedStatus);
         apply(probedStatus);
         await reconcile(probedStatus, undefined, probedStatus);
+        return;
+      }
+      if (isControlConflict(probedStatus)) {
+        applyHeld(probedStatus);
+        scheduleSlowProbe(backendId);
         return;
       }
       const fKind = result.details?.failure?.kind;
@@ -285,6 +298,11 @@ export function startSshRecovery(options: {
           return;
         }
         probedStatus = toStatus(backendId, result);
+        if (isControlConflict(probedStatus)) {
+          applyHeld(probedStatus);
+          scheduleSlowProbe(backendId);
+          return;
+        }
         const postRearmKind = result.details?.failure?.kind;
         if (
           postRearmKind === "authentication" ||
@@ -363,9 +381,48 @@ export function startSshRecovery(options: {
     scheduleSlowProbe(backendId);
   };
 
+  /**
+   * Another device controls the pane: nothing here dials it again until the user takes it over.
+   * It stays paused, and each check only reads whether it ended, was replaced or changed holder.
+   */
+  const applyHeld = (status: SshRecoveryStatus, hostId?: string) => {
+    const backendId = status.sessionId;
+    setLatest(backendId, status);
+    apply(status);
+    held.set(backendId, hostId ?? held.get(backendId) ?? null);
+    schedulers.get(backendId)?.cancel();
+    if (!paused.has(backendId)) pause(backendId);
+    if (watchingPanes) return;
+    watchingPanes = true;
+    void (options.subscribePanesChanged ?? onPairedHostPanesChanged)((changedHostId) => {
+      for (const [id, host] of held) {
+        if (host === null || host === changedHostId) void checkHeld(id);
+      }
+    }).then((unsubscribe) => {
+      if (stopped) unsubscribe();
+      else unlistenPanes = unsubscribe;
+    }).catch((error: unknown) => {
+      watchingPanes = false;
+      if (!stopped) options.onError(error);
+    });
+  };
+
+  const checkHeld = async (backendId: string) => {
+    if (heldChecks.has(backendId)) {
+      heldChecks.set(backendId, true);
+      return;
+    }
+    do {
+      heldChecks.set(backendId, false);
+      await runSlowProbe(backendId);
+    } while (heldChecks.get(backendId) && held.has(backendId));
+    heldChecks.delete(backendId);
+  };
+
   const resume = (backendId: string) => {
     clearSlowProbe(backendId);
     paused.delete(backendId);
+    held.delete(backendId);
     options.dispatch({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: backendId, paused: false });
     noteRecovery(backendId, "resumed");
   };
@@ -461,6 +518,11 @@ export function startSshRecovery(options: {
             return { kind: "exited" };
           }
 
+          if (isControlConflict(probedStatus)) {
+            applyHeld(probedStatus);
+            return { kind: "cancelled" };
+          }
+
           if (result.details?.failure) {
             const fKind = result.details.failure.kind;
             if (fKind === "authentication") {
@@ -516,6 +578,10 @@ export function startSshRecovery(options: {
           }
 
           // All freshness checks passed; apply probed status safely
+          if (isControlConflict(probedStatus)) {
+            applyHeld(probedStatus);
+            return { kind: "cancelled" };
+          }
           setLatest(backendId, probedStatus);
           apply(probedStatus);
           await reconcile(probedStatus, () => attemptSignal.isCancelled(), probedStatus);
@@ -630,6 +696,12 @@ export function startSshRecovery(options: {
     // A repeat of the status already published changes nothing: re-dispatching it and re-listing
     // every session per repeat is what saturated the WebView main thread.
     const unchanged = previousStatus !== undefined && sameRemoteStatus(previousStatus, status);
+    if (isControlConflict(status)) {
+      const host = status.descriptor && "hostId" in status.descriptor ? status.descriptor.hostId : undefined;
+      const known = held.get(status.sessionId);
+      if (!unchanged || known === undefined || known !== (host ?? known)) applyHeld(status, host);
+      return;
+    }
     // Paused recovery stays paused through repeats and through the `reconnecting` echo triggered
     // by our own slow-probe `rearm`; an external status change or `connected` resumes it.
     let resumed = false;
@@ -772,6 +844,10 @@ export function startSshRecovery(options: {
         paused.delete(backendId);
         continue;
       }
+      if (held.has(backendId)) {
+        void checkHeld(backendId);
+        continue;
+      }
       resume(backendId);
       getOrCreateScheduler(backendId).start(true);
     }
@@ -850,7 +926,8 @@ export function startSshRecovery(options: {
           }
         };
         const unsub = scheduler.subscribe((outcome) => {
-          if (outcome.phase === "ready" || outcome.phase === "exited" || outcome.phase === "blocked" || outcome.phase === "retryable") {
+          if (outcome.phase === "ready" || outcome.phase === "exited" || outcome.phase === "blocked" ||
+              outcome.phase === "retryable" || outcome.phase === "cancelled") {
             finish();
           }
         });
@@ -886,6 +963,7 @@ export function startSshRecovery(options: {
       latestVersions.set(backendId, (latestVersions.get(backendId) ?? 0) + 1);
       terminalFences.add(backendId);
       paused.delete(backendId);
+      held.delete(backendId);
     },
     stop: () => {
       stopped = true;
@@ -896,6 +974,8 @@ export function startSshRecovery(options: {
       }
       slowProbeTimers.clear();
       paused.clear();
+      held.clear();
+      unlistenPanes?.();
       unlisten?.();
       unlisten = undefined;
       subscriptionScheduler.dispose();
@@ -907,6 +987,11 @@ export function startSshRecovery(options: {
   };
 }
 
+/** Another device controls the pane, so its machine refused this attach. */
+function isControlConflict(status: SshRecoveryStatus): boolean {
+  return status.state === "disconnected" && status.failure?.message === "CONTROL_CONFLICT";
+}
+
 function sameRemoteStatus(a: SshRecoveryStatus, b: SshRecoveryStatus): boolean {
   return a.state === b.state
     && a.generation === b.generation
@@ -914,6 +999,8 @@ function sameRemoteStatus(a: SshRecoveryStatus, b: SshRecoveryStatus): boolean {
     && (a.incarnation ?? null) === (b.incarnation ?? null)
     && a.failure?.kind === b.failure?.kind
     && a.failure?.message === b.failure?.message
+    && (a.failure?.holder ?? null) === (b.failure?.holder ?? null)
+    && (a.failure?.takeover ?? false) === (b.failure?.takeover ?? false)
     && a.replayGap?.requestedAfterCursor === b.replayGap?.requestedAfterCursor
     && a.replayGap?.availableFromCursor === b.replayGap?.availableFromCursor;
 }
@@ -924,6 +1011,7 @@ function sameRemoteStatus(a: SshRecoveryStatus, b: SshRecoveryStatus): boolean {
  */
 function sameParkedObservation(previous: SshRecoveryStatus | undefined, status: SshRecoveryStatus): boolean {
   return previous !== undefined
+    && !isControlConflict(previous)
     && previous.state === status.state
     && previous.generation === status.generation
     && previous.failure?.kind === status.failure?.kind;

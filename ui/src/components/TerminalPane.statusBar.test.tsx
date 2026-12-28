@@ -351,8 +351,11 @@ describe("TerminalPane docked status bar", () => {
     });
   }
 
+  // An SSH pane learns of the refusal from its connection state alone, and its recovery is paused.
+  const heldSsh = { workspaceId: "ssh:host-one:project", recoveryState: null, remoteAutoRetryPaused: true };
+
   it.each([
-    ["shell", {}], ["agent", { agentType: "claude" }],
+    ["shell", {}], ["agent", { agentType: "claude" }], ["SSH shell", heldSsh], ["SSH agent", { ...heldSsh, agentType: "claude" }],
   ] as const)("names who holds a paired %s pane and takes it over with one press", (_kind, overrides) => {
     const onRefresh = vi.fn((..._args: unknown[]) => () => undefined);
     const view = render(
@@ -378,7 +381,7 @@ describe("TerminalPane docked status bar", () => {
     expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the ordinary block for a machine that offers no takeover, and for an SSH target", () => {
+  it("keeps the ordinary block for a machine that offers no takeover, and says so plainly for an SSH target", () => {
     const onRefresh = vi.fn((..._args: unknown[]) => () => undefined);
     const view = render(<TerminalPane session={heldPane({})} active onRefreshSessionIdentity={onRefresh} />);
     expect(screen.queryByRole("button", { name: "Use here" })).toBeNull();
@@ -387,8 +390,20 @@ describe("TerminalPane docked status bar", () => {
     expect(onRefresh.mock.calls).toEqual([["pane", expect.any(Function)]]);
 
     view.rerender(
-      <TerminalPane session={heldPane({ takeover: true }, { workspaceId: "ssh:host-one:project" })} active onRefreshSessionIdentity={onRefresh} />,
+      <TerminalPane session={heldPane({}, heldSsh)} active onReconnect={vi.fn()} onOpenNewShell={vi.fn()} onRefreshSessionIdentity={onRefresh} />,
     );
-    expect(screen.queryByRole("button", { name: "Use here" })).toBeNull();
+    expect(screen.getByRole("heading")).toHaveTextContent("Open on another device");
+    expect(screen.getByTestId("terminal-pane-overlay")).not.toHaveTextContent(/connection|down /i);
+    expect(screen.getAllByRole("button")).toEqual([screen.getByRole("button", { name: "Retry session recovery" })]);
   });
+
+  it.each([["fits beside the button", 4, ""], ["would take a line of its own", 40, "none"]] as const)(
+    "shows the Enter hint only where it %s", (_where, top, display) => {
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        return this.tagName === "KBD" ? new DOMRect(0, top, 30, 16) : new DOMRect(0, 0, 600, 36);
+      });
+      render(<TerminalPane session={sshSession({ remoteConnectionState: "disconnected" })} active onReconnect={vi.fn()} />);
+      expect(screen.getByText("Enter").style.display).toBe(display);
+    },
+  );
 });
