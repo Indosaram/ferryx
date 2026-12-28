@@ -59,7 +59,7 @@ async fn close_and_await_exit_record(
     service: &crate::daemon::session_service::DaemonSessionService,
     session_id: &str,
 ) {
-    use crate::daemon::pane_continuity::store::PaneState;
+    use ferryx_daemon::daemon::pane_continuity::store::PaneState;
     let records = &service.pane_records;
     let mut changes = records.subscribe();
     assert!(records.get(session_id).is_some(), "no pane record for {session_id}");
