@@ -128,7 +128,7 @@ async fn actual_owner_crash_reconciles_without_respawn() {
                 assert!(matches!(restored.session_service.machine_detail(&target.session_id, Epoch(124)).unwrap(), SessionDetail::Expired { .. }));
             } else {
                 assert!(matches!(journal.operation, Operation::OutcomeUnknown { .. }));
-                assert_eq!(replay.unwrap_err().code, "OPERATION_OUTCOME_UNKNOWN");
+                assert_eq!(replay.unwrap_err(), "OPERATION_OUTCOME_UNKNOWN");
             }
             assert!(restored.terminal_service().list_sessions().is_empty());
             drop(restored);

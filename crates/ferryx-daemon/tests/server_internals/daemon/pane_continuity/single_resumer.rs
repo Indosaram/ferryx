@@ -113,7 +113,7 @@ fn clients_waiting_on_a_restore_get_its_session() {
                 other => panic!("unexpected answer: {other:?}"),
             }
         }
-        assert_eq!(machine.await.unwrap().unwrap_err().code, "AGENT_SESSION_CONFLICT");
+        assert_eq!(machine.await.unwrap().unwrap_err(), "AGENT_SESSION_CONFLICT");
         daemon.ready(&restored).await;
         assert_eq!(daemon.launches().len(), 1);
         daemon
@@ -470,7 +470,7 @@ fn a_conversation_whose_agent_survived_is_not_started_again() {
                     Arc::new(|| Ok(())),
                 )
                 .await;
-            assert_eq!(machine.unwrap_err().code, "AGENT_SESSION_CONFLICT");
+            assert_eq!(machine.unwrap_err(), "AGENT_SESSION_CONFLICT");
 
             assert!(daemon.launches().is_empty());
             assert!(daemon.service.terminal_service.list_sessions().is_empty());
