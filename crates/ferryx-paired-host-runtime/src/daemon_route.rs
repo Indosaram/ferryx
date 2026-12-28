@@ -511,8 +511,9 @@ async fn close_once(
     use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
     use ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
     // A host without the capability refuses the unknown key, so it gets a bare close.
-    let remove_panes = remove_panes
-        && MachineClient::new()
+    // A failed probe says nothing about the host: the close stays unsent.
+    let remove_panes = remove_panes && {
+        let answer = MachineClient::new()
             .execute(
                 service,
                 OperationRequest {
@@ -521,11 +522,10 @@ async fn close_once(
                     operation: Operation::Capabilities,
                 },
             )
-            .await
-            .is_ok_and(|answer| {
-                matches!(answer.result, OperationResult::Capabilities(capabilities)
-                    if capabilities.capabilities.iter().any(|name| name == PANE_CONTINUITY_CAPABILITY))
-            });
+            .await?;
+        matches!(answer.result, OperationResult::Capabilities(capabilities)
+            if capabilities.capabilities.iter().any(|name| name == PANE_CONTINUITY_CAPABILITY))
+    };
     let result = MachineClient::new()
         .execute(
             service,
