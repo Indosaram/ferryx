@@ -1,6 +1,6 @@
 //! Scenarios A-K of the pane continuity plan.
 
-use crate::harness::{Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE};
+use crate::harness::{bounded, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE};
 use ferryx_daemon::daemon::protocol::DaemonResponse;
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
 use serde_json::{json, Value};
@@ -122,12 +122,9 @@ fn split(first: Value, second: Value) -> Value {
 }
 
 async fn owner_layout(pair: &Pair, after: Option<u64>) -> (u64, Value) {
-    let layout = pair
-        .owner
-        .client()
-        .layout_get(WORKSPACE, None, after, Vec::new())
-        .await
-        .expect("owner layout");
+    let client = pair.owner.client();
+    let get = client.layout_get(WORKSPACE, None, after, Vec::new());
+    let layout = bounded("the owner layout", get).await.expect("owner layout");
     (layout.revision, serde_json::to_value(layout.tabs).unwrap())
 }
 
@@ -161,10 +158,9 @@ fn find_object<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 async fn publish_from_owner(pair: &Pair, tabs: Value) -> u64 {
     let (base, _) = owner_layout(pair, None).await;
-    let outcome = pair
-        .owner
-        .client()
-        .layout_put(WORKSPACE, None, base, serde_json::from_value(tabs).unwrap())
+    let client = pair.owner.client();
+    let put = client.layout_put(WORKSPACE, None, base, serde_json::from_value(tabs).unwrap());
+    let outcome = bounded("the owner layout put", put)
         .await
         .expect("layout put");
     assert!(!outcome.conflict);
@@ -217,6 +213,7 @@ fn session_of(tabs: &Value, leaf: &str) -> String {
 
 /// Re-reads the owner's layout on each new revision until `done` holds.
 async fn owner_layout_until(pair: &Pair, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+    eprintln!("step: {what}");
     tokio::time::timeout(WAIT, async {
         let (mut revision, mut tabs) = owner_layout(pair, None).await;
         while !done(&tabs) {
@@ -230,6 +227,7 @@ async fn owner_layout_until(pair: &Pair, what: &str, done: impl Fn(&Value) -> bo
 
 /// Session rows have no change feed on this route, so the observable state is re-read.
 async fn session_row_until(pair: &Pair, session: &str, done: impl Fn(&Value) -> bool) -> Value {
+    eprintln!("step: session row {session}");
     let mut last = Value::Null;
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let found = tokio::time::timeout(WAIT, async {
@@ -252,9 +250,7 @@ async fn session_row_until(pair: &Pair, session: &str, done: impl Fn(&Value) -> 
 }
 
 async fn session_ids(pair: &Pair) -> Vec<String> {
-    pair.owner
-        .client()
-        .list_sessions()
+    bounded("the session list", pair.owner.client().list_sessions())
         .await
         .expect("sessions")
 }
@@ -407,8 +403,10 @@ async fn forced_kill(ignore_hangup: bool) {
                 // Nor at a client's request, while the old process still runs it.
                 let response = pair.owner.request(resume_request(&pair, id)).await;
                 assert!(
-                    matches!(response, DaemonResponse::Error { .. }),
-                    "resumed beside a live agent, round {round}: {response:?}"
+                    matches!(&response, DaemonResponse::AgentSessionConflict {
+                        existing_session_id, ..
+                    } if *existing_session_id == session),
+                    "expected a conflict naming {session}, round {round}: {response:?}"
                 );
                 assert_eq!(pair.stubs.live(id).len(), 1, "round {round}");
                 assert_eq!(pair.stubs.starts(id), 1, "resumed twice, round {round}");
@@ -563,10 +561,8 @@ async fn scenario_f_network_cut_keeps_the_process() {
 
 #[cfg(unix)]
 async fn worktree_order(pair: &Pair) -> Value {
-    let view = pair
-        .owner
-        .client()
-        .workspace_view_get(WORKSPACE, None)
+    let client = pair.owner.client();
+    let view = bounded("the workspace view", client.workspace_view_get(WORKSPACE, None))
         .await
         .expect("view");
     serde_json::to_value(view).unwrap()
@@ -576,20 +572,21 @@ async fn worktree_order(pair: &Pair) -> Value {
 #[cfg(unix)]
 async fn order_and_mark(pair: &Pair, pane: &Pane) -> Value {
     let view = worktree_order(pair).await;
-    pair.owner
-        .client()
-        .workspace_view_put(
-            WORKSPACE,
-            view["revision"].as_u64().unwrap(),
-            Some(vec!["second".into(), "first".into()]),
-            Vec::new(),
-        )
+    let client = pair.owner.client();
+    let put = client.workspace_view_put(
+        WORKSPACE,
+        view["revision"].as_u64().unwrap(),
+        Some(vec!["second".into(), "first".into()]),
+        Vec::new(),
+    );
+    bounded("the workspace view put", put)
         .await
         .expect("view put");
     let pid = process(pair, pane).pid;
     pair.stubs.tell(pid, "osc working;agent=claude");
     pair.stubs.tell(pid, "osc done;agent=claude");
     let mut revision = None;
+    eprintln!("step: an unread mark");
     tokio::time::timeout(WAIT, async {
         loop {
             let view = pair
@@ -605,7 +602,7 @@ async fn order_and_mark(pair: &Pair, pane: &Pane) -> Value {
         }
     })
     .await
-    .expect("an unread mark")
+    .expect("timed out waiting for an unread mark")
 }
 
 #[cfg(unix)]
@@ -677,19 +674,18 @@ async fn scenario_h_layout_and_marks_through_a_forwarded_route() {
         }
     });
     let client = ferryx_daemon::daemon::client::DaemonClient::new_with_socket(forwarded);
-    let layout = client
-        .layout_get(WORKSPACE, None, None, Vec::new())
-        .await
-        .expect("layout");
+    let get = client.layout_get(WORKSPACE, None, None, Vec::new());
+    let layout = bounded("the forwarded layout", get).await.expect("layout");
     let tabs = serde_json::to_value(&layout.tabs).unwrap();
     assert_eq!(leaves(&tabs), leaves(&before));
-    let seen = serde_json::to_value(client.workspace_view_get(WORKSPACE, None).await.unwrap());
-    let seen = seen.unwrap();
+    let get = client.workspace_view_get(WORKSPACE, None);
+    let seen = bounded("the forwarded view", get).await.unwrap();
+    let seen = serde_json::to_value(seen).unwrap();
     assert_eq!(seen["worktreeOrder"], view["worktreeOrder"]);
     assert_eq!(seen["marks"], view["marks"]);
     let reversed: Vec<_> = layout.tabs.into_iter().rev().collect();
-    client
-        .layout_put(WORKSPACE, None, layout.revision, reversed)
+    let put = client.layout_put(WORKSPACE, None, layout.revision, reversed);
+    bounded("the forwarded layout put", put)
         .await
         .expect("layout put");
     let mut expected = leaves(&before);
@@ -760,7 +756,8 @@ async fn device_pane(pair: &Pair) -> Pane {
     let created = pair
         .operation(json!({"kind": "createSession", "request": {
             "requestId": uuid::Uuid::new_v4(), "workspaceId": WORKSPACE,
-            "worktree": null, "cols": 80, "rows": 24, "startup": {"kind": "shell"}}}))
+            "worktree": null, "inheritFromSessionId": null, "cwdRelative": null,
+            "cols": 80, "rows": 24, "startup": {"kind": "shell"}}}))
         .await
         .expect("device-created pane");
     let target = find_object(&created, "sessionId").expect("a session id");
@@ -923,7 +920,10 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
     };
     assert_gone_everywhere(&pair, &pane.session, pid).await;
     if let Some(proxy) = proxy {
-        let listed = pair.viewer.client().list_sessions().await.expect("sessions");
+        let client = pair.viewer.client();
+        let listed = bounded("the viewer's session list", client.list_sessions())
+            .await
+            .expect("sessions");
         assert!(!listed.contains(&proxy), "the proxy outlived the close: {listed:?}");
     }
 }
