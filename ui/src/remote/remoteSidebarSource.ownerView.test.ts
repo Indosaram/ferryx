@@ -6,6 +6,8 @@ import { loadRemoteSidebar } from "./remoteSidebarSource";
 
 const main = { path: "/repos/alpha" };
 const side = { path: "/repos/alpha-side" };
+// Without these the reader rejects a saved model as malformed and builds the inventory instead.
+const published = { hostLabel: null, status: null, filterLabels: [], worktreesEmptyHint: null };
 
 describe("phone sidebar after the last desktop window closed", () => {
   const node = (path: string) => ({
@@ -17,11 +19,11 @@ describe("phone sidebar after the last desktop window closed", () => {
     collapsedGroupIds: [], advancedFeatures: true, emptyState: null,
     projects: [
       {
-        groupId: "alpha", primaryWorkspaceId: "alpha", label: "Alpha",
+        groupId: "alpha", primaryWorkspaceId: "alpha", label: "Alpha", ...published,
         members: [{ workspaceId: "alpha", kind: "local", machineId: null }], worktrees: [node(main.path), node(side.path)],
       },
       {
-        groupId: "daemon:x", primaryWorkspaceId: "daemon:x", label: "Paired only",
+        groupId: "daemon:x", primaryWorkspaceId: "daemon:x", label: "Paired only", ...published,
         members: [{ workspaceId: "daemon:x", kind: "paired", machineId: null }], worktrees: [],
       },
     ],
@@ -76,7 +78,7 @@ describe("phone sidebar rows with no desktop window", () => {
     pinnedTabs: [], label: `saved ${path}`, hostLabel: null, stale: false, listingFailure: null,
   });
   const group = (id: string, paths: string[], kind = "local") => ({
-    groupId: id, primaryWorkspaceId: id, label: `Saved ${id}`,
+    groupId: id, primaryWorkspaceId: id, label: `Saved ${id}`, ...published,
     members: [{ workspaceId: id, kind, machineId: null }], worktrees: paths.map((path) => node(id, path)),
   });
   const saved = {
