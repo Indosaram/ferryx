@@ -5946,6 +5946,17 @@ impl DaemonSessionService {
                 probe("sessionBeforeSpawnGate");
             }
         }
+        // Before any gate, so other spawns go on meanwhile. A local split starts no agent.
+        let exited_agents = self
+            .await_closing_agents(
+                startup.as_ref(),
+                workspace_id,
+                worktree.as_ref(),
+                machine
+                    .as_ref()
+                    .map(|machine| tokio::time::Instant::from_std(machine.deadline)),
+            )
+            .await;
         let local_split = LOCAL_SPLIT_SPAWN.try_with(|_| ()).is_ok();
         // A local spawn is admitted per workspace before it touches the global lock or a claim,
         // in the same order a local split takes (split_admission -> spawn_lock -> claim). A claim
@@ -6180,7 +6191,12 @@ impl DaemonSessionService {
             })?;
 
         // An agent that outlived its daemon holds no claim, only its pane record.
-        self.refuse_beside_survivor(startup.as_ref(), workspace_id, worktree.as_ref())?;
+        self.refuse_beside_survivor(
+            startup.as_ref(),
+            workspace_id,
+            worktree.as_ref(),
+            &exited_agents,
+        )?;
 
         if let Some((project, host)) = remote {
             return self
@@ -7057,6 +7073,16 @@ impl DaemonSessionService {
                                 _ => None,
                             })
                         });
+                    // Beside the exit events, so that no client waits for this disk write. The
+                    // lifecycle is not done before it is.
+                    let exit_recorded = {
+                        let session_id = cleanup_session_id.clone();
+                        ferryx_foundation::task::spawn(async move {
+                            exit_records
+                                .process_ended(&session_id, exit_code, handed_over)
+                                .await;
+                        })
+                    };
                     let had_durable_exit = durable_exit.is_some();
                     let gui_exit_workspaces = Arc::clone(&lifecycle_workspaces);
                     if let Some(mut record) = durable_exit.filter(|_| !handed_over) {
@@ -7090,9 +7116,6 @@ impl DaemonSessionService {
                             tracing::error!(%error, "Machine exit persistence failed");
                         }
                     }
-                    exit_records
-                        .process_ended(&cleanup_session_id, exit_code, handed_over)
-                        .await;
                     cleanup_router.remove_workspace(&cleanup_session_id);
                     if let Some(hub) = &cleanup_watch {
                         hub.unwatch(&cleanup_session_id);
@@ -7145,6 +7168,9 @@ impl DaemonSessionService {
                         .lock()
                         .remove(&cleanup_session_id);
                     cleanup_size_drivers.lock().remove(&cleanup_session_id);
+                    if let Err(error) = exit_recorded.await {
+                        tracing::error!(%error, session_id = %cleanup_session_id, "Recording the pane exit failed");
+                    }
                     cleanup_prune.store(true, std::sync::atomic::Ordering::Release);
                     if let Some(manager) = handover_manager.upgrade() {
                         manager.check_retirement_if_empty(&terminal_service);

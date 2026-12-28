@@ -536,10 +536,11 @@ async fn a_close_from_another_machine_cancels_a_restore_and_no_process_starts() 
     let daemon = host.start_registered();
     daemon.plan().await;
     std::fs::rename(&away, host.repo.path()).unwrap();
-    let queued = daemon.settle().await;
-    let planned = queued[0].restore.clone();
+    let queued = daemon.settle().await.remove(0);
+    let planned = queued.restore.clone();
 
-    daemon
+    let bound = std::time::Duration::from_secs(30);
+    let closed = daemon
         .service
         .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
             device: "phone",
@@ -549,29 +550,30 @@ async fn a_close_from_another_machine_cancels_a_restore_and_no_process_starts() 
             expected_epoch: ferryx_foundation::scoped_contracts::Epoch(daemon.service.epoch),
             remove_panes: false,
             check: Arc::new(|| Ok(())),
-        })
+        });
+    tokio::time::timeout(bound, closed)
         .await
+        .expect("the close of a queued restore returned")
         .unwrap();
-    let spawned = daemon
-        .service
-        .handle_restore_spawn(
-            planned.clone(),
-            "restore-after-close",
-            "ws",
-            ferryx_daemon::daemon::session_service::SpawnOptions {
-                worktree: None,
-                cwd: None,
-                cols: 80,
-                rows: 24,
-                shell: None,
-            },
-            None,
-        )
-        .await;
+    // The way the drain starts it: the restore takes over the claim the plan holds.
+    let spawned = daemon.service.spawn_queued_restore(
+        queued,
+        ferryx_daemon::daemon::session_service::SpawnOptions {
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+        },
+    );
+    let spawned = tokio::time::timeout(bound, spawned)
+        .await
+        .expect("the spawn of the cancelled restore returned");
 
-    assert!(spawned.is_err());
+    assert!(spawned.is_err(), "{spawned:?}");
     assert!(daemon.service.terminal_service.list_sessions().is_empty());
     assert_eq!(daemon.record(&planned.session_id).state, PaneState::Closed);
+    assert_eq!(daemon.service.spawn_claims.in_flight(), 0);
 }
 
 #[tokio::test]
