@@ -1,5 +1,5 @@
-//! Bringing planned panes back once clients are served, and the user's `RetryPaneRestore`. An
-//! interrupted shell reopens as a new shell whose history starts with a notice: nothing is typed
+//! Bringing planned panes back once clients are served, and the user's `RetryPaneRestore`. Agent
+//! panes are resumed by [`super::resume`]. An interrupted shell reopens as a new shell whose history starts with a notice: nothing is typed
 //! into it and no earlier command is run.
 
 use super::records::RestoreSpawn;
@@ -91,6 +91,7 @@ async fn shell_spawn(record: &PaneRecord) -> (SpawnOptions, RestoreSpawn) {
             reason: (!cwd_found && !record.cwd.is_empty()).then(|| REASON_CWD_MISSING.into()),
         },
         notice: Some(notice(record, cwd_found)),
+        account_id: None,
     };
     (options, restore)
 }
@@ -140,16 +141,16 @@ fn unrecorded_pane(store: &PaneContinuityStore, session_id: &str) -> Option<Pane
 }
 
 impl DaemonSessionService {
-    /// Restores the queued shells, a few at a time. Run it once clients are served.
+    /// Restores the queued panes, a few at a time. Run it once clients are served.
     pub async fn run_pane_restores(self: Arc<Self>) {
         let mut running = FuturesUnordered::new();
         loop {
             while running.len() < MAX_CONCURRENT_RESTORES {
-                let Some(queued) = self.recovery.take_next_shell() else {
+                let Some(queued) = self.recovery.take_next() else {
                     break;
                 };
                 let service = Arc::clone(&self);
-                running.push(async move { service.restore_queued_shell(queued).await }.boxed());
+                running.push(async move { service.restore_queued(queued).await }.boxed());
             }
             if running.next().await.is_none() {
                 return;
@@ -157,7 +158,7 @@ impl DaemonSessionService {
         }
     }
 
-    async fn restore_queued_shell(&self, mut queued: QueuedRestore) {
+    async fn restore_queued(&self, mut queued: QueuedRestore) {
         let Some(manager) = self.handover_manager.upgrade() else {
             return;
         };
@@ -198,11 +199,31 @@ impl DaemonSessionService {
                 return;
             }
         };
+        if record.kind == PaneKind::Agent {
+            // A failure is kept in the pane's record.
+            let _resumed = self.resume_pane(record, queued.claim).await;
+            return;
+        }
         let (options, restore) = shell_spawn(&record).await;
         queued.restore = restore;
         if let Err(error) = Box::pin(self.spawn_queued_restore(queued, options)).await {
             tracing::warn!(%error, %session_id, "Could not reopen an interrupted shell");
             self.fail_restore(session_id).await;
+        }
+    }
+
+    /// Makes the layouts name the current ids and wakes their readers.
+    pub(super) async fn republish_layouts(&self) {
+        let store = Arc::clone(&self.pane_continuity);
+        match ferryx_foundation::task::spawn_blocking(move || recovery::rewrite_layouts(&store))
+            .await
+        {
+            Ok(Ok(())) => self
+                .layout_generation
+                .send_modify(|value| *value = value.wrapping_add(1)),
+            // The records hold the mapping; the next start applies it.
+            Ok(Err(error)) => tracing::warn!(%error, "Could not rename a restored pane"),
+            Err(error) => tracing::warn!(%error, "Renaming a restored pane failed"),
         }
     }
 
@@ -239,8 +260,14 @@ impl DaemonSessionService {
         let unrecorded = match self.pane_records.get(&id) {
             Some(record) => match record.state {
                 PaneState::Running | PaneState::Restoring => return Ok(()),
-                // An agent pane is resumed, never replaced by a shell.
-                PaneState::NotRunning if record.kind == PaneKind::Shell => None,
+                // An agent whose process survived must not get a second one.
+                PaneState::NotRunning
+                    if record.kind == PaneKind::Shell
+                        || (recovery::resumable(&record)
+                            && !record.processes.iter().any(recovery::process_alive)) =>
+                {
+                    None
+                }
                 _ => return Err(PANE_NOT_RESTORABLE.into()),
             },
             None if self.recovery.orphan_continuity(&id).is_some() => Some(
@@ -287,16 +314,9 @@ impl DaemonSessionService {
             })?
             .ok_or_else(|| PANE_NOT_RESTORABLE.to_string())?;
         self.recovery.forget_orphan(&id);
-        let store = Arc::clone(&self.pane_continuity);
-        match ferryx_foundation::task::spawn_blocking(move || recovery::rewrite_layouts(&store))
-            .await
-        {
-            Ok(Ok(())) => self
-                .layout_generation
-                .send_modify(|value| *value = value.wrapping_add(1)),
-            // The records hold the mapping; the next start applies it.
-            Ok(Err(error)) => tracing::warn!(%error, "Could not rename a retried pane"),
-            Err(error) => tracing::warn!(%error, "Renaming a retried pane failed"),
+        self.republish_layouts().await;
+        if record.kind == PaneKind::Agent {
+            return Box::pin(self.resume_pane(record, None)).await;
         }
         let (options, restore) = shell_spawn(&record).await;
         match Box::pin(self.handle_restore_spawn(

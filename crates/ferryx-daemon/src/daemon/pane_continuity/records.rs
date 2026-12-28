@@ -51,6 +51,8 @@ pub struct RestoreSpawn {
     pub continuity: PaneContinuity,
     /// What the pane's history says before the new program writes anything.
     pub notice: Option<String>,
+    /// The agent account a resumed conversation runs under.
+    pub account_id: Option<String>,
 }
 
 /// What a successful local PTY spawn knows about its pane.
@@ -777,16 +779,9 @@ impl DaemonSessionService {
                 | PaneState::Hibernated
                 | PaneState::Restoring
                 | PaneState::NotRunning
-        ) && match record.kind {
-            PaneKind::Shell => true,
-            PaneKind::Agent => {
-                record.provider_session.is_some()
-                    && record
-                        .agent_type
-                        .as_deref()
-                        .is_some_and(crate::terminal::resume_cwd::machine_admits_agent)
-            }
-        };
+        ) && super::recovery::resumable(&record)
+            && record.continuity.reason.as_deref()
+                != Some(super::recovery::REASON_AGENT_NOT_RESUMABLE);
         Some(crate::daemon::protocol::PaneContinuity {
             state: record.continuity.state,
             owned: saved && restorable,

@@ -49,7 +49,8 @@ pub struct QueuedRestore {
     pub record: PaneRecord,
     /// `AgentResume` for an agent pane, `None` for a shell.
     pub startup: Option<TerminalStartup>,
-    pub(crate) claim: SpawnClaim,
+    /// `None` when an earlier pane of the plan holds the same conversation.
+    pub(crate) claim: Option<SpawnClaim>,
 }
 
 /// The queued restores of this start, and the layout leaves no record or session explains.
@@ -65,13 +66,6 @@ impl RecoveryPlan {
     /// The next pane to restore, in replaced-id order.
     pub fn take_next(&self) -> Option<QueuedRestore> {
         self.queue.lock().pop_front()
-    }
-
-    /// The next queued shell. Agent panes stay queued with their conversation claims.
-    pub(super) fn take_next_shell(&self) -> Option<QueuedRestore> {
-        let mut queue = self.queue.lock();
-        let next = queue.iter().position(|queued| queued.startup.is_none())?;
-        queue.remove(next)
     }
 
     pub(super) fn forget_orphan(&self, session_id: &str) {
@@ -126,18 +120,23 @@ enum Verdict {
     Restore { reuse_id: bool },
 }
 
-fn process_alive(process: &PaneProcess) -> bool {
+pub(super) fn process_alive(process: &PaneProcess) -> bool {
     ferryx_foundation::util::process_start_time(process.pid)
         .is_some_and(|started| process.start_time.is_none_or(|recorded| recorded == started))
 }
 
-fn resumable(record: &PaneRecord) -> bool {
+/// Whether the daemon can bring the pane back itself. An agent it cannot prove the working
+/// directory of is left to the client path.
+pub(super) fn resumable(record: &PaneRecord) -> bool {
     record.kind == PaneKind::Shell
-        || (record.provider_session.is_some()
+        || (record
+            .provider_session
+            .as_ref()
+            .is_some_and(|provider| provider.transcript_path.is_none())
             && record
                 .agent_type
                 .as_deref()
-                .is_some_and(crate::terminal::resume_cwd::machine_admits_agent))
+                .is_some_and(crate::terminal::resume_cwd::machine_spawn_admits_agent))
 }
 
 /// Leaves the pane without a process until the user retries it.
@@ -464,7 +463,7 @@ fn unrecorded_leaves(
 }
 
 /// Takes the claims of one planned restore.
-fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> Option<QueuedRestore> {
+fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> QueuedRestore {
     let startup = match (record.kind, &record.agent_type, &record.provider_session) {
         (PaneKind::Agent, Some(agent_type), Some(provider_session)) => {
             Some(TerminalStartup::AgentResume {
@@ -481,11 +480,10 @@ fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> Option<Queued
             startup,
         )
     };
-    // Two panes on one conversation: the first holds it, the second only its own id.
-    let claim = claims
-        .hold(keys(startup.as_ref()))
-        .or_else(|| claims.hold(keys(None)))?;
-    Some(QueuedRestore {
+    // Two panes on one conversation: the first holds it, the second claims when it is spawned,
+    // waits for the first and then shows its session.
+    let claim = claims.hold(keys(startup.as_ref()));
+    QueuedRestore {
         restore: RestoreSpawn {
             session_id: record.session_id.clone(),
             recovered_from: record
@@ -495,11 +493,12 @@ fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> Option<Queued
             attempts: record.attempts,
             continuity: record.continuity.clone(),
             notice: None,
+            account_id: None,
         },
         record,
         startup,
         claim,
-    })
+    }
 }
 
 impl DaemonSessionService {
@@ -636,7 +635,7 @@ impl DaemonSessionService {
             };
             let queue: VecDeque<QueuedRestore> = restores
                 .into_iter()
-                .filter_map(|record| queue_restore(&claims, record))
+                .map(|record| queue_restore(&claims, record))
                 .collect();
             Some((queue, orphans))
         })
@@ -672,7 +671,7 @@ impl DaemonSessionService {
         } = queued;
         crate::daemon::session_service::RESTORE_CLAIM
             .scope(
-                Mutex::new(Some(claim)),
+                Mutex::new(claim),
                 self.handle_restore_spawn(
                     restore,
                     &record.client_request_id,

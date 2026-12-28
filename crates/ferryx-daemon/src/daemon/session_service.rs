@@ -157,13 +157,33 @@ async fn launch_account_pane(
     workspace_id: &str,
     startup: Option<&TerminalStartup>,
 ) -> Result<PaneSpawnOptions, SpawnError> {
-    let Some(TerminalStartup::AgentLaunch {
-        command,
-        account_id: Some(account_id),
-        ..
-    }) = startup
-    else {
-        return Ok(PaneSpawnOptions::default());
+    // A restored conversation runs under the account its pane was launched with.
+    let restored = RESTORE_SPAWN
+        .try_with(|restore| restore.account_id.clone())
+        .ok()
+        .flatten();
+    let (account_id, program) = match (startup, restored) {
+        (
+            Some(TerminalStartup::AgentLaunch {
+                command,
+                account_id: Some(account_id),
+                ..
+            }),
+            _,
+        ) => (account_id.clone(), command.trim().to_string()),
+        (
+            Some(TerminalStartup::AgentResume {
+                agent_type,
+                provider_session,
+            }),
+            Some(account_id),
+        ) => {
+            let plan =
+                crate::terminal::shell::resolve_agent_resume_plan(agent_type, provider_session)
+                    .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?;
+            (account_id, plan.program)
+        }
+        _ => return Ok(PaneSpawnOptions::default()),
     };
     if crate::ssh::projects::is_remote(workspace_id) {
         return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
@@ -171,8 +191,7 @@ async fn launch_account_pane(
             "ACCOUNT_REMOTE_UNSUPPORTED: an account can be picked only for agents on this computer",
         )));
     }
-    let account_id = account_id.clone();
-    let program = vec![command.trim().to_string()];
+    let program = vec![program];
     let (account_id, home) = ferryx_foundation::blocking::run_blocking(move || {
         let store = crate::agent_accounts::AgentAccountStore::from_env()?;
         let profile = store.profile(&account_id)?;
@@ -5533,9 +5552,10 @@ impl DaemonSessionService {
             (machine.check)()?;
         }
         let resume_startup = startup.clone();
-        let machine_resume = machine.is_some();
+        // A restore is proven like a machine resume, in the spawn worker.
+        let proven_in_worker = machine.is_some() || RESTORE_SPAWN.try_with(|_| ()).is_ok();
         let resume_cwd = ferryx_foundation::blocking::run_blocking(move || {
-            if machine_resume {
+            if proven_in_worker {
                 return Ok(None);
             }
             crate::terminal::resume_cwd::resolve_agent_resume_cwd(resume_startup.as_ref()).map_err(
@@ -5814,7 +5834,7 @@ impl DaemonSessionService {
                         }
                     }
                 }
-                let resume_cwd = if machine.is_some() {
+                let resume_cwd = if machine.is_some() || restore.is_some() {
                     if let Some((agent_type, provider_session, continue_mode)) = match &spawn_startup {
                         Some(TerminalStartup::AgentResume {
                             agent_type,
@@ -5854,6 +5874,10 @@ impl DaemonSessionService {
                         {
                             return Err(if continue_mode.is_some() {
                                 SpawnError::ContinueUnsupported
+                            } else if restore.is_some() {
+                                SpawnError::Other(
+                                    crate::terminal::launch_startup::AGENT_NOT_INSTALLED.to_string(),
+                                )
                             } else {
                                 SpawnError::Other("AGENT_RESUME_UNSUPPORTED".to_string())
                             });
@@ -5868,6 +5892,10 @@ impl DaemonSessionService {
                                 agent_type,
                                 provider_session,
                                 &requested,
+                                pane_options
+                                    .resolved_account_home
+                                    .as_ref()
+                                    .map(|home| home.variable()),
                             )
                             .map_err(|code| SpawnError::Other(code.to_string()))?,
                         )

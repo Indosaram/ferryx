@@ -323,7 +323,7 @@ impl DaemonSessionService {
             // pane's own directory. copilot is the exception: its store writes no cwd
             // (`MACHINE_RESUME_NO_CWD_PROOF`), so there is nothing to compare; it is published on
             // the process-discovery proof alone and a remote spawn of it stays refused.
-            crate::terminal::resume_cwd::verify_machine_resume_cwd(agent, provider, &cwd)
+            crate::terminal::resume_cwd::verify_machine_resume_cwd(agent, provider, &cwd, None)
                 .map_err(|code| code.to_string())?;
         }
         let claim =
