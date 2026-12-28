@@ -116,7 +116,7 @@ pub fn identity(workspace: &str, identity: &WorktreeIdentity) -> Result<(), Stri
     Ok(())
 }
 pub fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>, String> {
-    if !manager.is_git_backed() {
+    if !manager.git_backing().map_err(domain)? {
         return Ok(vec![Worktree {
             workspace_id: workspace.into(),
             managed: false,
@@ -179,7 +179,17 @@ pub fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>,
         // A deleted or archived checkout stays in `git worktree list` until it is pruned; like
         // `WorktreeManager::list_worktrees`, it is never listed as a row.
         .filter(|row| !crate::worktree::naming::is_retired_checkout(manager.repo_root(), &row.path))
-        .map(|row| {
+        .map(|mut row| {
+            // Git calls every checkout it cannot see prunable. One whose folder exists but cannot
+            // be read is not gone.
+            if row.prunable.is_some()
+                && matches!(
+                    manager.canonical_allowed_path(&row.path),
+                    Err(WorktreeError::Io(_))
+                )
+            {
+                row.prunable = None;
+            }
             let info = row.orca_info();
             let identity = info
                 .filter(|i| i.ws_id == workspace && row.path != manager.repo_root())
@@ -945,7 +955,7 @@ pub async fn mutate_worktree(
                             OperationOutcome::NoContent
                         }
                     } else {
-                        if !manager.is_git_backed() {
+                        if !manager.git_backing().map_err(domain)? {
                             return Err("NOT_A_GIT_REPOSITORY".into());
                         }
                         if path.exists() {

@@ -296,7 +296,8 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                 // --- Terminals / PTY Sessions ---
                 "ferryx_terminal_list" => {
                     let summaries = daemon.list_session_summaries().await.map_err(ipc_to_mcp)?;
-                    let value = serde_json::to_value(summaries.unwrap_or_default())
+                    let sessions = summaries.map(|list| list.sessions).unwrap_or_default();
+                    let value = serde_json::to_value(sessions)
                         .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
                     Ok(McpToolCallResult::ok_json(&value))
                 }

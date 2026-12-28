@@ -317,7 +317,7 @@ pub fn collect_workspace(
     mut progress: impl FnMut(WorkspaceDiskProgress) -> Result<(), IpcError>,
 ) -> Result<Vec<WorktreeDiskRow>, IpcError> {
     check_cancelled(cancelled)?;
-    if !manager.is_git_backed() {
+    if !manager.git_backing().map_err(IpcError::from)? {
         return Ok(Vec::new());
     }
     let mut worktrees = Vec::new();

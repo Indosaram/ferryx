@@ -344,6 +344,29 @@ async fn layout_store_unregister_handler_forgets_the_document() {
     assert_eq!(service.layout("ws"), SharedLayout::empty("ws"));
 }
 
+/// The project stays when its removal cannot be saved, so its layout stays with it.
+#[tokio::test]
+async fn a_removal_the_catalog_refuses_keeps_the_layout() {
+    let server = service();
+    let service = &server.session_service;
+    let repo = tempfile::tempdir().unwrap();
+    server
+        .handle_register_workspace("ws", repo.path().to_str().unwrap())
+        .expect("registered");
+    let stored = service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
+        .unwrap();
+    // A non-empty directory where the catalog file goes makes its write fail.
+    let catalog = &service.workspace_service.catalog_path;
+    std::fs::remove_file(catalog).unwrap();
+    std::fs::create_dir_all(catalog.join("blocker")).unwrap();
+
+    assert!(service.handle_unregister_workspace("ws").await.is_err());
+    assert!(server.workspace_registry.contains("ws"));
+    assert_eq!(service.layout("ws"), stored);
+}
+
 #[tokio::test]
 async fn layout_store_isolates_worktree_buckets_of_one_workspace() {
     let service = service().session_service;

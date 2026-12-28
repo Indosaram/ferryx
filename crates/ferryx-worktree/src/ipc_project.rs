@@ -148,19 +148,21 @@ pub fn register_canonical_project(
     // for plain directories, so the uniqueness check below compares
     // canonical roots.
     let manager = WorktreeManager::try_new(repo_path).map_err(IpcError::from)?;
-    let git_root = if manager.is_git_backed() {
+    // A folder with a `.git` that Git could not read keeps its root: it is no plain folder.
+    let git_backed = manager.git_backing().unwrap_or(true);
+    let git_root = if git_backed {
         Some(manager.repo_root().to_path_buf())
     } else {
         None
     };
     let repo_root = manager.repo_root().to_path_buf();
 
-    let git_remote = if manager.is_git_backed() {
+    let git_remote = if git_backed {
         crate::git::git_remote_origin_url(&repo_root)
     } else {
         None
     };
-    let git_common_dir = if manager.is_git_backed() {
+    let git_common_dir = if git_backed {
         crate::git::git_common_dir(&repo_root)
     } else {
         None

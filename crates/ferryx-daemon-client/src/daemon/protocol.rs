@@ -1,5 +1,6 @@
 // allow: SIZE_OK — Daemon wire protocol framing, request/response models, and stream encoding
 use crate::remote::auth::{DeviceInfo, DevicePermission};
+use crate::remote::machine_protocol::Completeness;
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::{RemoteGatewayConfig, RemoteNetworkMode};
 use crate::session::PersistedWorkspaceSession;
@@ -48,6 +49,17 @@ pub use ferryx_foundation::agent_session::{
 
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.
 pub const VAULT_BROKER_CAPABILITY: &str = crate::vault::VAULT_BROKER_CAPABILITY;
+
+fn unstated_completeness() -> Completeness {
+    Completeness::Partial
+}
+
+/// The sessions a daemon could describe, and whether these are all it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummaries {
+    pub completeness: Completeness,
+    pub sessions: Vec<SessionSummaryEntry>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2496,6 +2508,10 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     ListSessionSummariesOk {
         epoch: u64,
+        /// `Partial` when a session the daemon still routes could not be described and is left
+        /// out. An older daemon leaves them out without saying so, so its silence is `Partial`.
+        #[serde(default = "unstated_completeness")]
+        completeness: Completeness,
         sessions: Vec<SessionSummaryEntry>,
     },
     #[serde(rename_all = "camelCase")]
@@ -3402,6 +3418,7 @@ mod tests {
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
             epoch: 9,
+            completeness: Completeness::Complete,
             sessions: sessions.clone(),
         })
         .unwrap();
@@ -3410,13 +3427,26 @@ mod tests {
         match serde_json::from_str::<DaemonResponse>(&response).unwrap() {
             DaemonResponse::ListSessionSummariesOk {
                 epoch,
+                completeness,
                 sessions: decoded,
             } => {
                 assert_eq!(epoch, 9);
+                assert_eq!(completeness, Completeness::Complete);
                 assert_eq!(decoded, sessions);
             }
             other => panic!("unexpected response: {other:?}"),
         }
+        // An older daemon does not say whether it left a session out.
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(
+                r#"{"type":"listSessionSummariesOk","epoch":9,"sessions":[]}"#
+            )
+            .unwrap(),
+            DaemonResponse::ListSessionSummariesOk {
+                completeness: Completeness::Partial,
+                ..
+            }
+        ));
     }
 
     #[test]

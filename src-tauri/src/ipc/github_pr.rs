@@ -29,7 +29,7 @@ pub async fn cmd_github_pr_view(
         let manager = registry
             .manager(&request.workspace_id)
             .map_err(IpcError::from)?;
-        if !manager.is_git_backed() {
+        if !manager.git_backing().map_err(IpcError::from)? {
             return Err(IpcError::new(
                 IpcErrorCode::NotAGitRepository,
                 "Reading a pull request needs a local Git-backed project.",

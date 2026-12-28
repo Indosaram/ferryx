@@ -5970,8 +5970,6 @@ impl DaemonSessionService {
     /// unknown workspace (e.g. after a daemon restart) succeeds as a no-op.
     pub async fn handle_unregister_workspace(&self, workspace_id: &str) -> Result<(), String> {
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
-        // A failed write is reported after the sessions are closed, so it strands none of them.
-        let forgotten = self.forget_layout(workspace_id).await;
         // SSH owns a separate inventory, but still needs the session cleanup
         // below. Never send remote identities through the local catalog gate.
         if !crate::ssh::projects::is_remote(workspace_id) {
@@ -5985,6 +5983,10 @@ impl DaemonSessionService {
             .await
             .map_err(|error| error.to_string())?;
         }
+        // Only once the catalog has dropped the project: a removal that fails or is cut off before
+        // that leaves the project with its layout, and a repeated one forgets a layout left behind.
+        // A failed write is reported after the sessions are closed, so it strands none of them.
+        let forgotten = self.forget_layout(workspace_id).await;
         self.close_workspace_sessions_locked(workspace_id).await?;
         forgotten
     }

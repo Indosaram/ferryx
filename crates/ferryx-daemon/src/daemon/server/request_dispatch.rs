@@ -1738,10 +1738,11 @@ impl DaemonServer {
                     use futures_util::stream::{self, StreamExt};
                     let mut listed = self.session_router.list_sessions().await;
                     self.session_service.hide_closing_sessions(&mut listed).await;
-                    let mut sessions: Vec<_> = stream::iter(listed)
+                    // A session that cannot be described is named, not dropped.
+                    let described: Vec<_> = stream::iter(listed)
                         .map(|session_id| async move {
                             if self.handover_manager.session_not_owned(&session_id) {
-                                return None;
+                                return Err(session_id);
                             }
                             let legacy_guard = if self.session_router.find_legacy_peer_for_session(&session_id).is_some() {
                                 Some(self.session_router.recovery_lock.lock().await)
@@ -1751,10 +1752,10 @@ impl DaemonServer {
                             } else {
                                 self.session_service.recover_retained_session(&session_id, &self.paired_hosts).await
                             };
-                            if recovery.is_err() { return None; }
+                            if recovery.is_err() { return Err(session_id); }
                             match self.describe_session_identity(&session_id).await {
                                 DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
-                                    Some(crate::daemon::protocol::SessionSummaryEntry {
+                                    Ok(crate::daemon::protocol::SessionSummaryEntry {
                                         session_id,
                                         cwd: session.cwd,
                                         running: session.running,
@@ -1764,13 +1765,20 @@ impl DaemonServer {
                                         continuity: session.continuity,
                                     })
                                 }
-                                _ => None,
+                                _ => Err(session_id),
                             }
                         })
                         .buffered(8)
-                        .filter_map(std::future::ready)
                         .collect()
                         .await;
+                    let mut sessions = Vec::with_capacity(described.len());
+                    let mut skipped = Vec::new();
+                    for answer in described {
+                        match answer {
+                            Ok(entry) => sessions.push(entry),
+                            Err(session_id) => skipped.push(session_id),
+                        }
+                    }
                     // Panes without a process are still panes of this daemon.
                     for session_id in self.session_service.processless_ids() {
                         if sessions.iter().any(|entry| entry.session_id == session_id) {
@@ -1791,7 +1799,13 @@ impl DaemonServer {
                             });
                         }
                     }
-                    DaemonResponse::ListSessionSummariesOk { epoch: self.epoch, sessions }
+                    skipped.retain(|id| !sessions.iter().any(|entry| &entry.session_id == id));
+                    let completeness = if skipped.is_empty() {
+                        crate::remote::machine_protocol::Completeness::Complete
+                    } else {
+                        crate::remote::machine_protocol::Completeness::Partial
+                    };
+                    DaemonResponse::ListSessionSummariesOk { epoch: self.epoch, completeness, sessions }
                 }
                 Ok(DaemonRequest::DescribeLiveSessions) => {
                     let service = Arc::clone(&self.terminal_service);

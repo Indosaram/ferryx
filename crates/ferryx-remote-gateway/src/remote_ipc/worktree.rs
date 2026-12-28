@@ -126,7 +126,7 @@ fn remote_checkout_path(
         return remote_worktree_path(registry, workspace_id, slug);
     }
     let manager = registry.manager(workspace_id).map_err(IpcError::from)?;
-    if !manager.is_git_backed() {
+    if !manager.git_backing().map_err(IpcError::from)? {
         return Err(IpcError::from(WorktreeError::NotAGitRepository {
             path: manager.repo_root().to_path_buf(),
         }));

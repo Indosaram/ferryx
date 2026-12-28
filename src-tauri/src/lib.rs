@@ -3066,6 +3066,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_terminal_suspend,
         cmd_terminal_resume,
         cmd_terminal_list,
+        cmd_terminal_inventory,
         cmd_terminal_grid_attach,
         cmd_terminal_grid_resize,
         cmd_terminal_grid_detach,

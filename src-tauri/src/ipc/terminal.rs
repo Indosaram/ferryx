@@ -63,7 +63,8 @@ pub use ferryx_terminal_runtime::ipc_terminal::{
     CleanupRecord, PendingCreateRecord, PendingCreateStatus, SpawnTerminalBatchEntry,
     SpawnTerminalBatchRequest, SpawnTerminalResponse, TerminalCellMetricsResponse,
     TerminalCwdResponse, TerminalLifecyclePayload, TerminalLifecycleState, TerminalReplayGap,
-    TerminalSessionSummary, TerminalSignalRequest, TERMINAL_LIFECYCLE_EVENT,
+    TerminalSessionInventory, TerminalSessionSummary, TerminalSignalRequest,
+    TERMINAL_LIFECYCLE_EVENT,
 };
 
 #[cfg(feature = "desktop")]
@@ -1679,6 +1680,18 @@ pub async fn cmd_terminal_resume(
 pub async fn cmd_terminal_list(
     daemon_client: State<'_, Arc<DaemonClient>>,
 ) -> Result<Vec<TerminalSessionSummary>, IpcError> {
+    Ok(list_terminal_sessions(daemon_client.inner())
+        .await?
+        .sessions)
+}
+
+/// `cmd_terminal_list` with the `completeness` paired lists carry: in a partial answer a missing
+/// session is unknown, not ended.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_terminal_inventory(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+) -> Result<TerminalSessionInventory, IpcError> {
     list_terminal_sessions(daemon_client.inner()).await
 }
 
@@ -1881,6 +1894,8 @@ mod tests {
                         (1, DaemonRequest::ListSessionSummaries) if batched => {
                             DaemonResponse::ListSessionSummariesOk {
                                 epoch: 41,
+                                completeness:
+                                    ferryx_daemon_client::remote::machine_protocol::Completeness::Complete,
                                 sessions: vec![
                                     SessionSummaryEntry {
                                         session_id: "owned".into(),

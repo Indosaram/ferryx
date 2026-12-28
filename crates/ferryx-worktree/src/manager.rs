@@ -213,17 +213,47 @@ impl GitBacking {
     }
 }
 
-/// The canonical Git top level containing `path`, or `None` outside a checkout.
-fn git_top_level(path: &Path) -> Option<PathBuf> {
-    let top_level = run_git(path, &["rev-parse", "--show-toplevel"]).ok()?;
-    fs::canonicalize(PathBuf::from(top_level.trim())).ok()
+/// The canonical Git top level containing `path`. An error does not say why: outside a checkout
+/// Git fails too.
+fn git_top_level(path: &Path) -> Result<PathBuf, WorktreeError> {
+    let top_level = run_git(path, &["rev-parse", "--show-toplevel"])?;
+    Ok(fs::canonicalize(PathBuf::from(top_level.trim()))?)
+}
+
+/// Whether `root` holds a `.git` entry that can be a repository. A directory without a `HEAD`
+/// is none, whatever Git answers; an entry that cannot be examined is an error.
+fn git_marker_present(root: &Path) -> std::io::Result<bool> {
+    let marker = root.join(".git");
+    match fs::metadata(&marker) {
+        Ok(meta) if !meta.is_dir() => return Ok(true),
+        Ok(_) => {}
+        Err(error) if is_absent(&error) => {
+            // A root that is gone altogether (an unmounted volume) says nothing about its `.git`.
+            fs::metadata(root)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+    match fs::symlink_metadata(marker.join("HEAD")) {
+        Ok(_) => Ok(true),
+        Err(error) if is_absent(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether an I/O error proves that nothing is at the path. Any other one leaves it unknown.
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// Probes whether `path` is itself the top level of a checkout.
 ///
-/// `Some(backed)` is a definitive answer and may be cached; `None` means the probe did not
+/// `Ok(backed)` is a definitive answer and may be cached; an error means the probe did not
 /// complete (git unavailable, transient failure, half-written checkout) and proves nothing.
-fn probe_git_backing(path: &Path) -> Option<bool> {
+fn probe_git_backing(path: &Path) -> Result<bool, WorktreeError> {
     git_top_level(path).map(|top_level| top_level == path)
 }
 
@@ -268,32 +298,34 @@ fn paths_refer_to_same_location(a: &Path, b: &Path) -> bool {
         }
     }
 
-    fn with_existing_ancestor(path: &Path) -> PathBuf {
-        if let Ok(canonical) = fs::canonicalize(path) {
-            return canonical;
-        }
-        let mut missing: Vec<std::ffi::OsString> = Vec::new();
-        let mut cursor = path;
-        loop {
-            let Some(name) = cursor.file_name() else {
-                return path.to_path_buf();
-            };
-            missing.push(name.to_os_string());
-            let Some(parent) = cursor.parent() else {
-                return path.to_path_buf();
-            };
-            if let Ok(canonical) = fs::canonicalize(parent) {
-                let mut rebuilt = canonical;
-                for segment in missing.iter().rev() {
-                    rebuilt.push(segment);
-                }
-                return rebuilt;
-            }
-            cursor = parent;
-        }
-    }
-
     identity(&with_existing_ancestor(a)) == identity(&with_existing_ancestor(b))
+}
+
+/// The canonical form of `path`, resolved through its nearest existing ancestor when the path
+/// itself cannot be resolved.
+fn with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        let Some(name) = cursor.file_name() else {
+            return path.to_path_buf();
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return path.to_path_buf();
+        };
+        if let Ok(canonical) = fs::canonicalize(parent) {
+            let mut rebuilt = canonical;
+            for segment in missing.iter().rev() {
+                rebuilt.push(segment);
+            }
+            return rebuilt;
+        }
+        cursor = parent;
+    }
 }
 
 impl WorktreeManager {
@@ -353,8 +385,8 @@ impl WorktreeManager {
         // Plain-folder mode: a non-Git directory is a valid (terminal-only)
         // workspace root; only worktree operations are unavailable.
         let (repo_root, git_backed) = match git_top_level(&canonical) {
-            Some(git_root) => (git_root, true),
-            None => (canonical, false),
+            Ok(git_root) => (git_root, true),
+            Err(_) => (canonical, false),
         };
         let marker_present = repo_root.join(".git").exists();
         Ok(Self {
@@ -455,33 +487,45 @@ impl WorktreeManager {
 
     /// Whether this workspace root is a Git repository (worktree operations
     /// require it). Plain-folder workspaces are terminal-only. Tracks the live
-    /// root: a later `git init` or a removed `.git` takes effect on the next call.
+    /// root: a later `git init` or a removed `.git` takes effect on the next call. Also false
+    /// when Git could not answer; use [`Self::git_backing`] where that must not pass for a
+    /// plain folder.
     pub fn is_git_backed(&self) -> bool {
-        let marker_present = self.repo_root.join(".git").exists();
+        self.git_backing().unwrap_or(false)
+    }
+
+    /// [`Self::is_git_backed`], with an error when the root has a `.git` but Git could not say
+    /// whether it is a checkout.
+    pub fn git_backing(&self) -> Result<bool, WorktreeError> {
+        let marker_present = git_marker_present(&self.repo_root)?;
         // One guard covers the read, the probe and the write: a second caller must never
         // observe the marker change before the `backed` answer that belongs with it.
         let mut observed = self.git_backing.observed.lock();
         if observed.marker_present == marker_present {
-            return observed.backed;
+            return Ok(observed.backed);
         }
         match probe_git_backing(&self.repo_root) {
-            Some(backed) => {
+            Ok(backed) => {
                 observed.backed = backed;
                 observed.marker_present = marker_present;
-                backed
+                Ok(backed)
             }
-            None => {
+            Err(error) => {
                 // Nothing was proven, so record nothing: leaving the marker unconfirmed makes
                 // the next call re-probe instead of caching `backed == false` forever.
                 observed.backed = false;
                 observed.marker_present = false;
-                false
+                if marker_present {
+                    Err(error)
+                } else {
+                    Ok(false)
+                }
             }
         }
     }
 
     fn require_git_backed(&self) -> Result<(), WorktreeError> {
-        if self.is_git_backed() {
+        if self.git_backing()? {
             Ok(())
         } else {
             Err(WorktreeError::NotAGitRepository {
@@ -552,10 +596,18 @@ impl WorktreeManager {
         }
     }
 
+    /// The canonical form of an existing path inside the root jail. `WorktreeNotFound` means
+    /// nothing is there; `Io` means the path could not be examined.
     pub fn canonical_allowed_path(&self, path: &Path) -> Result<PathBuf, WorktreeError> {
         self.validate_path_components(path)?;
-        let canonical = fs::canonicalize(path).map_err(|_| WorktreeError::WorktreeNotFound {
-            path: path.to_path_buf(),
+        let canonical = fs::canonicalize(path).map_err(|error| {
+            if is_absent(&error) {
+                WorktreeError::WorktreeNotFound {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                WorktreeError::Io(error)
+            }
         })?;
         self.ensure_canonical_inside_root(path, canonical)
     }
@@ -935,8 +987,10 @@ impl WorktreeManager {
         }
     }
 
+    /// The live worktrees inside the root jail; empty for a plain folder. A checkout that is gone
+    /// is left out, one that cannot be examined stays listed.
     pub fn list_worktrees(&self) -> Result<Vec<Worktree>, WorktreeError> {
-        if !self.is_git_backed() {
+        if !self.git_backing()? {
             return Ok(Vec::new());
         }
         let worktrees = git_worktree_list(&self.repo_root)?;
@@ -946,8 +1000,22 @@ impl WorktreeManager {
                 if naming::is_retired_checkout(&self.repo_root, &wt.path) {
                     return None;
                 }
-                let canonical = self.canonical_allowed_path(&wt.path).ok()?;
-                wt.path = canonical;
+                wt.path = match self.canonical_allowed_path(&wt.path) {
+                    Ok(canonical) => canonical,
+                    Err(WorktreeError::Io(error)) => {
+                        let path = self
+                            .ensure_canonical_inside_root(
+                                &wt.path,
+                                with_existing_ancestor(&wt.path),
+                            )
+                            .ok()?;
+                        tracing::warn!(path = %path.display(), %error, "Listed a worktree whose folder cannot be read");
+                        // Git calls every checkout it cannot see prunable.
+                        wt.prunable = None;
+                        path
+                    }
+                    Err(_) => return None,
+                };
                 Some(wt)
             })
             .collect())
@@ -958,7 +1026,7 @@ impl WorktreeManager {
     /// asks the user whether to import each as its own project. Only `git worktree list` is read;
     /// other tools' metadata files are never opened.
     pub fn list_external_worktrees(&self) -> Result<Vec<ExternalWorktree>, WorktreeError> {
-        if !self.is_git_backed() {
+        if !self.git_backing()? {
             return Ok(Vec::new());
         }
         let worktrees = git_worktree_list(&self.repo_root)?;
@@ -1012,7 +1080,7 @@ impl WorktreeManager {
         if canonical == canonical_repo_root {
             return Ok(canonical);
         }
-        if !self.is_git_backed() {
+        if !self.git_backing()? {
             return Err(WorktreeError::WorktreeNotFound {
                 path: target.to_path_buf(),
             });
@@ -1070,9 +1138,6 @@ impl WorktreeManager {
         let mut candidates = Vec::new();
         for dir in self.managed_dirs() {
             let target = self.managed_path_in(dir, ws_id, slug);
-            if !target.exists() {
-                continue;
-            }
             match self.canonical_allowed_path(&target) {
                 Ok(path) => candidates.push(path),
                 Err(WorktreeError::PathOutsideWorkspace { .. })
@@ -2188,6 +2253,64 @@ mod git_backing_and_delete_tests {
             manager.is_git_backed(),
             "a failed probe must not be cached as a permanent plain folder"
         );
+    }
+
+    #[test]
+    fn a_failed_git_call_is_an_error_and_not_an_empty_list() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+        let manager = WorktreeManager::try_new(root).expect("plain folder registers");
+        assert!(manager.list_worktrees().unwrap().is_empty());
+
+        // An empty `.git` directory is no repository, so the folder is still a plain one.
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(!manager.git_backing().unwrap());
+        assert!(manager.list_worktrees().unwrap().is_empty());
+        fs::remove_dir(root.join(".git")).unwrap();
+
+        // A `.git` entry Git cannot read: the probe does not complete.
+        fs::write(root.join(".git"), "not a gitdir\n").unwrap();
+        assert!(matches!(
+            manager.list_worktrees(),
+            Err(WorktreeError::GitError { .. })
+        ));
+        assert!(manager.list_external_worktrees().is_err());
+
+        fs::remove_file(root.join(".git")).unwrap();
+        git(root, &["init"]);
+        assert_eq!(manager.list_worktrees().unwrap().len(), 1);
+    }
+
+    /// A folder behind a symlink loop exists as far as anyone can tell but cannot be examined,
+    /// also by a test that runs as root.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_worktree_stays_listed_and_a_deleted_one_does_not() {
+        let (dir, manager) = repo_with_commit();
+        let path = dir.path().join(".ferryx-worktrees").join("ws").join("held");
+        let path = manager
+            .create_worktree(CreateWorktreeOptions::new("ws", "held", &path))
+            .unwrap()
+            .path;
+        let before = manager.list_worktrees().unwrap();
+        assert_eq!(before.len(), 2);
+
+        let parent = path.parent().unwrap();
+        let away = parent.with_file_name("ws-away");
+        fs::rename(parent, &away).unwrap();
+        std::os::unix::fs::symlink(parent, parent).unwrap();
+        assert!(matches!(
+            manager.canonical_allowed_path(&path),
+            Err(WorktreeError::Io(_))
+        ));
+        assert_eq!(manager.list_worktrees().unwrap(), before);
+        assert!(manager.find_worktree_by_slug("ws", "held").is_err());
+
+        fs::remove_file(parent).unwrap();
+        fs::rename(&away, parent).unwrap();
+        fs::remove_dir_all(&path).unwrap();
+        assert_eq!(manager.list_worktrees().unwrap().len(), 1);
+        assert!(manager.find_worktree_by_slug("ws", "held").unwrap().is_none());
     }
 
     #[test]

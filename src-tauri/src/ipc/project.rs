@@ -227,7 +227,7 @@ pub async fn cmd_project_refs(
         let manager = registry
             .manager(&request.workspace_id)
             .map_err(IpcError::from)?;
-        if !manager.is_git_backed() {
+        if !manager.git_backing().map_err(IpcError::from)? {
             return Ok(ProjectRefs::default());
         }
         project_refs(manager.repo_root())

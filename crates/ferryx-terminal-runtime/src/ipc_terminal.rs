@@ -15,7 +15,7 @@ use ferryx_daemon_client::daemon::protocol::{
     clip_stage_budget, DaemonSessionDetails, PaneAttachTuple, PaneContinuity, SplitOperationResult,
     TerminalStartup,
 };
-use ferryx_daemon_client::remote::machine_protocol;
+use ferryx_daemon_client::remote::machine_protocol::{self, Completeness};
 use ferryx_foundation::blocking::run_blocking;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -1822,12 +1822,21 @@ pub async fn get_terminal_cwd<L: DaemonLifecycle>(
     Ok(TerminalCwdResponse { cwd })
 }
 
+/// The daemon's sessions, and whether it could describe every one it holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSessionInventory {
+    pub completeness: Completeness,
+    pub sessions: Vec<TerminalSessionSummary>,
+}
+
 pub async fn list_terminal_sessions<L: DaemonLifecycle>(
     daemon_client: &DaemonClient<L>,
-) -> Result<Vec<TerminalSessionSummary>, IpcError> {
+) -> Result<TerminalSessionInventory, IpcError> {
     use futures_util::stream::{self, StreamExt};
-    if let Some(entries) = daemon_client.list_session_summaries().await? {
-        return Ok(entries
+    if let Some(summaries) = daemon_client.list_session_summaries().await? {
+        let sessions = summaries
+            .sessions
             .into_iter()
             .map(|entry| TerminalSessionSummary {
                 session_id: entry.session_id,
@@ -1838,11 +1847,16 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
                 target_epoch: entry.target_epoch,
                 continuity: entry.continuity,
             })
-            .collect());
+            .collect();
+        return Ok(TerminalSessionInventory {
+            completeness: summaries.completeness,
+            sessions,
+        });
     }
     const DESCRIBE_CONCURRENCY: usize = 8;
     let session_ids = daemon_client.list_sessions().await?;
-    let summaries: Vec<TerminalSessionSummary> = stream::iter(session_ids)
+    let listed = session_ids.len();
+    let sessions: Vec<TerminalSessionSummary> = stream::iter(session_ids)
         .map(|session_id| async move {
             let (details, daemon_epoch) = daemon_client
                 .describe_session_identity(&session_id)
@@ -1862,7 +1876,15 @@ pub async fn list_terminal_sessions<L: DaemonLifecycle>(
         .filter_map(std::future::ready)
         .collect()
         .await;
-    Ok(summaries)
+    let completeness = if sessions.len() == listed {
+        Completeness::Complete
+    } else {
+        Completeness::Partial
+    };
+    Ok(TerminalSessionInventory {
+        completeness,
+        sessions,
+    })
 }
 
 #[cfg(test)]

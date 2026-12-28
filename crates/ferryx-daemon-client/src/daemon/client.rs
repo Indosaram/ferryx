@@ -2,7 +2,7 @@
 use crate::daemon::protocol::restore_segmented_history;
 use crate::daemon::protocol::{
     DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonSessionDetails,
-    DaemonStreamMessage, DesktopPresenceUpdate, SessionSummaryEntry, TerminalStartup,
+    DaemonStreamMessage, DesktopPresenceUpdate, SessionSummaries, TerminalStartup,
     DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
 };
 use crate::daemon::protocol::{
@@ -7022,7 +7022,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
     pub async fn list_session_summaries(
         &self,
-    ) -> Result<Option<Vec<SessionSummaryEntry>>, IpcError> {
+    ) -> Result<Option<SessionSummaries>, IpcError> {
         let mut slot = self.connection.lock().await;
         let cached = slot.take();
         let from_cache = cached.is_some();
@@ -7052,9 +7052,16 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         };
         *slot = Some(conn);
         match response {
-            DaemonResponse::ListSessionSummariesOk { epoch, sessions } => {
+            DaemonResponse::ListSessionSummariesOk {
+                epoch,
+                completeness,
+                sessions,
+            } => {
                 *self.epoch.write() = Some(epoch);
-                Ok(Some(sessions))
+                Ok(Some(SessionSummaries {
+                    completeness,
+                    sessions,
+                }))
             }
             DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
             _ => Err(IpcError::internal(
