@@ -1021,11 +1021,17 @@ async fn scenario_i_old_requests_and_a_host_without_the_capability() {
     row.as_object_mut().unwrap().remove("continuity");
     serde_json::from_value::<ferryx_daemon_client::remote::machine_protocol::Session>(row)
         .expect("a row from an older host");
-    // An older client's close has no `removePanes`: the session ends, and the layout is left
-    // for that client to publish.
+    // An older desktop closes a paired pane with two requests, neither with `removePanes`: the
+    // owner is asked to end its session, then the local proxy is closed. The layout is left for
+    // that client to publish.
     let closed = device_pane(&pair).await;
     publish_from_owner(&pair, json!([tab("old", "terminal", leaf(&closed))])).await;
     let proxy = attach(&pair, &closed.session).await;
+    let row = session_row_until(&pair, &closed.session, |_| true).await;
+    pair.operation(json!({"kind": "closeSession", "sessionId": closed.session, "request": {
+        "requestId": uuid::Uuid::new_v4(), "daemonEpoch": row["target"]["daemonEpoch"]}}))
+        .await
+        .expect("an older client's close on the owner");
     let response = pair
         .viewer
         .request(json!({"type": "close", "sessionId": proxy}))
