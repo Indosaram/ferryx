@@ -437,7 +437,10 @@ pub(super) fn living_agent(
                 continue;
             };
             let start_time = ferryx_foundation::util::process_start_time(pid);
-            return Ok(Some((PaneProcess { pid, start_time }, listing.command(pid))));
+            return Ok(Some((
+                PaneProcess { pid, start_time },
+                listing.command(pid),
+            )));
         }
         let command = listing.command(process.pid);
         // Entries after the pane's child were recorded as its agent. On Windows this is reached
