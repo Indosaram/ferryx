@@ -5,8 +5,8 @@ pub use ferryx_paired_host::{
 };
 pub use ferryx_paired_host_runtime::{
     account_reconcile, attach, client, direct_autotrust, direct_client, direct_trust, file_read,
-    file_tree, file_write, fleet_watcher, home_route, host_ref, inventory, platform_view,
-    projects, reachability, secure_http, service, socket_forward, ssh_config, ssh_forward, upload,
+    file_tree, file_write, fleet_watcher, home_route, host_ref, inventory, platform_view, projects,
+    reachability, secure_http, service, socket_forward, ssh_config, ssh_forward, upload,
 };
 
 #[cfg(test)]

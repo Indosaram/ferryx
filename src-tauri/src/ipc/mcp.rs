@@ -636,15 +636,14 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                 format!("browser tab `{browser_id}` not found"),
                             )
                         })?;
-                    let (leased, reclaimed) =
-                        crate::browser::agent::service::with_state(|state| {
-                            (
-                                state
-                                    .lease_holder(&browser_id, std::time::Instant::now())
-                                    .is_some(),
-                                state.is_reclaimed(&browser_id),
-                            )
-                        });
+                    let (leased, reclaimed) = crate::browser::agent::service::with_state(|state| {
+                        (
+                            state
+                                .lease_holder(&browser_id, std::time::Instant::now())
+                                .is_some(),
+                            state.is_reclaimed(&browser_id),
+                        )
+                    });
                     let status = if reclaimed { "pending" } else { "idle" };
                     Ok(McpToolCallResult::ok_json(&json!({
                         "browserId": session.browser_id,
