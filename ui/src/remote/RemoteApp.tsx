@@ -2718,8 +2718,12 @@ export const RemoteHostConnection: React.FC<{
      before the derived model below, so it is mirrored into a ref every render. */
   const inventoryRef = useRef<RemoteSessionInventory | null>(null);
   /** A direct connection's session rows, kept apart from the account inventories. */
-  const [directInventory, setDirectInventory] = useState<{ url: string; inventory: RemoteSessionInventory } | null>(null);
+  const [directInventory, setDirectInventory] = useState<{ connection: string; inventory: RemoteSessionInventory } | null>(null);
   const directInventoryRef = useRef(directInventory);
+  const directConnectionRef = useRef<string | null>(null);
+  const directReadRef = useRef(0);
+  const directAppliedRef = useRef(0);
+  const directHeldRef = useRef<{ connection: string; sid: string } | null>(null);
   const scheduleInventoryRefreshRef = useRef<() => void>(() => {});
   // Re-arms the read-only desktop-context sync when a same-machine inventory refresh
   // (session started/exited boundary) lands: same-context tab changes are re-read
@@ -3250,9 +3254,56 @@ export const RemoteHostConnection: React.FC<{
     setOptimisticSessionId((optimistic) => (optimistic === heldSid ? replacement.sessionId : optimistic));
   }, []);
 
+  directConnectionRef.current = activeTunnelConnection ? null : `${transportBaseUrl}\n${token}`;
   // Learned after the first load; becoming true loads again, with the session rows.
   const directRestoresPanes = !activeTunnelConnection &&
     chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true;
+
+  /** Reads a direct connection's session rows; a failed read keeps the ones already held. */
+  const followDirectSessions = useCallback(async (headers: { Authorization: string }) => {
+    const connection = directConnectionRef.current;
+    if (connection === null) return;
+    const read = ++directReadRef.current;
+    // Taken before the state read applies a new selection. It stays until a listing answers, so
+    // a failed read does not forget which pane's draft still has to move.
+    if (directHeldRef.current?.connection !== connection) {
+      const sid = localSessionRef.current?.terminal.sessionId ??
+        modelRef.current.context.activeTerminal?.sessionId ?? null;
+      directHeldRef.current = sid ? { connection, sid } : null;
+    }
+    const held = directHeldRef.current;
+    // Older than what is shown, or asked over a connection that is gone.
+    const stale = () => directConnectionRef.current !== connection || read < directAppliedRef.current;
+    try {
+      const listing = await remoteFetch(transportBaseUrl, "/api/v1/sessions", { headers });
+      /* Only a machine grant is served session rows with continuity; a mirror grant gets the
+         plain legacy list, which the parser refuses, and keeps following the desktop. */
+      if (!listing.ok || stale()) return;
+      const listed = (await listing.json()) as { sessions?: { target?: { machineId?: string } }[] } | null;
+      const parsed = parseSessionsPayload(listed?.sessions?.[0]?.target?.machineId ?? DIRECT_SIDEBAR_MACHINE, listed);
+      if (!parsed.ok || stale()) return;
+      directAppliedRef.current = read;
+      const previous = directInventoryRef.current;
+      const inventory = mergeSessionInventory(
+        previous?.connection === connection ? previous.inventory : null, parsed.inventory);
+      directInventoryRef.current = { connection, inventory };
+      setDirectInventory(directInventoryRef.current);
+      if (!held) return;
+      const replacement = await findHeldReplacement(held.sid, inventory,
+        (path) => remoteFetch(transportBaseUrl, path, { headers }));
+      if (stale()) return;
+      if (directHeldRef.current === held) directHeldRef.current = null;
+      if (!replacement) return;
+      moveToReplacement(held.sid, replacement);
+      const local = localSessionRef.current;
+      if (local?.terminal.sessionId === held.sid) {
+        localSessionRef.current = { ...local, terminal: { ...local.terminal, sessionId: replacement.sessionId } };
+        scheduleInventoryRefreshRef.current();
+      }
+    } catch (error) {
+      console.warn("The session list of this computer could not be read:", error);
+    }
+  }, [findHeldReplacement, moveToReplacement, transportBaseUrl]);
 
   const loadWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     if (!token) return null;
@@ -3464,10 +3515,9 @@ export const RemoteHostConnection: React.FC<{
         };
       }
       const headers = { Authorization: `Bearer ${token}` };
-      const [response, listing] = await Promise.all([
-        remoteFetch(transportBaseUrl, "/api/v1/workspace/state", { headers }),
-        directRestoresPanes ? remoteFetch(transportBaseUrl, "/api/v1/sessions", { headers }) : null,
-      ]);
+      // Started beside the state read and never awaited: the desktop is followed with or without it.
+      if (directRestoresPanes) void followDirectSessions(headers);
+      const response = await remoteFetch(transportBaseUrl, "/api/v1/workspace/state", { headers });
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
           setSignedOutNotice("This phone was signed out of your computer. Sign in to continue.");
@@ -3476,33 +3526,11 @@ export const RemoteHostConnection: React.FC<{
         }
         return null;
       }
-      const state = normalizeRemoteWorkspaceState(await response.json());
-      /* Only a machine grant is served session rows with continuity; a mirror grant gets the
-         plain legacy list, which the parser refuses, and keeps following the desktop. */
-      const listed = listing?.ok ? (await listing.json()) as { sessions?: { target?: { machineId?: string } }[] } | null : null;
-      const parsed = parseSessionsPayload(listed?.sessions?.[0]?.target?.machineId ?? DIRECT_SIDEBAR_MACHINE, listed);
-      if (parsed.ok) {
-        const previous = directInventoryRef.current;
-        const inventory = mergeSessionInventory(
-          previous?.url === transportBaseUrl ? previous.inventory : null, parsed.inventory);
-        directInventoryRef.current = { url: transportBaseUrl, inventory };
-        setDirectInventory(directInventoryRef.current);
-        const local = localSessionRef.current;
-        const heldSid = local?.terminal.sessionId ?? modelRef.current.context.activeTerminal?.sessionId ?? null;
-        const replacement = await findHeldReplacement(heldSid, inventory,
-          (path) => remoteFetch(transportBaseUrl, path, { headers }));
-        if (heldSid && replacement) {
-          moveToReplacement(heldSid, replacement);
-          if (local?.terminal.sessionId === heldSid && localSessionRef.current === local) {
-            localSessionRef.current = { ...local, terminal: { ...local.terminal, sessionId: replacement.sessionId } };
-          }
-        }
-      }
-      return state;
+      return normalizeRemoteWorkspaceState(await response.json());
     } catch {
       return null;
     }
-  }, [activeTunnelConnection, directRestoresPanes, disconnect, findHeldReplacement, moveToReplacement, relayUrl, revokeHostDrafts, token, transportBaseUrl]);
+  }, [activeTunnelConnection, directRestoresPanes, disconnect, findHeldReplacement, followDirectSessions, moveToReplacement, relayUrl, revokeHostDrafts, token, transportBaseUrl]);
 
   const refreshWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     const refreshVersion = workspaceRefreshVersionRef.current;
@@ -5533,7 +5561,7 @@ export const RemoteHostConnection: React.FC<{
     : null;
   const selectedInventory = activeTunnelConnection
     ? activeMachineInventory
-    : directInventory?.url === transportBaseUrl ? directInventory.inventory : null;
+    : directInventory?.connection === directConnectionRef.current ? directInventory.inventory : null;
   const selectedSessionEntry = effectiveSessionId === null
     ? undefined
     : selectedInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId);
