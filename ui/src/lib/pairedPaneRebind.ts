@@ -232,7 +232,9 @@ export function settleLostPairedPane(
   const { workspaceId, remoteWorkspaceId } = project;
   const { sessionId, backendSessionId } = pane;
   const lose = (): "lost" => {
-    context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId });
+    const ownerRestores = hostId !== undefined && paneContinuitySupport(hostId) === true;
+    context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId,
+      ...(ownerRestores ? { ownerRestores } : {}) });
     return "lost";
   };
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;

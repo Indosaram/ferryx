@@ -16,6 +16,9 @@ export function isPaneRestoring(session: Pick<TerminalSession, "continuity">): b
   return session.continuity?.state === "restoring";
 }
 
+/** The owner no longer lists a pane it would have restored: it was closed or exited there. */
+export const OWNER_ENDED_REASON = "endedByOwner";
+
 /** The owner keeps the pane but could not bring its process back. */
 export function isPaneEnded(continuity: PaneContinuity | null | undefined): boolean {
   return continuity?.state === "failed" || continuity?.state === "interrupted";
@@ -39,6 +42,7 @@ export function paneContinuityNotice(
   if (!continuity) return null;
   if (continuity.state === "restoring") return "Restoring this terminal...";
   if (session.lifecycle !== "exited") return null;
+  if (continuity.reason === OWNER_ENDED_REASON) return "This terminal ended on the computer that ran it.";
   const reason = continuity.reason ? ` (${continuity.reason})` : "";
   if (continuity.state === "failed") return `This terminal could not be restored${reason}.`;
   if (continuity.state === "interrupted") return `This terminal was interrupted${reason}.`;

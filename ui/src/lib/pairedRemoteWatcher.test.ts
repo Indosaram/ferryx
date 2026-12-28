@@ -594,7 +594,8 @@ describe("paired panes whose owner restores them", () => {
     const result = await reportGone(pairedSession(), [], "REMOTE_SESSION_GONE");
 
     expect(result.owner.sessions).toHaveBeenCalledTimes(2);
-    expect(result.session.backendUnavailableReason).toBe("remote_session_gone");
+    expect(result.session).toMatchObject({ lifecycle: "exited", backendUnavailableReason: null,
+      continuity: { state: "none", owned: true, reason: "endedByOwner" } });
   });
 
   it("loses the pane at once on a host without the capability", async () => {

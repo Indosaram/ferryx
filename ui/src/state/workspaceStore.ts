@@ -29,6 +29,7 @@ import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
+import { isOwnerManagedPane, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
@@ -1176,7 +1177,7 @@ export type WorkspaceAction =
   /** SSH auto recovery stopped dialing this backend after `SSH_AUTO_RETRY_LIMIT` attempts, or resumed. */
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
   /** The owning daemon confirmed this exact remote backend gone (paired affirmative exit/expiry). */
-  | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string }
+  | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string; ownerRestores?: boolean }
   | {
       /** What the owner reported about a pane that is not lost, or why it has no process. */
       type: "PANE_CONTINUITY";
@@ -5794,7 +5795,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       if (!session || session.backendSessionId !== action.backendSessionId ||
           (!isPairedWorkspaceId(session.workspaceId) && !isRemoteWorkspaceId(session.workspaceId))) return state;
       return settleActivityForDeadSessions({ ...state, sessions: {
-        ...state.sessions, [session.id]: remoteSessionGone(session, session.remoteFailure ?? null),
+        ...state.sessions,
+        [session.id]: remoteSessionGone(session, session.remoteFailure ?? null, action.ownerRestores === true),
       } }, [session.id]);
     }
     case "REMOTE_SESSION_EXITED": {
@@ -6672,9 +6674,16 @@ function settleActivityForDeadSessions(state: WorkspaceState, sessionIds: Iterab
   return nextState;
 }
 
-/** The local standby shape for a remote pane whose backend is confirmed gone. */
-function remoteSessionGone(session: TerminalSession, failure: TerminalSession["remoteFailure"]): TerminalSession {
-  return {
+/**
+ * The local standby shape for a remote pane whose backend is confirmed gone. An owner that restores
+ * its panes and no longer has this one saw it end: the pane stays owned, so no client resumes it.
+ */
+function remoteSessionGone(
+  session: TerminalSession,
+  failure: TerminalSession["remoteFailure"],
+  ownerRestores = isOwnerManagedPane(session),
+): TerminalSession {
+  const gone: TerminalSession = {
     ...session,
     backendSessionId: createStandbyBackendSessionId(session.id),
     processState: "standby",
@@ -6692,6 +6701,15 @@ function remoteSessionGone(session: TerminalSession, failure: TerminalSession["r
     // A lost pane is no longer the owner's to restore.
     continuity: null,
     backendUnavailableReason: REMOTE_SESSION_GONE_REASON,
+  };
+  if (!ownerRestores) return gone;
+  // The id stays: a standby id reads as a resumable loss once the workspace is saved and reloaded.
+  return {
+    ...gone,
+    backendSessionId: session.backendSessionId,
+    remoteConnectionState: "disconnected",
+    continuity: { state: "none", owned: true, reason: OWNER_ENDED_REASON },
+    backendUnavailableReason: null,
   };
 }
 

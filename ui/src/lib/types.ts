@@ -1220,6 +1220,8 @@ export interface PersistedTerminalSession {
   providerSession?: AgentProviderSession | null;
   /** The owner's session id behind a paired proxy. */
   ownerSessionId?: string | null;
+  /** Saved only for a pane its owner saw end. */
+  continuity?: PaneContinuity | null;
 }
 
 export interface PersistedWorkspace {

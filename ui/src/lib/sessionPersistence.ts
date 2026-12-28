@@ -1,3 +1,4 @@
+import { OWNER_ENDED_REASON } from "./paneContinuity";
 import { hasValidProjectTarget } from "./projectIdentity";
 import { localSplitIntent } from "./localSplitLifecycle";
 import { createLayoutState, normalizeLayout, pruneTabWithoutSessions } from "../state/layout";
@@ -472,6 +473,7 @@ export function serializeWorkspaceState(
       agentSessionId: sess.agentSessionId ?? null,
       providerSession: sess.providerSession ?? null,
       ...(sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
+      ...(sess.continuity?.reason === OWNER_ENDED_REASON ? { continuity: sess.continuity } : {}),
       recentScrollback: getSessionRecentScrollback(id),
       createdAt,
       incarnation: sess.incarnation ?? null,
@@ -940,7 +942,7 @@ export function deserializeWorkspaceState(
       ...(isPairedSession && sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
       ...(!isSshSession && !isPairedSession && persistedBackendSessionId && liveSessionMap.get(persistedBackendSessionId)?.continuity
         ? { continuity: liveSessionMap.get(persistedBackendSessionId)!.continuity }
-        : {}),
+        : sess.continuity ? { continuity: sess.continuity } : {}),
       reconnectLifecycle: isBlockedConflict ? "failed" : "idle",
       reconnectError: isBlockedConflict
         ? {
