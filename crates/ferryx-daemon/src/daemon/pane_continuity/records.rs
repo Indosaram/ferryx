@@ -604,6 +604,55 @@ impl DaemonSessionService {
             .await
     }
 
+    /// The `continuity` of a session row. `None` for a pane without a record here (paired
+    /// proxies, SSH links), which leaves it on the client's own recovery path.
+    pub(crate) fn pane_continuity_of(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::PaneContinuity> {
+        let record = self.pane_records.get(session_id)?;
+        let not_saved = self
+            .session_metadata
+            .try_read()
+            .is_some_and(|table| {
+                table
+                    .get(session_id)
+                    .is_some_and(|meta| meta.continuity_not_saved)
+            });
+        let saved = !not_saved
+            && self
+                .pane_continuity
+                .records()
+                .records
+                .contains_key(session_id);
+        let restorable = matches!(
+            record.state,
+            PaneState::Running
+                | PaneState::Hibernated
+                | PaneState::Restoring
+                | PaneState::NotRunning
+        ) && match record.kind {
+            PaneKind::Shell => true,
+            PaneKind::Agent => {
+                record.provider_session.is_some()
+                    && record
+                        .agent_type
+                        .as_deref()
+                        .is_some_and(crate::terminal::resume_cwd::machine_admits_agent)
+            }
+        };
+        Some(crate::daemon::protocol::PaneContinuity {
+            state: record.continuity.state,
+            owned: saved && restorable,
+            recovered_from: record.recovered_from,
+            reason: if saved {
+                record.continuity.reason
+            } else {
+                Some("notSaved".into())
+            },
+        })
+    }
+
     /// Records what changed in the live panes since the last pass.
     pub async fn sync_pane_records(&self) {
         let mut observations = Vec::new();
@@ -673,14 +722,65 @@ impl DaemonSessionService {
         });
     }
 
-    /// Records every PTY adopted in a handover, then watches for its exit. Each receiver is the
+    /// Keeps the pane's record, or files a new one under the registered workspace that holds its
+    /// working directory.
+    async fn record_keeper_pane(&self, session_id: &str) {
+        let Some(pty) = self.terminal_service.get_session(session_id) else {
+            return;
+        };
+        let (pid, size) = (pty.pid(), pty.get_size());
+        let existing = self.pane_records.get(session_id);
+        let workspaces = self.workspace_service.clone();
+        let id = session_id.to_string();
+        let built = ferryx_foundation::task::spawn_blocking(move || {
+            if let Some(mut record) = existing {
+                record.processes = pid.map(process_of).into_iter().collect();
+                return Some(record);
+            }
+            let cwd = pid.and_then(ferryx_foundation::util::process_cwd)?;
+            let workspace_id = workspaces
+                .catalog()
+                .ok()?
+                .workspaces
+                .iter()
+                .filter(|(_, row)| cwd.starts_with(&row.repo_root))
+                .max_by_key(|(_, row)| std::path::Path::new(&row.repo_root).as_os_str().len())
+                .map(|(workspace_id, _)| workspace_id.clone())?;
+            Some(
+                SpawnedPane {
+                    session_id: &id,
+                    workspace_id: &workspace_id,
+                    worktree: None,
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    size,
+                    client_request_id: &id,
+                    account_id: None,
+                    startup: None,
+                    pid,
+                    restore: None,
+                }
+                .into_record(),
+            )
+        })
+        .await;
+        match built {
+            Ok(Some(record)) => self.pane_records.adopt(vec![record]).await,
+            Ok(None) => {
+                tracing::warn!(%session_id, "Adopted session is in no registered workspace")
+            }
+            Err(error) => tracing::warn!(%error, "Recording an adopted pane failed"),
+        }
+    }
+
+    /// Records every PTY adopted in a handover or from a retired keeper, then watches for its exit. Each receiver is the
     /// one `pump_adopted_output` returned, which closes when the pane's output ends.
     pub async fn record_adopted_panes(&self, adopted: Vec<(String, watch::Receiver<()>)>) {
         let mut panes = Vec::new();
         for (session_id, _) in &adopted {
             let meta = self.session_metadata.read().get(session_id).cloned();
             let Some(meta) = meta else {
-                tracing::warn!(%session_id, "Adopted session has no metadata to record");
+                // A keeper pane: no earlier spawn of this daemon described it.
+                self.record_keeper_pane(session_id).await;
                 continue;
             };
             if crate::ssh::projects::is_remote(&meta.workspace_id) {

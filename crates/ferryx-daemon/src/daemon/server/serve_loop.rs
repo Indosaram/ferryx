@@ -51,13 +51,6 @@ impl DaemonServer {
         let stamper = self.session_service.remote_sessions_stamper();
         let (store, epoch) = (Arc::clone(&stamper.store), stamper.epoch);
         let remote_sessions = stamper.remote_sessions.clone();
-        if handover {
-            // The predecessor may have written after this daemon loaded the store.
-            if let Err(error) = store.reload().await {
-                tracing::warn!(%error, "Could not reload the pane continuity store");
-                return None;
-            }
-        }
         let opened = ferryx_foundation::task::spawn_blocking(move || {
             let start = GenerationStart {
                 epoch,
@@ -199,9 +192,6 @@ impl DaemonServer {
         // does not carry them.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut described = Vec::new();
-        // Each adopted pane's output-ended signal, watched once the pane records are reloaded.
-        #[cfg(unix)]
-        let mut adopted_exits = Vec::new();
         // A committed handover's session accounting, finished and written once the keeper pass
         // below has run, so keeper ownership is checked against what this successor reattached.
         #[cfg(unix)]
@@ -645,10 +635,8 @@ impl DaemonServer {
                         // Dropping it here marks the session's output channel closed, and the lifecycle
                         // watcher would then close the session -- terminating the very child this
                         // handover exists to preserve.
-                        let ended = self
-                            .terminal_service
-                            .pump_adopted_output(session_id.clone(), output_rx);
-                        adopted_exits.push((session_id, ended));
+                        self.terminal_service
+                            .pump_adopted_output(session_id, output_rx);
                     }
 
                     #[cfg(feature = "local-split-qa")]
@@ -1482,7 +1470,7 @@ impl DaemonServer {
             .await;
         #[cfg(unix)]
         self.session_service
-            .record_adopted_panes(adopted_exits)
+            .record_adopted_panes(self.terminal_service.take_adopted_ends())
             .await;
 
         if handover_from.is_none() {

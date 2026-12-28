@@ -13,6 +13,7 @@
 //! cannot be read, does not decode or names another schema version is set aside as
 //! `<name>.corrupt-<ms>` and read as empty.
 
+use crate::daemon::protocol::PaneContinuityState;
 use crate::remote::machine_protocol::SharedLayout;
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
@@ -126,21 +127,10 @@ pub enum PaneState {
     NotRunning,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ContinuityState {
-    #[default]
-    None,
-    Restoring,
-    Restored,
-    Interrupted,
-    Failed,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaneContinuity {
-    pub state: ContinuityState,
+    pub state: PaneContinuityState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

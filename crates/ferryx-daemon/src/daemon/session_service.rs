@@ -2968,6 +2968,7 @@ impl DaemonSessionService {
             return Err("SESSION_OWNERSHIP_CHANGED".into());
         }
         let mut session = session.clone();
+        session.continuity = self.pane_continuity_of(&target.session_id);
         match self
             .machine_process(&target.session_id)
             .ok_or("SESSION_EXPIRED")?
@@ -3278,7 +3279,7 @@ impl DaemonSessionService {
                     thread_title: None,
                     foreground: None,
                     launch_provider_session: None,
-                    continuity: None,
+                    continuity: self.pane_continuity_of(session_id),
                 });
             }
         };
@@ -3304,7 +3305,7 @@ impl DaemonSessionService {
             thread_title: None,
             foreground: None,
             launch_provider_session: None,
-            continuity: None,
+            continuity: self.pane_continuity_of(session_id),
         })
     }
 
@@ -3768,6 +3769,7 @@ impl DaemonSessionService {
             .unwrap_or_default();
         record.session.start_sequence = crate::scoped_contracts::Epoch(start.unwrap_or(0));
         record.session.end_sequence = crate::scoped_contracts::Epoch(end.unwrap_or(0));
+        record.session.continuity = self.pane_continuity_of(id);
         Ok(SessionDetail::Running {
             session: record.session,
         })
@@ -7176,7 +7178,7 @@ impl DaemonSessionService {
                 generation: None,
                 stream_attachments: None,
                 target_epoch: None,
-                continuity: None,
+                continuity: self.pane_continuity_of(session_id),
             },
         }
     }
@@ -7256,7 +7258,7 @@ fn keeper_describe_ok(
             generation: Some(status.epoch.to_string()),
             stream_attachments: None,
             target_epoch: None,
-            continuity: None,
+            continuity: service.pane_continuity_of(session_id),
         },
     }
 }

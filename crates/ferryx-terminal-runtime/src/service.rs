@@ -398,6 +398,9 @@ pub struct TerminalService {
     keeper: Arc<parking_lot::RwLock<Option<Arc<dyn KeeperBridge>>>>,
     /// Optional daemon-installed route cleaner invoked when a keeper pane ends.
     legacy_route_cleaner: Arc<parking_lot::RwLock<Option<Arc<dyn LegacyRouteCleaner>>>>,
+    /// Output-ended signals of adopted sessions that nobody watches yet.
+    #[cfg(unix)]
+    adopted_ends: Arc<Mutex<Vec<(String, watch::Receiver<()>)>>>,
 }
 
 /// How long `cancel_paste` waits for the chunk in flight to stop at its next await point.
@@ -585,6 +588,8 @@ impl TerminalService {
             #[cfg(unix)]
             keeper: Arc::new(parking_lot::RwLock::new(None)),
             legacy_route_cleaner: Arc::new(parking_lot::RwLock::new(None)),
+            #[cfg(unix)]
+            adopted_ends: Arc::default(),
         }
     }
 
@@ -1359,13 +1364,13 @@ impl TerminalService {
     /// session, which kills the very child the handover was supposed to preserve. Unlike
     /// `register_output`, the hub state is already present (the predecessor's snapshot was
     /// imported during adoption), so this must not register the session again or record a new
-    /// initial size. The returned receiver closes when the session's output ends.
+    /// initial size.
     #[cfg(unix)]
     pub fn pump_adopted_output(
         &self,
         session_id: String,
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    ) -> watch::Receiver<()> {
+    ) {
         // The imported mirror was seeded muted; from here on it answers like a fresh session.
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
@@ -1374,6 +1379,7 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         let (ended_tx, ended_rx) = watch::channel(());
+        self.adopted_ends.lock().push((session_id.clone(), ended_rx));
         ferryx_foundation::task::spawn(async move {
             let _ended_tx = ended_tx;
             pump_output(
@@ -1390,7 +1396,18 @@ impl TerminalService {
                 registry.remove(&session_id);
             }
         });
-        ended_rx
+    }
+
+    /// Each receiver closes when that adopted session's output ends.
+    #[cfg(unix)]
+    pub fn take_adopted_ends(&self) -> Vec<(String, watch::Receiver<()>)> {
+        std::mem::take(&mut *self.adopted_ends.lock())
+    }
+
+    /// For an adoption that was undone: its output ending is not an exit.
+    #[cfg(unix)]
+    pub fn forget_adopted_end(&self, session_id: &str) {
+        self.adopted_ends.lock().retain(|(id, _)| id != session_id);
     }
 
     /// Records that a recovered session's history begins **mid-stream**, so a later attach is told

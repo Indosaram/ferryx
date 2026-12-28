@@ -7780,12 +7780,30 @@ pub fn run_daemon_headless(
             // has to be set before their exits are seen.
             #[cfg(windows)]
             {
-                let session_end_server = Arc::clone(&server);
+                let handler = crate::daemon::session_end::shutdown_handler(
+                    Arc::clone(&server),
+                    tokio::runtime::Handle::current(),
+                );
+                let window_handler: crate::daemon::session_end::SessionEndHandler = {
+                    let handler = Arc::clone(&handler);
+                    Arc::new(move |event| {
+                        handler(event);
+                        std::process::exit(0);
+                    })
+                };
+                if let Err(error) =
+                    crate::daemon::session_end::start_session_end_window(window_handler)
+                {
+                    tracing::warn!(%error, "Could not watch for the end of the session");
+                }
                 ferryx_foundation::task::spawn(async move {
                     let Some(event) = next_session_end_event().await else {
                         return;
                     };
-                    session_end_server.shutdown_gracefully(event).await;
+                    let shutdown = ferryx_foundation::task::spawn_blocking(move || handler(event));
+                    if let Err(error) = shutdown.await {
+                        tracing::error!(%error, "Session-end shutdown failed");
+                    }
                     std::process::exit(0);
                 });
             }

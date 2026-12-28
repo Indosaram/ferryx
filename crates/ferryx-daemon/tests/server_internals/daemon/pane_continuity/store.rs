@@ -1,6 +1,7 @@
 //! The durable continuity files. Concurrency is ordered by channels, never by timing.
+use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::daemon::pane_continuity::store::{
-    ContinuityState, PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord,
+    PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord,
     PaneState, PaneStoreError, PANE_LAYOUTS_FILE_NAME, PANE_RECORDS_FILE_NAME,
 };
 use ferryx_daemon::remote::machine_protocol::{SharedLayout, SharedPane, SharedTab};
@@ -29,7 +30,7 @@ fn record(session_id: &str) -> PaneRecord {
         }],
         state: PaneState::Running,
         continuity: PaneContinuity {
-            state: ContinuityState::Interrupted,
+            state: PaneContinuityState::Interrupted,
             reason: Some("test".into()),
         },
         attempts: 1,

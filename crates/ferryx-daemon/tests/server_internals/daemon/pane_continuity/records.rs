@@ -1,7 +1,8 @@
 //! The life of pane records. Every wait is on the recorder's change signal, never on timing.
+use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::daemon::pane_continuity::records::{SpawnedPane, ENDED_RECORD_RETENTION_MS};
 use ferryx_daemon::daemon::pane_continuity::store::{
-    ContinuityState, PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
+    PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
     PANE_RECORDS_FILE_NAME,
 };
 use ferryx_daemon::daemon::server::DaemonServer;
@@ -174,9 +175,9 @@ async fn a_close_whose_process_survives_returns_the_record_to_running() {
 async fn close_on_failed_interrupted_and_restoring_panes_records_closed() {
     let daemon = Daemon::new();
     let cases = [
-        ("failed", PaneState::NotRunning, ContinuityState::Failed),
-        ("interrupted", PaneState::NotRunning, ContinuityState::Interrupted),
-        ("restoring", PaneState::Restoring, ContinuityState::Restoring),
+        ("failed", PaneState::NotRunning, PaneContinuityState::Failed),
+        ("interrupted", PaneState::NotRunning, PaneContinuityState::Interrupted),
+        ("restoring", PaneState::Restoring, PaneContinuityState::Restoring),
     ];
     for (id, state, continuity) in cases {
         let mut record = pane(id);
@@ -237,6 +238,27 @@ async fn ended_records_past_retention_are_dropped_by_the_next_write() {
     daemon.service.pane_records.flush_blocking().unwrap();
     assert_eq!(daemon.on_disk("stale"), None);
     assert!(daemon.on_disk("p").is_some());
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn wm_endsession_writes_the_stopping_marker() {
+    use ferryx_daemon::daemon::session_end::{shutdown_handler, start_session_end_window};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_ENDSESSION};
+    let root = tempfile::tempdir().unwrap();
+    let server = Arc::new(DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    let handler = shutdown_handler(server, tokio::runtime::Handle::current());
+    let window = start_session_end_window(handler).unwrap();
+    let sent = tokio::task::spawn_blocking(move || {
+        // SAFETY: the window lives as long as this process.
+        unsafe { SendMessageW(window as _, WM_ENDSESSION, 1, 0) };
+    });
+    tokio::time::timeout(BOUND, sent).await.unwrap().unwrap();
+    let store = PaneContinuityStore::load(root.path());
+    assert!(store.records().header.stopping);
 }
 
 #[cfg(unix)]
@@ -409,6 +431,109 @@ mod spawned {
     }
 
     #[tokio::test]
+    async fn a_kill_failure_on_close_returns_the_record_to_running() {
+        use crate::daemon::session_service::machine_tests::{fixture, target};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_root, owner, request) = fixture().await;
+        let service = owner.session_service.clone();
+        let issued = target();
+        let id = service
+            .spawn_machine(
+                request,
+                "device".into(),
+                "digest".into(),
+                issued.clone(),
+                std::time::Instant::now() + Duration::from_secs(10),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .unwrap();
+        // The fourth authorization is the one the PTY manager asks for before it kills.
+        let calls = AtomicUsize::new(0);
+        let closed = service
+            .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
+                device: "device",
+                request: "close",
+                digest: "close",
+                id: &id,
+                expected_epoch: issued.daemon_epoch,
+                check: Arc::new(move || match calls.fetch_add(1, Ordering::SeqCst) {
+                    0..=2 => Ok(()),
+                    _ => Err("kill refused".into()),
+                }),
+            })
+            .await;
+        assert_eq!(closed.unwrap_err(), "OPERATION_OUTCOME_UNKNOWN");
+        assert!(service.session_is_live(&id));
+        assert_eq!(
+            service.pane_records.get(&id).unwrap().state,
+            PaneState::Running
+        );
+        service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pane_adopted_from_a_keeper_is_recorded_and_watched() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        // A keeper pane has a PTY here but neither metadata nor a record.
+        daemon.service.session_metadata.write().remove(&id);
+        let key = id.clone();
+        let Ok(()) = daemon
+            .service
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.remove(&key);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await
+            .unwrap();
+        let (output, ended) = tokio::sync::watch::channel(());
+        daemon
+            .service
+            .record_adopted_panes(vec![(id.clone(), ended)])
+            .await;
+        let record = daemon.on_disk(&id).expect("keeper pane recorded");
+        assert_eq!(
+            (record.workspace_id.as_str(), record.state),
+            ("ws", PaneState::Running)
+        );
+        drop(output);
+        daemon
+            .committed(&id, |record| record.state == PaneState::Exited)
+            .await;
+        daemon
+            .service
+            .terminal_service
+            .close_session(&id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_saved_shell_pane_is_owned_and_an_unsaved_one_is_not() {
+        let daemon = daemon_running("exec sleep 60");
+        let saved = spawn(&daemon).await;
+        daemon.block_writes();
+        let unsaved = spawn(&daemon).await;
+        let mut rows = Vec::new();
+        for id in [&saved, &unsaved] {
+            let response = daemon._server.describe_session_identity(id).await;
+            let ferryx_daemon::daemon::protocol::DaemonResponse::DescribeSessionOk {
+                session,
+                ..
+            } = response
+            else {
+                panic!("{id} is described");
+            };
+            rows.push(session.continuity.expect("a recorded pane"));
+        }
+        assert!(rows[0].owned && !rows[1].owned);
+        assert_eq!(rows[1].reason.as_deref(), Some("notSaved"));
+        daemon.unblock_writes();
+    }
+
+    #[tokio::test]
     async fn workspace_close_records_live_and_processless_panes_closed() {
         let daemon = daemon_running("exec sleep 60");
         let id = spawn(&daemon).await;
@@ -448,7 +573,7 @@ mod spawned {
         assert_eq!(record.state, PaneState::Running);
 
         record.continuity = PaneContinuity {
-            state: ContinuityState::Interrupted,
+            state: PaneContinuityState::Interrupted,
             reason: Some("olderVersionRan".into()),
         };
         daemon.seed(record.clone()).await;
@@ -495,7 +620,7 @@ mod spawned {
             recovered_from: "lost".into(),
             attempts: 1,
             continuity: PaneContinuity {
-                state: ContinuityState::Restored,
+                state: PaneContinuityState::Restored,
                 reason: None,
             },
         }

@@ -472,14 +472,14 @@ fn fork_create_row_omits_source_provider_session_and_resume_keeps_it() {
     );
 }
 
-fn target() -> RemoteTerminalTarget {
+pub(crate) fn target() -> RemoteTerminalTarget {
     RemoteTerminalTarget {
         machine_id: "private-machine".into(),
         daemon_epoch: Epoch(123),
         session_id: uuid::Uuid::new_v4().to_string(),
     }
 }
-async fn fixture() -> (tempfile::TempDir, DaemonServer, CreateSessionRequest) {
+pub(crate) async fn fixture() -> (tempfile::TempDir, DaemonServer, CreateSessionRequest) {
     tokio::task::spawn_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("project")).unwrap();

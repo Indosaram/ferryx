@@ -71,6 +71,8 @@ pub mod runtime_fs;
 pub mod runtime_stage;
 pub mod server;
 pub use ferryx_terminal::session_lifecycle;
+#[cfg(windows)]
+pub mod session_end;
 pub mod session_service;
 pub mod sidebar_snapshot;
 pub mod split_journal;

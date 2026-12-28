@@ -9,8 +9,9 @@
 //! [`open_generation`] reads the evidence before this start overwrites any of it, and records
 //! what it found in the same update that stamps the header, so a crash cannot lose it.
 
+use crate::daemon::protocol::PaneContinuityState;
 use super::store::{
-    ContinuityState, PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecords,
+    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecords,
     PaneRecordsHeader, PaneState, PaneStoreError,
 };
 use crate::daemon::handover::{HandoverManager, HandoverStatus};
@@ -185,7 +186,7 @@ fn mark_gap(records: &mut PaneRecords, gap: GenerationGap, held: &HashSet<String
                     continue;
                 }
                 record.continuity = PaneContinuity {
-                    state: ContinuityState::Interrupted,
+                    state: PaneContinuityState::Interrupted,
                     reason: Some(OLDER_VERSION_RAN.to_string()),
                 };
             }

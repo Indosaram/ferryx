@@ -82,9 +82,10 @@ pub const PANE_CONTINUITY_CAPABILITY: &str = "paneContinuityV1";
 pub const PANE_NOT_RESTORABLE: &str = "PANE_NOT_RESTORABLE";
 
 /// How the owning daemon's recovery of one pane stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PaneContinuityState {
+    #[default]
     None,
     Restoring,
     Restored,

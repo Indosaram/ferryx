@@ -1,4 +1,5 @@
 //! Gaps left by a daemon that does not keep pane continuity. Process liveness is injected.
+use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use super::store::{put_layout, put_record};
 use ferryx_daemon::daemon::crash_supervisor::RestartLog;
 use ferryx_daemon::daemon::pane_continuity::generation::{
@@ -6,7 +7,7 @@ use ferryx_daemon::daemon::pane_continuity::generation::{
     DaemonStart, Generation, GenerationGap, GenerationStart, RemoteSessionsFile, OLDER_VERSION_RAN,
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
-    ContinuityState, PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
+    PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
 };
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
@@ -93,7 +94,7 @@ fn assert_interrupted_by_gap(fixture: &Fixture, session_id: &str) {
     assert_eq!(
         record.continuity,
         PaneContinuity {
-            state: ContinuityState::Interrupted,
+            state: PaneContinuityState::Interrupted,
             reason: Some(OLDER_VERSION_RAN.into()),
         }
     );
@@ -217,7 +218,7 @@ fn continuity_generation_gap_older_predecessor_writing_last_still_restores_panes
     assert_eq!(generation.gap, GenerationGap::None);
     let record = fixture.record("a");
     assert_eq!(record.state, PaneState::Running);
-    assert_eq!(record.continuity.state, ContinuityState::Interrupted);
+    assert_eq!(record.continuity.state, PaneContinuityState::Interrupted);
     assert_eq!(record.continuity.reason.as_deref(), Some("test"));
 }
 
