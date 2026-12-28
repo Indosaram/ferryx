@@ -212,9 +212,13 @@ impl DaemonSessionService {
         .map_err(|error| error.to_string())?;
         // A learned conversation is on disk before the report is acknowledged.
         if !launch_argv {
-            self.pane_records
+            let learned = session.provider_session.is_some()
+                && self.pane_records.get(&session.target.session_id).is_some();
+            let written = self
+                .pane_records
                 .observe(vec![PaneObservation {
                     session_id: session.target.session_id.clone(),
+                    agent_process: None,
                     cwd: Some(session.cwd.clone()),
                     size: None,
                     agent: session
@@ -224,6 +228,11 @@ impl DaemonSessionService {
                     provider_session: session.provider_session.clone(),
                 }])
                 .await;
+            if let Err(error) = written {
+                if learned {
+                    return Err(format!("PANE_RECORD_NOT_SAVED: {error}"));
+                }
+            }
         }
         Ok(session)
     }

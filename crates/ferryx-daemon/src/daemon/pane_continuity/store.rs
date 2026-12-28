@@ -395,6 +395,13 @@ impl PaneContinuityStore {
         *self.writes_closed.write() = closed;
     }
 
+    /// Blocking: hands `read` the committed records while holding the writer, so no write can
+    /// commit until it returns. Works while writes are closed.
+    pub(super) fn with_records_held<R>(&self, read: impl FnOnce(&PaneRecords) -> R) -> R {
+        let _writer = self.records.writer.lock();
+        read(&self.records.snapshot())
+    }
+
     /// The last committed layouts.
     pub fn layouts(&self) -> Arc<PaneLayouts> {
         self.layouts.snapshot()

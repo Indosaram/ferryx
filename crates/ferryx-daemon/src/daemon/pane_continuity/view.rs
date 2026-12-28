@@ -9,7 +9,7 @@ use super::records::PaneRecorder;
 use super::store::{
     wait_for_other_revision, PaneContinuityStore, PaneState, PaneStoreError, WorkspaceViews,
 };
-use crate::agent_control::events::{AgentEventBus, AgentObservation};
+use crate::agent_control::events::AgentEventBus;
 use crate::agent_control::AgentControlState;
 use crate::remote::machine_protocol::{
     validate_workspace_view_put, PaneMark, PaneMarkRead, PaneMarkState, SharedPane, WorkspaceView,
@@ -40,12 +40,22 @@ struct PaneReading {
 }
 
 impl PaneReading {
-    fn of(bus: &AgentEventBus, observation: &AgentObservation) -> Self {
-        Self {
-            state: observation.state,
-            episode_id: bus.episode_id(&observation.session_id),
-            state_since_ms: observation.state_since_ms,
-            read: observation.read,
+    /// What the bus says about the session now. A queued observation only says that something
+    /// changed: applying its own content could put an older state over a newer one, or pair it
+    /// with a later episode.
+    fn current(bus: &AgentEventBus, session_id: &str) -> Option<Self> {
+        loop {
+            let latest = bus.latest(session_id)?;
+            let episode_id = bus.episode_id(session_id);
+            // The episode is read apart from the observation, so both must be of one publish.
+            if bus.latest(session_id).as_ref() == Some(&latest) {
+                return Some(Self {
+                    state: latest.state,
+                    episode_id,
+                    state_since_ms: latest.state_since_ms,
+                    read: latest.read,
+                });
+            }
         }
     }
 }
@@ -433,12 +443,9 @@ impl WorkspaceViewService {
             // Repaints arrive constantly; only a changed reading is worth a write.
             let mut seen: HashMap<String, PaneReading> = HashMap::new();
             loop {
+                // Ticks first: they read every pane's current state, which covers what is queued.
                 let observation = tokio::select! {
-                    observation = observations.recv() => match observation {
-                        Ok(observation) => Some(observation),
-                        Err(broadcast::error::RecvError::Lagged(_)) => None,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
+                    biased;
                     changed = layouts.changed() => match changed {
                         Ok(()) => None,
                         Err(_) => break,
@@ -447,11 +454,18 @@ impl WorkspaceViewService {
                         Ok(()) => None,
                         Err(_) => break,
                     },
+                    observation = observations.recv() => match observation {
+                        Ok(observation) => Some(observation),
+                        Err(broadcast::error::RecvError::Lagged(_)) => None,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
                 };
                 match observation {
                     Some(observation) => {
-                        let reading = PaneReading::of(&bus, &observation);
                         let session_id = observation.session_id;
+                        let Some(reading) = PaneReading::current(&bus, &session_id) else {
+                            continue;
+                        };
                         if seen.get(&session_id) == Some(&reading) {
                             continue;
                         }
@@ -464,10 +478,8 @@ impl WorkspaceViewService {
                     None => {
                         seen.clear();
                         let bus = Arc::clone(&bus);
-                        self.refresh(&recorder, move |id| {
-                            bus.latest(id).map(|latest| PaneReading::of(&bus, &latest))
-                        })
-                        .await;
+                        self.refresh(&recorder, move |id| PaneReading::current(&bus, id))
+                            .await;
                     }
                 }
             }
