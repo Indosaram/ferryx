@@ -1381,9 +1381,10 @@ export function createLayoutSyncLoop({
     // else at the same revision is news. Before the first record there is nothing to compare.
     const renamed = knownLeaves !== null && leafSessions(doc.tabs) !== knownLeaves;
     if (doc.revision === revision && !renamed) return null;
-    // A put answered while this read was out: the read is newer than what was asked for but
-    // older than what is held now, not a restarted owner.
-    if (after !== null && doc.revision > after && doc.revision < revision) return doc;
+    // A put answered while this read was out: the read is no older than what was asked for but
+    // older than what is held now, not a restarted owner. One that did restart answers the next
+    // read, which asks past what it holds.
+    if (after !== null && doc.revision >= after && doc.revision < revision) return doc;
     // Layouts live in daemon memory only, so a restart or a handover hands back a lower
     // revision - usually 0. Any revision that differs from the last one seen is authoritative,
     // a lower one included: keeping the old number would leave the loop waiting forever on a

@@ -995,16 +995,22 @@ describe("a put answer slower than the poll waits", () => {
     try {
       const tab = (label: string): SharedTab => ({ id: "t", kind: "terminal", label, pinned: false, paneTree: null });
       let local = [tab("first")];
-      const held = deferred<{ layout: SharedLayout; conflict: boolean }>();
+      const held = deferred<void>();
       const applyRemote = vi.fn();
-      const put = vi.fn(async (base: number, tabs: SharedTab[]) => (
-        put.mock.calls.length === 1 ? held.promise : { layout: { ...emptyDoc(base + 1), tabs }, conflict: false }
-      ));
-      const own = deferred<SharedLayout>();
-      const answer = { ...emptyDoc(4), tabs: [tab("second")] };
-      const get = vi.fn(async () => {
-        if (get.mock.calls.length === 1) return { ...emptyDoc(3), tabs: [tab("first")] };
-        return get.mock.calls.length === 2 ? own.promise : answer;
+      // One owner: a put is saved when it arrives, and a read waits until the document differs.
+      let stored: SharedLayout = { ...emptyDoc(3), tabs: [tab("first")] };
+      let saved = deferred<void>();
+      const put = vi.fn(async (base: number, tabs: SharedTab[]) => {
+        const layout = { ...emptyDoc(base + 1), tabs };
+        stored = layout;
+        saved.resolve();
+        saved = deferred<void>();
+        if (put.mock.calls.length === 1) await held.promise;
+        return { layout, conflict: false };
+      });
+      const get = vi.fn(async (after: number | null) => {
+        while (after === stored.revision) await saved.promise;
+        return stored;
       });
       const loop = createLayoutSyncLoop({ isPaired: false, transport: { get, put }, readLocal: () => local, applyRemote });
       void loop.start();
@@ -1015,20 +1021,61 @@ describe("a put answer slower than the poll waits", () => {
       const flushed = loop.flush();
       local = [tab("third")];
       loop.localChanged();
-      own.resolve(answer);
       await vi.advanceTimersByTimeAsync(16_000);
       expect(applyRemote).not.toHaveBeenCalled();
       expect(get.mock.calls.length).toBeGreaterThan(2);
 
-      held.resolve({ layout: answer, conflict: false });
+      held.resolve();
       await vi.advanceTimersByTimeAsync(1_000);
       await flushed;
       loop.stop();
       expect(applyRemote).not.toHaveBeenCalled();
       expect(put.mock.calls.at(-1)?.[1]).toEqual([tab("third")]);
+      expect(stored).toEqual({ ...emptyDoc(5), tabs: [tab("third")] });
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("a read answered before a put and delivered after it", () => {
+  it("is not applied as a restarted owner", async () => {
+    const tab = (label: string): SharedTab => ({ id: "t", kind: "terminal", label, pinned: false, paneTree: null });
+    let local = [tab("first")];
+    const late = deferred<SharedLayout>();
+    const waiting = deferred<void>();
+    const next = deferred<void>();
+    const applyRemote = vi.fn();
+    let reads = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: false,
+      transport: {
+        get: async () => {
+          reads += 1;
+          if (reads === 1) return { ...emptyDoc(4), tabs: [tab("first")] };
+          if (reads === 2) {
+            waiting.resolve();
+            return late.promise;
+          }
+          next.resolve();
+          return new Promise<SharedLayout>(() => {});
+        },
+        put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+      },
+      readLocal: () => local,
+      applyRemote,
+    });
+    void loop.start();
+    await waiting.promise;
+    applyRemote.mockClear();
+    local = [tab("second")];
+    loop.localChanged();
+    await loop.flush();
+    late.resolve({ ...emptyDoc(4), tabs: [tab("first")] });
+    await next.promise;
+    loop.stop();
+
+    expect(applyRemote).not.toHaveBeenCalled();
   });
 });
 
