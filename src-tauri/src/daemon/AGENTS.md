@@ -89,15 +89,17 @@ Standalone background daemon managing persistent terminal PTY processes, session
 - **Recorded end**: a client ends a remote pane only on its owner's word (`paneEnded` on a session
   lookup, `endedOnTarget` in an SSH status, `exited`, or an ended continuity). A pane with no record
   is lost and may be resumed once, through the owner's claim.
-- **Conversation claim**: a launch whose resume flags name a conversation claims it like a resume
-  does, so it cannot run twice. A fork claims nothing.
+- **Conversation claim**: A launch whose resume flag is directly followed by a valid conversation id, or joined
+  to it with `=`, claims it like a resume does; a fork, or an id given any other way, claims nothing.
 - **Close**: a close of a replaced id follows only `recoveredFrom` links, never to a session the pane
   was merely pointed at because it already ran the conversation.
 - **Shared layout**: a document per workspace and worktree holds tabs and pane trees whose leaves
   name a leaf id and a backend session id, with optional metadata. A put is compare-and-set on its
   revision. The owner rewrites replaced ids, drops removed panes and keeps leaves hidden by a pending
-  close. A paired client publishes a worktree's first document only to an owner with
-  `paneContinuityV1`.
+  close. The owner's own desktop publishes a worktree's first document without a capability check,
+  and an empty one counts. A paired client publishes one only to an owner with `paneContinuityV1`,
+  after reading revision 0 and a complete session list, and never an empty one. A desktop's put for
+  an SSH project is forwarded to the target.
 - **Layouts and marks**: the records are the source of replaced ids, and every start applies them
   to the layouts again. `view.rs` keeps each workspace's worktree order and its panes' unread and
   needs-input marks. A mark is keyed by layout leaf, so it survives a new session id, and goes when
@@ -114,8 +116,10 @@ Standalone background daemon managing persistent terminal PTY processes, session
 A user close of a paired session is saved, before it is sent, in `paired-close-intents.v1.json` (beside the paired SSH
 aliases, 0600 on Unix, atomic replace; a file that does not parse is renamed `.corrupt-<ms>`) and
 resent with the same request id until the owner answers. It also ends when the host is removed; a
-refusal drops it and shows the pane again. After `OPERATION_OUTCOME_UNKNOWN` it is resent only if
-the owner still lists the session, once per send, under a new id saved first. One close per host is
+refusal drops it and shows the pane again. After `OPERATION_OUTCOME_UNKNOWN` it is resent once per send under a new id saved first, whether or
+not the owner still lists the session, because the owner may run the pane under a later id; if the
+owner cannot give a complete list, it stays pending. A close saved without a target whose id the
+owner does not list is sent under a fresh request id each time. One close per host is
 sent at a time, and the user is answered after 5 s at most while sending goes on. A daemon that does
 this advertises `pairedCloseIntentV1`;
 clients send the deferred close only then, because an older daemon just detaches the proxy. See
