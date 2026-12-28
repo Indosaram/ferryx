@@ -21,8 +21,7 @@ pub const AGENT_HOOK_SUBCOMMAND: &str = "agent-hook";
 /// crush in `remote-crush.md` section 4a and cursor in `cursor-hooks-live-2026-10-23.md`.
 /// Claude's `Notification` is left out on purpose: its
 /// `permission_prompt` copy arrives about five seconds after `PermissionRequest`, so an approval
-/// given in between would be re-blocked by the late copy. Codex never fired `Notification` or
-/// `SessionEnd`.
+/// given in between would be re-blocked by the late copy. Codex never fired `Notification`.
 pub const HOOK_AGENTS: [(&str, &[&str]); 7] = [
     (
         "claude",
@@ -46,6 +45,7 @@ pub const HOOK_AGENTS: [(&str, &[&str]); 7] = [
             "PostToolUse",
             "PermissionRequest",
             "Stop",
+            "SessionEnd",
         ],
     ),
     // Grok has no permission event: the approval screen is announced by `Notification` with

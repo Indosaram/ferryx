@@ -10,6 +10,13 @@ pub mod events;
 pub mod fence;
 pub mod inbox;
 pub mod policy;
+pub mod result;
+
+pub use result::{
+    classify_exit_without_report, ChildExitContext, ChildResultReport, ChildResultStatus,
+    ExitWithoutReportReason, AGENT_CONTROL_CHILD_RESULT_CAPABILITY, MAX_CHILD_RESULT_ARTIFACTS,
+    MAX_CHILD_RESULT_ARTIFACT_CHARS, MAX_CHILD_RESULT_ID_CHARS, MAX_CHILD_RESULT_SUMMARY_CHARS,
+};
 
 /// Inbox asks and answers (`AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
 pub const INBOX_ASK_V1: &str = "inboxAskV1";

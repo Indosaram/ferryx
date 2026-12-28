@@ -571,6 +571,15 @@ impl PairedLaneHost for PairedLanes {
         }))
     }
 
+    async fn supports_child_result_reporting(&self, host_id: &str) -> Result<bool, HostRefusal> {
+        let host = self.host(host_id).await?;
+        let capabilities = self.capabilities(&host).await?;
+        Ok(ferryx_agent_control_proto::capability_advertised(
+            &capabilities,
+            ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY,
+        ))
+    }
+
     async fn check_capability(&self, host_id: &str) -> Result<(), HostRefusal> {
         let host = self.host(host_id).await?;
         let capabilities = self.capabilities(&host).await?;

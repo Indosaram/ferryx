@@ -116,6 +116,16 @@ pub trait PairedLaneHost: Send + Sync {
     /// `Ok` when the host can run done checks (programs and file reads) for a lane.
     async fn check_capability(&self, host_id: &str) -> Result<(), HostRefusal>;
 
+    /// Whether the paired host advertises structured child-result reporting and 3-way
+    /// exit-without-report classification (`agentControlChildResultV1`).
+    ///
+    /// Returns `Ok(true)` when supported (macOS, Linux, Windows alike), `Ok(false)` when the
+    /// paired host is older and lacks the capability, or `Err(HostRefusal)` when unreachable or
+    /// unwired.
+    async fn supports_child_result_reporting(&self, _host_id: &str) -> Result<bool, HostRefusal> {
+        Ok(false)
+    }
+
     /// Runs `argv` (no shell) in `cwd` on the host, within `timeout`.
     async fn run_command(
         &self,
@@ -181,6 +191,10 @@ impl PairedLaneHost for Unwired {
     }
 
     async fn check_capability(&self, _host_id: &str) -> Result<(), HostRefusal> {
+        Err(unwired())
+    }
+
+    async fn supports_child_result_reporting(&self, _host_id: &str) -> Result<bool, HostRefusal> {
         Err(unwired())
     }
 
