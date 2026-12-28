@@ -5095,9 +5095,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
         match resp {
             DaemonResponse::RegisterWorkspaceOk => Ok(()),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
+            error @ DaemonResponse::Error { .. } => Err(tunnel_response_error(error)),
             _ => Err(IpcError::new(
                 IpcErrorCode::InternalError,
                 "Unexpected daemon response",

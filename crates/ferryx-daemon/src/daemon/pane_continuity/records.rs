@@ -883,6 +883,23 @@ impl PaneRecorder {
         self.closing(session_id, async {}, |_| false).await
     }
 
+    /// Closes the ended panes of a removed workspace, so a start that sees them ended by a shutdown
+    /// does not bring them back.
+    pub(crate) async fn close_exited_of(
+        self: &Arc<Self>,
+        workspace_id: &str,
+    ) -> Result<(), PaneStoreError> {
+        let workspace = workspace_id.to_string();
+        self.apply(move |file| {
+            for record in file.records.values_mut() {
+                if record.workspace_id == workspace && record.state == PaneState::Exited {
+                    record.state = PaneState::Closed;
+                }
+            }
+        })
+        .await
+    }
+
     /// Marks panes closed with `removePanes`, so a late layout put cannot bring a leaf back.
     pub(crate) async fn mark_remove_panes(self: &Arc<Self>, session_ids: Vec<String>) {
         self.record(move |file| {
