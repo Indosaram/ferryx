@@ -42,6 +42,15 @@ pub const MAX_SHARED_PANE_DEPTH: usize = 16;
 pub const MAX_SHARED_PANE_LEAVES: usize = 32;
 pub const MAX_LAYOUT_BUCKETS: usize = 256;
 
+/// Why a layout write was not accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutPutError {
+    /// The base revision is stale; carries the stored document.
+    Conflict(SharedLayout),
+    /// The write could not be saved, so the stored document is unchanged. Retryable.
+    Unavailable,
+}
+
 pub fn validate_layout_workspace_id(id: &str) -> bool {
     !id.is_empty()
         && id == id.trim()
@@ -471,13 +480,13 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout;
 
-    fn put_layout_for(
-        &self,
-        workspace_id: &str,
-        worktree_key: Option<&str>,
+    fn put_layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
         base_revision: u64,
         tabs: Vec<SharedTab>,
-    ) -> Result<SharedLayout, SharedLayout>;
+    ) -> BoxFuture<'a, Result<SharedLayout, LayoutPutError>>;
 
     fn wait_layout_for<'a>(
         &'a self,

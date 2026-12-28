@@ -6,6 +6,9 @@
 //! disk and updates land on disk in the order they land in memory. Readers take the published
 //! snapshot and never wait on disk I/O.
 //!
+//! A handover commit closes the store (see [`PaneContinuityStore::set_writes_closed`]), so a
+//! daemon that gave up its lock files never writes again.
+//!
 //! Fields a newer daemon added are ignored on load and dropped by the next write. A file that
 //! cannot be read, does not decode or names another schema version is set aside as
 //! `<name>.corrupt-<ms>` and read as empty.
@@ -197,6 +200,9 @@ pub enum PaneStoreError {
     /// The blocking task panicked or the runtime is shutting down.
     #[error("pane continuity task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// A handover commit gave the files to a successor.
+    #[error("pane continuity files were handed to a successor daemon")]
+    HandedOver,
 }
 
 trait ContinuityFile:
@@ -223,15 +229,19 @@ struct Document<T> {
     writer: Mutex<()>,
     /// Never held across disk I/O.
     current: RwLock<Arc<T>>,
+    /// Shared by both files. An update holds it for reading until its write is on disk, so
+    /// closing waits for the writes in progress.
+    writes_closed: Arc<RwLock<bool>>,
 }
 
 impl<T: ContinuityFile> Document<T> {
-    fn load(path: PathBuf) -> Self {
+    fn load(path: PathBuf, writes_closed: Arc<RwLock<bool>>) -> Self {
         let current = RwLock::new(Arc::new(read_or_quarantine(&path)));
         Self {
             path,
             writer: Mutex::new(()),
             current,
+            writes_closed,
         }
     }
 
@@ -250,6 +260,10 @@ impl<T: ContinuityFile> Document<T> {
         change: impl FnOnce(&mut T) -> Result<R, E>,
     ) -> Result<Result<R, E>, PaneStoreError> {
         let _writer = self.writer.lock();
+        let closed = self.writes_closed.read();
+        if *closed {
+            return Err(PaneStoreError::HandedOver);
+        }
         let current = self.snapshot();
         let mut next = T::clone(&current);
         let value = match change(&mut next) {
@@ -308,15 +322,30 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
 pub struct PaneContinuityStore {
     layouts: Arc<Document<PaneLayouts>>,
     records: Arc<Document<PaneRecords>>,
+    writes_closed: Arc<RwLock<bool>>,
 }
 
 impl PaneContinuityStore {
     /// Blocking: reads both files from `directory`. A missing file starts empty.
     pub fn load(directory: &Path) -> Self {
+        let writes_closed = Arc::new(RwLock::new(false));
         Self {
-            layouts: Arc::new(Document::load(directory.join(PANE_LAYOUTS_FILE_NAME))),
-            records: Arc::new(Document::load(directory.join(PANE_RECORDS_FILE_NAME))),
+            layouts: Arc::new(Document::load(
+                directory.join(PANE_LAYOUTS_FILE_NAME),
+                Arc::clone(&writes_closed),
+            )),
+            records: Arc::new(Document::load(
+                directory.join(PANE_RECORDS_FILE_NAME),
+                Arc::clone(&writes_closed),
+            )),
+            writes_closed,
         }
+    }
+
+    /// Blocking: waits for the writes in progress. While closed, every update is refused with
+    /// [`PaneStoreError::HandedOver`] and both files stay as they are.
+    pub fn set_writes_closed(&self, closed: bool) {
+        *self.writes_closed.write() = closed;
     }
 
     /// The last committed layouts.

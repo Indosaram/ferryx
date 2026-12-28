@@ -4,7 +4,9 @@
 //! long-poll that parks up to 25 s, which a shared daemon connection and a project admission slot
 //! cannot afford to hold.
 use super::*;
-use crate::daemon::session_service::{validate_layout_tabs, validate_layout_workspace_id};
+use crate::daemon::session_service::{
+    validate_layout_tabs, validate_layout_workspace_id, LayoutPutError,
+};
 use crate::remote::machine_protocol::validate_shared_worktree_key;
 
 /// Query string of the layout long-poll.
@@ -97,15 +99,21 @@ pub async fn put(
         .expect("authorized services")
         .sessions
         .clone();
-    match sessions.put_layout_for(
-        &request.workspace_id,
-        request.worktree_key.as_deref(),
-        request.base_revision,
-        request.tabs,
-    ) {
+    match sessions
+        .put_layout_for(
+            &request.workspace_id,
+            request.worktree_key.as_deref(),
+            request.base_revision,
+            request.tabs,
+        )
+        .await
+    {
         Ok(layout) => response(200, serde_json::json!({"layout": layout})),
         // A stale base carries the stored document, so the client rebases without a second read.
-        Err(layout) => response(409, serde_json::json!({"layout": layout, "conflict": true})),
+        Err(LayoutPutError::Conflict(layout)) => {
+            response(409, serde_json::json!({"layout": layout, "conflict": true}))
+        }
+        Err(LayoutPutError::Unavailable) => failure("MACHINE_SERVICE_UNAVAILABLE", &id),
     }
 }
 

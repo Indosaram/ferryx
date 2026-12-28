@@ -1045,7 +1045,7 @@ impl DaemonServer {
                     }
                 }
                 // A long-poll holds no retirement guard (it parks up to 25 s) and asks the
-                // service directly; the layout store is in-memory only.
+                // service directly; a read takes the last committed snapshot.
                 Ok(DaemonRequest::LayoutGet {
                     workspace_id,
                     worktree_key,
@@ -1073,14 +1073,23 @@ impl DaemonServer {
                     worktree_key,
                     base_revision,
                     tabs,
-                }) => match self.session_service.put_layout_for(
+                }) => match Box::pin(self.session_service.put_layout_for(
                     &workspace_id,
                     worktree_key.as_deref(),
                     base_revision,
                     tabs,
-                ) {
+                ))
+                .await
+                {
                     Ok(layout) => DaemonResponse::LayoutOk { layout },
-                    Err(layout) => DaemonResponse::LayoutConflict { layout },
+                    Err(LayoutPutError::Conflict(layout)) => {
+                        DaemonResponse::LayoutConflict { layout }
+                    }
+                    Err(LayoutPutError::Unavailable) => DaemonResponse::Error {
+                        message: "MACHINE_SERVICE_UNAVAILABLE".into(),
+                        code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
+                        details: Some(serde_json::json!({ "retryable": true })),
+                    },
                 },
                 Ok(DaemonRequest::Spawn {
                     client_request_id,

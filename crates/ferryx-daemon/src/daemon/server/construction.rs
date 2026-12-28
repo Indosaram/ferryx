@@ -172,6 +172,7 @@ impl DaemonServer {
         let pane_continuity = Arc::new(
             crate::daemon::pane_continuity::store::PaneContinuityStore::load(&durable_dir),
         );
+        handover_manager.guard_pane_writes(Arc::clone(&pane_continuity));
         let session_service = Arc::new(DaemonSessionService {
             epoch,
             machine_identity_dir: auth_path
@@ -208,7 +209,7 @@ impl DaemonServer {
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
-            layouts: Arc::new(Mutex::new(HashMap::new())),
+            layout_recency: Arc::new(Mutex::new(HashMap::new())),
             layout_generation: tokio::sync::watch::channel(0).0,
             lineage_generation: tokio::sync::watch::channel(0).0,
             #[cfg(feature = "test-support")]

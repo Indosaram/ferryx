@@ -1,10 +1,13 @@
 use super::workspace_service::DaemonWorkspaceService;
-use crate::remote::machine_protocol::{drop_retired_shared_panes, SharedLayout, SharedTab};
+use crate::remote::machine_protocol::{
+    drop_retired_shared_panes, SharedLayout, SharedPane, SharedTab,
+};
 #[path = "predecessor_retire.rs"]
 pub mod predecessor_retire;
 #[path = "retained_recovery.rs"]
 mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
+use crate::daemon::pane_continuity::store::{PaneState, PaneStoreError};
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
     TerminalStartup,
@@ -15,7 +18,7 @@ use crate::worktree::WorktreeIdentity;
 use parking_lot::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -47,7 +50,7 @@ const LOCAL_SPAWN_GATE_BUDGET: Duration = Duration::from_secs(10);
 pub use ferryx_remote_gateway::machine_backend::{
     acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
     validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
-    MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
+    LayoutPutError, MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
     LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH,
     MAX_SHARED_PANE_LEAVES,
 };
@@ -63,15 +66,56 @@ fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
 
-pub struct LayoutBucket {
-    layout: SharedLayout,
-    last_access: u64,
+/// When each stored document was last read or written. A document not used since this daemon
+/// started has no entry and counts as older than any that does.
+pub(super) type LayoutRecency = Arc<Mutex<HashMap<LayoutKey, u64>>>;
+
+fn touch_layout(recency: &LayoutRecency, key: LayoutKey) {
+    let access = LAYOUT_ACCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    recency.lock().insert(key, access);
 }
 
-impl LayoutBucket {
-    fn touch(&mut self) {
-        self.last_access = LAYOUT_ACCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn bump_layout_generation(sender: &tokio::sync::watch::Sender<u64>) {
+    sender.send_modify(|generation| {
+        *generation = generation.wrapping_add(1);
+    });
+}
+
+fn is_layout_of(layout: &SharedLayout, key: &LayoutKey) -> bool {
+    layout.workspace_id == key.0 && layout.worktree_key == key.1
+}
+
+fn layout_holds_session(pane: &SharedPane, sessions: &HashSet<String>) -> bool {
+    match pane {
+        SharedPane::Leaf {
+            backend_session_id, ..
+        } => sessions.contains(backend_session_id),
+        SharedPane::Split { first, second, .. } => {
+            layout_holds_session(first, sessions) || layout_holds_session(second, sessions)
+        }
     }
+}
+
+/// The document to drop from a full store: the least recently used one that shows no session in
+/// `kept`, or the least recently used one when all do. Ties go to the one written longest ago.
+fn eviction_victim(
+    layouts: &[SharedLayout],
+    recency: &HashMap<LayoutKey, u64>,
+    kept: &HashSet<String>,
+) -> Option<usize> {
+    layouts
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, layout)| {
+            let shows_kept = layout.tabs.iter().any(|tab| {
+                tab.pane_tree
+                    .as_ref()
+                    .is_some_and(|pane| layout_holds_session(pane, kept))
+            });
+            let key = (layout.workspace_id.clone(), layout.worktree_key.clone());
+            (shows_kept, recency.get(&key).copied())
+        })
+        .map(|(index, _)| index)
 }
 
 /// What runs a local machine session's process on this daemon (see
@@ -1012,12 +1056,11 @@ pub struct DaemonSessionService {
     pub provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
     pub desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
     pub size_drivers: Arc<Mutex<HashMap<String, SizeDriver>>>,
-    /// Layout documents per workspace and worktree. Nothing is written to disk: the desktop
-    /// republishes on start, so a fresh daemon serves every bucket at revision 0 again. LRU
-    /// eviction keeps at most MAX_LAYOUT_BUCKETS documents; an evicted bucket also restarts at
-    /// revision 0.
-    pub layouts: Arc<Mutex<HashMap<LayoutKey, LayoutBucket>>>,
-    /// Ticked by every accepted layout write (including eviction); layout long-polls park on this
+    /// Use order of the layout documents, one per workspace and worktree. The documents live in
+    /// `pane_continuity`, so they survive a restart and a handover; eviction keeps at most
+    /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
+    pub(super) layout_recency: LayoutRecency,
+    /// Ticked by every saved layout write (including eviction); layout long-polls park on this
     /// shared channel, so no per-bucket notifier survives an evicted/forgotten document.
     pub layout_generation: tokio::sync::watch::Sender<u64>,
     /// Ticked whenever a child session with spawn lineage is recorded; `parent_notice` parks on
@@ -1473,18 +1516,20 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.layout_for(workspace_id, worktree_key)
     }
 
-    fn put_layout_for(
-        &self,
-        workspace_id: &str,
-        worktree_key: Option<&str>,
+    fn put_layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
         base_revision: u64,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
-    ) -> Result<
-        crate::remote::machine_protocol::SharedLayout,
-        crate::remote::machine_protocol::SharedLayout,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::remote::machine_protocol::SharedLayout, LayoutPutError>,
     > {
-        self.0
-            .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+        Box::pin(
+            self.0
+                .put_layout_for(workspace_id, worktree_key, base_revision, tabs),
+        )
     }
 
     fn wait_layout_for<'a>(
@@ -1584,11 +1629,15 @@ impl DaemonSessionService {
     /// The document of one worktree bucket; `None` is the workspace-level document.
     pub fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout {
         let key = layout_key(workspace_id, worktree_key);
-        let mut layouts = self.layouts.lock();
-        match layouts.get_mut(&key) {
-            Some(bucket) => {
-                bucket.touch();
-                bucket.layout.clone()
+        let stored = self.pane_continuity.layouts();
+        match stored
+            .layouts
+            .iter()
+            .find(|layout| is_layout_of(layout, &key))
+        {
+            Some(layout) => {
+                touch_layout(&self.layout_recency, key);
+                layout.clone()
             }
             None => SharedLayout::empty_for(workspace_id, worktree_key),
         }
@@ -1598,61 +1647,96 @@ impl DaemonSessionService {
     /// whose base is stale receives the stored document instead, so it can rebase without a
     /// second read.
     #[cfg(feature = "test-support")]
-    pub fn put_layout(
+    pub async fn put_layout(
         &self,
         workspace_id: &str,
         base_revision: u64,
         tabs: Vec<SharedTab>,
-    ) -> Result<SharedLayout, SharedLayout> {
+    ) -> Result<SharedLayout, LayoutPutError> {
         self.put_layout_for(workspace_id, None, base_revision, tabs)
+            .await
     }
 
     /// The same compare-and-set on one worktree bucket. Buckets are independent: a write to
-    /// `wt:feature-a` never advances the revision `main` reads.
-    pub fn put_layout_for(
+    /// `wt:feature-a` never advances the revision `main` reads. The new revision is on disk
+    /// before it is served or returned.
+    pub async fn put_layout_for(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
         base_revision: u64,
         tabs: Vec<SharedTab>,
-    ) -> Result<SharedLayout, SharedLayout> {
+    ) -> Result<SharedLayout, LayoutPutError> {
         let key = layout_key(workspace_id, worktree_key);
-        let next = {
-            let mut layouts = self.layouts.lock();
-            let current = match layouts.get_mut(&key) {
-                Some(bucket) => {
-                    bucket.touch();
-                    bucket.layout.clone()
-                }
-                None => SharedLayout::empty_for(workspace_id, worktree_key),
-            };
-            if current.revision != base_revision {
-                return Err(current);
-            }
-            let next = SharedLayout {
-                workspace_id: workspace_id.to_owned(),
-                worktree_key: worktree_key.map(str::to_owned),
-                revision: current.revision.saturating_add(1),
-                tabs: drop_retired_shared_panes(tabs),
-            };
-            if !layouts.contains_key(&key) && layouts.len() >= MAX_LAYOUT_BUCKETS {
-                let oldest = layouts
+        let store = Arc::clone(&self.pane_continuity);
+        let recency = Arc::clone(&self.layout_recency);
+        let metadata = Arc::clone(&self.session_metadata);
+        let terminals = Arc::clone(&self.terminal_service);
+        let generation = self.layout_generation.clone();
+        // The waiters are woken from the writing task, so a caller that goes away cannot leave a
+        // saved revision unannounced.
+        let written = ferryx_foundation::task::spawn_blocking(move || {
+            let written = store.update_layouts_blocking(|file| {
+                let position = file
+                    .layouts
                     .iter()
-                    .min_by_key(|(_, bucket)| bucket.last_access)
-                    .map(|(key, _)| key.clone())
-                    .expect("a full layout store has an eviction candidate");
-                layouts.remove(&oldest);
+                    .position(|layout| is_layout_of(layout, &key));
+                let current = match position {
+                    Some(index) => {
+                        touch_layout(&recency, key.clone());
+                        file.layouts[index].clone()
+                    }
+                    None => SharedLayout::empty_for(&key.0, key.1.as_deref()),
+                };
+                if current.revision != base_revision {
+                    return Err(current);
+                }
+                let next = SharedLayout {
+                    workspace_id: key.0.clone(),
+                    worktree_key: key.1.clone(),
+                    revision: current.revision.saturating_add(1),
+                    tabs: drop_retired_shared_panes(tabs),
+                };
+                if let Some(index) = position {
+                    file.layouts.remove(index);
+                } else if file.layouts.len() >= MAX_LAYOUT_BUCKETS {
+                    // Sessions that are live, or that a record can still bring back.
+                    let mut kept: HashSet<String> = metadata.read().keys().cloned().collect();
+                    kept.extend(terminals.list_sessions());
+                    for (session_id, record) in &store.records().records {
+                        if !matches!(record.state, PaneState::Closed | PaneState::Exited) {
+                            kept.insert(session_id.clone());
+                            kept.extend(record.replacement_id.clone());
+                        }
+                    }
+                    let mut recency = recency.lock();
+                    if let Some(index) = eviction_victim(&file.layouts, &recency, &kept) {
+                        let evicted = file.layouts.remove(index);
+                        recency.remove(&(evicted.workspace_id, evicted.worktree_key));
+                    }
+                }
+                file.layouts.push(next.clone());
+                touch_layout(&recency, key.clone());
+                Ok(next)
+            });
+            if matches!(written, Ok(Ok(_))) {
+                bump_layout_generation(&generation);
             }
-            let mut bucket = LayoutBucket {
-                layout: next.clone(),
-                last_access: 0,
-            };
-            bucket.touch();
-            layouts.insert(key, bucket);
-            next
-        };
-        self.bump_layout_generation();
-        Ok(next)
+            written
+        })
+        .await;
+        match written {
+            Ok(Ok(Ok(layout))) => Ok(layout),
+            Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(current)),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, workspace_id, "Could not save a shared layout");
+                Err(LayoutPutError::Unavailable)
+            }
+            Err(error) => {
+                tracing::error!(%error, workspace_id, "The shared layout write task failed");
+                Err(LayoutPutError::Unavailable)
+            }
+        }
     }
 
     /// Answers at once when the stored revision is already past `after_revision`, else parks
@@ -1682,9 +1766,9 @@ impl DaemonSessionService {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let current = self.layout_for(workspace_id, worktree_key);
-            // Any other revision answers at once, a lower one included: layouts live in daemon
-            // memory only, so a restart or handover starts again at 0 and a poll waiting for
-            // "newer than N" would otherwise park forever.
+            // Any other revision answers at once, a lower one included: a forgotten, evicted or
+            // quarantined document starts again at 0 and a poll waiting for "newer than N" would
+            // otherwise park forever.
             if current.revision != after_revision {
                 return current;
             }
@@ -1697,22 +1781,35 @@ impl DaemonSessionService {
     }
 
     /// Forgets every document of a workspace, all worktree buckets included, when that workspace
-    /// is unregistered. Waiters parked on any of them wake and read revision 0 again.
-    pub fn forget_layout(&self, workspace_id: &str) {
-        let mut layouts = self.layouts.lock();
-        let before = layouts.len();
-        layouts.retain(|key, _| key.0 != workspace_id);
-        let removed = before != layouts.len();
-        drop(layouts);
-        if removed {
-            self.bump_layout_generation();
+    /// is unregistered. Waiters parked on any of them wake and read revision 0 again. A daemon
+    /// that handed its files to a successor has nothing to forget.
+    pub async fn forget_layout(&self, workspace_id: &str) -> Result<(), String> {
+        let store = Arc::clone(&self.pane_continuity);
+        let recency = Arc::clone(&self.layout_recency);
+        let generation = self.layout_generation.clone();
+        let workspace = workspace_id.to_owned();
+        let forgotten = ferryx_foundation::task::spawn_blocking(move || {
+            let forgotten = store.update_layouts_blocking(|file| {
+                let before = file.layouts.len();
+                file.layouts
+                    .retain(|layout| layout.workspace_id != workspace);
+                Ok::<_, std::convert::Infallible>(before != file.layouts.len())
+            });
+            if matches!(forgotten, Ok(Ok(true))) {
+                recency.lock().retain(|key, _| key.0 != workspace);
+                bump_layout_generation(&generation);
+            }
+            forgotten
+        })
+        .await;
+        match forgotten {
+            Ok(Ok(_)) | Ok(Err(PaneStoreError::HandedOver)) => Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, workspace_id, "Could not forget the shared layouts");
+                Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}"))
+            }
+            Err(error) => Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}")),
         }
-    }
-
-    fn bump_layout_generation(&self) {
-        self.layout_generation.send_modify(|generation| {
-            *generation = generation.wrapping_add(1);
-        });
     }
 
     pub fn agent_state_hub(&self) -> Arc<AgentStateHub> {
@@ -4759,7 +4856,8 @@ impl DaemonSessionService {
     /// unknown workspace (e.g. after a daemon restart) succeeds as a no-op.
     pub async fn handle_unregister_workspace(&self, workspace_id: &str) -> Result<(), String> {
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
-        self.forget_layout(workspace_id);
+        // A failed write is reported after the sessions are closed, so it strands none of them.
+        let forgotten = self.forget_layout(workspace_id).await;
         // SSH owns a separate inventory, but still needs the session cleanup
         // below. Never send remote identities through the local catalog gate.
         if !crate::ssh::projects::is_remote(workspace_id) {
@@ -4773,7 +4871,8 @@ impl DaemonSessionService {
             .await
             .map_err(|error| error.to_string())?;
         }
-        self.close_workspace_sessions_locked(workspace_id).await
+        self.close_workspace_sessions_locked(workspace_id).await?;
+        forgotten
     }
 
     /// Terminates every live session the daemon owns for a workspace and
@@ -4782,8 +4881,9 @@ impl DaemonSessionService {
     /// unregistering it from any daemon. Idempotent.
     pub async fn handle_close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
-        self.forget_layout(workspace_id);
-        self.close_workspace_sessions_locked(workspace_id).await
+        let forgotten = self.forget_layout(workspace_id).await;
+        self.close_workspace_sessions_locked(workspace_id).await?;
+        forgotten
     }
 
     /// The session half of a workspace removal; the caller holds `spawn_lock`

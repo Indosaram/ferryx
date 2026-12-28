@@ -1,8 +1,14 @@
 //! Layout store behavior: revisions, stale-base conflict, per-workspace isolation and the
 //! long-poll wake path. No wall-clock sleeps: the waiter is registered before the write, so the
 //! only ordering the test relies on is that its own write happens after it subscribed.
+use super::{LayoutPutError, SpawnRequestFingerprint, StoredSessionMeta, MAX_LAYOUT_BUCKETS};
+use crate::daemon::server::DaemonServer;
 use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedPaneDirection, SharedTab};
-use std::time::Duration;
+use ferryx_daemon::daemon::handover::CommitFault;
+use ferryx_daemon::daemon::pane_continuity::store::{
+    PaneContinuity, PaneKind, PaneRecord, PaneState, PANE_LAYOUTS_FILE_NAME,
+};
+use std::{path::Path, time::Duration};
 
 fn service() -> crate::daemon::server::DaemonServer {
     crate::daemon::server::DaemonServer::new_with_paths(None, None)
@@ -44,6 +50,7 @@ async fn layout_store_starts_empty_at_revision_zero() {
     // Reading does not create the document: a first publish still writes revision 1.
     let stored = service
         .put_layout("ws-unknown", 0, vec![tab("t1", "s1")])
+        .await
         .expect("revision 0 is the empty document's revision");
     assert_eq!(stored.revision, 1);
 }
@@ -86,6 +93,7 @@ async fn layout_store_drops_retired_changes_panes_instead_of_rejecting_them() {
     assert!(validate_layout_tabs(&tabs));
     let stored = service
         .put_layout("ws", 0, tabs)
+        .await
         .expect("a changes pane is not a refusal");
     assert_eq!(stored.revision, 1);
     let ids: Vec<&str> = stored.tabs.iter().map(|tab| tab.id.as_str()).collect();
@@ -109,10 +117,12 @@ async fn layout_store_put_bumps_revision() {
     let service = service().session_service;
     let first = service
         .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
         .expect("first publish");
     assert_eq!((first.revision, first.tabs.len()), (1, 1));
     let second = service
         .put_layout("ws", 1, vec![tab("t1", "s1"), split_tab("t2")])
+        .await
         .expect("second publish");
     assert_eq!(second.revision, 2);
     assert_eq!(second.tabs.len(), 2);
@@ -127,10 +137,15 @@ async fn layout_store_put_with_stale_base_conflicts_and_keeps_current() {
     let service = service().session_service;
     service
         .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
         .expect("first publish");
-    let conflict = service
+    let LayoutPutError::Conflict(conflict) = service
         .put_layout("ws", 0, vec![tab("t9", "s9")])
-        .expect_err("base 0 is stale once revision 1 exists");
+        .await
+        .expect_err("base 0 is stale once revision 1 exists")
+    else {
+        panic!("a stale base is a conflict");
+    };
     assert_eq!(conflict.revision, 1);
     assert_eq!(conflict.tabs, vec![tab("t1", "s1")]);
     // The rejected write left the stored document untouched.
@@ -143,15 +158,18 @@ async fn layout_store_isolates_workspaces() {
     let service = service().session_service;
     service
         .put_layout("a", 0, vec![tab("a1", "s1")])
+        .await
         .expect("a");
     service
         .put_layout("b", 0, vec![tab("b1", "s2")])
+        .await
         .expect("b");
     assert_eq!(service.layout("a").tabs, vec![tab("a1", "s1")]);
     assert_eq!(service.layout("b").tabs, vec![tab("b1", "s2")]);
     // A write to one workspace does not advance the other's revision.
     service
         .put_layout("a", 1, vec![tab("a2", "s3")])
+        .await
         .expect("a2");
     assert_eq!(service.layout("b").revision, 1);
 }
@@ -169,6 +187,7 @@ async fn layout_store_long_poll_wakes_on_put() {
     );
     service
         .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
         .expect("publish wakes the poll");
     let layout = tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
@@ -181,6 +200,7 @@ async fn layout_store_long_poll_answers_at_once_when_already_ahead() {
     let service = service().session_service;
     service
         .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
         .expect("publish");
     let layout = service.wait_layout("ws", 0, Duration::from_secs(30)).await;
     assert_eq!(layout.revision, 1);
@@ -191,6 +211,7 @@ async fn layout_store_long_poll_times_out_with_the_stored_document() {
     let service = service().session_service;
     service
         .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
         .expect("publish");
     // Waiting on the current revision with no writer must end at the timeout, not park forever.
     let layout = service
@@ -204,19 +225,23 @@ async fn layout_store_forgets_document_when_workspace_unregisters() {
     let service = service().session_service;
     service
         .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
         .expect("publish");
-    service.forget_layout("ws");
+    service.forget_layout("ws").await.expect("forgotten");
     let layout = service.layout("ws");
     assert_eq!(layout.revision, 0);
     assert!(layout.tabs.is_empty());
     // A forgotten workspace accepts a fresh revision-0 publish again.
-    assert!(service.put_layout("ws", 0, vec![tab("t1", "s1")]).is_ok());
+    assert!(service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
 async fn layout_store_long_poll_answers_at_once_after_a_revision_regression() {
-    // A fresh daemon (restart or handover) holds revision 0 while the client still remembers
-    // revision 5 from the old one: the poll must answer instead of parking until the timeout.
+    // A forgotten or evicted document reads as revision 0 while the client still remembers
+    // revision 5: the poll must answer instead of parking until the timeout.
     let service = service().session_service;
     let layout = tokio::time::timeout(
         Duration::from_secs(5),
@@ -229,41 +254,51 @@ async fn layout_store_long_poll_answers_at_once_after_a_revision_regression() {
 
 #[tokio::test]
 async fn layout_store_lru_bounds_buckets_and_refreshes_reads_and_writes() {
-    use super::MAX_LAYOUT_BUCKETS;
     let service = service().session_service;
     for index in 0..MAX_LAYOUT_BUCKETS {
         service
             .put_layout(&format!("ws-{index}"), 0, vec![])
+            .await
             .unwrap();
     }
     assert_eq!(service.layout("ws-0").revision, 1);
-    service.put_layout("ws-1", 1, vec![]).unwrap();
-    assert!(service.put_layout("ws-2", 0, vec![]).is_err());
+    service.put_layout("ws-1", 1, vec![]).await.unwrap();
+    assert!(service.put_layout("ws-2", 0, vec![]).await.is_err());
     // A rejected write to an absent workspace must not allocate or evict a bucket.
-    assert!(service.put_layout("missing", 1, vec![]).is_err());
-    assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
+    assert!(service.put_layout("missing", 1, vec![]).await.is_err());
+    assert_eq!(
+        service.pane_continuity.layouts().layouts.len(),
+        MAX_LAYOUT_BUCKETS
+    );
     for index in MAX_LAYOUT_BUCKETS..MAX_LAYOUT_BUCKETS + 64 {
         service
             .put_layout(&format!("ws-{index}"), 0, vec![])
+            .await
             .unwrap();
-        assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
+        assert_eq!(
+            service.pane_continuity.layouts().layouts.len(),
+            MAX_LAYOUT_BUCKETS
+        );
     }
     assert_eq!(service.layout("ws-0").revision, 1);
     assert_eq!(service.layout("ws-1").revision, 2);
     assert_eq!(service.layout("ws-2").revision, 1);
     assert_eq!(service.layout("ws-3").revision, 0);
-    assert!(service.put_layout("ws-3", 0, vec![]).is_ok());
-    assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
+    assert!(service.put_layout("ws-3", 0, vec![]).await.is_ok());
+    assert_eq!(
+        service.pane_continuity.layouts().layouts.len(),
+        MAX_LAYOUT_BUCKETS
+    );
 }
 
 #[tokio::test]
 async fn layout_store_eviction_wakes_a_parked_poll_without_retaining_a_bucket() {
-    use super::MAX_LAYOUT_BUCKETS;
     use futures_util::FutureExt;
     let service = service().session_service;
     for index in 0..MAX_LAYOUT_BUCKETS {
         service
             .put_layout(&format!("ws-{index}"), 0, vec![])
+            .await
             .unwrap();
     }
     let receivers = service.layout_generation.receiver_count();
@@ -274,23 +309,31 @@ async fn layout_store_eviction_wakes_a_parked_poll_without_retaining_a_bucket() 
     for index in 1..MAX_LAYOUT_BUCKETS {
         assert_eq!(service.layout(&format!("ws-{index}")).revision, 1);
     }
-    service.put_layout("new", 0, vec![]).unwrap();
+    service.put_layout("new", 0, vec![]).await.unwrap();
     let layout = tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
         .unwrap();
     assert_eq!(layout.revision, 0);
-    assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
+    assert_eq!(
+        service.pane_continuity.layouts().layouts.len(),
+        MAX_LAYOUT_BUCKETS
+    );
     assert!(!service
+        .pane_continuity
+        .layouts()
         .layouts
-        .lock()
-        .contains_key(&("ws-0".to_owned(), None)));
+        .iter()
+        .any(|layout| layout.workspace_id == "ws-0"));
     assert_eq!(service.layout_generation.receiver_count(), receivers);
 }
 
 #[tokio::test]
 async fn layout_store_unregister_handler_forgets_the_document() {
     let service = service().session_service;
-    service.put_layout("ws", 0, vec![tab("t1", "s1")]).unwrap();
+    service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
+        .unwrap();
     service.handle_unregister_workspace("ws").await.unwrap();
     assert_eq!(service.layout("ws"), SharedLayout::empty("ws"));
 }
@@ -306,6 +349,7 @@ async fn layout_store_isolates_worktree_buckets_of_one_workspace() {
     );
     let main = service
         .put_layout_for("ws", Some("main"), 0, vec![tab("main-1", "s1")])
+        .await
         .expect("main publish");
     assert_eq!(
         (main.revision, main.worktree_key.as_deref()),
@@ -313,6 +357,7 @@ async fn layout_store_isolates_worktree_buckets_of_one_workspace() {
     );
     let feature = service
         .put_layout_for("ws", Some("wt:feature-a"), 0, vec![tab("feature-1", "s2")])
+        .await
         .expect("feature publish");
     assert_eq!(
         (feature.revision, feature.worktree_key.as_deref()),
@@ -321,6 +366,7 @@ async fn layout_store_isolates_worktree_buckets_of_one_workspace() {
     // The second publish of one bucket leaves the other's revision and tabs untouched.
     service
         .put_layout_for("ws", Some("main"), 1, vec![tab("main-2", "s3")])
+        .await
         .expect("main republish");
     assert_eq!(
         service.layout_for("ws", Some("main")).tabs,
@@ -334,9 +380,13 @@ async fn layout_store_isolates_worktree_buckets_of_one_workspace() {
     // The legacy workspace-level bucket is a third, independent document.
     assert_eq!(service.layout("ws").revision, 0);
     // A stale base in one bucket conflicts with that bucket, never with a sibling.
-    let conflict = service
+    let LayoutPutError::Conflict(conflict) = service
         .put_layout_for("ws", Some("wt:feature-a"), 0, vec![tab("stale", "s4")])
-        .expect_err("base 0 is stale for this bucket");
+        .await
+        .expect_err("base 0 is stale for this bucket")
+    else {
+        panic!("a stale base is a conflict");
+    };
     assert_eq!(conflict.tabs, vec![tab("feature-1", "s2")]);
 }
 
@@ -346,20 +396,24 @@ async fn layout_store_forget_clears_every_worktree_bucket() {
     let service = service().session_service;
     service
         .put_layout("ws", 0, vec![tab("legacy", "s0")])
+        .await
         .unwrap();
     service
         .put_layout_for("ws", Some("main"), 0, vec![tab("m", "s1")])
+        .await
         .unwrap();
     service
         .put_layout_for("ws", Some("wt:feature-a"), 0, vec![tab("f", "s2")])
+        .await
         .unwrap();
     service
         .put_layout("other", 0, vec![tab("o", "s3")])
+        .await
         .unwrap();
     let mut parked =
         Box::pin(service.wait_layout_for("ws", Some("wt:feature-a"), 1, Duration::from_secs(30)));
     assert!(parked.as_mut().now_or_never().is_none());
-    service.forget_layout("ws");
+    service.forget_layout("ws").await.expect("forgotten");
     // The parked poll wakes on the forget and reads the empty document of its own bucket.
     let woken = tokio::time::timeout(Duration::from_secs(5), parked)
         .await
@@ -372,25 +426,33 @@ async fn layout_store_forget_clears_every_worktree_bucket() {
     assert_eq!(service.layout("other").revision, 1);
     assert!(service
         .put_layout_for("ws", Some("main"), 0, vec![])
+        .await
         .is_ok());
 }
 
 #[tokio::test]
 async fn layout_store_worktree_buckets_share_the_lru_bound() {
-    use super::MAX_LAYOUT_BUCKETS;
     let service = service().session_service;
     for index in 0..MAX_LAYOUT_BUCKETS {
         let workspace = format!("ws-{index}");
         service
             .put_layout_for(&workspace, Some("main"), 0, vec![])
+            .await
             .unwrap();
     }
-    assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
+    assert_eq!(
+        service.pane_continuity.layouts().layouts.len(),
+        MAX_LAYOUT_BUCKETS
+    );
     // One more bucket evicts the least recently touched one, whichever workspace it belonged to.
     service
         .put_layout_for("fresh", Some("main"), 0, vec![])
+        .await
         .unwrap();
-    assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
+    assert_eq!(
+        service.pane_continuity.layouts().layouts.len(),
+        MAX_LAYOUT_BUCKETS
+    );
     assert_eq!(service.layout_for("ws-0", Some("main")).revision, 0);
     assert_eq!(service.layout_for("fresh", Some("main")).revision, 1);
 }
@@ -876,4 +938,364 @@ fn layout_documents_keep_leaf_metadata_through_the_store() {
     let decoded: SharedLayout = serde_json::from_slice(&encoded).expect("deserialize");
     assert_eq!(decoded, document);
     assert_eq!(decoded.tabs[0].pane_tree.as_ref(), Some(&leaf));
+}
+
+/// A daemon whose durable files live in `root`, as a restarted or successor daemon finds them.
+fn daemon_in(root: &Path) -> DaemonServer {
+    let server = DaemonServer::new_with_paths(Some(root.join("config")), Some(root.join("auth")));
+    // The default retirement action exits the test process after a commit.
+    server.handover_manager.set_retirement_action(|| {});
+    server
+}
+
+#[tokio::test]
+async fn layout_survives_repeated_daemon_restarts_with_its_tabs_and_revision() {
+    let root = tempfile::tempdir().expect("daemon directory");
+    {
+        let service = daemon_in(root.path()).session_service;
+        for revision in 0..3 {
+            service
+                .put_layout_for("ws", Some("main"), revision, vec![split_tab("t1")])
+                .await
+                .expect("publish");
+        }
+    }
+    for _ in 0..2 {
+        let restarted = daemon_in(root.path());
+        let layout = restarted.session_service.layout_for("ws", Some("main"));
+        assert_eq!(layout.revision, 3);
+        assert_eq!(layout.tabs, vec![split_tab("t1")]);
+    }
+    let restarted = daemon_in(root.path());
+    let next = restarted
+        .session_service
+        .put_layout_for("ws", Some("main"), 3, vec![tab("t2", "s2")])
+        .await
+        .expect("the persisted revision is the next base");
+    assert_eq!(next.revision, 4);
+}
+
+#[tokio::test]
+async fn layout_handover_successor_reads_the_tabs_and_revision_of_its_predecessor() {
+    let root = tempfile::tempdir().expect("daemon directory");
+    let predecessor = daemon_in(root.path());
+    // Built before the write, like a candidate that loaded while its predecessor still served.
+    let successor = daemon_in(root.path());
+    let stored = predecessor
+        .session_service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
+        .expect("publish");
+    predecessor
+        .handover_manager
+        .force_prepared_for_test(root.path().join("legacy.sock"));
+    predecessor
+        .handover_manager
+        .commit_handover_v5(&predecessor.terminal_service)
+        .expect("commit");
+    successor
+        .session_service
+        .pane_continuity
+        .reload()
+        .await
+        .expect("reload");
+
+    assert_eq!(successor.session_service.layout("ws"), stored);
+    // The predecessor gave up its files: it neither writes nor changes what it serves.
+    assert_eq!(
+        predecessor
+            .session_service
+            .put_layout("ws", 1, vec![tab("late", "s9")])
+            .await,
+        Err(LayoutPutError::Unavailable)
+    );
+    predecessor
+        .session_service
+        .forget_layout("ws")
+        .await
+        .expect("nothing to forget after a handover");
+    assert_eq!(predecessor.session_service.layout("ws"), stored);
+    let next = successor
+        .session_service
+        .put_layout("ws", 1, vec![tab("t2", "s2")])
+        .await
+        .expect("the successor writes");
+    assert_eq!(next.revision, 2);
+}
+
+#[tokio::test]
+async fn layout_write_in_progress_at_the_commit_barrier_reaches_the_successor() {
+    let root = tempfile::tempdir().expect("daemon directory");
+    let predecessor = daemon_in(root.path());
+    let successor = daemon_in(root.path());
+    let manager = predecessor.handover_manager.clone();
+    manager.force_prepared_for_test(root.path().join("legacy.sock"));
+    let (committing, commit_started) = std::sync::mpsc::channel();
+    manager.notify_when_committing(committing);
+    let (entered, write_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let store = predecessor.session_service.pane_continuity.clone();
+    let writer = std::thread::spawn(move || {
+        store.update_layouts_blocking(|file| {
+            entered.send(()).expect("test is waiting");
+            released
+                .recv_timeout(Duration::from_secs(10))
+                .expect("released");
+            file.layouts.push(SharedLayout {
+                workspace_id: "ws".into(),
+                worktree_key: None,
+                revision: 1,
+                tabs: vec![tab("t1", "s1")],
+            });
+            Ok::<_, std::convert::Infallible>(())
+        })
+    });
+    write_entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the write is in progress");
+    let terminals = predecessor.terminal_service.clone();
+    let commit = std::thread::spawn(move || manager.commit_handover_v5(&terminals));
+    commit_started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the commit gate closed");
+    release.send(()).expect("writer is waiting");
+    writer
+        .join()
+        .expect("writer thread")
+        .expect("written")
+        .expect("accepted");
+    commit.join().expect("commit thread").expect("commit");
+    successor
+        .session_service
+        .pane_continuity
+        .reload()
+        .await
+        .expect("reload");
+
+    assert_eq!(successor.session_service.layout("ws").revision, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layout_put_racing_the_commit_barrier_is_in_the_successor_or_refused() {
+    let root = tempfile::tempdir().expect("daemon directory");
+    let predecessor = daemon_in(root.path());
+    let successor = daemon_in(root.path());
+    let manager = predecessor.handover_manager.clone();
+    manager.force_prepared_for_test(root.path().join("legacy.sock"));
+    let terminals = predecessor.terminal_service.clone();
+    let commit = tokio::task::spawn_blocking(move || manager.commit_handover_v5(&terminals));
+    let put = predecessor
+        .session_service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await;
+    commit.await.expect("commit task").expect("commit");
+    successor
+        .session_service
+        .pane_continuity
+        .reload()
+        .await
+        .expect("reload");
+
+    let read = successor.session_service.layout("ws");
+    match put {
+        Ok(stored) => assert_eq!(read, stored),
+        Err(error) => {
+            assert_eq!(error, LayoutPutError::Unavailable);
+            assert_eq!(read, SharedLayout::empty("ws"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn layout_writes_resume_after_each_failed_commit() {
+    let root = tempfile::tempdir().expect("daemon directory");
+    let server = daemon_in(root.path());
+    let manager = &server.handover_manager;
+    manager.force_prepared_for_test(root.path().join("legacy.sock"));
+    manager.inject_commit_fault(Some(CommitFault::DecisionWrite));
+    for revision in 0..2 {
+        manager
+            .commit_handover_v5(&server.terminal_service)
+            .expect_err("the decision write fails");
+        server
+            .session_service
+            .put_layout("ws", revision, vec![tab("t1", "s1")])
+            .await
+            .expect("the predecessor is still the owner");
+    }
+}
+
+#[tokio::test]
+async fn layout_failed_write_is_typed_and_leaves_the_served_document_unchanged() {
+    use futures_util::FutureExt;
+    let server = service();
+    let service = &server.session_service;
+    let stored = service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
+        .expect("publish");
+    let path = service
+        .remote_sessions_path
+        .with_file_name(PANE_LAYOUTS_FILE_NAME);
+    // A directory where the temporary file goes makes the write fail.
+    let blocker = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::create_dir(&blocker).expect("block the temporary file");
+    let mut parked = Box::pin(service.wait_layout("ws", 1, Duration::from_secs(30)));
+    assert!(parked.as_mut().now_or_never().is_none());
+    let generation = service.layout_generation.subscribe();
+
+    assert_eq!(
+        service.put_layout("ws", 1, vec![tab("t2", "s2")]).await,
+        Err(LayoutPutError::Unavailable)
+    );
+    assert!(service.forget_layout("ws").await.is_err());
+    assert_eq!(service.layout("ws"), stored);
+    assert!(!generation.has_changed().expect("sender alive"));
+
+    std::fs::remove_dir(&blocker).expect("unblock the temporary file");
+    let next = service
+        .put_layout("ws", 1, vec![tab("t2", "s2")])
+        .await
+        .expect("the retry is accepted");
+    let woken = tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .expect("a saved write wakes the poll");
+    assert_eq!(woken, next);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layout_concurrent_puts_at_one_revision_give_one_success_and_one_conflict() {
+    let server = service();
+    let service = &server.session_service;
+    let (first, second) = tokio::join!(
+        service.put_layout("ws", 0, vec![tab("a", "s1")]),
+        service.put_layout("ws", 0, vec![tab("b", "s2")]),
+    );
+    let (winner, loser) = match (first, second) {
+        (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+        outcome => panic!("expected one success and one conflict: {outcome:?}"),
+    };
+    assert_eq!(winner.revision, 1);
+    assert_eq!(loser, LayoutPutError::Conflict(winner.clone()));
+    assert_eq!(service.layout("ws"), winner);
+}
+
+/// Registers `live` as a session this daemon owns.
+fn insert_live_pane(service: &crate::daemon::session_service::DaemonSessionService) {
+    service.session_metadata.write().insert(
+        "live".into(),
+        StoredSessionMeta {
+            lineage: None,
+            spawned_agent: None,
+            client_request_id: "live-request".into(),
+            machine_session: None,
+            workspace_id: "ws-0".into(),
+            worktree: None,
+            cwd: "/work".into(),
+            provider_claim: None,
+            spawn_fingerprint: SpawnRequestFingerprint {
+                workspace_id: "ws-0".into(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+                requested_session_id: None,
+            },
+        },
+    );
+}
+
+#[tokio::test]
+async fn layout_eviction_spares_documents_with_a_live_or_restorable_pane() {
+    let server = service();
+    let service = &server.session_service;
+    insert_live_pane(service);
+    service
+        .pane_continuity
+        .update_records(|file| {
+            file.records.insert(
+                "lost".into(),
+                PaneRecord {
+                    session_id: "lost".into(),
+                    workspace_id: "ws-1".into(),
+                    worktree: None,
+                    cwd: "/work".into(),
+                    cols: 80,
+                    rows: 24,
+                    kind: PaneKind::Shell,
+                    agent_type: None,
+                    provider_session: None,
+                    agent_ended_at_ms: None,
+                    remove_panes: false,
+                    account_id: None,
+                    client_request_id: "lost-request".into(),
+                    processes: Vec::new(),
+                    state: PaneState::NotRunning,
+                    continuity: PaneContinuity::default(),
+                    attempts: 0,
+                    last_attempt_at_ms: None,
+                    replacement_id: None,
+                    recovered_from: None,
+                    exit_code: None,
+                    reason: None,
+                    updated_at_ms: 1,
+                },
+            );
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .await
+        .expect("records written")
+        .expect("accepted");
+    for index in 0..MAX_LAYOUT_BUCKETS {
+        let session = match index {
+            0 => "live",
+            1 => "lost",
+            _ => "gone",
+        };
+        service
+            .put_layout(&format!("ws-{index}"), 0, vec![tab("t", session)])
+            .await
+            .expect("fill");
+    }
+
+    service.put_layout("new", 0, vec![]).await.expect("publish");
+
+    assert_eq!(service.layout("ws-0").revision, 1);
+    assert_eq!(service.layout("ws-1").revision, 1);
+    assert_eq!(service.layout("ws-2").revision, 0);
+}
+
+#[tokio::test]
+async fn layout_eviction_takes_the_oldest_when_every_document_has_a_live_pane() {
+    let server = service();
+    let service = &server.session_service;
+    service
+        .pane_continuity
+        .update_layouts(|file| {
+            file.layouts = (0..MAX_LAYOUT_BUCKETS)
+                .map(|index| SharedLayout {
+                    workspace_id: format!("ws-{index}"),
+                    worktree_key: None,
+                    revision: 1,
+                    tabs: vec![tab("t", "live")],
+                })
+                .collect();
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .await
+        .expect("layouts written")
+        .expect("accepted");
+    insert_live_pane(service);
+
+    service.put_layout("new", 0, vec![]).await.expect("publish");
+
+    assert_eq!(
+        service.pane_continuity.layouts().layouts.len(),
+        MAX_LAYOUT_BUCKETS
+    );
+    assert_eq!(service.layout("ws-0").revision, 0);
+    assert_eq!(service.layout("ws-1").revision, 1);
 }

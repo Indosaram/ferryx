@@ -1004,6 +1004,12 @@ impl DaemonServer {
             .await?;
             self.handover_manager.set_lock_files(lock_files);
         }
+        // The store was read at construction. The previous owner may have written since, and
+        // writes nothing once its locks are ours, so this read is the one to serve. A committed
+        // successor must not end its start over it.
+        if let Err(error) = self.session_service.pane_continuity.reload().await {
+            tracing::error!(%error, "Could not reload the pane continuity files");
+        }
         // Publish who owns the locks so launchers can tell this daemon from a reused pid, and
         // clear the launcher's pending-start marker. A failure only weakens admission to
         // Unknown (never a second start), so it is logged rather than fatal.
