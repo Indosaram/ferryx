@@ -40,7 +40,7 @@ type SessionRow = {
   running: boolean;
   title: string;
   agentType?: string;
-  continuity?: { state: "restoring" | "failed"; owned: boolean; reason?: string };
+  continuity?: { state: "restoring" | "restored" | "failed"; owned: boolean; reason?: string; recoveredFrom?: string };
 };
 
 type SessionsPayload = { revision: string; completeness: string; sessions: SessionRow[] };
@@ -1057,7 +1057,7 @@ describe("RemoteApp machine inventory selection", () => {
     const row = await findSidebarRow("ws-ferryx", "main");
     await act(async () => { fireEvent.click(row); });
     const retry = await screen.findByRole("button", { name: "Retry" });
-    await act(async () => openRemoteTerminalView());
+    // A shell opens in the terminal view already; with no process it draws the notice only.
     await act(async () => { fireEvent.click(retry); });
     await waitFor(() => expect(harness.postPaths()).toContain(restorePath));
 
