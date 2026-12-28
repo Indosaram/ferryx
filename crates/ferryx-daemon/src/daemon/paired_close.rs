@@ -776,6 +776,12 @@ impl DaemonSessionService {
         self.close_gate(host_id).unanswered.lock().clone()
     }
 
+    /// Returns once the send of `host_id` that is running now has finished. Sends nothing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn close_send_finished_for_test(&self, host_id: &str) {
+        drop(self.close_gate(host_id).sending.lock().await);
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn expire_close_send_for_test(&self, host_id: &str) {
         self.close_gate(host_id).expired.notify_one();

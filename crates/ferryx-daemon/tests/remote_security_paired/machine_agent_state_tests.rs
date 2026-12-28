@@ -2456,6 +2456,13 @@ async fn a_close_is_delivered_while_the_offline_pause_is_still_running() {
             .close_with(&local, true)
             .await
             .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+        // A slow owner is still being told after the user was answered. A send that the pause had
+        // held back would end unanswered and leave the intent.
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            sessions.close_send_finished_for_test(&descriptor.host_id),
+        )
+        .await?;
 
         let left = sessions.close_intents().await;
         anyhow::ensure!(
