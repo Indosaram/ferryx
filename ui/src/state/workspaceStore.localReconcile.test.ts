@@ -915,6 +915,20 @@ describe("restored local panes", () => {
     unmount();
   });
 
+  it("shows and clears a pane the daemon could not save when the daemon announces it", async () => {
+    setWorkspaceSnapshot("local", stateWith([{ ...session("unsaved-s", "local", "backend-u"), remoteConnectionState: undefined }]));
+    const { unmount } = renderHook(() => useWorkspaceStore({ workspaceId: "local" }));
+    const shown = () => getWorkspaceSnapshot("local")?.sessions["unsaved-s"]?.continuity;
+    for (const continuity of [{ state: "none", owned: false, reason: "notSaved" }, { state: "none", owned: true }]) {
+      listTerminalSessionsMock.mockResolvedValue([{ sessionId: "backend-u", worktreePath: null, running: true, continuity }]);
+      const changed = waitForSnapshotUpdate(() => shown()?.owned === continuity.owned);
+      act(() => { localPanesChanged?.(); });
+      await changed;
+      expect(shown()).toEqual(continuity);
+    }
+    unmount();
+  });
+
   it("leaves panes alone when the daemon reports no continuity", async () => {
     const state = stateWith([session("old-s", "local", "old-b")]);
     setWorkspaceSnapshot("local", state);
