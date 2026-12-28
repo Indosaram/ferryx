@@ -30,7 +30,11 @@ import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
-import { decisionShortcutIndex, useDecisionCardChrome } from "./DockedDecisionShelf";
+import {
+  decisionShortcutIndex,
+  useDecisionCardChrome,
+  type DecisionShelfItem,
+} from "./DockedDecisionShelf";
 import { referenceMentionPathIsSafe, referenceMentionPathOf } from "./referenceFiles";
 import type { ReferenceFileReceipt } from "./referenceTypes";
 import { ReferenceAnswerAttachments } from "./promptAttach/ReferenceAnswerAttachments";
@@ -108,6 +112,8 @@ function agentName(agent: string): string {
       return "Claude";
     case "codex":
       return "Codex";
+    case "gemini":
+      return "Gemini";
     case "omo":
       return "OmO";
     default:
@@ -892,3 +898,99 @@ export function ReferencePromptCard({
     </section>
   );
 }
+
+/** Universal `AgentControlOp::Ask` inbox ask shape bridged into `ReferencePromptCard`. */
+export interface InboxAskPromptInput {
+  readonly itemId: string;
+  readonly sessionId: string;
+  readonly question: string;
+  readonly options?: readonly (string | { readonly label: string; readonly description?: string | null })[];
+  readonly allowFreeText?: boolean;
+  readonly title?: string;
+  readonly agent?: string;
+  readonly body?: string | null;
+}
+
+export interface InboxAskSubmitAnswer {
+  readonly askId: string;
+  readonly optionIndex?: number;
+  readonly answer: string;
+}
+
+/**
+ * Convert a universal `AgentControlOp::Ask` inbox item into a `ReferencePrompt` so it renders
+ * with full mobile (44px+ touch targets) and desktop (compact + 1-9 keyboard shortcuts) parity.
+ */
+export function inboxAskToReferencePrompt(ask: InboxAskPromptInput): ReferencePrompt {
+  const baseOptions = (ask.options ?? []).map((opt) =>
+    typeof opt === "string" ? { label: opt } : { label: opt.label, description: opt.description ?? null },
+  );
+  const allowFreeText = ask.allowFreeText !== false;
+  const customOptionIndex = allowFreeText ? baseOptions.length : null;
+  const options = allowFreeText
+    ? [...baseOptions, { label: "Type a custom answer" }]
+    : baseOptions;
+
+  return {
+    id: ask.itemId,
+    agent: ask.agent ?? "agent",
+    kind: "question",
+    title: ask.title ?? "Question",
+    question: ask.question,
+    body: ask.body ?? null,
+    options,
+    multiSelect: false,
+    customOptionIndex,
+  };
+}
+
+/**
+ * Build a `DecisionShelfItem` for a universal `AgentControlOp::Ask` inbox ask backed by
+ * `ReferencePromptCard`, ready to coexist in `DockedDecisionShelf` alongside OMO/provider cards.
+ */
+export function inboxAskDecisionShelfItem(
+  ask: InboxAskPromptInput,
+  handlers: {
+    readonly onSubmit: (answer: InboxAskSubmitAnswer) => Promise<boolean> | boolean;
+    readonly onAnswered?: (toMessageBox: boolean) => void;
+    readonly answerScope?: string;
+    readonly error?: string | null;
+  },
+): DecisionShelfItem {
+  const prompt = inboxAskToReferencePrompt(ask);
+  const optionLabels = (ask.options ?? []).map((opt) => (typeof opt === "string" ? opt : opt.label));
+
+  return {
+    id: ask.itemId,
+    label: ask.title ?? ask.question,
+    kind: "question",
+    content: (
+      <ReferencePromptCard
+        key={ask.itemId}
+        prompt={prompt}
+        screenRevision={`inbox:${ask.itemId}`}
+        answerScope={handlers.answerScope ?? ask.sessionId}
+        error={handlers.error}
+        onAnswered={handlers.onAnswered}
+        onAnswer={async (payload) => {
+          const { optionIndex, customText } = payload.answer;
+          if (typeof customText === "string" && customText.trim().length > 0) {
+            return await handlers.onSubmit({
+              askId: ask.itemId,
+              answer: customText.trim(),
+            });
+          }
+          if (typeof optionIndex === "number" && optionIndex >= 0 && optionIndex < optionLabels.length) {
+            return await handlers.onSubmit({
+              askId: ask.itemId,
+              optionIndex,
+              answer: optionLabels[optionIndex] ?? "",
+            });
+          }
+          return false;
+        }}
+      />
+    ),
+  };
+}
+

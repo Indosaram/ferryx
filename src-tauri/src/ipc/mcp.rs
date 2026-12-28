@@ -617,6 +617,76 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     Ok(McpToolCallResult::ok_json(&value))
                 }
 
+                // --- Universal Agent Ask-User ---
+                crate::mcp::tools_ask_user::TOOL_NAME => {
+                    let parsed = crate::mcp::tools_ask_user::parse_and_validate_args(&args)?;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+                    let request_id = format!("mcp-ask-{}", uuid::Uuid::new_v4());
+                    let payload = crate::agent_control::AskPayload {
+                        request_id,
+                        session_id: parsed.session_id.clone(),
+                        question: parsed.question.clone(),
+                        options: parsed.wire_option_labels(),
+                        expires_at_ms: Some(now_ms.saturating_add(parsed.timeout_ms)),
+                        hold: crate::agent_control::AskHold {
+                            blocking: parsed.blocking,
+                            replace_key: parsed.replace_key.clone(),
+                            secret_request: None,
+                        },
+                        deliver_to_session: parsed.deliver_to_session,
+                        expected_conversation_id: parsed.expected_conversation_id.clone(),
+                    };
+                    let req = DaemonRequest::AgentControl {
+                        request: crate::agent_control::AgentControlOp::Ask(payload),
+                        host_id: None,
+                        supervisor_fence: None,
+                        supervisor_account: None,
+                        supervisor_id: None,
+                    };
+                    let wait_budget = std::time::Duration::from_millis(parsed.timeout_ms);
+                    let resp = if parsed.blocking {
+                        match tokio::time::timeout(wait_budget, daemon.send_request_one_shot(req))
+                            .await
+                        {
+                            Ok(Ok(resp)) => resp,
+                            Ok(Err(err)) => {
+                                return Err(crate::mcp::tools_ask_user::map_ask_user_error(
+                                    &err.code,
+                                    err.message,
+                                ));
+                            }
+                            Err(_) => {
+                                return Err(McpToolError::internal(
+                                    crate::mcp::tools_ask_user::ASK_USER_TIMEOUT_CODE,
+                                    "ask-user timed out before the user answered",
+                                ));
+                            }
+                        }
+                    } else {
+                        daemon.send_request_one_shot(req).await.map_err(|err| {
+                            crate::mcp::tools_ask_user::map_ask_user_error(&err.code, err.message)
+                        })?
+                    };
+                    match resp {
+                        DaemonResponse::AgentControlOk { result } => {
+                            let formatted =
+                                crate::mcp::tools_ask_user::format_ask_user_reply(&parsed, &result)?;
+                            Ok(McpToolCallResult::ok_json(&formatted))
+                        }
+                        DaemonResponse::Error { code, message, .. } => {
+                            Err(crate::mcp::tools_ask_user::map_ask_user_error(
+                                &code, message,
+                            ))
+                        }
+                        _ => Err(McpToolError::internal(
+                            "UNEXPECTED_RESPONSE",
+                            "unexpected daemon response for AgentControlOp::Ask",
+                        )),
+                    }
+                }
+
                 other => Err(McpToolError::not_found(other)),
             }
         })

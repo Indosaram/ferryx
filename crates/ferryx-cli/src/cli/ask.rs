@@ -300,6 +300,8 @@ fn base_payload(
         options,
         expires_at_ms: Some(now_ms().saturating_add(timeout.as_millis() as u64)),
         hold: AskHold::default(),
+        deliver_to_session: false,
+        expected_conversation_id: None,
     }
 }
 

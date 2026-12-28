@@ -248,7 +248,7 @@ fn is_zero_u64(value: &u64) -> bool {
 
 impl AgentControlOp {
     /// Returns the optional `expected_conversation_id` precondition carried by `Send`, `Deliver`,
-    /// or `ScheduledSend` operations.
+    /// `ScheduledSend`, or `Ask` operations.
     pub fn expected_conversation_id(&self) -> Option<&str> {
         match self {
             Self::Send {
@@ -262,12 +262,17 @@ impl AgentControlOp {
             | Self::ScheduledSend(ScheduledSendPayload {
                 expected_conversation_id,
                 ..
+            })
+            | Self::Ask(AskPayload {
+                expected_conversation_id,
+                ..
             }) => expected_conversation_id.as_deref(),
             _ => None,
         }
     }
 
-    /// Send, Answer and Stop type into the pane. They are never retried with a new request id.
+    /// Send, Answer, Stop, Deliver, Spawn, and `Ask` with `deliver_to_session: true` type into
+    /// the pane. They are never retried with a new request id.
     pub fn is_input_mutation(&self) -> bool {
         match self {
             Self::Send { .. }
@@ -275,6 +280,7 @@ impl AgentControlOp {
             | Self::Stop { .. }
             | Self::Deliver { .. }
             | Self::Spawn { .. } => true,
+            Self::Ask(payload) if payload.deliver_to_session => true,
             Self::List
             | Self::Read { .. }
             | Self::Wait { .. }
@@ -390,6 +396,16 @@ pub struct AskPayload {
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    /// When `true`, also deliver the human's clicked/typed answer into `session_id` via `Deliver`
+    /// (enforcing the exact same agent-control/pane-write policy checks as `Deliver` plus any
+    /// `expected_conversation_id` precondition). Defaults to `false`, returning the structured
+    /// answer directly to the awaiting CLI/MCP caller even when PTY typing is disabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deliver_to_session: bool,
+    /// Optional active conversation/provider session ID precondition. Checked before opening the
+    /// ask and again before delivering the answer to the session when `deliver_to_session` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_conversation_id: Option<String>,
     /// `blocking`, `replaceKey` and `secretRequest`, flattened beside the fields above; each is
     /// defaulted and left off the wire when unset.
     #[serde(flatten)]
@@ -829,6 +845,8 @@ mod tests {
             question: "Ship it?".into(),
             options: Vec::new(),
             expires_at_ms: None,
+            deliver_to_session: false,
+            expected_conversation_id: None,
             hold: AskHold::default(),
         };
         assert_eq!(
@@ -968,5 +986,55 @@ mod tests {
         assert!(validate_expected_conversation_id("conv\rA").is_err());
         assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN + 1)).is_err());
         assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN)).is_ok());
+    }
+
+    #[test]
+    fn ask_user_payload_serde_and_mutation_class() {
+        // Legacy payload without deliverToSession or expectedConversationId deserializes cleanly.
+        let legacy: AskPayload = serde_json::from_value(serde_json::json!({
+            "requestId": "req-1",
+            "sessionId": "s-1",
+            "question": "Pick one?",
+            "options": ["A", "B"],
+            "blocking": true
+        }))
+        .expect("legacy AskPayload should deserialize");
+        assert!(!legacy.deliver_to_session);
+        assert_eq!(legacy.expected_conversation_id, None);
+        assert!(legacy.hold.blocking);
+
+        let plain_op = AgentControlOp::Ask(legacy.clone());
+        assert!(!plain_op.is_input_mutation());
+        assert_eq!(plain_op.expected_conversation_id(), None);
+
+        // deliver_to_session: true classifies Ask as an input mutation (same as Deliver)
+        // and carries expected_conversation_id through the conversation guard accessor.
+        let guarded_ask = AskPayload {
+            request_id: "req-2".into(),
+            session_id: "s-1".into(),
+            question: "Deploy to prod?".into(),
+            options: vec!["Yes".into(), "No".into()],
+            expires_at_ms: Some(99_999),
+            deliver_to_session: true,
+            expected_conversation_id: Some("conv-42".into()),
+            hold: AskHold {
+                blocking: true,
+                replace_key: None,
+                secret_request: None,
+            },
+        };
+        let wire = serde_json::to_value(&guarded_ask).unwrap();
+        assert_eq!(wire["deliverToSession"], true);
+        assert_eq!(wire["expectedConversationId"], "conv-42");
+        let round_trip: AskPayload = serde_json::from_value(wire).unwrap();
+        assert_eq!(round_trip, guarded_ask);
+
+        let guarded_op = AgentControlOp::Ask(guarded_ask);
+        assert!(guarded_op.is_input_mutation());
+        assert_eq!(guarded_op.expected_conversation_id(), Some("conv-42"));
+        assert_eq!(
+            required_capability(&guarded_op, Some("host-1")),
+            AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY
+        );
     }
 }

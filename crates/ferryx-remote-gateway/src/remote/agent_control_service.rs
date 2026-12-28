@@ -1790,7 +1790,7 @@ pub async fn dispatch_with_runtime(
         }
         AgentControlOp::Ask(mut payload) => {
             let hold = std::mem::take(&mut payload.hold);
-            team_ask(state, payload, hold).await
+            team_ask_authorized(state, payload, hold, authorize).await
         }
         AgentControlOp::InboxAnswer(payload) => team_inbox_answer(state, payload).await,
         AgentControlOp::InboxCancel(payload) => team_inbox_cancel(state, payload).await,
@@ -2764,6 +2764,19 @@ pub async fn team_ask(
     payload: ferryx_agent_control_proto::AskPayload,
     hold: ferryx_agent_control_proto::AskHold,
 ) -> Result<serde_json::Value, ScopeError> {
+    team_ask_authorized(state, payload, hold, None).await
+}
+
+/// [`team_ask`] with an optional caller authorizer. When `payload.deliver_to_session` is `true`,
+/// the same pane-write policy checks and `expected_conversation_id` precondition as `Deliver` are
+/// enforced both before opening the ask and again before delivering the human's answer into the
+/// target session.
+pub async fn team_ask_authorized(
+    state: &Arc<RemoteGatewayState>,
+    payload: ferryx_agent_control_proto::AskPayload,
+    hold: ferryx_agent_control_proto::AskHold,
+    authorize: Option<AsyncAuthorizer>,
+) -> Result<serde_json::Value, ScopeError> {
     use crate::agent_control::inbox::{DeliveryChannel, InboxKind, OpenAskRequest};
     let now = reference_input::SystemReferenceClock.now_ms();
     if payload.expires_at_ms.is_some_and(|expires| expires <= now) {
@@ -2778,10 +2791,31 @@ pub async fn team_ask(
             "a secret request always waits for its answer; --no-wait is refused",
         ));
     }
+    if payload.deliver_to_session && hold.secret_request.is_some() {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::InvalidRequest,
+            "a secret request cannot be delivered to a session",
+        ));
+    }
+    if payload.deliver_to_session {
+        if let Some(auth) = &authorize {
+            auth.authorize().await?;
+        }
+    }
+    if payload.expected_conversation_id.is_some() {
+        enforce_conversation_guard(
+            state,
+            &payload.session_id,
+            payload.expected_conversation_id.as_deref(),
+        )?;
+    }
     live(state, &payload.session_id).await?;
     let team = team_machine(state).await?;
     let inbox = team.inbox.clone();
     let session_id = payload.session_id.clone();
+    let deliver_to_session = payload.deliver_to_session;
+    let expected_conversation_id = payload.expected_conversation_id.clone();
+    let ask_request_id = payload.request_id.clone();
     let timeout = payload
         .expires_at_ms
         .map_or(ASK_HOLD_DEFAULT, |expires| {
@@ -2872,6 +2906,47 @@ pub async fn team_ask(
             settled["selectedOption"] = serde_json::json!(index);
         }
         settled["answer"] = serde_json::json!(answer);
+        if deliver_to_session {
+            enforce_conversation_guard(state, &session_id, expected_conversation_id.as_deref())?;
+            let deliver_authorize = with_conversation_guard_authorize(
+                state,
+                session_id.clone(),
+                expected_conversation_id,
+                authorize,
+            );
+            let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
+            let deliver_req_id = format!("{ask_request_id}:deliver");
+            let report = match deliver_authorize {
+                Some(auth) => {
+                    DELIVER_ASYNC_AUTHORIZE
+                        .scope(
+                            auth,
+                            crate::agent_control::delivery::deliver(
+                                state,
+                                &session_id,
+                                answer,
+                                deliver_req_id,
+                                deadline,
+                                None,
+                            ),
+                        )
+                        .await?
+                }
+                None => {
+                    crate::agent_control::delivery::deliver(
+                        state,
+                        &session_id,
+                        answer,
+                        deliver_req_id,
+                        deadline,
+                        None,
+                    )
+                    .await?
+                }
+            };
+            settled["delivered"] = serde_json::json!(true);
+            settled["delivery"] = serde_json::to_value(&report).map_err(team_store_error)?;
+        }
     }
     Ok(serde_json::json!({ "inbox": settled }))
 }
