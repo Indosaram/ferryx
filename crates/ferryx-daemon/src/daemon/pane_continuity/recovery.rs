@@ -68,6 +68,10 @@ impl RecoveryPlan {
         self.queue.lock().pop_front()
     }
 
+    pub(super) fn orphan_ids(&self) -> Vec<String> {
+        self.orphans.lock().iter().cloned().collect()
+    }
+
     pub(super) fn forget_orphan(&self, session_id: &str) {
         self.orphans.lock().remove(session_id);
     }

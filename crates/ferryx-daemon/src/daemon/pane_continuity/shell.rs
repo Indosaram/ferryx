@@ -99,7 +99,7 @@ async fn shell_spawn(record: &PaneRecord) -> (SpawnOptions, RestoreSpawn) {
 /// A record for a layout leaf that has none, at the root of the worktree its layout names. An
 /// external worktree is published only as a digest of its path, so its pane opens at the
 /// workspace root.
-fn unrecorded_pane(store: &PaneContinuityStore, session_id: &str) -> Option<PaneRecord> {
+pub(super) fn unrecorded_pane(store: &PaneContinuityStore, session_id: &str) -> Option<PaneRecord> {
     let layouts = store.layouts();
     let mut found: Option<(&str, Option<&str>)> = None;
     for layout in &layouts.layouts {

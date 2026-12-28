@@ -154,13 +154,11 @@ fn browser_login_handoff_capability_is_advertised_only_for_machine_control() {
 }
 
 #[test]
-fn pane_continuity_capability_is_not_advertised_yet() {
+fn pane_continuity_capability_is_advertised_only_for_machine_control() {
     let cap = ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
-    for flags in 0..64u8 {
-        let flag = |bit: u8| flags & (1 << bit) != 0;
-        let names = gateway_capability_names(flag(0), flag(1), flag(2), flag(3), flag(4), flag(5));
-        assert!(!names.contains(&cap), "flags {flags:#08b}");
-    }
+    assert!(gateway_capability_names(true, true, true, false, false, false).contains(&cap));
+    assert!(!gateway_capability_names(true, true, false, true, true, true).contains(&cap));
+    assert!(!gateway_capability_names(false, true, true, true, true, true).contains(&cap));
 }
 
 #[tokio::test]

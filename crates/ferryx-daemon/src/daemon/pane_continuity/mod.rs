@@ -2,6 +2,7 @@
 //! after it loses them.
 
 pub mod generation;
+mod listing;
 pub mod records;
 pub mod recovery;
 pub mod resume;

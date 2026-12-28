@@ -1659,7 +1659,7 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::ListSessionSummaries) => {
                     use futures_util::stream::{self, StreamExt};
-                    let sessions = stream::iter(self.session_router.list_sessions().await)
+                    let mut sessions: Vec<_> = stream::iter(self.session_router.list_sessions().await)
                         .map(|session_id| async move {
                             if self.handover_manager.session_not_owned(&session_id) {
                                 return None;
@@ -1692,6 +1692,26 @@ impl DaemonServer {
                         .filter_map(std::future::ready)
                         .collect()
                         .await;
+                    // Panes without a process are still panes of this daemon.
+                    for session_id in self.session_service.processless_ids() {
+                        if sessions.iter().any(|entry| entry.session_id == session_id) {
+                            continue;
+                        }
+                        if let Some(DaemonResponse::DescribeSessionOk { session, daemon_epoch }) = self
+                            .session_service
+                            .describe_processless(&session_id, self.epoch)
+                        {
+                            sessions.push(crate::daemon::protocol::SessionSummaryEntry {
+                                session_id,
+                                cwd: session.cwd,
+                                running: false,
+                                daemon_epoch,
+                                incarnation: None,
+                                target_epoch: None,
+                                continuity: session.continuity,
+                            });
+                        }
+                    }
                     DaemonResponse::ListSessionSummariesOk { epoch: self.epoch, sessions }
                 }
                 Ok(DaemonRequest::DescribeLiveSessions) => {
@@ -1863,7 +1883,10 @@ impl DaemonServer {
                             return;
                         }
                     } else {
-                        daemon_session_not_found(&session_id, "daemon_attach")
+                        self.session_service.name_replacement(
+                            daemon_session_not_found(&session_id, "daemon_attach"),
+                            &session_id,
+                        )
                     }
                 }
                 Ok(DaemonRequest::SaveSession { session }) => {

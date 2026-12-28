@@ -110,6 +110,7 @@ pub fn gateway_capability_names(
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_CAPABILITY);
         capabilities.push(crate::remote::machine_protocol::LAYOUT_SYNC_CAPABILITY);
         capabilities.push(crate::daemon::protocol::WORKSPACE_VIEW_CAPABILITY);
+        capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
         capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
         capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);

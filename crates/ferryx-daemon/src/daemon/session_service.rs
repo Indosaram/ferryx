@@ -1469,6 +1469,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         Box::pin(self.0.retry_pane_restore(session_id))
     }
 
+    fn replaced_session(&self, session_id: &str) -> Option<String> {
+        self.0.replaced_session(session_id)
+    }
+
     fn machine_detail_routed<'a>(
         &'a self,
         id: &'a str,
@@ -2984,6 +2988,9 @@ impl DaemonSessionService {
             .session_metadata
             .try_read_until(deadline)
             .ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
+        if self.replaced_session(&target.session_id).is_some() {
+            return Err("SESSION_NOT_FOUND".into());
+        }
         let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
         let Some(session) = meta.machine_session.as_ref() else {
             drop(metadata);

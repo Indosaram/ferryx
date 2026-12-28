@@ -166,6 +166,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
         capabilities.push(crate::daemon::control::CONTROL_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY.into());
         capabilities
     }
 
@@ -216,8 +217,13 @@ impl DaemonServer {
                     })),
                 },
             }
+        } else if let Some(response) = self
+            .session_service
+            .describe_processless(session_id, self.epoch)
+        {
+            response
         } else {
-            DaemonResponse::Error {
+            let missing = DaemonResponse::Error {
                 message: format!("Session '{session_id}' not found"),
                 code: Some("SESSION_NOT_FOUND".to_string()),
                 details: Some(serde_json::json!({
@@ -227,7 +233,8 @@ impl DaemonServer {
                     "recoveryOutcome": "retryable",
                     "reason": "scoped_missing",
                 })),
-            }
+            };
+            self.session_service.name_replacement(missing, session_id)
         }
     }
 }
