@@ -1726,21 +1726,27 @@ describe("startup replacement lookups", () => {
 
   it("shares one deadline across every workspace when the daemon does not answer", async () => {
     vi.useFakeTimers();
-    // Earlier blocks leave their recovery probes in this mock's call history.
+    // Earlier blocks leave their own calls in this mock's history.
     tauriMocks.describeTerminal.mockReset();
     tauriMocks.describeTerminal.mockImplementation(() => new Promise(() => {}));
     const first = persistedSingleTerminal("ws-a", "saved-a");
     const second = persistedSingleTerminal("ws-b", "saved-b");
     const session = { ...first, workspaces: { ...first.workspaces, ...second.workspaces } };
     let preloaded = false;
+    const asked = () => tauriMocks.describeTerminal.mock.calls.map(([id]) => id);
 
     const preload = preloadWorkspaceSnapshots(["ws-a", "ws-b"], session as never,
       async () => [{ sessionId: "another-pane", running: true }], async () => null)
       .then(() => { preloaded = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    // The replacement lookups startup waits for, both asked at once.
+    expect(asked()).toEqual(["saved-a", "saved-b"]);
+    expect(preloaded).toBe(false);
     await vi.advanceTimersByTimeAsync(REPLACEMENT_LOOKUP_DEADLINE_MS);
 
     expect(preloaded).toBe(true);
-    expect(tauriMocks.describeTerminal.mock.calls.map(([id]) => id).sort()).toEqual(["saved-a", "saved-b"]);
+    // Then each restored pane's suspension check (sessionLifecycle), which nothing waits for.
+    expect(asked()).toEqual(["saved-a", "saved-b", "saved-a", "saved-b"]);
     await preload;
   });
 });
