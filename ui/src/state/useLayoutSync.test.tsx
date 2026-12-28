@@ -231,28 +231,49 @@ function hostSessionRow(backendSessionId: string) {
 }
 
 describe("useLayoutSync standalone tabs", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
   it("publishes a tab it cannot show back unchanged after a local split", async () => {
     const unknown: SharedTab = {
       id: "board", kind: "whiteboard", label: "Board", pinned: false, paneTree: null,
       content: { paneKind: "whiteboard" },
     };
+    vi.useFakeTimers();
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
     parkedRead(doc(1, [unknown, terminalTab("tab", "backend-1")]));
+    mocks.layoutPut.mockClear();
     mocks.layoutPut.mockImplementation(async (_workspaceId: string, baseRevision: number, tabs: SharedTab[]) => ({
       layout: doc(baseRevision + 1, tabs),
       conflict: false,
     }));
     const { calls, handle, unmount } = renderSync({ project: localProject(), state: stateWith([], null) });
-    await waitFor(() => expect(calls.some((action) => action.type === "RESTORE_WORKSPACE")).toBe(true));
+    await settle();
+    expect(calls.some((action) => action.type === "RESTORE_WORKSPACE")).toBe(true);
 
+    // The store adds a split's leaf and its session at once; the backend id follows the spawn.
+    const s2: TerminalSession = {
+      id: "s2", cwd: REPO_ROOT, workspaceId: "ws", worktree: null, backendSessionId: null, lifecycle: "working", reconnectLifecycle: "spawning",
+    };
     act(() => handle.setState((state) => ({
       ...state,
+      sessions: { ...state.sessions, s2 },
       layout: layoutReducer(state.layout, { type: "SPLIT_PANE", tabId: "tab", direction: "horizontal", sessionId: "s2" }),
     })));
+    await settle();
+    expect(mocks.layoutPut).not.toHaveBeenCalled();
+    act(() => handle.setState((state) => {
+      expect(Object.values(state.layout.layoutsByTabId?.tab?.sessionIdsByLeafId ?? {})).toContain("s2");
+      return { ...state, sessions: { ...state.sessions, s2: { ...s2, backendSessionId: "backend-2" } } };
+    }));
+    await settle();
 
-    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
+    expect(mocks.layoutPut).toHaveBeenCalled();
     const tabs = mocks.layoutPut.mock.calls.at(-1)?.[2] as SharedTab[];
     expect(tabs.map((tab) => tab.id)).toEqual(["board", "tab"]);
     expect(tabs[0]).toEqual(unknown);
+    expect(tabs[1].paneTree).toMatchObject({
+      type: "split", first: { backendSessionId: "backend-1" }, second: { backendSessionId: "backend-2" },
+    });
     unmount();
   });
 });
@@ -572,7 +593,12 @@ describe("useLayoutSync transport scoping", () => {
 
     // A local layout change publishes into the same bucket.
     act(() => {
-      handle.setState((state) => ({ ...state, layout: createLayoutState([{ id: "tab", label: "tab", sessionId: "s1" }], "tab") }));
+      const s1: TerminalSession = {
+        id: "s1", cwd: featureWorktree.path, workspaceId: "ws", worktree: null, backendSessionId: "backend-1", lifecycle: "working",
+      };
+      handle.setState((state) => ({
+        ...state, sessions: { s1 }, layout: createLayoutState([{ id: "tab", label: "tab", sessionId: "s1" }], "tab"),
+      }));
     });
     await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
     expect(mocks.layoutPut.mock.calls[0][3]).toBe("wt:feat-1");
