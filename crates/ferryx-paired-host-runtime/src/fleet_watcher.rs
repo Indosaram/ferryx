@@ -219,8 +219,8 @@ impl PairedFleetWatcher {
         *self.remote_approval_sink.lock() = Some(sink);
     }
 
-    /// Installs a sink notified of each inventory boundary of a paired host: after a pane was
-    /// restored or failed to, and after a reconnect.
+    /// Installs a sink notified of each inventory boundary of a paired host (after a pane was
+    /// restored or failed to, and after a reconnect) and of each session that exited there.
     pub fn set_inventory_sink(&self, sink: Arc<dyn Fn(&str) + Send + Sync>) {
         *self.inventory_sink.lock() = Some(sink);
     }
@@ -1121,6 +1121,9 @@ impl HostTask {
                 if let Some(id) = frame.get("sessionId").and_then(Value::as_str) {
                     self.forget(id);
                 }
+                // A desktop that is not attached to the pane learns of its end only from this.
+                let host_id = self.host.borrow().host_id.clone();
+                self.watcher.dispatch_inventory_changed(&host_id);
                 true
             }
             Some("panel.sessionRemoved") => {

@@ -245,7 +245,21 @@ async function readRestoringPane(
   const row = findReplacementRow(rows, ownerId) ?? rows.find((candidate) => candidate.target.sessionId === ownerId);
   if (!row) {
     if (!ownerEnded || bound.lifecycle !== "exited") await settleLostPairedPane(context, project, pane);
-  } else if (row.running) {
+  } else {
+    await showOwnerRow(context, owner, workspaceId, pane, row);
+  }
+}
+
+/** Shows what the owner's row says: its running session, a restore under way, or why it ended. */
+async function showOwnerRow(
+  context: PairedPaneContext,
+  owner: PairedOwnerAdapter,
+  workspaceId: string,
+  pane: PairedPaneBinding & { backendSessionId: string },
+  row: OwnerSessionRow,
+): Promise<void> {
+  const { sessionId, backendSessionId } = pane;
+  if (row.running) {
     await followOwnerSession(context, owner, workspaceId, pane, row);
   } else if (row.continuity) {
     if (resumeUnrecordedPane(context, workspaceId, pane, row)) return;
@@ -255,6 +269,85 @@ async function readRestoringPane(
         shown.continuity.reason === row.continuity.reason) return;
     context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
       continuity: row.continuity, ownerSessionId: row.target.sessionId, reconnecting: !ended, ended });
+  }
+}
+
+/** Another device controls the pane, so this window is not attached and hears nothing about it. */
+export function isHeldElsewhere(session: TerminalSession): boolean {
+  return !!session.backendSessionId && session.lifecycle !== "exited" &&
+    session.recoveryState?.phase === "blocked" && session.recoveryState.reason === "CONTROL_CONFLICT";
+}
+
+const heldReads = new Map<string, { again: boolean; done: Promise<void> }>();
+
+/**
+ * Reads the owner's rows once for every pane of `hostId` that another device controls. A pane that
+ * ended there is shown as ended and a replaced one follows its replacement. One still running keeps
+ * waiting for "Use here", held or not: the rows do not say who controls it.
+ */
+export function followHeldPanes(
+  context: PairedPaneContext,
+  hostId: string,
+  listProjects: () => readonly PairedPaneProject[],
+): Promise<void> {
+  const running = heldReads.get(hostId);
+  if (running) {
+    running.again = true;
+    return running.done;
+  }
+  const read = { again: false, done: Promise.resolve() };
+  heldReads.set(hostId, read);
+  read.done = (async () => {
+    do {
+      read.again = false;
+      await readHeldPanes(context, hostId, listProjects());
+    } while (read.again);
+  })().finally(() => heldReads.delete(hostId));
+  return read.done;
+}
+
+async function readHeldPanes(
+  context: PairedPaneContext,
+  hostId: string,
+  projects: readonly PairedPaneProject[],
+): Promise<void> {
+  const held = projects
+    .filter((project) => project.target?.kind === "pairedDaemon" && project.target.hostId === hostId)
+    .flatMap(({ workspaceId }) => Object.values(context.getState(workspaceId)?.sessions ?? {})
+      .filter(isHeldElsewhere)
+      .map((session) => ({ workspaceId, sessionId: session.id, backendSessionId: session.backendSessionId! })));
+  if (held.length === 0) return;
+  const owner = (context.ownerFor ?? pairedOwner)(hostId);
+  if (!owner) return;
+  await owner.capabilities();
+  const { sessions: rows } = await owner.sessions();
+  for (const { workspaceId, ...pane } of held) {
+    // Read again before every change: the user may have pressed "Use here" meanwhile.
+    const current = () => {
+      const session = context.getState(workspaceId)?.sessions[pane.sessionId];
+      return session?.backendSessionId === pane.backendSessionId && isHeldElsewhere(session) ? session : undefined;
+    };
+    const ownerId = ownerSessionIdOf(current());
+    if (!ownerId) continue;
+    try {
+      let row = findReplacementRow(rows, ownerId) ?? rows.find((candidate) => candidate.target.sessionId === ownerId);
+      if (row?.running && row.target.sessionId === ownerId) continue;
+      if (!row || (!row.running && row.continuity?.state !== "restoring" && !isPaneEnded(row.continuity))) {
+        const state = await ownerPaneState(owner, ownerId, current()?.daemonEpoch);
+        if (!current()) continue;
+        if (state === "exited" || state === "closed") {
+          context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", ...pane, endRecorded: true });
+          continue;
+        }
+        // No record of an end, or not yet: the next check asks again.
+        if (typeof state === "string") continue;
+        row = rows.find((candidate) => candidate.target.sessionId === state.replacement);
+        if (!row) continue;
+      }
+      await showOwnerRow(context, owner, workspaceId, pane, row);
+    } catch (error) {
+      console.warn("A pane open on another device is not readable yet:", error);
+    }
   }
 }
 

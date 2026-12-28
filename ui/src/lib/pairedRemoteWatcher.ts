@@ -1,5 +1,12 @@
 import { isRemoteSessionGoneCode } from "./paneContinuity";
-import { followRestoringPane, isAwaitingOwner, settleLostPairedPane, type PairedPaneContext } from "./pairedPaneRebind";
+import {
+  followHeldPanes,
+  followRestoringPane,
+  isAwaitingOwner,
+  isHeldElsewhere,
+  settleLostPairedPane,
+  type PairedPaneContext,
+} from "./pairedPaneRebind";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -440,12 +447,14 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           current.recoveryState.reason === failureMessage &&
           current.remoteConnectionState === "disconnected" &&
           (current.remoteFailure?.holder ?? null) === (status.failure?.holder ?? null) &&
-          (current.remoteFailure?.takeover ?? false) === (status.failure?.takeover ?? false)
+          (current.remoteFailure?.takeover ?? false) === (status.failure?.takeover ?? false) &&
+          (!ownerSessionId || current.ownerSessionId === ownerSessionId)
         ) {
           return null;
         }
         return {
           ...current,
+          ...(ownerSessionId ? { ownerSessionId } : {}),
           recoveryState: { phase: "blocked", reason: failureMessage },
           backendUnavailableReason: failureMessage,
           remoteConnectionState: "disconnected",
@@ -482,18 +491,26 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       .catch((error: unknown) => console.warn("Restoring paired pane is not readable yet:", error));
   };
 
-  const followAwaitingPanes = (hostId: string) => {
+  const followHeld = (hostId: string) => {
+    void followHeldPanes(options, hostId, () => (stopped ? [] : options.listProjects()))
+      .catch((error: unknown) => console.warn("Panes open on another device are not readable yet:", error));
+  };
+
+  const followChangedPanes = (hostId: string) => {
     if (stopped) return;
+    let held = false;
     for (const project of options.listProjects()) {
       if (pairedProjectHostId(project) !== hostId) continue;
       for (const session of Object.values(options.getState(project.workspaceId)?.sessions ?? {})) {
-        if (session.backendSessionId && isAwaitingOwner(session)) follow(project, session.id, session.backendSessionId);
+        if (isHeldElsewhere(session)) held = true;
+        else if (session.backendSessionId && isAwaitingOwner(session)) follow(project, session.id, session.backendSessionId);
       }
     }
+    if (held) followHeld(hostId);
   };
 
   let unsubscribePanesChanged: (() => void) | null = null;
-  void (options.subscribePanesChanged ?? onPairedHostPanesChanged)(followAwaitingPanes)
+  void (options.subscribePanesChanged ?? onPairedHostPanesChanged)(followChangedPanes)
     .then((unsubscribe) => {
       if (stopped) unsubscribe();
       else unsubscribePanesChanged = unsubscribe;
@@ -506,6 +523,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   ) => {
     if (stopped) return;
     const includeConnected = nudgeOptions?.includeConnected === true;
+    const heldHosts = new Set<string>();
     for (const project of options.listProjects()) {
       if (!isPairedProject(project)) continue;
       const hostId = pairedProjectHostId(project);
@@ -514,6 +532,11 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       if (!state) continue;
       for (const session of Object.values(state.sessions)) {
         if (!session.backendSessionId || isStandbyBackendSessionId(session.backendSessionId)) continue;
+        // Never attached from here: the owner's rows say whether it ended or was replaced.
+        if (isHeldElsewhere(session)) {
+          if (hostId) heldHosts.add(hostId);
+          continue;
+        }
         // A pane waiting for its owner has no connection to retry: read the owner's rows.
         if (isAwaitingOwner(session)) {
           follow(project, session.id, session.backendSessionId);
@@ -562,6 +585,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
         }
       }
     }
+    heldHosts.forEach(followHeld);
   };
 
   seedReachability();
