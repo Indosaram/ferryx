@@ -4814,9 +4814,13 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     conflict: true,
                 })
             }
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
+            // The code tells a caller whether the edit is worth sending again.
+            DaemonResponse::Error { message, code, .. } => Err(IpcError::new(
+                code.map_or(IpcErrorCode::InternalError, |code| {
+                    IpcErrorCode::from_code_str(&code)
+                }),
+                message,
+            )),
             _ => Err(IpcError::internal("Unexpected daemon response")),
         }
     }

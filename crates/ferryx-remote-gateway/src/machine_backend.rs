@@ -493,7 +493,11 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool;
 
-    fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout;
+    fn layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
+    ) -> BoxFuture<'a, SharedLayout>;
 
     fn put_layout_for<'a>(
         &'a self,

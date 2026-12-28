@@ -373,6 +373,40 @@ describe("createLayoutSyncLoop", () => {
     }
   });
 
+  it("sends an edit again once the document's owner is reachable", async () => {
+    vi.useFakeTimers();
+    try {
+      const puts: number[] = [];
+      let reachable = false;
+      const loop = createLayoutSyncLoop({
+        isPaired: true,
+        transport: {
+          get: async () => emptyDoc(5),
+          put: async (baseRevision, tabs) => {
+            puts.push(baseRevision);
+            if (!reachable) throw { code: "MACHINE_SERVICE_UNAVAILABLE" };
+            return { layout: { ...emptyDoc(baseRevision + 1), tabs }, conflict: false };
+          },
+        },
+        readLocal: () => [{ id: "tab", kind: "terminal", label: "tab", pinned: false, paneTree: null }],
+        applyRemote: () => {},
+      });
+
+      const started = loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      loop.localChanged();
+      await vi.advanceTimersByTimeAsync(300);
+      reachable = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(puts).toEqual([5, 5]);
+      expect(loop.revision()).toBe(6);
+      loop.stop();
+      await started;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("applies the returned document when the host reports a conflict", async () => {
     vi.useFakeTimers();
     try {

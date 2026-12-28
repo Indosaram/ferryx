@@ -370,6 +370,36 @@ pub struct DaemonSessionRequest {
     pub shell: Option<String>,
 }
 
+/// Registers `repo_path` as a project of the target daemon and returns the target's own id for it.
+/// The request id derives from `client_request_id`, so a repeat replays the host journal.
+pub async fn register_project(
+    service: &PairedHostService,
+    view: &HostView,
+    client_request_id: &str,
+    repo_path: String,
+) -> Result<String, crate::client::ClientError> {
+    use crate::client::{ClientError, MachineClient, Operation, OperationRequest, OperationResult};
+    let registered = MachineClient::new()
+        .execute(
+            service,
+            OperationRequest {
+                host_id: view.host_id.clone(),
+                generation: view.generation,
+                operation: Operation::RegisterProject {
+                    request: ferryx_daemon_client::remote::machine_protocol::RegisterRequest {
+                        request_id: derived_request_id(client_request_id, "register"),
+                        repo_path,
+                    },
+                },
+            },
+        )
+        .await?;
+    match registered.result {
+        OperationResult::RegisterProject(project) => Ok(project.remote_workspace_id),
+        _ => Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE")),
+    }
+}
+
 /// Registers the project on the target daemon and creates the session there. Both request ids
 /// derive from the client request id, so a retried spawn replays the host journal instead of
 /// opening a second PTY.
@@ -399,21 +429,14 @@ pub async fn create_session(
         )
     };
     let unexpected = || IpcError::internal("Paired host returned an unexpected response");
-    let registered = execute(Operation::RegisterProject {
-        request: m::RegisterRequest {
-            request_id: derived_request_id(&request.client_request_id, "register"),
-            repo_path: request.repo_path,
-        },
-    })
-    .await
-    .map_err(client_error)?;
-    let OperationResult::RegisterProject(project) = registered.result else {
-        return Err(unexpected());
-    };
+    let remote_workspace_id =
+        register_project(service, view, &request.client_request_id, request.repo_path)
+            .await
+            .map_err(client_error)?;
     let created = execute(Operation::CreateSession {
         request: m::CreateSessionRequest {
             request_id: derived_request_id(&request.client_request_id, "create"),
-            workspace_id: project.remote_workspace_id,
+            workspace_id: remote_workspace_id,
             worktree: None,
             worktree_path: None,
             cols: request.cols,
