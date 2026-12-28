@@ -1055,7 +1055,7 @@ export type WorkspaceAction =
       replacement?: { tab: WorkspaceTab; session?: TerminalSession };
     }
   /** The user closed a session: every pane showing it goes, in every parked layout. */
-  | { type: "SESSION_CLOSED"; sessionId: string; backendSessionId: string | null }
+  | { type: "SESSION_CLOSED"; sessionId: string | null; backendSessionId: string | null }
   | { type: "UPDATE_BROWSER_TAB"; tabId: string; browserId?: string; updates: Partial<BrowserTab> }
   | { type: "ACTIVATE_TAB"; tabId: string }
   | { type: "UPDATE_FILE_TAB"; tabId: string; line: number | null; col: number | null; path?: string; remote?: FilePreviewOpenRequest["remote"] }
@@ -1260,7 +1260,7 @@ const EMPTY_INACTIVE_WORKTREES: Readonly<Record<string, readonly Worktree[]>> = 
 
 // Optional tauri IPC additions (M8/M9) resolved lazily so test doubles that mock
 // "../lib/tauri" without them keep working; production always has both.
-function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "onSupervisorPanelEvent"): unknown {
+function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "onSupervisorPanelEvent" | "onLocalPanesChanged"): unknown {
   try {
     return (tauriIpc as Record<string, unknown>)[name];
   } catch {
@@ -3169,16 +3169,9 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
-  /** Removes every pane of a closed session, parked worktrees and workspaces included. */
-  const removeSessionPanes = useCallback(
-    (session: TerminalSession) => {
-      // A local split still being cancelled owns its pane until the cancellation settles.
-      if (localSplitIntent(session)) return;
-      const action: WorkspaceAction = {
-        type: "SESSION_CLOSED",
-        sessionId: session.id,
-        backendSessionId: session.backendSessionId,
-      };
+  const closePanesEverywhere = useCallback(
+    (sessionId: string | null, backendSessionId: string | null) => {
+      const action: WorkspaceAction = { type: "SESSION_CLOSED", sessionId, backendSessionId };
       dispatch(action);
       for (const [owner] of listWorkspaceSnapshots()) {
         if (owner !== mountedWorkspaceIdRef.current) dispatchToOwner(action, owner);
@@ -3186,6 +3179,47 @@ function useWorkspaceStoreCore({
     },
     [dispatch, dispatchToOwner],
   );
+
+  /** Removes every pane of a closed session, parked worktrees and workspaces included. */
+  const removeSessionPanes = useCallback(
+    (session: TerminalSession) => {
+      // A local split still being cancelled owns its pane until the cancellation settles.
+      if (localSplitIntent(session)) return;
+      closePanesEverywhere(session.id, session.backendSessionId);
+    },
+    [closePanesEverywhere],
+  );
+
+  /** A user close of a session named only by its daemon id (System Resources "Kill session"). */
+  const killSession = useCallback(
+    async (backendSessionId: string) => {
+      const resume = sshRecoveryRef.current?.suspendSession(backendSessionId);
+      try {
+        await services.closeTerminal(backendSessionId, { removePanes: true });
+      } catch (error) {
+        resume?.();
+        throw error;
+      }
+      terminalEventBus.clearSession(backendSessionId);
+      sshRecoveryRef.current?.closeSession(backendSessionId);
+      // The reducer matches panes by backend id; no local session id is known here.
+      closePanesEverywhere(null, backendSessionId);
+    },
+    [closePanesEverywhere, services],
+  );
+
+  // A retry pressed on another machine reopens a pane here without this window asking.
+  useEffect(() => {
+    const subscribe = optionalTauriFn("onLocalPanesChanged") as typeof tauriIpc.onLocalPanesChanged | undefined;
+    const listening = subscribe?.(() => {
+      void listLocalPaneRows()
+        .then(followLocalPaneRows)
+        .catch((error: unknown) => switchDebug("pane.rebind.list-failed", { error: String(error) }));
+    });
+    return () => {
+      void listening?.then((unlisten) => unlisten());
+    };
+  }, []);
 
   // The daemon sends a close again when an unreachable owner returns; only a refusal comes back.
   useEffect(() => {
@@ -3368,6 +3402,13 @@ function useWorkspaceStoreCore({
     [closeTabs],
   );
 
+  // Worktrees the user deleted here: pruning their sessions is a user close, unlike a worktree
+  // that merely dropped out of a listing.
+  const userDeletedWorktreesRef = useRef(new Set<string>());
+  const markWorktreeDeleted = useCallback((worktreePath: string) => {
+    userDeletedWorktreesRef.current.add(canonicalWorktreeKey(worktreePath));
+  }, []);
+
   const syncWorktrees = useCallback(
     async (worktrees: Worktree[], options?: { confirmedRemoval?: boolean }) => {
       const snapshot = stateRef.current;
@@ -3432,7 +3473,10 @@ function useWorkspaceStoreCore({
       await Promise.allSettled([
         ...staleSessions
           .filter((session) => !retained.has(session.backendSessionId ?? session.id))
-          .map((session) => closeBackendSession(session, services)),
+          .map((session) => closeBackendSession(session, services,
+            userDeletedWorktreesRef.current.has(canonicalWorktreeKey(sessionWorktreePath(session)))
+              ? { removePanes: true }
+              : undefined)),
         ...[...browserIds]
           .filter((browserId) => !isBrowserIdReferenced(stateRef.current, browserId))
           .map((browserId) => {
@@ -4350,6 +4394,8 @@ function useWorkspaceStoreCore({
     moveTabToSplit,
     detachPaneToTab,
     closePane,
+    killSession,
+    markWorktreeDeleted,
     activateTab,
     reorderTab,
     renameTab,
@@ -5421,7 +5467,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return { ...candidateState, sessions, activityBySessionId };
     }
     case "SESSION_CLOSED": {
-      const closed = new Set([action.sessionId]);
+      const closed = new Set(action.sessionId ? [action.sessionId] : []);
       for (const session of Object.values(state.sessions)) {
         if (action.backendSessionId && session.backendSessionId === action.backendSessionId) closed.add(session.id);
       }
@@ -6639,6 +6685,8 @@ function remoteSessionGone(session: TerminalSession, failure: TerminalSession["r
     remoteReplayGap: null,
     lastOutputSequence: null,
     recoveryState: null,
+    // A lost pane is no longer the owner's to restore.
+    continuity: null,
     backendUnavailableReason: REMOTE_SESSION_GONE_REASON,
   };
 }

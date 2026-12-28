@@ -1411,6 +1411,7 @@ describe("App paired recovery boundary", () => {
     async (goneCode) => {
       localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
       localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+      notePaneContinuitySupport(PAIRED_HOST_ID, []);
       const persisted: PersistedWorkspaceSession = {
         version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
         workspaces: {
@@ -1459,6 +1460,7 @@ describe("App paired recovery boundary", () => {
   );
 
   it("transitions paired pane to REMOTE_SESSION_GONE on expired status with SESSION_NOT_FOUND at generation 0", async () => {
+    notePaneContinuitySupport(PAIRED_HOST_ID, []);
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
     const persisted: PersistedWorkspaceSession = {

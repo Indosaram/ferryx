@@ -258,5 +258,12 @@ impl DaemonSessionService {
             Some(session_id),
             serde_json::json!({ "sessionId": session_id, "workspaceId": workspace_id }),
         );
+        // This machine's own windows hear it too: the retry may come from another machine.
+        let _ = self
+            .remote_event_tx
+            .send(crate::daemon::protocol::DaemonRemoteEvent {
+                event: "local_panes_changed".into(),
+                payload: serde_json::json!({ "sessionId": session_id }),
+            });
     }
 }

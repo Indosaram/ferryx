@@ -3332,7 +3332,23 @@ export const RemoteHostConnection: React.FC<{
         const heldSid = pendingSid ?? preferredSid ?? requestedSessionId;
         /* A host that restored this pane lists it under a new id: the selection, the message box
            draft and the remembered pick move there, and nothing is started. */
-        const replacement = heldSid && inventory ? findReplacementRow(inventory.entries, heldSid) : undefined;
+        let replacement = heldSid && inventory ? findReplacementRow(inventory.entries, heldSid) : undefined;
+        /* A row names only the id it last replaced. After several restores while this phone was
+           away, the host's answer for the held id is what still leads to the current one. */
+        if (!replacement && heldSid && inventory && !inventory.entries.some((entry) => entry.sessionId === heldSid)) {
+          const detail = await activeTunnelConnection.transport.fetchLike(
+            `/api/v1/sessions/${encodeURIComponent(heldSid)}`,
+            { headers: authHeaders },
+          );
+          if (detail.status === 404) {
+            const body = JSON.parse(new TextDecoder().decode(detail.body)) as
+              { error?: { details?: { replacementSessionId?: unknown } } } | null;
+            const replacedBy = body?.error?.details?.replacementSessionId;
+            if (typeof replacedBy === "string") {
+              replacement = inventory.entries.find((entry) => entry.sessionId === replacedBy);
+            }
+          }
+        }
         const candidateSid = replacement?.sessionId ?? heldSid;
         const candidateEpoch = replacement
           ? replacement.daemonEpoch
@@ -5495,8 +5511,8 @@ export const RemoteHostConnection: React.FC<{
         ? tunnelRawToResponse(await activeTunnelConnection.transport.fetchLike(path, init))
         : await remoteFetch(transportBaseUrl, path, init);
       if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { code?: unknown } | null;
-        error = typeof body?.code === "string" ? body.code : `HTTP ${response.status}`;
+        const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null;
+        error = typeof body?.error?.code === "string" ? body.error.code : `HTTP ${response.status}`;
       } else {
         await refreshWorkspaceRef.current();
       }

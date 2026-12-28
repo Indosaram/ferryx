@@ -416,7 +416,7 @@ export type TerminalSession = {
   setupCommand?: string;
   /** Transient: the owning daemon's continuity record of this pane, from its session row. Never persisted. */
   continuity?: PaneContinuity | null;
-  /** Transient: the owner's session id behind a paired proxy. Never persisted. */
+  /** The owner's session id behind a paired proxy, kept so a pane lost across a restart can be found. */
   ownerSessionId?: string | null;
 };
 
@@ -1218,6 +1218,8 @@ export interface PersistedTerminalSession {
   agentSessionId?: string | null;
   /** Authoritative provider session reference. Never minted by Ferryx. */
   providerSession?: AgentProviderSession | null;
+  /** The owner's session id behind a paired proxy. */
+  ownerSessionId?: string | null;
 }
 
 export interface PersistedWorkspace {
