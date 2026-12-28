@@ -3642,6 +3642,7 @@ fn processless_record(
         exit_code: None,
         reason: None,
         updated_at_ms: 1,
+        shell: None,
     }
 }
 

@@ -308,6 +308,7 @@ async fn workspace_view_mark_leaves_with_its_pane() {
         exit_code: None,
         reason: None,
         updated_at_ms: 1,
+        shell: None,
     });
     recorder.close_absent("s1").await.expect("close recorded");
     view_where(&server, |view| view.marks.is_empty()).await;
