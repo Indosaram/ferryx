@@ -333,7 +333,7 @@ impl DaemonSessionService {
         if ended {
             return Ok(None);
         }
-        let current = self.pane_records.current_id(session_id);
+        let current = self.pane_records.closable_id(session_id);
         let survivors = self.survivors(&current).await?;
         Ok((!survivors.is_empty()).then_some(survivors))
     }

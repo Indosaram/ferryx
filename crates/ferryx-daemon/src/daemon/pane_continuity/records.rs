@@ -226,12 +226,63 @@ pub(super) fn current_id_in(records: &BTreeMap<String, PaneRecord>, id: &str) ->
     current
 }
 
-/// Every recorded id that stands for the same pane as `id`.
+/// Whether a restore or Retry made `id` out of `ancestor`, directly or through others.
+fn descends_from(records: &BTreeMap<String, PaneRecord>, id: &str, ancestor: &str) -> bool {
+    let mut current = id;
+    let mut seen = HashSet::new();
+    while seen.insert(current) {
+        match records
+            .get(current)
+            .and_then(|record| record.recovered_from.as_deref())
+        {
+            Some(previous) if previous == ancestor => return true,
+            Some(previous) => current = previous,
+            None => break,
+        }
+    }
+    false
+}
+
+/// The id a close of `id` ends: it follows only the panes restored from this one, never a live
+/// session that the pane was merely pointed at because it already ran the conversation.
+pub(super) fn owned_id_in(records: &BTreeMap<String, PaneRecord>, id: &str) -> String {
+    let mut current = id.to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(current.clone()) {
+        match records
+            .get(&current)
+            .and_then(|record| record.replacement_id.clone())
+        {
+            Some(next) if descends_from(records, &next, &current) => current = next,
+            _ => break,
+        }
+    }
+    current
+}
+
+/// Every recorded id that a change of `id`'s pane covers: the ids it replaced and the ids that
+/// show it.
 fn chain_of(records: &BTreeMap<String, PaneRecord>, id: &str) -> Vec<String> {
-    let current = current_id_in(records, id);
+    let own = owned_id_in(records, id);
     records
         .keys()
-        .filter(|key| current_id_in(records, key) == current)
+        .filter(|key| {
+            let mut current = (*key).clone();
+            let mut seen = HashSet::new();
+            while seen.insert(current.clone()) {
+                if current == own {
+                    return true;
+                }
+                match records
+                    .get(&current)
+                    .and_then(|record| record.replacement_id.clone())
+                {
+                    Some(next) => current = next,
+                    None => break,
+                }
+            }
+            false
+        })
         .cloned()
         .collect()
 }
@@ -428,6 +479,11 @@ impl PaneRecorder {
 
     pub fn current_id(&self, session_id: &str) -> String {
         current_id_in(&self.view(), session_id)
+    }
+
+    /// See [`owned_id_in`].
+    pub(crate) fn closable_id(&self, session_id: &str) -> String {
+        owned_id_in(&self.view(), session_id)
     }
 
     /// Whether `session_id` is the pane that stands for an earlier, lost one.

@@ -4140,7 +4140,7 @@ impl DaemonSessionService {
         ferryx_foundation::task::spawn(async move {
             // A replaced id closes the pane that stands for it now.
             let current = if remove_panes {
-                this.current_pane_id(&id).await
+                this.close_pane_id(&id).await
             } else {
                 id.clone()
             };
@@ -4156,7 +4156,7 @@ impl DaemonSessionService {
             .await?;
             if remove_panes {
                 // A Retry can replace the pane while the close waits for a survivor to end.
-                let closed = this.current_pane_id(&id).await;
+                let closed = this.close_pane_id(&id).await;
                 this.remove_panes_of(vec![id, current, closed]).await;
             }
             Ok(())
@@ -4167,7 +4167,7 @@ impl DaemonSessionService {
 
     /// Whether `session_id` runs no process here but has an unended record or a layout leaf.
     fn has_only_a_trace(&self, session_id: &str) -> bool {
-        let current = self.pane_records.current_id(session_id);
+        let current = self.pane_records.closable_id(session_id);
         if self.machine_process(&current).is_some() {
             return false;
         }
@@ -4186,7 +4186,7 @@ impl DaemonSessionService {
 
     /// Whether the pane behind `session_id` is an unended session this daemon restored.
     fn is_restored_session(&self, session_id: &str) -> bool {
-        let current = self.pane_records.current_id(session_id);
+        let current = self.pane_records.closable_id(session_id);
         self.pane_records.get(&current).is_some_and(|record| {
             record.recovered_from.is_some()
                 && !matches!(record.state, PaneState::Closed | PaneState::Exited)
@@ -4304,14 +4304,14 @@ impl DaemonSessionService {
                 }
                 self.close_unjournaled(device, request, digest, id, check)
                     .await?;
-                let current = self.pane_records.current_id(id);
+                let current = self.pane_records.closable_id(id);
                 self.remove_panes_of(vec![id.to_owned(), current]).await;
                 return Ok(None);
             }
             // A restored session has no machine journal record; a bare close still ends it,
             // and leaves the layouts alone.
             None if plausible && self.is_restored_session(id) => {
-                let current = self.pane_records.current_id(id);
+                let current = self.pane_records.closable_id(id);
                 if controllers
                     .get(&current)
                     .is_some_and(|c| c.reserved() && c.device != device)
@@ -4367,7 +4367,7 @@ impl DaemonSessionService {
         if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
             return Ok(Some(survivors));
         }
-        let current = self.pane_records.current_id(id);
+        let current = self.pane_records.closable_id(id);
         if current != id {
             self.handle_close(&current)
                 .await
@@ -5555,6 +5555,16 @@ impl DaemonSessionService {
             return current;
         }
         self.paired_ssh_alias(&current).await.unwrap_or(current)
+    }
+
+    /// [`Self::current_pane_id`] for a close, which never follows a pane to a session it does
+    /// not own.
+    pub(super) async fn close_pane_id(&self, session_id: &str) -> String {
+        let own = self.pane_records.closable_id(session_id);
+        if !crate::terminal::paired_runtime::Runtime::owns(&own) {
+            return own;
+        }
+        self.paired_ssh_alias(&own).await.unwrap_or(own)
     }
 
     /// The pane that replaced `session_id`, while its proxy descriptor is still held.
@@ -7435,7 +7445,7 @@ impl DaemonSessionService {
         } else {
             None
         };
-        let current = self.current_pane_id(session_id).await;
+        let current = self.close_pane_id(session_id).await;
         let session_id = current.as_str();
         self.end_survivor(session_id)
             .await
