@@ -2502,6 +2502,112 @@ async fn daemon_route_keeps_the_adoption_mark_across_a_rebind() {
     outcome.unwrap();
 }
 
+/// The target restored this desktop's pane twice while it was away, and the layout read opened
+/// the newest session before the old pane moved there: the mark that gave it goes with the move.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_keeps_a_replaced_pane_of_this_desktop_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let sessions = pane.desktop.session_service();
+        let host_id = pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&pane.old)
+            .expect("descriptor of the old pane")
+            .host_id;
+        let replacement = m::proxy_backend_id(&host_id, &pane.restored.target)?;
+        sessions.record_ssh_paired_pane_for_test(&replacement, RESTORED_PROJECT);
+        sessions.mark_ssh_pane_adopted_for_test(&replacement, RESTORED_PROJECT);
+        assert_eq!(rebind(&pane).await?, replacement);
+        assert!(sessions.adopted_ssh_panes_for_test().is_empty());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// Closing a pending leaf answers while the target is silent, and the saved close is delivered
+/// when it answers.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_layout_close_of_a_pending_pane_does_not_wait_for_a_silent_target() {
+    use crate::daemon::pane_continuity::store::PaneState;
+    use crate::daemon::protocol::PaneContinuityState;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        let target = fixture.host.session_service();
+        let lost = processless_record(
+            "lost-pane",
+            &remote_id,
+            &workspace,
+            PaneState::Running,
+            PaneContinuityState::None,
+        );
+        target
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.insert(lost.session_id.clone(), lost);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await??;
+        target
+            .put_layout_for(&remote_id, None, 0, one_leaf("lost-pane"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        target.plan_pane_recovery(false, None).await;
+        let shown = sessions.read_layout(&ssh_id, None).await;
+        let pending = leaf_session(&shown).to_owned();
+        assert!(pending.starts_with("ssh-pending:"), "{pending}");
+
+        let mut held = target.hold_machine_closes_for_test();
+        let closing = tokio::spawn({
+            let (sessions, pending) = (sessions.clone(), pending.clone());
+            async move {
+                sessions
+                    .close_with(&pending, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        // Answered while the target still holds the close.
+        tokio::time::timeout(Duration::from_secs(30), closing)
+            .await??
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(sessions.close_intents().await.len(), 1);
+
+        let _ = reply.send(Ok(()));
+        let (_, ()) = answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+        assert!(sessions.close_intents().await.is_empty());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// An id that names nothing on the target never reaches it, a project the target removed is
 /// registered again, and a project that cannot be looked up gets no second copy here.
 #[cfg(unix)]

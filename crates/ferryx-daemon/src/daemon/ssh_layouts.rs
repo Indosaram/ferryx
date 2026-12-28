@@ -33,15 +33,6 @@ const PENDING_RECHECK: Duration = Duration::from_secs(1);
 /// One layout document: the `ssh:` workspace and the worktree bucket.
 type DocumentKey = (String, Option<String>);
 
-/// What closing a pending leaf has to stop: the paired host and its generation, the target's
-/// session id, and its terminal target when the target listed it.
-pub type PendingCloseTarget = (
-    String,
-    ferryx_foundation::scoped_contracts::Epoch,
-    String,
-    Option<m::RemoteTerminalTarget>,
-);
-
 fn document_key(workspace_id: &str, worktree_key: Option<&str>) -> DocumentKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
@@ -454,103 +445,14 @@ impl DaemonSessionService {
         self.ssh_documents.lock().prune(&key, &shown);
     }
 
-    /// What closing the pending leaf `id` must stop on its target; `None` for any other id.
-    pub async fn pending_close_target(
-        &self,
-        id: &str,
-    ) -> Option<Result<PendingCloseTarget, String>> {
+    /// Closes what the pending leaf `id` stands for through the saved close intents, so that a
+    /// slow target keeps neither the user waiting nor the close lost; `None` for any other id.
+    pub(crate) async fn close_pending_pane(&self, id: &str) -> Option<Result<(), String>> {
         let (host, session) = pending_parts(id)?;
-        let Some((workspace, terminal)) = self
-            .ssh_documents
-            .lock()
-            .pending
-            .get(id)
-            .map(|pane| (pane.workspace_id.clone(), pane.target.clone()))
-        else {
-            return Some(Err("SESSION_NOT_FOUND".into()));
-        };
-        Some(match self.ssh_target(&workspace).await {
-            Forwarded::Answer(target) if target.view.host_id == host => Ok((
-                target.view.host_id,
-                target.view.generation,
-                session.to_owned(),
-                terminal,
-            )),
-            _ => Err("HOST_UNAVAILABLE".into()),
-        })
+        Some(self.save_pending_close(id, host, session).await)
     }
 
-    /// Ends what the pending leaf `id` stands for on its target; `None` for any other id. Any
-    /// answer that does not prove the session is gone refuses the close.
-    pub(crate) async fn close_pending_pane(
-        &self,
-        id: &str,
-        remove_panes: bool,
-    ) -> Option<Result<(), String>> {
-        let (host, generation, session, terminal) = match self.pending_close_target(id).await? {
-            Ok(target) => target,
-            Err(error) if error == "HOST_UNAVAILABLE" => {
-                return Some(self.defer_pending_close(id).await)
-            }
-            Err(error) => return Some(Err(error)),
-        };
-        let Some(service) = self.paired_hosts.lock().clone() else {
-            return Some(Err("HOST_UNAVAILABLE".into()));
-        };
-        let terminal = match terminal {
-            Some(terminal) => Some(terminal),
-            None => {
-                let listed = MachineClient::new()
-                    .execute(
-                        &service,
-                        OperationRequest {
-                            host_id: host.clone(),
-                            generation,
-                            operation: Operation::Sessions { workspace_id: None },
-                        },
-                    )
-                    .await;
-                let Ok(answer) = listed else {
-                    return Some(self.defer_pending_close(id).await);
-                };
-                let OperationResult::Sessions(sessions) = answer.result else {
-                    return Some(Err("HOST_UNAVAILABLE".into()));
-                };
-                let found = sessions
-                    .sessions
-                    .into_iter()
-                    .find(|row| row.target.session_id == session)
-                    .map(|row| row.target);
-                // Only a complete list proves there is nothing to close.
-                if found.is_none() && sessions.completeness != m::Completeness::Complete {
-                    return Some(Err("HOST_UNAVAILABLE".into()));
-                }
-                found
-            }
-        };
-        if let Some(terminal) = terminal {
-            if let Err(error) = crate::ssh::daemon_route::close_session(
-                &service,
-                &host,
-                generation,
-                &terminal,
-                remove_panes,
-            )
-            .await
-            {
-                if error.code == "HOST_UNAVAILABLE" || error.ambiguous {
-                    return Some(self.defer_pending_close(id).await);
-                }
-                return Some(Err(error.code));
-            }
-        }
-        self.ssh_documents.lock().pending.remove(id);
-        Some(Ok(()))
-    }
-
-    /// Saves the close of a pending leaf whose target cannot be asked now.
-    async fn defer_pending_close(&self, id: &str) -> Result<(), String> {
-        let (host, session) = pending_parts(id).ok_or("SESSION_NOT_FOUND")?;
+    async fn save_pending_close(&self, id: &str, host: &str, session: &str) -> Result<(), String> {
         let (workspace, target) = self
             .ssh_documents
             .lock()
