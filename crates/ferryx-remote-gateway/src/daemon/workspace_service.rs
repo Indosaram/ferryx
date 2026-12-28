@@ -528,8 +528,9 @@ impl DaemonWorkspaceService {
         Ok(())
     }
 
-    /// Registered projects the desktop's list dropped: no longer in its sidebar, and not
-    /// registered again since by it or by a remote machine.
+    /// Registry rows the desktop's last list does not name and that carry neither desktop nor
+    /// machine ownership. Besides projects it removed, these are a project registered through
+    /// the MCP tool, once the desktop next changes its list, and pre-v2 rows it does not list.
     pub fn removed_desktop_projects(&self) -> Result<Vec<String>, String> {
         let catalog = self.catalog()?;
         let Some(listed) = &catalog.desktop_local_projects else {

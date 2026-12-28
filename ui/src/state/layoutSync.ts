@@ -1164,6 +1164,14 @@ function settledWithin(promise: Promise<void>, ms: number): Promise<boolean> {
   });
 }
 
+/** JSON with sorted keys: the owner writes the same document with its own key order. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, part: unknown) =>
+    part && typeof part === "object" && !Array.isArray(part)
+      ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : part);
+}
+
 export function createLayoutSyncLoop({
   transport,
   isPaired,
@@ -1185,6 +1193,10 @@ export function createLayoutSyncLoop({
   let publishedRevision: number | null = null;
   // Settles once the put request now in flight has been answered and recorded.
   let putAnswered: Promise<void> | null = null;
+  // Puts not answered since the last recorded document: the owner may have saved any of them.
+  let unanswered: { revision: number; tabs: string }[] = [];
+  const savedUnanswered = (doc: SharedLayout) =>
+    unanswered.some((sent) => sent.revision === doc.revision && sent.tabs === canonicalJson(doc.tabs));
   // Tabs of the document the daemon last handed us or that we last sent it. Publishing the
   // very same document again would only bump the revision and wake every other window.
   let knownTabs: string | null = null;
@@ -1216,6 +1228,7 @@ export function createLayoutSyncLoop({
     discovered = true;
     knownTabs = JSON.stringify(doc.tabs);
     knownLeaves = leafSessions(doc.tabs);
+    unanswered = [];
   }
 
   /** `null` when the local layout could not be read: publishing then would blank the document. */
@@ -1256,6 +1269,7 @@ export function createLayoutSyncLoop({
     const baseRevision = revision;
     let result: { layout: SharedLayout; conflict: boolean };
     try {
+      unanswered.push({ revision: baseRevision + 1, tabs: canonicalJson(tabs) });
       const request = transport.put(baseRevision, tabs);
       // Registered before the await below, so a waiting poll resumes after the answer is recorded.
       putAnswered = request.then(() => {}, () => {});
@@ -1271,6 +1285,12 @@ export function createLayoutSyncLoop({
     }
     if (stopped) return;
     if (result.conflict) {
+      // The document in the way is an earlier put of this window: send the newer edit on top.
+      if (savedUnanswered(result.layout)) {
+        record(result.layout);
+        pending = true;
+        return;
+      }
       // The local change was computed against a document that no longer exists. Accept the
       // host's document instead of re-putting: the other writer's change stays authoritative.
       record(result.layout);
@@ -1339,6 +1359,13 @@ export function createLayoutSyncLoop({
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
     discovered = true;
+    // This window's own write whose answer was lost; an edit made since goes on top of it.
+    if (savedUnanswered(doc)) {
+      record(doc);
+      pending = true;
+      await flush().catch(() => {});
+      return doc;
+    }
     // The daemon renames a leaf without a new revision once a forwarded session starts; nothing
     // else at the same revision is news. Before the first record there is nothing to compare.
     const renamed = knownLeaves !== null && leafSessions(doc.tabs) !== knownLeaves;
