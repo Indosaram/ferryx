@@ -49,18 +49,23 @@ pub struct Stub {
 /// Every stub process that ever connected. Readers wait on `changed`.
 pub struct Stubs {
     address: String,
-    list: Arc<Mutex<Vec<(Stub, TcpStream)>>>,
+    /// The connection is `None` for a real shell watched on Windows.
+    list: Arc<Mutex<Vec<(Stub, Option<TcpStream>)>>>,
     changed: watch::Receiver<u64>,
+    #[cfg(windows)]
+    bump: Arc<watch::Sender<u64>>,
 }
 
 impl Stubs {
     fn listen() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let list: Arc<Mutex<Vec<(Stub, TcpStream)>>> = Arc::default();
+        let list: Arc<Mutex<Vec<(Stub, Option<TcpStream>)>>> = Arc::default();
         let (bump, changed) = watch::channel(0u64);
         let bump = Arc::new(bump);
         let accepted = Arc::clone(&list);
+        #[cfg(windows)]
+        let watched = Arc::clone(&bump);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -79,7 +84,7 @@ impl Stubs {
                 };
                 let index = {
                     let mut list = accepted.lock().unwrap();
-                    list.push((stub, stream));
+                    list.push((stub, Some(stream)));
                     list.len() - 1
                 };
                 bump.send_modify(|value| *value += 1);
@@ -97,6 +102,8 @@ impl Stubs {
             address,
             list,
             changed,
+            #[cfg(windows)]
+            bump: watched,
         }
     }
 
@@ -131,11 +138,52 @@ impl Stubs {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}: {:?}", self.all()));
     }
 
+    /// Windows panes run the real shell (a restored one ignores any stub), so its process is
+    /// listed beside the stubs and marked ended when the OS reports its exit.
+    #[cfg(windows)]
+    pub fn watch(&self, pid: u64, cwd: String) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+        };
+        // SAFETY: plain integers; a null handle means the process is already gone.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32) };
+        let stub = Stub {
+            pid,
+            role: "shell".into(),
+            args: String::new(),
+            cwd,
+            alive: !handle.is_null(),
+        };
+        let index = {
+            let mut list = self.list.lock().unwrap();
+            list.push((stub, None));
+            list.len() - 1
+        };
+        self.bump.send_modify(|value| *value += 1);
+        if handle.is_null() {
+            return;
+        }
+        let handle = handle as usize;
+        let list = Arc::clone(&self.list);
+        let bump = Arc::clone(&self.bump);
+        std::thread::spawn(move || {
+            // SAFETY: this thread owns the handle and closes it once.
+            unsafe {
+                WaitForSingleObject(handle as _, INFINITE);
+                CloseHandle(handle as _);
+            }
+            list.lock().unwrap()[index].0.alive = false;
+            bump.send_modify(|value| *value += 1);
+        });
+    }
+
     pub fn tell(&self, pid: u64, line: &str) {
         let mut list = self.list.lock().unwrap();
-        let (_, stream) = list
+        let stream = list
             .iter_mut()
             .find(|(stub, _)| stub.pid == pid && stub.alive)
+            .and_then(|(_, stream)| stream.as_mut())
             .unwrap_or_else(|| panic!("no live stub {pid}"));
         writeln!(stream, "{line}").unwrap();
     }
@@ -145,7 +193,7 @@ impl Drop for Stubs {
     /// Also reaches a stub that outlived its killed daemon.
     fn drop(&mut self) {
         for (stub, stream) in self.list.lock().unwrap().iter_mut() {
-            if stub.alive {
+            if let (true, Some(stream)) = (stub.alive, stream) {
                 let _ = writeln!(stream, "exit 0");
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -409,9 +457,10 @@ fn write_stubs(bin: &Path, exe: &Path, address: &str) {
             } else {
                 exe.to_path_buf()
             };
-            // The daemon also asks the login shell for PATH with `-c`; answer that for real.
+            // The daemon also runs the login shell itself, to resolve PATH (`-lic`) and to run
+            // commands (`-c`); answer those for real, so that only a pane connects.
             let script = format!(
-                "#!/bin/sh\ncase \" $* \" in *\" -c \"*|*\" -lc \"*|*\" -ilc \"*) exec /bin/sh \"$@\";; esac\n{STUB_ADDR_ENV}='{address}' {STUB_ROLE_ENV}={role} {STUB_ARGS_ENV}=\"$*\" exec '{run}' --exact stub_process --nocapture\n",
+                "#!/bin/sh\ncase \" $* \" in *\" -c \"*|*\" -lc \"*|*\" -ilc \"*|*\" -lic \"*) exec /bin/sh \"$@\";; esac\n{STUB_ADDR_ENV}='{address}' {STUB_ROLE_ENV}={role} {STUB_ARGS_ENV}=\"$*\" exec '{run}' --exact stub_process --nocapture\n",
                 run = run.display()
             );
             let path = bin.join(name);
