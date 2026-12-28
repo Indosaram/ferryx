@@ -1927,6 +1927,141 @@ async fn closing_a_pane_pointed_at_a_live_session_leaves_that_session_running() 
 }
 
 #[tokio::test]
+async fn a_restore_that_finishes_during_a_close_leaves_no_process() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (_desktop, _local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let owner = fixture.host.session_service();
+        let restored = owner
+            .pane_records
+            .get(&remote)
+            .ok_or_else(|| anyhow::anyhow!("the owner has no record of the pane"))?;
+
+        // The restore registered its PTY after the close had found no session.
+        owner
+            .close_absent_pane(&remote, true)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            !fixture.host.terminal_service().list_sessions().contains(&remote),
+            "the restored process runs on after the close"
+        );
+
+        // A restore that stages its record only now still sees the close.
+        owner.pane_records.stage(restored);
+        anyhow::ensure!(
+            owner.pane_records.restore_cancelled(&remote),
+            "the staged record reopened the closed pane"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_close_answered_but_not_cleaned_up_is_finished_by_the_next_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service().clone();
+        sessions
+            .put_layout_for("ws", None, 0, vec![leaf_tab("t", &local)])
+            .await
+            .map_err(|_| anyhow::anyhow!("seed"))?;
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let closing = tokio::spawn({
+            let (sessions, local) = (sessions.clone(), local.clone());
+            async move {
+                sessions
+                    .close_with(&local, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let (first, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        // Handed over before the answer arrives: this daemon may no longer clean up.
+        sessions.pane_continuity.set_writes_closed(true);
+        let _ = reply.send(Ok(()));
+        tokio::time::timeout(Duration::from_secs(30), closing)
+            .await??
+            .map_err(anyhow::Error::msg)?;
+        let pending = sessions.close_intents().await;
+        anyhow::ensure!(
+            pending.len() == 1 && pending[0].request_id == first,
+            "the answered close was dropped before its cleanup: {pending:?}"
+        );
+        drop(sessions);
+        drop(desktop);
+
+        let desktop = desktop_daemon(&fixture, root.path());
+        let sessions = desktop.session_service();
+        answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+        anyhow::ensure!(
+            sessions.close_intents().await.is_empty(),
+            "the successor did not finish the close"
+        );
+        let tabs = sessions.layout_for("ws", None).tabs;
+        anyhow::ensure!(tabs.is_empty(), "the closed leaf is left: {tabs:?}");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_close_its_owner_has_not_answered_holds_no_spawn_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service().clone();
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let closing = tokio::spawn({
+            let (sessions, local) = (sessions.clone(), local.clone());
+            async move {
+                let request = uuid::Uuid::new_v4().to_string();
+                sessions
+                    .close_machine(crate::daemon::session_service::MachineClose {
+                        device: "phone",
+                        request: &request,
+                        digest: "digest",
+                        id: &local,
+                        expected_epoch: crate::scoped_contracts::Epoch(1),
+                        remove_panes: true,
+                        check: Arc::new(|| Ok(())),
+                    })
+                    .await
+            }
+        });
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+
+        // The other host is still silent here.
+        let free = sessions.spawn_lock.try_lock().is_ok();
+        let _ = reply.send(Ok(()));
+        tokio::time::timeout(Duration::from_secs(30), closing)
+            .await??
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(free, "a spawn waits for the other host's answer");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
 async fn a_retryable_refusal_keeps_the_close_pending() {
     let root = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(root.path()).await.unwrap();

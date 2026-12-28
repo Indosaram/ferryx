@@ -2070,7 +2070,8 @@ impl DaemonSessionService {
 
     /// Removes every leaf naming one of `session_ids` from every layout document, raising each
     /// changed revision. Call it only after the close of those sessions succeeded.
-    pub async fn remove_panes_of(&self, session_ids: Vec<String>) {
+    /// `false` when the leaves are not written yet; a retry is then running.
+    pub async fn remove_panes_of(&self, session_ids: Vec<String>) -> bool {
         {
             let mut removed = self.removed_panes.lock();
             removed.extend(session_ids.iter().cloned());
@@ -2084,7 +2085,7 @@ impl DaemonSessionService {
         let store = Arc::clone(&self.pane_continuity);
         let generation = self.layout_generation.clone();
         if write_pane_removal(&store, &generation, &session_ids).await {
-            return;
+            return true;
         }
         // The session has ended: its leaves must still go once the layouts can be written.
         ferryx_foundation::task::spawn(async move {
@@ -2099,6 +2100,7 @@ impl DaemonSessionService {
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
         });
+        false
     }
 
     /// Answers at once when the stored revision is already past `after_revision`, else parks
@@ -4195,6 +4197,28 @@ impl DaemonSessionService {
         })
     }
 
+    /// Records the close of a pane that has no process, then ends one that a restore started
+    /// meanwhile. No gap: a restore registers its PTY before it reads whether the pane was
+    /// closed, so it either sees the record written here or is found here.
+    pub async fn close_absent_pane(
+        &self,
+        id: &str,
+        remove_panes: bool,
+    ) -> Result<(), String> {
+        self.pane_records
+            .close_absent(id)
+            .await
+            .map_err(|error| format!("PANE_CLOSE_NOT_SAVED: {error}"))?;
+        let current = self.pane_records.closable_id(id);
+        if self.terminal_service.get_session(&current).is_none() {
+            return Ok(());
+        }
+        match self.close_with(&current, remove_panes).await {
+            Ok(()) | Err(crate::terminal::PtyError::SessionNotFound(_)) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     async fn close_unjournaled(
         &self,
         device: &str,
@@ -4231,8 +4255,7 @@ impl DaemonSessionService {
             Ok(()) => {}
             // No process: the close still has to be recorded.
             Err(crate::terminal::PtyError::SessionNotFound(_)) => self
-                .pane_records
-                .close_absent(id)
+                .close_absent_pane(id, true)
                 .await
                 .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?,
             Err(_) => return Err("OPERATION_OUTCOME_UNKNOWN".into()),
@@ -4253,8 +4276,13 @@ impl DaemonSessionService {
     /// and without holding the spawn or controller lock while it exits; its record keeps every
     /// resume refused meanwhile. The close is then checked again.
     async fn close_machine_pane(&self, close: MachineClose<'_>) -> Result<(), String> {
+        // One close of a pane at a time, so that a repeated request id finds the first one
+        // finished. The spawn and controller locks are not held over its slow part.
+        let _closing = self.lock_ssh_pane(&format!("close:{}", close.id)).await;
         let mut survivor_ended = false;
         loop {
+            // Processes are inspected without the locks too.
+            let survivors = self.survivors_to_end(close.id, survivor_ended).await;
             let attempt = MachineClose {
                 check: close.check.clone(),
                 ..close
@@ -4274,7 +4302,7 @@ impl DaemonSessionService {
     async fn try_close_machine_pane(
         &self,
         close: MachineClose<'_>,
-        survivor_ended: bool,
+        survivors: Result<Option<Vec<PaneProcess>>, String>,
     ) -> Result<Option<Vec<PaneProcess>>, String> {
         use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
         let MachineClose {
@@ -4287,7 +4315,7 @@ impl DaemonSessionService {
             check,
         } = close;
         let _retirement = self.retain_machine_request()?;
-        let _spawn = self.spawn_lock.lock().await;
+        let spawn = self.spawn_lock.lock().await;
         let controllers = self.machine_controllers.lock().await;
         check()?;
         let journal_record = self.workspace_service.journal.session(id)?;
@@ -4301,9 +4329,10 @@ impl DaemonSessionService {
             // A pane that is only a record or a layout leaf has nothing but this close to stop it
             // coming back at the next start, so even a bare close ends it.
             None if plausible && self.has_only_a_trace(id) => {
-                if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+                if let Some(survivors) = survivors? {
                     return Ok(Some(survivors));
                 }
+                drop((controllers, spawn));
                 self.close_unjournaled(device, request, digest, id, check)
                     .await?;
                 let current = self.pane_records.closable_id(id);
@@ -4321,18 +4350,20 @@ impl DaemonSessionService {
                 {
                     return Err("CONTROL_CONFLICT".into());
                 }
-                if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+                if let Some(survivors) = survivors? {
                     return Ok(Some(survivors));
                 }
+                drop((controllers, spawn));
                 self.close_unjournaled(device, request, digest, id, check)
                     .await?;
                 return Ok(None);
             }
             // Opened on this desktop: no machine journal record names it.
             None if remove_panes && plausible => {
-                if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+                if let Some(survivors) = survivors? {
                     return Ok(Some(survivors));
                 }
+                drop((controllers, spawn));
                 self.close_unjournaled(device, request, digest, id, check)
                     .await?;
                 return Ok(None);
@@ -4366,15 +4397,24 @@ impl DaemonSessionService {
         if !remove_panes && record.exit.is_none() && process.is_none() && !open_pane {
             return Err("SESSION_EXPIRED".into());
         }
-        if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+        if let Some(survivors) = survivors? {
             return Ok(Some(survivors));
         }
         let current = self.pane_records.closable_id(id);
+        let (mut controllers, mut spawn, mut process) = (controllers, spawn, process);
         if current != id {
+            drop((controllers, spawn));
             self.handle_close(&current)
                 .await
                 .map_err(|error| error.to_string())?;
+            spawn = self.spawn_lock.lock().await;
+            controllers = self.machine_controllers.lock().await;
+            check()?;
+            record = self.workspace_service.journal.session(id)?.unwrap_or(record);
+            process = self.machine_process(id);
         }
+        // Held until the close of this daemon's own PTY is recorded.
+        let _locks = (controllers, spawn);
         let has_process = process.is_some();
         let pty = match process {
             Some(MachineProcess::Pty(pty)) => Some(pty),
