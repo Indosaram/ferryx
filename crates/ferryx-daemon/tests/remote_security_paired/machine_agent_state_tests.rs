@@ -3374,9 +3374,13 @@ fn ssh_desktop(fixture: &Fixture, root: &Path, repo_root: &Path) -> (DaemonServe
         .unwrap(),
     )
     .unwrap();
+    // A project is stored as the probe of its host reports it: on Windows a drive path, never the
+    // `\\?\` form `canonicalize` returns, and marked with its platform.
     let repo_root = repo_root.to_string_lossy();
-    let workspace_id = crate::ssh::projects::identity(SSH_HOST, &repo_root);
+    let repo_root = repo_root.strip_prefix(r"\\?\").unwrap_or(&repo_root);
+    let workspace_id = crate::ssh::projects::identity(SSH_HOST, repo_root);
     let project = serde_json::from_value(serde_json::json!({
+        "platform": if cfg!(windows) { "windows" } else { "posix" },
         "workspaceId": workspace_id,
         "hostId": SSH_HOST,
         "repoRoot": repo_root,
