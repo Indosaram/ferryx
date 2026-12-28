@@ -29,6 +29,14 @@ export function isPaneUnsaved(continuity: PaneContinuity | null | undefined): bo
 /** The daemon can never resume this agent, so it refuses every Retry. */
 const AGENT_NOT_RESUMABLE_REASON = "agentNotResumable";
 
+/** The owner's layout names the pane, but the owner has no record of what ran in it. */
+const NO_RECORD_REASON = "noRecord";
+
+/** The owner cannot restore this pane itself, because it never recorded it; the client may. */
+export function isPaneUnrecorded(continuity: PaneContinuity | null | undefined): boolean {
+  return continuity?.state === "interrupted" && !continuity.owned && continuity.reason === NO_RECORD_REASON;
+}
+
 /** Whether an ended pane has a Retry the owner may accept. */
 export function canRetryPane(continuity: PaneContinuity | null | undefined): boolean {
   return isPaneEnded(continuity) && continuity?.reason !== AGENT_NOT_RESUMABLE_REASON;
@@ -45,7 +53,7 @@ const REASON_NOTICES = new Map<string, string>([
   ["cwdMismatch", "The agent's conversation belongs to a different folder."],
   ["cwdMissing", "The folder this terminal was in no longer exists."],
   ["endedAtShutdown", "The agent ended when Ferryx shut down."],
-  ["noRecord", "Ferryx has no saved record of this terminal."],
+  [NO_RECORD_REASON, "Ferryx has no saved record of this terminal."],
   ["olderVersionRan", "An older version of Ferryx ran since, so this terminal was not restored."],
   ["processSurvived", "The previous process of this terminal is still running."],
   ["restoreAttemptsExhausted", "This terminal could not be restored after several attempts."],

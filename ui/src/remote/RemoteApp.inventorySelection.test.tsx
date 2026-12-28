@@ -990,6 +990,29 @@ describe("RemoteApp machine inventory selection", () => {
     expect(harness.sessionCreatePosts()).toEqual([]);
   });
 
+  it("moves an unsent terminal line to the session that replaced its pane", async () => {
+    const restored = "s-3c-gamma";
+    localStorage.setItem("ferryx.remote.terminalInputMode", "line");
+    const harness = await attachSecondSession();
+    fireEvent.change(await screen.findByTestId("remote-terminal-line-input"), { target: { value: "git push --dry-run" } });
+    const rows = [
+      session(SID_FIRST, "alpha-shell"),
+      session(restored, "beta-agent", { continuity: { state: "restored", owned: true, recoveredFrom: SID_SECOND } }),
+    ];
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+
+    await waitFor(() => {
+      expect(harness.terminalPaths().some((path) => path.startsWith(`/api/v1/terminal/${restored}`))).toBe(true);
+    });
+    expect(screen.getByTestId("remote-terminal-line-input")).toHaveValue("git push --dry-run");
+    // It may be a password: nothing keeps it on the phone.
+    expect(JSON.stringify({ ...localStorage })).not.toContain("git push --dry-run");
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
   it.each([
     ["is rejected", () => { throw new Error("tunnel closed"); }],
     ["answers a 404 that is not JSON", () => ({ status: 404, headers: {}, body: new TextEncoder().encode("Not Found") })],
