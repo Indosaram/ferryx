@@ -17,7 +17,9 @@ use ferryx_daemon::daemon::protocol::{
     TerminalStartup,
 };
 use ferryx_daemon::daemon::server::DaemonServer;
-use ferryx_daemon::daemon::session_service::{DaemonSessionService, LayoutPutError};
+use ferryx_daemon::daemon::session_service::{
+    DaemonSessionService, LayoutPutError, SpawnRequestFingerprint, StoredSessionMeta,
+};
 use ferryx_daemon::remote::machine_protocol::{
     Completeness, SharedLayout, SharedPane, SharedPaneDirection, SharedTab, SharedTabContent,
 };
@@ -979,13 +981,62 @@ async fn a_closed_pane_stays_closed_when_it_points_at_a_live_one() {
 async fn a_pane_stays_restoring_while_its_plan_is_not_written() {
     let host = Host::new();
     let daemon = host.start();
-    daemon.seed(vec![host.pane("a")]).await;
+    let mut older = host.pane("older");
+    older.state = PaneState::NotRunning;
+    older.continuity = PaneContinuity {
+        state: PaneContinuityState::Interrupted,
+        reason: Some(OLDER_VERSION_RAN.into()),
+    };
+    daemon
+        .seed(vec![host.pane("a"), older, host.pane("unsaved")])
+        .await;
     // A file cannot be renamed over a directory.
     let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
 
     assert!(daemon.plan().await.is_empty());
+    daemon.service.session_metadata.write().insert(
+        "unsaved".into(),
+        StoredSessionMeta {
+            lineage: None,
+            spawned_agent: None,
+            continuity_not_saved: true,
+            client_request_id: "unsaved-request".into(),
+            machine_session: None,
+            workspace_id: "ws".into(),
+            worktree: None,
+            cwd: "/work".into(),
+            provider_claim: None,
+            spawn_fingerprint: SpawnRequestFingerprint {
+                workspace_id: "ws".into(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+                requested_session_id: None,
+            },
+        },
+    );
+    for (id, state, reason) in [
+        ("older", PaneContinuityState::Interrupted, OLDER_VERSION_RAN),
+        ("unsaved", PaneContinuityState::Restoring, "notSaved"),
+    ] {
+        let row = daemon.service.processless_details_for_test(id);
+        assert!(
+            matches!(
+                &row,
+                Some(DaemonResponse::DescribeSessionOk { session, .. })
+                    if session.continuity.as_ref().is_some_and(|continuity| {
+                        continuity.state == state && continuity.reason.as_deref() == Some(reason)
+                    })
+            ),
+            "{id}: {row:?}"
+        );
+    }
 
     let row = daemon.service.processless_details_for_test("a");
     assert!(matches!(
@@ -1001,6 +1052,34 @@ async fn a_pane_stays_restoring_while_its_plan_is_not_written() {
         .await
         .unwrap();
     assert_eq!(list.completeness, Completeness::Partial);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_late_plan_tells_clients_to_read_the_panes_it_parked() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut survivor = host.pane("a");
+    survivor.processes = vec![PaneProcess {
+        pid: std::process::id(),
+        start_time: ferryx_foundation::util::process_start_time(std::process::id()),
+    }];
+    daemon.seed(vec![survivor]).await;
+    let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(daemon.plan().await.is_empty());
+    let mut events = daemon.service.workspace_service.machine_events.subscribe();
+    let mut desktop = daemon.service.remote_event_tx.subscribe();
+
+    std::fs::remove_dir(&path).unwrap();
+    daemon.settle().await;
+
+    assert_eq!(daemon.record("a").state, PaneState::NotRunning);
+    assert!(std::iter::from_fn(|| events.try_recv().ok())
+        .any(|event| event["type"] == "inventoryInvalidated" && event["sessionId"] == "a"));
+    assert!(std::iter::from_fn(|| desktop.try_recv().ok())
+        .any(|event| event.event == "local_panes_changed" && event.payload["sessionId"] == "a"));
 }
 
 #[tokio::test]

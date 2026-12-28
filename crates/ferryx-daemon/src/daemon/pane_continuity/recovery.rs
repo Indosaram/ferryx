@@ -1009,6 +1009,8 @@ impl DaemonSessionService {
                 let written = self.write_plan(input).await;
                 if written.is_ok() {
                     *self.recovery.unwritten_records.lock() = None;
+                    // After the marker: a list read on this event is complete.
+                    self.publish_processless_panes();
                 }
                 written
             } else if self.recovery.unwritten_layouts.swap(false, Ordering::AcqRel) {
