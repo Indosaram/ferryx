@@ -1,5 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { RemoteApp } from "./RemoteApp";
@@ -218,6 +218,41 @@ it("gives a direct connection the ended-pane Retry and follows the pane that rep
   });
 
   await screen.findByText("s-new", { selector: "[data-testid=session]" });
-  expect(referenceDrafts.read(draft("s-new")).text).toBe("half-written");
+  await waitFor(() => expect(referenceDrafts.read(draft("s-new")).text).toBe("half-written"));
   expect(referenceDrafts.read(draft("s-old")).text).toBe("");
+});
+
+it.each([
+  ["rejects", () => Promise.reject(new TypeError("listing refused"))],
+  ["never answers", () => new Promise<Response>(() => {})],
+])("keeps following the desktop when the session listing %s", async (_name, listing) => {
+  localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
+  vi.stubGlobal("WebSocket", EventSocket);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  let selected = "s-first";
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", machineId: "direct-host",
+      capabilities: ["paneContinuityV1"] });
+    if (path === "/api/v1/sessions") { asked.push(path); return listing(); }
+    if (path === "/api/v1/workspace/state") return json({
+      activeContext: { workspaceId: "ws-direct", sessionId: selected, terminalTabs: [] }, projects: [], sessions: [],
+    });
+    return json({}, 404);
+  }) as unknown as typeof fetch));
+  render(<RemoteApp />);
+  await act(async () => {});
+  act(() => { openRemoteTerminalView(); });
+  await screen.findByText("s-first", { selector: "[data-testid=session]" });
+  await waitFor(() => expect(asked.length).toBeGreaterThan(0));
+
+  selected = "s-next";
+  const events = EventSocket.instances[EventSocket.instances.length - 1]!;
+  await act(async () => {
+    events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
+  });
+
+  await screen.findByText("s-next", { selector: "[data-testid=session]" });
 });
