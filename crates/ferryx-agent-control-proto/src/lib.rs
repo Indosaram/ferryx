@@ -50,6 +50,10 @@ pub const AGENT_CONTROL_EPISODE_ACK_CAPABILITY: &str = "agentControlEpisodeAckV1
 /// another pane. A peer without it is never sent a spawn.
 pub const AGENT_CONTROL_SPAWN_CAPABILITY: &str = "agentControlSpawnV1";
 
+/// Capability for [`AgentControlOp::WaitMulti`]: multi-session `wait-any` and `wait-all` fan-in
+/// with structured [`NextActionHint`] payloads.
+pub const AGENT_CONTROL_WAIT_MULTI_CAPABILITY: &str = "agentControlWaitMultiV1";
+
 /// Capability for enforcing an `expected_conversation_id` precondition on
 /// `AgentControlOp::{Send, Deliver, ScheduledSend}` (and guarded terminal writes).
 /// Paired hosts that do not advertise this capability fail closed with `CAPABILITY_UNSUPPORTED`
@@ -131,6 +135,44 @@ pub fn spawn_child_depth(parent: Option<&Lineage>, live_children: usize) -> Resu
     Ok(depth)
 }
 
+/// Multi-session wait fan-in mode for [`AgentControlOp::WaitMulti`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitMode {
+    /// Wake as soon as any listed session matches `until` (or exits/fails).
+    Any,
+    /// Wait until all listed sessions match `until` (or exit/fail).
+    All,
+}
+
+impl WaitMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "any" => Some(Self::Any),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// Structured guidance telling an orchestrating agent or operator what to do next after a
+/// `wait-any`, `wait-all`, `follow`, or child-exit observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextActionHint {
+    pub action: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_command: Option<String>,
+}
+
 /// One control operation, carried inside `DaemonRequest::AgentControl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -186,6 +228,14 @@ pub enum AgentControlOp {
         after_revision: Option<String>,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         after: u64,
+        timeout_ms: u64,
+    },
+    /// Block until either any (`WaitMode::Any`) or all (`WaitMode::All`) listed sessions reach
+    /// `until` (or exit/fail), or `timeout_ms` elapses.
+    WaitMulti {
+        session_ids: Vec<String>,
+        mode: WaitMode,
+        until: String,
         timeout_ms: u64,
     },
     /// Replay observer readings after `after`. A cursor that fell out of the log is a gap.
@@ -278,6 +328,7 @@ impl AgentControlOp {
             Self::List
             | Self::Read { .. }
             | Self::Wait { .. }
+            | Self::WaitMulti { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. } => false,
             Self::HostResources(_) => false,
@@ -320,6 +371,7 @@ impl AgentControlOp {
             Self::List
             | Self::Read { .. }
             | Self::Wait { .. }
+            | Self::WaitMulti { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::HostResources(_) => None,
@@ -344,6 +396,7 @@ impl AgentControlOp {
             | Self::Stop { .. }
             | Self::Deliver { .. }
             | Self::Wait { .. }
+            | Self::WaitMulti { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -368,6 +421,7 @@ impl AgentControlOp {
             | Self::Stop { .. }
             | Self::Deliver { .. }
             | Self::Wait { .. }
+            | Self::WaitMulti { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -635,6 +689,9 @@ pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'stat
     }
     if matches!(op, AgentControlOp::Spawn { .. }) {
         return AGENT_CONTROL_SPAWN_CAPABILITY;
+    }
+    if matches!(op, AgentControlOp::WaitMulti { .. }) {
+        return AGENT_CONTROL_WAIT_MULTI_CAPABILITY;
     }
     if matches!(
         op,
@@ -968,5 +1025,46 @@ mod tests {
         assert!(validate_expected_conversation_id("conv\rA").is_err());
         assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN + 1)).is_err());
         assert!(validate_expected_conversation_id(&"x".repeat(MAX_EXPECTED_CONVERSATION_ID_LEN)).is_ok());
+    }
+
+    #[test]
+    fn multi_wait_follow_proto_round_trip_and_capability() {
+        let op = AgentControlOp::WaitMulti {
+            session_ids: vec!["s-1".into(), "s-2".into()],
+            mode: WaitMode::Any,
+            until: "idle".into(),
+            timeout_ms: 15_000,
+        };
+        assert!(!op.is_input_mutation());
+        assert!(!op.mutates());
+        assert_eq!(op.mutation_request_id(), None);
+        assert_eq!(
+            required_capability(&op, None),
+            AGENT_CONTROL_WAIT_MULTI_CAPABILITY
+        );
+        let wire = serde_json::to_value(&op).unwrap();
+        assert_eq!(wire["op"], "waitMulti");
+        assert_eq!(wire["mode"], "any");
+        assert_eq!(wire["sessionIds"], serde_json::json!(["s-1", "s-2"]));
+        assert_eq!(serde_json::from_value::<AgentControlOp>(wire).unwrap(), op);
+
+        assert_eq!(WaitMode::parse("any"), Some(WaitMode::Any));
+        assert_eq!(WaitMode::parse("ALL"), Some(WaitMode::All));
+        assert_eq!(WaitMode::parse("other"), None);
+
+        let hint = NextActionHint {
+            action: "answer".into(),
+            reason: "agent is waiting for input".into(),
+            suggested_command: Some("ferryx agents answer s-1 <text>".into()),
+        };
+        let hint_wire = serde_json::to_value(&hint).unwrap();
+        assert_eq!(
+            hint_wire["suggestedCommand"],
+            "ferryx agents answer s-1 <text>"
+        );
+        assert_eq!(
+            serde_json::from_value::<NextActionHint>(hint_wire).unwrap(),
+            hint
+        );
     }
 }

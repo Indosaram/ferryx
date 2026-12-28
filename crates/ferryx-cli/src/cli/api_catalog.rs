@@ -180,7 +180,34 @@ pub const CATALOG: &[Command] = &[
         subcommands: &[
             sub!("list", &[], &[HOST, JSON]),
             sub!("read", &[SESSION], &[HOST, JSON]),
-            sub!("send", &[SESSION, arg!("text", "string")], &[REQUEST_ID, HOST, JSON]),
+            sub!(
+                "send",
+                &[SESSION, arg!("text", "string")],
+                &[REQUEST_ID, value!("--expect-conversation"), HOST, JSON]
+            ),
+            sub!(
+                "deliver",
+                &[SESSION, arg!("text", "string")],
+                &[
+                    value!("--observe-ms"),
+                    REQUEST_ID,
+                    value!("--expect-conversation"),
+                    HOST,
+                    JSON,
+                ]
+            ),
+            sub!(
+                "queue",
+                &[SESSION, arg!("text", "string")],
+                &[
+                    value!("--mode"),
+                    value!("--at-ms"),
+                    REQUEST_ID,
+                    value!("--expect-conversation"),
+                    HOST,
+                    JSON,
+                ]
+            ),
             sub!(
                 "answer",
                 &[SESSION],
@@ -205,6 +232,29 @@ pub const CATALOG: &[Command] = &[
                     value!("--after"),
                     value!("--revision"),
                     value!("--timeout-ms"),
+                    HOST,
+                    JSON,
+                ],
+            ),
+            sub!(
+                "wait-any",
+                &[SESSION],
+                &[value!("--until"), value!("--timeout-ms"), HOST, JSON],
+            ),
+            sub!(
+                "wait-all",
+                &[SESSION],
+                &[value!("--until"), value!("--timeout-ms"), HOST, JSON],
+            ),
+            sub!(
+                "follow",
+                &[SESSION],
+                &[
+                    value!("--until"),
+                    value!("--observe-ms"),
+                    value!("--timeout-ms"),
+                    REQUEST_ID,
+                    value!("--expect-conversation"),
                     HOST,
                     JSON,
                 ],
@@ -1282,5 +1332,94 @@ mod tests {
         );
         assert_eq!(run_api_cli(&argv(&["ferryx-cli", "api"])), 2);
         assert_eq!(run_api_cli(&argv(&["ferryx-cli", "api", "list"])), 0);
+    }
+
+    #[test]
+    fn multi_wait_follow_cli_catalog_and_dispatch_parity() {
+        let agents = describe_json("agents").expect("agents group must exist in api catalog");
+        let subcommands: Vec<&str> = agents["subcommands"]
+            .as_array()
+            .expect("subcommands array")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        for expected in [
+            "wait",
+            "deliver",
+            "queue",
+            "wait-any",
+            "wait-all",
+            "follow",
+        ] {
+            assert!(
+                subcommands.contains(&expected),
+                "agents catalog missing subcommand `{expected}`: {subcommands:?}"
+            );
+        }
+
+        // Single-session wait syntax and new multi-session/follow CLI commands all parse cleanly.
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "wait",
+            "s-1",
+            "--until",
+            "idle",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "wait-any",
+            "s-1",
+            "s-2",
+            "--until",
+            "idle",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "wait-all",
+            "s-1",
+            "s-2",
+            "--until",
+            "idle",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "deliver",
+            "s-1",
+            "hello",
+            "--expect-conversation",
+            "conv-A",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "queue",
+            "s-1",
+            "queued",
+            "--mode",
+            "after-turn",
+            "--expect-conversation",
+            "conv-A",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_command(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "follow",
+            "s-1",
+            "do work",
+            "--until",
+            "idle",
+            "--expect-conversation",
+            "conv-A",
+        ]))
+        .is_ok());
     }
 }

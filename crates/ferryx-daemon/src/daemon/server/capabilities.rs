@@ -84,6 +84,7 @@ impl DaemonServer {
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_WAIT_MULTI_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_CHILD_RESULT_CAPABILITY.into());
         #[cfg(feature = "hub")]
         {

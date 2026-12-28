@@ -76,6 +76,7 @@ pub fn audit_op_name(op: &AgentControlOp) -> &'static str {
         AgentControlOp::Answer { .. } => "answer",
         AgentControlOp::Stop { .. } => "stop",
         AgentControlOp::Wait { .. } => "wait",
+        AgentControlOp::WaitMulti { .. } => "waitMulti",
         AgentControlOp::Events { .. } => "events",
         AgentControlOp::Acknowledge { .. } => "ack",
         AgentControlOp::Spawn { .. } => "spawn",
@@ -98,6 +99,7 @@ pub fn audit_session(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Stop { session_id, .. }
         | AgentControlOp::Wait { session_id, .. }
         | AgentControlOp::Acknowledge { session_id, .. } => Some(session_id.clone()),
+        AgentControlOp::WaitMulti { session_ids, .. } => session_ids.first().cloned(),
         AgentControlOp::Spawn {
             parent_session_id, ..
         } => parent_session_id.clone(),
@@ -129,6 +131,7 @@ pub fn audit_request(op: &AgentControlOp) -> Option<String> {
         AgentControlOp::List
         | AgentControlOp::Read { .. }
         | AgentControlOp::Wait { .. }
+        | AgentControlOp::WaitMulti { .. }
         | AgentControlOp::Events { .. }
         | AgentControlOp::Acknowledge { .. }
         | AgentControlOp::HostResources(_) => None,
@@ -162,6 +165,7 @@ pub fn audit_text(op: &AgentControlOp) -> Option<String> {
         AgentControlOp::List
         | AgentControlOp::Read { .. }
         | AgentControlOp::Wait { .. }
+        | AgentControlOp::WaitMulti { .. }
         | AgentControlOp::Events { .. }
         | AgentControlOp::Acknowledge { .. }
         | AgentControlOp::Spawn { .. }

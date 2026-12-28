@@ -617,6 +617,327 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     Ok(McpToolCallResult::ok_json(&value))
                 }
 
+                // --- Agent Control (deliver / queue / wait-any / wait-all / follow) ---
+                "ferryx_agent_deliver" => {
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let text = args
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let observe_ms = args.get("observeMs").and_then(Value::as_u64).unwrap_or(0);
+                    let request_id = args
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("mcp-deliver-{}", uuid::Uuid::new_v4()));
+                    let expected_conversation_id = args
+                        .get("expectedConversationId")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let host_id = args
+                        .get("hostId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let op = crate::agent_control::AgentControlOp::Deliver {
+                        session_id,
+                        text,
+                        request_id,
+                        observe_ms,
+                        expected_conversation_id,
+                    };
+                    let resp = daemon
+                        .send_request(DaemonRequest::AgentControl {
+                            request: op,
+                            host_id,
+                            supervisor_fence: None,
+                            supervisor_account: None,
+                            supervisor_id: None,
+                        })
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    match resp {
+                        DaemonResponse::AgentControlOk { result } => {
+                            Ok(McpToolCallResult::ok_json(&result))
+                        }
+                        DaemonResponse::Error {
+                            message,
+                            code,
+                            details,
+                        } => {
+                            let mut err = McpToolError::internal(
+                                code.unwrap_or_else(|| "DAEMON_ERROR".to_string()),
+                                message,
+                            );
+                            if let Some(d) = details {
+                                err = err.with_details(d);
+                            }
+                            Err(err)
+                        }
+                        _ => Err(McpToolError::internal(
+                            "UNEXPECTED_RESPONSE",
+                            "unexpected daemon response for ferryx_agent_deliver",
+                        )),
+                    }
+                }
+                "ferryx_agent_queue" => {
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let text = args
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let mode = match args.get("mode").and_then(Value::as_str) {
+                        Some("interrupt") => crate::agent_control::SendMode::Interrupt,
+                        Some("nextWake" | "next-wake") => crate::agent_control::SendMode::NextWake,
+                        Some("atMs" | "at-ms") => crate::agent_control::SendMode::AtMs(
+                            args.get("atMs").and_then(Value::as_u64).unwrap_or(0),
+                        ),
+                        _ => crate::agent_control::SendMode::AfterTurn,
+                    };
+                    let request_id = args
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("mcp-queue-{}", uuid::Uuid::new_v4()));
+                    let expected_conversation_id = args
+                        .get("expectedConversationId")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let host_id = args
+                        .get("hostId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let op = crate::agent_control::AgentControlOp::ScheduledSend(
+                        crate::agent_control::ScheduledSendPayload {
+                            request_id,
+                            session_id,
+                            text,
+                            mode,
+                            expected_conversation_id,
+                        },
+                    );
+                    let resp = daemon
+                        .send_request(DaemonRequest::AgentControl {
+                            request: op,
+                            host_id,
+                            supervisor_fence: None,
+                            supervisor_account: None,
+                            supervisor_id: None,
+                        })
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    match resp {
+                        DaemonResponse::AgentControlOk { result } => {
+                            Ok(McpToolCallResult::ok_json(&result))
+                        }
+                        DaemonResponse::Error {
+                            message,
+                            code,
+                            details,
+                        } => {
+                            let mut err = McpToolError::internal(
+                                code.unwrap_or_else(|| "DAEMON_ERROR".to_string()),
+                                message,
+                            );
+                            if let Some(d) = details {
+                                err = err.with_details(d);
+                            }
+                            Err(err)
+                        }
+                        _ => Err(McpToolError::internal(
+                            "UNEXPECTED_RESPONSE",
+                            "unexpected daemon response for ferryx_agent_queue",
+                        )),
+                    }
+                }
+                "ferryx_agent_wait_any" | "ferryx_agent_wait_all" => {
+                    let mode = if name == "ferryx_agent_wait_any" {
+                        crate::agent_control::WaitMode::Any
+                    } else {
+                        crate::agent_control::WaitMode::All
+                    };
+                    let session_ids: Vec<String> = args
+                        .get("sessionIds")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let until = args
+                        .get("until")
+                        .and_then(Value::as_str)
+                        .unwrap_or("idle")
+                        .to_string();
+                    let timeout_ms = args
+                        .get("timeoutMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30_000);
+                    let host_id = args
+                        .get("hostId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let op = crate::agent_control::AgentControlOp::WaitMulti {
+                        session_ids,
+                        mode,
+                        until,
+                        timeout_ms,
+                    };
+                    let resp = daemon
+                        .send_request(DaemonRequest::AgentControl {
+                            request: op,
+                            host_id,
+                            supervisor_fence: None,
+                            supervisor_account: None,
+                            supervisor_id: None,
+                        })
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    match resp {
+                        DaemonResponse::AgentControlOk { result } => {
+                            Ok(McpToolCallResult::ok_json(&result))
+                        }
+                        DaemonResponse::Error {
+                            message,
+                            code,
+                            details,
+                        } => {
+                            let mut err = McpToolError::internal(
+                                code.unwrap_or_else(|| "DAEMON_ERROR".to_string()),
+                                message,
+                            );
+                            if let Some(d) = details {
+                                err = err.with_details(d);
+                            }
+                            Err(err)
+                        }
+                        _ => Err(McpToolError::internal(
+                            "UNEXPECTED_RESPONSE",
+                            "unexpected daemon response for ferryx_agent_wait",
+                        )),
+                    }
+                }
+                "ferryx_agent_follow" => {
+                    let plan = ferryx_agent_control::FollowPlan {
+                        session_id: args
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        text: args
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        until: args
+                            .get("until")
+                            .and_then(Value::as_str)
+                            .unwrap_or("idle")
+                            .to_string(),
+                        observe_ms: args.get("observeMs").and_then(Value::as_u64).unwrap_or(0),
+                        timeout_ms: args
+                            .get("timeoutMs")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(30_000),
+                        request_id: args
+                            .get("requestId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("mcp-follow-{}", uuid::Uuid::new_v4())),
+                        expected_conversation_id: args
+                            .get("expectedConversationId")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        host_id: args
+                            .get("hostId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    };
+                    let (value, code) = ferryx_agent_control::execute_follow_with(
+                        plan,
+                        move |op, host_id| {
+                            let daemon = Arc::clone(&daemon);
+                            async move {
+                                match daemon
+                                    .send_request(DaemonRequest::AgentControl {
+                                        request: op,
+                                        host_id,
+                                        supervisor_fence: None,
+                                        supervisor_account: None,
+                                        supervisor_id: None,
+                                    })
+                                    .await
+                                {
+                                    Ok(DaemonResponse::AgentControlOk { result }) => {
+                                        let mut out = json!({ "ok": true });
+                                        if let (Some(map), Value::Object(fields)) =
+                                            (out.as_object_mut(), result)
+                                        {
+                                            map.extend(fields);
+                                        }
+                                        (out, ferryx_agent_control::EXIT_OK)
+                                    }
+                                    Ok(DaemonResponse::Error { message, code, .. }) => {
+                                        let code = code.unwrap_or_else(|| "INTERNAL".to_string());
+                                        ferryx_agent_control::failure(&code, &message)
+                                    }
+                                    Ok(_) => ferryx_agent_control::failure(
+                                        "INTERNAL",
+                                        "unexpected daemon response",
+                                    ),
+                                    Err(err) => ferryx_agent_control::failure(
+                                        &err.code.to_string(),
+                                        &err.message,
+                                    ),
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    if code == ferryx_agent_control::EXIT_OK {
+                        Ok(McpToolCallResult::ok_json(&value))
+                    } else {
+                        let err_code = value
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("FOLLOW_FAILED");
+                        let err_msg = value
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ferryx_agent_follow failed");
+                        Err(McpToolError::internal(err_code, err_msg).with_details(value))
+                    }
+                }
+
                 other => Err(McpToolError::not_found(other)),
             }
         })

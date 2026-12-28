@@ -739,6 +739,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
                     | ferryx_agent_control_proto::AgentControlOp::Read { .. }
                     | ferryx_agent_control_proto::AgentControlOp::Events { .. }
                     | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
+                    | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
                     | ferryx_agent_control_proto::AgentControlOp::HostResources(_),
                 ..
             }
@@ -2283,7 +2284,9 @@ impl<L> DaemonClient<L> {
         match request {
             DaemonRequest::PairedHostOperation { request: op } => {
                 if let crate::paired_host::client::Operation::AgentControl {
-                    op: ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. },
+                    op:
+                        ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. }
+                        | ferryx_agent_control_proto::AgentControlOp::WaitMulti { timeout_ms, .. },
                     ..
                 } = &op.operation
                 {
@@ -2299,7 +2302,9 @@ impl<L> DaemonClient<L> {
                 }
             }
             DaemonRequest::AgentControl {
-                request: ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. },
+                request:
+                    ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. }
+                    | ferryx_agent_control_proto::AgentControlOp::WaitMulti { timeout_ms, .. },
                 ..
             } => std::time::Duration::from_millis(
                 (*timeout_ms)
@@ -7675,6 +7680,12 @@ mod daemon_restart_tolerance_tests {
             instance: None,
             after_revision: None,
             after: 0,
+            timeout_ms: 1000,
+        })));
+        assert!(request_is_retry_safe(&wrap(AgentControlOp::WaitMulti {
+            session_ids: vec!["s1".into(), "s2".into()],
+            mode: ferryx_agent_control_proto::WaitMode::Any,
+            until: "idle".into(),
             timeout_ms: 1000,
         })));
         assert!(request_is_retry_safe(&wrap(AgentControlOp::HostResources(

@@ -120,6 +120,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/agent-control/events", Device, "Agent-control event feed."),
     route("GET", "/api/v1/agent-control/sessions/{sessionId}", Device, "Read one agent session."),
     route("GET", "/api/v1/agent-control/sessions/{sessionId}/wait", Device, "Wait for an agent session to change."),
+    route("POST", "/api/v1/agent-control/wait-multi", Device, "Wait for any or all listed agent sessions to change."),
     route("POST", "/api/v1/agent-control/sessions/{sessionId}/ack", Device, "Acknowledge an agent outcome."),
     route("POST", "/api/v1/agent-control/sessions/{sessionId}/send", Device, "Send input to an agent session."),
     route("POST", "/api/v1/agent-control/sessions/{sessionId}/answer", Device, "Answer an agent prompt."),
