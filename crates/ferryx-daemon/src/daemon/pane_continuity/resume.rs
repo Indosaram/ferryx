@@ -4,9 +4,7 @@
 
 use super::listing::{AGENT_PROCESS_SURVIVED, PROCESSES_UNLISTED};
 use super::records::RestoreSpawn;
-use super::recovery::{
-    FIRST_WRITE_RETRY, MAX_WRITE_RETRY, REASON_AGENT_NOT_RESUMABLE, REASON_PROCESS_SURVIVED,
-};
+use super::recovery::{REASON_AGENT_NOT_RESUMABLE, REASON_PROCESS_SURVIVED};
 use super::shell::{restore_shell, REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use super::store::{PaneContinuity, PaneRecord, PaneState};
 use crate::agent_accounts::{AccountProvider, AgentAccountStore};
@@ -85,41 +83,26 @@ fn unresumed(error: SpawnError) -> Unresumed {
 
 impl DaemonSessionService {
     /// Resumes the conversation of a pane that is `restoring`. `claim` is the one the plan holds.
-    /// The error is a wire code; the reason is in the pane's record.
+    /// The error is a wire code, and the reason is in the pane's record; or it is
+    /// [`PROCESSES_UNLISTED`], and the pane is left restoring for the caller.
     pub(super) async fn resume_pane(
         &self,
         record: PaneRecord,
-        mut claim: Option<SpawnClaim>,
+        claim: Option<SpawnClaim>,
     ) -> Result<(), String> {
         let session_id = record.session_id.clone();
         let workspace_id = record.workspace_id.clone();
-        let mut delay = FIRST_WRITE_RETRY;
-        let resumed = loop {
-            let resumed = self.try_resume(record.clone(), claim.take()).await;
-            if !matches!(resumed, Err(Unresumed::Unlisted)) {
-                break resumed;
-            }
-            // The pane stays restoring; nothing tells when a listing can be taken again.
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(MAX_WRITE_RETRY);
-            if self.pane_records.is_stopping() {
-                return Err("MACHINE_SERVICE_UNAVAILABLE".into());
-            }
-            let current = self.pane_records.get(&session_id);
-            if current.is_none_or(|record| record.state != PaneState::Restoring) {
-                break Err(Unresumed::Cancelled);
-            }
-        };
-        let (state, reason) = match resumed {
+        let (state, reason) = match self.try_resume(record, claim).await {
             Ok(()) => return Ok(()),
             Err(Unresumed::LiveIn(existing)) if self.session_is_live(&existing) => {
                 self.show_live_session(session_id, &workspace_id, existing)
                     .await;
                 return Ok(());
             }
+            Err(Unresumed::Unlisted) => return Err(PROCESSES_UNLISTED.into()),
             Err(Unresumed::Cancelled) => return Err(PANE_NOT_RESTORABLE.into()),
             Err(Unresumed::Interrupted(reason)) => (PaneContinuityState::Interrupted, reason),
-            Err(Unresumed::LiveIn(_) | Unresumed::Unlisted | Unresumed::Failed) => {
+            Err(Unresumed::LiveIn(_) | Unresumed::Failed) => {
                 (PaneContinuityState::Failed, REASON_SPAWN_FAILED)
             }
         };

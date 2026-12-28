@@ -2,6 +2,7 @@
 //! panes are resumed by [`super::resume`]. An interrupted shell reopens as a new shell whose history starts with a notice: nothing is typed
 //! into it and no earlier command is run.
 
+use super::listing::PROCESSES_UNLISTED;
 use super::records::RestoreSpawn;
 use super::recovery::{self, QueuedRestore};
 use super::store::{
@@ -198,11 +199,16 @@ impl DaemonSessionService {
                     .boxed(),
                 );
             }
+            if settled && self.recovery.awaits_listing() && !self.pane_records.is_stopping() {
+                held_back.set(self.settle_pending_restores());
+                settled = false;
+            }
             if settled && running.is_empty() {
                 return;
             }
             tokio::select! {
                 Some(()) = running.next() => {}
+                () = self.recovery.queued.notified() => {}
                 () = &mut held_back, if !settled => settled = true,
             }
         }
@@ -239,8 +245,23 @@ impl DaemonSessionService {
             }
         };
         if record.kind == PaneKind::Agent {
-            // A failure is kept in the pane's record.
-            let _resumed = self.resume_pane(record, queued.claim).await;
+            // Any other failure is kept in the pane's record.
+            let resumed = self.resume_pane(record, queued.claim.take()).await;
+            if resumed.is_err_and(|code| code == PROCESSES_UNLISTED) {
+                let planned = queued.record.clone();
+                self.pane_records
+                    .record(move |file| {
+                        if let Some(record) = file.records.get_mut(&planned.session_id) {
+                            if record.state == PaneState::Restoring {
+                                // Nothing was started, so it was no attempt.
+                                record.attempts = planned.attempts;
+                                record.last_attempt_at_ms = planned.last_attempt_at_ms;
+                            }
+                        }
+                    })
+                    .await;
+                self.recovery.await_listing(queued);
+            }
             return;
         }
         let (options, restore) = shell_spawn(&record).await;
@@ -421,7 +442,14 @@ impl DaemonSessionService {
         self.recovery.forget_orphan(&id);
         self.republish_layouts().await;
         if record.kind == PaneKind::Agent {
-            return Ok(Box::pin(self.resume_pane(record, None)).await?);
+            let session_id = record.session_id.clone();
+            let resumed = Box::pin(self.resume_pane(record, None)).await;
+            if resumed.as_ref().is_err_and(|code| code == PROCESSES_UNLISTED) {
+                // Left to another Retry, as before this one.
+                self.fail_restore(session_id).await;
+                return Err(UNAVAILABLE.into());
+            }
+            return Ok(resumed?);
         }
         let (options, restore) = shell_spawn(&record).await;
         match Box::pin(self.handle_restore_spawn(

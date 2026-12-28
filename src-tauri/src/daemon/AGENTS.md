@@ -68,9 +68,10 @@ Standalone background daemon managing persistent terminal PTY processes, session
   agents are also found by their resume command line. A recorded agent that is gone with nothing
   left under its shell counts as ended. A child is never older than its parent (pids are reused),
   and only an orphan of the same logon session, born after the pane's shell, may count for the pane.
-- **Process listing failed** (any OS): "could not look" is never "gone". The pane keeps waiting and
-  is judged again, with a backoff, once a listing works; a client's resume gets the retryable
-  `MACHINE_SERVICE_UNAVAILABLE`.
+- **Process listing failed** (any OS): "could not look" is never "gone". The pane waits, holding
+  no spawn guard or restore slot, and is judged again once a listing works; a client's resume gets
+  the retryable `MACHINE_SERVICE_UNAVAILABLE`. On Windows a pane with a recorded process that still
+  runs does not wait: it is parked as `processSurvived` and needs Retry.
 - **Older release in between** (`generation.rs`): seen by a crash-log start line without
   `continuity=1`, a `remote_sessions.json` that differs from the stamp in the records header, or a
   newer `owner.json` of another epoch without the continuity mark (a marked `owner.json` carries the
