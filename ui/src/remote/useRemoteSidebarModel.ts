@@ -307,7 +307,12 @@ export function useRemoteSidebarModel({ machines, accountMode = false, superviso
             if (!current.fetchLike) return;
             let result: RemoteSidebarResult;
             try {
-              result = await loadRemoteSidebar(current.fetchLike);
+              result = await loadRemoteSidebar(current.fetchLike, (saved) => {
+                // First load only: later reads keep the current model until the new one is whole.
+                if (alive) setSettled((prev) => prev[machineId]?.model
+                  ? prev
+                  : { ...prev, [machineId]: settle(prev[machineId], { kind: "ok", model: saved }) });
+              });
             } catch (err) {
               // A bug in the builder must not wedge this machine: the next change event retries.
               result = { kind: "error", code: "LOAD_FAILED", message: err instanceof Error ? err.message : String(err) };

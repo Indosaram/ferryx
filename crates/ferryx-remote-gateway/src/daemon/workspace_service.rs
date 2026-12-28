@@ -528,6 +528,27 @@ impl DaemonWorkspaceService {
         Ok(())
     }
 
+    /// Registered projects the desktop's list dropped: no longer in its sidebar, and not
+    /// registered again since by it or by a remote machine.
+    pub fn removed_desktop_projects(&self) -> Result<Vec<String>, String> {
+        let catalog = self.catalog()?;
+        let Some(listed) = &catalog.desktop_local_projects else {
+            return Ok(Vec::new());
+        };
+        Ok(catalog
+            .workspaces
+            .keys()
+            .filter(|id| !listed.iter().any(|member| &member.workspace_id == *id))
+            .filter(|id| {
+                catalog
+                    .ownership
+                    .get(*id)
+                    .is_none_or(|owner| !owner.desktop && !owner.machine)
+            })
+            .cloned()
+            .collect())
+    }
+
     pub fn sync_desktop_local_projects(
         &self,
         projects: Vec<workspace_catalog::DesktopLocalProject>,
