@@ -252,6 +252,9 @@ describe("useLayoutSync standalone tabs", () => {
 });
 
 describe("useLayoutSync standalone tab convergence", () => {
+  afterEach(() => {
+    syncMocks.stubLoop = false;
+  });
   const web = (url: string): SharedTab => ({
     id: "web", kind: "browser", label: "Docs", pinned: false, paneTree: null, content: { paneKind: "browser", url },
   });

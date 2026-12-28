@@ -1286,14 +1286,17 @@ export function createLayoutSyncLoop({
     healthy();
     discovered = true;
     // The daemon renames a leaf without a new revision once a forwarded session starts.
-    if (doc.revision === revision && JSON.stringify(doc.tabs) === knownTabs) return null;
+    // Before the first record there is nothing to compare: the initial empty document is not news.
+    const changedTabs = knownTabs !== null && JSON.stringify(doc.tabs) !== knownTabs;
+    if (doc.revision === revision && !changedTabs) return null;
     // Layouts live in daemon memory only, so a restart or a handover hands back a lower
     // revision - usually 0. Any revision that differs from the last one seen is authoritative,
     // a lower one included: keeping the old number would leave the loop waiting forever on a
     // store that only ever holds revision 0.
     const regressed = doc.revision < revision;
     if (regressed) publishedRevision = null;
-    const own = doc.revision === publishedRevision;
+    // A leaf renamed at the published revision is not an echo of the publish.
+    const own = doc.revision === publishedRevision && !changedTabs;
     if (own) publishedRevision = null;
     record(doc);
     if (regressed && doc.revision === 0) {

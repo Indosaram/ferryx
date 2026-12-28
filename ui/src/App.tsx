@@ -316,7 +316,7 @@ import { assessClose, reassessConfirmedClose, type CloseTarget } from "./lib/clo
 import { switchDebug } from "./lib/switchDebug";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
 import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
-import { useOwnerPaneMarks } from "./state/useOwnerPaneMarks";
+import { useOwnerPaneMarks, useParkedSnapshots } from "./state/useOwnerPaneMarks";
 import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle } from "./lib/sidebarPersistence";
 import { worktreeLifecycleIdentity, type LaneOwner } from "./lib/sidebarPersistence";
 import { laneOwnerLookup } from "./lib/accountProjectIdentity";
@@ -3856,7 +3856,7 @@ function WorkspaceApp({
     projects,
     workspaceId: activeProject.workspaceId,
     state,
-    parked: useWorkspaceActivity(activity, (views) => views.parkedSnapshots),
+    parked: useParkedSnapshots(activity, activeProject.workspaceId),
     viewing: activityMode === "worktrees" && !activeRemoteHost,
     markSessionSeen: markSessionActivitySeen,
   });
