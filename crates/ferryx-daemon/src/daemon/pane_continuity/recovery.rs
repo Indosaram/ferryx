@@ -10,6 +10,7 @@
 use super::records::{awaits_exit, mark_awaiting_exit};
 use crate::terminal::foreground::ProcessSnapshot;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
+use super::generation::{stamp_generation, Generation, GenerationGap, PendingGeneration};
 use super::records::{current_id_in, RestoreSpawn};
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords,
@@ -20,7 +21,7 @@ use crate::daemon::session_service::{DaemonSessionService, SpawnClaim, SpawnClai
 use crate::remote::machine_protocol::{SharedPane, SharedTab};
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     path::Path,
     sync::{
@@ -76,6 +77,9 @@ pub struct RecoveryPlan {
     unwritten_records: Mutex<Option<Arc<PlanInput>>>,
     /// The part of the plan waiting for processes that are still ending.
     dying: Mutex<Option<(Arc<PlanInput>, Vec<PaneProcess>)>>,
+    /// The records header this daemon could not stamp yet. While set, nothing is planned or
+    /// restored.
+    pub(super) unopened: Mutex<Option<Arc<PendingGeneration>>>,
     unwritten_layouts: AtomicBool,
     /// Holds the next planning until the test releases it.
     #[cfg(feature = "test-support")]
@@ -83,8 +87,8 @@ pub struct RecoveryPlan {
     /// Told when settling starts to wait for a handover to be aborted.
     #[cfg(feature = "test-support")]
     pub awaiting_reopen: tokio::sync::Notify,
-    /// Held over one user retry, so two retries of a pane give one session.
-    pub(super) retry: tokio::sync::Mutex<()>,
+    /// One user retry per pane at a time, so two retries of a pane give one session.
+    pub(super) retries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl RecoveryPlan {
@@ -789,6 +793,11 @@ impl DaemonSessionService {
         } else {
             input
         };
+        // Planned only over a stamped header; the settling loop opens it and then writes this.
+        if self.recovery.unopened.lock().is_some() {
+            *self.recovery.unwritten_records.lock() = Some(input);
+            return;
+        }
         if let Err(error) = self.write_plan(Arc::clone(&input)).await {
             tracing::warn!(%error, "Could not write the pane recovery plan");
             *self.recovery.unwritten_records.lock() = Some(input);
@@ -984,12 +993,16 @@ impl DaemonSessionService {
     /// panes whose directory was away until the boot scan had run.
     pub async fn settle_pending_restores(&self) {
         let mut delay = FIRST_WRITE_RETRY;
+        let mut changed = self.pane_records.subscribe();
         loop {
             if self.pane_records.is_stopping() {
                 return;
             }
+            let unopened = self.recovery.unopened.lock().clone();
             let unwritten = self.recovery.unwritten_records.lock().clone();
-            let written = if let Some(input) = unwritten {
+            let written = if let Some(pending) = unopened {
+                self.open_pane_generation_now(pending).await.map(|_| ())
+            } else if let Some(input) = unwritten {
                 let written = self.write_plan(input).await;
                 if written.is_ok() {
                     *self.recovery.unwritten_records.lock() = None;
@@ -1022,7 +1035,11 @@ impl DaemonSessionService {
                 }
                 Err(error) => {
                     tracing::debug!(%error, "Pane recovery is still not written");
-                    tokio::time::sleep(delay).await;
+                    // A record written elsewhere shows the disk takes writes again.
+                    tokio::select! {
+                        _ = changed.changed() => {}
+                        () = tokio::time::sleep(delay) => {}
+                    }
                     delay = (delay * 2).min(MAX_WRITE_RETRY);
                 }
             }
@@ -1032,6 +1049,52 @@ impl DaemonSessionService {
     }
 
     /// Queues the waiting restores whose directory is there now and parks the others.
+    /// Stamps the records header, or keeps what is needed to try again.
+    pub async fn open_pane_generation_or_defer(
+        &self,
+        pending: Arc<PendingGeneration>,
+    ) -> Option<Generation> {
+        match self.open_pane_generation_now(Arc::clone(&pending)).await {
+            Ok(generation) => Some(generation),
+            Err(error) => {
+                tracing::warn!(%error, "Could not stamp the pane records; restoring nothing yet");
+                *self.recovery.unopened.lock() = Some(pending);
+                None
+            }
+        }
+    }
+
+    async fn open_pane_generation_now(
+        &self,
+        pending: Arc<PendingGeneration>,
+    ) -> Result<Generation, PaneStoreError> {
+        let store = Arc::clone(&self.pane_continuity);
+        let opened = self.terminal_service.list_sessions().into_iter().collect();
+        let generation = ferryx_foundation::task::spawn_blocking(move || {
+            stamp_generation(
+                &store,
+                &pending,
+                &opened,
+                &ferryx_foundation::util::process_start_time,
+            )
+        })
+        .await??;
+        *self.recovery.unopened.lock() = None;
+        if generation.gap != GenerationGap::None {
+            tracing::warn!(gap = ?generation.gap, "An older daemon ran since the pane records were written");
+        }
+        let stamper = self.remote_sessions_stamper();
+        // This daemon may have rewritten the sessions file while the header was still closed.
+        stamper.stamp().await;
+        ferryx_foundation::task::spawn(stamper.watch_draining_predecessors());
+        Ok(generation)
+    }
+
+    /// Whether the panes of earlier daemons are still waiting to be looked at.
+    pub(super) fn recovery_unopened(&self) -> bool {
+        self.recovery.unopened.lock().is_some()
+    }
+
     async fn judge_absent_panes(&self) {
         let pending = std::mem::take(&mut *self.recovery.pending.lock());
         let hibernated = std::mem::take(&mut *self.recovery.absent_hibernated.lock());

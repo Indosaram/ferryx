@@ -327,7 +327,12 @@ impl DaemonSessionService {
     }
 
     async fn retry_restore(&self, session_id: &str) -> Result<(), MachineSpawnFailure> {
-        let _one = self.recovery.retry.lock().await;
+        if self.recovery_unopened() {
+            return Err(UNAVAILABLE.into());
+        }
+        let pane = self.pane_records.current_id(session_id);
+        let one = Arc::clone(self.recovery.retries.lock().entry(pane).or_default());
+        let _one = one.lock().await;
         let id = self.pane_records.current_id(session_id);
         let existing = self.pane_records.get(&id);
         let survivor = match existing.clone() {

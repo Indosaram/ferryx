@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::daemon::pane_continuity::generation::{
-    open_generation, DaemonStart, Generation, GenerationGap, GenerationStart, PreviousOwner, read_previous_owner,
+    read_generation, DaemonStart, Generation, GenerationStart, PreviousOwner, read_previous_owner,
 };
 
 /// QA gate (local-split-qa): while the file named by FERRYX_QA_OWNER_PUBLISH_HOLD exists, every
@@ -150,7 +150,7 @@ impl DaemonServer {
         let stamper = self.session_service.remote_sessions_stamper();
         let (store, epoch) = (Arc::clone(&stamper.store), stamper.epoch);
         let remote_sessions = stamper.remote_sessions.clone();
-        let opened = ferryx_foundation::task::spawn_blocking(move || {
+        let read = ferryx_foundation::task::spawn_blocking(move || {
             let start = GenerationStart {
                 epoch,
                 start,
@@ -161,26 +161,16 @@ impl DaemonServer {
                 held,
                 predecessor_pids,
             };
-            open_generation(&store, &start, &ferryx_foundation::util::process_start_time)
+            read_generation(&store, start)
         })
         .await;
-        match opened {
-            Ok(Ok(generation)) => {
-                if generation.gap != GenerationGap::None {
-                    tracing::warn!(
-                        gap = ?generation.gap,
-                        "An older daemon ran since the pane records were written"
-                    );
-                }
-                ferryx_foundation::task::spawn(stamper.watch_draining_predecessors());
-                Some(generation)
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "Could not stamp the pane records");
-                None
-            }
+        match read {
+            Ok(pending) => self
+                .session_service
+                .open_pane_generation_or_defer(Arc::new(pending))
+                .await,
             Err(error) => {
-                tracing::warn!(%error, "Stamping the pane records failed");
+                tracing::warn!(%error, "Reading the pane records failed");
                 None
             }
         }

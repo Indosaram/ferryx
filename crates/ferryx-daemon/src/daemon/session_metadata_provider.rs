@@ -8,6 +8,7 @@ use crate::daemon::{
 };
 use crate::remote::companion_state::{CompanionState, CompanionStateStore, FileEditStamp};
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
+use crate::daemon::pane_continuity::store::PaneStoreError;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -229,7 +230,8 @@ impl DaemonSessionService {
                 }])
                 .await;
             if let Err(error) = written {
-                if learned {
+                // A draining predecessor admitted the report; its successor owns the records.
+                if learned && !matches!(error, PaneStoreError::HandedOver) {
                     return Err(format!("PANE_RECORD_NOT_SAVED: {error}"));
                 }
             }

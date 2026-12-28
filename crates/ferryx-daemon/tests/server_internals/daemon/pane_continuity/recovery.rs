@@ -1,6 +1,8 @@
 //! The plan a start makes for the panes of an earlier daemon.
 use ferryx_daemon::daemon::pane_continuity::records::mark_awaiting_exit;
-use ferryx_daemon::daemon::pane_continuity::generation::OLDER_VERSION_RAN;
+use ferryx_daemon::daemon::pane_continuity::generation::{
+    read_generation, DaemonStart, GenerationStart, PreviousOwner, OLDER_VERSION_RAN,
+};
 use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
 use ferryx_daemon::daemon::pane_continuity::recovery::{
     QueuedRestore, REASON_AGENT_NOT_RESUMABLE, REASON_ATTEMPTS_EXHAUSTED, REASON_ENDED_AT_SHUTDOWN,
@@ -770,6 +772,68 @@ async fn a_failed_records_or_layout_write_is_made_again_in_the_same_run() {
         assert_eq!(early.len() + late.len(), 1, "{file}");
         assert_eq!(daemon.layout().revision, 2, "{file}");
         assert_eq!(sessions(&daemon.layout()), [daemon.replacement("a")], "{file}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_planned_until_the_generation_is_opened() {
+    for older_ran in [false, true] {
+        let host = Host::new();
+        let daemon = host.start();
+        daemon.seed(vec![host.pane("a")]).await;
+        let Ok(()) = daemon
+            .service
+            .pane_continuity
+            .update_records_blocking(|file| {
+                file.header.daemon_epoch = 1;
+                Ok::<_, Infallible>(())
+            })
+            .unwrap();
+        let start = GenerationStart {
+            epoch: daemon.service.epoch,
+            start: DaemonStart::Cold,
+            crash_log: None,
+            remote_sessions: host.root.path().join("remote_sessions.json"),
+            previous_owner: older_ran.then_some(PreviousOwner {
+                epoch: 2,
+                modified_ms: u64::MAX,
+            }),
+            held: Default::default(),
+            predecessor_pids: Vec::new(),
+        };
+        let pending = Arc::new(read_generation(&daemon.service.pane_continuity, start));
+        // A file cannot be renamed over a directory.
+        let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(daemon
+            .service
+            .open_pane_generation_or_defer(pending)
+            .await
+            .is_none());
+        assert!(daemon.plan().await.is_empty());
+        assert_eq!(daemon.record("a").state, PaneState::Running);
+        assert!(daemon.service.retry_pane_restore("a").await.is_err());
+
+        std::fs::remove_dir(&path).unwrap();
+        let queued = daemon.settle().await;
+
+        let header = daemon.service.pane_continuity.records().header.clone();
+        assert_eq!(header.daemon_epoch, daemon.service.epoch);
+        if older_ran {
+            assert!(queued.is_empty());
+            assert_eq!(
+                continuity(&daemon.record("a")),
+                (
+                    PaneState::NotRunning,
+                    PaneContinuityState::Interrupted,
+                    Some(OLDER_VERSION_RAN)
+                )
+            );
+        } else {
+            assert_eq!(queued.len(), 1);
+        }
     }
 }
 

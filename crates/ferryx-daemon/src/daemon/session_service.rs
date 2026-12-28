@@ -2091,6 +2091,8 @@ impl DaemonSessionService {
             let mut delay = Duration::from_millis(100);
             loop {
                 tokio::time::sleep(delay).await;
+                // Writes closed by a handover reopen only if it fails.
+                store.writes_open().await;
                 if write_pane_removal(&store, &generation, &session_ids).await {
                     break;
                 }
