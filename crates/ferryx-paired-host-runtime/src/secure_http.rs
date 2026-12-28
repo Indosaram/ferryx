@@ -210,6 +210,21 @@ pub fn forget_offline_pause(machine_id: &str) {
         .retain(|(_, machine), _| machine != machine_id);
 }
 
+/// The state a long absent machine leaves behind: no open connection to it, and a pause on
+/// dialing it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn pause_machine_for_test(origin: &str, host_id: &str, machine_id: &str, pause: Duration) {
+    evict_sessions(host_id, None);
+    relay_mux::evict_host(host_id);
+    MACHINE_OFFLINE_UNTIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            offline_gate_key(origin.trim_end_matches('/'), machine_id),
+            (std::time::Instant::now() + pause, pause),
+        );
+}
+
 /// The byte stream under a paired-host WebSocket: a network socket (direct or legacy
 /// relay, TLS is layered by `MaybeTlsStream`) or the plaintext end of an encrypted tunnel.
 pub enum PairedStream {

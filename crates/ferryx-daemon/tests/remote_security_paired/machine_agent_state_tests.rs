@@ -1257,7 +1257,21 @@ async fn a_host_that_reconnects_without_an_inventory_event_gets_the_close() {
                 tokio::task::yield_now().await;
             }
         })
-        .await?;
+        .await
+        .map_err(|_| {
+            // What the last resend met, and whether the host was back on its relay.
+            let host_id = desktop
+                .terminal_service()
+                .paired()
+                .descriptor(&local)
+                .map(|descriptor| descriptor.host_id)
+                .unwrap_or_default();
+            anyhow::anyhow!(
+                "still pending; last send left it because of {:?}; host relay published: {}",
+                sessions.unanswered_close_for_test(&host_id),
+                fixture.host_state.relay_client.read().is_some()
+            )
+        })?;
         anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
@@ -1792,6 +1806,85 @@ async fn pending_closes_are_retried_with_a_bounded_backoff() {
     .await;
     assert!(idle.is_err(), "a timer ran with nothing pending");
 }
+#[tokio::test]
+async fn a_close_is_delivered_while_the_offline_pause_is_still_running() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let descriptor = desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&local)
+            .ok_or_else(|| anyhow::anyhow!("descriptor"))?;
+        crate::paired_host::secure_http::pause_machine_for_test(
+            &fixture.origin,
+            &descriptor.host_id,
+            &descriptor.target.machine_id,
+            Duration::from_secs(3600),
+        );
+
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+
+        let left = sessions.close_intents().await;
+        anyhow::ensure!(
+            left.is_empty(),
+            "pending after {:?}: {left:?}",
+            sessions.unanswered_close_for_test(&descriptor.host_id)
+        );
+        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_send_that_never_answers_does_not_block_the_next_one() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service().clone();
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let closing = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                sessions
+                    .close_with(&local, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        // Kept and never answered: the owner is silent on this request.
+        let (first, _silent) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        let host_id = sessions.close_intents().await.remove(0).host_id;
+
+        sessions.expire_close_send_for_test(&host_id);
+        tokio::time::timeout(Duration::from_secs(30), closing)
+            .await??
+            .map_err(anyhow::Error::msg)?;
+        let (second, ()) =
+            answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+
+        anyhow::ensure!(second == [first], "{second:?}");
+        anyhow::ensure!(sessions.close_intents().await.is_empty());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// A desktop daemon holding one SSH pane on a session that its target has since replaced with
 /// `restored`.
 #[cfg(unix)]
