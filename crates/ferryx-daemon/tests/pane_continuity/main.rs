@@ -41,7 +41,7 @@ fn daemon_child() {
                 .unwrap();
             let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = gateway.local_addr().unwrap().port();
-            let router = ferryx_daemon::remote::server::create_remote_router(state);
+            let router = ferryx_daemon::remote::server::create_remote_router(state.clone());
             tokio::spawn(async move {
                 axum::serve(
                     gateway,

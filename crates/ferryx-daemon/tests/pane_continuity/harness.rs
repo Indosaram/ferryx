@@ -318,7 +318,7 @@ impl Machine {
 
     #[cfg(unix)]
     pub fn terminate(&mut self) {
-        let mut process = self.process.take().expect("a running daemon");
+        let process = self.process.take().expect("a running daemon");
         // SAFETY: signals the child this harness spawned and has not reaped.
         unsafe { libc::kill(process.child.id() as i32, libc::SIGTERM) };
         let (sender, exited) = std::sync::mpsc::channel();
