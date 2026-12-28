@@ -25,9 +25,13 @@ export class TerminalLineDrafts {
     this.store.set(this.target(sessionId), line);
   }
 
-  /** The pane moved to the session that replaced its own: its line goes with it. */
+  /**
+   * The pane moved to the session that replaced its own: its line goes with it. A line already
+   * typed there stays alone: joined in a one-row field, the old one would be sent out of sight.
+   */
   move(from: string, to: string): void {
-    this.store.move(this.target(from), this.target(to));
+    if (this.read(to)) this.set(from, "");
+    else this.store.move(this.target(from), this.target(to));
   }
 
   private target(backendSessionId: string): ReferenceTargetRef {

@@ -1857,7 +1857,10 @@ describe("remote terminal grid contract", () => {
     expect(screen.getByRole("button", { name: "Ctrl" })).toHaveAttribute("data-state", "off");
   });
 
-  it("shows a held line only in its own session, and in the one that replaces it", () => {
+  it.each([
+    ["an empty line", "", "git push --dry-run"],
+    ["a line already typed there", "ls", "ls"],
+  ])("moves a held line onto %s without joining or sending it", (_onto, typed, shown) => {
     vi.stubGlobal("WebSocket", MockWebSocket);
     localStorage.setItem(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY, "line");
     onTestFinished(() => localStorage.removeItem(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY));
@@ -1873,9 +1876,17 @@ describe("remote terminal grid contract", () => {
 
     // The replacement can be on screen before the move.
     view.rerender(terminal("replacement"));
+    establishReady();
+    fireEvent.change(line(), { target: { value: typed } });
     act(() => lineDrafts.move("lost", "replacement"));
-    expect(line()).toHaveValue("git push --dry-run");
+    expect(line()).toHaveValue(shown);
     expect(lineDrafts.read("lost")).toBe("");
+    expect(MockWebSocket.instances.flatMap((instance) => instance.send.mock.calls)
+      .filter(([data]) => typeof data !== "string")).toEqual([]);
+
+    // Only the user sends it, and only what the field shows.
+    fireEvent.submit(screen.getByTestId("remote-terminal-line-form"));
+    expect(socket().send.mock.calls).toContainEqual([new TextEncoder().encode(`${shown}\r`)]);
   });
 
   it("renders and clears a local preedit overlay while composing", () => {
