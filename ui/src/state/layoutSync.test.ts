@@ -31,6 +31,7 @@ import {
   wireWorktreeKey,
   withUnshownTabs,
   type LayoutSyncLoopOptions,
+  type LayoutSyncMemory,
   type OwnerSessionList,
   type SharedLayout,
   type SharedLeaf,
@@ -1044,7 +1045,7 @@ function windowOn(
 ) {
   const shown = { tabs: initial };
   const loop = createLayoutSyncLoop({
-    isPaired: true,
+    isPaired: options.isPaired ?? true,
     transport: options.transport ?? owner.transport(offline),
     ownerSessions: options.ownerSessions ?? (async () => listed(...owner.running)),
     canSeed: options.canSeed ?? (() => true),
@@ -1527,6 +1528,33 @@ describe("layouts that converge", () => {
   });
 });
 
+describe("a window that starts with panes against an existing document", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("shows the document before the owner lists its sessions, then drops only what no longer runs", async () => {
+    const owner = ownerMock({ ...emptyDoc(3), tabs: [paneTab("a")] });
+    const list = deferred<OwnerSessionList>();
+    const file: SharedPane = { type: "leaf", leafId: "file", backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" };
+    const web: SharedTab = {
+      id: "web", kind: "browser", label: "web", pinned: false, paneTree: null, content: { paneKind: "browser", url: "https://a.test/" },
+    };
+    const one = windowOn(owner, [paneTab("b", split(pane("b"), file)), paneTab("dead"), web], undefined, {
+      isPaired: false, ownerSessions: () => list.promise,
+    });
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(one.shown.tabs.map((tab) => tab.id).sort()).toEqual(["tab-a", "tab-b", "tab-dead", "web"]);
+
+    list.resolve(listed("a", "b"));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(owner.stored().tabs.map((tab) => tab.id).sort()).toEqual(["tab-a", "tab-b", "web"]);
+    expect(owner.stored().tabs.find((tab) => tab.id === "tab-b")).toEqual(paneTab("b", split(pane("b"), file)));
+    expect(one.shown.tabs).toEqual(owner.stored().tabs);
+    one.loop.stop();
+  });
+});
+
 describe("random edits by several windows", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
@@ -1573,6 +1601,12 @@ describe("random edits by several windows", () => {
       current,
       stored: () => stored,
       running: () => [...running.keys()].sort(),
+      /** The owner lost its latest revisions' count, as after an older state file. */
+      regress: () => {
+        stored = { ...stored, revision: 1 };
+        saved.resolve();
+        saved = deferred<void>();
+      },
       open: (id: string) => { running.set(id, undefined); },
       close: (id: string) => {
         closed.add(current(id));
@@ -1605,7 +1639,7 @@ describe("random edits by several windows", () => {
     };
   }
 
-  function clientOf(owner: ReturnType<typeof restartingOwner>) {
+  function clientOf(owner: ReturnType<typeof restartingOwner>, isPaired: boolean) {
     const shown = { tabs: [] as SharedTab[] };
     const link = { online: true, losesAnswer: false };
     // Documents sent with an id that means nothing to the other machines.
@@ -1613,8 +1647,9 @@ describe("random edits by several windows", () => {
     const reach = () => {
       if (!link.online) throw Object.assign(new Error("offline"), { code: "PAIRED_HOST_UNAVAILABLE" });
     };
-    const loop = createLayoutSyncLoop({
-      isPaired: true,
+    const create = (resume?: LayoutSyncMemory) => createLayoutSyncLoop({
+      isPaired,
+      resume,
       transport: {
         get: async (after) => {
           reach();
@@ -1641,12 +1676,26 @@ describe("random edits by several windows", () => {
       readLocal: () => shown.tabs,
       applyRemote: (doc) => { shown.tabs = doc.tabs; },
     });
+    let loop = create();
+    let away = false;
     const edit = (tabs: SharedTab[]) => {
       shown.tabs = tabs;
       loop.localChanged();
     };
     return {
-      loop,
+      isPaired,
+      get loop() { return loop; },
+      get away() { return away; },
+      /** Shows another worktree, or this one again with a new loop. */
+      switchWorktree: () => {
+        away = !away;
+        if (away) {
+          loop.stop();
+          return;
+        }
+        loop = create(loop.memory());
+        void loop.start();
+      },
       shown,
       link,
       leaked,
@@ -1670,7 +1719,8 @@ describe("random edits by several windows", () => {
       };
       const pick = <Item,>(items: readonly Item[]): Item | undefined => items[random(Math.max(items.length, 1))];
       const owner = restartingOwner();
-      const clients = Array.from({ length: count }, () => clientOf(owner));
+      const clients = Array.from({ length: count }, (_, index) => clientOf(owner, index > 0));
+      const files = new Set<string>();
       for (const client of clients) void client.loop.start();
       let made = 0;
       let waiting: { client: (typeof clients)[number]; proxy: string; id: string }[] = [];
@@ -1690,9 +1740,9 @@ describe("random edits by several windows", () => {
       };
       const open = (client: (typeof clients)[number], beside: boolean) => {
         const id = `s${++made}`;
-        const proxy = `daemon-session:${id}`;
+        const proxy = client.isPaired ? `daemon-session:${id}` : id;
         owner.open(id);
-        waiting.push({ client, proxy, id });
+        if (client.isPaired) waiting.push({ client, proxy, id });
         const { tabs } = client.shown;
         const target = beside ? pick(tabs) : undefined;
         if (target?.paneTree) {
@@ -1707,7 +1757,7 @@ describe("random edits by several windows", () => {
       for (let step = 0; step < 40; step += 1) {
         await vi.advanceTimersByTimeAsync(random(700));
         const roll = random(20);
-        const client = pick(clients.filter((one) => one.link.online));
+        const client = pick(clients.filter((one) => one.link.online && !one.away));
         if (roll < 2) {
           const one = clients[random(clients.length)];
           one.link.online = !one.link.online;
@@ -1717,7 +1767,9 @@ describe("random edits by several windows", () => {
           for (const one of clients) if (one.link.online) one.follow();
         } else if (roll === 3) {
           owner.listing.state = (["complete", "partial", "failed"] as const)[random(3)];
-        } else if (roll < 8) {
+        } else if (roll === 7) {
+          clients[random(count)].switchWorktree();
+        } else if (roll < 7) {
           const entry = pick(waiting);
           if (entry) arrive(entry);
         } else if (client) {
@@ -1725,12 +1777,21 @@ describe("random edits by several windows", () => {
           const leaf = pick(leavesOf(tabs));
           if (roll < 12 || !leaf) {
             open(client, roll % 2 === 0);
+            if (roll === 11) {
+              const leafId = `file-${step}`;
+              files.add(leafId);
+              client.edit([...client.shown.tabs, {
+                id: leafId, kind: "terminal", label: leafId, pinned: false,
+                paneTree: { type: "leaf", leafId, backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" },
+              }]);
+            }
           } else if (roll < 14) {
             const entry = waiting.find((other) => other.proxy === leaf.backendSessionId);
-            owner.close(entry?.id ?? leaf.backendSessionId);
+            if (leaf.paneKind) files.delete(leaf.leafId);
+            else owner.close(entry?.id ?? leaf.backendSessionId);
             waiting = waiting.filter((other) => other !== entry);
             client.edit(mapLeaves(tabs, (other) => (other === leaf ? null : other)));
-          } else if (roll < 17) {
+          } else if (roll < 17 && !leaf.paneKind) {
             const rest = mapLeaves(tabs, (other) => (other === leaf ? null : other));
             const target = pick(rest);
             const moved: SharedLeaf = { ...leaf, leafId: `leaf-moved-${step}` };
@@ -1750,12 +1811,21 @@ describe("random edits by several windows", () => {
       for (const client of clients) {
         client.link.online = true;
         client.link.losesAnswer = false;
+        if (client.away) client.switchWorktree();
         client.follow();
       }
       for (const entry of waiting) arrive(entry);
       await vi.advanceTimersByTimeAsync(120_000);
+      owner.regress();
+      open(clients[0], false);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const renamed = clients[1].shown.tabs[0].id;
+      clients[1].edit(clients[1].shown.tabs.map((tab) => (tab.id === renamed ? { ...tab, label: "last name" } : tab)));
+      await vi.advanceTimersByTimeAsync(5_000);
 
-      expect(ids(owner.stored())).toEqual(owner.running());
+      expect(owner.stored().tabs.find((tab) => tab.id === renamed)?.label).toBe("last name");
+      expect(ids(owner.stored()).filter(Boolean)).toEqual(owner.running());
+      expect(leavesOf(owner.stored().tabs).filter((leaf) => leaf.paneKind).map((leaf) => leaf.leafId).sort()).toEqual([...files].sort());
       for (const client of clients) {
         expect(client.shown.tabs).toEqual(owner.stored().tabs);
         expect(client.leaked).toEqual([]);

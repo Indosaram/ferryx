@@ -43,6 +43,7 @@ vi.mock("./layoutSync", async (importOriginal) => {
         start: syncMocks.start,
         stop: syncMocks.stop,
         localChanged: syncMocks.localChanged,
+        memory: () => ({ known: null, seen: null, unanswered: [], doubted: new Set<string>(), mine: [] }),
       };
     },
   };
@@ -1310,6 +1311,63 @@ describe("useLayoutSync paired panes the document cannot name yet", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
     expect(backends(owner.stored())).toEqual(["near"]);
     expect(current(handle).layout.tabs.map((tab) => tab.id)).toEqual(["near"]);
+    unmount();
+  });
+});
+
+describe("useLayoutSync switching worktrees", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    mocks.listTerminalSessions.mockReset();
+    mocks.layoutGet.mockReset();
+    mocks.layoutPut.mockReset();
+  });
+
+  it("keeps and publishes a pane and a rename made just before the switch, whose id came while away", async () => {
+    vi.useFakeTimers();
+    const stored = new Map<string, SharedLayout>();
+    const read = (key = "") => stored.get(key) ?? doc(1, key === "wt:feat-1" ? [terminalTab("near", "near")] : [], key);
+    mocks.layoutGet.mockImplementation(async (_id: string, after: number | null, key?: string) =>
+      (after === read(key).revision ? new Promise<SharedLayout>(() => {}) : read(key)));
+    mocks.layoutPut.mockImplementation(async (_id: string, base: number, tabs: SharedTab[], key?: string) => {
+      const conflict = base !== read(key).revision;
+      if (!conflict) stored.set(key ?? "", doc(base + 1, tabs, key));
+      return { layout: read(key), conflict };
+    });
+    mocks.listTerminalSessions.mockResolvedValue(["near", "late"].map((sessionId) => ({ sessionId, worktreePath: null, running: true })));
+    const { handle, unmount } = renderSync({
+      project: localProject(), state: stateWith([featureWorktree, secondWorktree], featureWorktree.path),
+    });
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    await settle();
+
+    let parked = createLayoutState();
+    act(() => handle.setState((state) => {
+      const added = layoutReducer(state.layout, { type: "ADD_TAB", tab: { id: "opened", label: "opened", sessionId: "opened" } });
+      parked = { ...added, tabs: added.tabs.map((tab) => (tab.id === "near" ? { ...tab, label: "renamed" } : tab)) };
+      const opened: TerminalSession = {
+        id: "opened", cwd: featureWorktree.path, workspaceId: "ws", worktree: null, backendSessionId: null, lifecycle: "starting",
+      };
+      return { ...state, layout: parked, sessions: { ...state.sessions, opened } };
+    }));
+    act(() => handle.setState((state) => ({ ...state, activeWorktreePath: secondWorktree.path, layout: createLayoutState() })));
+    await settle();
+    act(() => handle.setState((state) => ({
+      ...state, sessions: { ...state.sessions, opened: { ...state.sessions.opened, backendSessionId: "late" } },
+    })));
+    await settle();
+    act(() => handle.setState((state) => ({ ...state, activeWorktreePath: featureWorktree.path, layout: parked })));
+    await settle();
+
+    const saved = read("wt:feat-1").tabs;
+    expect(saved.map((tab) => tab.label).sort()).toEqual(["opened", "renamed"]);
+    expect(JSON.stringify(saved)).toContain('"backendSessionId":"late"');
+    const states: WorkspaceState[] = [];
+    act(() => handle.setState((state) => {
+      states.push(state);
+      return state;
+    }));
+    expect(states[0].layout.tabs.map((tab) => tab.id).sort()).toEqual(["near", "opened"]);
     unmount();
   });
 });
