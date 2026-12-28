@@ -186,6 +186,8 @@ export interface AskPayload {
   readonly question: string;
   readonly options?: readonly string[];
   readonly expiresAtMs?: number;
+  readonly deliverToSession?: boolean;
+  readonly expectedConversationId?: string;
 }
 export interface InboxAnswerPayload {
   readonly requestId: string;

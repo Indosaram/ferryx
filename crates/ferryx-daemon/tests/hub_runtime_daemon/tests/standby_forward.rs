@@ -248,6 +248,7 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
                     session_id: "s9".into(),
                     text: "go".into(),
                     request_id: None,
+                    expected_conversation_id: None,
                 },
             ),
             "control",
@@ -541,6 +542,7 @@ async fn team_triage_and_draft_clear_of_a_holder_pane_reach_the_holder_once() {
         session_id: "s9".into(),
         text: "carry on".into(),
         request_id: Some("t2".into()),
+        expected_conversation_id: None,
     };
     for (op, name) in [
         (send, "send"),
@@ -947,6 +949,7 @@ async fn pane_reads_to_an_outdated_holder_take_the_agent_control_path() {
         session_id: "s9".into(),
         text: "go".into(),
         request_id: Some("t1".into()),
+        expected_conversation_id: None,
     };
     let answer = standby.respond(&agent_control(Some(&pro()), send)).await;
     let Some(DaemonResponse::Error { code, .. }) = answer else {

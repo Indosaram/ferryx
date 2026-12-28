@@ -3737,6 +3737,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                         DaemonRequest::Write {
                             session_id: _,
                             data,
+                            ..
                         } => {
                             input_tx.send(data).await.unwrap();
                             let resp =

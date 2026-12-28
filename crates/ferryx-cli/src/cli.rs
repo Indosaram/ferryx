@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
+pub mod accounts_quota;
 pub mod agent_hook;
 pub mod api_catalog;
 pub mod ask;
@@ -9,6 +10,7 @@ pub mod browser_sync;
 pub mod crash_report;
 pub mod dispatch;
 pub mod exec;
+pub mod exec_jobs;
 pub mod file_cp;
 pub mod ssh;
 pub mod tunnel;
@@ -3215,7 +3217,7 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
             let activation = enable_relay_on_this_machine(
                 &runtime,
                 &record.relay_origin,
-                std::time::Duration::ZERO,
+                crate::daemon::daemon_restart_wait_from_env(),
                 std::time::Duration::ZERO,
             );
             pair_account_machines(&runtime, &activation);
@@ -3312,7 +3314,7 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
             let activation = enable_relay_on_this_machine(
                 &runtime,
                 &record.relay_origin,
-                std::time::Duration::ZERO,
+                crate::daemon::daemon_restart_wait_from_env(),
                 std::time::Duration::ZERO,
             );
             pair_account_machines(&runtime, &activation);
@@ -3886,6 +3888,84 @@ pub async fn enable_relay_after_enroll(
     }
 }
 
+/// Strips `--no-wait` and `--daemon-wait-ms <ms>` (or `--daemon-wait-ms=<ms>`) from CLI
+/// arguments before `--`, resolving the effective daemon restart wait budget (defaulting to
+/// `FERRYX_DAEMON_WAIT_MS` or [`crate::daemon::DAEMON_RESTART_WAIT`]).
+pub fn extract_daemon_wait_args<I, T>(args: I) -> Result<(Vec<String>, std::time::Duration), String>
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<str>,
+{
+    let raw: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect();
+    let mut stripped = Vec::with_capacity(raw.len());
+    let mut no_wait = false;
+    let mut wait_ms: Option<u64> = None;
+    let mut index = 0;
+    let mut literal_only = false;
+    while index < raw.len() {
+        let arg = &raw[index];
+        if literal_only {
+            stripped.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            literal_only = true;
+            stripped.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--no-wait" {
+            no_wait = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--daemon-wait-ms" {
+            let value = raw
+                .get(index + 1)
+                .ok_or_else(|| "missing value for --daemon-wait-ms".to_string())?;
+            let parsed = value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --daemon-wait-ms value `{value}`"))?;
+            wait_ms = Some(parsed);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--daemon-wait-ms=") {
+            let parsed = value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --daemon-wait-ms value `{value}`"))?;
+            wait_ms = Some(parsed);
+            index += 1;
+            continue;
+        }
+        stripped.push(arg.clone());
+        index += 1;
+    }
+    if no_wait && wait_ms.is_some() {
+        return Err("--no-wait and --daemon-wait-ms cannot be combined".to_string());
+    }
+    let env_val = std::env::var(crate::daemon::DAEMON_WAIT_MS_ENV).ok();
+    let wait = crate::daemon::resolve_daemon_restart_wait(wait_ms, env_val.as_deref(), no_wait);
+    Ok((stripped, wait))
+}
+
+fn format_remote_daemon_error(error: &crate::paired_host::service::ServiceError) -> String {
+    if error.code == crate::daemon::DAEMON_ACCESS_DENIED {
+        format!("{}: {}", error.code, error.message)
+    } else {
+        format!(
+            "{}: {}; is the Ferryx daemon running?",
+            error.code, error.message
+        )
+    }
+}
+
 /// [`enable_relay_after_enroll`] against this machine's daemon and config file.
 fn enable_relay_on_this_machine(
     runtime: &tokio::runtime::Runtime,
@@ -3911,7 +3991,8 @@ fn pair_account_machines(runtime: &tokio::runtime::Runtime, activation: &RelayAc
     if activation.remote.daemon != "running" {
         return;
     }
-    let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+    let client =
+        crate::daemon::DaemonClient::existing_only(crate::daemon::daemon_restart_wait_from_env());
     match runtime.block_on(client.paired_host_reconcile()) {
         Ok(report) if !report.paired.is_empty() => {
             eprintln!("Re-paired {} account machine(s).", report.paired.len());
@@ -5003,10 +5084,17 @@ fn render_remote_live_status(remote: &RemoteLiveStatus) -> String {
 }
 
 pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
+    run_remote_cli_with_wait(command, crate::daemon::daemon_restart_wait_from_env())
+}
+
+pub fn run_remote_cli_with_wait(
+    command: RemoteCliCommand,
+    daemon_wait: std::time::Duration,
+) -> Result<(), String> {
     match command {
         RemoteCliCommand::Status { json } => {
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
-            let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::ZERO);
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
             let config_path = crate::remote::state::remote_config_path();
             let output = runtime.block_on(remote_status_output(&client, config_path.as_deref()));
             if json {
@@ -5027,16 +5115,10 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
         RemoteCliCommand::PairList => run_pair_list_cli(),
         RemoteCliCommand::Hosts { json } => {
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
-            let client =
-                crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
             let hosts = runtime
                 .block_on(client.paired_host_list())
-                .map_err(|error| {
-                    format!(
-                        "{}: {}; is the Ferryx daemon running?",
-                        error.code, error.message
-                    )
-                })?;
+                .map_err(|error| format_remote_daemon_error(&error))?;
             if json {
                 println!(
                     "{}",
@@ -5065,16 +5147,10 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
         }
         RemoteCliCommand::Repair { json } => {
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
-            let client =
-                crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
             let report = runtime
                 .block_on(client.paired_host_reconcile())
-                .map_err(|error| {
-                    format!(
-                        "{}: {}; is the Ferryx daemon running?",
-                        error.code, error.message
-                    )
-                })?;
+                .map_err(|error| format_remote_daemon_error(&error))?;
             if json {
                 println!(
                     "{}",
@@ -5101,13 +5177,12 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
         }
         RemoteCliCommand::Forget { host } => {
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
-            let client =
-                crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
             runtime.block_on(async {
                 let hosts = client
                     .paired_host_list()
                     .await
-                    .map_err(|error| format!("{}: {}; is the Ferryx daemon running?", error.code, error.message))?;
+                    .map_err(|error| format_remote_daemon_error(&error))?;
                 let target = hosts
                     .iter()
                     .find(|row| row.host_id == host || row.machine_id == host)
@@ -5129,8 +5204,7 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
                 .read_to_string(&mut attach_public_key)
                 .map_err(|error| format!("INVALID_ATTACH_KEY: {error}"))?;
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
-            let client =
-                crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
             let grant = match runtime
                 .block_on(client.remote_issue_ssh_grant(attach_public_key.trim().to_owned()))
             {
@@ -5999,8 +6073,15 @@ async fn execute_session_cli(
 }
 
 pub fn run_session_cli(command: SessionCliCommand) -> Result<(), SessionCliError> {
+    run_session_cli_with_wait(command, crate::daemon::daemon_restart_wait_from_env())
+}
+
+pub fn run_session_cli_with_wait(
+    command: SessionCliCommand,
+    daemon_wait: std::time::Duration,
+) -> Result<(), SessionCliError> {
     let runtime = account_cli_runtime().map_err(|error| SessionCliError::other(error.message))?;
-    let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::ZERO);
+    let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
     let output = runtime.block_on(execute_session_cli(&client, &command))?;
     if !output.is_empty() {
         println!("{output}");
@@ -15113,5 +15194,129 @@ mod act_postcondition_cli_tests {
             skill.contains("Never ask the user for a secret"),
             "SKILL.md must explicitly forbid asking for secrets in chat"
         );
+    }
+}
+
+#[cfg(test)]
+mod daemon_restart_tolerance_cli_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_restart_tolerance_cli_extracts_wait_flags_and_defaults_to_30s() {
+        let (stripped, wait) =
+            extract_daemon_wait_args(["ferryx", "session", "list"]).expect("default args");
+        assert_eq!(stripped, vec!["ferryx", "session", "list"]);
+        if std::env::var(crate::daemon::DAEMON_WAIT_MS_ENV).is_err() {
+            assert_eq!(wait, crate::daemon::DAEMON_RESTART_WAIT);
+        }
+
+        let (stripped_no_wait, no_wait) =
+            extract_daemon_wait_args(["ferryx", "--no-wait", "remote", "status"])
+                .expect("--no-wait");
+        assert_eq!(stripped_no_wait, vec!["ferryx", "remote", "status"]);
+        assert_eq!(no_wait, std::time::Duration::ZERO);
+
+        let (stripped_ms, ms_wait) =
+            extract_daemon_wait_args(["ferryx", "remote", "--daemon-wait-ms", "2500", "status"])
+                .expect("--daemon-wait-ms");
+        assert_eq!(stripped_ms, vec!["ferryx", "remote", "status"]);
+        assert_eq!(ms_wait, std::time::Duration::from_millis(2500));
+
+        let (stripped_eq, eq_wait) =
+            extract_daemon_wait_args(["ferryx", "--daemon-wait-ms=1250", "session", "list"])
+                .expect("--daemon-wait-ms=");
+        assert_eq!(stripped_eq, vec!["ferryx", "session", "list"]);
+        assert_eq!(eq_wait, std::time::Duration::from_millis(1250));
+
+        // Flags after `--` belong to the inner command and must not be stripped.
+        let (passthrough, _) =
+            extract_daemon_wait_args(["ferryx", "session", "new", "--", "--no-wait"])
+                .expect("passthrough after --");
+        assert_eq!(
+            passthrough,
+            vec!["ferryx", "session", "new", "--", "--no-wait"]
+        );
+
+        // Combining --no-wait and --daemon-wait-ms is rejected.
+        assert!(
+            extract_daemon_wait_args(["ferryx", "--no-wait", "--daemon-wait-ms", "1000"]).is_err()
+        );
+        // Invalid or missing value is rejected.
+        assert!(extract_daemon_wait_args(["ferryx", "--daemon-wait-ms", "abc"]).is_err());
+        assert!(extract_daemon_wait_args(["ferryx", "--daemon-wait-ms"]).is_err());
+    }
+
+    #[test]
+    fn daemon_restart_tolerance_cli_error_formatting_differentiates_access_denied() {
+        let denied = crate::paired_host::service::ServiceError::new(
+            crate::daemon::DAEMON_ACCESS_DENIED,
+            crate::daemon::EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
+        );
+        let formatted_denied = format_remote_daemon_error(&denied);
+        assert!(formatted_denied.contains(crate::daemon::DAEMON_ACCESS_DENIED));
+        assert!(
+            !formatted_denied.to_ascii_lowercase().contains("running?"),
+            "access-denied error must not ask if the daemon is running: {formatted_denied}"
+        );
+
+        let absent = crate::paired_host::service::ServiceError::new(
+            crate::daemon::DAEMON_NOT_RUNNING,
+            crate::daemon::EXISTING_ONLY_NO_DAEMON_MESSAGE,
+        );
+        let formatted_absent = format_remote_daemon_error(&absent);
+        assert!(formatted_absent.contains(crate::daemon::DAEMON_NOT_RUNNING));
+        assert!(formatted_absent.contains("is the Ferryx daemon running?"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_restart_tolerance_cli_session_list_recovers_after_restart() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("daemon.sock");
+        let server_socket = socket.clone();
+
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let _hs = lines.next_line().await.unwrap().unwrap();
+            let ok = serde_json::json!({
+                "type": "handshakeOk",
+                "version": crate::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+                "pid": std::process::id(),
+                "epoch": 5,
+                "capabilities": [crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1],
+            });
+            writer
+                .write_all(format!("{ok}\n").as_bytes())
+                .await
+                .unwrap();
+            let _req = lines.next_line().await.unwrap().unwrap();
+            let resp =
+                serde_json::to_string(&crate::daemon::protocol::DaemonResponse::ListSessionsOk {
+                    epoch: 5,
+                    sessions: vec!["s-cli-recovered".into()],
+                })
+                .unwrap();
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        });
+
+        let client = crate::daemon::DaemonClient::existing_only_at(
+            socket,
+            crate::daemon::DAEMON_RESTART_WAIT,
+        );
+        let output = execute_session_cli(&client, &SessionCliCommand::List { json: true })
+            .await
+            .expect("session list should recover after daemon restart");
+        server.await.unwrap();
+        assert!(output.contains("s-cli-recovered"));
     }
 }

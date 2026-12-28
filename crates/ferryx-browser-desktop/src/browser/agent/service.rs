@@ -451,6 +451,38 @@ pub fn request_help<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Resolves a browser handoff from the remote gateway or MCP server:
+/// - `cancel == false`: hands the tab back to agents (`state.resume`), matching desktop Done.
+/// - `cancel == true`: keeps the tab reclaimed (`state.reclaim`), matching desktop Cancel / Take over.
+pub fn done_handoff_remote<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    browser_id: &str,
+    cancel: bool,
+) -> Result<(), IpcError> {
+    {
+        let mut service = SERVICE.lock();
+        if cancel {
+            service.state.reclaim(browser_id);
+            CREDENTIAL_GRANTS.bump_generation();
+        } else {
+            service.state.resume(browser_id);
+        }
+    }
+    if cancel {
+        super::page::cleanup_upload_staging(browser_id);
+    }
+    notify_approvals(app);
+    let _ = app.emit(
+        "browser-agent:handoff-resolved",
+        serde_json::json!({
+            "browserId": browser_id,
+            "outcome": if cancel { "cancel" } else { "complete" },
+            "agentControlled": !cancel,
+        }),
+    );
+    Ok(())
+}
+
 /// Reclaims `browser_id` for the desktop user. A controller (`Some`) may only do so for a tab it
 /// currently leases; the desktop user (`None`) reclaims unconditionally.
 fn reclaim_for_help(

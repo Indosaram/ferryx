@@ -14,7 +14,7 @@ use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_native_vt::NativeTerminalError;
 use ferryx_terminal::output_hub::HistorySegment;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tauri::ipc::Channel;
 use tokio::sync::mpsc;
@@ -45,7 +45,14 @@ pub trait LocalGridMirror: Send + 'static {
 }
 
 enum GridCommand {
-    Resize(u16, u16),
+    Resize {
+        cols: u16,
+        rows: u16,
+        /// Optional output sequence fence at which this resize takes effect.
+        /// `None` applies immediately as the latest committed geometry; `Some(seq)` defers until
+        /// stream output reaches `seq` so pre-resize bytes are parsed at the previous width.
+        after_sequence: Option<u64>,
+    },
 }
 
 struct GridStream {
@@ -88,6 +95,8 @@ enum GridUpstream<M: LocalGridMirror> {
     Local {
         mirror: Box<M>,
         messages: mpsc::Receiver<DaemonStreamMessage<'static>>,
+        last_sequence: u64,
+        committed_geometry: (u16, u16),
         _attachment: AbortOnDrop,
     },
 }
@@ -138,6 +147,8 @@ async fn open_grid_upstream<L: DaemonLifecycle, M: LocalGridMirror>(
         GridUpstream::Local {
             mirror: Box::new(mirror),
             messages: attachment.messages,
+            last_sequence: attachment.end_sequence.unwrap_or(0),
+            committed_geometry: (cols, rows),
             _attachment: attached,
         },
         Some(initial),
@@ -155,7 +166,8 @@ async fn pump_grid_stream<M: LocalGridMirror>(
         GridUpstream::Daemon { mut frames, resize } => loop {
             tokio::select! {
                 command = commands.recv() => match command {
-                    Some(GridCommand::Resize(cols, rows)) => {
+                    Some(GridCommand::Resize { cols, rows, .. }) => {
+                        let (cols, rows) = clamp_geometry(cols, rows);
                         if resize.send((cols, rows)).await.is_err() { break; }
                     }
                     None => break,
@@ -170,9 +182,12 @@ async fn pump_grid_stream<M: LocalGridMirror>(
         GridUpstream::Local {
             mirror,
             mut messages,
+            mut last_sequence,
+            mut committed_geometry,
             _attachment,
         } => {
             let mut mirror = *mirror;
+            let mut pending_resizes: BTreeMap<u64, (u16, u16)> = BTreeMap::new();
             // Idle scrollback compression of the mirror: output restarts the idle delay and a
             // third select arm runs one bounded step when the scheduler's deadline passes. The
             // task owns the mirror, so steps are serialized with every other mirror access.
@@ -182,22 +197,99 @@ async fn pump_grid_stream<M: LocalGridMirror>(
                     .compression_wakeup(std::time::Instant::now())
                     .map(|wait| tokio::time::Instant::now() + wait);
                 let frame = tokio::select! {
+                    biased;
                     command = commands.recv() => match command {
-                        Some(GridCommand::Resize(cols, rows)) => {
+                        Some(GridCommand::Resize { cols, rows, after_sequence }) => {
+                            let (cols, rows) = clamp_geometry(cols, rows);
+                            if let Some(seq) = after_sequence.filter(|&seq| seq > last_sequence) {
+                                pending_resizes.insert(seq, (cols, rows));
+                                continue;
+                            }
+                            pending_resizes.retain(|&seq, _| seq > last_sequence);
+                            committed_geometry = (cols, rows);
                             mirror.mark_activity(std::time::Instant::now());
                             mirror.resize(cols, rows)
                         }
                         None => break,
                     },
                     message = messages.recv() => match message {
-                        Some(DaemonStreamMessage::Output { data, .. }) => {
+                        Some(DaemonStreamMessage::Output { sequence, data, .. }) => {
+                            if sequence <= last_sequence {
+                                continue;
+                            }
+                            let due_seqs: Vec<u64> = pending_resizes
+                                .range(..=sequence)
+                                .map(|(&seq, _)| seq)
+                                .collect();
+                            let mut resize_failed = false;
+                            for seq in due_seqs {
+                                if let Some((cols, rows)) = pending_resizes.remove(&seq) {
+                                    committed_geometry = (cols, rows);
+                                    if mirror.resize(cols, rows).is_err() {
+                                        resize_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if resize_failed {
+                                break;
+                            }
+                            last_sequence = sequence;
                             mirror.mark_activity(std::time::Instant::now());
                             mirror.feed(&data)
                         }
-                        Some(DaemonStreamMessage::Lagged { history, segments, .. }) => {
-                            // A replay replaces the screen: rebuild the mirror from it at the current size.
-                            let Ok((cols, rows)) = mirror.dimensions() else { break };
-                            let Ok(mut replacement) = M::new_mirror(cols, rows) else { break };
+                        Some(DaemonStreamMessage::Lagged {
+                            history,
+                            segments,
+                            start_sequence,
+                            end_sequence,
+                            replay_is_delta,
+                            ..
+                        }) => {
+                            // Ignore stale replays that predate what the mirror already consumed.
+                            if let Some(end_seq) = end_sequence {
+                                if end_seq < last_sequence
+                                    || (replay_is_delta == Some(true) && end_seq <= last_sequence)
+                                {
+                                    continue;
+                                }
+                            }
+                            let effective_seq = end_sequence
+                                .unwrap_or(last_sequence)
+                                .max(last_sequence);
+                            // Drain any already-queued resize commands so rebuild geometry reflects
+                            // the latest committed size rather than a stale pre-lag dimension.
+                            let mut detached = false;
+                            loop {
+                                match commands.try_recv() {
+                                    Ok(GridCommand::Resize { cols, rows, after_sequence }) => {
+                                        let (cols, rows) = clamp_geometry(cols, rows);
+                                        if let Some(seq) = after_sequence.filter(|&seq| seq > effective_seq) {
+                                            pending_resizes.insert(seq, (cols, rows));
+                                        } else {
+                                            committed_geometry = (cols, rows);
+                                        }
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        detached = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if detached {
+                                break;
+                            }
+                            // Apply any sequenced resizes covered by this replay window.
+                            let covered_seqs: Vec<u64> = pending_resizes
+                                .range(..=effective_seq)
+                                .map(|(&seq, _)| seq)
+                                .collect();
+                            for seq in covered_seqs {
+                                if let Some((cols, rows)) = pending_resizes.remove(&seq) {
+                                    committed_geometry = (cols, rows);
+                                }
+                            }
                             let segments: Vec<_> = segments
                                 .into_iter()
                                 .map(|s| HistorySegment {
@@ -206,22 +298,57 @@ async fn pump_grid_stream<M: LocalGridMirror>(
                                     bytes: s.bytes.to_vec(),
                                 })
                                 .collect();
-                            let fed = if segments.is_empty() {
-                                replacement.feed(&history).map(|_| ())
+                            let is_continuous_delta = replay_is_delta == Some(true)
+                                && start_sequence.is_none_or(|start| start > last_sequence);
+                            if is_continuous_delta {
+                                let fed = if segments.is_empty() {
+                                    mirror.feed(&history).map(|_| ())
+                                } else {
+                                    mirror.feed_segments(&segments)
+                                };
+                                if fed.is_err() {
+                                    break;
+                                }
+                                if mirror.dimensions().ok() != Some(committed_geometry)
+                                    && mirror
+                                        .resize(committed_geometry.0, committed_geometry.1)
+                                        .is_err()
+                                {
+                                    break;
+                                }
+                                last_sequence = effective_seq;
+                                mirror.mark_activity(std::time::Instant::now());
+                                mirror.full_frame()
                             } else {
-                                replacement.feed_segments(&segments)
-                            };
-                            if fed.is_err() {
-                                break;
+                                // Full replay replaces the screen: start at the first segment's
+                                // geometry (if provided) so segmented reflow matches the daemon,
+                                // then converge on the latest committed geometry.
+                                let (init_cols, init_rows) = segments
+                                    .first()
+                                    .and_then(|s| Some(clamp_geometry(s.cols?, s.rows?)))
+                                    .unwrap_or(committed_geometry);
+                                let Ok(mut replacement) = M::new_mirror(init_cols, init_rows) else {
+                                    break;
+                                };
+                                let fed = if segments.is_empty() {
+                                    replacement.feed(&history).map(|_| ())
+                                } else {
+                                    replacement.feed_segments(&segments)
+                                };
+                                if fed.is_err() {
+                                    break;
+                                }
+                                let (cols, rows) = committed_geometry;
+                                if replacement.dimensions().ok() != Some((cols, rows))
+                                    && replacement.resize(cols, rows).is_err()
+                                {
+                                    break;
+                                }
+                                last_sequence = effective_seq;
+                                mirror = replacement;
+                                mirror.mark_activity(std::time::Instant::now());
+                                mirror.full_frame()
                             }
-                            if replacement.dimensions().ok() != Some((cols, rows))
-                                && replacement.resize(cols, rows).is_err()
-                            {
-                                break;
-                            }
-                            mirror = replacement;
-                            mirror.mark_activity(std::time::Instant::now());
-                            mirror.full_frame()
                         }
                         Some(DaemonStreamMessage::Exit { .. }) | None => break,
                         Some(_) => continue,
@@ -312,7 +439,11 @@ pub async fn terminal_grid_resize<L: DaemonLifecycle>(
         .resize_terminal(&session_id, cols, rows)
         .await?;
     if let Some(stream) = streams.streams.lock().get(&stream_id) {
-        let _ = stream.commands.send(GridCommand::Resize(cols, rows));
+        let _ = stream.commands.send(GridCommand::Resize {
+            cols,
+            rows,
+            after_sequence: None,
+        });
     }
     Ok(())
 }
@@ -552,7 +683,13 @@ mod tests {
             .expect("live frame within bound")
             .expect("stream open");
         assert!(live.contains("LIVE_OUTPUT"), "{live}");
-        commands.send(GridCommand::Resize(20, 2)).unwrap();
+        commands
+            .send(GridCommand::Resize {
+                cols: 20,
+                rows: 2,
+                after_sequence: None,
+            })
+            .unwrap();
         let resized = tokio::time::timeout(Duration::from_secs(5), frames_rx.recv())
             .await
             .expect("resize frame within bound")
@@ -578,5 +715,235 @@ mod tests {
             ),
             "{requests:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_grid_mirror_synchronizes_out_of_order_resize_and_deduplicates_output() {
+        use std::time::Duration;
+
+        let (msg_tx, msg_rx) = mpsc::channel(32);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+        let mirror = TestGridMirror::new_mirror(40, 10).unwrap();
+        let upstream = GridUpstream::Local {
+            mirror: Box::new(mirror),
+            messages: msg_rx,
+            last_sequence: 1,
+            committed_geometry: (40, 10),
+            _attachment: AbortOnDrop(tokio::spawn(std::future::pending())),
+        };
+        let pump = tokio::spawn(pump_grid_stream(upstream, cmd_rx, move |text| {
+            frames_tx.send(text).is_ok()
+        }));
+
+        // Out-of-order sequenced resize arrives BEFORE Output seq=2 and seq=3.
+        cmd_tx
+            .send(GridCommand::Resize {
+                cols: 100,
+                rows: 30,
+                after_sequence: Some(3),
+            })
+            .unwrap();
+        msg_tx
+            .send(DaemonStreamMessage::Output {
+                session_id: "s1".into(),
+                sequence: 2,
+                data: bytes::Bytes::from_static(b"OLD_WIDTH|"),
+                metrics_read_unix_micros: None,
+            })
+            .await
+            .unwrap();
+        // Duplicate/stale sequence 2 must be dropped (0 duplicated cells).
+        msg_tx
+            .send(DaemonStreamMessage::Output {
+                session_id: "s1".into(),
+                sequence: 2,
+                data: bytes::Bytes::from_static(b"DUPLICATE|"),
+                metrics_read_unix_micros: None,
+            })
+            .await
+            .unwrap();
+        msg_tx
+            .send(DaemonStreamMessage::Output {
+                session_id: "s1".into(),
+                sequence: 3,
+                data: bytes::Bytes::from_static(b"NEW_WIDTH"),
+                metrics_read_unix_micros: None,
+            })
+            .await
+            .unwrap();
+
+        let f1: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), frames_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (f1["cols"].as_u64(), f1["rows"].as_u64()),
+            (Some(40), Some(10)),
+            "seq=2 output must still render at pre-resize geometry"
+        );
+        assert_eq!(
+            f1["lines"][0]["runs"][0]["text"].as_str(),
+            Some("OLD_WIDTH|")
+        );
+
+        let f2: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), frames_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (f2["cols"].as_u64(), f2["rows"].as_u64()),
+            (Some(100), Some(30)),
+            "seq=3 output must apply deferred resize(100, 30) right before feeding"
+        );
+        assert_eq!(
+            f2["lines"][0]["runs"][0]["text"].as_str(),
+            Some("OLD_WIDTH|NEW_WIDTH"),
+            "duplicate seq=2 output must never be fed"
+        );
+
+        drop(cmd_tx);
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_grid_mirror_lagged_interleaved_with_resize_rebuilds_at_latest_committed_geometry(
+    ) {
+        use ferryx_daemon_client::daemon::protocol::HistorySegmentWire;
+        use std::time::Duration;
+
+        let (msg_tx, msg_rx) = mpsc::channel(32);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+        let mirror = TestGridMirror::new_mirror(80, 24).unwrap();
+        let upstream = GridUpstream::Local {
+            mirror: Box::new(mirror),
+            messages: msg_rx,
+            last_sequence: 5,
+            committed_geometry: (80, 24),
+            _attachment: AbortOnDrop(tokio::spawn(std::future::pending())),
+        };
+        let pump = tokio::spawn(pump_grid_stream(upstream, cmd_rx, move |text| {
+            frames_tx.send(text).is_ok()
+        }));
+
+        // Interleave a Lagged rebuild (whose segments ended at 90x25) with a newer Resize(132, 40).
+        cmd_tx
+            .send(GridCommand::Resize {
+                cols: 132,
+                rows: 40,
+                after_sequence: None,
+            })
+            .unwrap();
+        msg_tx
+            .send(DaemonStreamMessage::Lagged {
+                session_id: "s1".into(),
+                requested_after_sequence: 5,
+                available_from_sequence: 10,
+                start_sequence: Some(10),
+                end_sequence: Some(20),
+                history: bytes::Bytes::from_static(b"SEG_A|SEG_B"),
+                segments: vec![
+                    HistorySegmentWire {
+                        cols: Some(80),
+                        rows: Some(24),
+                        bytes: bytes::Bytes::from_static(b"SEG_A|"),
+                    },
+                    HistorySegmentWire {
+                        cols: Some(90),
+                        rows: Some(25),
+                        bytes: bytes::Bytes::from_static(b"SEG_B"),
+                    },
+                ],
+                replay_is_delta: Some(false),
+            })
+            .await
+            .unwrap();
+        // Stale Lagged (end_sequence 15 < 20) must be ignored without regressing.
+        msg_tx
+            .send(DaemonStreamMessage::Lagged {
+                session_id: "s1".into(),
+                requested_after_sequence: 5,
+                available_from_sequence: 8,
+                start_sequence: Some(8),
+                end_sequence: Some(15),
+                history: bytes::Bytes::from_static(b"STALE"),
+                segments: Vec::new(),
+                replay_is_delta: Some(false),
+            })
+            .await
+            .unwrap();
+        // Continuous delta Lagged (replay_is_delta = Some(true), 21..=22) must append without wiping.
+        msg_tx
+            .send(DaemonStreamMessage::Lagged {
+                session_id: "s1".into(),
+                requested_after_sequence: 20,
+                available_from_sequence: 21,
+                start_sequence: Some(21),
+                end_sequence: Some(22),
+                history: bytes::Bytes::from_static(b"|DELTA"),
+                segments: Vec::new(),
+                replay_is_delta: Some(true),
+            })
+            .await
+            .unwrap();
+        // Follow-up output at seq=23.
+        msg_tx
+            .send(DaemonStreamMessage::Output {
+                session_id: "s1".into(),
+                sequence: 23,
+                data: bytes::Bytes::from_static(b"|TAIL"),
+                metrics_read_unix_micros: None,
+            })
+            .await
+            .unwrap();
+
+        let mut frames = Vec::new();
+        while frames.len() < 4 {
+            let raw = tokio::time::timeout(Duration::from_secs(5), frames_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let text = val["lines"][0]["runs"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            frames.push((
+                val["cols"].as_u64().unwrap(),
+                val["rows"].as_u64().unwrap(),
+                text,
+            ));
+            if frames.last().is_some_and(|(_, _, t)| t.ends_with("|TAIL")) {
+                break;
+            }
+        }
+        let last = frames.last().expect("final frame");
+        assert_eq!(
+            (last.0, last.1),
+            (132, 40),
+            "rebuilt mirror must converge at latest committed geometry (132, 40)"
+        );
+        assert_eq!(
+            last.2, "SEG_A|SEG_B|DELTA|TAIL",
+            "rebuild + delta + tail must preserve all rows without stale regression"
+        );
+
+        drop(cmd_tx);
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

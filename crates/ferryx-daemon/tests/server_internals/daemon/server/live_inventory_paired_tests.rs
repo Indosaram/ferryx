@@ -464,6 +464,7 @@ async fn transferred_local_answers_session_not_owned_and_retained_session_is_ser
         .send_request(DaemonRequest::Write {
             session_id: "local-moved".into(),
             data: b"x".to_vec(),
+            expected_conversation_id: None,
         })
         .await;
     match moved {

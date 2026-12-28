@@ -227,7 +227,10 @@ async fn pump_output(
         // The batch is as old as its first read.
         let read_unix_micros = take_pty_read_timestamp(session_id, batch.len());
         let mut reads = 1;
-        while let Ok(chunk) = pty_rx.try_recv() {
+        while !service.output_hub.has_pending_resize(session_id) {
+            let Ok(chunk) = pty_rx.try_recv() else {
+                break;
+            };
             if batch.len() + chunk.len() > PUBLISH_BATCH_BYTES {
                 held = Some(chunk);
                 break;
@@ -1631,6 +1634,12 @@ impl TerminalService {
                 "Paired resize requires a controller generation".into(),
             ));
         }
+        // Single choke point for ALL resize callers (daemon request arm, remote gateway):
+        // install a pending resize fence BEFORE sending SIGWINCH to the PTY / keeper so any
+        // post-SIGWINCH bytes published by the output pump atomically materialize the new
+        // geometry before receiving their sequence number. Dropping the fence on error rolls it
+        // back without polluting `resize_ledger`.
+        let fence = self.output_hub.begin_resize(session_id, cols, rows);
         #[cfg(unix)]
         if let Some(keeper) = self
             .keeper_bridge()
@@ -1641,14 +1650,15 @@ impl TerminalService {
                     .resize(session_id, cols, rows)
                     .map_err(PtyError::Other)
             })?;
-            self.output_hub.record_resize(session_id, cols, rows);
+            if let Some(fence) = fence {
+                fence.commit();
+            }
             return Ok(());
         }
         self.pty_manager.resize(session_id, cols, rows)?;
-        // Single choke point for ALL resize callers (daemon request arm, remote gateway):
-        // every PTY resize must leave a ledger marker or segmented replay misattributes
-        // post-resize bytes to the previous width.
-        self.output_hub.record_resize(session_id, cols, rows);
+        if let Some(fence) = fence {
+            fence.commit();
+        }
         Ok(())
     }
 

@@ -12,6 +12,7 @@ pub use ferryx_remote_core::state::{
     RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy, REMOTE_GATEWAY_PORT,
 };
 use parking_lot::RwLock;
+use std::collections::HashMap;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -852,6 +853,9 @@ pub struct RemoteGatewayState {
     /// Bounded audit log of forwarded controller identities received on `/api/v1/browser/agent`.
     pub forwarded_controller_audit: Arc<crate::remote::browser_agent_ws::ForwardedControllerAudit>,
     pub admission_controller: Arc<AdmissionController>,
+    /// Active and recently resolved browser handoff records keyed by `browser_id`.
+    browser_handoffs:
+        RwLock<HashMap<String, crate::remote::server::BrowserHandoffRecord>>,
     /// The daemon-owned remote desktop host behind `/api/v1/remote-desktop/*`.
     #[cfg(feature = "remote-desktop")]
     pub remote_desktop: Arc<crate::remote::remote_desktop::RemoteDesktopHost>,
@@ -888,6 +892,8 @@ pub struct RemoteGatewayState {
     pub supervisor_ext: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// Keeps the host out of system sleep while a remote client is active.
     pub activity_lease: crate::remote::activity_lease::ActivityLease,
+    /// Server-managed detached async remote command jobs (`execJobsV1`).
+    pub exec_jobs: Arc<crate::remote::exec_jobs::ExecJobRegistry>,
     /// The agent-stamp writer thread. It writes into the machine journal's directory, so the
     /// gateway ends and joins it when dropped rather than leaving it running past its owner.
     agent_stamp_writer: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -895,6 +901,7 @@ pub struct RemoteGatewayState {
 
 impl Drop for RemoteGatewayState {
     fn drop(&mut self) {
+        self.exec_jobs.shutdown_all();
         self.finish_agent_stamp_writer();
     }
 }
@@ -1213,6 +1220,13 @@ impl RemoteGatewayState {
                 remote_desktop.revoke_device(device_id);
             }));
         }
+        let exec_jobs = Arc::new(crate::remote::exec_jobs::ExecJobRegistry::new());
+        {
+            let exec_jobs = Arc::clone(&exec_jobs);
+            auth_manager.on_device_revoked(Arc::new(move |device_id: &str| {
+                exec_jobs.revoke_device(device_id);
+            }));
+        }
         let push_actor = Arc::new(crate::remote::push_actor::PushActor::new(
             push.store.muted_sessions(),
         ));
@@ -1231,6 +1245,7 @@ impl RemoteGatewayState {
             cloud_socket_target: RwLock::new(None),
             supervisor_ext: std::sync::OnceLock::new(),
             activity_lease: crate::remote::activity_lease::ActivityLease::new(),
+            exec_jobs,
             agent_stamp_writer: parking_lot::Mutex::new(None),
             auth_manager,
             terminal_service,
@@ -1322,6 +1337,7 @@ impl RemoteGatewayState {
                 ),
             )),
             admission_controller: Arc::new(AdmissionController::new()),
+            browser_handoffs: RwLock::new(HashMap::new()),
             browser_service_epoch: AtomicU64::new(1),
             paired_hosts: RwLock::new(None),
             paired_fleet: RwLock::new(None),
@@ -1391,6 +1407,28 @@ impl RemoteGatewayState {
 
     pub fn set_browser_backend(&self, backend: Arc<dyn RemoteBrowserBackend>) {
         *self.browser_backend.write() = backend;
+    }
+
+    pub fn get_browser_handoff(
+        &self,
+        browser_id: &str,
+    ) -> Option<crate::remote::server::BrowserHandoffRecord> {
+        self.browser_handoffs.read().get(browser_id).cloned()
+    }
+
+    pub fn pending_browser_handoffs(&self) -> Vec<crate::remote::server::BrowserHandoffRecord> {
+        self.browser_handoffs
+            .read()
+            .values()
+            .filter(|record| record.status == crate::remote::server::BrowserHandoffStatus::Pending)
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_browser_handoff(&self, record: crate::remote::server::BrowserHandoffRecord) {
+        self.browser_handoffs
+            .write()
+            .insert(record.browser_id.clone(), record);
     }
 
     pub fn bump_browser_service_epoch(&self) -> u64 {

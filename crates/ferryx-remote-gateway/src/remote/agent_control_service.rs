@@ -302,13 +302,29 @@ pub(crate) fn agent_present(
     }))
 }
 
+/// Extracts structured refusal details (excluding the internal `"code"` discriminator) for
+/// forwarding on daemon/HTTP error responses.
+fn extra_error_details(details: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(obj) = details.as_object() {
+        for (k, v) in obj {
+            if k != "code" {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    map
+}
+
 /// The wire error a refusal travels as on the daemon socket.
 pub fn error_response(error: ScopeError) -> crate::daemon::protocol::DaemonResponse {
     let code = control_wire_code(&error).to_string();
+    let extra = extra_error_details(&error.details);
+    let details = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
     crate::daemon::protocol::DaemonResponse::Error {
         message: error.message,
         code: Some(code),
-        details: None,
+        details,
     }
 }
 
@@ -328,6 +344,9 @@ fn detail_wire_code(code: &str) -> Option<&'static str> {
     [
         ferryx_agent_control_proto::SPAWN_LIMIT_CODE,
         ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE,
+        ferryx_agent_control_proto::CONVERSATION_MISMATCH_CODE,
+        ferryx_agent_control_proto::CONVERSATION_IDENTITY_UNKNOWN_CODE,
+        ferryx_agent_control_proto::CAPABILITY_UNSUPPORTED_CODE,
         "DAEMON_DRAINING",
         "DAEMON_RETIRING",
         "HANDOVER_BUSY",
@@ -336,6 +355,74 @@ fn detail_wire_code(code: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find(|known| *known == code)
+}
+
+/// Enforces an optional `expected_conversation_id` precondition against the session's active
+/// `provider_session_id` (bus first, falling back to `machine_services.sessions`).
+/// Returns `Ok(())` when `expected` is `None` or matches; fails closed with structured
+/// `CONVERSATION_MISMATCH` (`{ expected, actual }`), `CONVERSATION_IDENTITY_UNKNOWN`, or
+/// `INVALID_REQUEST` otherwise, before any bytes are typed.
+pub fn enforce_conversation_guard(
+    state: &RemoteGatewayState,
+    session_id: &str,
+    expected: Option<&str>,
+) -> Result<(), ScopeError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let fallback = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.sessions.session_provider_session(session_id))
+        .map(|s| s.id);
+    state
+        .agent_events
+        .check_expected_conversation_id(session_id, expected, fallback.as_deref())
+        .map_err(|err| {
+            let scope_code = match err {
+                events::ConversationGuardError::Invalid(_) => ScopeErrorCode::InvalidRequest,
+                events::ConversationGuardError::IdentityUnknown { .. }
+                | events::ConversationGuardError::Mismatch { .. } => {
+                    ScopeErrorCode::ControlConflict
+                }
+            };
+            let mut scope = reference_chat_scope(scope_code, err.message());
+            let mut details = serde_json::Map::new();
+            details.insert("code".into(), serde_json::json!(err.code()));
+            if let Some(obj) = err.details_json().as_object() {
+                for (k, v) in obj {
+                    details.insert(k.clone(), v.clone());
+                }
+            }
+            scope.details = serde_json::Value::Object(details);
+            scope
+        })
+}
+
+/// Wraps an optional async authorizer so the conversation-identity precondition is re-checked
+/// under the per-pane input queue lock right before the first byte is written (TOCTOU guard).
+fn with_conversation_guard_authorize(
+    state: &Arc<RemoteGatewayState>,
+    session_id: String,
+    expected: Option<String>,
+    inner: Option<AsyncAuthorizer>,
+) -> Option<AsyncAuthorizer> {
+    let expected = expected?;
+    let state = Arc::clone(state);
+    Some(Arc::new(reference_input::AsyncReferenceAuthorizer(
+        move || {
+            let state = Arc::clone(&state);
+            let session_id = session_id.clone();
+            let expected = expected.clone();
+            let inner = inner.clone();
+            async move {
+                if let Some(inner) = inner {
+                    inner.authorize().await?;
+                }
+                enforce_conversation_guard(&state, &session_id, Some(&expected))
+            }
+        },
+    )))
 }
 
 /// A refusal with its scope code and the agent-control code it travels as.
@@ -1506,7 +1593,17 @@ pub async fn dispatch_with_runtime(
             session_id,
             text,
             request_id,
-        } => send_text_async(state, session_id, text, request_id, authorize, None).await,
+            expected_conversation_id,
+        } => {
+            enforce_conversation_guard(state, &session_id, expected_conversation_id.as_deref())?;
+            let authorize = with_conversation_guard_authorize(
+                state,
+                session_id.clone(),
+                expected_conversation_id,
+                authorize,
+            );
+            send_text_async(state, session_id, text, request_id, authorize, None).await
+        }
         AgentControlOp::Answer {
             session_id,
             prompt_id,
@@ -1547,6 +1644,7 @@ pub async fn dispatch_with_runtime(
             text,
             request_id,
             observe_ms,
+            expected_conversation_id,
         } => {
             if request_id.trim().is_empty() {
                 return Err(reference_chat_scope(
@@ -1554,6 +1652,13 @@ pub async fn dispatch_with_runtime(
                     "a delivery needs its request id",
                 ));
             }
+            enforce_conversation_guard(state, &session_id, expected_conversation_id.as_deref())?;
+            let authorize = with_conversation_guard_authorize(
+                state,
+                session_id.clone(),
+                expected_conversation_id,
+                authorize,
+            );
             let deadline = ferryx_agent_control_proto::delivery::observe_deadline(observe_ms);
             let report = match authorize {
                 Some(authorize) => {
@@ -1627,6 +1732,40 @@ pub async fn dispatch_with_runtime(
                 )),
             }
         }
+        AgentControlOp::WaitMulti {
+            session_ids,
+            mode,
+            until,
+            timeout_ms,
+        } => {
+            if session_ids.is_empty()
+                || session_ids
+                    .iter()
+                    .any(|sid| !ferryx_daemon_client::agent_transcript::is_valid_session_id(sid))
+            {
+                return Err(reference_chat_scope(
+                    ScopeErrorCode::InvalidRequest,
+                    "sessionIds must be a non-empty list of valid session ids",
+                ));
+            }
+            if !events::until_is_known(&until) {
+                return Err(reference_chat_scope(
+                    ScopeErrorCode::InvalidRequest,
+                    "until must be working, blocked, idle, prompt or any",
+                ));
+            }
+            let timeout_ms = policy::clamp_wait_timeout(timeout_ms)?;
+            let outcome = events::wait_multi(
+                &state.agent_events,
+                &session_ids,
+                mode,
+                &until,
+                std::time::Duration::from_millis(timeout_ms),
+            )
+            .await;
+            serde_json::to_value(&outcome)
+                .map_err(|err| reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string()))
+        }
         AgentControlOp::Events { instance, after } => Ok(replay_value(
             state
                 .agent_events
@@ -1685,7 +1824,7 @@ pub async fn dispatch_with_runtime(
         }
         AgentControlOp::Ask(mut payload) => {
             let hold = std::mem::take(&mut payload.hold);
-            team_ask(state, payload, hold).await
+            team_ask_authorized(state, payload, hold, authorize).await
         }
         AgentControlOp::InboxAnswer(payload) => team_inbox_answer(state, payload).await,
         AgentControlOp::InboxCancel(payload) => team_inbox_cancel(state, payload).await,
@@ -2032,6 +2171,7 @@ async fn deliver_spawn_prompt(
         text: prompt.clone(),
         request_id: request_id.clone(),
         observe_ms: 0,
+        expected_conversation_id: None,
     };
     let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
     let result = match authorize {
@@ -2344,15 +2484,24 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             };
             let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
             let authorize = queued_send_authorize(&state, &row);
-            let result = crate::agent_control::delivery::deliver(
+            let result = match enforce_conversation_guard(
                 &state,
                 &row.session_id,
-                row.text.clone(),
-                row.request_id.clone(),
-                deadline,
-                authorize,
-            )
-            .await;
+                row.expected_conversation_id.as_deref(),
+            ) {
+                Ok(()) => {
+                    crate::agent_control::delivery::deliver(
+                        &state,
+                        &row.session_id,
+                        row.text.clone(),
+                        row.request_id.clone(),
+                        deadline,
+                        authorize,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             let outcome = match &result {
                 Ok(_) => "OK".to_string(),
                 Err(error) => control_wire_code(error).to_string(),
@@ -2366,6 +2515,7 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
                         text: row.text.clone(),
                         request_id: row.request_id.clone(),
                         observe_ms: 0,
+                        expected_conversation_id: row.expected_conversation_id.clone(),
                     },
                     outcome,
                 ),
@@ -2432,6 +2582,15 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             publish_mutation_failed(&state, &event);
         }
     }
+
+    fn provider_session_id(&self, session_id: &str) -> Option<String> {
+        let state = self.state.upgrade()?;
+        state
+            .machine_services
+            .as_ref()
+            .and_then(|services| services.sessions.session_provider_session(session_id))
+            .map(|s| s.id)
+    }
 }
 
 /// The drain-time authorization of a queued send a paired device asked for, asked under the
@@ -2448,29 +2607,49 @@ fn queued_send_authorize(
     let SendKind::UserMessage = row.kind else {
         return None;
     };
-    let device_id = row.submitted_by_device_id.clone()?;
-    let auth = Arc::clone(&state.auth_manager);
-    let switch = Arc::clone(&state.agent_control_policy);
-    let op = AgentControlOp::ScheduledSend(ferryx_agent_control_proto::ScheduledSendPayload {
-        request_id: row.request_id.clone(),
-        session_id: row.session_id.clone(),
-        text: row.text.clone(),
-        mode: row.mode,
-    });
-    Some(Arc::new(move || {
-        let device = auth.live_device(&device_id).ok_or_else(|| {
-            reference_chat_scope(
-                ScopeErrorCode::Unauthorized,
-                "the device that queued this send is no longer paired; nothing was typed",
-            )
-        })?;
-        let allowed = if device.account_machine_id.is_some() {
-            !switch.excludes(&device.id)
-        } else {
-            switch.permits(&device.id)
-        };
-        policy::authorize_agent_control_op(&device, &op, allowed)
-    }))
+    let expected = row.expected_conversation_id.clone();
+    let device_check: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>> =
+        row.submitted_by_device_id.clone().map(|device_id| {
+            let auth = Arc::clone(&state.auth_manager);
+            let switch = Arc::clone(&state.agent_control_policy);
+            let op = AgentControlOp::ScheduledSend(
+                ferryx_agent_control_proto::ScheduledSendPayload {
+                    request_id: row.request_id.clone(),
+                    session_id: row.session_id.clone(),
+                    text: row.text.clone(),
+                    mode: row.mode,
+                    expected_conversation_id: row.expected_conversation_id.clone(),
+                },
+            );
+            Arc::new(move || {
+                let device = auth.live_device(&device_id).ok_or_else(|| {
+                    reference_chat_scope(
+                        ScopeErrorCode::Unauthorized,
+                        "the device that queued this send is no longer paired; nothing was typed",
+                    )
+                })?;
+                let allowed = if device.account_machine_id.is_some() {
+                    !switch.excludes(&device.id)
+                } else {
+                    switch.permits(&device.id)
+                };
+                policy::authorize_agent_control_op(&device, &op, allowed)
+            }) as Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>
+        });
+    match (device_check, expected) {
+        (None, None) => None,
+        (Some(check), None) => Some(check),
+        (device_check, Some(expected)) => {
+            let state = Arc::clone(state);
+            let session_id = row.session_id.clone();
+            Some(Arc::new(move || {
+                if let Some(check) = &device_check {
+                    check()?;
+                }
+                enforce_conversation_guard(&state, &session_id, Some(&expected))
+            }))
+        }
+    }
 }
 
 /// Tells every machine-events client that an accepted mutation failed, so its optimistic UI
@@ -2619,6 +2798,19 @@ pub async fn team_ask(
     payload: ferryx_agent_control_proto::AskPayload,
     hold: ferryx_agent_control_proto::AskHold,
 ) -> Result<serde_json::Value, ScopeError> {
+    team_ask_authorized(state, payload, hold, None).await
+}
+
+/// [`team_ask`] with an optional caller authorizer. When `payload.deliver_to_session` is `true`,
+/// the same pane-write policy checks and `expected_conversation_id` precondition as `Deliver` are
+/// enforced both before opening the ask and again before delivering the human's answer into the
+/// target session.
+pub async fn team_ask_authorized(
+    state: &Arc<RemoteGatewayState>,
+    payload: ferryx_agent_control_proto::AskPayload,
+    hold: ferryx_agent_control_proto::AskHold,
+    authorize: Option<AsyncAuthorizer>,
+) -> Result<serde_json::Value, ScopeError> {
     use crate::agent_control::inbox::{DeliveryChannel, InboxKind, OpenAskRequest};
     let now = reference_input::SystemReferenceClock.now_ms();
     if payload.expires_at_ms.is_some_and(|expires| expires <= now) {
@@ -2633,10 +2825,31 @@ pub async fn team_ask(
             "a secret request always waits for its answer; --no-wait is refused",
         ));
     }
+    if payload.deliver_to_session && hold.secret_request.is_some() {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::InvalidRequest,
+            "a secret request cannot be delivered to a session",
+        ));
+    }
+    if payload.deliver_to_session {
+        if let Some(auth) = &authorize {
+            auth.authorize().await?;
+        }
+    }
+    if payload.expected_conversation_id.is_some() {
+        enforce_conversation_guard(
+            state,
+            &payload.session_id,
+            payload.expected_conversation_id.as_deref(),
+        )?;
+    }
     live(state, &payload.session_id).await?;
     let team = team_machine(state).await?;
     let inbox = team.inbox.clone();
     let session_id = payload.session_id.clone();
+    let deliver_to_session = payload.deliver_to_session;
+    let expected_conversation_id = payload.expected_conversation_id.clone();
+    let ask_request_id = payload.request_id.clone();
     let timeout = payload
         .expires_at_ms
         .map_or(ASK_HOLD_DEFAULT, |expires| {
@@ -2727,6 +2940,47 @@ pub async fn team_ask(
             settled["selectedOption"] = serde_json::json!(index);
         }
         settled["answer"] = serde_json::json!(answer);
+        if deliver_to_session {
+            enforce_conversation_guard(state, &session_id, expected_conversation_id.as_deref())?;
+            let deliver_authorize = with_conversation_guard_authorize(
+                state,
+                session_id.clone(),
+                expected_conversation_id,
+                authorize,
+            );
+            let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
+            let deliver_req_id = format!("{ask_request_id}:deliver");
+            let report = match deliver_authorize {
+                Some(auth) => {
+                    DELIVER_ASYNC_AUTHORIZE
+                        .scope(
+                            auth,
+                            crate::agent_control::delivery::deliver(
+                                state,
+                                &session_id,
+                                answer,
+                                deliver_req_id,
+                                deadline,
+                                None,
+                            ),
+                        )
+                        .await?
+                }
+                None => {
+                    crate::agent_control::delivery::deliver(
+                        state,
+                        &session_id,
+                        answer,
+                        deliver_req_id,
+                        deadline,
+                        None,
+                    )
+                    .await?
+                }
+            };
+            settled["delivered"] = serde_json::json!(true);
+            settled["delivery"] = serde_json::to_value(&report).map_err(team_store_error)?;
+        }
     }
     Ok(serde_json::json!({ "inbox": settled }))
 }
@@ -2999,6 +3253,11 @@ async fn team_scheduled_send(
     payload: ferryx_agent_control_proto::ScheduledSendPayload,
     submitted_by: Option<String>,
 ) -> Result<serde_json::Value, ScopeError> {
+    enforce_conversation_guard(
+        state,
+        &payload.session_id,
+        payload.expected_conversation_id.as_deref(),
+    )?;
     live(state, &payload.session_id).await?;
     let team = team_machine(state).await?;
     let session_id = payload.session_id.clone();
@@ -4284,7 +4543,7 @@ fn control_finish(result: Result<serde_json::Value, ScopeError>) -> Response {
                 reference_chat_status(error.code),
                 control_wire_code(&error),
                 &error.message,
-                serde_json::Map::new(),
+                extra_error_details(&error.details),
             )
         }
         Err(error) => reference_chat_refusal(&error),
@@ -4594,6 +4853,8 @@ pub struct SendBody {
     /// Present on a delivery: send, then wait up to this long for this request's turn start.
     #[serde(default)]
     pub observe_ms: Option<u64>,
+    #[serde(default)]
+    pub expected_conversation_id: Option<String>,
     /// A supervisor's lease fence and its account; absent on a person's send.
     #[serde(default)]
     pub supervisor_fence: Option<u64>,
@@ -4766,6 +5027,46 @@ pub async fn http_wait(
     )
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitMultiBody {
+    session_ids: Vec<String>,
+    mode: crate::agent_control::WaitMode,
+    until: String,
+    timeout_ms: u64,
+}
+
+pub async fn http_wait_multi(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Result<Json<WaitMultiBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = http_device_async(&state, &headers, false).await {
+        return response;
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(_) => {
+            return reference_chat_error(
+                ScopeErrorCode::InvalidRequest,
+                "the wait-multi body is not readable",
+            )
+        }
+    };
+    control_finish(
+        handle(
+            &state,
+            AgentControlOp::WaitMulti {
+                session_ids: body.session_ids,
+                mode: body.mode,
+                until: body.until,
+                timeout_ms: body.timeout_ms,
+            },
+        )
+        .await,
+    )
+}
+
 pub async fn http_send(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -4792,6 +5093,7 @@ pub async fn http_send(
             text: body.text,
             request_id,
             observe_ms,
+            expected_conversation_id: body.expected_conversation_id,
         },
         (Some(_), None) => {
             return reference_chat_error(
@@ -4803,6 +5105,7 @@ pub async fn http_send(
             session_id,
             text: body.text,
             request_id,
+            expected_conversation_id: body.expected_conversation_id,
         },
     };
     control_fenced(
@@ -5382,4 +5685,93 @@ pub async fn http_decision_answer(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+mod conversation_guard_tests {
+    use super::*;
+    use ferryx_agent_control_proto::{
+        CONVERSATION_IDENTITY_UNKNOWN_CODE, CONVERSATION_MISMATCH_CODE,
+    };
+
+    #[tokio::test]
+    async fn conversation_guard_service_enforces_match_unknown_and_rotation_with_zero_bytes() {
+        let state = Arc::new(RemoteGatewayState::new(
+            Arc::new(crate::terminal::TerminalService::default()),
+            crate::worktree::WorkspaceRegistry::new(),
+        ));
+        let session_id = "sess-guard-1";
+
+        // 1. Unknown active conversation -> CONVERSATION_IDENTITY_UNKNOWN, 0 bytes typed.
+        let err = enforce_conversation_guard(&state, session_id, Some("conv-A")).unwrap_err();
+        assert_eq!(control_wire_code(&err), CONVERSATION_IDENTITY_UNKNOWN_CODE);
+        assert_eq!(err.details["expected"], "conv-A");
+        assert!(err.details["actual"].is_null());
+
+        let wire = error_response(err);
+        match wire {
+            crate::daemon::protocol::DaemonResponse::Error {
+                code,
+                details: Some(details),
+                ..
+            } => {
+                assert_eq!(code.as_deref(), Some(CONVERSATION_IDENTITY_UNKNOWN_CODE));
+                assert_eq!(details["expected"], "conv-A");
+                assert!(details["actual"].is_null());
+            }
+            other => panic!("unexpected daemon response: {other:?}"),
+        }
+
+        // 2. Omitting expected_conversation_id succeeds even when unknown (backward compatibility).
+        assert!(enforce_conversation_guard(&state, session_id, None).is_ok());
+
+        // 3. Matching conversation passes.
+        state
+            .agent_events
+            .set_provider_session_id(session_id, Some("conv-A"));
+        assert!(enforce_conversation_guard(&state, session_id, Some("conv-A")).is_ok());
+
+        // 4. Rotation conv-A -> conv-B refuses Send/Deliver/ScheduledSend with CONVERSATION_MISMATCH.
+        state
+            .agent_events
+            .set_provider_session_id(session_id, Some("conv-B"));
+
+        for op in [
+            AgentControlOp::Send {
+                session_id: session_id.into(),
+                text: "must-not-be-typed".into(),
+                request_id: Some("req-send-1".into()),
+                expected_conversation_id: Some("conv-A".into()),
+            },
+            AgentControlOp::Deliver {
+                session_id: session_id.into(),
+                text: "must-not-be-typed".into(),
+                request_id: "req-deliver-1".into(),
+                observe_ms: 0,
+                expected_conversation_id: Some("conv-A".into()),
+            },
+            AgentControlOp::ScheduledSend(ferryx_agent_control_proto::ScheduledSendPayload {
+                request_id: "req-sched-1".into(),
+                session_id: session_id.into(),
+                text: "must-not-be-typed".into(),
+                mode: ferryx_agent_control_proto::SendMode::AfterTurn,
+                expected_conversation_id: Some("conv-A".into()),
+            }),
+        ] {
+            let err = dispatch(&state, op, "owner", None).await.unwrap_err();
+            let resp = error_response(err);
+            match resp {
+                crate::daemon::protocol::DaemonResponse::Error {
+                    code,
+                    details: Some(details),
+                    ..
+                } => {
+                    assert_eq!(code.as_deref(), Some(CONVERSATION_MISMATCH_CODE));
+                    assert_eq!(details["expected"], "conv-A");
+                    assert_eq!(details["actual"], "conv-B");
+                }
+                other => panic!("expected CONVERSATION_MISMATCH error, got {other:?}"),
+            }
+        }
+    }
 }

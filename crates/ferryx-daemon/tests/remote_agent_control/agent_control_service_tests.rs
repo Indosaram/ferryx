@@ -1450,12 +1450,15 @@ fn the_switch_governs_every_team_op_but_ask() {
         options: Vec::new(),
         expires_at_ms: None,
         hold: Default::default(),
+        deliver_to_session: false,
+        expected_conversation_id: None,
     });
     let send = AgentControlOp::ScheduledSend(ScheduledSendPayload {
         request_id: "send-1".into(),
         session_id: "pane".into(),
         text: "go".into(),
         mode: SendMode::AfterTurn,
+        expected_conversation_id: None,
     });
     assert!(
         policy::authorize_agent_control_op(&device, &ask, false).is_ok(),
@@ -2446,6 +2449,8 @@ async fn an_ask_opens_an_inbox_report_and_its_answer_is_mailed_not_typed_now() {
             options: vec!["yes".into(), "no".into()],
             expires_at_ms: None,
             hold: Default::default(),
+            deliver_to_session: false,
+            expected_conversation_id: None,
         }),
     )
     .await
@@ -2521,6 +2526,8 @@ fn ask_payload(
         options: options.iter().map(|option| option.to_string()).collect(),
         expires_at_ms: None,
         hold: Default::default(),
+        deliver_to_session: false,
+        expected_conversation_id: None,
     }
 }
 
@@ -2789,6 +2796,7 @@ async fn a_scheduled_send_to_a_busy_pane_queues_and_types_nothing() {
             session_id: session_id.into(),
             text: "run the tests".into(),
             mode: SendMode::AfterTurn,
+            expected_conversation_id: None,
         }),
     )
     .await
@@ -2913,6 +2921,7 @@ async fn a_withdrawn_sender_is_refused_at_drain(
                 session_id: session_id.into(),
                 text: "run the tests".into(),
                 mode: SendMode::AfterTurn,
+                expected_conversation_id: None,
             },
             Some(device.id.clone()),
         )
@@ -3038,6 +3047,7 @@ async fn a_person_who_just_typed_blocks_supervisor_input() {
             session_id: session_id.to_string(),
             text: "echo hi".into(),
             request_id: Some("human-1".into()),
+            expected_conversation_id: None,
         },
     )
     .await
@@ -3131,6 +3141,7 @@ async fn an_outcome_unknown_send_is_not_retried() {
         session_id: session_id.to_string(),
         text: "echo hi".into(),
         request_id: Some("unknown-1".into()),
+        expected_conversation_id: None,
     };
 
     let first = handle(&state, op.clone())
@@ -3182,6 +3193,7 @@ async fn a_revoked_authorizer_types_nothing() {
             session_id: session_id.to_string(),
             text: "echo hi".into(),
             request_id: Some("revoked-1".into()),
+            expected_conversation_id: None,
         },
         "dev-revoked",
         Some(authorize),
@@ -3293,6 +3305,7 @@ fn send_op(session_id: &str, request_id: &str) -> AgentControlOp {
         session_id: session_id.to_string(),
         text: "echo hi".into(),
         request_id: Some(request_id.into()),
+        expected_conversation_id: None,
     }
 }
 
@@ -5497,6 +5510,8 @@ async fn observe_entry_surfaces_triage_prompt_action_and_inbox_ask_secret() {
                 options: Vec::new(),
                 expires_at_ms: None,
                 hold: secret_hold,
+                deliver_to_session: false,
+                expected_conversation_id: None,
             },
             secret_hold_clone_for_test(&key),
         )

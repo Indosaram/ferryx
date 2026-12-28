@@ -658,10 +658,7 @@ impl DaemonOwner for DaemonClient {
             return Ok(stream);
         }
         if let Some(wait) = self.existing_only {
-            return match self.wait_for_supervised_daemon(wait).await {
-                Ok(stream) => Ok(stream),
-                Err(_) => Err(self.existing_only_absence().await),
-            };
+            return self.wait_for_existing_daemon(wait).await;
         }
 
         // Bounded retry loop only if the socket file already exists on disk (e.g. during rolling handover when old

@@ -703,6 +703,7 @@ fn a_supervisor_resume_during_a_restore_starts_nothing() {
                     session_id: "lost".into(),
                     text: "continue".into(),
                     request_id: Some(uuid()),
+                    expected_conversation_id: None,
                 },
                 None,
             )

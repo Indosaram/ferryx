@@ -615,6 +615,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                             session_id: session.target.session_id.clone(),
                             text: "echo ferryx-agent-control".into(),
                             request_id: Some("relay-agent-send-1".into()),
+                            expected_conversation_id: None,
                         },
                         fence: None,
                     },

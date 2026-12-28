@@ -2589,6 +2589,22 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         })
     }
 
+    fn request_help<'a>(
+        &'a self,
+        browser_id: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move { self.route(browser_id).request_help(browser_id, reason).await })
+    }
+
+    fn done_handoff<'a>(
+        &'a self,
+        browser_id: &'a str,
+        cancel: bool,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move { self.route(browser_id).done_handoff(browser_id, cancel).await })
+    }
+
     fn subscribe_frames<'a>(
         &'a self,
         browser_id: &'a str,
@@ -2731,11 +2747,12 @@ pub mod fake_engine {
     use super::*;
 
     pub type FrameSource = Box<dyn Fn(&str) -> Option<HeadlessFrame> + Send + Sync>;
+    pub type OpenedTabRecord = (String, String, (u32, u32));
 
     /// An engine that opens no process: tabs, frames, page answers and installs are scripted.
     pub struct FakeEngine {
         pub readiness: Mutex<Result<(), RemoteBrowserError>>,
-        pub opened: Mutex<Vec<(String, String, (u32, u32))>>,
+        pub opened: Mutex<Vec<OpenedTabRecord>>,
         pub opened_profiles: Mutex<Vec<(String, PathBuf, String, String)>>,
         pub closed: Mutex<Vec<String>>,
         pub stopped_profiles: Mutex<Vec<String>>,

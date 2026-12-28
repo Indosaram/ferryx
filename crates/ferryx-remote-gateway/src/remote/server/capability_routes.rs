@@ -140,6 +140,7 @@ pub fn gateway_capability_names(
         #[cfg(unix)]
         capabilities.push(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
         capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
+        capabilities.push(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
         capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
         capabilities.push(crate::remote::ssh_server::SSH_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CAPABILITY);
@@ -148,9 +149,12 @@ pub fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+        capabilities.push(crate::agent_control::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+        capabilities.push(crate::agent_control::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
+        capabilities.push(crate::agent_control::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
         // The machine event socket carries a `panel.session` frame for every agent transition.
         capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
         // ... and answers the peer's text heartbeat itself.
@@ -161,6 +165,8 @@ pub fn gateway_capability_names(
         capabilities.push(BROWSER_AGENT_CAPABILITY);
         // One-shot sealed/signed single-site login handoff (`/api/v1/browser/login-handoff`), Machine + Control only.
         capabilities.push(BROWSER_LOGIN_HANDOFF_CAPABILITY);
+        // Dedicated browser handoff wire routes (`request-help`, `done-handoff`, `handoff-status`).
+        capabilities.push(BROWSER_HANDOFF_CAPABILITY);
         if supervisor {
             capabilities.extend_from_slice(
                 crate::supervisor_bridge::supervisor_gateway_bridge().supervisor_capabilities(),
@@ -236,6 +242,11 @@ pub async fn get_capabilities(
     // A Control device may open headless tabs on a daemon that serves them.
     let headless = state.headless_browser().is_some();
     capability_names.extend(headless_browser_capability(headless, device.permission));
+    if device.permission == DevicePermission::Control
+        && !capability_names.contains(&BROWSER_HANDOFF_CAPABILITY)
+    {
+        capability_names.push(BROWSER_HANDOFF_CAPABILITY);
+    }
     #[cfg(feature = "remote-desktop")]
     if device.access_scope == DeviceAccessScope::Machine
         && device.permission == DevicePermission::Control

@@ -127,6 +127,47 @@ pub struct DaemonSpawnResult {
     pub session: DaemonSessionDetails,
 }
 
+/// Maximum time a client waits for a restarting daemon to accept connections again.
+pub const DAEMON_RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// Environment variable overriding [`DAEMON_RESTART_WAIT`] (milliseconds), primarily for tests
+/// and fast probes.
+pub const DAEMON_WAIT_MS_ENV: &str = "FERRYX_DAEMON_WAIT_MS";
+
+const RESTART_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+const RESTART_BACKOFF_MAX: Duration = Duration::from_millis(1000);
+
+/// Resolves the daemon restart tolerance wait budget from optional CLI overrides and env value.
+/// `--no-wait` always forces [`Duration::ZERO`]; otherwise `--daemon-wait-ms` wins over
+/// `FERRYX_DAEMON_WAIT_MS`, falling back to [`DAEMON_RESTART_WAIT`].
+pub fn resolve_daemon_restart_wait(
+    cli_override_ms: Option<u64>,
+    env_ms: Option<&str>,
+    no_wait: bool,
+) -> Duration {
+    if no_wait {
+        return Duration::ZERO;
+    }
+    if let Some(ms) = cli_override_ms {
+        return Duration::from_millis(ms);
+    }
+    if let Some(ms) = env_ms.and_then(|raw| raw.trim().parse::<u64>().ok()) {
+        return Duration::from_millis(ms);
+    }
+    DAEMON_RESTART_WAIT
+}
+
+/// Returns the effective daemon restart wait budget from `FERRYX_DAEMON_WAIT_MS` or
+/// [`DAEMON_RESTART_WAIT`].
+pub fn daemon_restart_wait_from_env() -> Duration {
+    let env_val = std::env::var(DAEMON_WAIT_MS_ENV).ok();
+    resolve_daemon_restart_wait(None, env_val.as_deref(), false)
+}
+
+fn next_restart_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(RESTART_BACKOFF_MAX)
+}
+
 /// Message of the HostUnavailable error an existing-only client returns when no daemon owns the
 /// endpoint (as opposed to one that exists but did not answer).
 pub const EXISTING_ONLY_NO_DAEMON_MESSAGE: &str = "No daemon is running on this machine";
@@ -134,6 +175,15 @@ pub const EXISTING_ONLY_NO_DAEMON_MESSAGE: &str = "No daemon is running on this 
 /// Code of the paired-host error an existing-only client returns when no daemon owns the
 /// endpoint.
 pub const DAEMON_NOT_RUNNING: &str = "DAEMON_NOT_RUNNING";
+
+/// Code of the paired-host / IPC error returned when a daemon endpoint exists on this machine
+/// but access is denied (e.g. socket permission denied or failed ownership/trust validation).
+pub const DAEMON_ACCESS_DENIED: &str = "DAEMON_ACCESS_DENIED";
+
+/// Message of the DaemonAccessDenied error returned when a daemon endpoint exists but access was
+/// refused (never telling the user to start the daemon).
+pub const EXISTING_ONLY_ACCESS_DENIED_MESSAGE: &str =
+    "A daemon endpoint exists on this machine, but access was denied (check socket permissions or owner)";
 
 /// Message of the HostUnavailable error an existing-only client returns when a daemon endpoint
 /// exists but cannot be reached (untrusted socket, or access refused).
@@ -644,7 +694,10 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
         DaemonRequest::Handshake { .. }
             | DaemonRequest::Ping
             | DaemonRequest::MachineSessionDetail { .. }
-            | DaemonRequest::Spawn { .. }
+            // Note: DaemonRequest::Spawn is intentionally NOT retry-safe after write: its
+            // `client_request_id` idempotency cache is in-memory only and does not survive a
+            // daemon restart. Pre-write connect/send retries are still permitted when
+            // `!error.may_have_been_delivered`.
             // Idempotent: an unchanged registration is a no-op and a root mismatch is the same
             // deterministic error, so a stale pooled connection may be retried.
             | DaemonRequest::RegisterWorkspace { .. }
@@ -687,6 +740,15 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
                 ..
             }
             | DaemonRequest::AgentMemoryBlock { .. }
+            | DaemonRequest::AgentControl {
+                request: ferryx_agent_control_proto::AgentControlOp::List
+                    | ferryx_agent_control_proto::AgentControlOp::Read { .. }
+                    | ferryx_agent_control_proto::AgentControlOp::Events { .. }
+                    | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
+                    | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
+                    | ferryx_agent_control_proto::AgentControlOp::HostResources(_),
+                ..
+            }
             | DaemonRequest::AgentControlSettingsGet
             | DaemonRequest::SupervisorSettings { enabled: None, .. }
             | DaemonRequest::SupervisorBots {
@@ -1999,9 +2061,17 @@ pub struct ConnectOnlyLifecycle;
 
 impl DaemonLifecycle for ConnectOnlyLifecycle {
     async fn connect_or_spawn(client: &DaemonClient<Self>) -> Result<DaemonStream, IpcError> {
+        if let Some(wait) = client.existing_only {
+            return client.wait_for_existing_daemon(wait).await;
+        }
         match DaemonClient::<Self>::connect_socket(&client.socket_path).await {
             Ok(stream) => Ok(stream),
-            Err(_) if client.existing_only.is_some() => Err(client.existing_only_absence().await),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(IpcError::new(
+                    IpcErrorCode::DaemonAccessDenied,
+                    EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
+                ))
+            }
             Err(error) => Err(IpcError::new(IpcErrorCode::IoError, error.to_string())),
         }
     }
@@ -2244,7 +2314,9 @@ impl<L> DaemonClient<L> {
         match request {
             DaemonRequest::PairedHostOperation { request: op } => {
                 if let crate::paired_host::client::Operation::AgentControl {
-                    op: ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. },
+                    op:
+                        ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. }
+                        | ferryx_agent_control_proto::AgentControlOp::WaitMulti { timeout_ms, .. },
                     ..
                 } = &op.operation
                 {
@@ -2260,13 +2332,31 @@ impl<L> DaemonClient<L> {
                 }
             }
             DaemonRequest::AgentControl {
-                request: ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. },
+                request:
+                    ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. }
+                    | ferryx_agent_control_proto::AgentControlOp::WaitMulti { timeout_ms, .. },
                 ..
             } => std::time::Duration::from_millis(
                 (*timeout_ms)
                     .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
                     .saturating_add(15_000),
             ),
+            // A blocking ask holds the connection until the user answers or `expires_at_ms`
+            // elapses (plus a short grace window so the daemon returns its structured expiry).
+            DaemonRequest::AgentControl {
+                request: ferryx_agent_control_proto::AgentControlOp::Ask(payload),
+                ..
+            } if payload.hold.blocking => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_millis() as u64);
+                let wait_ms = payload
+                    .expires_at_ms
+                    .map(|deadline| deadline.saturating_sub(now_ms))
+                    .unwrap_or(600_000)
+                    .min(86_400_000);
+                std::time::Duration::from_millis(wait_ms.saturating_add(15_000))
+            }
             // A delivery waits for the pane to be ready, the target's submit, then its turn
             // start, on top of the paired host's own budget for all three.
             DaemonRequest::AgentControl {
@@ -3002,40 +3092,61 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         .map_err(|_| ServiceError::new("TIMEOUT", "operation timed out"))?
     }
 
+    /// Converts an [`Self::existing_only_absence`] error into a paired-host [`ServiceError`]
+    /// using structured [`IpcErrorCode`] matching first (preferring typed codes over raw message
+    /// strings).
+    fn paired_host_error_from_absence(
+        absence: IpcError,
+    ) -> crate::paired_host::service::ServiceError {
+        use crate::paired_host::service::ServiceError;
+        match absence.code {
+            IpcErrorCode::DaemonAccessDenied => {
+                ServiceError::new(DAEMON_ACCESS_DENIED, absence.message)
+            }
+            IpcErrorCode::HostUnavailable if absence.message == EXISTING_ONLY_NO_DAEMON_MESSAGE => {
+                ServiceError::new(DAEMON_NOT_RUNNING, absence.message).with_retryable(true)
+            }
+            _ => ServiceError::unavailable(),
+        }
+    }
+
     /// Why a paired-host request reached no daemon. An existing-only client (`remote ssh-grant`)
     /// answers [`DAEMON_NOT_RUNNING`] when no daemon owns the endpoint, so `ssh-grant` can exit
-    /// with the code the SSH router starts the target's daemon on; every other failure keeps
-    /// `PAIRED_HOST_UNAVAILABLE`.
+    /// with the code the SSH router starts the target's daemon on; an access-denied endpoint
+    /// answers [`DAEMON_ACCESS_DENIED`] without claiming the daemon is stopped; every other
+    /// failure keeps `PAIRED_HOST_UNAVAILABLE`.
     async fn paired_host_unreachable(&self) -> crate::paired_host::service::ServiceError {
         use crate::paired_host::service::ServiceError;
         if self.existing_only.is_none() {
             return ServiceError::unavailable();
         }
-        if self.existing_only_absence().await.message == EXISTING_ONLY_NO_DAEMON_MESSAGE {
-            ServiceError::new(DAEMON_NOT_RUNNING, EXISTING_ONLY_NO_DAEMON_MESSAGE)
-                .with_retryable(true)
-        } else {
-            ServiceError::unavailable()
-        }
+        Self::paired_host_error_from_absence(self.existing_only_absence().await)
     }
 
     async fn paired_host_connection(
         &self,
     ) -> crate::paired_host::service::Result<ActiveConnection> {
         use crate::paired_host::service::ServiceError;
-        let socket_path = self.socket_path.clone();
-        let reachable = ferryx_foundation::blocking::run_blocking(move || {
-            Self::validate_existing_socket_path(&socket_path)
-        })
-        .await
-        .is_ok();
-        let stream = if reachable {
-            Self::connect_socket(&self.socket_path).await.ok()
+        let stream = if let Some(wait) = self.existing_only {
+            self.wait_for_existing_daemon(wait)
+                .await
+                .map_err(Self::paired_host_error_from_absence)?
         } else {
-            None
-        };
-        let Some(stream) = stream else {
-            return Err(self.paired_host_unreachable().await);
+            let socket_path = self.socket_path.clone();
+            let reachable = ferryx_foundation::blocking::run_blocking(move || {
+                Self::validate_existing_socket_path(&socket_path)
+            })
+            .await
+            .is_ok();
+            let stream = if reachable {
+                Self::connect_socket(&self.socket_path).await.ok()
+            } else {
+                None
+            };
+            let Some(stream) = stream else {
+                return Err(self.paired_host_unreachable().await);
+            };
+            stream
         };
         let credential = read_transport_token_for(&self.socket_path);
         let (reader, writer) = stream.into_split();
@@ -3311,6 +3422,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             Operation::CloseSession { request, .. } => Some(request.request_id.clone()),
             Operation::PasteUploadChunk { request } => Some(request.request_id.clone()),
             Operation::Capabilities
+            | Operation::AgentAccounts
             | Operation::Directories { .. }
             | Operation::DiscoverRepos { .. }
             | Operation::Projects
@@ -3321,6 +3433,11 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             | Operation::DagStream { .. }
             | Operation::SocketForward
             | Operation::Exec
+            | Operation::ExecJobStart { .. }
+            | Operation::ExecJobStatus { .. }
+            | Operation::ExecJobOutput { .. }
+            | Operation::ExecJobSignal { .. }
+            | Operation::ExecJobDelete { .. }
             | Operation::TcpForward
             | Operation::Ssh
             | Operation::FileRead { .. }
@@ -3662,7 +3779,11 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
     #[cfg(not(unix))]
     pub async fn connect_socket(path: &Path) -> Result<DaemonStream, std::io::Error> {
-        let port_str = fs::read_to_string(path)?;
+        let path = path.to_path_buf();
+        let port_str =
+            ferryx_foundation::blocking::run_blocking(move || Ok(fs::read_to_string(&path)))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))??;
         let port: u16 = port_str
             .trim()
             .parse()
@@ -3768,45 +3889,141 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     /// Why an existing-only client reached no endpoint. Only an absent socket or one nothing
-    /// listens on (connection refused) means no daemon; a socket that fails the trust check or
-    /// refuses access belongs to an owner this client cannot reach.
+    /// listens on (connection refused) means no daemon (`HostUnavailable`); a socket that fails
+    /// the trust check or refuses access (`ErrorKind::PermissionDenied`) returns
+    /// [`IpcErrorCode::DaemonAccessDenied`] so callers fail fast and never tell the user to start
+    /// the daemon.
     pub async fn existing_only_absence(&self) -> IpcError {
-        let no_daemon = match fs::symlink_metadata(&self.socket_path) {
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            Ok(_) if Self::validate_existing_socket_path(&self.socket_path).is_err() => false,
-            Ok(_) => matches!(
-                Self::connect_socket(&self.socket_path).await,
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        enum ProbeOutcome {
+            NotFound,
+            PermissionDenied,
+            Untrusted,
+            Present,
+        }
+        let socket_path = self.socket_path.clone();
+        let probe = ferryx_foundation::blocking::run_blocking(move || {
+            let outcome = match fs::symlink_metadata(&socket_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ProbeOutcome::NotFound
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    ProbeOutcome::PermissionDenied
+                }
+                Err(_) => ProbeOutcome::Untrusted,
+                Ok(_) if Self::validate_existing_socket_path(&socket_path).is_err() => {
+                    ProbeOutcome::Untrusted
+                }
+                Ok(_) => ProbeOutcome::Present,
+            };
+            Ok(outcome)
+        })
+        .await
+        .unwrap_or(ProbeOutcome::Untrusted);
+        match probe {
+            ProbeOutcome::NotFound => IpcError::new(
+                IpcErrorCode::HostUnavailable,
+                EXISTING_ONLY_NO_DAEMON_MESSAGE,
             ),
-        };
-        let message = if no_daemon {
-            EXISTING_ONLY_NO_DAEMON_MESSAGE
-        } else {
-            EXISTING_ONLY_UNREACHABLE_MESSAGE
-        };
-        IpcError::new(IpcErrorCode::HostUnavailable, message)
+            ProbeOutcome::PermissionDenied => IpcError::new(
+                IpcErrorCode::DaemonAccessDenied,
+                EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
+            ),
+            ProbeOutcome::Untrusted => IpcError::new(
+                IpcErrorCode::DaemonAccessDenied,
+                EXISTING_ONLY_UNREACHABLE_MESSAGE,
+            ),
+            ProbeOutcome::Present => match Self::connect_socket(&self.socket_path).await {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    IpcError::new(
+                        IpcErrorCode::HostUnavailable,
+                        EXISTING_ONLY_NO_DAEMON_MESSAGE,
+                    )
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    IpcError::new(
+                        IpcErrorCode::DaemonAccessDenied,
+                        EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
+                    )
+                }
+                _ => IpcError::new(
+                    IpcErrorCode::HostUnavailable,
+                    EXISTING_ONLY_UNREACHABLE_MESSAGE,
+                ),
+            },
+        }
     }
 
     pub async fn try_connect_existing_socket(&self) -> Result<DaemonStream, std::io::Error> {
-        if fs::symlink_metadata(&self.socket_path).is_ok()
-            && Self::validate_existing_socket_path(&self.socket_path).is_ok()
-        {
-            Self::connect_socket(&self.socket_path).await
-        } else {
-            // A daemon from before the rename serves only /tmp/rorca-{uid}: reach it there
-            // instead of reporting it busy, until it is upgraded.
-            #[cfg(unix)]
-            if self.socket_path == get_socket_path() {
-                if let Some(legacy) = crate::daemon::runtime_fs::legacy_owner_socket_path() {
-                    if crate::daemon::runtime_fs::validate_runtime_socket_path(&legacy).is_ok() {
-                        return Self::connect_socket(&legacy).await;
+        let socket_path = self.socket_path.clone();
+        let target: Result<PathBuf, std::io::Error> =
+            ferryx_foundation::blocking::run_blocking(move || {
+                let resolved = match fs::symlink_metadata(&socket_path) {
+                    Ok(_) => match Self::validate_existing_socket_path(&socket_path) {
+                        Ok(()) => Ok(socket_path),
+                        Err(error) => Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            error.message,
+                        )),
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        Err(error)
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // A daemon from before the rename serves only /tmp/rorca-{uid}: reach it
+                        // there instead of reporting it busy, until it is upgraded.
+                        #[cfg(unix)]
+                        if socket_path == get_socket_path() {
+                            if let Some(legacy) =
+                                crate::daemon::runtime_fs::legacy_owner_socket_path()
+                            {
+                                if crate::daemon::runtime_fs::validate_runtime_socket_path(&legacy)
+                                    .is_ok()
+                                {
+                                    return Ok(Ok(legacy));
+                                }
+                            }
+                        }
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "daemon socket not found or invalid",
+                        ))
+                    }
+                    Err(error) => Err(error),
+                };
+                Ok(resolved)
+            })
+            .await
+            .map_err(|error| std::io::Error::other(error.message))?;
+        let target_path = target?;
+        Self::connect_socket(&target_path).await
+    }
+
+    /// Connects to an existing daemon endpoint with bounded exponential backoff up to `wait`.
+    /// Fails fast on `ErrorKind::PermissionDenied` BEFORE sleeping so access-denied endpoints
+    /// never wait out the 30-second restart tolerance window.
+    pub async fn wait_for_existing_daemon(&self, wait: Duration) -> Result<DaemonStream, IpcError> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut backoff = RESTART_BACKOFF_INITIAL;
+        loop {
+            match self.try_connect_existing_socket().await {
+                Ok(stream) => return Ok(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(self.existing_only_absence().await);
                 }
+                Err(_) => {}
             }
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "daemon socket not found or invalid",
-            ))
+            let now = tokio::time::Instant::now();
+            if wait.is_zero() || now >= deadline {
+                return Err(self.existing_only_absence().await);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(backoff.min(remaining)).await;
+            backoff = next_restart_backoff(backoff);
         }
     }
 
@@ -3814,38 +4031,58 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     ///
     /// A supervised daemon has no readiness pipe to read: the agent owns the process, so the socket
     /// becoming connectable is the only observable signal. The wait is bounded, so a refused or
-    /// crashed agent reports an error instead of hanging the GUI.
+    /// crashed agent reports an error instead of hanging the GUI. Fails fast on PermissionDenied.
     pub async fn wait_for_supervised_daemon(
         &self,
         timeout: Duration,
     ) -> Result<DaemonStream, IpcError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut backoff = RESTART_BACKOFF_INITIAL;
         loop {
-            if let Ok(stream) = self.try_connect_existing_socket().await {
-                return Ok(stream);
+            match self.try_connect_existing_socket().await {
+                Ok(stream) => return Ok(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(self.existing_only_absence().await);
+                }
+                Err(_) => {}
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Err(IpcError::new(
                     IpcErrorCode::InternalError,
                     "Timed out waiting for the supervised daemon to publish its endpoint"
                         .to_string(),
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(backoff.min(remaining)).await;
+            backoff = next_restart_backoff(backoff);
         }
     }
 
-    /// Connects and handshakes, re-reading the published pair once when the attempt that failed
-    /// read a pair that straddles two boots.
+    /// Connects and handshakes, re-reading the published pair when the attempt that failed
+    /// read a pair that straddles two boots, and honoring `existing_only` restart wait budgets
+    /// with bounded exponential backoff on transient handshake/retirement failures.
     ///
     /// The daemon writes its token before it publishes its port, so a reader that reads the token
     /// first and the port second either presents the credential that belongs to the port it
     /// connected to, or presents one that boot rejects. The rejected attempt is never reported as
     /// a request failure, because re-reading both halves is what makes the pair coherent again.
     pub async fn connect_and_handshake(&self) -> Result<ActiveConnection, IpcError> {
-        let mut retirement_deadline = None;
+        let mut retirement_deadline: Option<tokio::time::Instant> = None;
+        let restart_deadline = self
+            .existing_only
+            .filter(|wait| !wait.is_zero())
+            .map(|wait| tokio::time::Instant::now() + wait);
         let mut refreshed_pair = false;
+        let mut backoff = RESTART_BACKOFF_INITIAL;
         loop {
+            let active_deadline = match (retirement_deadline, restart_deadline) {
+                (Some(r), Some(w)) => Some(r.max(w)),
+                (Some(r), None) => Some(r),
+                (None, Some(w)) => Some(w),
+                (None, None) => None,
+            };
             let outcome = if let Some(deadline) = retirement_deadline {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(IpcError::new(
@@ -3865,8 +4102,23 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 self.connect_and_handshake_once().await
             };
             match outcome {
-                Err(error) if transport_pair_is_stale(&error) && !refreshed_pair => {
-                    refreshed_pair = true;
+                Err(error) if error.code == IpcErrorCode::DaemonAccessDenied => {
+                    return Err(error);
+                }
+                Err(error) if transport_pair_is_stale(&error) => {
+                    if let Some(deadline) = restart_deadline {
+                        let now = tokio::time::Instant::now();
+                        if now < deadline {
+                            let remaining = deadline.saturating_duration_since(now);
+                            tokio::time::sleep(backoff.min(remaining)).await;
+                            backoff = next_restart_backoff(backoff);
+                            continue;
+                        }
+                    } else if !refreshed_pair {
+                        refreshed_pair = true;
+                        continue;
+                    }
+                    return Err(error);
                 }
                 Err(error)
                     if error
@@ -3874,13 +4126,33 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                         .as_ref()
                         .is_some_and(|details| details["type"] == "daemonRetired") =>
                 {
-                    let deadline = *retirement_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + Duration::from_secs(5)
-                    });
-                    tokio::time::sleep_until(
-                        (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline),
-                    )
-                    .await;
+                    let wait_for_retire = self
+                        .existing_only
+                        .unwrap_or(Duration::from_secs(5))
+                        .max(Duration::from_secs(5));
+                    let deadline = *retirement_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + wait_for_retire);
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(IpcError::new(
+                            IpcErrorCode::HostUnavailable,
+                            "Daemon handover handshake timed out",
+                        ));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                    backoff = next_restart_backoff(backoff);
+                }
+                Err(error)
+                    if error.code == IpcErrorCode::IoError
+                        && active_deadline.is_some_and(|d| tokio::time::Instant::now() < d) =>
+                {
+                    if let Some(deadline) = active_deadline {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        tokio::time::sleep(backoff.min(remaining)).await;
+                        backoff = next_restart_backoff(backoff);
+                    }
                 }
                 outcome => return outcome,
             }
@@ -4190,26 +4462,74 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     /// One request on its own fresh connection, dropped afterwards: a long reference-chat
-    /// mutation never holds the shared general or interactive connection. A read that failed
-    /// before any reply is retried once; a mutation that may have been delivered is not.
+    /// mutation never holds the shared general or interactive connection. A retry-safe request
+    /// or pre-write failure reconnects (honoring `existing_only` restart backoff); a mutation
+    /// that may have been delivered is NEVER auto-replayed.
     pub async fn send_request_one_shot(
         &self,
         mut req: DaemonRequest,
     ) -> Result<DaemonResponse, IpcError> {
         self.prepare_supervisor_bot_request(&mut req).await?;
         let retry_safe = request_is_retry_safe(&req);
+        let restart_deadline = if retry_safe {
+            self.existing_only
+                .filter(|wait| !wait.is_zero())
+                .map(|wait| tokio::time::Instant::now() + wait)
+        } else {
+            None
+        };
+        let mut backoff = RESTART_BACKOFF_INITIAL;
         let mut conn = self.connect_and_handshake().await?;
         match conn.request(&req).await {
             Ok(resp) => Ok(resp),
             Err(error) if !error.may_have_been_delivered || retry_safe => {
-                let mut fresh = self.connect_and_handshake().await?;
-                fresh
-                    .request(&req)
-                    .await
-                    .map_err(|error| error.into_ipc_error(&req, !retry_safe))
+                if let Some(deadline) = restart_deadline {
+                    let mut last_error = error.into_ipc_error(&req, false);
+                    loop {
+                        if !Self::is_retryable_restart_error(&last_error) {
+                            return Err(last_error);
+                        }
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            return Err(last_error);
+                        }
+                        let remaining = deadline.saturating_duration_since(now);
+                        tokio::time::sleep(backoff.min(remaining)).await;
+                        backoff = next_restart_backoff(backoff);
+                        let mut fresh = match self.connect_and_handshake().await {
+                            Ok(fresh) => fresh,
+                            Err(err) => {
+                                if !Self::is_retryable_restart_error(&err) {
+                                    return Err(err);
+                                }
+                                last_error = err;
+                                continue;
+                            }
+                        };
+                        match fresh.request(&req).await {
+                            Ok(resp) => return Ok(resp),
+                            Err(err) => {
+                                last_error = err.into_ipc_error(&req, false);
+                            }
+                        }
+                    }
+                } else {
+                    let mut fresh = self.connect_and_handshake().await?;
+                    fresh
+                        .request(&req)
+                        .await
+                        .map_err(|error| error.into_ipc_error(&req, !retry_safe))
+                }
             }
             Err(error) => Err(error.into_ipc_error(&req, true)),
         }
+    }
+
+    fn is_retryable_restart_error(error: &IpcError) -> bool {
+        matches!(
+            error.code,
+            IpcErrorCode::IoError | IpcErrorCode::HostUnavailable
+        )
     }
 
     /// Tunnel requests get a fresh connection and exactly one delivery attempt.
@@ -4562,6 +4882,13 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     ) -> Result<DaemonResponse, IpcError> {
         let mut conn_guard = slot.lock().await;
         let retry_safe = request_is_retry_safe(&req);
+        let restart_deadline = if retry_safe {
+            self.existing_only
+                .filter(|wait| !wait.is_zero())
+                .map(|wait| tokio::time::Instant::now() + wait)
+        } else {
+            None
+        };
 
         // Take the connection out of the slot while awaiting the reply.
         // If this future is cancelled mid-request, `conn` is dropped, closing
@@ -4574,20 +4901,54 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     return Ok(resp);
                 }
                 Err(error) => {
-                    if !retry_safe {
+                    if !retry_safe && error.may_have_been_delivered {
                         return Err(error.into_ipc_error(&req, true));
                     }
                 }
             }
         }
 
-        let mut fresh_conn = self.connect_and_handshake().await?;
-        let resp = match fresh_conn.request(&req).await {
-            Ok(resp) => resp,
-            Err(error) => return Err(error.into_ipc_error(&req, !retry_safe)),
-        };
-        *conn_guard = Some(fresh_conn);
-        Ok(resp)
+        let mut backoff = RESTART_BACKOFF_INITIAL;
+        loop {
+            let mut fresh_conn = match self.connect_and_handshake().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    if let Some(deadline) = restart_deadline {
+                        if Self::is_retryable_restart_error(&error) {
+                            let now = tokio::time::Instant::now();
+                            if now < deadline {
+                                let remaining = deadline.saturating_duration_since(now);
+                                tokio::time::sleep(backoff.min(remaining)).await;
+                                backoff = next_restart_backoff(backoff);
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            match fresh_conn.request(&req).await {
+                Ok(resp) => {
+                    *conn_guard = Some(fresh_conn);
+                    return Ok(resp);
+                }
+                Err(error) => {
+                    let ipc_err = error.into_ipc_error(&req, !retry_safe);
+                    if let Some(deadline) = restart_deadline {
+                        if Self::is_retryable_restart_error(&ipc_err) {
+                            let now = tokio::time::Instant::now();
+                            if now < deadline {
+                                let remaining = deadline.saturating_duration_since(now);
+                                tokio::time::sleep(backoff.min(remaining)).await;
+                                backoff = next_restart_backoff(backoff);
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(ipc_err);
+                }
+            }
+        }
     }
 
     async fn send_on_spawn_pool(&self, req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
@@ -4609,7 +4970,10 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     return Ok(resp);
                 }
                 Err(error) => {
-                    if !retry_safe {
+                    // Only pre-write failures (`!may_have_been_delivered`) or explicitly
+                    // retry-safe requests may reconnect and retry; post-write drops return
+                    // `ambiguousDelivery` with zero auto-replay.
+                    if !retry_safe && error.may_have_been_delivered {
                         return Err(error.into_ipc_error(&req, true));
                     }
                 }
@@ -6038,11 +6402,21 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     pub async fn write_terminal(&self, session_id: &str, data: Vec<u8>) -> Result<(), IpcError> {
+        self.write_terminal_guarded(session_id, data, None).await
+    }
+
+    pub async fn write_terminal_guarded(
+        &self,
+        session_id: &str,
+        data: Vec<u8>,
+        expected_conversation_id: Option<String>,
+    ) -> Result<(), IpcError> {
         self.require_local_control(session_id).await?;
         let resp = self
             .send_local_control(DaemonRequest::Write {
                 session_id: session_id.to_string(),
                 data,
+                expected_conversation_id,
             })
             .await?;
 
@@ -7915,5 +8289,602 @@ mod desktop_presence_tests {
                     .unwrap();
             res.expect("update_desktop_presence should succeed");
         }
+    }
+}
+
+#[cfg(test)]
+mod daemon_restart_tolerance_tests {
+    use super::*;
+    use ferryx_agent_control_proto::{AgentControlOp, HostResourcesPayload};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn daemon_restart_tolerance_wait_constants_and_resolution() {
+        assert_eq!(DAEMON_RESTART_WAIT, Duration::from_secs(30));
+        assert_eq!(
+            resolve_daemon_restart_wait(None, None, false),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            resolve_daemon_restart_wait(Some(1500), Some("5000"), false),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            resolve_daemon_restart_wait(None, Some(" 4200 "), false),
+            Duration::from_millis(4200)
+        );
+        assert_eq!(
+            resolve_daemon_restart_wait(None, Some("not-a-number"), false),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            resolve_daemon_restart_wait(Some(1500), Some("5000"), true),
+            Duration::ZERO
+        );
+
+        let mut backoff = RESTART_BACKOFF_INITIAL;
+        assert_eq!(backoff, Duration::from_millis(50));
+        for _ in 0..10 {
+            backoff = next_restart_backoff(backoff);
+        }
+        assert_eq!(backoff, RESTART_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn daemon_restart_tolerance_retry_safe_classification() {
+        let wrap = |op: AgentControlOp| DaemonRequest::AgentControl {
+            request: op,
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: None,
+        };
+
+        // Read-only AgentControl operations must be retry-safe.
+        assert!(request_is_retry_safe(&wrap(AgentControlOp::List)));
+        assert!(request_is_retry_safe(&wrap(AgentControlOp::Read {
+            session_id: "s1".into(),
+        })));
+        assert!(request_is_retry_safe(&wrap(AgentControlOp::Events {
+            instance: None,
+            after: 0,
+        })));
+        assert!(request_is_retry_safe(&wrap(AgentControlOp::Wait {
+            session_id: "s1".into(),
+            until: "idle".into(),
+            instance: None,
+            after_revision: None,
+            after: 0,
+            timeout_ms: 1000,
+        })));
+        assert!(request_is_retry_safe(&wrap(AgentControlOp::WaitMulti {
+            session_ids: vec!["s1".into(), "s2".into()],
+            mode: ferryx_agent_control_proto::WaitMode::Any,
+            until: "idle".into(),
+            timeout_ms: 1000,
+        })));
+        assert!(request_is_retry_safe(&wrap(AgentControlOp::HostResources(
+            HostResourcesPayload {
+                request_id: "hr-1".into(),
+            }
+        ))));
+
+        // Mutating AgentControl operations must NOT be auto-replayed after write.
+        assert!(!request_is_retry_safe(&wrap(AgentControlOp::Send {
+            session_id: "s1".into(),
+            text: "hello".into(),
+            request_id: Some("req-1".into()),
+            expected_conversation_id: None,
+        })));
+        assert!(!request_is_retry_safe(&wrap(AgentControlOp::Deliver {
+            session_id: "s1".into(),
+            text: "hello".into(),
+            request_id: "req-2".into(),
+            observe_ms: 0,
+            expected_conversation_id: None,
+        })));
+        assert!(!request_is_retry_safe(&wrap(AgentControlOp::Spawn {
+            agent: "codex".into(),
+            cwd: "/tmp".into(),
+            workspace_id: None,
+            parent_session_id: None,
+            name: None,
+            prompt: None,
+            command: None,
+            args: Vec::new(),
+            request_id: "req-spawn-1".into(),
+        })));
+        assert!(!request_is_retry_safe(&wrap(AgentControlOp::Stop {
+            session_id: "s1".into(),
+            request_id: None,
+        })));
+        assert!(!request_is_retry_safe(&wrap(AgentControlOp::Acknowledge {
+            session_id: "s1".into(),
+            expected_episode: None,
+        })));
+
+        // Spawn idempotency cache in SessionService is in-memory only and does not
+        // survive a daemon restart, so Spawn must NOT be auto-replayed after write.
+        let spawn = DaemonRequest::Spawn {
+            client_request_id: "spawn-req-1".into(),
+            workspace_id: "ws-1".into(),
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            startup: None,
+            session_id: None,
+            local_split: None,
+        };
+        assert!(!request_is_retry_safe(&spawn));
+    }
+
+    #[cfg(unix)]
+    async fn accept_handshake_unix(
+        listener: &tokio::net::UnixListener,
+    ) -> (
+        tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        tokio::net::unix::OwnedWriteHalf,
+    ) {
+        let (stream, _) = listener.accept().await.expect("accept unix connection");
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let handshake_line = lines
+            .next_line()
+            .await
+            .expect("read handshake line")
+            .expect("handshake EOF");
+        let handshake: DaemonRequest =
+            serde_json::from_str(&handshake_line).expect("parse handshake");
+        assert!(matches!(handshake, DaemonRequest::Handshake { .. }));
+        let ok = json!({
+            "type": "handshakeOk",
+            "version": DAEMON_PROTOCOL_VERSION,
+            "pid": std::process::id(),
+            "epoch": 2,
+            "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+        });
+        writer
+            .write_all(format!("{ok}\n").as_bytes())
+            .await
+            .expect("write handshakeOk");
+        writer.flush().await.expect("flush handshakeOk");
+        (lines, writer)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_restart_tolerance_recovers_agent_control_list_after_2500ms_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("daemon.sock");
+        let server_socket = socket.clone();
+
+        let server = tokio::spawn(async move {
+            // Simulate daemon being down / restarting for 2.5 seconds.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let listener = tokio::net::UnixListener::bind(&server_socket).unwrap();
+
+            // Repeated interruption: accept connection, complete handshake, receive
+            // AgentControlOp::List, then drop before replying (mid-restart cut).
+            let (mut lines1, writer1) = accept_handshake_unix(&listener).await;
+            let req1: DaemonRequest =
+                serde_json::from_str(&lines1.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(matches!(
+                req1,
+                DaemonRequest::AgentControl {
+                    request: AgentControlOp::List,
+                    ..
+                }
+            ));
+            drop(writer1);
+            drop(lines1);
+
+            // Second attempt succeeds after the restarted daemon stabilizes.
+            let (mut lines2, mut writer2) = accept_handshake_unix(&listener).await;
+            let req2: DaemonRequest =
+                serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(matches!(
+                req2,
+                DaemonRequest::AgentControl {
+                    request: AgentControlOp::List,
+                    ..
+                }
+            ));
+            let reply = serde_json::to_string(&DaemonResponse::AgentControlOk {
+                result: json!({ "sessions": ["s-restarted"], "recovered": true }),
+            })
+            .unwrap();
+            writer2
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            writer2.flush().await.unwrap();
+        });
+
+        let started = Instant::now();
+        let client =
+            DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(socket, DAEMON_RESTART_WAIT);
+        let response = client
+            .send_request_one_shot(DaemonRequest::AgentControl {
+                request: AgentControlOp::List,
+                host_id: None,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            })
+            .await
+            .expect("retry-safe AgentControlOp::List should recover across 2.5s daemon restart");
+        let elapsed = started.elapsed();
+
+        server.await.unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(2400) && elapsed < Duration::from_secs(10),
+            "expected recovery shortly after 2.5s restart, took {elapsed:?}"
+        );
+        match response {
+            DaemonResponse::AgentControlOk { result } => {
+                assert_eq!(result["recovered"], json!(true));
+                assert_eq!(result["sessions"], json!(["s-restarted"]));
+            }
+            other => panic!("expected AgentControlOk, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_restart_tolerance_non_idempotent_drop_after_write_has_zero_auto_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_clone = Arc::clone(&received);
+
+        let server = tokio::spawn(async move {
+            // Serve up to 2 connections in case a buggy client retries.
+            for _ in 0..2 {
+                let accept =
+                    tokio::time::timeout(Duration::from_millis(400), listener.accept()).await;
+                let Ok(Ok((stream, _))) = accept else {
+                    break;
+                };
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let Some(Ok(handshake_line)) = lines.next_line().await.transpose() else {
+                    continue;
+                };
+                let handshake: DaemonRequest = serde_json::from_str(&handshake_line).unwrap();
+                assert!(matches!(handshake, DaemonRequest::Handshake { .. }));
+                let ok = json!({
+                    "type": "handshakeOk",
+                    "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": std::process::id(),
+                    "epoch": 3,
+                    "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+                });
+                writer
+                    .write_all(format!("{ok}\n").as_bytes())
+                    .await
+                    .unwrap();
+                writer.flush().await.unwrap();
+                if let Ok(Some(_req_line)) = lines.next_line().await {
+                    received_clone.fetch_add(1, Ordering::SeqCst);
+                    // Drop immediately after receiving request bytes without replying.
+                }
+            }
+        });
+
+        let client =
+            DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(socket, DAEMON_RESTART_WAIT);
+        let error = client
+            .send_request_one_shot(DaemonRequest::AgentControl {
+                request: AgentControlOp::Send {
+                    session_id: "s1".into(),
+                    text: "rm -rf /tmp/never-replay".into(),
+                    request_id: Some("send-once-1".into()),
+                    expected_conversation_id: None,
+                },
+                host_id: None,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            })
+            .await
+            .expect_err("post-write drop of non-idempotent Send must fail with ambiguousDelivery");
+
+        server.await.unwrap();
+        assert!(
+            delivery_outcome_unknown(&error),
+            "expected ambiguousDelivery / delivery_outcome_unknown, got {error:?}"
+        );
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            1,
+            "non-idempotent op dropped after write must have ZERO auto-replay"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_restart_tolerance_permission_denied_fails_fast_without_waiting_30s() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses mode 0o000 permissions on Unix; skip only if running as uid 0.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("daemon.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let started = Instant::now();
+        let client = DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(
+            socket.clone(),
+            DAEMON_RESTART_WAIT,
+        );
+        let err = client
+            .send_request_one_shot(DaemonRequest::AgentControl {
+                request: AgentControlOp::List,
+                host_id: None,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            })
+            .await
+            .expect_err("0o000 socket must return DaemonAccessDenied");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "PermissionDenied must fail fast without entering 30s backoff loop, took {elapsed:?}"
+        );
+        assert_eq!(err.code, IpcErrorCode::DaemonAccessDenied);
+        assert!(
+            !err.message.to_ascii_lowercase().contains("start"),
+            "DaemonAccessDenied must never tell user to start the daemon: {}",
+            err.message
+        );
+
+        let paired_err = client.paired_host_unreachable().await;
+        assert_eq!(paired_err.code, DAEMON_ACCESS_DENIED);
+        assert!(!paired_err.message.to_ascii_lowercase().contains("start"));
+
+        // Distinct from missing socket -> DAEMON_NOT_RUNNING.
+        let missing_client = DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(
+            root.path().join("missing.sock"),
+            Duration::ZERO,
+        );
+        let missing_paired = missing_client.paired_host_unreachable().await;
+        assert_eq!(missing_paired.code, DAEMON_NOT_RUNNING);
+
+        // Restore permissions so tempdir cleanup succeeds cleanly.
+        let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
+    }
+
+    #[tokio::test]
+    async fn daemon_restart_tolerance_windows_loopback_port_and_token_restart() {
+        // Exercises the Windows loopback daemon.port + daemon.token rotation protocol
+        // portably on all OS targets: straddled old-token rejection is classified as
+        // transport_pair_is_stale -> bounded backoff retry reads new port/token -> succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let port_path = dir.path().join("daemon.port");
+        let token_path = dir.path().join("daemon.token");
+
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_port = old_listener.local_addr().unwrap().port();
+        fs::write(&port_path, old_port.to_string()).unwrap();
+        fs::write(&token_path, "old-token-v1").unwrap();
+
+        let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_port = new_listener.local_addr().unwrap().port();
+
+        let port_path_server = port_path.clone();
+        let token_path_server = token_path.clone();
+        let server = tokio::spawn(async move {
+            // Attempt 1 hits old listener which simulates a straddled token mismatch during restart.
+            let (stream, _) = old_listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let hs: DaemonRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(matches!(hs, DaemonRequest::Handshake { .. }));
+            let rejected = serde_json::to_string(&DaemonResponse::Error {
+                code: Some(TRANSPORT_UNAUTHORIZED_CODE.into()),
+                message: "invalid transport token".into(),
+                details: None,
+            })
+            .unwrap();
+            writer
+                .write_all(format!("{rejected}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            drop(old_listener);
+
+            // Daemon finishes restarting and writes fresh daemon.token + daemon.port.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            fs::write(&token_path_server, "new-token-v2").unwrap();
+            fs::write(&port_path_server, new_port.to_string()).unwrap();
+
+            // Attempt 2 connects to new_port with new-token-v2 and runs AgentControlOp::List.
+            let (stream2, _) = new_listener.accept().await.unwrap();
+            let (reader2, mut writer2) = stream2.into_split();
+            let mut lines2 = BufReader::new(reader2).lines();
+            let hs2: DaemonRequest =
+                serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+            match hs2 {
+                DaemonRequest::Handshake { token, .. } => {
+                    assert_eq!(token.as_deref(), Some("new-token-v2"));
+                }
+                other => panic!("expected Handshake, got {other:?}"),
+            }
+            let ok = json!({
+                "type": "handshakeOk",
+                "version": DAEMON_PROTOCOL_VERSION,
+                "pid": std::process::id(),
+                "epoch": 9,
+                "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+            });
+            writer2
+                .write_all(format!("{ok}\n").as_bytes())
+                .await
+                .unwrap();
+            let req2: DaemonRequest =
+                serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(matches!(
+                req2,
+                DaemonRequest::AgentControl {
+                    request: AgentControlOp::List,
+                    ..
+                }
+            ));
+            let resp = serde_json::to_string(&DaemonResponse::AgentControlOk {
+                result: json!({ "windowsLoopbackRecovered": true }),
+            })
+            .unwrap();
+            writer2
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+            writer2.flush().await.unwrap();
+        });
+
+        let deadline = Instant::now() + DAEMON_RESTART_WAIT;
+        let mut backoff = RESTART_BACKOFF_INITIAL;
+        let mut stale_rejections = 0usize;
+        let recovered_payload = loop {
+            let port: u16 = fs::read_to_string(&port_path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let token = read_transport_token_for(&port_path)
+                .unwrap_or_else(|| fs::read_to_string(&token_path).unwrap().trim().to_string());
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let hs = serde_json::to_string(&DaemonRequest::Handshake {
+                    version: DAEMON_PROTOCOL_VERSION,
+                    token: Some(token),
+                })
+                .unwrap();
+                writer
+                    .write_all(format!("{hs}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let line = lines.next_line().await.unwrap().unwrap();
+                match serde_json::from_str::<DaemonResponse>(&line).unwrap() {
+                    DaemonResponse::Error { code, message, .. } => {
+                        let err = handshake_error_for_response(message, code.as_deref());
+                        assert!(transport_pair_is_stale(&err));
+                        stale_rejections += 1;
+                    }
+                    DaemonResponse::HandshakeOk { .. } => {
+                        let req = serde_json::to_string(&DaemonRequest::AgentControl {
+                            request: AgentControlOp::List,
+                            host_id: None,
+                            supervisor_fence: None,
+                            supervisor_account: None,
+                            supervisor_id: None,
+                        })
+                        .unwrap();
+                        writer
+                            .write_all(format!("{req}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        let resp_line = lines.next_line().await.unwrap().unwrap();
+                        match serde_json::from_str::<DaemonResponse>(&resp_line).unwrap() {
+                            DaemonResponse::AgentControlOk { result } => break result,
+                            other => panic!("unexpected response: {other:?}"),
+                        }
+                    }
+                    other => panic!("unexpected handshake response: {other:?}"),
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for loopback restart"
+            );
+            tokio::time::sleep(backoff).await;
+            backoff = next_restart_backoff(backoff);
+        };
+
+        server.await.unwrap();
+        assert_eq!(stale_rejections, 1);
+        assert_eq!(recovered_payload["windowsLoopbackRecovered"], json!(true));
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn daemon_restart_tolerance_windows_existing_only_recovers_after_port_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let port_path = dir.path().join("daemon.port");
+        let token_path = dir.path().join("daemon.token");
+        let server_port_path = port_path.clone();
+        let server_token_path = token_path.clone();
+
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            fs::write(&server_token_path, "win-restart-tok").unwrap();
+            fs::write(&server_port_path, port.to_string()).unwrap();
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let hs: DaemonRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(matches!(hs, DaemonRequest::Handshake { .. }));
+            let ok = json!({
+                "type": "handshakeOk",
+                "version": DAEMON_PROTOCOL_VERSION,
+                "pid": std::process::id(),
+                "epoch": 4,
+                "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+            });
+            writer
+                .write_all(format!("{ok}\n").as_bytes())
+                .await
+                .unwrap();
+            let req: DaemonRequest =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(matches!(
+                req,
+                DaemonRequest::AgentControl {
+                    request: AgentControlOp::List,
+                    ..
+                }
+            ));
+            let resp = serde_json::to_string(&DaemonResponse::AgentControlOk {
+                result: json!({ "ok": true }),
+            })
+            .unwrap();
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let client =
+            DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(port_path, DAEMON_RESTART_WAIT);
+        let resp = client
+            .send_request_one_shot(DaemonRequest::AgentControl {
+                request: AgentControlOp::List,
+                host_id: None,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: None,
+            })
+            .await
+            .expect("Windows existing_only client should recover across port/token restart");
+        server.await.unwrap();
+        assert!(matches!(resp, DaemonResponse::AgentControlOk { .. }));
     }
 }

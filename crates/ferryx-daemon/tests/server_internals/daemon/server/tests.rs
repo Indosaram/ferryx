@@ -4648,6 +4648,7 @@ async fn partial_input_receipt_matches_real_child_through_daemon_wire() {
         let request = DaemonRequest::Write {
             session_id: id.clone(),
             data: vec![b'x'; 65536],
+            expected_conversation_id: None,
         };
         wire.get_mut()
             .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())

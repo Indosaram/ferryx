@@ -13,6 +13,11 @@ pub const BROWSER_AGENT_CAPABILITY: &str = "browserAgentV1";
 /// (`/api/v1/browser/login-handoff`) advertised strictly to paired Machine + Control devices.
 pub const BROWSER_LOGIN_HANDOFF_CAPABILITY: &str = "browserLoginHandoffV1";
 
+/// Dedicated browser handoff routes (`POST /api/v1/browser/{id}/request-help`,
+/// `POST /api/v1/browser/{id}/done-handoff`, `GET /api/v1/browser/{id}/handoff-status`).
+/// Older paired hosts without this capability fail closed with `CAPABILITY_UNSUPPORTED`.
+pub const BROWSER_HANDOFF_CAPABILITY: &str = "browserHandoffV1";
+
 /// HTTP route receiving one sealed, signed, single-use login handoff bundle directly from
 /// another paired machine (never routed through the account service).
 pub const LOGIN_HANDOFF_ROUTE: &str = "/api/v1/browser/login-handoff";

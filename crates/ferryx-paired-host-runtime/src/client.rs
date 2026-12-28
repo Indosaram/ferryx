@@ -144,6 +144,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "HANDOVER_BUSY"
         | "SPAWN_FAILED"
         | "STALE_SUPERVISOR_FENCE"
+        | "CONVERSATION_MISMATCH"
+        | "CONVERSATION_IDENTITY_UNKNOWN"
+        | "CAPABILITY_UNSUPPORTED"
         // Browser tab refusals of the session routes (`headless_browser_refusal`).
         | "BROWSER_NOT_FOUND"
         | "BROWSER_UNAVAILABLE"
@@ -151,7 +154,14 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "BROWSER_INVALID_REQUEST"
         | "BROWSER_URL_SCHEME_DENIED"
         | "BROWSER_ENGINE_NOT_INSTALLED"
-        | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED" => error.code.as_str(),
+        | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED"
+        // Detached async exec job refusals (`execJobsV1`).
+        | "JOB_NOT_FOUND"
+        | "JOB_ACCESS_FORBIDDEN"
+        | "JOB_LIMIT_REACHED"
+        | "JOB_NOT_RUNNING"
+        | "INVALID_SIGNAL"
+        | "MACHINE_SERVICES_UNAVAILABLE" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
         // a code of the wire shape passes; the contract's prefix rules accept any suffix.
@@ -164,6 +174,15 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         for key in ["holderMachineId", "holderLabel"] {
             if let Some(value) = error.details.get(key).and_then(serde_json::Value::as_str) {
                 details.insert(key.into(), value.into());
+            }
+        }
+    }
+    if code == ferryx_agent_control_proto::CONVERSATION_MISMATCH_CODE
+        || code == ferryx_agent_control_proto::CONVERSATION_IDENTITY_UNKNOWN_CODE
+    {
+        for key in ["expected", "actual"] {
+            if let Some(value) = error.details.get(key) {
+                details.insert(key.into(), value.clone());
             }
         }
     }
@@ -942,6 +961,7 @@ impl MachineClient {
             query: vec![],
             body: Some(b"{}".to_vec()),
             capability: None,
+            conversation_guard_capability: None,
             bots_capability: None,
             bot_wire_id: None,
             request_id: None,
@@ -2422,6 +2442,7 @@ impl MachineClient {
         if let Some(missing) = route
             .bots_capability
             .into_iter()
+            .chain(route.conversation_guard_capability)
             .chain(route.capability)
             .chain(additional_capability)
             .find(|c| !satisfies_capability(c))
@@ -2430,6 +2451,11 @@ impl MachineClient {
             if Some(missing) == route.bots_capability {
                 return Err(ClientError::local(
                     ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
+                ));
+            }
+            if Some(missing) == route.conversation_guard_capability {
+                return Err(ClientError::local(
+                    ferryx_agent_control_proto::CAPABILITY_UNSUPPORTED_CODE,
                 ));
             }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
@@ -2737,6 +2763,7 @@ fn map_result(
     }
     Ok(match operation {
         Operation::Capabilities => OperationResult::Capabilities(decode(bytes)?),
+        Operation::AgentAccounts => OperationResult::AgentAccounts(decode(bytes)?),
         Operation::Directories { .. } => OperationResult::Directories(decode(bytes)?),
         Operation::DiscoverRepos { .. } => {
             OperationResult::DiscoverRepos(discovered_repos(&host.host_id, decode(bytes)?)?)
@@ -2920,6 +2947,11 @@ fn map_result(
         Operation::DagStream { .. } => OperationResult::Capabilities(decode(bytes)?),
         Operation::SocketForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::Exec => OperationResult::Capabilities(decode(bytes)?),
+        Operation::ExecJobStart { .. } => OperationResult::ExecJobStart(decode(bytes)?),
+        Operation::ExecJobStatus { .. } => OperationResult::ExecJobStatus(decode(bytes)?),
+        Operation::ExecJobOutput { .. } => OperationResult::ExecJobOutput(decode(bytes)?),
+        Operation::ExecJobSignal { .. } => OperationResult::ExecJobSignal(decode(bytes)?),
+        Operation::ExecJobDelete { .. } => OperationResult::ExecJobDelete(decode(bytes)?),
         Operation::TcpForward => OperationResult::Capabilities(decode(bytes)?),
         Operation::Ssh => OperationResult::Capabilities(decode(bytes)?),
         Operation::BrowserAgent => OperationResult::Capabilities(decode(bytes)?),

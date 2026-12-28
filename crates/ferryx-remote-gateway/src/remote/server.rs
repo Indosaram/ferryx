@@ -46,6 +46,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 mod agent_account_routes;
 mod agent_history_routes;
+mod browser_handoff_routes;
 mod browser_routes;
 pub mod capability_routes;
 mod cors_origins;
@@ -74,6 +75,7 @@ mod workspace_state;
 
 pub use agent_account_routes::*;
 pub use agent_history_routes::*;
+pub use browser_handoff_routes::*;
 pub use browser_routes::*;
 pub use capability_routes::*;
 pub use cors_origins::*;
@@ -283,6 +285,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/agent-control/sessions/{sessionId}/wait",
             get(agent_control_service::http_wait),
+        )
+        .route(
+            "/api/v1/agent-control/wait-multi",
+            post(agent_control_service::http_wait_multi).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ),
+            ),
         )
         .route(
             "/api/v1/agent-control/sessions/{sessionId}/ack",
@@ -588,6 +598,18 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/browser/agent",
             get(super::browser_agent_ws::ws_browser_agent_handler),
         )
+        .route(
+            "/api/v1/browser/{browserId}/request-help",
+            post(browser_request_help),
+        )
+        .route(
+            "/api/v1/browser/{browserId}/done-handoff",
+            post(browser_done_handoff),
+        )
+        .route(
+            "/api/v1/browser/{browserId}/handoff-status",
+            get(browser_handoff_status),
+        )
         .route("/api/v1/browser/{browserId}", get(ws_browser_handler))
         .route("/api/v1/workspace/dag", get(super::dag_api::ws_dag_handler))
         .route(
@@ -595,6 +617,26 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(super::cloud_socket::ws_socket_forward_handler),
         )
         .route("/api/v1/exec/stream", get(super::exec_api::ws_exec_handler))
+        .route(
+            "/api/v1/exec/jobs",
+            post(super::exec_jobs::create_job_handler).layer(axum::extract::DefaultBodyLimit::max(
+                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/exec/jobs/{id}",
+            get(super::exec_jobs::get_job_handler).delete(super::exec_jobs::delete_job_handler),
+        )
+        .route(
+            "/api/v1/exec/jobs/{id}/output",
+            get(super::exec_jobs::get_job_output_handler),
+        )
+        .route(
+            "/api/v1/exec/jobs/{id}/signal",
+            post(super::exec_jobs::signal_job_handler).layer(axum::extract::DefaultBodyLimit::max(
+                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            )),
+        )
         .route(
             "/api/v1/tunnel/tcp",
             get(super::tcp_forward::ws_tcp_forward_handler),

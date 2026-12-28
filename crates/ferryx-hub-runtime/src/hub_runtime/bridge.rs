@@ -17,6 +17,7 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
             session_id: session_id.clone(),
             text: text.clone(),
             request_id: Some(request_id.clone()),
+            expected_conversation_id: None,
         },
         AgentOp::Answer {
             session_id,
@@ -343,6 +344,7 @@ impl DaemonBridge {
             text: send.text.clone(),
             request_id: send.request_id.clone(),
             observe_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+            expected_conversation_id: None,
         };
         let remote = send
             .host_id

@@ -998,6 +998,126 @@ pub mod vt_state;
 #[path = "vt_stream.rs"]
 pub mod vt_stream;
 
+/// Per-session serialization gate for in-flight PTY resizes so concurrent `resize()` calls
+/// execute `begin_resize -> pty_resize -> commit/abort` in strict order without holding the
+/// `SessionHub` RwLock across PTY or keeper I/O.
+#[derive(Default)]
+struct ResizeGate {
+    locked: parking_lot::Mutex<bool>,
+    ready: parking_lot::Condvar,
+}
+
+struct ResizeGateGuard {
+    gate: Arc<ResizeGate>,
+}
+
+impl ResizeGate {
+    fn lock_owned(self: &Arc<Self>) -> ResizeGateGuard {
+        let mut locked = self.locked.lock();
+        while *locked {
+            self.ready.wait(&mut locked);
+        }
+        *locked = true;
+        ResizeGateGuard {
+            gate: Arc::clone(self),
+        }
+    }
+}
+
+impl Drop for ResizeGateGuard {
+    fn drop(&mut self) {
+        let mut locked = self.gate.locked.lock();
+        *locked = false;
+        self.gate.ready.notify_one();
+    }
+}
+
+/// In-flight PTY resize barrier recorded before `TIOCSWINSZ` / `keeper.resize` runs.
+///
+/// While this fence is installed, any PTY output chunk published by the output pump atomically
+/// materializes the fence into `resize_ledger` and `screen` *before* assigning the chunk's
+/// sequence number, so post-SIGWINCH bytes are never attributed to stale geometry.
+#[derive(Debug, Clone, Copy)]
+struct PendingResizeFence {
+    id: u64,
+    cols: u16,
+    rows: u16,
+    committed_sequence: Option<u64>,
+    previous_size: Option<(u16, u16)>,
+}
+
+/// RAII guard for a pending PTY resize fence created by [`TerminalOutputHub::begin_resize`].
+///
+/// Call [`Self::commit`] after the underlying PTY resize succeeds so the ledger boundary is
+/// guaranteed to be recorded even if no output arrived during the ioctl. If dropped without
+/// committing (e.g., because the PTY resize failed), the fence is automatically rolled back.
+pub struct ResizeFenceGuard {
+    session_id: String,
+    session_hub: Arc<RwLock<SessionHub>>,
+    activity: Arc<SessionActivity>,
+    _gate_guard: ResizeGateGuard,
+    pending_flag: Arc<std::sync::atomic::AtomicBool>,
+    fence_id: u64,
+    finished: bool,
+}
+
+impl ResizeFenceGuard {
+    /// Commits the pending resize fence into `resize_ledger` and `screen` (if not already
+    /// materialized by an intervening PTY output publish) and returns its sequence number.
+    /// The resize counts as activity of the session; a rolled back fence does not.
+    pub fn commit(mut self) -> Option<u64> {
+        self.finished = true;
+        let mut hub = self.session_hub.write();
+        let seq = hub.materialize_pending_resize();
+        if hub
+            .pending_resize
+            .as_ref()
+            .is_some_and(|fence| fence.id == self.fence_id)
+        {
+            hub.pending_resize = None;
+            self.pending_flag
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        drop(hub);
+        self.activity.touch(&self.session_id);
+        seq
+    }
+}
+
+impl Drop for ResizeFenceGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut hub = self.session_hub.write();
+        if let Some(fence) = hub
+            .pending_resize
+            .take()
+            .filter(|fence| fence.id == self.fence_id)
+        {
+            self.pending_flag
+                .store(false, std::sync::atomic::Ordering::Release);
+            if let Some(committed_seq) = fence.committed_sequence {
+                if let Some((prev_cols, prev_rows)) = fence.previous_size {
+                    let is_trailing_empty = hub
+                        .resize_ledger
+                        .back()
+                        .is_some_and(|point| point.sequence == committed_seq)
+                        && hub.buffer.next_sequence() == committed_seq + 1;
+                    if is_trailing_empty {
+                        hub.resize_ledger.pop_back();
+                        if let Some(screen) = hub.screen.as_ref() {
+                            screen.lock().resize(prev_cols, prev_rows);
+                        }
+                    } else {
+                        hub.apply_resize_point(prev_cols, prev_rows);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct SessionHub {
     exit_status: ExitStatusSlot,
     machine_senders: Vec<machine_output::MachineSender>,
@@ -1036,6 +1156,10 @@ pub struct SessionHub {
     pub remote_host_answers_vt_queries: bool,
     /// Active native terminal attachments that currently own live VT query replies for this session.
     pub native_query_owners: usize,
+    resize_gate: Arc<ResizeGate>,
+    pending_resize_flag: Arc<std::sync::atomic::AtomicBool>,
+    pending_resize: Option<PendingResizeFence>,
+    next_resize_fence_id: u64,
 }
 
 /// Releases one native surface's live VT query reply ownership on drop, returning reply duty to
@@ -1059,6 +1183,46 @@ pub struct AttachedQueryOwnership {
 }
 
 impl SessionHub {
+    fn current_geometry(&self) -> Option<(u16, u16)> {
+        self.resize_ledger
+            .back()
+            .map(|p| (p.cols, p.rows))
+            .or(self.initial_size)
+    }
+
+    fn apply_resize_point(&mut self, cols: u16, rows: u16) -> u64 {
+        let sequence = self.buffer.allocate_sequence();
+        self.buffer.retained.seal();
+        if self.resize_ledger.len() >= RESIZE_LEDGER_CAPACITY {
+            self.resize_ledger.pop_front();
+        }
+        self.resize_ledger.push_back(ResizePoint {
+            sequence,
+            cols,
+            rows,
+        });
+        if let Some(screen) = self.screen.as_ref() {
+            screen.lock().resize(cols, rows);
+        }
+        sequence
+    }
+
+    fn materialize_pending_resize(&mut self) -> Option<u64> {
+        let fence = self.pending_resize.as_mut()?;
+        if let Some(seq) = fence.committed_sequence {
+            return Some(seq);
+        }
+        let cols = fence.cols;
+        let rows = fence.rows;
+        let prev = self.current_geometry();
+        let seq = self.apply_resize_point(cols, rows);
+        if let Some(fence) = self.pending_resize.as_mut() {
+            fence.previous_size = prev;
+            fence.committed_sequence = Some(seq);
+        }
+        Some(seq)
+    }
+
     fn sync_vt_query_reply_capture(&self) {
         let capture = self.daemon_query_replies_enabled && self.native_query_owners == 0;
         if let Some(screen) = self.screen.as_ref() {
@@ -1228,6 +1392,21 @@ struct SessionActivity {
     signal: tokio::sync::watch::Sender<()>,
 }
 
+impl SessionActivity {
+    fn touch(&self, session_id: &str) {
+        if self.signal.receiver_count() == 0 {
+            return;
+        }
+        let added = {
+            let mut touched = self.touched.lock();
+            !touched.contains(session_id) && touched.insert(session_id.to_string())
+        };
+        if added {
+            self.signal.send_replace(());
+        }
+    }
+}
+
 impl Default for TerminalOutputHub {
     fn default() -> Self {
         Self::new(DEFAULT_BUFFER_CAPACITY)
@@ -1341,16 +1520,7 @@ impl TerminalOutputHub {
     /// Records that `session_id` produced output, received input or was resized. Only a session
     /// newly added to the set raises the signal, so a burst of output costs one wake-up.
     pub fn touch_activity(&self, session_id: &str) {
-        if self.activity.signal.receiver_count() == 0 {
-            return;
-        }
-        let added = {
-            let mut touched = self.activity.touched.lock();
-            !touched.contains(session_id) && touched.insert(session_id.to_string())
-        };
-        if added {
-            self.activity.signal.send_replace(());
-        }
+        self.activity.touch(session_id);
     }
 
     /// A receiver that changes whenever a session is touched; closed when the hub is dropped.
@@ -1983,6 +2153,10 @@ impl TerminalOutputHub {
             daemon_query_replies_enabled: false,
             remote_host_answers_vt_queries: false,
             native_query_owners: 0,
+            resize_gate: Arc::new(ResizeGate::default()),
+            pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_resize: None,
+            next_resize_fence_id: 0,
         };
         let hub = Arc::new(RwLock::new(hub));
         {
@@ -2085,12 +2259,20 @@ impl TerminalOutputHub {
         metrics_read_unix_micros: Option<u64>,
         log_offset: Option<u64>,
     ) -> Option<(OutputChunk, Vec<Vec<u8>>)> {
+        let chunk_bytes: Bytes = chunk_bytes.into();
+        if chunk_bytes.is_empty() {
+            return None;
+        }
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
         }?;
 
         let mut hub = session_hub.write();
+        // Synchronize with any in-flight PTY resize fence: materialize the resize marker into
+        // `resize_ledger` and `screen` *before* allocating this chunk's sequence number so
+        // post-SIGWINCH bytes are never attributed to stale geometry.
+        hub.materialize_pending_resize();
         let chunk = hub
             .buffer
             .push_with_read_timestamp(chunk_bytes, metrics_read_unix_micros)?;
@@ -2186,31 +2368,64 @@ impl TerminalOutputHub {
         initial_size
     }
 
-    pub fn record_resize(&self, session_id: &str, cols: u16, rows: u16) -> Option<u64> {
+    /// Installs an atomic pending resize fence for `session_id` before the caller resizes the
+    /// underlying PTY, serializing concurrent resizes on the same session without holding the
+    /// `SessionHub` write lock across PTY/keeper I/O.
+    pub fn begin_resize(&self, session_id: &str, cols: u16, rows: u16) -> Option<ResizeFenceGuard> {
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
         }?;
+        let (gate, pending_flag) = {
+            let hub = session_hub.read();
+            (
+                Arc::clone(&hub.resize_gate),
+                Arc::clone(&hub.pending_resize_flag),
+            )
+        };
+        let gate_guard = gate.lock_owned();
+        let fence_id = {
+            let mut hub = session_hub.write();
+            hub.next_resize_fence_id = hub.next_resize_fence_id.wrapping_add(1).max(1);
+            let id = hub.next_resize_fence_id;
+            hub.pending_resize = Some(PendingResizeFence {
+                id,
+                cols,
+                rows,
+                committed_sequence: None,
+                previous_size: None,
+            });
+            pending_flag.store(true, std::sync::atomic::Ordering::Release);
+            id
+        };
+        Some(ResizeFenceGuard {
+            session_id: session_id.to_string(),
+            session_hub,
+            activity: Arc::clone(&self.activity),
+            _gate_guard: gate_guard,
+            pending_flag,
+            fence_id,
+            finished: false,
+        })
+    }
 
-        let mut hub = session_hub.write();
-        // Accepted boundary fuzz: a few in-flight bytes produced just before SIGWINCH may carry
-        // sequences greater than the marker, identical to what the live pane experienced.
-        let sequence = hub.buffer.allocate_sequence();
-        hub.buffer.retained.seal();
-        if hub.resize_ledger.len() >= RESIZE_LEDGER_CAPACITY {
-            hub.resize_ledger.pop_front();
-        }
-        hub.resize_ledger.push_back(ResizePoint {
-            sequence,
-            cols,
-            rows,
-        });
-        if let Some(screen) = hub.screen.as_ref() {
-            screen.lock().resize(cols, rows);
-        }
-        drop(hub);
-        self.touch_activity(session_id);
-        Some(sequence)
+    /// Lock-free fast-path check used by PTY output pumps to avoid coalescing reads across an
+    /// active resize fence.
+    pub fn has_pending_resize(&self, session_id: &str) -> bool {
+        let session_hub = {
+            let sessions = self.sessions.read();
+            sessions.get(session_id).cloned()
+        };
+        session_hub.is_some_and(|hub| {
+            hub.read()
+                .pending_resize_flag
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    pub fn record_resize(&self, session_id: &str, cols: u16, rows: u16) -> Option<u64> {
+        self.begin_resize(session_id, cols, rows)
+            .and_then(ResizeFenceGuard::commit)
     }
 
     /// Text of the session's mirrored visible screen. The hub and mirror locks are held only
@@ -2788,6 +3003,10 @@ impl TerminalOutputHub {
             daemon_query_replies_enabled: false,
             remote_host_answers_vt_queries: false,
             native_query_owners: 0,
+            resize_gate: Arc::new(ResizeGate::default()),
+            pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_resize: None,
+            next_resize_fence_id: 0,
         };
 
         let hub = Arc::new(RwLock::new(hub));
@@ -3651,6 +3870,173 @@ mod tests {
             .flat_map(|s| s.bytes.clone())
             .collect();
         assert_eq!(concatenated, attachment.snapshot.history);
+    }
+
+    #[tokio::test]
+    async fn resize_fence_attributes_interleaved_post_sigwinch_output_to_new_geometry() {
+        let hub = TerminalOutputHub::new(4096);
+        let session_id = "resize-fence-interleaved";
+        let _rx = hub.register_session(session_id);
+        hub.record_initial_size(session_id, 80, 24);
+
+        let pre = hub.publish(session_id, b"PRE_RESIZE\r\n".to_vec()).unwrap();
+        assert_eq!(pre.sequence, 1);
+
+        // Simulate `service.resize` installing the fence before `pty_manager.resize` triggers SIGWINCH.
+        let fence = hub
+            .begin_resize(session_id, 120, 30)
+            .expect("fence installed");
+        assert!(hub.has_pending_resize(session_id));
+
+        // Post-SIGWINCH output arrives from the PTY pump BEFORE `pty_manager.resize` even returns.
+        let post1 = hub
+            .publish(session_id, b"POST_SIGWINCH_1\r\n".to_vec())
+            .unwrap();
+        let post2 = hub
+            .publish(session_id, b"POST_SIGWINCH_2\r\n".to_vec())
+            .unwrap();
+
+        let committed_seq = fence.commit().expect("fence committed");
+        assert!(!hub.has_pending_resize(session_id));
+        assert!(
+            pre.sequence < committed_seq && committed_seq < post1.sequence,
+            "resize fence must sit strictly between pre-resize ({}) and post-SIGWINCH ({})",
+            pre.sequence,
+            post1.sequence
+        );
+        assert_eq!(post2.sequence, post1.sequence + 1);
+
+        let snapshot = hub.export_session_state(session_id).expect("snapshot");
+        let ledger_120: Vec<_> = snapshot
+            .resize_ledger
+            .iter()
+            .filter(|p| p.cols == 120 && p.rows == 30)
+            .collect();
+        assert_eq!(
+            ledger_120.len(),
+            1,
+            "commit must not emit a duplicate ResizePoint when publish already materialized it"
+        );
+
+        let attachment = hub
+            .subscribe_with_sequence(session_id, None)
+            .expect("attachment");
+        assert_eq!(attachment.snapshot.history_segments.len(), 2);
+        assert_eq!(attachment.snapshot.history_segments[0].cols, Some(80));
+        assert_eq!(
+            attachment.snapshot.history_segments[0].bytes,
+            b"PRE_RESIZE\r\n"
+        );
+        assert_eq!(attachment.snapshot.history_segments[1].cols, Some(120));
+        assert_eq!(attachment.snapshot.history_segments[1].rows, Some(30));
+        assert_eq!(
+            attachment.snapshot.history_segments[1].bytes,
+            b"POST_SIGWINCH_1\r\nPOST_SIGWINCH_2\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn resize_fence_abort_rolls_back_without_polluting_ledger() {
+        let hub = TerminalOutputHub::new(4096);
+        let session_id = "resize-fence-abort";
+        let _rx = hub.register_session(session_id);
+        hub.record_initial_size(session_id, 80, 24);
+        hub.publish(session_id, b"BEFORE\r\n".to_vec()).unwrap();
+
+        {
+            let fence = hub
+                .begin_resize(session_id, 140, 40)
+                .expect("fence installed");
+            assert!(hub.has_pending_resize(session_id));
+            // Drop without commit to simulate a failed PTY resize ioctl.
+            drop(fence);
+        }
+
+        assert!(!hub.has_pending_resize(session_id));
+        let snapshot = hub.export_session_state(session_id).expect("snapshot");
+        assert!(
+            snapshot
+                .resize_ledger
+                .iter()
+                .all(|p| !(p.cols == 140 && p.rows == 40)),
+            "aborted resize fence must not leave a ledger entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn resize_stress_200_box_drawing_rows_across_10_rapid_width_resizes() {
+        let hub = TerminalOutputHub::new(256 * 1024);
+        let session_id = "resize-stress-200-rows";
+        let _rx = hub.register_session(session_id);
+        hub.record_initial_size(session_id, 80, 24);
+
+        let widths: [u16; 10] = [80, 96, 112, 72, 132, 64, 148, 88, 120, 100];
+        let mut expected_rows = Vec::with_capacity(200);
+        let mut expected_by_segment: Vec<(u16, Vec<String>)> = Vec::with_capacity(10);
+
+        for (w_idx, &width) in widths.iter().enumerate() {
+            let fence = hub
+                .begin_resize(session_id, width, 30)
+                .expect("begin_resize");
+            let mut seg_rows = Vec::with_capacity(20);
+            let inner_width = usize::from(width.saturating_sub(24)).max(8);
+            let fill = "─".repeat(inner_width);
+            for local_i in 0..5 {
+                let global_idx = w_idx * 20 + local_i;
+                let line = format!("│ row {global_idx:03} w={width:03} {fill} │\r\n");
+                let _ = hub.publish(session_id, line.as_bytes().to_vec()).unwrap();
+                expected_rows.push(line.clone());
+                seg_rows.push(line);
+            }
+            fence.commit();
+            for local_i in 5..20 {
+                let global_idx = w_idx * 20 + local_i;
+                let line = format!("│ row {global_idx:03} w={width:03} {fill} │\r\n");
+                let _ = hub.publish(session_id, line.as_bytes().to_vec()).unwrap();
+                expected_rows.push(line.clone());
+                seg_rows.push(line);
+            }
+            expected_by_segment.push((width, seg_rows));
+        }
+
+        let attachment = hub
+            .subscribe_with_sequence(session_id, None)
+            .expect("attachment");
+        let non_empty_segments: Vec<_> = attachment
+            .snapshot
+            .history_segments
+            .iter()
+            .filter(|seg| !seg.bytes.is_empty())
+            .collect();
+        assert_eq!(
+            non_empty_segments.len(),
+            widths.len(),
+            "expected one non-empty segment per width resize"
+        );
+
+        let mut observed_rows = Vec::with_capacity(200);
+        for (idx, (seg, (expected_w, expected_seg_rows))) in non_empty_segments
+            .iter()
+            .zip(expected_by_segment.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                seg.cols,
+                Some(*expected_w),
+                "segment {idx} must be attributed to width {expected_w}"
+            );
+            let text = String::from_utf8(seg.bytes.clone()).expect("valid utf8");
+            let expected_text: String = expected_seg_rows.concat();
+            assert_eq!(
+                text, expected_text,
+                "segment {idx} (width {expected_w}) rows mismatch"
+            );
+            for line in text.split_inclusive("\r\n") {
+                observed_rows.push(line.to_string());
+            }
+        }
+        assert_eq!(observed_rows.len(), 200, "0 missing and 0 duplicated rows");
+        assert_eq!(observed_rows, expected_rows);
     }
 
     #[tokio::test]
