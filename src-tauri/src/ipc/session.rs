@@ -379,12 +379,21 @@ mod tests {
         let mut claims = HashMap::new();
         let open = HashSet::from(["main".to_string(), "ws-b".to_string()]);
         let waiting = || vec!["ws-gone".to_string()];
-        assert_eq!(claim_waiting(&mut claims, waiting(), "ws-b", &open), waiting());
+        assert_eq!(
+            claim_waiting(&mut claims, waiting(), "ws-b", &open),
+            waiting()
+        );
         assert!(claim_waiting(&mut claims, waiting(), "main", &open).is_empty());
-        assert_eq!(claim_waiting(&mut claims, waiting(), "ws-b", &open), waiting());
+        assert_eq!(
+            claim_waiting(&mut claims, waiting(), "ws-b", &open),
+            waiting()
+        );
         // The claimant closed before it was done.
         let open = HashSet::from(["main".to_string()]);
-        assert_eq!(claim_waiting(&mut claims, waiting(), "main", &open), waiting());
+        assert_eq!(
+            claim_waiting(&mut claims, waiting(), "main", &open),
+            waiting()
+        );
     }
 
     /// An app data dir that must not be consulted.
