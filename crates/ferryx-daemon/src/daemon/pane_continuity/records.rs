@@ -914,7 +914,7 @@ impl DaemonSessionService {
             #[cfg(windows)]
             let listed = (matches!(agent, AgentSighting::Live(_))
                 && !record.processes.get(1).is_some_and(process_alive))
-            .then(|| pty.clone());
+            .then(|| (pty.clone(), record.processes.len() > 1));
             let agent_pid = group.filter(|group| Some(*group) != pty.pid());
             // The return-shell wrapper runs its agent in the wrapper's own process group, so the
             // group does not name it. Listed only until the record holds it.
@@ -982,13 +982,20 @@ impl DaemonSessionService {
                     #[cfg(windows)]
                     let agent_pid = agent_pid.or_else(|| {
                         use crate::terminal::foreground;
-                        let session = listed.as_ref()?;
+                        let (session, had_agent) = listed.as_ref()?;
                         let listed = listing.get_or_init(snapshot).as_ref()?;
                         match foreground::observe_with_snapshot(session, listed)
                             .ok()??
                             .foreground
                         {
                             foreground::Foreground::Agent { pid, .. } => Some(pid),
+                            // The recorded agent is gone and nothing runs under its shell: it
+                            // quit. The observer releases only an agent it listed itself, and
+                            // ConPTY has no foreground change to make it list a short-lived one.
+                            foreground::Foreground::Shell if *had_agent => {
+                                seen.agent = AgentSighting::Left;
+                                None
+                            }
                             _ => None,
                         }
                     });
@@ -1009,7 +1016,17 @@ impl DaemonSessionService {
         .await;
         match with_cwd {
             // A failed write is logged and retried by the recorder.
-            Ok(observations) => drop(self.pane_records.observe(observations).await),
+            Ok(observations) => {
+                for seen in &observations {
+                    if matches!(seen.agent, AgentSighting::Left)
+                        && !self.session_agent_released(&seen.session_id)
+                    {
+                        self.agent_states.release_foreground(&seen.session_id);
+                        self.release_provider_claim(&seen.session_id);
+                    }
+                }
+                drop(self.pane_records.observe(observations).await);
+            }
             Err(error) => tracing::warn!(%error, "Reading pane directories failed"),
         }
     }

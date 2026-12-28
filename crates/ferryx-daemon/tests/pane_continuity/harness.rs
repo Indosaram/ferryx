@@ -10,7 +10,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -46,11 +46,39 @@ pub struct Stub {
     pub alive: bool,
     /// Stubs still running when this one connected, so that no overlap goes unseen.
     pub beside: Vec<u64>,
+    /// The `Stubs::round` it connected in.
+    pub round: u32,
+    /// Parent, start time and command line as the OS reported them just after it connected.
+    pub detail: Arc<Mutex<String>>,
+}
+
+fn describe(pid: u64) -> String {
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("ps");
+        command.args(["-o", "ppid=,lstart=,command=", "-p", &pid.to_string()]);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("powershell.exe");
+        let query = format!(
+            "Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' | ForEach-Object {{ \"parent=$($_.ParentProcessId) started=$($_.CreationDate.ToString('o')) $($_.CommandLine)\" }}"
+        );
+        command.args(["-NoProfile", "-Command", &query]);
+        command
+    };
+    match command.output() {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        Err(error) => format!("unavailable: {error}"),
+    }
 }
 
 /// Every stub process that ever connected. Readers wait on `changed`.
 pub struct Stubs {
     address: String,
+    /// The test's current round, stamped on each stub that connects.
+    pub round: Arc<AtomicU32>,
     /// The connection is `None` for a real shell watched on Windows.
     list: Arc<Mutex<Vec<(Stub, Option<TcpStream>)>>>,
     changed: watch::Receiver<u64>,
@@ -97,6 +125,8 @@ impl Stubs {
         let accepted = Arc::clone(&list);
         #[cfg(windows)]
         let watched = Arc::clone(&bump);
+        let round: Arc<AtomicU32> = Arc::default();
+        let rounds = Arc::clone(&round);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -113,7 +143,11 @@ impl Stubs {
                     cwd: text("cwd"),
                     alive: true,
                     beside: Vec::new(),
+                    round: rounds.load(Ordering::SeqCst),
+                    detail: Arc::default(),
                 };
+                let (detail, pid) = (Arc::clone(&stub.detail), stub.pid);
+                std::thread::spawn(move || *detail.lock().unwrap() = describe(pid));
                 let index = {
                     let mut list = accepted.lock().unwrap();
                     let mut stub = stub;
@@ -138,6 +172,7 @@ impl Stubs {
         });
         Self {
             address,
+            round,
             list,
             changed,
             #[cfg(windows)]
@@ -193,6 +228,8 @@ impl Stubs {
             cwd,
             alive: !handle.is_null(),
             beside: Vec::new(),
+            round: self.round.load(Ordering::SeqCst),
+            detail: Arc::default(),
         };
         let index = {
             let mut list = self.list.lock().unwrap();

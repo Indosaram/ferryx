@@ -265,7 +265,7 @@ impl DaemonSessionService {
                         process.start_time = Some(0);
                     }
                 }
-                let (process, command) = living_agent(&record)?;
+                let (process, command) = living_agent(&record, &Default::default())?;
                 Some((record.session_id, process.pid, command))
             })
         })
@@ -299,7 +299,7 @@ impl DaemonSessionService {
             return Ok(Vec::new());
         };
         let processes = ferryx_foundation::task::spawn_blocking(move || {
-            if let Some((found, _)) = living_agent(&record) {
+            if let Some((found, _)) = living_agent(&record, &Default::default()) {
                 if !record.processes.contains(&found) {
                     record.processes.push(found);
                 }

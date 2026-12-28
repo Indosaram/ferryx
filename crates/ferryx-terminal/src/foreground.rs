@@ -886,6 +886,78 @@ impl ProcessSnapshot {
     }
 }
 
+#[cfg(windows)]
+impl ProcessSnapshot {
+    /// The living `agent` behind `pid`: that process itself, or, when it is a shell, an agent
+    /// still running under it.
+    pub fn living(&self, pid: u32, agent: &str) -> Option<u32> {
+        let rows: Vec<Listed> = self
+            .processes
+            .iter()
+            .map(|process| (process.pid, process.parent, process.created, process.name.as_str()))
+            .collect();
+        living_in(&rows, pid, agent, |pid| {
+            let process = self.processes.iter().find(|process| process.pid == pid)?;
+            process.command().map(str::to_owned)
+        })
+    }
+
+    /// The living agent of a command line that resumes `conversation`.
+    pub fn resuming(&self, agent: &str, conversation: &str) -> Option<u32> {
+        self.processes
+            .iter()
+            .filter(|process| {
+                process
+                    .command()
+                    .is_some_and(|command| names_conversation(command, agent, conversation))
+            })
+            .find_map(|process| self.living(process.pid, agent))
+    }
+}
+
+/// `(pid, parent, creation time, image name)` of one listed process.
+#[cfg(any(windows, test))]
+type Listed<'a> = (u32, u32, Option<i64>, &'a str);
+
+#[cfg(any(windows, test))]
+fn living_in(
+    rows: &[Listed<'_>],
+    pid: u32,
+    agent: &str,
+    command: impl Fn(u32) -> Option<String>,
+) -> Option<u32> {
+    let root = rows.iter().find(|row| row.0 == pid)?;
+    if !is_shell(root.3) {
+        return Some(pid);
+    }
+    let mut tree = vec![(pid, root.2)];
+    let mut next = 0;
+    while let Some(&(parent, born)) = tree.get(next) {
+        next += 1;
+        for &(child, of, created, name) in rows {
+            // A reused parent pid is not this parent: a child is never older.
+            let older = born.zip(created).is_some_and(|(born, own)| own < born);
+            if of != parent || older || tree.iter().any(|(seen, _)| *seen == child) {
+                continue;
+            }
+            tree.push((child, created));
+            let identity = agent_identity(name)
+                .or_else(|| command(child).as_deref().and_then(agent_identity));
+            if !is_shell(name) && identity.is_some_and(|found| same_agent_family(found, agent)) {
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn names_conversation(command: &str, agent: &str, conversation: &str) -> bool {
+    !conversation.is_empty()
+        && command.contains(conversation)
+        && command.to_ascii_lowercase().contains(agent)
+}
+
 /// The command line of one process, where it can be read.
 pub fn process_command(pid: u32) -> Option<String> {
     #[cfg(unix)]
@@ -1983,6 +2055,36 @@ mod platform {
         _: &ProcessSnapshot,
     ) -> std::io::Result<Option<Observation>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::{living_in, names_conversation};
+
+    #[test]
+    fn a_wrapper_shell_blocks_only_while_an_agent_lives_under_it() {
+        let shell = (10, 1, Some(100), "powershell.exe");
+        let agent = (11, 10, Some(101), "claude.exe");
+        let helper = (12, 10, Some(102), "conhost.exe");
+        let none = |_: u32| None;
+        assert_eq!(living_in(&[shell, agent, helper], 10, "claude", none), Some(11));
+        assert_eq!(living_in(&[shell, helper], 10, "claude", none), None);
+        assert_eq!(living_in(&[agent], 11, "claude", none), Some(11));
+        assert_eq!(living_in(&[shell], 11, "claude", none), None);
+        // Older than the shell: the parent pid was reused.
+        let stranger = (13, 10, Some(99), "claude.exe");
+        assert_eq!(living_in(&[shell, stranger], 10, "claude", none), None);
+    }
+
+    #[test]
+    fn a_resume_command_line_names_its_conversation_through_any_wrapper() {
+        let shell = r"powershell.exe -NoExit -Command & 'C:\bin\Claude.cmd' '--resume' 'c0ffee-1'";
+        assert!(names_conversation(shell, "claude", "c0ffee-1"));
+        assert!(!names_conversation(shell, "claude", "c0ffee-2"));
+        assert!(!names_conversation(shell, "codex", "c0ffee-1"));
+        assert!(!names_conversation("notepad c0ffee-1.txt", "claude", "c0ffee-1"));
+        assert!(!names_conversation(shell, "claude", ""));
     }
 }
 
