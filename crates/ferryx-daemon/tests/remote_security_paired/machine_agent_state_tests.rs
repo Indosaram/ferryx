@@ -2921,6 +2921,88 @@ async fn ssh_layout_close_of_a_pending_pane_does_not_wait_for_a_silent_target() 
     outcome.unwrap();
 }
 
+/// A pane closed on its target while this desktop was away: the status says the target ended it,
+/// so no client resumes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_reports_a_pane_its_target_closed_as_ended() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let created = MachineClient::new()
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: Operation::CreateSession {
+                        request: m::CreateSessionRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id: remote_id,
+                            worktree: None,
+                            worktree_path: None,
+                            cols: 80,
+                            rows: 24,
+                            inherit_from_session_id: None,
+                            cwd_relative: None,
+                            startup: m::Startup::Shell,
+                            shell: None,
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+        let OperationResult::CreateSession(session) = created.result else {
+            anyhow::bail!("expected a session, got {:?}", created.result);
+        };
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let proxy = desktop
+            .terminal_service()
+            .paired()
+            .install(
+                Proxy::new(
+                    Descriptor {
+                        host_id: host.host_id.clone(),
+                        generation: host.generation,
+                        target: session.target.clone(),
+                        after_sequence: None,
+                    },
+                    desktop.terminal_service().output_hub().clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let sessions = desktop.session_service();
+        sessions.record_ssh_paired_pane_for_test(&proxy, &ssh_id);
+        fixture
+            .host
+            .session_service()
+            .handle_close(&session.target.session_id)
+            .await
+            .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+
+        let status = sessions
+            .restored_ssh_pane_status_for_test(&proxy, "SESSION_NOT_FOUND")
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no status for the closed pane"))?;
+        assert!(status.ended_on_target.is_some(), "{status:?}");
+        assert!(status.replacement.is_none());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// An id that names nothing on the target never reaches it, a project the target removed is
 /// registered again, and a project that cannot be looked up gets no second copy here.
 #[cfg(unix)]

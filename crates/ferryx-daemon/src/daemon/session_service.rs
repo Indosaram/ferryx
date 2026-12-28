@@ -5625,6 +5625,7 @@ impl DaemonSessionService {
             generation: 0,
             failure: None,
             replacement: None,
+            ended_on_target: None,
         };
         match crate::ssh::daemon_route::locate_lost_session(
             &service,
@@ -5648,7 +5649,9 @@ impl DaemonSessionService {
             LostSession::Pending => Some(waiting),
             LostSession::Gone {
                 target_restores: true,
+                ended,
             } => Some(PairedSessionStatus {
+                ended_on_target: ended,
                 state: RemoteConnectionState::Expired,
                 // Not an `expired` failure: that would make the client resume the pane.
                 failure: Some(RemoteFailure {
@@ -5659,6 +5662,7 @@ impl DaemonSessionService {
             }),
             LostSession::Gone {
                 target_restores: false,
+                ..
             } => None,
         }
     }

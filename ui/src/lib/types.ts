@@ -349,6 +349,8 @@ export type RemoteSessionStatusResponse = {
 };
 /** Connection of a paired proxy; generation 0 means it holds no controller right now. */
 export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure"> & {
+  /** Set when the target owns the pane and runs nothing for it: it ended there, so nothing resumes it. */
+  endedOnTarget?: "ended" | "unrecorded";
   /** Set when the target restored the pane under a new session: the pane moves there. */
   replacement?: {
     sessionId: string;

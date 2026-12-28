@@ -389,6 +389,25 @@ fn only_a_complete_listing_proves_that_a_session_stopped() {
     assert_eq!(error.code, "MACHINE_SERVICE_UNAVAILABLE");
 }
 
+#[test]
+fn only_a_restoring_target_settles_a_session_it_no_longer_has() {
+    use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
+    let new = vec![ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY.to_owned()];
+    for (capabilities, exit, restores, ended) in [
+        (&new[..], true, true, Some(TargetPaneEnd::Ended)),
+        (&new[..], false, true, Some(TargetPaneEnd::Unrecorded)),
+        (&[], true, false, None),
+    ] {
+        assert_eq!(
+            gone_session(capabilities, exit),
+            LostSession::Gone {
+                target_restores: restores,
+                ended
+            }
+        );
+    }
+}
+
 fn replaced_id(found: Option<LostSession>) -> Option<String> {
     match found {
         Some(LostSession::Replaced(session)) => Some(session.target.session_id),
@@ -432,13 +451,15 @@ fn a_replacement_that_is_not_running_is_waited_for_or_reported_gone() {
     assert_eq!(
         classify("failed", true),
         Some(LostSession::Gone {
-            target_restores: true
+            target_restores: true,
+            ended: None
         })
     );
     assert_eq!(
         classify("interrupted", false),
         Some(LostSession::Gone {
-            target_restores: false
+            target_restores: false,
+            ended: None
         })
     );
 }
