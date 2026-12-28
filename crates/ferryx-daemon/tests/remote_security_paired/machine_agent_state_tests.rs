@@ -1884,8 +1884,8 @@ async fn send_close(server: &Arc<DaemonServer>, session_id: &str) -> anyhow::Res
     let (read_half, mut write_half) = tokio::io::split(client);
     write_half.write_all(format!("{frame}\n").as_bytes()).await?;
     let mut line = String::new();
-    let read = tokio::io::BufReader::new(read_half).read_line(&mut line);
-    tokio::time::timeout(Duration::from_secs(30), read).await??;
+    let mut reader = tokio::io::BufReader::new(read_half);
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line)).await??;
     serving.abort();
     let response: DaemonResponse = serde_json::from_str(line.trim())?;
     anyhow::ensure!(
@@ -1967,12 +1967,19 @@ async fn a_restore_that_finishes_during_a_close_leaves_no_process() {
         // The restore registers its PTY after the close has found no session.
         let terminals = Arc::clone(fixture.host.terminal_service());
         let late = waiting.clone();
+        let directory = root.path().to_path_buf();
         let output = Arc::new(parking_lot::Mutex::new(None));
         let kept = Arc::clone(&output);
-        *owner.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase| {
+        *owner.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase: &str| {
             if phase == "paneClosedAbsent" {
                 let shell = crate::terminal::shell::resolve_shell_command(None);
-                *kept.lock() = Some(terminals.spawn_with_id(late.clone(), shell, 80, 24));
+                let context = crate::terminal::pty::ResolvedSpawnContext {
+                    root: directory.clone(),
+                    cwd: directory.clone(),
+                    managed_workspace_id: None,
+                };
+                *kept.lock() =
+                    Some(terminals.spawn_resolved_with_id(late.clone(), shell, 80, 24, context));
             }
         }));
         let sent = send_close(&fixture.host, &waiting).await;
