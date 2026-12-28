@@ -50,15 +50,36 @@ fn daemon_child() {
                 .await
                 .unwrap();
             });
+            // A second single-use grant, which the second machine redeems as a real pairing
+            // does, and the machine id the gateway will prove it with.
+            let pairing = state
+                .auth_manager
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+                .unwrap();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let handover = std::env::var_os(harness::HANDOVER_ENV).map(std::path::PathBuf::from);
             let serving = tokio::spawn(
                 Arc::clone(&server).run_server_with_handover_and_readiness(handover, Some(ready_tx)),
             );
             ready_rx.await.expect("daemon became ready");
+            let capabilities: serde_json::Value = reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{port}/api/v1/capabilities"))
+                .bearer_auth(&token)
+                .timeout(harness::WAIT)
+                .send()
+                .await
+                .expect("own capabilities")
+                .json()
+                .await
+                .expect("capabilities JSON");
+            let machine_id = capabilities["machineId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no machine id: {capabilities}"));
             let line = serde_json::json!({
                 "port": port,
                 "token": token,
+                "pairing": pairing,
+                "machineId": machine_id,
                 "socket": ferryx_foundation::runtime_paths::get_socket_path(),
             });
             println!("\n{}{line}", harness::READY_PREFIX);

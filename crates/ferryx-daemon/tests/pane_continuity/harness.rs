@@ -26,7 +26,16 @@ pub const WAIT: Duration = Duration::from_secs(45);
 /// How fast a change must reach the other machine (IS-2).
 pub const PROPAGATION: Duration = Duration::from_secs(2);
 pub const WORKSPACE: &str = "continuity";
-const MACHINE: &str = "owner-machine";
+/// Lines of a daemon's log printed when a scenario fails.
+const LOG_TAIL: usize = 80;
+
+/// Every wait of the harness: bounded, and named both as the step reached and on timeout.
+pub async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    eprintln!("step: {what}");
+    tokio::time::timeout(WAIT, future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after {WAIT:?} waiting for {what}"))
+}
 
 #[derive(Debug, Clone)]
 pub struct Stub {
@@ -111,6 +120,7 @@ impl Stubs {
     }
 
     pub async fn until(&self, what: &str, done: impl Fn(&[Stub]) -> bool) {
+        eprintln!("step: {what}");
         let mut changed = self.changed.clone();
         tokio::time::timeout(WAIT, async {
             while !done(&self.all()) {
@@ -164,7 +174,26 @@ pub struct Machine {
     process: Option<Process>,
 }
 
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // Reap first, so the log is complete.
+        self.process = None;
+        if !std::thread::panicking() {
+            return;
+        }
+        let log = std::fs::read(self.log()).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(LOG_TAIL)..];
+        eprintln!("--- {} ---\n{}", self.log().display(), tail.join("\n"));
+    }
+}
+
 impl Machine {
+    fn log(&self) -> PathBuf {
+        self.root.join("daemon.log")
+    }
+
     fn new(root: PathBuf, stubs_address: &str) -> Self {
         for dir in ["data", "runtime", "sessions", "home", "tmp", "bin", "project"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -212,7 +241,13 @@ impl Machine {
             .env("FERRYX_QA_HOST_BOOT_TIME_MS", self.boot_ms.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.log())
+                    .unwrap(),
+            );
         for key in [
             "DYLD_FALLBACK_LIBRARY_PATH",
             "DYLD_LIBRARY_PATH",
@@ -262,11 +297,13 @@ impl Machine {
 
     pub async fn start(&mut self) {
         assert!(self.process.is_none(), "daemon already running");
+        eprintln!("step: start daemon {}", self.root.display());
         self.process = Some(Self::launch(self.command()).await);
     }
 
     /// SIGKILL on Unix, TerminateProcess on Windows.
     pub fn kill(&mut self) {
+        eprintln!("step: kill daemon {}", self.root.display());
         drop(self.process.take().expect("a running daemon"));
     }
 
@@ -284,7 +321,16 @@ impl Machine {
         let mut process = self.process.take().expect("a running daemon");
         // SAFETY: signals the child this harness spawned and has not reaped.
         unsafe { libc::kill(process.child.id() as i32, libc::SIGTERM) };
-        process.child.wait().unwrap();
+        let (sender, exited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut process = process;
+            let status = process.child.wait();
+            let _ = sender.send(status);
+        });
+        exited
+            .recv_timeout(WAIT)
+            .expect("timed out waiting for the daemon to exit on SIGTERM")
+            .unwrap();
     }
 
     /// Starts a successor that takes the running daemon's sessions over.
@@ -322,8 +368,8 @@ impl Machine {
 
     pub async fn request(&self, request: Value) -> DaemonResponse {
         let request: DaemonRequest = serde_json::from_value(request).expect("daemon request");
-        self.client()
-            .send_request(request)
+        let what = format!("an answer to {request:?}");
+        bounded(&what, self.client().send_request(request))
             .await
             .expect("daemon answer")
     }
@@ -358,7 +404,6 @@ fn write_stubs(bin: &Path, exe: &Path, address: &str) {
 #[derive(Default)]
 pub struct Route {
     port: Mutex<u16>,
-    token: Mutex<String>,
     pub cut: AtomicBool,
 }
 
@@ -372,13 +417,6 @@ fn relay_router(route: Arc<Route>) -> axum::Router {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let (parts, body) = request.into_parts();
-            if parts.uri.path() == "/api/v1/pair/exchange" {
-                let token = route.token.lock().unwrap().clone();
-                return axum::Json(json!({"token": token, "machineId": MACHINE, "device": {
-                    "id": "viewer", "name": "viewer", "permission": "control",
-                    "accessScope": "machine", "createdAt": 1, "lastSeenAt": 1}}))
-                .into_response();
-            }
             let port = *route.port.lock().unwrap();
             let url = format!(
                 "http://127.0.0.1:{port}{}",
@@ -440,10 +478,11 @@ impl Pair {
         owner.start().await;
         viewer.start().await;
         let route = Arc::new(Route::default());
-        *route.token.lock().unwrap() = owner.ready()["token"].as_str().unwrap().to_string();
         *route.port.lock().unwrap() = owner.ready()["port"].as_u64().unwrap() as u16;
+        let machine_id = owner.ready()["machineId"].as_str().unwrap().to_string();
+        let pairing = owner.ready()["pairing"].as_str().unwrap().to_string();
         let relay =
-            MockE2eRelay::spawn_enrolled(MACHINE, "1", relay_router(Arc::clone(&route))).await;
+            MockE2eRelay::spawn_enrolled(&machine_id, "1", relay_router(Arc::clone(&route))).await;
         let response = owner
             .request(json!({"type": "registerWorkspace", "workspaceId": WORKSPACE,
                 "repoRoot": owner.project()}))
@@ -452,19 +491,17 @@ impl Pair {
             matches!(response, DaemonResponse::RegisterWorkspaceOk),
             "{response:?}"
         );
-        let host = viewer
-            .client()
-            .paired_host_redeem_grant(RedeemGrantRequest {
-                relay_origin: relay.origin.clone(),
-                machine_id: MACHINE.into(),
-                display_label: "owner".into(),
-                pairing_token: Secret("grant".into()),
-                machine_attach_public_key: relay.attach_public_key.clone(),
-                enrollment_epoch: "1".into(),
-                account_session_token: Secret("session".into()),
-            })
-            .await
-            .expect("pairing");
+        let client = viewer.client();
+        let redeem = client.paired_host_redeem_grant(RedeemGrantRequest {
+            relay_origin: relay.origin.clone(),
+            machine_id,
+            display_label: "owner".into(),
+            pairing_token: Secret(pairing),
+            machine_attach_public_key: relay.attach_public_key.clone(),
+            enrollment_epoch: "1".into(),
+            account_session_token: Secret("session".into()),
+        });
+        let host = bounded("the pairing", redeem).await.expect("pairing");
         Self {
             owner,
             viewer,
@@ -514,9 +551,8 @@ impl Pair {
             "hostId": self.host_id, "generation": self.generation, "operation": operation,
         }))
         .expect("operation request JSON");
-        self.viewer
-            .client()
-            .paired_host_operation(request)
+        let what = format!("paired operation {:?}", request.operation);
+        bounded(&what, self.viewer.client().paired_host_operation(request))
             .await
             .map(|response| serde_json::to_value(response).unwrap())
             .map_err(|error| format!("{error:?}"))
