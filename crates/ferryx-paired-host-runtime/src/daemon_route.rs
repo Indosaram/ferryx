@@ -545,6 +545,33 @@ async fn close_once(
         .await;
     match result {
         Ok(_) => Ok(()),
+        // A target refuses a bare close of a session it opened itself with the same answer as a
+        // missing one, so only its session list proves that nothing runs under this id.
+        Err(error) if error.code == "SESSION_NOT_FOUND" => {
+            let listed = MachineClient::new()
+                .execute(
+                    service,
+                    OperationRequest {
+                        host_id: host_id.to_string(),
+                        generation,
+                        operation: Operation::Sessions { workspace_id: None },
+                    },
+                )
+                .await?;
+            let OperationResult::Sessions(sessions) = listed.result else {
+                return Err(crate::client::ClientError::local(
+                    "PAIRED_HOST_INVALID_RESPONSE",
+                ));
+            };
+            if sessions
+                .sessions
+                .iter()
+                .any(|row| row.running && row.target.session_id == target.session_id)
+            {
+                return Err(crate::client::ClientError::local("SESSION_STILL_RUNNING"));
+            }
+            Ok(())
+        }
         Err(error) if close_answer_means_gone(&error.code) => Ok(()),
         Err(error) => Err(error),
     }

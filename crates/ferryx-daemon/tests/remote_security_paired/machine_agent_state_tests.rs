@@ -1540,14 +1540,18 @@ async fn a_corrupt_intent_file_is_set_aside_and_an_unreadable_one_refuses_the_cl
 
 /// A desktop daemon holding one SSH pane on a session that its target has since replaced with
 /// `restored`.
+#[cfg(unix)]
 struct RestoredPane {
     desktop: DaemonServer,
     old: String,
     restored: m::Session,
+    workspace_id: String,
 }
 
+#[cfg(unix)]
 const RESTORED_PROJECT: &str = "ssh:restored-project";
 
+#[cfg(unix)]
 async fn restored_pane(
     fixture: &Fixture,
     root: &Path,
@@ -1556,39 +1560,59 @@ async fn restored_pane(
 ) -> anyhow::Result<RestoredPane> {
     let host = fixture.pair().await?;
     let workspace_id = register_workspace(&fixture.host_state, workspace).await?;
-    let client = MachineClient::new();
-    let create = || async {
-        let created = client
-            .execute(
-                &fixture.paired_service,
-                OperationRequest {
-                    host_id: host.host_id.clone(),
-                    generation: host.generation,
-                    operation: Operation::CreateSession {
-                        request: m::CreateSessionRequest {
-                            request_id: uuid::Uuid::new_v4().to_string(),
-                            workspace_id: workspace_id.clone(),
-                            worktree: None,
-                            worktree_path: None,
-                            cols: 80,
-                            rows: 24,
-                            inherit_from_session_id: None,
-                            cwd_relative: None,
-                            startup: m::Startup::Shell,
-                            shell: None,
-                        },
-                    },
-                },
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
-        match created.result {
-            OperationResult::CreateSession(session) => Ok(session),
-            other => anyhow::bail!("expected a session, got {other:?}"),
-        }
+    // The target lost the process of a recorded pane and restores it as its own startup does.
+    let target = fixture.host.session_service();
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    target.set_test_shell_command(command);
+    let record = processless_record(
+        "lost-pane",
+        &workspace_id,
+        workspace,
+        crate::daemon::pane_continuity::store::PaneState::Running,
+        crate::daemon::protocol::PaneContinuityState::None,
+    );
+    target
+        .pane_continuity
+        .update_records(move |file| {
+            file.records.insert(record.session_id.clone(), record);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .await??;
+    target
+        .put_layout_for(&workspace_id, None, 0, one_leaf("lost-pane"))
+        .await
+        .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+    target.plan_pane_recovery(false, None).await;
+    target.settle_pending_restores().await;
+    Arc::clone(target).run_pane_restores().await;
+    let listed = MachineClient::new()
+        .execute(
+            &fixture.paired_service,
+            OperationRequest {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                operation: Operation::Sessions { workspace_id: None },
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("sessions: {error:?}"))?;
+    let OperationResult::Sessions(sessions) = listed.result else {
+        anyhow::bail!("expected sessions, got {:?}", listed.result);
     };
-    let lost = create().await?;
-    let restored = create().await?;
+    let restored = sessions
+        .sessions
+        .into_iter()
+        .find(|row| {
+            row.running
+                && row
+                    .continuity
+                    .as_ref()
+                    .is_some_and(|c| c.recovered_from.as_deref() == Some("lost-pane"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("the target did not restore the pane"))?;
+    let mut lost = restored.target.clone();
+    lost.session_id = "lost-pane".into();
 
     let desktop_root = root.join("desktop-daemon");
     let mut desktop = DaemonServer::new_with_paths(
@@ -1603,7 +1627,7 @@ async fn restored_pane(
         Descriptor {
             host_id: host.host_id.clone(),
             generation: host.generation,
-            target: lost.target.clone(),
+            target: lost,
             after_sequence: None,
         },
         terminal.output_hub().clone(),
@@ -1615,9 +1639,11 @@ async fn restored_pane(
         desktop,
         old,
         restored,
+        workspace_id,
     })
 }
 
+#[cfg(unix)]
 async fn rebind(pane: &RestoredPane) -> anyhow::Result<String> {
     pane.desktop
         .session_service()
@@ -1634,6 +1660,7 @@ fn ssh_target_project(root: &Path) -> std::path::PathBuf {
     workspace
 }
 
+#[cfg(unix)]
 fn stored_descriptor_ids(store: &Path) -> Vec<String> {
     let stored: std::collections::BTreeMap<String, Descriptor> =
         serde_json::from_slice(&std::fs::read(store).unwrap()).unwrap();
@@ -1642,6 +1669,7 @@ fn stored_descriptor_ids(store: &Path) -> Vec<String> {
 
 /// The target restored a pane under a new session: the desktop's pane moves to it, the stored
 /// descriptor names the new target, and a repeated move answers with the same pane.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn daemon_route_moves_an_ssh_pane_to_the_session_its_target_restored() {
     let root = tempfile::tempdir().unwrap();
@@ -1677,6 +1705,7 @@ async fn daemon_route_moves_an_ssh_pane_to_the_session_its_target_restored() {
 }
 
 /// The new descriptor cannot be written: the pane stays as it was, and the next attempt moves it.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn daemon_route_keeps_the_ssh_pane_when_its_new_descriptor_cannot_be_saved() {
     let root = tempfile::tempdir().unwrap();
@@ -1708,6 +1737,7 @@ async fn daemon_route_keeps_the_ssh_pane_when_its_new_descriptor_cannot_be_saved
 }
 
 /// A client that missed the move closes the pane by its old id.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn daemon_route_closes_the_restored_session_through_the_old_pane_id() {
     let root = tempfile::tempdir().unwrap();
@@ -1737,6 +1767,123 @@ async fn daemon_route_closes_the_restored_session_through_the_old_pane_id() {
             .paired()
             .descriptor(&current)
             .is_none());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// A bare close ends a session the target restored and leaves the target's layout alone. A live
+/// session the target refuses to close that way keeps the desktop's records.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_bare_close_ends_only_what_the_target_allows() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let current = rebind(&pane).await?;
+        let sessions = pane.desktop.session_service();
+        let target = fixture.host.session_service();
+        let restored = pane.restored.target.session_id.clone();
+
+        // Without its recovery origin the session is one the target's desktop opened.
+        let id = restored.clone();
+        target
+            .pane_continuity
+            .update_records(move |file| {
+                if let Some(record) = file.records.get_mut(&id) {
+                    record.recovered_from = None;
+                }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await??;
+        let refused = sessions.close_for_test(&current).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("SESSION_STILL_RUNNING")),
+            "{refused:?}"
+        );
+        assert!(fixture.host.terminal_service().list_sessions().contains(&restored));
+        assert!(pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&current)
+            .is_some());
+        assert!(!sessions.durable_ssh_panes_for_test().is_empty());
+
+        let id = restored.clone();
+        target
+            .pane_continuity
+            .update_records(move |file| {
+                if let Some(record) = file.records.get_mut(&id) {
+                    record.recovered_from = Some("lost-pane".into());
+                }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await??;
+        sessions
+            .close_for_test(&current)
+            .await
+            .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+        assert!(!fixture.host.terminal_service().list_sessions().contains(&restored));
+        assert_eq!(
+            leaf_session(&target.layout_for(&pane.workspace_id, None)),
+            restored
+        );
+        assert!(sessions.durable_ssh_panes_for_test().is_empty());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// The status request of a pane whose target session was refused as gone: it follows the
+/// restored session, and keeps waiting while the target cannot be asked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_status_request_follows_the_target_or_waits_for_it() {
+    use crate::terminal::remote::RemoteConnectionState;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let mut fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let sessions = pane.desktop.session_service();
+
+        let moved = sessions
+            .restored_ssh_pane_status_for_test(&pane.old, "SESSION_NOT_FOUND")
+            .await
+            .expect("status of a restored pane");
+        let replacement = moved.replacement.expect("replacement");
+        let descriptor = pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&replacement.session_id)
+            .expect("descriptor of the replacement");
+        assert_eq!(descriptor.target, pane.restored.target);
+
+        let host_id = descriptor.host_id.clone();
+        fixture.tasks.shutdown().await;
+        crate::paired_host::secure_http::evict_sessions(&host_id, None);
+        crate::paired_host::relay_mux::evict_host(&host_id);
+        let waiting = sessions
+            .restored_ssh_pane_status_for_test(&replacement.session_id, "SESSION_NOT_FOUND")
+            .await
+            .expect("status with an unreachable target");
+        assert_eq!(waiting.state, RemoteConnectionState::Reconnecting);
+        assert!(waiting.failure.is_none());
+        assert!(waiting.replacement.is_none());
         Ok::<_, anyhow::Error>(())
     }
     .await;

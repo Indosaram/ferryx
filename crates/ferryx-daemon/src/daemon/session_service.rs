@@ -4146,6 +4146,15 @@ impl DaemonSessionService {
         })
     }
 
+    /// Whether the pane behind `session_id` is an unended session this daemon restored.
+    fn is_restored_session(&self, session_id: &str) -> bool {
+        let current = self.pane_records.current_id(session_id);
+        self.pane_records.get(&current).is_some_and(|record| {
+            record.recovered_from.is_some()
+                && !matches!(record.state, PaneState::Closed | PaneState::Exited)
+        })
+    }
+
     async fn close_unjournaled(
         &self,
         device: &str,
@@ -4232,7 +4241,22 @@ impl DaemonSessionService {
                 self.remove_panes_of(vec![id.to_owned(), current]).await;
                 return Ok(());
             }
-            // Opened on this desktop or restored: no machine journal record names it.
+            // A restored session has no machine journal record; a bare close still ends it,
+            // and leaves the layouts alone.
+            None if plausible && self.is_restored_session(id) => {
+                let current = self.pane_records.current_id(id);
+                if controllers
+                    .get(&current)
+                    .is_some_and(|c| c.reserved() && c.device != device)
+                    && !remove_panes
+                {
+                    return Err("CONTROL_CONFLICT".into());
+                }
+                return self
+                    .close_unjournaled(device, request, digest, id, check)
+                    .await;
+            }
+            // Opened on this desktop: no machine journal record names it.
             None if remove_panes && plausible => {
                 return self
                     .close_unjournaled(device, request, digest, id, check)
@@ -7700,6 +7724,26 @@ impl DaemonSessionService {
             .iter()
             .any(|listed| listed == id)
             .then(|| self.describe_processless(id, 0))?
+    }
+
+    /// The status request of an SSH pane whose attach was refused with `refusal`.
+    #[cfg(feature = "test-support")]
+    pub async fn restored_ssh_pane_status_for_test(
+        &self,
+        session_id: &str,
+        refusal: &str,
+    ) -> Option<crate::terminal::paired_runtime::PairedSessionStatus> {
+        let outcome = crate::terminal::paired_runtime::PairedRecoveryOutcome {
+            backend_session_id: session_id.to_owned(),
+            daemon_epoch: self.epoch.to_string(),
+            incarnation: String::new(),
+            generation: None,
+            state: "blocked".into(),
+            blocked_reason: Some(refusal.to_owned()),
+            exit_code: None,
+        };
+        self.restored_ssh_pane_status(session_id, Some(&outcome))
+            .await
     }
 
     #[cfg(feature = "test-support")]
