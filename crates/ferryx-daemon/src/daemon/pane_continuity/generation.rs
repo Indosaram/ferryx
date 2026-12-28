@@ -342,7 +342,7 @@ pub fn stamp_generation(
     let PendingGeneration {
         start,
         gap,
-        previous: _,
+        previous,
         remote_sessions,
         ids,
     } = pending;

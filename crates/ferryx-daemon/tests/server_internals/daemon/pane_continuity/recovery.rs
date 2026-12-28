@@ -19,8 +19,9 @@ use ferryx_daemon::daemon::protocol::{
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::{DaemonSessionService, LayoutPutError};
 use ferryx_daemon::remote::machine_protocol::{
-    SharedLayout, SharedPane, SharedPaneDirection, SharedTab, SharedTabContent,
+    Completeness, SharedLayout, SharedPane, SharedPaneDirection, SharedTab, SharedTabContent,
 };
+use ferryx_foundation::scoped_contracts::Epoch;
 use ferryx_worktree::WorktreeIdentity;
 use std::{convert::Infallible, path::Path, sync::Arc};
 
@@ -952,7 +953,7 @@ async fn stopping_before_the_generation_is_opened_writes_no_record() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
 
-    daemon.service.pane_records.mark_stopping().await;
+    daemon._server.shutdown_gracefully("test").await;
     drop(daemon);
 
     assert!(path.is_dir(), "nothing replaced the records");
@@ -994,6 +995,83 @@ async fn a_pane_stays_restoring_while_its_plan_is_not_written() {
                 continuity.state == PaneContinuityState::Restoring
             })
     ));
+    let list = daemon
+        .service
+        .machine_sessions_routed(Epoch(1))
+        .await
+        .unwrap();
+    assert_eq!(list.completeness, Completeness::Partial);
+}
+
+#[tokio::test]
+async fn a_layout_clear_that_fails_after_the_stamp_is_finished_before_puts_are_accepted() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.publish(tabs(&["old"])).await;
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_records_blocking(|file| {
+            file.header.daemon_epoch = 1;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    let start = GenerationStart {
+        epoch: daemon.service.epoch,
+        start: DaemonStart::Handover {
+            predecessor_epoch: 2,
+        },
+        crash_log: None,
+        remote_sessions: host.root.path().join("remote_sessions.json"),
+        previous_owner: None,
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let pending = Arc::new(read_generation(&daemon.service.pane_continuity, start));
+    let path = host.root.path().join(PANE_LAYOUTS_FILE_NAME);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(daemon
+        .service
+        .open_pane_generation_or_defer(pending)
+        .await
+        .is_none());
+
+    let base = daemon.layout().revision;
+    assert!(matches!(
+        daemon
+            .service
+            .put_layout_for("ws", None, base, tabs(&["new"]))
+            .await,
+        Err(LayoutPutError::Unavailable)
+    ));
+
+    std::fs::remove_dir(&path).unwrap();
+    daemon.settle().await;
+    daemon
+        .service
+        .put_layout_for("ws", None, 0, tabs(&["new"]))
+        .await
+        .expect("puts are accepted once the clear is done");
+    drop(daemon);
+
+    let next = host.start_registered();
+    let start = GenerationStart {
+        epoch: next.service.epoch,
+        start: DaemonStart::Cold,
+        crash_log: None,
+        remote_sessions: host.root.path().join("remote_sessions.json"),
+        previous_owner: None,
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let pending = Arc::new(read_generation(&next.service.pane_continuity, start));
+    assert!(next
+        .service
+        .open_pane_generation_or_defer(pending)
+        .await
+        .is_some());
+    assert_eq!(sessions(&next.layout()), ["new"]);
 }
 
 #[tokio::test]
