@@ -20,6 +20,7 @@ use ferryx_daemon::remote::server::create_remote_router;
 use ferryx_daemon::remote::{DeviceAccessScope, DevicePermission};
 use ferryx_foundation::scoped_contracts::Epoch;
 use std::{
+    io::BufRead as _,
     net::SocketAddr,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
@@ -911,35 +912,9 @@ fn a_close_waits_for_a_stubborn_survivor_without_the_spawn_lock() {
     isolated(
         "single_resumer::a_close_waits_for_a_stubborn_survivor_without_the_spawn_lock",
         |daemon| async move {
-            use std::io::BufRead as _;
             let id = uuid();
             daemon.store(&id, &daemon.repo);
-            // Reports SIGTERM and stays, until SIGKILL.
-            let script = daemon.repo.join("claude");
-            std::fs::write(
-                &script,
-                "trap 'echo term' TERM\nexec 3<&0\ncat <&3 >/dev/null &\necho ready\n\
-                 while kill -0 $! 2>/dev/null; do wait $!; done\n",
-            )
-            .unwrap();
-            let program = script.to_string_lossy().into_owned();
-            let (record, mut agent) = survivor(&daemon, &id, &["/bin/sh", &program]);
-            let input = agent.stdin.take();
-            let mut lines = std::io::BufReader::new(agent.stdout.take().unwrap()).lines();
-            let said = |mut lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
-                        expected: &'static str| async move {
-                tokio::time::timeout(
-                    BOUND,
-                    tokio::task::spawn_blocking(move || {
-                        assert_eq!(lines.next().unwrap().unwrap(), expected);
-                        lines
-                    }),
-                )
-                .await
-                .expect("the survivor answered")
-                .unwrap()
-            };
-            lines = said(lines, "ready").await;
+            let (record, mut agent, input, lines) = stubborn_survivor(&daemon, &id, "claude").await;
             daemon.seed(vec![record]).await;
 
             let close = tokio::spawn(close_from_phone(&daemon, daemon.service.epoch));
@@ -963,6 +938,152 @@ fn a_close_waits_for_a_stubborn_survivor_without_the_spawn_lock() {
                 .unwrap();
             drop(input);
             daemon.close_all().await;
+        },
+    );
+}
+
+type Lines = std::io::Lines<std::io::BufReader<std::process::ChildStdout>>;
+
+/// The next line the process printed, which must be `expected`.
+async fn said(mut lines: Lines, expected: &'static str) -> Lines {
+    tokio::time::timeout(
+        BOUND,
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(lines.next().unwrap().unwrap(), expected);
+            lines
+        }),
+    )
+    .await
+    .expect("the survivor answered")
+    .unwrap()
+}
+
+/// A recorded survivor running `name` that reports SIGTERM and stays, until SIGKILL.
+async fn stubborn_survivor(
+    daemon: &Daemon,
+    id: &str,
+    name: &str,
+) -> (
+    PaneRecord,
+    std::process::Child,
+    Option<std::process::ChildStdin>,
+    Lines,
+) {
+    let script = daemon.repo.join(name);
+    std::fs::write(
+        &script,
+        "trap 'echo term' TERM\nexec 3<&0\ncat <&3 >/dev/null &\necho ready\n\
+         while kill -0 $! 2>/dev/null; do wait $!; done\n",
+    )
+    .unwrap();
+    let program = script.to_string_lossy().into_owned();
+    let (record, mut child) = survivor(daemon, id, &["/bin/sh", &program]);
+    let input = child.stdin.take();
+    let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let lines = said(lines, "ready").await;
+    (record, child, input, lines)
+}
+
+#[test]
+fn a_close_removes_the_pane_a_retry_opened_while_it_waited() {
+    isolated(
+        "single_resumer::a_close_removes_the_pane_a_retry_opened_while_it_waited",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            // A leftover shell: a close ends it, and it does not block a Retry.
+            let (record, mut shell, input, lines) =
+                stubborn_survivor(&daemon, &id, "leftover.sh").await;
+            daemon.seed(vec![record]).await;
+            let tab = SharedTab {
+                id: "tab".into(),
+                title: "tab".into(),
+                pinned: false,
+                pane_tree: Some(SharedPane::Leaf {
+                    leaf_id: "leaf".into(),
+                    session_id: Some("survivor".into()),
+                    cwd: None,
+                }),
+                content: None,
+            };
+            daemon
+                .service
+                .put_layout_for("ws", None, 0, vec![tab])
+                .await
+                .unwrap();
+
+            let close = tokio::spawn(close_from_phone(&daemon, daemon.service.epoch));
+            let _lines = said(lines, "term").await;
+            tokio::time::timeout(BOUND, daemon.service.retry_pane_restore("survivor"))
+                .await
+                .expect("the retry finished")
+                .unwrap();
+            assert_ne!(daemon.current("survivor").session_id, "survivor");
+
+            let reaped = tokio::task::spawn_blocking(move || shell.wait().unwrap());
+            tokio::time::timeout(BOUND, close)
+                .await
+                .expect("the close finished")
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(BOUND, reaped)
+                .await
+                .expect("the shell ended")
+                .unwrap();
+            drop(input);
+
+            assert!(daemon.service.layout_for("ws", None).tabs.is_empty());
+            assert!(daemon.service.terminal_service.list_sessions().is_empty());
+            assert_eq!(daemon.current("survivor").state, PaneState::Closed);
+        },
+    );
+}
+
+#[test]
+fn a_close_that_races_a_running_restore_leaves_nothing_behind() {
+    isolated(
+        "single_resumer::a_close_that_races_a_running_restore_leaves_nothing_behind",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let mut record = daemon.agent("parked", &id);
+            record.state = PaneState::NotRunning;
+            record.continuity.state = PaneContinuityState::Failed;
+            daemon.seed(vec![record]).await;
+            let (spawned, mut spawns) = tokio::sync::mpsc::unbounded_channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            *daemon.service.workspace_service.transaction_probe.write() =
+                Some(Arc::new(move |stage| {
+                    if stage == "sessionSpawned" {
+                        spawned.send(()).expect("the test waits");
+                        // A closed channel releases too, so a failed test cannot hang.
+                        let _ = released.lock().unwrap().recv_timeout(BOUND);
+                    }
+                }));
+            let service = daemon.service.clone();
+            let retry = tokio::spawn(async move { service.retry_pane_restore("parked").await });
+            tokio::time::timeout(BOUND, spawns.recv())
+                .await
+                .expect("the restore spawned")
+                .unwrap();
+            let replacement = daemon.current("parked").session_id;
+
+            tokio::time::timeout(BOUND, daemon.service.handle_close("parked"))
+                .await
+                .expect("the close does not wait for the restore")
+                .unwrap();
+            release.send(()).unwrap();
+            tokio::time::timeout(BOUND, retry)
+                .await
+                .expect("the restore finished")
+                .unwrap()
+                .expect_err("a closed pane is not restored");
+
+            assert!(daemon.service.terminal_service.list_sessions().is_empty());
+            let records = daemon.service.pane_continuity.records().records;
+            assert_eq!(records[replacement.as_str()].state, PaneState::Closed);
+            assert_eq!(records["parked"].state, PaneState::Closed);
         },
     );
 }
