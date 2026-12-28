@@ -134,6 +134,115 @@ pub fn set_user_opt_out(on: bool) -> Result<()> {
     set_user_opt_out_at(&path, on)
 }
 
+/// When the daemon next starts on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BootStartState {
+    AfterReboot,
+    AfterLogin,
+    Never,
+}
+
+/// The answer shown by `ferryx-cli service status` and Settings.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootStart {
+    pub state: BootStartState,
+    pub summary: String,
+    /// Which check failed.
+    pub reason: Option<String>,
+    /// The command that fixes it, for the user to run.
+    pub fix: Option<String>,
+}
+
+impl BootStart {
+    fn new(state: BootStartState, summary: &str) -> Self {
+        Self {
+            state,
+            summary: summary.to_string(),
+            reason: None,
+            fix: None,
+        }
+    }
+
+    pub fn after_reboot() -> Self {
+        Self::new(BootStartState::AfterReboot, "starts after a reboot")
+    }
+
+    pub fn after_login() -> Self {
+        Self::new(BootStartState::AfterLogin, "restores after login")
+    }
+
+    pub fn never(reason: impl Into<String>, fix: Option<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            fix,
+            ..Self::new(BootStartState::Never, "will not start by itself")
+        }
+    }
+
+    /// macOS and Windows start the daemon when its user logs in.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    fn at_login(registered: bool) -> Self {
+        if registered {
+            Self::after_login()
+        } else {
+            Self::never(
+                "no daemon job is registered to start at login",
+                Some("ferryx-cli service install".to_string()),
+            )
+        }
+    }
+}
+
+/// Why [`supported`] is false here.
+pub fn unsupported_reason() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(reason) = crate::daemon::supervisor_linux::availability().clone() {
+            return reason;
+        }
+    }
+    "no daemon supervisor is supported in this runtime".to_string()
+}
+
+/// Whether the daemon starts by itself after this machine restarts. Read-only.
+pub fn boot_start() -> BootStart {
+    if !supported() {
+        return BootStart::never(unsupported_reason(), None);
+    }
+    if user_opted_out() {
+        return BootStart::never("automatic start is turned off", None);
+    }
+    backend::boot_start(&process_env)
+}
+
+/// Linux: whether the user manager outlives logins. `None` on other targets or when unknown.
+#[cfg(target_os = "linux")]
+pub fn linger_status() -> Option<bool> {
+    use crate::daemon::supervisor_linux::{linger_enabled, login_user, UserLoginctl};
+    linger_enabled(&UserLoginctl, &login_user()?).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn linger_status() -> Option<bool> {
+    None
+}
+
+/// Service install on Linux: turns linger on when the user is permitted to. A refusal does not
+/// fail the install; [`boot_start`] reports the command to run.
+pub fn enable_linger() {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::daemon::supervisor_linux::{enable_linger_with, login_user, UserLoginctl};
+        if let Some(user) = login_user() {
+            if let Err(error) = enable_linger_with(&UserLoginctl, &user) {
+                tracing::warn!(%error, "Could not enable linger");
+            }
+        }
+    }
+}
+
 /// Whether the supervisor unit/task is currently installed for this user.
 pub fn installed() -> bool {
     supported() && backend::installed(&process_env)
@@ -776,6 +885,18 @@ pub mod backend {
             || legacy_plist_path(env).is_some_and(|path| path.exists())
     }
 
+    pub fn boot_start(env: Env<'_>) -> super::BootStart {
+        let mut plists: Vec<PathBuf> = agents_dir(env)
+            .and_then(|dir| generation::generation_plists(&dir, &label_base(env)))
+            .map(|plists| plists.into_iter().map(|(_, path)| path).collect())
+            .unwrap_or_default();
+        plists.extend(legacy_plist_path(env));
+        let registered = plists
+            .iter()
+            .any(|path| generation::has_login_autostart(path));
+        super::BootStart::at_login(registered)
+    }
+
     /// Sets `RunAtLoad` false on every generation plist and the legacy plist by file rewrite only.
     /// No `launchctl` call: that could stop the running daemon.
     pub fn remove_autostart(env: Env<'_>) -> Result<()> {
@@ -911,6 +1032,10 @@ pub mod backend {
 
     pub fn installed(env: Env<'_>) -> bool {
         task::installed(env)
+    }
+
+    pub fn boot_start(env: Env<'_>) -> super::BootStart {
+        super::BootStart::at_login(task::login_autostart(env))
     }
 
     /// Strips the logon trigger and `RestartOnFailure` from every generation task and the legacy
@@ -1078,6 +1203,20 @@ pub mod backend {
         })
     }
 
+    pub fn boot_start(env: Env<'_>) -> super::BootStart {
+        let (base, path) = match unit(env) {
+            Ok(unit) => unit,
+            Err(error) => return super::BootStart::never(error, None),
+        };
+        supervisor_linux::boot_start_with(
+            &supervisor_linux::UserSystemctl,
+            &supervisor_linux::UserLoginctl,
+            path.parent().unwrap_or(Path::new("")),
+            &base,
+            supervisor_linux::login_user().as_deref(),
+        )
+    }
+
     /// Disables every generation unit and the legacy base unit without `--now`; no unit file is
     /// removed and nothing is stopped, so running daemons keep their PTYs and their definitions.
     pub fn remove_autostart(env: Env<'_>) -> Result<()> {
@@ -1146,6 +1285,10 @@ pub mod backend {
 
     pub fn installed(_env: Env<'_>) -> bool {
         false
+    }
+
+    pub fn boot_start(_env: Env<'_>) -> super::BootStart {
+        super::BootStart::never(super::unsupported_reason(), None)
     }
 
     pub fn remove_autostart(_env: Env<'_>) -> Result<()> {

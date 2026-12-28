@@ -1823,9 +1823,17 @@ export interface LocalRemovalReport {
   failed: { path: string; error: string }[];
 }
 
+export interface DaemonBootStart {
+  state: "afterReboot" | "afterLogin" | "never";
+  summary: string;
+  reason: string | null;
+  fix: string | null;
+}
+
 export interface DaemonSupervisorStatus {
   supported: boolean;
   enabled: boolean;
+  boot?: DaemonBootStart;
 }
 
 export async function getAgentIntegration(): Promise<AgentIntegrationStatus> {

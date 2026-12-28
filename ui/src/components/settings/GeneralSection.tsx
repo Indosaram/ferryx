@@ -41,6 +41,7 @@ import {
   getDaemonSupervisor,
   installCliLauncher,
   setDaemonSupervisor,
+  type DaemonSupervisorStatus,
 } from "../../lib/tauri";
 import { classifyNavigatorPlatform } from "../../lib/platform";
 import { saveAdvancedFeatures, useAdvancedFeatures } from "../../lib/advancedFeatures";
@@ -421,7 +422,7 @@ export function GeneralSection() {
   const [revealOnWorktreeCreate, setRevealOnWorktreeCreate] = useState<boolean>(() => loadRevealOnWorktreeCreate());
   const sidebarShowWorktrees = useSidebarShowWorktrees();
   const advancedFeatures = useAdvancedFeatures();
-  const [supervisor, setSupervisor] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+  const [supervisor, setSupervisor] = useState<DaemonSupervisorStatus | null>(null);
   const [supervisorBusy, setSupervisorBusy] = useState(false);
   const [supervisorError, setSupervisorError] = useState<string | null>(null);
 
@@ -450,7 +451,7 @@ export function GeneralSection() {
     setSupervisorBusy(true);
     setSupervisorError(null);
     try {
-      await setDaemonSupervisor(enabled);
+      setSupervisor(await setDaemonSupervisor(enabled));
     } catch (err) {
       setSupervisor(previous);
       const message =
@@ -603,6 +604,27 @@ export function GeneralSection() {
                 disabled={supervisorBusy}
                 onCheckedChange={(checked) => void toggleSupervisor(checked)}
               />
+            </SettingRow>
+          ) : null}
+          {supervisor?.boot ? (
+            <SettingRow
+              label="Background service after a restart"
+              description={
+                supervisor.boot.reason ? (
+                  <>
+                    {supervisor.boot.reason}
+                    {supervisor.boot.fix ? (
+                      <code className="mt-1 block select-text">{supervisor.boot.fix}</code>
+                    ) : null}
+                  </>
+                ) : (
+                  "Whether terminals can be restored on this computer before you open Ferryx."
+                )
+              }
+            >
+              <span data-testid="daemon-boot-start" data-state={supervisor.boot.state}>
+                {supervisor.boot.summary}
+              </span>
             </SettingRow>
           ) : null}
         </SettingsGroup>

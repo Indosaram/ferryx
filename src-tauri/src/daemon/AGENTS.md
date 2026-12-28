@@ -16,6 +16,7 @@ Standalone background daemon managing persistent terminal PTY processes, session
 | Title / cwd metadata events | `session_metadata_events.rs` | Titles come from the mirror's title signal (`screen_title`); output chunks only wake it |
 | macOS launchd ownership | `launchd.rs` | One job per runtime generation, `com.ferryx.daemon.<generation key>`, running the staged runtime; `RunAtLoad` only for the newest |
 | Wire models with no backend types | `crates/ferryx-daemon-protocol/` | Control-v1, runtime manifest, tunnel messages, capability names and the data-protocol models `protocol.rs` re-exports; requests, responses and stream framing are in `crates/ferryx-daemon-client/` |
+| Pane continuity (restore after a crash or reboot) | `crates/ferryx-daemon/src/daemon/pane_continuity/` | `store.rs` files, `records.rs` pane life, `recovery.rs` startup plan, `generation.rs` older-daemon gap, `view.rs` worktree order and pane marks |
 | Module entry & exports | `mod.rs` | Public re-exports of client, server, protocol, and launchd |
 
 ## CONVENTIONS
@@ -38,10 +39,33 @@ Standalone background daemon managing persistent terminal PTY processes, session
 - **Retry-Safety Classification**: Idempotent reads/spawns/handshakes are retry-safe; mutating commands (`write`, `resize`, `signal`, `close`, `saveSession`) are NEVER retried if the connection drops post-send.
 
 ## ANTI-PATTERNS
-- **DO NOT Auto-Respawn Missing Sessions**: On cold restore or epoch mismatch, missing backend sessions must be marked exited rather than spawning unexpected replacement shells.
+- **DO NOT Auto-Respawn Missing Sessions**: Only `pane_continuity` may restore a pane, only after confirmed abnormal loss, and never a closed or exited one. Every other missing session, on cold restore or epoch mismatch, stays gone; no replacement shell is spawned for it.
 - **DO NOT Treat Query Failures as Empty Lists**: Connection errors during session polling must bubble up; do not collapse failures to `[]` which destroys live session tracking.
 - **NEVER Skip Socket Path & UID Validation**: Socket operations must reject paths outside the daemon runtime dir (`/tmp/ferryx-{uid}/`, or the legacy `/tmp/rorca-{uid}/`) or owned by different UIDs.
 - **NEVER Forcibly Kill or Restart Daemon on App Replacement**: When deploying release bundles, replacing `/Applications/Ferryx.app`, or relaunching the GUI, never terminate `ferryx --daemon` unless strictly required (e.g. breaking daemon protocol mismatch). Daemon death drops PTY master file descriptors in the kernel and immediately terminates all running terminal processes and agent tasks.
+
+## PANE CONTINUITY
+- **Files**: `pane-layouts.v1.json`, `pane-records.v1.json` and `workspace-views.v1.json` sit beside
+  `remote_sessions.json`, 0600, one writer per file. State is on disk before the daemon
+  acknowledges it (a new pane still opens if its record cannot be written). An unreadable file is
+  renamed to `<name>.corrupt-<ms>` and read as empty. They never hold terminal output,
+  environment variables, tokens or command arguments.
+- **Abnormal loss**: a `running` or `restoring` record found by a start without a handover, whose
+  session was not adopted, routed to an older daemon or held by a retired keeper, and whose
+  recorded processes (pid plus start time) are gone. Ambiguous evidence, including a surviving
+  process or an unreachable older daemon, means `interrupted` with Retry, never a resume.
+  `closing`, `closed` and `exited` are never restored; `hibernated` wakes only on request.
+- **Startup order**: load the files and plan recovery, holding the spawn and conversation claims,
+  before any client is accepted; spawn after readiness, 3 panes at a time. `attempts` is written
+  before each spawn, and 2 attempts without 10 minutes of survival wait for an explicit retry.
+- **Ids**: a dead session id is never reused. A lost pane gets a new UUID; the records
+  (`replacementId`) are written before the layouts, and each start applies the mapping again.
+  Describing or attaching a replaced id answers not-found with `details.replacementSessionId`.
+- **One resumer**: the daemon alone resumes panes marked `continuity.owned`; clients render and
+  rebind them. Other panes keep the client path. Shell commands are never run again.
+- **Capabilities**: `paneContinuityV1` turns client recovery off for owned panes and promises the
+  `removePanes` close key, so advertise it only when the daemon does both. `workspaceViewV1`
+  covers worktree order and pane marks. Wire fields are optional; no protocol version bump.
 
 ## KEEPER DATA PATH
 - The daemon opens every new PTY master itself (`terminal/pty.rs`), and a rolling handover moves

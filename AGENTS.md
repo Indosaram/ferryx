@@ -282,4 +282,9 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
   `crates/ferryx-ptykeeper` and the keeper rollback floor in `scripts/lib/release-keeper.mjs`).
   Remove all of them in the release after, except `ferryx_ptykeeper::rawlog`: `crates/ferryx-terminal/src/output_hub.rs`
   uses it as the ring record format, so move it into `src-tauri` before the crate goes.
+- Pane continuity (`crates/ferryx-daemon/src/daemon/pane_continuity/`): the owner daemon keeps
+  `pane-layouts.v1.json`, `pane-records.v1.json` and `workspace-views.v1.json` beside
+  `remote_sessions.json`, plans recovery before it accepts clients, gives a restored pane a new
+  session id, and alone resumes the panes it owns (`paneContinuityV1`). Read the PANE CONTINUITY
+  rules in `src-tauri/src/daemon/AGENTS.md` before changing daemon startup, spawn or close.
 - PTY ring buffer overflow emits `ReplayGap` to signal terminal re-sync requirements.

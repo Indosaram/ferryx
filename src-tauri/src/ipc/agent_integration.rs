@@ -81,6 +81,7 @@ pub async fn cmd_agent_integration_remove_local() -> Result<RemovalReport, IpcEr
 pub struct DaemonSupervisorStatus {
     pub supported: bool,
     pub enabled: bool,
+    pub boot: crate::daemon::supervisor::BootStart,
 }
 
 #[tauri::command]
@@ -93,7 +94,11 @@ pub async fn cmd_daemon_supervisor_get() -> Result<DaemonSupervisorStatus, IpcEr
         // Settings > General reads this on mount; the line is the lifecycle QA's receipt that the
         // Settings view opened before it walks focus to the switch (todo 12 Q10).
         tracing::info!(supported, enabled, "Daemon supervisor status read");
-        Ok(DaemonSupervisorStatus { supported, enabled })
+        Ok(DaemonSupervisorStatus {
+            supported,
+            enabled,
+            boot: crate::daemon::supervisor::boot_start(),
+        })
     })
     .await
 }
@@ -105,6 +110,7 @@ pub async fn cmd_daemon_supervisor_set(enabled: bool) -> Result<DaemonSupervisor
         // honors it; disabling removes autostart only and never stops the running daemon.
         // Enabling goes through owner admission: a live daemon is never started over or replaced.
         if enabled {
+            crate::daemon::supervisor::enable_linger();
             crate::daemon::supervisor::set_user_opt_out(false)
                 .and_then(|()| crate::daemon::supervisor::ensure_if_absent().map(|_| ()))
         } else {
@@ -116,6 +122,7 @@ pub async fn cmd_daemon_supervisor_set(enabled: bool) -> Result<DaemonSupervisor
         Ok(DaemonSupervisorStatus {
             supported,
             enabled: supported && enabled,
+            boot: crate::daemon::supervisor::boot_start(),
         })
     })
     .await

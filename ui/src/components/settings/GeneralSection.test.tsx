@@ -182,7 +182,7 @@ describe("GeneralSection background service supervisor", () => {
     updater.getCurrentVersion.mockResolvedValue("2026.924.1");
     updater.updatesManagedExternally.mockResolvedValue(false);
     native.getCliLauncherStatus.mockResolvedValue({ isSupported: false, isInstalled: false });
-    native.setDaemonSupervisor.mockResolvedValue(undefined);
+    native.setDaemonSupervisor.mockResolvedValue({ supported: true, enabled: false });
   });
 
   afterEach(() => {
@@ -203,6 +203,25 @@ describe("GeneralSection background service supervisor", () => {
 
     await waitFor(() => expect(native.setDaemonSupervisor).toHaveBeenCalledWith(false));
     expect(native.setDaemonSupervisor).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the start-after-restart state even without a supervisor switch", async () => {
+    native.getDaemonSupervisor.mockResolvedValue({
+      supported: false,
+      enabled: false,
+      boot: {
+        state: "never",
+        summary: "will not start by itself",
+        reason: "linger is off",
+        fix: "sudo loginctl enable-linger dev",
+      },
+    });
+
+    render(<GeneralSection />);
+
+    const status = await screen.findByTestId("daemon-boot-start");
+    expect(status).toHaveAttribute("data-state", "never");
+    expect(screen.getByText("sudo loginctl enable-linger dev")).toBeInTheDocument();
   });
 
   it("hides the supervisor switch when the host does not support it", async () => {
