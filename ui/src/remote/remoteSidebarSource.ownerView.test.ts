@@ -140,6 +140,14 @@ describe("phone sidebar rows with no desktop window", () => {
     expect(model.projects.map((project) => project.groupId)).toContain("removed");
   });
 
+  it("leaves out a project removed from the sidebar whose registry row remains", async () => {
+    const model = await load([main], {
+      "/api/v1/workspace/sidebar": { model: saved, live: false, removedProjects: ["beta"] },
+    });
+
+    expect(model.projects.map((project) => project.groupId)).toEqual(["alpha", "daemon:x", "ssh:box"]);
+  });
+
   it("removes nothing when a listing fails or is only partly readable", async () => {
     for (const worktrees of [null, [main, { broken: true }]]) {
       expect(paths(await load(worktrees))[0]).toEqual(["alpha", [main.path, side.path]]);

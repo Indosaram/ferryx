@@ -1381,6 +1381,11 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
                 // The saved rows stay; the reader overlays what the owner daemon holds now.
                 if !services.workspaces.sidebar.desktop_connected() {
                     body["live"] = false.into();
+                    // Their registry rows remain, so the reader must not add them back.
+                    match services.workspaces.removed_desktop_projects() {
+                        Ok(removed) => body["removedProjects"] = removed.into(),
+                        Err(error) => tracing::warn!(%error, "Removed projects unreadable"),
+                    }
                 }
                 if let Some(lifecycle) = lifecycle {
                     body["lifecycle"] = lifecycle;

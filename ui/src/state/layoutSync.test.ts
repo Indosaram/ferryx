@@ -938,6 +938,49 @@ describe("a poll that delivers this window's own put first", () => {
   });
 });
 
+describe("a put answer slower than the poll waits", () => {
+  it("skips the document, keeps the newer edit and goes on polling", async () => {
+    vi.useFakeTimers();
+    try {
+      const tab = (label: string): SharedTab => ({ id: "t", kind: "terminal", label, pinned: false, paneTree: null });
+      let local = [tab("first")];
+      const held = deferred<{ layout: SharedLayout; conflict: boolean }>();
+      const applyRemote = vi.fn();
+      const put = vi.fn(async (base: number, tabs: SharedTab[]) => (
+        put.mock.calls.length === 1 ? held.promise : { layout: { ...emptyDoc(base + 1), tabs }, conflict: false }
+      ));
+      const own = deferred<SharedLayout>();
+      const answer = { ...emptyDoc(4), tabs: [tab("second")] };
+      const get = vi.fn(async () => {
+        if (get.mock.calls.length === 1) return { ...emptyDoc(3), tabs: [tab("first")] };
+        return get.mock.calls.length === 2 ? own.promise : answer;
+      });
+      const loop = createLayoutSyncLoop({ isPaired: false, transport: { get, put }, readLocal: () => local, applyRemote });
+      void loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      applyRemote.mockClear();
+      local = [tab("second")];
+      loop.localChanged();
+      const flushed = loop.flush();
+      local = [tab("third")];
+      loop.localChanged();
+      own.resolve(answer);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(applyRemote).not.toHaveBeenCalled();
+      expect(get.mock.calls.length).toBeGreaterThan(2);
+
+      held.resolve({ layout: answer, conflict: false });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flushed;
+      loop.stop();
+      expect(applyRemote).not.toHaveBeenCalled();
+      expect(put.mock.calls.at(-1)?.[1]).toEqual([tab("third")]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("a remote document still being applied", () => {
   it("keeps polling after an apply that rejects", async () => {
     const failure = new Error("apply failed");

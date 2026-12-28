@@ -1153,12 +1153,13 @@ function leafSessions(tabs: SharedTab[]): string {
 /** How long a poll holds its document for a put answer; the transports give up on a request by then. */
 const PUT_ANSWER_WAIT_MS = 15_000;
 
-function settledWithin(promise: Promise<void>, ms: number): Promise<void> {
+/** Whether `promise` settled before `ms` passed. */
+function settledWithin(promise: Promise<void>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
+    const timer = setTimeout(() => resolve(false), ms);
     void promise.then(() => {
       clearTimeout(timer);
-      resolve();
+      resolve(true);
     });
   });
 }
@@ -1330,8 +1331,9 @@ export function createLayoutSyncLoop({
       return null;
     }
     // The owner wakes long polls before it answers a put, so this may be the window's own write:
-    // judge it only once that answer is recorded. A put that never answers is waited for briefly.
-    if (doc && putAnswered) await settledWithin(putAnswered, PUT_ANSWER_WAIT_MS);
+    // judge it only once that answer is recorded. A put still unanswered after the wait leaves the
+    // document unjudged: the loop pauses and reads it again, until the transport ends the request.
+    if (doc && putAnswered && !(await settledWithin(putAnswered, PUT_ANSWER_WAIT_MS))) return null;
     if (stopped) return null;
     if (!doc) return null;
     // Any successful read proves the transport works, even when the document is unchanged.

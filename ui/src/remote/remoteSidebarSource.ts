@@ -207,7 +207,9 @@ function sshProjectsOf(state: unknown, known: ReadonlySet<string>): RegisteredPr
 const sidebarAutoScopeUnsupportedFetch = new WeakSet<object>();
 
 /** What the owner daemon itself holds: its projects, their worktrees, and its order and unread marks. */
-async function readOwner(fetchLike: SidebarFetch, registry = false) {
+/** `removed` is given for the registry read: the projects whose rows outlived their removal. */
+async function readOwner(fetchLike: SidebarFetch, removed?: ReadonlySet<string>) {
+  const registry = removed !== undefined;
   let catalog: UnknownRecord;
   // Projects the last window listed but the registry lacks (an unreadable folder) still exist.
   let windowOnly: unknown[] = [];
@@ -243,7 +245,8 @@ async function readOwner(fetchLike: SidebarFetch, registry = false) {
   }
   const parsed = (Array.isArray(catalog.projects) ? catalog.projects : []).flatMap((raw) => projectOf(raw) ?? [])
     // The daemon's own placeholder workspace is never a sidebar project.
-    .filter((entry) => !registry || entry.project.workspaceId !== "default");
+    .filter((entry) => !registry
+      || (entry.project.workspaceId !== "default" && !removed.has(entry.project.workspaceId)));
   const known = new Set([
     ...parsed.map((entry) => entry.project.workspaceId),
     ...windowOnly.flatMap((raw) => projectOf(raw)?.project.workspaceId ?? []),
@@ -406,11 +409,11 @@ async function showsLeaf(
  * The saved desktop model once no desktop is connected. It keeps every row only the desktop knows
  * (paired hosts, labels, groups) and takes the owner's current order and unread marks over it.
  */
-async function savedModel(fetchLike: SidebarFetch, saved: SidebarModel): Promise<SidebarModel> {
+async function savedModel(fetchLike: SidebarFetch, saved: SidebarModel, removed: ReadonlySet<string>): Promise<SidebarModel> {
   const model: SidebarModel = { ...saved, live: false };
   let owner: Awaited<ReturnType<typeof readOwner>>;
   try {
-    owner = await readOwner(fetchLike, true);
+    owner = await readOwner(fetchLike, removed);
   } catch (error) {
     // The saved rows stay on screen; the next change event reads the owner again.
     if (error instanceof SidebarRequestError) return model;
@@ -440,7 +443,11 @@ async function savedModel(fetchLike: SidebarFetch, saved: SidebarModel): Promise
 }
 
 /** GET /api/v1/workspace/sidebar; `{model:null}`, a 404 or an unknown schema fall back to the inventory. */
-export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<RemoteSidebarResult> {
+export async function loadRemoteSidebar(
+  fetchLike: SidebarFetch,
+  /** Told the saved rows while the owner's current state is still being read. */
+  onSaved?: (model: SidebarModel) => void,
+): Promise<RemoteSidebarResult> {
   try {
     const answer = await request(fetchLike, "/api/v1/workspace/sidebar");
     if (answer.status !== 404 && !ok(answer)) {
@@ -448,10 +455,19 @@ export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<Remote
     }
     const data = ok(answer) ? objectOf(answer.data) : null;
     const published = data?.model;
-    const model = !isSidebarModel(published)
-      ? await inventoryModel(fetchLike)
-      : data?.live === false ? await savedModel(fetchLike, published) : published;
-    return { kind: "ok", model: isLaneLifecycleModel(data?.lifecycle) ? applyLaneLifecycleModel(model, data.lifecycle) : model };
+    const withLifecycle = (model: SidebarModel) =>
+      isLaneLifecycleModel(data?.lifecycle) ? applyLaneLifecycleModel(model, data.lifecycle) : model;
+    let model: SidebarModel;
+    if (!isSidebarModel(published)) {
+      model = await inventoryModel(fetchLike);
+    } else if (data?.live === false) {
+      onSaved?.(withLifecycle({ ...published, live: false }));
+      const removed = isStringList(data.removedProjects) ? data.removedProjects : [];
+      model = await savedModel(fetchLike, published, new Set(removed as string[]));
+    } else {
+      model = published;
+    }
+    return { kind: "ok", model: withLifecycle(model) };
   } catch (err) {
     if (err instanceof SidebarRequestError) return { kind: "error", code: err.code, message: err.message };
     throw err;
