@@ -82,4 +82,30 @@ describe("owner workspace view", () => {
     expect(owner.writes).toEqual([]);
     expect(store.getSnapshot().orders).toEqual({});
   });
+
+  it("ignores a late write answer older than the view it already holds", async () => {
+    const owner = createFakeViewOwner("ws", { worktreeOrder: ["main"] });
+    const inner = owner.owner.connect();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const store = client();
+    store.follow([{ ...owner.owner, connect: () => ({
+      read: inner.read,
+      write: async (base, change) => {
+        const answer = await inner.write(base, change);
+        await held;
+        return answer;
+      },
+    }) }]);
+    await whenViews(store, () => orderOf(store) !== undefined);
+
+    const write = store.reorder("ws", ["wt:a", "main"]);
+    await whenViews(store, () => store.getSnapshot().views.ws?.revision === 1);
+    owner.change({ worktreeOrder: ["main", "wt:b"] });
+    await whenViews(store, () => store.getSnapshot().views.ws?.revision === owner.view.revision);
+    release();
+    await write;
+
+    expect(store.getSnapshot().views.ws?.worktreeOrder).toEqual(["main", "wt:b"]);
+  });
 });

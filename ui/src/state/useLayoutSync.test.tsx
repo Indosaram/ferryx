@@ -324,6 +324,33 @@ describe("useLayoutSync standalone tab convergence", () => {
   });
 });
 
+describe("useLayoutSync external worktree files", () => {
+  it("publishes a file path relative to a worktree outside the repository", async () => {
+    parkedRead(doc(1));
+    mocks.layoutPut.mockImplementation(async (_workspaceId: string, base: number, tabs: SharedTab[]) => ({
+      layout: doc(base + 1, tabs), conflict: false,
+    }));
+    const { handle, unmount } = renderSync({
+      project: localProject(),
+      state: stateWith([externalWorktree], externalWorktree.path),
+    });
+    await waitFor(() => expect(mocks.layoutGet).toHaveBeenCalled());
+
+    act(() => handle.setState((state) => ({
+      ...state,
+      layout: createLayoutState([{
+        kind: "file", id: "file", label: "a.ts", path: `${externalWorktree.path}/src/a.ts`, backendSessionId: "",
+        line: null, col: null, workspaceId: "ws", previewId: "file",
+      }], "file"),
+    })));
+
+    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
+    const tabs = mocks.layoutPut.mock.calls.at(-1)?.[2] as SharedTab[];
+    expect(tabs[0].content).toEqual({ paneKind: "file", fileRelPath: "src/a.ts" });
+    unmount();
+  });
+});
+
 describe("useLayoutSync transport scoping", () => {
   it("sends the managed worktree slug, never a path, for both desktop and paired clients", async () => {
     parkedRead(doc(1));

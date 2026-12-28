@@ -418,7 +418,10 @@ describe("createLayoutSyncLoop", () => {
       const applied: SharedLayout[] = [];
       const named = (id: string): SharedLayout => ({
         ...emptyDoc(5),
-        tabs: [{ id, kind: "terminal", label: id, pinned: false, paneTree: null }],
+        tabs: [{
+          id: "tab", kind: "terminal", label: "tab", pinned: false,
+          paneTree: { type: "leaf", leafId: "leaf", backendSessionId: id },
+        }],
       });
       const answers = [named("waiting"), named("started")];
       const loop = createLayoutSyncLoop({
@@ -856,6 +859,32 @@ describe("a put answered with other leaf sessions", () => {
   });
 });
 
+describe("edits during an in-flight put", () => {
+  it("sends the second edit after the held put settles and never applies over it", async () => {
+    const tab = (label: string): SharedTab => ({ id: "t", kind: "terminal", label, pinned: false, paneTree: null });
+    let local = [tab("first")];
+    const held = deferred<{ layout: SharedLayout; conflict: boolean }>();
+    const put = vi.fn(async (base: number, tabs: SharedTab[]) => (
+      put.mock.calls.length === 1 ? held.promise : { layout: { ...emptyDoc(base + 1), tabs }, conflict: false }
+    ));
+    const applyRemote = vi.fn();
+    const loop = createLayoutSyncLoop({
+      isPaired: false, transport: { get: async () => null, put }, readLocal: () => local, applyRemote,
+    });
+    loop.localChanged();
+    const first = loop.flush();
+    local = [tab("second")];
+    loop.localChanged();
+    const second = loop.flush();
+    held.resolve({ layout: { ...emptyDoc(1), tabs: [tab("first")] }, conflict: false });
+    await Promise.all([first, second]);
+    loop.stop();
+
+    expect(put.mock.calls.map((call) => call[1])).toEqual([[tab("first")], [tab("second")]]);
+    expect(applyRemote).not.toHaveBeenCalled();
+  });
+});
+
 describe("standalone tabs", () => {
   const fileTab: WorkspaceTab = {
     kind: "file", id: "file", label: "main.rs", path: "/repo/src/main.rs", backendSessionId: "backend-1",
@@ -915,6 +944,15 @@ describe("standalone tabs", () => {
 
     expect(republished.map((tab) => tab.id)).toEqual(["board", "tab"]);
     expect(republished[0]).toEqual(unknown);
+  });
+
+  it("leaves out content the host would refuse the whole put for", () => {
+    const tabs: WorkspaceTab[] = [
+      { ...browserTab, url: "https://example.com/\u0007" },
+      { kind: "remoteDesktop", id: "rd", label: "Desk", hostId: "h".repeat(513), sessionId: "" },
+    ];
+    const shared = toSharedLayout(createLayoutState(tabs, "web"), {}, undefined, "/repo");
+    expect(shared.map((tab) => tab.content)).toEqual([undefined, undefined]);
   });
 
   it("refuses an absolute content path and never publishes one or a file URL", () => {

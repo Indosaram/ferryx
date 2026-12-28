@@ -248,6 +248,8 @@ export function useLayoutSync({
   const worktreeRow = activeWorktree ?? (state.activeWorktreePath ? { path: state.activeWorktreePath } : undefined);
   const wireKey = wireWorktreeKey(worktreeRow, project.repoRoot);
   const localWorktreePath = state.activeWorktreePath ?? activeWorktree?.path ?? null;
+  // An external worktree lies outside the repository, so its document's file paths are relative to it.
+  const contentRoot = wireKey?.startsWith("ext:") && localWorktreePath ? localWorktreePath : project.repoRoot;
   const wireKeyRef = useRef<string | undefined>(wireKey);
   wireKeyRef.current = wireKey;
   // Host session ids of panes adopted through a local paired proxy, keyed by frontend id.
@@ -278,7 +280,7 @@ export function useLayoutSync({
     const readShared = (layout: WorkspaceState["layout"], sessions: WorkspaceState["sessions"]): SharedTab[] =>
       withUnshownTabs(
         followRef.current.outgoing(
-          toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, project.repoRoot),
+          toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, contentRoot),
         ),
         unshownRef.current,
       );
@@ -458,7 +460,7 @@ export function useLayoutSync({
         doc.tabs.some((tab) => tab.content) ? readShared(current.layout, current.sessions) : [],
       );
       const { layout } = applySharedLayout(current.layout, doc, resolveSession, {
-        workspaceRoot: project.repoRoot,
+        workspaceRoot: contentRoot,
         workspaceId,
         follow,
       });
@@ -527,7 +529,7 @@ export function useLayoutSync({
       prevBackendIdsRef.current.clear();
       loop.stop();
     };
-  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, project.repoRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
+  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, project.repoRoot, contentRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 
   useEffect(() => {
     const loop = loopRef.current;
@@ -545,7 +547,7 @@ export function useLayoutSync({
         state.layout,
         state.sessions,
         isPaired ? pairedHostBackends(state.sessions) : undefined,
-        project.repoRoot,
+        contentRoot,
       )),
       unshownRef.current,
     );
@@ -553,5 +555,5 @@ export function useLayoutSync({
     if (key === snapshotRef.current) return;
     snapshotRef.current = key;
     loop.localChanged();
-  }, [state.layout, state.sessions, project.repoRoot, isPaired, pairedHostBackends]);
+  }, [state.layout, state.sessions, contentRoot, isPaired, pairedHostBackends]);
 }

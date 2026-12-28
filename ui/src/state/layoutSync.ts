@@ -167,6 +167,7 @@ const MAX_SHARED_AGENT_TYPE_BYTES = 64;
 const MAX_SHARED_PROVIDER_SESSION_ID_BYTES = 512;
 /** Mirrors the Rust bounds on a standalone tab's content strings. */
 const MAX_SHARED_URL_BYTES = 8 * 1024;
+const MAX_SHARED_CONTENT_ID_BYTES = 512;
 const SHARED_PROVIDER_SESSION_KEYS: readonly AgentProviderSessionKey[] = ["session_id", "conversation_id"];
 const WORKTREE_SLUG_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -340,6 +341,11 @@ export function toSharedLayout(
   });
 }
 
+/** The host refuses a whole put over one content string outside these bounds. */
+function fitsContent(value: string, maxBytes: number): boolean {
+  return utf8Length(value) <= maxBytes && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+}
+
 /** What a standalone tab publishes, or `null` when nothing about it can travel to another machine. */
 function sharedTabContent(
   tab: Exclude<WorkspaceTab, TerminalTab>,
@@ -348,7 +354,7 @@ function sharedTabContent(
   if (tab.kind === "browser") {
     const url = nonEmpty(tab.url);
     // `file:` names a path on this machine and `data:` carries file contents.
-    if (!url || /^(file|data|javascript):/i.test(url) || utf8Length(url) > MAX_SHARED_URL_BYTES) return null;
+    if (!url || /^(file|data|javascript):/i.test(url) || !fitsContent(url, MAX_SHARED_URL_BYTES)) return null;
     return { paneKind: "browser", url };
   }
   if (tab.kind === "file") {
@@ -358,7 +364,7 @@ function sharedTabContent(
   }
   if (tab.kind === "remoteDesktop") {
     const hostId = nonEmpty(tab.hostId);
-    return hostId ? { paneKind: "remoteDesktop", hostId } : null;
+    return hostId && fitsContent(hostId, MAX_SHARED_CONTENT_ID_BYTES) ? { paneKind: "remoteDesktop", hostId } : null;
   }
   return null;
 }
@@ -1164,6 +1170,8 @@ export function createLayoutSyncLoop({
   // Tabs of the document the daemon last handed us or that we last sent it. Publishing the
   // very same document again would only bump the revision and wake every other window.
   let knownTabs: string | null = null;
+  // The sessions that document's leaves name.
+  let knownLeaves: string | null = null;
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
   // local change can never cancel the pause and strand the poll loop.
   let paused: (() => void) | null = null;
@@ -1189,6 +1197,7 @@ export function createLayoutSyncLoop({
     revision = doc.revision;
     discovered = true;
     knownTabs = JSON.stringify(doc.tabs);
+    knownLeaves = leafSessions(doc.tabs);
   }
 
   /** `null` when the local layout could not be read: publishing then would blank the document. */
@@ -1241,13 +1250,15 @@ export function createLayoutSyncLoop({
 
   function flush(): Promise<void> {
     clearTimer();
-    if (!pending) return publishing ?? Promise.resolve();
+    // An edit made while a put is in flight stays pending and is sent once that put settles.
+    if (publishing) return publishing;
+    if (!pending) return Promise.resolve();
     pending = false;
-    if (!publishing) {
-      publishing = publishNow().finally(() => {
-        publishing = null;
-      });
-    }
+    publishing = publishNow().finally(() => {
+      publishing = null;
+      // A running timer (debounce or retry) sends it itself.
+      if (pending && timer === null && !stopped) return flush();
+    });
     return publishing;
   }
 
@@ -1285,10 +1296,10 @@ export function createLayoutSyncLoop({
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
     discovered = true;
-    // The daemon renames a leaf without a new revision once a forwarded session starts.
-    // Before the first record there is nothing to compare: the initial empty document is not news.
-    const changedTabs = knownTabs !== null && JSON.stringify(doc.tabs) !== knownTabs;
-    if (doc.revision === revision && !changedTabs) return null;
+    // The daemon renames a leaf without a new revision once a forwarded session starts; nothing
+    // else at the same revision is news. Before the first record there is nothing to compare.
+    const renamed = knownLeaves !== null && leafSessions(doc.tabs) !== knownLeaves;
+    if (doc.revision === revision && !renamed) return null;
     // Layouts live in daemon memory only, so a restart or a handover hands back a lower
     // revision - usually 0. Any revision that differs from the last one seen is authoritative,
     // a lower one included: keeping the old number would leave the loop waiting forever on a
@@ -1296,7 +1307,7 @@ export function createLayoutSyncLoop({
     const regressed = doc.revision < revision;
     if (regressed) publishedRevision = null;
     // A leaf renamed at the published revision is not an echo of the publish.
-    const own = doc.revision === publishedRevision && !changedTabs;
+    const own = doc.revision === publishedRevision && !renamed;
     if (own) publishedRevision = null;
     record(doc);
     if (regressed && doc.revision === 0) {
