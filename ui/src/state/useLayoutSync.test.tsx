@@ -498,6 +498,27 @@ describe("useLayoutSync local daemon restore", () => {
     unmount();
   });
 
+  it("merges a tab added during the listing with the pane the document adds", async () => {
+    let answer!: (rows: unknown[]) => void;
+    mocks.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    const { apply, dispatch, edit, unmount } = renderRestoring();
+
+    await act(async () => {
+      const applying = apply(doc(2, [terminalTab("tab", "new"), terminalTab("remote", "other")]));
+      edit(
+        [{ id: "tab", label: "tab", sessionId: "shell" }, { id: "added", label: "added", sessionId: "second" }],
+        { tab: "shell", added: "second" },
+      );
+      answer([]);
+      await applying;
+    });
+
+    const restoredTabs = dispatch.mock.calls.flatMap(([action]) =>
+      (action.type === "RESTORE_WORKSPACE" ? [action.state.layout.tabs.map((tab) => tab.id).sort()] : []));
+    expect(restoredTabs).toEqual([["added", "remote", "tab"]]);
+    unmount();
+  });
+
   it("applies a document that adds a pane over a rename made during the listing", async () => {
     let answer!: (rows: unknown[]) => void;
     mocks.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
