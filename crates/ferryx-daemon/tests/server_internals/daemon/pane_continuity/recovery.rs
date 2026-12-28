@@ -945,24 +945,25 @@ async fn a_late_stamp_leaves_a_pane_recorded_since_the_read() {
 }
 
 #[tokio::test]
-async fn stopping_before_the_generation_is_opened_writes_no_record() {
+async fn stopping_leaves_records_another_daemon_stamped_as_they_are() {
     let host = Host::new();
     let daemon = host.start();
     daemon.seed(vec![host.pane("a")]).await;
+    let other = daemon.service.epoch + 1;
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_records_blocking(|file| {
+            file.header.daemon_epoch = other;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
     let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
-    deferred_older_generation(&host, &daemon).await;
-    let deferred = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
 
     daemon._server.shutdown_gracefully("test").await;
-    drop(daemon);
 
-    assert!(path.is_dir(), "nothing replaced the records");
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::write(&path, &deferred).unwrap();
-    let next = host.start_registered();
-    assert_eq!(next.record("a").state, PaneState::Running);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 #[tokio::test]
