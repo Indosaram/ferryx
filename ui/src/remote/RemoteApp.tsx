@@ -9229,7 +9229,8 @@ export const RemoteHostConnection: React.FC<{
     ? listedWorktreeSessions(sidebarSections.find((section) => section.machineId === activeMachineId), model.context)
     // A direct connection has one computer, and with no desktop window no worktree either.
     : directPhone ? listedWorktreeSessions(sidebarSections[0], model.context) : null;
-  const sheetStripTabs = listedSessions
+  // A direct connection's rows can miss sessions the strip knows (SSH), so they only add to it.
+  const sheetStripTabs = listedSessions && phoneHome
     ? sessionStripTabs.filter((tab) =>
         tab.pane
           ? tab.active || !tab.sessionId || !listedSessions.elsewhere.has(tab.sessionId)
