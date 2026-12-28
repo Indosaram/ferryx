@@ -376,3 +376,42 @@ async fn a_restore_refused_by_a_handover_uses_no_attempt() {
     assert_eq!(record.attempts, 1);
     daemon.close_all().await;
 }
+
+/// What a crash leaves behind: the record still says running, and its process is gone.
+async fn lose(daemon: &Daemon, session_id: &str) {
+    let mut record = daemon.current(session_id);
+    record.processes = vec![PaneProcess {
+        pid: u32::MAX,
+        start_time: Some(1),
+    }];
+    daemon.seed(record).await;
+}
+
+#[tokio::test]
+async fn a_pane_lost_in_two_crashes_fails_while_others_recover() {
+    let daemon = Daemon::new();
+    let cwd = daemon.repo.path().to_path_buf();
+    daemon.seed(shell("bad", &cwd)).await;
+    for _ in 0..2 {
+        lose(&daemon, "bad").await;
+        daemon.plan().await;
+        daemon.restore().await;
+        assert_eq!(daemon.current("bad").state, PaneState::Running);
+    }
+    lose(&daemon, "bad").await;
+    let mut good = shell("good", &cwd);
+    good.processes = vec![PaneProcess {
+        pid: u32::MAX,
+        start_time: Some(1),
+    }];
+    daemon.seed(good).await;
+
+    daemon.plan().await;
+    daemon.restore().await;
+
+    let bad = daemon.current("bad");
+    assert_eq!(bad.state, PaneState::NotRunning);
+    assert_eq!(bad.continuity.state, PaneContinuityState::Failed);
+    assert_eq!(daemon.current("good").state, PaneState::Running);
+    daemon.close_all().await;
+}

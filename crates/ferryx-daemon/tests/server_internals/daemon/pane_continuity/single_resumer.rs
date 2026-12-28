@@ -1,10 +1,16 @@
 //! The daemon alone resumes a lost pane: clients that ask meanwhile get the restored session.
 use super::resume::{conversation, isolated, uuid, Daemon};
-use ferryx_daemon::daemon::protocol::{DaemonResponse, PaneContinuityState, TerminalStartup};
+use ferryx_agent_control_proto::AgentControlOp;
+use ferryx_daemon::daemon::pane_continuity::recovery::REASON_PROCESS_SURVIVED;
+use ferryx_daemon::daemon::pane_continuity::store::PaneProcess;
+use ferryx_daemon::daemon::protocol::{
+    ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
+};
 use ferryx_daemon::daemon::session_service::{SpawnError, SpawnOptions};
 use ferryx_daemon::remote::machine_protocol::{
     CreateSessionRequest, RemoteTerminalTarget, SharedPane, SharedTab, Startup,
 };
+use ferryx_daemon::remote::server::agent_control_service::handle_fenced;
 use ferryx_daemon::remote::server::create_remote_router;
 use ferryx_daemon::remote::{DeviceAccessScope, DevicePermission};
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -361,6 +367,133 @@ fn a_machine_resume_of_a_live_conversation_names_its_session() {
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(body["error"]["code"], "AGENT_SESSION_CONFLICT");
             assert_eq!(body["error"]["details"]["existingSessionId"], live.as_str());
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn a_conversation_whose_agent_survived_is_not_started_again() {
+    isolated(
+        "single_resumer::a_conversation_whose_agent_survived_is_not_started_again",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let mut survivor = daemon.agent("survivor", &id);
+            survivor.processes = vec![PaneProcess {
+                pid: std::process::id(),
+                start_time: None,
+            }];
+            daemon.seed(vec![survivor, daemon.agent("twin", &id)]).await;
+            daemon.plan().await;
+            daemon.restore().await;
+            assert_eq!(
+                daemon.current("twin").continuity.reason.as_deref(),
+                Some(REASON_PROCESS_SURVIVED)
+            );
+
+            // A client's own resume, whether it names the conversation or continues the latest.
+            match local_resume(&daemon, "client".into(), &id).await.unwrap() {
+                Err(SpawnError::AgentSessionConflict {
+                    existing_session_id,
+                    ..
+                }) => assert_eq!(existing_session_id, "survivor"),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+            for (client, startup) in [
+                (
+                    "continue",
+                    TerminalStartup::AgentContinue {
+                        agent_type: "claude".into(),
+                        provider_session: conversation(&id),
+                        mode: ContinueMode::Resume,
+                    },
+                ),
+                (
+                    "latest",
+                    TerminalStartup::AgentLaunch {
+                        command: "claude".into(),
+                        args: vec!["--continue".into()],
+                        account_id: None,
+                    },
+                ),
+            ] {
+                let refused = daemon
+                    .service
+                    .handle_spawn(client, "ws", options(&daemon), Some(startup))
+                    .await;
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(SpawnError::ContinueConflict { existing_session_id })
+                            if existing_session_id == "survivor"
+                    ),
+                    "{client}: {refused:?}"
+                );
+            }
+            let request: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+                "requestId": uuid(), "workspaceId": "ws", "worktree": null, "cols": 80, "rows": 24,
+                "inheritFromSessionId": null, "cwdRelative": null,
+                "startup": serde_json::to_value(Startup::AgentResume {
+                    agent_type: "claude".into(),
+                    provider_session: conversation(&id),
+                }).unwrap(),
+            }))
+            .unwrap();
+            let target = RemoteTerminalTarget {
+                machine_id: "machine".into(),
+                daemon_epoch: Epoch(1),
+                session_id: uuid(),
+            };
+            let machine = daemon
+                .service
+                .spawn_machine(
+                    request,
+                    "device".into(),
+                    "digest".into(),
+                    target,
+                    Instant::now() + BOUND,
+                    Arc::new(|| Ok(())),
+                )
+                .await;
+            assert_eq!(machine.unwrap_err(), "AGENT_SESSION_CONFLICT");
+
+            assert!(daemon.launches().is_empty());
+            assert!(daemon.service.terminal_service.list_sessions().is_empty());
+            assert_eq!(daemon.service.spawn_claims.in_flight(), 0);
+            assert_eq!(daemon.service.provider_claim_len_for_test(), 0);
+        },
+    );
+}
+
+/// The hub supervisor resumes by typing into the pane it watched; it never spawns. While that
+/// pane is being restored, its send reaches nothing and starts nothing.
+#[test]
+fn a_supervisor_resume_during_a_restore_starts_nothing() {
+    isolated(
+        "single_resumer::a_supervisor_resume_during_a_restore_starts_nothing",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            daemon.seed(vec![daemon.agent("lost", &id)]).await;
+            daemon.plan().await;
+
+            let sent = handle_fenced(
+                daemon.server.remote_state(),
+                AgentControlOp::Send {
+                    session_id: "lost".into(),
+                    text: "continue".into(),
+                    request_id: Some(uuid()),
+                },
+                None,
+            )
+            .await;
+            assert!(matches!(sent, DaemonResponse::Error { .. }), "{sent:?}");
+            assert!(daemon.launches().is_empty());
+
+            daemon.restore().await;
+            daemon.ready(&daemon.current("lost").session_id).await;
+            assert_eq!(daemon.launches().len(), 1);
             daemon.close_all().await;
         },
     );

@@ -171,9 +171,12 @@ fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObse
             }) {
                 record.provider_session = None;
             }
+            // A new run after the agent ended has a conversation of its own.
+            if record.agent_ended_at_ms.take().is_some() {
+                record.provider_session = None;
+            }
             record.kind = PaneKind::Agent;
             record.agent_type = Some(agent.clone());
-            record.agent_ended_at_ms = None;
         }
         AgentSighting::Left => {
             if record.kind == PaneKind::Agent {
@@ -746,6 +749,26 @@ impl PaneRecorder {
         .await
     }
 
+    /// Starts the attempt count again for restored panes that have lasted long enough.
+    pub async fn forgive_survivors(self: &Arc<Self>, now_ms: u64) {
+        let survived = move |record: &PaneRecord| {
+            record.state == PaneState::Running
+                && record.attempts > 0
+                && record.last_attempt_at_ms.is_some_and(|started| {
+                    now_ms.saturating_sub(started) >= super::recovery::SURVIVAL_MS
+                })
+        };
+        if !self.store.records().records.values().any(survived) {
+            return;
+        }
+        self.record(move |file| {
+            for record in file.records.values_mut().filter(|record| survived(record)) {
+                record.attempts = 0;
+            }
+        })
+        .await;
+    }
+
     /// Records panes this daemon took over from its predecessor. An existing record keeps its
     /// continuity mark, and a closed or exited one stays that way.
     pub async fn adopt(self: &Arc<Self>, panes: Vec<PaneRecord>) {
@@ -917,6 +940,7 @@ impl DaemonSessionService {
                     return;
                 };
                 service.sync_pane_records().await;
+                service.pane_records.forgive_survivors(now_ms()).await;
             }
         });
     }

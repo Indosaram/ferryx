@@ -1255,3 +1255,28 @@ mod spawned {
         assert!(daemon.service.terminal_service.list_sessions().is_empty());
     }
 }
+
+#[tokio::test]
+async fn an_agent_started_again_forgets_the_previous_conversation() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    let mut observation = seen("p", "/work");
+    observation.agent = AgentSighting::Live("claude".into());
+    observation.provider_session = Some(ferryx_daemon::daemon::protocol::AgentProviderSession {
+        launcher: None,
+        key: ferryx_daemon::daemon::protocol::AgentProviderSessionKey::SessionId,
+        id: "first".into(),
+        transcript_path: None,
+    });
+    let records = &daemon.service.pane_records;
+    records.observe(vec![observation.clone()]).await.unwrap();
+    observation.agent = AgentSighting::Left;
+    records.observe(vec![observation.clone()]).await.unwrap();
+    assert!(daemon.on_disk("p").unwrap().provider_session.is_some());
+
+    observation.agent = AgentSighting::Live("claude".into());
+    observation.provider_session = None;
+    records.observe(vec![observation]).await.unwrap();
+
+    assert_eq!(daemon.on_disk("p").unwrap().provider_session, None);
+}
