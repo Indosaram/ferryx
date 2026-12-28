@@ -3,8 +3,7 @@ use super::store::{put_layout, put_record};
 use ferryx_daemon::daemon::crash_supervisor::RestartLog;
 use ferryx_daemon::daemon::pane_continuity::generation::{
     older_start_logged, open_generation, read_remote_sessions, release_exited_predecessors,
-    DaemonStart, Generation, GenerationGap, GenerationStart, RemoteSessionsFile,
-    OLDER_VERSION_RAN,
+    DaemonStart, Generation, GenerationGap, GenerationStart, RemoteSessionsFile, OLDER_VERSION_RAN,
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
     ContinuityState, PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
@@ -265,7 +264,12 @@ fn continuity_generation_gap_handover_keeps_closed_records_closed() {
 fn continuity_generation_gap_draining_predecessor_is_cleared_and_stamped_on_exit() {
     let fixture = after_new_daemon();
     fixture.open(2, handover(1), &["a"], &[PREDECESSOR, 101]);
-    let listed = fixture.store().records().header.draining_predecessors.clone();
+    let listed = fixture
+        .store()
+        .records()
+        .header
+        .draining_predecessors
+        .clone();
     assert_eq!(listed.len(), 1, "an exited predecessor is not listed");
     fixture.write_remote("the predecessor's last write");
 
@@ -302,7 +306,11 @@ async fn continuity_generation_gap_own_remote_write_is_stamped() {
     };
     open_generation(&service.pane_continuity, &opened, &exited).expect("generation opened");
     assert_eq!(
-        service.pane_continuity.records().header.remote_sessions_digest,
+        service
+            .pane_continuity
+            .records()
+            .header
+            .remote_sessions_digest,
         None
     );
 

@@ -50,7 +50,9 @@ pub enum RemoteSessionsFile {
 pub enum DaemonStart {
     Cold,
     /// `predecessor_epoch` is the one its handshake reported; 0 when none was seen.
-    Handover { predecessor_epoch: u64 },
+    Handover {
+        predecessor_epoch: u64,
+    },
 }
 
 #[derive(Debug)]

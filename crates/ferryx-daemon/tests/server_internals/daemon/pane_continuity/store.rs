@@ -57,7 +57,10 @@ fn layout(revision: u64) -> SharedLayout {
     }
 }
 
-pub(super) fn put_record(store: &PaneContinuityStore, session_id: &str) -> Result<(), PaneStoreError> {
+pub(super) fn put_record(
+    store: &PaneContinuityStore,
+    session_id: &str,
+) -> Result<(), PaneStoreError> {
     store
         .update_records_blocking(|file| {
             file.records.insert(session_id.into(), record(session_id));
