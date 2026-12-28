@@ -419,6 +419,96 @@ fn a_machine_resume_of_a_live_conversation_names_its_session() {
 }
 
 #[test]
+fn a_pane_waits_while_the_processes_cannot_be_listed() {
+    isolated(
+        "single_resumer::a_pane_waits_while_the_processes_cannot_be_listed",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let mut lost = daemon.agent("lost", &id);
+            // Gone, so that only a listing can tell whether an unrecorded agent still runs.
+            lost.processes = vec![PaneProcess {
+                pid: i32::MAX as u32,
+                start_time: Some(1),
+            }];
+            daemon.seed(vec![lost]).await;
+            let failures = &daemon.service.recovery.listing_failures;
+
+            failures.store(usize::MAX, Ordering::SeqCst);
+            daemon.plan().await;
+            assert!(daemon.service.recovery.take_next().is_none());
+            let waiting = daemon.current("lost");
+            assert_eq!(
+                (waiting.session_id.as_str(), waiting.state),
+                ("lost", PaneState::Running)
+            );
+            match local_resume(&daemon, "client".into(), &id).await.unwrap() {
+                Err(SpawnError::Other(code)) => assert_eq!(code, "MACHINE_SERVICE_UNAVAILABLE"),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+
+            // One more failure while settling, then listings work: planned without a new start.
+            failures.store(1, Ordering::SeqCst);
+            let settling = daemon.service.settle_pending_restores();
+            tokio::time::timeout(Duration::from_secs(30), settling)
+                .await
+                .expect("settled in time");
+            assert_eq!(failures.load(Ordering::SeqCst), 0);
+            assert_eq!(daemon.current("lost").state, PaneState::Restoring);
+
+            // The check right before the spawn fails once as well.
+            failures.store(1, Ordering::SeqCst);
+            daemon.restore().await;
+            assert_eq!(failures.load(Ordering::SeqCst), 0);
+            let restored = daemon.current("lost");
+            assert_ne!(restored.session_id, "lost");
+            assert_eq!(restored.state, PaneState::Running);
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn a_live_replacement_without_the_claim_does_not_hide_a_survivor() {
+    isolated(
+        "single_resumer::a_live_replacement_without_the_claim_does_not_hide_a_survivor",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let live = local_resume(&daemon, "first".into(), &id)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut old = daemon.agent("old", &id);
+            old.state = PaneState::Restoring;
+            old.replacement_id = Some(live.clone());
+            old.processes = vec![PaneProcess {
+                pid: std::process::id(),
+                start_time: None,
+            }];
+            daemon.seed(vec![old]).await;
+
+            match local_resume(&daemon, "claimed".into(), &id).await.unwrap() {
+                Err(SpawnError::AgentSessionConflict {
+                    existing_session_id,
+                    ..
+                }) => assert_eq!(existing_session_id, live),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+            daemon.service.provider_session_claims.lock().clear();
+            match local_resume(&daemon, "unclaimed".into(), &id).await.unwrap() {
+                Err(SpawnError::AgentSurvived {
+                    existing_session_id,
+                    ..
+                }) => assert_eq!(existing_session_id, "old"),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
 fn a_conversation_whose_agent_survived_is_not_started_again() {
     isolated(
         "single_resumer::a_conversation_whose_agent_survived_is_not_started_again",

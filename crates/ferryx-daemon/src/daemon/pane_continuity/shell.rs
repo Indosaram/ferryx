@@ -337,16 +337,19 @@ impl DaemonSessionService {
         let existing = self.pane_records.get(&id);
         let survivor = match existing.clone() {
             Some(record) if record.kind == PaneKind::Agent => {
+                let listing = self.recovery.listing();
                 ferryx_foundation::task::spawn_blocking(move || {
-                    recovery::living_agent(&record, &Default::default()).map(|(process, command)| {
-                        (
-                            process.pid,
-                            command.unwrap_or_else(|| "unknown command".into()),
-                        )
-                    })
+                    recovery::living_agent(&record, &listing)
                 })
                 .await
                 .map_err(|error| error.to_string())?
+                .map_err(|_| UNAVAILABLE.to_string())?
+                .map(|(process, command)| {
+                    (
+                        process.pid,
+                        command.unwrap_or_else(|| "unknown command".into()),
+                    )
+                })
             }
             _ => None,
         };

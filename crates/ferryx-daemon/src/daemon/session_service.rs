@@ -656,6 +656,10 @@ impl std::hash::Hash for ProviderSessionClaimKey {
 }
 
 impl ProviderSessionClaimKey {
+    pub(crate) fn conversation(&self) -> &str {
+        &self.provider_id
+    }
+
     fn identity(&self) -> (&str, AgentProviderSessionKey, &str, Option<&str>) {
         let transcript = self
             .transcript_path

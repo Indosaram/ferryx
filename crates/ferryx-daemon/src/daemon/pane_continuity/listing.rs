@@ -3,7 +3,7 @@
 
 use super::generation::OLDER_VERSION_RAN;
 use super::records::{awaits_exit, client_view, endable};
-use super::recovery::{living_agent, process_alive, REASON_PROCESS_SURVIVED};
+use super::recovery::{living_agent, process_alive, Unlisted, REASON_PROCESS_SURVIVED};
 use super::shell::unrecorded_pane;
 use super::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
 use crate::daemon::protocol::{
@@ -28,6 +28,9 @@ const CLOSING_AGENT_EXIT_BOUND: Duration = Duration::from_secs(5);
 
 /// How a restore is told that the conversation's agent is still running.
 pub(super) const AGENT_PROCESS_SURVIVED: &str = "AGENT_PROCESS_SURVIVED";
+
+/// How a restore is told that nobody can see whether that agent is.
+pub(super) const PROCESSES_UNLISTED: &str = "PROCESSES_UNLISTED";
 
 /// Ends each process, signalled only while its pid and start time match; one that does not end
 /// fails the close.
@@ -171,8 +174,8 @@ impl DaemonSessionService {
 
     /// Agent panes, not running here, whose recorded process is still alive and on the
     /// conversation `startup` would run. A launch that continues without naming one is matched
-    /// by agent and directory. A pane whose live replacement runs the same conversation is not one:
-    /// the replacement's claim guards it, and Windows would take that agent for the old pane's.
+    /// by agent and directory. A pane whose live replacement holds the conversation's claim is not
+    /// one: that claim guards it, and Windows would take that agent for the old pane's.
     fn surviving_agents(
         &self,
         startup: Option<&TerminalStartup>,
@@ -239,14 +242,20 @@ impl DaemonSessionService {
         let Some(conversation) = record.provider_session.as_ref() else {
             return false;
         };
-        current != record.session_id
-            && self.session_is_live(&current)
-            && self
-                .pane_records
-                .get(&current)
-                .filter(|now| now.kind == PaneKind::Agent)
-                .and_then(|now| now.provider_session)
-                .is_some_and(|now| now.id.trim() == conversation.id.trim())
+        if current == record.session_id || !self.session_is_live(&current) {
+            return false;
+        }
+        // The harness that switches claims off has none to look for.
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("FERRYX_TEST_SKIP_RESUME_CLAIM").is_some() {
+            return true;
+        }
+        self.provider_session_claims
+            .lock()
+            .iter()
+            .any(|(claim, owner)| {
+                *owner == current && claim.conversation().trim() == conversation.id.trim()
+            })
     }
 
     /// Waits, briefly, for the agents of panes this daemon is closing or has closed to exit, so
@@ -318,25 +327,33 @@ impl DaemonSessionService {
             return Ok(());
         }
         let exited = exited.to_vec();
+        let listing = self.recovery.listing();
         let survivor = ferryx_foundation::task::spawn_blocking(move || {
-            candidates.into_iter().find_map(|mut record| {
+            for mut record in candidates {
                 // Kept at index 0 so that the rest still count as recorded agents.
                 for process in &mut record.processes {
                     if exited.contains(process) {
                         process.start_time = Some(0);
                     }
                 }
-                let (process, command) = living_agent(&record, &Default::default())?;
-                Some((record.session_id, process.pid, command))
-            })
+                if let Some((process, command)) = living_agent(&record, &listing)? {
+                    return Ok(Some((record.session_id, process.pid, command)));
+                }
+            }
+            Ok::<_, Unlisted>(None)
         })
         .await
         .map_err(|error| SpawnError::Other(error.to_string()))?;
+        let restoring = RESTORE_SPAWN.try_with(|_| ()).is_ok();
+        let Ok(survivor) = survivor else {
+            let code = if restoring { PROCESSES_UNLISTED } else { "MACHINE_SERVICE_UNAVAILABLE" };
+            return Err(SpawnError::Other(code.into()));
+        };
         let Some((existing_session_id, pid, command)) = survivor else {
             return Ok(());
         };
         // A restore must not show the survivor as a live session holding the conversation.
-        if RESTORE_SPAWN.try_with(|_| ()).is_ok() {
+        if restoring {
             return Err(SpawnError::Other(AGENT_PROCESS_SURVIVED.into()));
         }
         let names_it = match startup {
@@ -374,8 +391,10 @@ impl DaemonSessionService {
             .filter(|(id, _)| self.session_is_live(id))
             .flat_map(|(_, record)| record.processes)
             .collect();
+        let listing = self.recovery.listing();
         let processes = ferryx_foundation::task::spawn_blocking(move || {
-            if let Some((found, _)) = living_agent(&record, &Default::default()) {
+            // An agent missed here keeps refusing a resume through the closed record.
+            if let Ok(Some((found, _))) = living_agent(&record, &listing) {
                 // A Windows match by command line may belong to anyone: never ended.
                 if cfg!(unix) && !record.processes.contains(&found) {
                     record.processes.push(found);

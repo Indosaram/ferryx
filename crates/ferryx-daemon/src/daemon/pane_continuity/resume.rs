@@ -2,9 +2,11 @@
 //! proves the conversation and its directory first. A conversation that cannot be resumed leaves
 //! the pane interrupted, never replaced by a shell, and keeps no claim.
 
-use super::listing::AGENT_PROCESS_SURVIVED;
+use super::listing::{AGENT_PROCESS_SURVIVED, PROCESSES_UNLISTED};
 use super::records::RestoreSpawn;
-use super::recovery::{REASON_AGENT_NOT_RESUMABLE, REASON_PROCESS_SURVIVED};
+use super::recovery::{
+    FIRST_WRITE_RETRY, MAX_WRITE_RETRY, REASON_AGENT_NOT_RESUMABLE, REASON_PROCESS_SURVIVED,
+};
 use super::shell::{restore_shell, REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use super::store::{PaneContinuity, PaneRecord, PaneState};
 use crate::agent_accounts::{AccountProvider, AgentAccountStore};
@@ -32,6 +34,8 @@ enum Unresumed {
     /// The user has to act; retrying by itself cannot help.
     Interrupted(&'static str),
     Failed,
+    /// The machine's processes could not be listed, so the old agent may still run.
+    Unlisted,
     /// A close won; the record already says so.
     Cancelled,
 }
@@ -71,6 +75,7 @@ fn unresumed(error: SpawnError) -> Unresumed {
             "AGENT_NOT_INSTALLED" => Unresumed::Interrupted(REASON_AGENT_NOT_INSTALLED),
             "AGENT_RESUME_UNSUPPORTED" => Unresumed::Interrupted(REASON_AGENT_NOT_RESUMABLE),
             AGENT_PROCESS_SURVIVED => Unresumed::Interrupted(REASON_PROCESS_SURVIVED),
+            PROCESSES_UNLISTED => Unresumed::Unlisted,
             "PANE_RESTORE_CANCELLED" => Unresumed::Cancelled,
             _ => Unresumed::Failed,
         },
@@ -84,11 +89,28 @@ impl DaemonSessionService {
     pub(super) async fn resume_pane(
         &self,
         record: PaneRecord,
-        claim: Option<SpawnClaim>,
+        mut claim: Option<SpawnClaim>,
     ) -> Result<(), String> {
         let session_id = record.session_id.clone();
         let workspace_id = record.workspace_id.clone();
-        let (state, reason) = match self.try_resume(record, claim).await {
+        let mut delay = FIRST_WRITE_RETRY;
+        let resumed = loop {
+            let resumed = self.try_resume(record.clone(), claim.take()).await;
+            if !matches!(resumed, Err(Unresumed::Unlisted)) {
+                break resumed;
+            }
+            // The pane stays restoring; nothing tells when a listing can be taken again.
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(MAX_WRITE_RETRY);
+            if self.pane_records.is_stopping() {
+                return Err("MACHINE_SERVICE_UNAVAILABLE".into());
+            }
+            let current = self.pane_records.get(&session_id);
+            if current.is_none_or(|record| record.state != PaneState::Restoring) {
+                break Err(Unresumed::Cancelled);
+            }
+        };
+        let (state, reason) = match resumed {
             Ok(()) => return Ok(()),
             Err(Unresumed::LiveIn(existing)) if self.session_is_live(&existing) => {
                 self.show_live_session(session_id, &workspace_id, existing)
@@ -97,7 +119,7 @@ impl DaemonSessionService {
             }
             Err(Unresumed::Cancelled) => return Err(PANE_NOT_RESTORABLE.into()),
             Err(Unresumed::Interrupted(reason)) => (PaneContinuityState::Interrupted, reason),
-            Err(Unresumed::LiveIn(_) | Unresumed::Failed) => {
+            Err(Unresumed::LiveIn(_) | Unresumed::Unlisted | Unresumed::Failed) => {
                 (PaneContinuityState::Failed, REASON_SPAWN_FAILED)
             }
         };

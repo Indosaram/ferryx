@@ -31,6 +31,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 #[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "test-support")]
 use tokio::sync::oneshot;
 
 /// An exit this close before a shutdown or reboot is taken to be caused by it.
@@ -41,8 +43,8 @@ const BOOT_TIME_JITTER_MS: u64 = 10_000;
 pub(super) const SURVIVAL_MS: u64 = 10 * 60 * 1000;
 /// Restores without surviving [`SURVIVAL_MS`] after which only the user starts one.
 pub const MAX_RESTORE_ATTEMPTS: u32 = 2;
-const FIRST_WRITE_RETRY: Duration = Duration::from_millis(200);
-const MAX_WRITE_RETRY: Duration = Duration::from_secs(30);
+pub(super) const FIRST_WRITE_RETRY: Duration = Duration::from_millis(200);
+pub(super) const MAX_WRITE_RETRY: Duration = Duration::from_secs(30);
 
 pub const REASON_WORKSPACE_MISSING: &str = "workspaceMissing";
 pub const REASON_WORKTREE_MISSING: &str = "worktreeMissing";
@@ -75,12 +77,16 @@ pub struct RecoveryPlan {
     absent_hibernated: Mutex<Vec<String>>,
     /// The plan, while its records could not be written.
     unwritten_records: Mutex<Option<Arc<PlanInput>>>,
-    /// The part of the plan waiting for processes that are still ending.
+    /// The part of the plan waiting for processes that are still ending, or, without any, for a
+    /// process listing.
     dying: Mutex<Option<(Arc<PlanInput>, Vec<PaneProcess>)>>,
     /// The records header this daemon could not stamp yet. While set, nothing is planned or
     /// restored.
     pub(super) unopened: Mutex<Option<Arc<PendingGeneration>>>,
     unwritten_layouts: AtomicBool,
+    /// How many of the next process listings fail.
+    #[cfg(feature = "test-support")]
+    pub listing_failures: Arc<AtomicUsize>,
     /// Holds the next planning until the test releases it.
     #[cfg(feature = "test-support")]
     pub planning_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -92,6 +98,14 @@ pub struct RecoveryPlan {
 }
 
 impl RecoveryPlan {
+    pub(super) fn listing(&self) -> Listing {
+        Listing {
+            #[cfg(feature = "test-support")]
+            failures: Arc::clone(&self.listing_failures),
+            ..Default::default()
+        }
+    }
+
     /// The next pane to restore, in replaced-id order.
     pub fn take_next(&self) -> Option<QueuedRestore> {
         self.queue.lock().pop_front()
@@ -160,18 +174,36 @@ const DYING_PROCESS_BOUND: std::time::Duration = std::time::Duration::from_secs(
 
 enum Verdict {
     Keep,
+    /// Judge it again: whether its agent still runs could not be seen.
+    Wait,
     /// Restore under a new id, or under the record's own id when `reuse_id`.
     Restore { reuse_id: bool },
 }
 
 /// The process listing of one recovery pass, taken when first needed.
 #[derive(Default)]
-pub(super) struct Listing(std::cell::OnceCell<Option<ProcessSnapshot>>);
+pub(super) struct Listing {
+    taken: std::cell::OnceCell<Option<ProcessSnapshot>>,
+    #[cfg(feature = "test-support")]
+    failures: Arc<AtomicUsize>,
+}
+
+/// The processes could not be listed, so an agent nobody recorded may still run.
+#[derive(Debug)]
+pub(super) struct Unlisted;
 
 impl Listing {
-    fn get(&self) -> Option<&ProcessSnapshot> {
-        self.0
+    fn get(&self) -> Result<&ProcessSnapshot, Unlisted> {
+        self.taken
             .get_or_init(|| {
+                #[cfg(feature = "test-support")]
+                if self
+                    .failures
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                    .is_ok()
+                {
+                    return None;
+                }
                 crate::terminal::foreground::capture_process_snapshot()
                     .inspect_err(|error| {
                         tracing::warn!(%error, "Listing processes for a lost pane failed");
@@ -179,12 +211,24 @@ impl Listing {
                     .ok()
             })
             .as_ref()
+            .ok_or(Unlisted)
     }
 }
 
 pub(super) fn process_alive(process: &PaneProcess) -> bool {
-    ferryx_foundation::util::process_start_time(process.pid)
-        .is_some_and(|started| process.start_time.is_none_or(|recorded| recorded == started))
+    let is_it = |started: u64| process.start_time.is_none_or(|recorded| recorded == started);
+    match ferryx_foundation::util::process_start_time(process.pid) {
+        Some(started) => is_it(started),
+        // One that may not be opened still runs; the listing dates it without opening it.
+        #[cfg(windows)]
+        None if !crate::terminal::foreground::process_exited(process.pid) => {
+            match crate::terminal::foreground::listed_start_time(process.pid) {
+                Ok(listed) => listed.is_some_and(is_it),
+                Err(_) => true,
+            }
+        }
+        None => false,
+    }
 }
 
 /// Whether the daemon can bring the pane back itself. An agent it cannot prove the working
@@ -235,40 +279,60 @@ fn parked_as_missing(record: &PaneRecord) -> bool {
 /// An agent of the pane's family in the session its child led, no older than that child. A child
 /// pid that now names another process proves nothing.
 #[cfg(unix)]
-fn session_agent(record: &PaneRecord, listing: &Listing) -> Option<PaneProcess> {
-    let (leader, agent) = (record.processes.first()?, record.agent_type.as_deref()?);
-    let leader_started = leader.start_time?;
+fn session_agent(
+    record: &PaneRecord,
+    listing: &Listing,
+) -> Result<Option<PaneProcess>, Unlisted> {
+    let (Some(leader), Some(agent)) = (record.processes.first(), record.agent_type.as_deref())
+    else {
+        return Ok(None);
+    };
+    let Some(leader_started) = leader.start_time else {
+        return Ok(None);
+    };
     if ferryx_foundation::util::process_start_time(leader.pid)
         .is_some_and(|started| started != leader_started)
     {
-        return None;
+        return Ok(None);
     }
-    let snapshot = listing.get()?;
-    let pid = snapshot.agent_in_session(leader.pid, agent)?;
-    let started = ferryx_foundation::util::process_start_time(pid)?;
-    (started >= leader_started).then_some(PaneProcess {
-        pid,
-        start_time: Some(started),
-    })
+    let found = listing.get()?.agent_in_session(leader.pid, agent);
+    Ok(found.and_then(|pid| {
+        let started = ferryx_foundation::util::process_start_time(pid)?;
+        (started >= leader_started).then_some(PaneProcess {
+            pid,
+            start_time: Some(started),
+        })
+    }))
 }
 
 /// Windows has no sessions to search, and the processes of a closed pseudoconsole do not all end
 /// with the daemon at once (one still starting, or busy in its close handler). A command line that
 /// names this conversation finds them, recorded or not.
 #[cfg(windows)]
-fn session_agent(record: &PaneRecord, listing: &Listing) -> Option<PaneProcess> {
-    let agent = record.agent_type.as_deref()?;
-    let conversation = &record.provider_session.as_ref()?.id;
-    let snapshot = listing.get()?;
-    let pid = snapshot.resuming(agent, conversation)?;
-    // An exited one has no start time left to read.
-    let start_time = Some(ferryx_foundation::util::process_start_time(pid)?);
-    Some(PaneProcess { pid, start_time })
+fn session_agent(
+    record: &PaneRecord,
+    listing: &Listing,
+) -> Result<Option<PaneProcess>, Unlisted> {
+    let (Some(agent), Some(provider)) =
+        (record.agent_type.as_deref(), record.provider_session.as_ref())
+    else {
+        return Ok(None);
+    };
+    let found = listing.get()?.resuming(agent, &provider.id);
+    Ok(found.and_then(|pid| {
+        let start_time = ferryx_foundation::util::process_start_time(pid);
+        // Without a start time it exited meanwhile, or may not be opened.
+        (start_time.is_some() || !crate::terminal::foreground::process_exited(pid))
+            .then_some(PaneProcess { pid, start_time })
+    }))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn session_agent(_record: &PaneRecord, _listing: &Listing) -> Option<PaneProcess> {
-    None
+fn session_agent(
+    _record: &PaneRecord,
+    _listing: &Listing,
+) -> Result<Option<PaneProcess>, Unlisted> {
+    Ok(None)
 }
 
 /// The process that keeps this pane's conversation from being started again, with its command
@@ -276,21 +340,23 @@ fn session_agent(_record: &PaneRecord, _listing: &Listing) -> Option<PaneProcess
 pub(super) fn living_agent(
     record: &PaneRecord,
     listing: &Listing,
-) -> Option<(PaneProcess, Option<String>)> {
-    let agent = record.agent_type.as_deref()?;
+) -> Result<Option<(PaneProcess, Option<String>)>, Unlisted> {
+    let Some(agent) = record.agent_type.as_deref() else {
+        return Ok(None);
+    };
     for (index, process) in record.processes.iter().enumerate() {
         if !process_alive(process) {
             continue;
         }
         // On Windows the listing says whether an agent is this process or still runs under it.
         #[cfg(windows)]
-        if let Some(snapshot) = listing.get() {
+        if let Ok(snapshot) = listing.get() {
             let Some(pid) = snapshot.living(process.pid, agent) else {
                 continue;
             };
             let start_time = ferryx_foundation::util::process_start_time(pid);
             let command = crate::terminal::foreground::process_command(pid);
-            return Some((PaneProcess { pid, start_time }, command));
+            return Ok(Some((PaneProcess { pid, start_time }, command)));
         }
         let command = crate::terminal::foreground::process_command(process.pid);
         // Entries after the pane's child were recorded as its agent. On Windows this is reached
@@ -302,12 +368,13 @@ pub(super) fn living_agent(
                     || !crate::terminal::foreground::is_shell_command(command)
             });
         if blocks {
-            return Some((process.clone(), command));
+            return Ok(Some((process.clone(), command)));
         }
     }
-    let found = session_agent(record, listing)?;
-    let command = crate::terminal::foreground::process_command(found.pid);
-    Some((found, command))
+    Ok(session_agent(record, listing)?.map(|found| {
+        let command = crate::terminal::foreground::process_command(found.pid);
+        (found, command)
+    }))
 }
 
 /// Records an agent that outlived its pane's child before the daemon first observed it.
@@ -316,7 +383,10 @@ fn adopt_unobserved_agent(record: &mut PaneRecord, listing: &Listing) {
     // close ends what the record holds.
     if cfg!(unix)
         && record.kind == PaneKind::Agent && !record.processes.iter().any(process_alive) {
-        record.processes.extend(session_agent(record, listing));
+        // Without a listing `living_agent` says so too, and the pane waits.
+        if let Ok(found) = session_agent(record, listing) {
+            record.processes.extend(found);
+        }
     }
 }
 
@@ -357,13 +427,13 @@ fn classify(
     adopt_unobserved_agent(record, listing);
     // Only a living agent keeps an agent pane from coming back; any process keeps a shell pane.
     let alive = if record.kind == PaneKind::Agent && record.agent_type.is_some() {
-        living_agent(record, listing).is_some()
+        living_agent(record, listing).map(|found| found.is_some())
     } else {
-        record.processes.iter().any(process_alive)
+        Ok(record.processes.iter().any(process_alive))
     };
     // A handover only continues the restores its predecessor had not started or decided.
     let carried = evidence.handover && !awaits_exit(record);
-    if carried && (record.state != PaneState::Restoring || alive) {
+    if carried && (record.state != PaneState::Restoring || matches!(alive, Ok(true))) {
         return Verdict::Keep;
     }
     if record.continuity.reason.as_deref()
@@ -372,6 +442,12 @@ fn classify(
         record.state = PaneState::NotRunning;
         return Verdict::Keep;
     }
+    let Ok(alive) = alive else {
+        if record.state == PaneState::Running {
+            mark_awaiting_exit(record);
+        }
+        return Verdict::Wait;
+    };
     if alive {
         park(record, PaneContinuityState::Interrupted, REASON_PROCESS_SURVIVED);
         return Verdict::Keep;
@@ -469,16 +545,18 @@ pub(super) fn file_restore(
     Some(next_id)
 }
 
-/// Classifies every record and allocates the replacements. Returns the ids to restore.
+/// Classifies every record and allocates the replacements. Returns the ids to restore, and those
+/// to judge again.
 fn plan_records(
     file: &mut PaneRecords,
     evidence: &Evidence,
     held: &HashSet<String>,
     ids: &HashSet<String>,
+    listing: &Listing,
     workspace: &dyn Fn(&PaneRecord) -> Workspace,
-) -> Vec<String> {
+) -> (Vec<String>, HashSet<String>) {
     let mut queued = Vec::new();
-    let listing = Listing::default();
+    let mut waiting = HashSet::new();
     let ordered: Vec<String> = file
         .records
         .keys()
@@ -494,12 +572,17 @@ fn plan_records(
             continue;
         }
         let before = record.clone();
-        let verdict = classify(record, evidence, &listing, workspace);
+        let verdict = classify(record, evidence, listing, workspace);
         if *record != before {
             record.updated_at_ms = evidence.now_ms;
         }
-        let Verdict::Restore { reuse_id } = verdict else {
-            continue;
+        let reuse_id = match verdict {
+            Verdict::Keep => continue,
+            Verdict::Wait => {
+                waiting.insert(id);
+                continue;
+            }
+            Verdict::Restore { reuse_id } => reuse_id,
         };
         queued.extend(file_restore(file, &id, reuse_id, evidence.now_ms));
     }
@@ -525,7 +608,7 @@ fn plan_records(
             record.updated_at_ms = evidence.now_ms;
         }
     }
-    queued
+    (queued, waiting)
 }
 
 pub(super) fn for_each_leaf(pane: &mut SharedPane, visit: &mut impl FnMut(&mut SharedPane)) {
@@ -813,8 +896,8 @@ impl DaemonSessionService {
     async fn defer_dying_panes(&self, input: Arc<PlanInput>) -> Arc<PlanInput> {
         let store = Arc::clone(&self.pane_continuity);
         let candidates = Arc::clone(&input);
+        let listing = self.recovery.listing();
         let found = ferryx_foundation::task::spawn_blocking(move || {
-            let listing = Listing::default();
             let mut dying = Vec::new();
             let mut deferred = HashSet::new();
             for (id, record) in &store.records().records {
@@ -833,10 +916,13 @@ impl DaemonSessionService {
                 }
                 let blocking: Vec<PaneProcess> =
                     if record.kind == PaneKind::Agent && record.agent_type.is_some() {
-                        living_agent(record, &listing)
-                            .map(|(process, _)| process)
-                            .into_iter()
-                            .collect()
+                        match living_agent(record, &listing) {
+                            Ok(found) => found.map(|(process, _)| process).into_iter().collect(),
+                            Err(Unlisted) => {
+                                deferred.insert(id.clone());
+                                continue;
+                            }
+                        }
                     } else {
                         record.processes.iter().filter(|p| process_alive(p)).cloned().collect()
                     };
@@ -896,6 +982,8 @@ impl DaemonSessionService {
         let metadata = Arc::clone(&self.session_metadata);
         let claims = Arc::clone(&self.spawn_claims);
         let ssh_panes = self.remote_sessions_path.with_file_name("paired_ssh_panes.json");
+        let listing = self.recovery.listing();
+        let evidence = input.evidence;
         let planned = ferryx_foundation::task::spawn_blocking(move || {
             let evidence = &input.evidence;
             let mut held: HashSet<String> = terminals.list_sessions().into_iter().collect();
@@ -912,10 +1000,11 @@ impl DaemonSessionService {
                     .cloned(),
             );
             let workspace = |record: &PaneRecord| Self::pane_workspace(&workspaces, record);
-            let Ok((restores, absent)) = store.update_records_blocking(|file| {
+            let Ok((restores, absent, waiting)) = store.update_records_blocking(|file| {
                 file.header.host_boot_time_ms =
                     evidence.boot_time_ms.or(file.header.host_boot_time_ms);
-                let queued = plan_records(file, evidence, &held, &input.ids, &workspace);
+                let (queued, waiting) =
+                    plan_records(file, evidence, &held, &input.ids, &listing, &workspace);
                 let restores: Vec<PaneRecord> = queued
                     .iter()
                     .filter_map(|id| file.records.get(id).cloned())
@@ -928,7 +1017,7 @@ impl DaemonSessionService {
                     })
                     .cloned()
                     .collect();
-                Ok::<_, Infallible>((restores, absent))
+                Ok::<_, Infallible>((restores, absent, waiting))
             })?;
             let records = store.records();
             // The records hold the mapping, so a failure here loses nothing.
@@ -966,10 +1055,19 @@ impl DaemonSessionService {
                 .filter(|record| matches!(workspace(record), Workspace::Missing(_)))
                 .map(|record| record.session_id)
                 .collect();
-            Ok::<_, PaneStoreError>((queue, pending, absent, orphans, layouts))
+            Ok::<_, PaneStoreError>((queue, pending, absent, orphans, layouts, waiting))
         })
         .await??;
-        let (queue, pending, absent, orphans, layouts) = planned;
+        let (queue, pending, absent, orphans, layouts, waiting) = planned;
+        if !waiting.is_empty() {
+            let mut dying = self.recovery.dying.lock();
+            let (mut ids, processes) = dying
+                .take()
+                .map(|(input, processes)| (input.ids.clone(), processes))
+                .unwrap_or_default();
+            ids.extend(waiting);
+            *dying = Some((Arc::new(PlanInput { evidence, ids }), processes));
+        }
         match layouts {
             Ok(()) => self
                 .layout_generation
@@ -1026,7 +1124,13 @@ impl DaemonSessionService {
                 let Some((input, processes)) = dying else {
                     break;
                 };
-                wait_for_exits(processes).await;
+                if processes.is_empty() {
+                    // Only a listing is missing; nothing tells when one can be taken again.
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_WRITE_RETRY);
+                } else {
+                    wait_for_exits(processes).await;
+                }
                 *self.recovery.unwritten_records.lock() = Some(input);
                 continue;
             };
