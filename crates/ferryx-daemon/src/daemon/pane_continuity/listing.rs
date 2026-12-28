@@ -350,7 +350,18 @@ impl DaemonSessionService {
         {
             return None;
         }
-        match self.pane_records.get(session_id).map(client_view) {
+        let mut pane = self.pane_records.get(session_id);
+        // Nothing has been judged yet: a pane whose process is gone is still to be restored.
+        if self.recovery_unopened() {
+            if let Some(record) = pane
+                .as_mut()
+                .filter(|record| record.state == PaneState::Running)
+            {
+                record.state = PaneState::Restoring;
+                record.continuity.state = PaneContinuityState::Restoring;
+            }
+        }
+        match pane.map(client_view) {
             Some(record) => (record.replacement_id.is_none()
                 && matches!(record.state, PaneState::Restoring | PaneState::NotRunning)
                 && matches!(

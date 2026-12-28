@@ -239,7 +239,7 @@ fn mark_gap(records: &mut PaneRecords, gap: GenerationGap, held: &HashSet<String
 }
 
 /// What this start knows that the store does not.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GenerationStart {
     pub epoch: u64,
     pub start: DaemonStart,
@@ -259,13 +259,18 @@ pub struct Generation {
     pub previous: PaneRecordsHeader,
 }
 
-/// Decides whether there is a gap, applies it to the store and stamps the header with this
-/// daemon. Blocking; call it once per start, before this daemon writes either file.
-pub fn open_generation(
-    store: &PaneContinuityStore,
-    start: &GenerationStart,
-    start_time_of: &dyn Fn(u32) -> Option<u64>,
-) -> Result<Generation, PaneStoreError> {
+/// Everything this start learned from the files the previous daemon left, and what follows from
+/// it. Kept until the header is stamped: this daemon's own writes would change that evidence.
+#[derive(Debug)]
+pub struct PendingGeneration {
+    start: GenerationStart,
+    gap: GenerationGap,
+    previous: PaneRecordsHeader,
+    remote_sessions: RemoteSessionsFile,
+}
+
+/// Blocking; call it once per start, before this daemon writes either file.
+pub fn read_generation(store: &PaneContinuityStore, start: GenerationStart) -> PendingGeneration {
     let previous = store.records().header.clone();
     let older_start = match (&start.crash_log, store.records_modified_ms()) {
         (Some(path), Some(since_ms)) => match std::fs::read(path) {
@@ -295,6 +300,30 @@ pub fn open_generation(
         older_start_logged: older_start || older_owner,
         remote_sessions: &remote_sessions,
     });
+    PendingGeneration {
+        start,
+        gap,
+        previous,
+        remote_sessions,
+    }
+}
+
+/// Applies the gap to the store and stamps the header with this daemon. Blocking; a failed call
+/// leaves the old epoch and can be repeated. `opened` holds the sessions started since the read.
+pub fn stamp_generation(
+    store: &PaneContinuityStore,
+    pending: &PendingGeneration,
+    opened: &HashSet<String>,
+    start_time_of: &dyn Fn(u32) -> Option<u64>,
+) -> Result<Generation, PaneStoreError> {
+    let PendingGeneration {
+        start,
+        gap,
+        previous,
+        remote_sessions,
+    } = pending;
+    let gap = *gap;
+    let held: HashSet<String> = start.held.union(opened).cloned().collect();
     // Before the header: a crash in between leaves the old epoch, so the gap is found again.
     if gap == GenerationGap::OlderVersionHandedOver {
         let Ok(()) = store.update_layouts_blocking(|file| {
@@ -303,12 +332,12 @@ pub fn open_generation(
         })?;
     }
     let Ok(()) = store.update_records_blocking(|file| {
-        mark_gap(file, gap, &start.held);
+        mark_gap(file, gap, &held);
         file.header.daemon_epoch = start.epoch;
         // The marker belonged to the previous daemon; `Generation::previous` still carries it.
         file.header.stopping = false;
         file.header.stopping_at_ms = None;
-        stamp_header(&mut file.header, remote_sessions);
+        stamp_header(&mut file.header, remote_sessions.clone());
         let draining = &mut file.header.draining_predecessors;
         draining.retain(|process| is_running(process, start_time_of));
         for &pid in &start.predecessor_pids {
@@ -325,7 +354,20 @@ pub fn open_generation(
         }
         Ok::<_, Infallible>(())
     })?;
-    Ok(Generation { gap, previous })
+    Ok(Generation {
+        gap,
+        previous: previous.clone(),
+    })
+}
+
+/// [`read_generation`] and [`stamp_generation`] in one step.
+pub fn open_generation(
+    store: &PaneContinuityStore,
+    start: &GenerationStart,
+    start_time_of: &dyn Fn(u32) -> Option<u64>,
+) -> Result<Generation, PaneStoreError> {
+    let pending = read_generation(store, start.clone());
+    stamp_generation(store, &pending, &HashSet::new(), start_time_of)
 }
 
 fn is_running(process: &PaneProcess, start_time_of: &dyn Fn(u32) -> Option<u64>) -> bool {

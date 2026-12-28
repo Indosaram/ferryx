@@ -1101,3 +1101,52 @@ fn a_close_that_races_a_running_restore_leaves_nothing_behind() {
         },
     );
 }
+
+#[test]
+fn a_slow_retry_does_not_block_the_retry_of_another_pane() {
+    isolated(
+        "single_resumer::a_slow_retry_does_not_block_the_retry_of_another_pane",
+        |daemon| async move {
+            let (slow, quick) = (uuid(), uuid());
+            let mut agent = closed_agent_still_exiting(&daemon, &slow).await;
+            daemon.store(&quick, &daemon.repo);
+            let parked = |session_id: &str, conversation_id: &str| {
+                let mut record = daemon.agent(session_id, conversation_id);
+                record.state = PaneState::NotRunning;
+                record.continuity.state = PaneContinuityState::Failed;
+                record
+            };
+            daemon
+                .seed(vec![parked("slow", &slow), parked("quick", &quick)])
+                .await;
+            let (waiting, mut waits) = tokio::sync::mpsc::unbounded_channel();
+            *daemon.service.workspace_service.transaction_probe.write() =
+                Some(Arc::new(move |stage| {
+                    if stage == "sessionAwaitingClosingAgent" {
+                        let _ = waiting.send(());
+                    }
+                }));
+            let service = daemon.service.clone();
+            let first = tokio::spawn(async move { service.retry_pane_restore("slow").await });
+            tokio::time::timeout(BOUND, waits.recv())
+                .await
+                .expect("the first retry waits for the old agent")
+                .unwrap();
+
+            tokio::time::timeout(BOUND, daemon.service.retry_pane_restore("quick"))
+                .await
+                .expect("the second retry is not blocked")
+                .unwrap();
+            assert!(!first.is_finished());
+
+            drop(agent.stdin.take());
+            tokio::time::timeout(BOUND, first)
+                .await
+                .expect("the first retry finished")
+                .unwrap()
+                .unwrap();
+            agent.wait().unwrap();
+            daemon.close_all().await;
+        },
+    );
+}

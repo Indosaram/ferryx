@@ -287,6 +287,7 @@ impl<T: ContinuityFile> Document<T> {
             writer: Mutex::new(()),
             current,
             writes_closed,
+            closed_changes: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -369,6 +370,8 @@ pub struct PaneContinuityStore {
     records: Arc<Document<PaneRecords>>,
     views: Arc<Document<WorkspaceViews>>,
     writes_closed: Arc<RwLock<bool>>,
+    /// Follows `writes_closed`, for writers waiting out a handover.
+    closed_changes: tokio::sync::watch::Sender<bool>,
 }
 
 impl PaneContinuityStore {
@@ -389,13 +392,22 @@ impl PaneContinuityStore {
                 Arc::clone(&writes_closed),
             )),
             writes_closed,
+            closed_changes: tokio::sync::watch::Sender::new(false),
         }
+    }
+
+    /// Returns once writes are open; never, after a handover that committed.
+    pub async fn writes_open(&self) {
+        let mut closed = self.closed_changes.subscribe();
+        // The sender is this store's own, so the channel cannot close meanwhile.
+        let _ = closed.wait_for(|closed| !*closed).await;
     }
 
     /// Blocking: waits for the writes in progress. While closed, every update is refused with
     /// [`PaneStoreError::HandedOver`] and every file stays as it is.
     pub fn set_writes_closed(&self, closed: bool) {
         *self.writes_closed.write() = closed;
+        self.closed_changes.send_replace(closed);
     }
 
     /// Blocking: hands `read` the committed records while holding the writer, so no write can

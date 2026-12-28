@@ -657,7 +657,8 @@ impl PaneRecorder {
                 }
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(MAX_RETRY);
-                // Writes closed by a handover reopen when it fails.
+                // Writes closed by a handover reopen when it fails, and only then.
+                recorder.store.writes_open().await;
                 if let Err(error) = recorder.apply(|_| ()).await {
                     tracing::debug!(%error, "Pane records still not saved");
                 }
