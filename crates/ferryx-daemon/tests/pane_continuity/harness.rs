@@ -1,5 +1,6 @@
 //! Daemon child processes, stub agents and the pairing relay the scenarios share.
 
+use axum::extract::{ws::WebSocketUpgrade, FromRequestParts as _};
 use ferryx_daemon::daemon::client::DaemonClient;
 use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse};
 use ferryx_daemon_client::paired_host::client::OperationRequest;
@@ -10,7 +11,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -576,7 +577,7 @@ fn write_stubs(bin: &Path, exe: &Path, address: &str) {
 #[derive(Default)]
 pub struct Route {
     port: Mutex<u16>,
-    pub cut: AtomicBool,
+    pub cut: watch::Sender<bool>,
 }
 
 fn relay_router(route: Arc<Route>) -> axum::Router {
@@ -585,10 +586,10 @@ fn relay_router(route: Arc<Route>) -> axum::Router {
         async move {
             use axum::http::StatusCode;
             use axum::response::IntoResponse as _;
-            if route.cut.load(Ordering::SeqCst) {
+            if *route.cut.borrow() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            let (parts, body) = request.into_parts();
+            let (mut parts, body) = request.into_parts();
             let port = *route.port.lock().unwrap();
             let url = format!(
                 "http://127.0.0.1:{port}{}",
@@ -597,6 +598,10 @@ fn relay_router(route: Arc<Route>) -> axum::Router {
                     .path_and_query()
                     .map_or("/", |value| value.as_str())
             );
+            if let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+                let url = url.replacen("http", "ws", 1);
+                return forward_socket(upgrade, &parts.headers, url, route.cut.subscribe()).await;
+            }
             let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
             let mut forward = reqwest::Client::new()
                 .request(parts.method.as_str().parse().unwrap(), url)
@@ -623,6 +628,81 @@ fn relay_router(route: Arc<Route>) -> axum::Router {
                     .insert("content-type", kind.parse().unwrap());
             }
             response
+        }
+    })
+}
+
+/// Forwards a terminal socket to the owner until either side ends it or the route is cut.
+async fn forward_socket(
+    upgrade: WebSocketUpgrade,
+    headers: &axum::http::HeaderMap,
+    url: String,
+    mut cut: watch::Receiver<bool>,
+) -> axum::response::Response {
+    use axum::extract::ws::Message as Down;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message as Up};
+
+    const PROTOCOL: &str = "sec-websocket-protocol";
+    let mut request = url.into_client_request().unwrap();
+    for (name, value) in headers {
+        let handshake = name == "host"
+            || name == "connection"
+            || name == "upgrade"
+            || (name.as_str().starts_with("sec-websocket-") && name.as_str() != PROTOCOL);
+        if !handshake {
+            request.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    let (owner, answer) = match tokio_tungstenite::connect_async(request).await {
+        Ok(connected) => connected,
+        Err(tokio_tungstenite::tungstenite::Error::Http(refused)) => {
+            return refused.status().into_response();
+        }
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let chosen = answer
+        .headers()
+        .get(PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let upgrade = match chosen {
+        Some(protocol) => upgrade.protocols([protocol]),
+        None => upgrade,
+    };
+    upgrade.on_upgrade(move |client| async move {
+        let (mut to_client, mut from_client) = client.split();
+        let (mut to_owner, mut from_owner) = owner.split();
+        loop {
+            tokio::select! {
+                _ = async { let _ = cut.wait_for(|cut| *cut).await; } => break,
+                message = from_client.next() => {
+                    let message = match message {
+                        Some(Ok(Down::Text(text))) => Up::Text(text.as_str().into()),
+                        Some(Ok(Down::Binary(bytes))) => Up::Binary(bytes),
+                        Some(Ok(Down::Ping(bytes))) => Up::Ping(bytes),
+                        Some(Ok(Down::Pong(bytes))) => Up::Pong(bytes),
+                        _ => break,
+                    };
+                    if to_owner.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                message = from_owner.next() => {
+                    let message = match message {
+                        Some(Ok(Up::Text(text))) => Down::Text(text.as_str().into()),
+                        Some(Ok(Up::Binary(bytes))) => Down::Binary(bytes),
+                        Some(Ok(Up::Ping(bytes))) => Down::Ping(bytes),
+                        Some(Ok(Up::Pong(bytes))) => Down::Pong(bytes),
+                        _ => break,
+                    };
+                    if to_client.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            }
         }
     })
 }

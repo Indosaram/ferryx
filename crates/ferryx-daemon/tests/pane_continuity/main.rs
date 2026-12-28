@@ -116,6 +116,14 @@ fn stub_process() {
         "cwd": std::env::current_dir().unwrap(),
     });
     writeln!(stream, "{hello}").unwrap();
+    // Answers a probe typed into the pane, so that a test sees input arrive and output return.
+    std::thread::spawn(|| {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if line.starts_with("probe ") {
+                println!("got {line}");
+            }
+        }
+    });
     for line in std::io::BufReader::new(stream).lines() {
         let Ok(line) = line else { break };
         match line.split_once(' ') {

@@ -1,10 +1,9 @@
 //! Scenarios A-K of the pane continuity plan.
 
 use crate::harness::{bounded, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE};
-use ferryx_daemon::daemon::protocol::DaemonResponse;
+use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonStreamMessage};
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Test switches the daemon reads in `test-support` builds.
@@ -220,6 +219,31 @@ fn content_tab(id: &str, kind: &str, content: Value) -> Value {
     let mut tab = tab(id, kind, Value::Null);
     tab["content"] = content;
     tab
+}
+
+/// What a tab looks like beyond its sessions: order, label, pin, and every split.
+fn shape(tabs: &Value) -> Value {
+    fn node(tree: &Value) -> Value {
+        match tree["type"].as_str() {
+            Some("split") => json!([
+                tree["direction"],
+                tree["ratio"].as_f64(),
+                node(&tree["first"]),
+                node(&tree["second"]),
+            ]),
+            _ => tree["leafId"].clone(),
+        }
+    }
+    let tabs = tabs.as_array().into_iter().flatten();
+    tabs.map(|tab| {
+        json!([
+            tab["id"],
+            tab["label"],
+            tab["pinned"].as_bool().unwrap_or(false),
+            node(&tab["paneTree"]),
+        ])
+    })
+    .collect()
 }
 
 /// `(tab id, standalone content)` in display order.
@@ -475,9 +499,15 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
         json!({"paneKind": "browser", "url": "https://example.com/"}),
     );
     let terminal = tab("t1", "terminal", split(leaf(&first), leaf(&second)));
+    let mut arranged = terminal.clone();
+    arranged["label"] = json!("renamed");
+    arranged["pinned"] = json!(true);
+    arranged["paneTree"]["direction"] = json!("vertical");
+    arranged["paneTree"]["ratio"] = json!(0.25);
     let steps = [
         json!([tab("t1", "terminal", leaf(&first))]),
         json!([terminal.clone()]),
+        json!([arranged]),
         json!([terminal.clone(), file.clone(), browser.clone()]),
         json!([browser.clone(), terminal.clone(), file.clone()]),
         json!([browser, file]),
@@ -502,6 +532,7 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
         };
         assert_eq!(leaves(&seen.1), leaves(tabs), "step {index}");
         assert_eq!(contents(&seen.1), contents(tabs), "step {index}");
+        assert_eq!(shape(&seen.1), shape(tabs), "step {index}");
     }
 }
 
@@ -722,15 +753,84 @@ async fn scenario_f_network_cut_keeps_the_process() {
     publish_from_owner(&pair, json!([tab("t", "terminal", leaf(&pane))])).await;
     let (revision, seen) = viewer_layout(&pair, None).await;
     let pid = process(&pair, &pane).pid;
-    pair.route.cut.store(true, Ordering::SeqCst);
+    let proxy = attach(&pair, &pane.session).await;
+    let client = pair.viewer.client();
+    let attached = bounded("the viewer's attach", client.attach(&proxy, None)).await;
+    let mut stream = attached.expect("attach the proxy").messages;
+    let generation = connection_until(&mut stream, "the proxy to connect", "Connected").await;
+    probe(&pair, &proxy, generation, &mut stream, "probe before-cut").await;
+    pair.route.cut.send_replace(true);
+    message_until(&mut stream, "the proxy to report the loss", |message| {
+        matches!(message, DaemonStreamMessage::RemoteStatus { state, .. }
+            if format!("{state:?}") != "Connected")
+    })
+    .await;
     let request = json!({"kind": "layoutGet", "workspaceId": WORKSPACE, "worktreeKey": null,
         "afterRevision": null});
     assert!(pair.operation(request).await.is_err(), "the route is cut");
-    pair.route.cut.store(false, Ordering::SeqCst);
+    pair.route.cut.send_replace(false);
+    let generation = connection_until(&mut stream, "the proxy to reconnect", "Connected").await;
+    probe(&pair, &proxy, generation, &mut stream, "probe after-cut").await;
     let (after, again) = viewer_layout(&pair, None).await;
     assert_eq!((after, leaves(&again)), (revision, leaves(&seen)));
     assert_eq!(process(&pair, &pane).pid, pid);
     assert_eq!(pair.stubs.starts(&conversation(1)), 1);
+}
+
+type Messages = tokio::sync::mpsc::Receiver<DaemonStreamMessage<'static>>;
+
+async fn message_until(
+    stream: &mut Messages,
+    what: &str,
+    mut done: impl FnMut(&DaemonStreamMessage<'static>) -> bool,
+) {
+    bounded(what, async {
+        loop {
+            let message = stream.recv().await;
+            let message = message.unwrap_or_else(|| panic!("the stream ended before {what}"));
+            if done(&message) {
+                return;
+            }
+        }
+    })
+    .await;
+}
+
+/// Waits for the proxy to report `wanted` and returns its control generation.
+async fn connection_until(stream: &mut Messages, what: &str, wanted: &str) -> u64 {
+    let mut found = 0;
+    message_until(stream, what, |message| match message {
+        DaemonStreamMessage::RemoteStatus {
+            state, generation, ..
+        } if format!("{state:?}") == wanted => {
+            found = *generation;
+            true
+        }
+        _ => false,
+    })
+    .await;
+    found
+}
+
+/// Types `line` into the proxy and waits for the pane's process to answer it.
+async fn probe(pair: &Pair, proxy: &str, generation: u64, stream: &mut Messages, line: &str) {
+    let client = pair.viewer.client();
+    let input = format!("{line}\r").into_bytes();
+    let write = client.write_terminal_at_generation(proxy, Some(generation), input);
+    bounded("input through the proxy", write)
+        .await
+        .expect("write through the proxy");
+    let answer = format!("got {line}");
+    let mut seen = Vec::new();
+    message_until(stream, &answer, |message| {
+        match message {
+            DaemonStreamMessage::Output { data, .. } => seen.extend_from_slice(data),
+            DaemonStreamMessage::Lagged { history, .. } => seen.extend_from_slice(history),
+            _ => {}
+        }
+        String::from_utf8_lossy(&seen).contains(&answer)
+    })
+    .await;
 }
 
 #[cfg(unix)]
@@ -898,7 +998,15 @@ async fn scenario_i_old_requests_and_a_host_without_the_capability() {
     let pane = spawn(&pair, "shell", None).await;
     let tabs = json!([tab("t", "terminal", leaf(&pane))]);
     publish_from_viewer(&pair, &tabs).await;
-    assert_eq!(leaves(&owner_layout(&pair, None).await.1), leaves(&tabs));
+    // An older desktop's long poll names no pending leaves.
+    let old = pair
+        .owner
+        .request(json!({"type": "layoutGet", "workspaceId": WORKSPACE}))
+        .await;
+    let DaemonResponse::LayoutOk { layout } = old else {
+        panic!("layoutGet without pendingLeaves: {old:?}");
+    };
+    assert_eq!(leaves(&serde_json::to_value(layout.tabs).unwrap()), leaves(&tabs));
     let capabilities = pair
         .operation(json!({"kind": "capabilities"}))
         .await
@@ -913,6 +1021,23 @@ async fn scenario_i_old_requests_and_a_host_without_the_capability() {
     row.as_object_mut().unwrap().remove("continuity");
     serde_json::from_value::<ferryx_daemon_client::remote::machine_protocol::Session>(row)
         .expect("a row from an older host");
+    // An older client's close has no `removePanes`: the session ends, and the layout is left
+    // for that client to publish.
+    let closed = device_pane(&pair).await;
+    publish_from_owner(&pair, json!([tab("old", "terminal", leaf(&closed))])).await;
+    let proxy = attach(&pair, &closed.session).await;
+    let response = pair
+        .viewer
+        .request(json!({"type": "close", "sessionId": proxy}))
+        .await;
+    assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+    pair.stubs
+        .until("closed process to end", |stubs| {
+            stubs.iter().all(|stub| stub.pid != closed.pid || !stub.alive)
+        })
+        .await;
+    let (_, tabs) = owner_layout(&pair, None).await;
+    assert_eq!(session_of(&tabs, &closed.leaf), closed.session, "{tabs}");
 }
 
 /// The second machine's desktop asks for `removePanes`; a host that does not advertise the
@@ -1230,25 +1355,38 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
     .await;
     assert_eq!(viewer_layout(&pair, None).await.1.as_array().unwrap().len(), 2);
     let pid = process(&pair, &pane).pid;
-    let proxy = if from_viewer {
-        let proxy = attach(&pair, &pane.session).await;
+    let proxy = attach(&pair, &pane.session).await;
+    let viewer = pair.viewer.client();
+    let attached = bounded("the viewer's attach", viewer.attach(&proxy, None)).await;
+    let mut stream = attached.expect("attach the proxy").messages;
+    connection_until(&mut stream, "the proxy to connect", "Connected").await;
+    if from_viewer {
         close_on_viewer(&pair, &proxy).await;
-        Some(proxy)
     } else {
         let response = pair
             .owner
             .request(json!({"type": "close", "sessionId": pane.session, "removePanes": true}))
             .await;
         assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
-        None
-    };
+    }
     assert_gone_everywhere(&pair, &pane.session, pid).await;
-    if let Some(proxy) = proxy {
+    if from_viewer {
         let client = pair.viewer.client();
         let listed = bounded("the viewer's session list", client.list_sessions())
             .await
             .expect("sessions");
         assert!(!listed.contains(&proxy), "the proxy outlived the close: {listed:?}");
+    } else {
+        message_until(&mut stream, "the second machine's pane to end", |message| {
+            match message {
+                DaemonStreamMessage::Exit { .. } => true,
+                DaemonStreamMessage::RemoteStatus { state, .. } => {
+                    format!("{state:?}") == "Expired"
+                }
+                _ => false,
+            }
+        })
+        .await;
     }
 }
 
