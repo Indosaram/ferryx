@@ -2,6 +2,7 @@
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneState,
     PaneStoreError, PANE_LAYOUTS_FILE_NAME, PANE_RECORDS_FILE_NAME,
+    WORKSPACE_VIEWS_FILE_NAME,
 };
 use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::remote::machine_protocol::{SharedLayout, SharedPane, SharedTab};
@@ -224,7 +225,21 @@ fn written_files_are_owner_only() {
     let store = PaneContinuityStore::load(directory.path());
     put_record(&store, "a").expect("records written");
     put_layout(&store, 1).expect("layouts written");
-    for name in [PANE_RECORDS_FILE_NAME, PANE_LAYOUTS_FILE_NAME] {
+    store
+        .update_views_blocking(|file| {
+            let view = serde_json::from_value(serde_json::json!({
+                "workspaceId": "ws", "revision": 1, "worktreeOrder": [], "marks": [],
+            }));
+            file.views.insert("ws".into(), view.expect("view"));
+            Ok::<_, Infallible>(())
+        })
+        .expect("views written")
+        .expect("accepted");
+    for name in [
+        PANE_RECORDS_FILE_NAME,
+        PANE_LAYOUTS_FILE_NAME,
+        WORKSPACE_VIEWS_FILE_NAME,
+    ] {
         let mode = std::fs::metadata(directory.path().join(name))
             .expect("metadata")
             .permissions()

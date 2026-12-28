@@ -300,6 +300,19 @@ async fn input_to_a_replaced_id_is_refused_and_not_redirected() {
     };
 
     assert!(refused);
+    // Input arrives in order, so anything the replacement was sent before this shows first.
+    let replacement = daemon.current("lost").session_id;
+    daemon
+        .service
+        .terminal_service
+        .write_input_operation(&replacement, 0, b"echo own-input\n".to_vec())
+        .unwrap()
+        .await
+        .unwrap();
+    let output = daemon
+        .output(&replacement, |text| text.contains("own-input"))
+        .await;
+    assert!(!output.contains("stale-input"), "{output}");
     daemon.close_all().await;
 }
 

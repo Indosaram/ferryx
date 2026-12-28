@@ -48,7 +48,8 @@ Standalone background daemon managing persistent terminal PTY processes, session
 - **Files**: `pane-layouts.v1.json`, `pane-records.v1.json` and `workspace-views.v1.json` sit beside
   `remote_sessions.json`, 0600 on Unix (no mode or ACL is set on Windows), one writer per file. State is on disk before the daemon
   acknowledges it (a new pane still opens if its record cannot be written). An unreadable file is
-  renamed to `<name>.corrupt-<ms>` and read as empty. They never hold terminal output,
+  renamed to `<name>.corrupt-<ms>` and read as empty, except that a pane records file whose header
+  parses keeps every readable record: it is copied aside under that name, then replaced atomically. They never hold terminal output,
   environment variables, tokens or command arguments.
 - **Shell**: a record keeps the pane's shell and a restored pane opens in it. If that program is
   gone, the pane uses the default shell and prints a notice.
