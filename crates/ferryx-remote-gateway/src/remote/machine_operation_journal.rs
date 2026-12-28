@@ -401,6 +401,11 @@ impl MachineOperationJournal {
 
     fn refresh_locked(&self, state: &mut JournalState) -> Result<std::fs::File, String> {
         state.store.as_ref().map_err(Clone::clone)?;
+        // The first write of a new data directory may be this one.
+        std::fs::create_dir_all(self.path.parent().expect("journal parent")).map_err(|error| {
+            tracing::warn!(%error, path = %self.path.display(), "no machine journal directory");
+            "MACHINE_SERVICE_UNAVAILABLE"
+        })?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]

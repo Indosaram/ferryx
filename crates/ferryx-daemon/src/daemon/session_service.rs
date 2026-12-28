@@ -640,6 +640,12 @@ pub struct ProviderSessionClaimKey {
     transcript_path: Option<String>,
 }
 
+/// Lets the continuity harness show that its duplicate check fails without the claim.
+#[cfg(feature = "test-support")]
+pub(crate) fn resume_claims_are_off() -> bool {
+    std::env::var_os("FERRYX_TEST_SKIP_RESUME_CLAIM").is_some()
+}
+
 /// The conversation id names the claim; the transcript path stands in only where there is none.
 impl PartialEq for ProviderSessionClaimKey {
     fn eq(&self, other: &Self) -> bool {
@@ -687,9 +693,8 @@ impl ProviderSessionClaimKey {
     }
 
     pub fn from_startup(startup: Option<&TerminalStartup>) -> Option<Self> {
-        // Lets the continuity harness show that its duplicate check fails without the claim.
         #[cfg(feature = "test-support")]
-        if std::env::var_os("FERRYX_TEST_SKIP_RESUME_CLAIM").is_some() {
+        if resume_claims_are_off() {
             return None;
         }
         if let Some(TerminalStartup::AgentLaunch { command, args, .. }) = startup {

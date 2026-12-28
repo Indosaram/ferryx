@@ -63,22 +63,26 @@ Standalone background daemon managing persistent terminal PTY processes, session
 - **Survivors**: starting a conversation whose agent still runs is refused with
   `AGENT_SESSION_CONFLICT` (`AGENT_CONTINUE_CONFLICT` for a local continue) and
   `details.survivorPid`, `details.survivorCommand`; Retry on that pane is refused with
-  `PANE_NOT_RESTORABLE`. Closing the pane ends the process, after the close has passed its checks.
+  `PANE_NOT_RESTORABLE`. Closing the pane ends its recorded processes after the close has
+  passed its checks, and on Unix also an agent found in the pane's session; on Windows an agent
+  found only by its command line is left running.
 - **Windows**: a pane whose processes are still ending is judged up to 5 s after readiness, and
   agents are also found by their resume command line. A recorded agent that is gone with nothing
   left under its shell counts as ended. A child is never older than its parent (pids are reused),
   and only an orphan of the same logon session, born after the pane's shell, may count for the pane.
-- **Process listing failed** (any OS): "could not look" is never "gone". The pane waits, holding
+- **Process listing failed** (any OS): "could not look" is never "gone". An agent pane waits, holding
   no spawn guard or restore slot, and is judged again once a listing works; a client's resume gets
-  the retryable `MACHINE_SERVICE_UNAVAILABLE`. On Windows a pane with a recorded process that still
-  runs does not wait: it is parked as `processSurvived` and needs Retry.
+  the retryable `MACHINE_SERVICE_UNAVAILABLE`. It does not wait if a recorded process already
+  proves a survivor (on Unix one that is not just a shell, on Windows any that still runs): it is
+  parked as `processSurvived` and needs Retry.
 - **Older release in between** (`generation.rs`): seen by a crash-log start line without
   `continuity=1`, a `remote_sessions.json` that differs from the stamp in the records header, or a
   newer `owner.json` of another epoch without the continuity mark (a marked `owner.json` carries the
   unmarked one it replaced). Linux and macOS clear
   `owner.json` with the runtime dir at reboot, leaving the first two. Running and restoring records
-  then become `interrupted` (`olderVersionRan`). A handover from an older release shows it through
-  the predecessor's epoch: unheld records that had not ended are left not running, and stored layouts
+  the daemon could resume then become `interrupted` (`olderVersionRan`); an agent it cannot resume
+  is judged by its process instead, giving `processSurvived` or `agentNotResumable`.
+  A handover from an older release shows it through the predecessor's epoch: unheld records that had not ended are left not running, and stored layouts
   are emptied once the new header is on disk (`layouts_stale` makes a later start finish this).
 - **Startup order**: stamp the generation header, then plan recovery, holding the spawn and
   conversation claims, before any client is accepted; spawn after readiness, 3 panes at a time. While
@@ -90,6 +94,9 @@ Standalone background daemon managing persistent terminal PTY processes, session
   Describing or attaching a replaced id answers not-found with `details.replacementSessionId`.
 - **One resumer**: the daemon alone resumes panes marked `continuity.owned`; clients render and
   rebind them. Other panes keep the client path. Shell commands are never run again.
+- **Seen by clients**: list rows of current SSH panes carry no continuity. `inventoryInvalidated`
+  (paired clients) and `local_panes_changed` (this machine's windows) fire when a pane becomes
+  unsaved and when it is saved again; clients do not poll.
 - **Recorded end**: a client ends a remote pane only on its owner's word (`paneEnded` on a session
   lookup, `endedOnTarget` in an SSH status, `exited`, or an ended continuity). A pane with no record
   is lost and may be resumed once, through the owner's claim.

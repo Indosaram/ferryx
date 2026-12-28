@@ -247,7 +247,7 @@ impl DaemonSessionService {
         }
         // The harness that switches claims off has none to look for.
         #[cfg(feature = "test-support")]
-        if std::env::var_os("FERRYX_TEST_SKIP_RESUME_CLAIM").is_some() {
+        if crate::daemon::session_service::resume_claims_are_off() {
             return true;
         }
         self.provider_session_claims

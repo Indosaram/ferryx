@@ -903,6 +903,12 @@ impl ProcessSnapshot {
         living_in(&rows, pid, agent, command, listing::has_exited)
     }
 
+    /// The start time of `pid` in the unit of `process_start_time`, read without opening it.
+    pub fn start_time(&self, pid: u32) -> Option<u64> {
+        let process = self.processes.iter().find(|process| process.pid == pid)?;
+        u64::try_from(process.created?).ok()
+    }
+
     /// The living agent of a command line that resumes `conversation`.
     pub fn resuming(&self, agent: &str, conversation: &str) -> Option<u32> {
         self.processes
@@ -1001,15 +1007,6 @@ pub fn process_command(pid: u32) -> Option<String> {
 #[cfg(windows)]
 pub fn process_exited(pid: u32) -> bool {
     listing::has_exited(pid)
-}
-
-/// The start time of `pid` in the unit of `process_start_time`, read without opening it.
-#[cfg(windows)]
-pub fn listed_start_time(pid: u32) -> std::io::Result<Option<u64>> {
-    Ok(listing::sample()?
-        .into_iter()
-        .find(|process| process.pid == pid)
-        .and_then(|process| u64::try_from(process.created?).ok()))
 }
 
 pub fn runs_agent(command: &str, agent: &str) -> bool {

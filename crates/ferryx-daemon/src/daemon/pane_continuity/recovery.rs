@@ -234,22 +234,27 @@ impl Listing {
             .as_ref()
             .ok_or(Unlisted)
     }
+
+    fn shows_alive(&self, process: &PaneProcess) -> bool {
+        let is_it = |started: u64| process.start_time.is_none_or(|recorded| recorded == started);
+        match ferryx_foundation::util::process_start_time(process.pid) {
+            Some(started) => is_it(started),
+            // One that may not be opened still runs; the listing dates it without opening it.
+            #[cfg(windows)]
+            None if !crate::terminal::foreground::process_exited(process.pid) => {
+                match self.get() {
+                    Ok(snapshot) => snapshot.start_time(process.pid).is_some_and(is_it),
+                    Err(Unlisted) => true,
+                }
+            }
+            None => false,
+        }
+    }
 }
 
+/// For a caller without a listing of its own.
 pub(super) fn process_alive(process: &PaneProcess) -> bool {
-    let is_it = |started: u64| process.start_time.is_none_or(|recorded| recorded == started);
-    match ferryx_foundation::util::process_start_time(process.pid) {
-        Some(started) => is_it(started),
-        // One that may not be opened still runs; the listing dates it without opening it.
-        #[cfg(windows)]
-        None if !crate::terminal::foreground::process_exited(process.pid) => {
-            match crate::terminal::foreground::listed_start_time(process.pid) {
-                Ok(listed) => listed.is_some_and(is_it),
-                Err(_) => true,
-            }
-        }
-        None => false,
-    }
+    Listing::default().shows_alive(process)
 }
 
 /// Whether the daemon can bring the pane back itself. An agent it cannot prove the working
@@ -366,7 +371,7 @@ pub(super) fn living_agent(
         return Ok(None);
     };
     for (index, process) in record.processes.iter().enumerate() {
-        if !process_alive(process) {
+        if !listing.shows_alive(process) {
             continue;
         }
         // On Windows the listing says whether an agent is this process or still runs under it.
@@ -403,7 +408,9 @@ fn adopt_unobserved_agent(record: &mut PaneRecord, listing: &Listing) {
     // A Windows match is by command line: it may refuse a resume but is never recorded, since a
     // close ends what the record holds.
     if cfg!(unix)
-        && record.kind == PaneKind::Agent && !record.processes.iter().any(process_alive) {
+        && record.kind == PaneKind::Agent
+        && !record.processes.iter().any(|process| listing.shows_alive(process))
+    {
         // Without a listing `living_agent` says so too, and the pane waits.
         if let Ok(found) = session_agent(record, listing) {
             record.processes.extend(found);
@@ -467,7 +474,7 @@ fn classify(
     let alive = if record.kind == PaneKind::Agent && record.agent_type.is_some() {
         living_agent(record, listing).map(|found| found.is_some())
     } else {
-        Ok(record.processes.iter().any(process_alive))
+        Ok(record.processes.iter().any(|process| listing.shows_alive(process)))
     };
     // A handover only continues the restores its predecessor had not started or decided.
     let carried = evidence.handover && !awaits_exit(record);
@@ -959,7 +966,7 @@ impl DaemonSessionService {
                             }
                         }
                     } else {
-                        record.processes.iter().filter(|p| process_alive(p)).cloned().collect()
+                        record.processes.iter().filter(|p| listing.shows_alive(p)).cloned().collect()
                     };
                 if !blocking.is_empty() {
                     dying.extend(blocking);
@@ -1220,7 +1227,6 @@ impl DaemonSessionService {
         }
     }
 
-    /// Queues the waiting restores whose directory is there now and parks the others.
     /// Stamps the records header, or keeps what is needed to try again.
     pub async fn open_pane_generation_or_defer(
         &self,
@@ -1266,6 +1272,7 @@ impl DaemonSessionService {
         self.recovery_unopened() || self.recovery.unwritten_records.lock().is_some()
     }
 
+    /// Queues the waiting restores whose directory is there now and parks the others.
     async fn judge_absent_panes(&self) {
         let pending = std::mem::take(&mut *self.recovery.pending.lock());
         let hibernated = std::mem::take(&mut *self.recovery.absent_hibernated.lock());
