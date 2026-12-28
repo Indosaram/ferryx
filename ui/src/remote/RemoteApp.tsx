@@ -3442,9 +3442,15 @@ export const RemoteHostConnection: React.FC<{
         const heldSid = pendingSid ?? preferredSid ?? requestedSessionId;
         /* A host that restored this pane lists it under a new id: the selection, the message box
            draft and the remembered pick move there, and nothing is started. */
+        /* A lookup that fails says nothing about the held pane: it is neither replaced nor cleared. */
+        let heldUnknown = false;
         const replacement = await findHeldReplacement(heldSid, inventory, async (path) => {
           const detail = await activeTunnelConnection.transport.fetchLike(path, { headers: authHeaders });
           return tunnelRawToResponse(detail);
+        }).catch((error: unknown) => {
+          console.warn("The computer did not say what replaced the held terminal:", error);
+          heldUnknown = true;
+          return undefined;
         });
         const candidateSid = replacement?.sessionId ?? heldSid;
         const candidateEpoch = replacement
@@ -3492,7 +3498,7 @@ export const RemoteHostConnection: React.FC<{
           sid = samePrevious?.sessionId ?? null;
           activeTitle = samePrevious?.title ?? null;
           isRunning = samePrevious ? samePrevious.running !== false : false;
-        } else if (candidateSid && inventory?.completeness !== "complete") {
+        } else if (candidateSid && (heldUnknown || inventory?.completeness !== "complete")) {
           /* Absence in a partial or unknown answer is not evidence the terminal is gone,
              so the session the UI already shows stays selected. */
           sid = requestedSessionId;

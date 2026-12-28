@@ -990,6 +990,29 @@ describe("RemoteApp machine inventory selection", () => {
     expect(harness.sessionCreatePosts()).toEqual([]);
   });
 
+  it.each([
+    ["is rejected", () => { throw new Error("tunnel closed"); }],
+    ["answers a 404 that is not JSON", () => ({ status: 404, headers: {}, body: new TextEncoder().encode("Not Found") })],
+  ])("keeps the held pane and the list updating when its lookup %s", async (_how, answer) => {
+    const added = "s-3c-gamma";
+    const harness = await attachSecondSession();
+    const lookup = vi.fn(answer);
+    hostAnswers.set(`/api/v1/sessions/${SID_SECOND}`, lookup);
+    const rows = [session(SID_FIRST, "alpha-shell"), session(added, "gamma-shell")];
+    harness.setSessions(rows);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
+    });
+    await openContextPicker();
+
+    await waitFor(() => {
+      expect(lookup).toHaveBeenCalled();
+      expect(sessionRow(/gamma/)).not.toBeNull();
+    });
+    expect(harness.terminalPaths().some((path) => path.includes(SID_FIRST) || path.includes(added))).toBe(false);
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
   it("asks the owner to restore a pane that ended there when Retry is pressed", async () => {
     const restorePath = `/api/v1/sessions/${SID_SECOND}/restore`;
     const harness = await attachSecondSession();
