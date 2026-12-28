@@ -1217,12 +1217,17 @@ describe("App SSH project lifecycle", () => {
       expect(native.spawnTerminal).not.toHaveBeenCalled();
       expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
 
+      // Saves made while the close was pending still hold the tab; only a later one counts.
+      native.saveSession.mockClear();
       await act(async () => {
         closePending.resolve();
         await closePending.promise;
-        await vi.advanceTimersByTimeAsync(1000);
       });
       expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
+      // The save is debounced from an effect that only runs once the act above has flushed.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
       expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
 
       // Debounced session persistence must save the now-empty workspace so the closed SSH tab
