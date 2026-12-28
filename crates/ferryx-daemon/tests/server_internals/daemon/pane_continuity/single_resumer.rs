@@ -19,6 +19,7 @@ use ferryx_daemon::remote::server::agent_control_service::handle_fenced;
 use ferryx_daemon::remote::server::create_remote_router;
 use ferryx_daemon::remote::{DeviceAccessScope, DevicePermission};
 use ferryx_foundation::scoped_contracts::Epoch;
+use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
 use std::{
     io::BufRead as _,
     net::SocketAddr,
@@ -1068,6 +1069,14 @@ fn a_close_that_races_a_running_restore_leaves_nothing_behind() {
                 .expect("the restore spawned")
                 .unwrap();
             let replacement = daemon.current("parked").session_id;
+            // Watched before the close, so the watch names the process the held restore spawned.
+            let pid = daemon
+                .service
+                .terminal_service
+                .get_session(&replacement)
+                .and_then(|session| session.pid())
+                .expect("the restore spawned a process");
+            let exit = ExitWatch::observe(pid).unwrap();
 
             tokio::time::timeout(BOUND, daemon.service.handle_close("parked"))
                 .await
@@ -1079,6 +1088,14 @@ fn a_close_that_races_a_running_restore_leaves_nothing_behind() {
                 .expect("the restore finished")
                 .unwrap()
                 .expect_err("a closed pane is not restored");
+            match exit {
+                ExitObservation::Exited => {}
+                ExitObservation::Watch(watch) => tokio::time::timeout(BOUND, watch.exited())
+                    .await
+                    .expect("the restored process ended")
+                    .unwrap(),
+                ExitObservation::Unsupported => panic!("no exit events on this host"),
+            }
 
             assert!(daemon.service.terminal_service.list_sessions().is_empty());
             let records = daemon.service.pane_continuity.records().records;
