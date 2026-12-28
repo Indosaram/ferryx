@@ -381,10 +381,11 @@ async function openWithoutDesktop(restoreRefused = true) {
   vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
     if (path.endsWith("/restore") && restoreRefused) return json({ error: { code: "PANE_NOT_RESTORABLE",
+      message: "This pane cannot be restored.", retryable: false, requestId: "req-1",
       details: { survivorPid: 4242, survivorCommand: "codex" } } }, 409);
     if (init?.method === "POST") return json({});
-    if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", machineId: "direct-host",
-      capabilities: ["paneContinuityV1"] });
+    if (path === "/api/v1/capabilities") return json({ apiVersion: 1, schemaMajor: 1, daemonEpoch: "7", platform: "linux",
+      accessScope: "machine", permission: "control", machineId: "direct-host", capabilities: ["paneContinuityV1"] });
     if (path === "/api/v1/sessions") return json({
       revision: "1", completeness: "complete", sessions: rows, unavailableWorkspaceIds: [],
     });
@@ -399,9 +400,12 @@ async function openWithoutDesktop(restoreRefused = true) {
       { workspaceId: "ws-direct", identity: null, path: "/repo", head: "111", branch: "main", bare: false,
         detached: false, locked: null, prunable: null, managed: false, root: true },
     ] });
+    // get_workspace_state with no published selection: the first project, and its first live session.
     if (path === "/api/v1/workspace/state") return json({
-      activeContext: { sessionId: "s-live", terminalTabs: [{ id: "s-live", sessionId: "s-live", label: "Terminal" }] },
-      projects: [], sessions: [],
+      projects: [{ workspaceId: "ws-direct", worktrees: [{ worktreeSlug: null, worktreeLabel: "main" }] }],
+      activeContext: { workspaceId: "ws-direct", sessionId: "s-live", attentionInventory: [],
+        terminalTabs: [{ id: "s-live", sessionId: "s-live", label: "Terminal" }] },
+      activeWorkspaceId: "ws-direct", worktrees: [], sessions: [],
     });
     return json({}, 404);
   }) as unknown as typeof fetch));
