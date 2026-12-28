@@ -1749,6 +1749,116 @@ async fn a_close_the_owner_lost_the_outcome_of_is_sent_again_under_a_new_id() {
     outcome.unwrap();
 }
 
+/// The owner stopped after journaling a close and before marking the pane, then restored it: the
+/// close names a session its list no longer has, under a request whose outcome is unknown.
+/// `with_target` is whether the saved close still names the terminal.
+async fn close_of_a_pane_restored_under_another_id(with_target: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let owner = fixture.host.session_service();
+        let mut held = owner.hold_machine_closes_for_test();
+        let device = fixture.host_state.auth_manager.list_devices()[0].id.clone();
+        let closing = tokio::spawn({
+            let (sessions, local) = (sessions.clone(), local.clone());
+            async move {
+                sessions
+                    .close_with(&local, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let (request, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        let _ = reply.send(Err("HOST_UNAVAILABLE".into()));
+        tokio::time::timeout(Duration::from_secs(30), closing)
+            .await??
+            .map_err(anyhow::Error::msg)?;
+
+        // Make the live session the replacement of the one the saved close names.
+        let lost = uuid::Uuid::new_v4().to_string();
+        // Recovery points every earlier id straight at the current one, however often the pane
+        // was restored, and the current row names only the one before it.
+        let mut replaced = owner
+            .pane_records
+            .get(&remote)
+            .ok_or_else(|| anyhow::anyhow!("the owner has no record of the pane"))?;
+        replaced.session_id = lost.clone();
+        replaced.state = crate::daemon::pane_continuity::store::PaneState::Restoring;
+        replaced.replacement_id = Some(remote.clone());
+        owner.pane_records.stage(replaced);
+        let listing = owner
+            .machine_sessions_routed(crate::scoped_contracts::Epoch(1))
+            .await
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            listing
+                .sessions
+                .iter()
+                .all(|row| row.target.session_id != lost),
+            "the owner still lists the replaced id"
+        );
+        let path = sessions.close_intents_path();
+        let saved = std::fs::read_to_string(&path)?;
+        anyhow::ensure!(saved.contains(&remote), "the close was not saved: {saved}");
+        let mut saved = saved.replace(&remote, &lost);
+        if !with_target {
+            // A close that never learned the terminal looks it up in the list.
+            let mut file: serde_json::Value = serde_json::from_str(&saved)?;
+            forget_targets(&mut file);
+            saved = file.to_string();
+        }
+        std::fs::write(&path, saved)?;
+        if with_target {
+            owner.leave_outcome_unknown_for_test(&device, &request);
+        }
+
+        let (mut sent, ()) = answer_until(&mut held, Ok(()), async {
+            while !sessions.close_intents().await.is_empty() {
+                sessions.flush_close_intents().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        sent.dedup();
+
+        anyhow::ensure!(sent.len() == 1, "the close was not sent once: {sent:?}");
+        anyhow::ensure!(
+            !fixture.host.terminal_service().list_sessions().contains(&remote),
+            "the pane the user closed is still running"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+fn forget_targets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("target");
+            map.values_mut().for_each(forget_targets);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(forget_targets),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn a_close_the_owner_journaled_but_never_marked_ends_the_restored_pane() {
+    close_of_a_pane_restored_under_another_id(true).await;
+}
+
+#[tokio::test]
+async fn a_close_without_a_terminal_ends_the_pane_that_replaced_it() {
+    close_of_a_pane_restored_under_another_id(false).await;
+}
+
 #[tokio::test]
 async fn a_retryable_refusal_keeps_the_close_pending() {
     let root = tempfile::tempdir().unwrap();
