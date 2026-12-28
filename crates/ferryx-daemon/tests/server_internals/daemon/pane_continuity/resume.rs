@@ -503,7 +503,9 @@ fn an_agent_lost_in_two_crashes_fails_while_others_return() {
     isolated(
         "resume::an_agent_lost_in_two_crashes_fails_while_others_return",
         |mut daemon| async move {
-            let bad = daemon.agent("bad", &uuid());
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let bad = daemon.agent("bad", &id);
             daemon.seed(vec![bad]).await;
             for attempt in 1..=2 {
                 daemon.lose("bad").await;
@@ -514,7 +516,9 @@ fn an_agent_lost_in_two_crashes_fails_while_others_return() {
                 daemon = daemon.crash().await;
             }
             daemon.lose("bad").await;
-            let good = daemon.agent("good", &uuid());
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let good = daemon.agent("good", &id);
             daemon.seed(vec![good]).await;
             daemon.lose("good").await;
 
@@ -525,6 +529,7 @@ fn an_agent_lost_in_two_crashes_fails_while_others_return() {
             assert_eq!(bad.state, PaneState::NotRunning);
             assert_eq!(bad.continuity.state, PaneContinuityState::Failed);
             assert_eq!(daemon.current("good").state, PaneState::Running);
+            daemon.close_all().await;
         },
     );
 }

@@ -11,7 +11,8 @@
 //!
 //! Fields a newer daemon added are ignored on load and dropped by the next write. A file that
 //! cannot be read, does not decode or names another schema version is set aside as
-//! `<name>.corrupt-<ms>` and read as empty.
+//! `<name>.corrupt-<ms>` and read as empty; of a records file, every record that parses on its own
+//! is kept when the header does, and the file is copied aside before those replace it.
 
 use super::generation::{stamp_generation, PendingGeneration};
 use crate::daemon::protocol::PaneContinuityState;
@@ -360,7 +361,8 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
             Ok(value) => format!("unsupported schema version {}", value.schema_version()),
             Err(error) => {
                 kept = T::salvage(&bytes)
-                    .filter(|value| value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION);
+                    .filter(|value| value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION)
+                    .map(|value| (value, bytes));
                 error.to_string()
             }
         },
@@ -371,6 +373,26 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
     let mut quarantine = path.as_os_str().to_owned();
     quarantine.push(format!(".corrupt-{now_ms}"));
     let quarantine = PathBuf::from(quarantine);
+    if let Some((kept, damaged)) = kept {
+        // The original stays until the replacement is on disk, so whatever fails here, the next
+        // start finds the readable records again.
+        let replaced = write_aside(&quarantine, &damaged)
+            .and_then(|()| write_private_json(path, &kept));
+        match replaced {
+            Ok(()) => tracing::warn!(
+                %problem,
+                path = %quarantine.display(),
+                "pane continuity file copied aside; keeping its readable records"
+            ),
+            Err(error) => tracing::warn!(
+                %problem,
+                %error,
+                path = %path.display(),
+                "Could not rewrite the readable pane records"
+            ),
+        }
+        return kept;
+    }
     match std::fs::rename(path, &quarantine) {
         Ok(()) => tracing::warn!(
             %problem,
@@ -384,14 +406,19 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
             "pane continuity file unusable and not set aside; starting empty"
         ),
     }
-    let Some(kept) = kept else {
-        return T::default();
-    };
-    // Written back at once: a daemon that changes nothing must not leave the good part only aside.
-    if let Err(error) = write_private_json(path, &kept) {
-        tracing::warn!(%error, path = %path.display(), "Could not rewrite the readable pane records");
-    }
-    kept
+    T::default()
+}
+
+/// Writes an owner-only copy of a damaged file and waits until it is on disk.
+fn write_aside(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// The daemon's durable pane layouts and pane records.

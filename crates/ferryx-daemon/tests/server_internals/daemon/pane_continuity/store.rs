@@ -172,15 +172,23 @@ async fn one_bad_record_is_set_aside_and_the_others_are_kept() {
     let damaged = serde_json::to_vec(&file).expect("json");
     std::fs::write(&path, &damaged).expect("damage one record");
 
+    // A replacement that cannot be written leaves the original for the next start.
+    let blocker = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::create_dir(&blocker).expect("block the replacement");
+    let records = PaneContinuityStore::load(directory.path()).records();
+    assert_eq!(records.records.keys().collect::<Vec<_>>(), ["good"]);
+    assert_eq!(std::fs::read(&path).expect("original"), damaged);
+    std::fs::remove_dir(&blocker).expect("unblock the replacement");
+
     for _ in 0..2 {
         let records = PaneContinuityStore::load(directory.path()).records();
         assert_eq!(records.records.keys().collect::<Vec<_>>(), ["good"]);
     }
 
-    assert_eq!(
-        quarantined(directory.path(), PANE_RECORDS_FILE_NAME),
-        [damaged]
-    );
+    // One copy per attempt; two within a millisecond share a name.
+    let aside = quarantined(directory.path(), PANE_RECORDS_FILE_NAME);
+    assert!((1..=2).contains(&aside.len()), "{}", aside.len());
+    assert!(aside.iter().all(|copy| *copy == damaged));
 }
 
 #[test]
