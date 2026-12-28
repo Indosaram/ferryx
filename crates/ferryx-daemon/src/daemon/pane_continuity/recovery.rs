@@ -411,6 +411,23 @@ fn adopt_unobserved_agent(record: &mut PaneRecord, listing: &Listing) {
     }
 }
 
+/// Only a pane the user can retry keeps that reason; any other is judged by its process.
+fn stays_older_version(record: &PaneRecord) -> bool {
+    record.continuity.reason.as_deref()
+        == Some(crate::daemon::pane_continuity::generation::OLDER_VERSION_RAN)
+        && resumable(record)
+}
+
+/// The user can retry a pane that ended with the machine, unless its agent cannot be resumed.
+fn park_ended_at_shutdown(record: &mut PaneRecord) {
+    let reason = if resumable(record) {
+        REASON_ENDED_AT_SHUTDOWN
+    } else {
+        REASON_AGENT_NOT_RESUMABLE
+    };
+    park(record, PaneContinuityState::Interrupted, reason);
+}
+
 /// Applies the loss rules to one record that no live session stands behind.
 fn classify(
     record: &mut PaneRecord,
@@ -430,7 +447,7 @@ fn classify(
                 && evidence.ended_at_shutdown(record.updated_at_ms)
             {
                 restore_ended_agent(record, evidence);
-                park(record, PaneContinuityState::Interrupted, REASON_ENDED_AT_SHUTDOWN);
+                park_ended_at_shutdown(record);
             }
             return Verdict::Keep;
         }
@@ -457,9 +474,7 @@ fn classify(
     if carried && (record.state != PaneState::Restoring || matches!(alive, Ok(true))) {
         return Verdict::Keep;
     }
-    if record.continuity.reason.as_deref()
-        == Some(crate::daemon::pane_continuity::generation::OLDER_VERSION_RAN)
-    {
+    if stays_older_version(record) {
         record.state = PaneState::NotRunning;
         return Verdict::Keep;
     }
@@ -474,7 +489,7 @@ fn classify(
         return Verdict::Keep;
     }
     if restore_ended_agent(record, evidence) {
-        park(record, PaneContinuityState::Interrupted, REASON_ENDED_AT_SHUTDOWN);
+        park_ended_at_shutdown(record);
         return Verdict::Keep;
     }
     if !resumable(record) {
@@ -930,8 +945,7 @@ impl DaemonSessionService {
                     || record.replacement_id.is_some()
                     || !matches!(record.state, PaneState::Running | PaneState::Restoring)
                     // Never restored; marking would erase the reason.
-                    || record.continuity.reason.as_deref()
-                        == Some(crate::daemon::pane_continuity::generation::OLDER_VERSION_RAN)
+                    || stays_older_version(record)
                 {
                     continue;
                 }

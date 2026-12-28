@@ -329,9 +329,38 @@ async fn a_lost_agent_pane_is_queued_with_its_resume_startup() {
     let mut unproven = host.pane("unproven");
     unproven.kind = PaneKind::Agent;
     unproven.agent_type = Some("claude".into());
-    daemon.seed(vec![agent, unproven]).await;
+    // Whatever else is known of a pane, without a conversation no Retry can bring it back.
+    let mut older = unproven.clone();
+    older.session_id = "older".into();
+    older.continuity = PaneContinuity {
+        state: PaneContinuityState::Interrupted,
+        reason: Some(OLDER_VERSION_RAN.into()),
+    };
+    let mut ended = unproven.clone();
+    ended.session_id = "ended".into();
+    ended.kind = PaneKind::Shell;
+    ended.agent_ended_at_ms = Some(100_000);
+    let mut exited = unproven.clone();
+    exited.session_id = "exited".into();
+    exited.state = PaneState::Exited;
+    exited.updated_at_ms = 100_000;
+    let mut surviving = older.clone();
+    surviving.session_id = "surviving".into();
+    surviving.processes = vec![PaneProcess {
+        pid: std::process::id(),
+        start_time: ferryx_foundation::util::process_start_time(std::process::id()),
+    }];
+    daemon
+        .seed(vec![agent, unproven, older, ended, exited, surviving])
+        .await;
 
-    let queued = daemon.plan().await;
+    let previous = PaneRecordsHeader {
+        stopping_at_ms: Some(101_000),
+        ..Default::default()
+    };
+    let queued = daemon.plan_after(false, previous).await;
+    // Windows first waits, bounded, for the surviving process to end.
+    assert!(daemon.settle().await.is_empty());
 
     assert_eq!(queued.len(), 1);
     assert!(matches!(
@@ -339,14 +368,23 @@ async fn a_lost_agent_pane_is_queued_with_its_resume_startup() {
         Some(TerminalStartup::AgentResume { provider_session, .. })
             if provider_session.id == "conversation-1"
     ));
-    assert_eq!(
-        continuity(&daemon.record("unproven")),
-        (
-            PaneState::NotRunning,
-            PaneContinuityState::Interrupted,
-            Some(REASON_AGENT_NOT_RESUMABLE)
-        )
-    );
+    for (pane, reason) in [
+        ("unproven", REASON_AGENT_NOT_RESUMABLE),
+        ("older", REASON_AGENT_NOT_RESUMABLE),
+        ("ended", REASON_AGENT_NOT_RESUMABLE),
+        ("exited", REASON_AGENT_NOT_RESUMABLE),
+        ("surviving", REASON_PROCESS_SURVIVED),
+    ] {
+        assert_eq!(
+            continuity(&daemon.record(pane)),
+            (
+                PaneState::NotRunning,
+                PaneContinuityState::Interrupted,
+                Some(reason)
+            ),
+            "{pane}"
+        );
+    }
 }
 
 #[tokio::test]
