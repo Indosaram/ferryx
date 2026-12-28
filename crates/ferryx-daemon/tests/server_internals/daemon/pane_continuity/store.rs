@@ -40,6 +40,7 @@ fn record(session_id: &str) -> PaneRecord {
         exit_code: None,
         reason: None,
         updated_at_ms: 9,
+        shell: None,
     }
 }
 
