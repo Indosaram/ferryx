@@ -174,8 +174,8 @@ pub struct SpawnPaneFailure {
     pub message: String,
 }
 
-/// A refused [`MachineDaemonBackend::spawn_machine`]: the wire code, and for an
-/// `AGENT_SESSION_CONFLICT` the live session that already runs the conversation.
+/// A refused spawn or pane retry: the wire code, and for an `AGENT_SESSION_CONFLICT` the live
+/// session that already runs the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineSpawnFailure {
     pub code: String,
@@ -453,7 +453,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn close_machine<'a>(&'a self, close: MachineClose<'a>) -> BoxFuture<'a, Result<(), String>>;
 
-    fn retry_pane_restore<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn retry_pane_restore<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), MachineSpawnFailure>>;
 
     /// The workspace of a pane held for restore without a process: restoring, interrupted or
     /// failed. `None` for closed, exited and unknown panes.

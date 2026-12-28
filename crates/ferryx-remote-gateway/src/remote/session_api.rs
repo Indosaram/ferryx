@@ -271,7 +271,16 @@ pub async fn restore(
             Ok(Ok(Ok(()))) => Ok(
                 (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
             ),
-            Ok(Ok(Err(code))) => Err(failure(&code, &id).into()),
+            Ok(Ok(Err(refused))) => Err(match refused.survivor {
+                Some((pid, command)) => {
+                    let mut details = serde_json::Map::new();
+                    details.insert("survivorPid".into(), pid.into());
+                    details.insert("survivorCommand".into(), command.into());
+                    failure_with(&refused.code, &id, details)
+                }
+                None => failure(&refused.code, &id),
+            }
+            .into()),
             Ok(Err(_)) => Err(failure("OPERATION_OUTCOME_UNKNOWN", &id).into()),
             Err(_) => Err(failure("TIMEOUT", &id).into()),
         }

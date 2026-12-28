@@ -11,7 +11,9 @@ use crate::daemon::pane_continuity::records::{
     PaneRecorder, RestoreSpawn, SpawnedPane, MAX_ENDED_RECORDS,
 };
 use crate::daemon::pane_continuity::recovery::{self, RecoveryPlan};
-use crate::daemon::pane_continuity::store::{PaneContinuityStore, PaneLayouts, PaneState, PaneStoreError};
+use crate::daemon::pane_continuity::store::{
+    PaneContinuityStore, PaneLayouts, PaneProcess, PaneState, PaneStoreError,
+};
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
     TerminalStartup,
@@ -1581,7 +1583,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     fn retry_pane_restore<'a>(
         &'a self,
         session_id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<(), MachineSpawnFailure>> {
         Box::pin(self.0.retry_pane_restore(session_id))
     }
 
@@ -4243,7 +4245,33 @@ impl DaemonSessionService {
         Ok(())
     }
 
+    /// Closes a machine pane. A surviving agent is ended only once nothing refuses the close,
+    /// and without holding the spawn or controller lock while it exits; its record keeps every
+    /// resume refused meanwhile. The close is then checked again.
     async fn close_machine_pane(&self, close: MachineClose<'_>) -> Result<(), String> {
+        let mut survivor_ended = false;
+        loop {
+            let attempt = MachineClose {
+                check: close.check.clone(),
+                ..close
+            };
+            let Some(survivors) = self
+                .try_close_machine_pane(attempt, survivor_ended)
+                .await?
+            else {
+                return Ok(());
+            };
+            super::pane_continuity::end_processes(survivors).await?;
+            survivor_ended = true;
+        }
+    }
+
+    /// One close attempt. `Some` names the processes to end before the close can be made.
+    async fn try_close_machine_pane(
+        &self,
+        close: MachineClose<'_>,
+        survivor_ended: bool,
+    ) -> Result<Option<Vec<PaneProcess>>, String> {
         use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
         let MachineClose {
             device,
@@ -4258,7 +4286,6 @@ impl DaemonSessionService {
         let _spawn = self.spawn_lock.lock().await;
         let controllers = self.machine_controllers.lock().await;
         check()?;
-        self.end_survivor(&self.pane_records.current_id(id)).await?;
         let journal_record = self.workspace_service.journal.session(id)?;
         // A replaced id was issued under an older epoch than the record that stands for it now.
         let replaced = journal_record
@@ -4270,11 +4297,14 @@ impl DaemonSessionService {
             // A pane that is only a record or a layout leaf has nothing but this close to stop it
             // coming back at the next start, so even a bare close ends it.
             None if plausible && self.has_only_a_trace(id) => {
+                if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+                    return Ok(Some(survivors));
+                }
                 self.close_unjournaled(device, request, digest, id, check)
                     .await?;
                 let current = self.pane_records.current_id(id);
                 self.remove_panes_of(vec![id.to_owned(), current]).await;
-                return Ok(());
+                return Ok(None);
             }
             // A restored session has no machine journal record; a bare close still ends it,
             // and leaves the layouts alone.
@@ -4287,15 +4317,21 @@ impl DaemonSessionService {
                 {
                     return Err("CONTROL_CONFLICT".into());
                 }
-                return self
-                    .close_unjournaled(device, request, digest, id, check)
-                    .await;
+                if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+                    return Ok(Some(survivors));
+                }
+                self.close_unjournaled(device, request, digest, id, check)
+                    .await?;
+                return Ok(None);
             }
             // Opened on this desktop: no machine journal record names it.
             None if remove_panes && plausible => {
-                return self
-                    .close_unjournaled(device, request, digest, id, check)
-                    .await;
+                if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+                    return Ok(Some(survivors));
+                }
+                self.close_unjournaled(device, request, digest, id, check)
+                    .await?;
+                return Ok(None);
             }
             None if remove_panes => return Err("STALE_EPOCH".into()),
             None => return Err("SESSION_NOT_FOUND".into()),
@@ -4325,6 +4361,9 @@ impl DaemonSessionService {
             .is_some_and(|pane| !matches!(pane.state, PaneState::Closed | PaneState::Exited));
         if !remove_panes && record.exit.is_none() && process.is_none() && !open_pane {
             return Err("SESSION_EXPIRED".into());
+        }
+        if let Some(survivors) = self.survivors_to_end(id, survivor_ended).await? {
+            return Ok(Some(survivors));
         }
         let current = self.pane_records.current_id(id);
         if current != id {
@@ -4421,7 +4460,7 @@ impl DaemonSessionService {
         // A failed close whose process has ended must still end `exited`, not `closed`.
         let alive = outcome.is_err() || self.session_is_live(id);
         self.pane_records.settle(ticket, alive).await;
-        outcome
+        outcome.map(|()| None)
     }
 
     pub(crate) fn retain_machine_request(

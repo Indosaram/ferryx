@@ -880,10 +880,15 @@ impl DaemonServer {
                 Ok(DaemonRequest::RetryPaneRestore { session_id }) => {
                     match self.session_service.retry_pane_restore(&session_id).await {
                         Ok(()) => DaemonResponse::RetryPaneRestoreOk,
-                        Err(code) => DaemonResponse::Error {
-                            message: code.clone(),
-                            code: Some(code),
-                            details: None,
+                        Err(refused) => DaemonResponse::Error {
+                            message: refused.code.clone(),
+                            code: Some(refused.code),
+                            details: refused.survivor.map(|(pid, command)| {
+                                serde_json::json!({
+                                    "survivorPid": pid,
+                                    "survivorCommand": command,
+                                })
+                            }),
                         },
                     }
                 }

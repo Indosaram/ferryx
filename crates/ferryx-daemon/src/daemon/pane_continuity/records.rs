@@ -329,6 +329,9 @@ pub struct PaneRecorder {
     unsaved: Mutex<BTreeMap<String, PaneRecord>>,
     stopping: AtomicBool,
     retry: Mutex<Retry>,
+    /// Process listings taken by the record sync.
+    #[cfg(feature = "test-support")]
+    listings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Lives as long as the tickets. Changed only under the store's writer or on ticket drop.
     transitions: Mutex<BTreeMap<String, Transition>>,
     changed: watch::Sender<u64>,
@@ -341,6 +344,8 @@ impl PaneRecorder {
             unsaved: Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
             retry: Mutex::new(Retry::default()),
+            #[cfg(feature = "test-support")]
+            listings: Default::default(),
             transitions: Mutex::new(BTreeMap::new()),
             changed: watch::channel(0).0,
         }
@@ -487,6 +492,11 @@ impl PaneRecorder {
         self.tick();
         self.start_retry(&mut self.retry.lock());
         Err(error)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn listings_taken(&self) -> usize {
+        self.listings.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(feature = "test-support")]
@@ -935,12 +945,16 @@ impl DaemonSessionService {
         if observations.is_empty() {
             return;
         }
+        #[cfg(all(feature = "test-support", any(unix, windows)))]
+        let listings = Arc::clone(&self.pane_records.listings);
         let with_cwd = ferryx_foundation::task::spawn_blocking(move || {
             // One process listing serves every pane of this pass, taken only when one needs it.
             #[cfg(any(unix, windows))]
             let listing = std::cell::OnceCell::new();
             #[cfg(any(unix, windows))]
             let snapshot = || {
+                #[cfg(feature = "test-support")]
+                listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 crate::terminal::foreground::capture_process_snapshot()
                     .inspect_err(|error| {
                         tracing::warn!(%error, "Listing processes for a pane failed");

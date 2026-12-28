@@ -1057,6 +1057,40 @@ fn a_live_conversation_owner_survives_the_projection_only_on_a_conflict() {
         .is_empty());
 }
 
+#[test]
+fn a_surviving_agent_is_named_to_the_paired_client() {
+    let project = |code: &str| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({
+                "existingSessionId": "live-session",
+                "survivorPid": 4242,
+                "survivorCommand": "claude\u{1b} --resume",
+                "secret": "fixture-secret",
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(project("AGENT_SESSION_CONFLICT").details).unwrap(),
+        json!({
+            "existingSessionId": "live-session",
+            "survivorPid": 4242,
+            "survivorCommand": "claude --resume",
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(project("PANE_NOT_RESTORABLE").details).unwrap(),
+        json!({"survivorPid": 4242, "survivorCommand": "claude --resume"})
+    );
+    assert!(project("SESSION_NOT_FOUND").details.is_empty());
+}
+
 /// A holder's typed supervisor refusal reaches the standby as its code; a standby refusal keeps
 /// only the holder it names. A code outside the supervisor contract stays generic.
 #[test]

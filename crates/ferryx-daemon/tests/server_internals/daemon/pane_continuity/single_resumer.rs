@@ -1,11 +1,15 @@
 //! The daemon alone resumes a lost pane: clients that ask meanwhile get the restored session.
+use super::recovery::lost_leader;
 use super::resume::{conversation, isolated, uuid, Daemon};
 use ferryx_agent_control_proto::AgentControlOp;
+use ferryx_daemon::daemon::pane_continuity::generation::OLDER_VERSION_RAN;
 use ferryx_daemon::daemon::pane_continuity::recovery::REASON_PROCESS_SURVIVED;
+use ferryx_daemon::daemon::session_service::MachineClose;
 use ferryx_daemon::daemon::pane_continuity::store::{PaneProcess, PaneRecord, PaneState};
 use ferryx_daemon::daemon::protocol::{
-    ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
+    AgentStateOrigin, ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
 };
+use ferryx_daemon::daemon::agent_state::AgentState;
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::{SpawnError, SpawnOptions};
 use ferryx_daemon::remote::machine_protocol::{
@@ -607,6 +611,7 @@ fn survivor(daemon: &Daemon, id: &str, program: &[&str]) -> (PaneRecord, std::pr
     let child = std::process::Command::new(program[0])
         .args(&program[1..])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let mut record = daemon.agent("survivor", id);
@@ -677,6 +682,286 @@ fn closing_an_interrupted_pane_ends_its_survivor_and_lifts_the_refusal() {
 
             daemon.ready(&session).await;
             assert_eq!(daemon.launches().len(), 1);
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn a_resume_is_refused_beside_an_agent_no_record_names() {
+    isolated(
+        "single_resumer::a_resume_is_refused_beside_an_agent_no_record_names",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            // The record holds only the pane's child, which is gone; its agent still runs.
+            let (leader, running) = lost_leader(&daemon.repo, Some("claude"));
+            let mut record = daemon.agent("survivor", &id);
+            record.state = PaneState::NotRunning;
+            record.processes = vec![leader.clone()];
+            daemon.seed(vec![record]).await;
+
+            let named = match local_resume(&daemon, "client".into(), &id).await.unwrap() {
+                Err(SpawnError::AgentSurvived { pid, .. }) => pid,
+                other => panic!("unexpected answer: {other:?}"),
+            };
+            assert_ne!(named, leader.pid);
+
+            let gateway = Gateway::start(&daemon.server).await;
+            let request = serde_json::json!({
+                "requestId": uuid(), "workspaceId": "ws", "worktree": null,
+                "inheritFromSessionId": null, "cwdRelative": null, "cols": 80, "rows": 24,
+                "startup": serde_json::to_value(Startup::AgentResume {
+                    agent_type: "claude".into(),
+                    provider_session: conversation(&id),
+                })
+                .unwrap(),
+            });
+            let url = format!("http://{}/api/v1/sessions", gateway.address);
+            let (status, body) = gateway
+                .answer(reqwest::Client::new().post(url).json(&request))
+                .await;
+            assert_eq!(status, 409, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["details"]["existingSessionId"], "survivor");
+            assert_eq!(body["error"]["details"]["survivorPid"], named);
+            assert!(body["error"]["details"]["survivorCommand"]
+                .as_str()
+                .is_some_and(|command| command.contains("claude")));
+            // Retry of the parked pane names the same process, over IPC data and HTTP.
+            let refused = daemon
+                .service
+                .retry_pane_restore("survivor")
+                .await
+                .expect_err("its agent still runs");
+            assert_eq!(refused.code, "PANE_NOT_RESTORABLE");
+            assert_eq!(refused.survivor.as_ref().map(|(pid, _)| *pid), Some(named));
+            let url = format!(
+                "http://{}/api/v1/sessions/survivor/restore",
+                gateway.address
+            );
+            let (status, body) = gateway.answer(reqwest::Client::new().post(url)).await;
+            assert_ne!(status, 204, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["code"], "PANE_NOT_RESTORABLE");
+            assert_eq!(body["error"]["details"]["survivorPid"], named);
+            assert!(body["error"]["details"]["survivorCommand"]
+                .as_str()
+                .is_some_and(|command| command.contains("claude")));
+            assert!(daemon.launches().is_empty());
+            drop(running);
+        },
+    );
+}
+
+/// Reads on until the pane printed `marker` `times` times.
+async fn printed(daemon: &Daemon, session_id: &str, marker: &str, times: usize) {
+    let mut attachment = daemon
+        .service
+        .terminal_service
+        .attach_with_sequence(session_id, None)
+        .unwrap();
+    let mut bytes = attachment.snapshot.history.clone();
+    tokio::time::timeout(BOUND, async {
+        while String::from_utf8_lossy(&bytes).matches(marker).count() < times {
+            let chunk = attachment.receiver.recv().await.expect("output");
+            bytes.extend_from_slice(&chunk.bytes);
+        }
+    })
+    .await
+    .expect("the pane printed its marker");
+}
+
+#[test]
+fn one_listing_serves_a_pass_and_a_new_agent_is_searched_again() {
+    isolated(
+        "single_resumer::one_listing_serves_a_pass_and_a_new_agent_is_searched_again",
+        |daemon| async move {
+            // Panes whose shell runs its agent in the shell's own process group.
+            let agent = daemon.repo.join("claude");
+            std::fs::write(&agent, "echo stub-ready\nread _\n").unwrap();
+            let pane = daemon.repo.join("pane.sh");
+            std::fs::write(
+                &pane,
+                "read _; /bin/sh \"$1\"; echo agent-gone; read _; /bin/sh \"$1\"; read _\n",
+            )
+            .unwrap();
+            let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+            command.arg(&pane);
+            command.arg(&agent);
+            daemon.service.set_test_shell_command(command);
+            let mut panes = Vec::new();
+            for client in ["one", "two"] {
+                panes.push(
+                    daemon
+                        .service
+                        .handle_spawn(client, "ws", options(&daemon), None)
+                        .await
+                        .unwrap(),
+                );
+            }
+            let records = &daemon.service.pane_records;
+
+            daemon.service.sync_pane_records().await;
+            assert_eq!(records.listings_taken(), 0, "no pane runs an agent");
+
+            let write = |session_id: &str| {
+                daemon
+                    .service
+                    .terminal_service
+                    .write_input(session_id, b"go\n")
+                    .unwrap();
+            };
+            let report = |session_id: &str| {
+                daemon.server.agent_states.publish_canonical(AgentState {
+                    session_id: session_id.into(),
+                    state: "working".into(),
+                    agent: Some("claude".into()),
+                    provider_session: None,
+                    detail: None,
+                    origin: AgentStateOrigin::Agent,
+                    outcome: None,
+                    kind: None,
+                });
+            };
+            for session_id in &panes {
+                write(session_id);
+                printed(&daemon, session_id, "stub-ready", 1).await;
+                report(session_id);
+            }
+            let agent_of = |session_id: &str| daemon.current(session_id).processes.get(1).cloned();
+
+            daemon.service.sync_pane_records().await;
+            assert_eq!(records.listings_taken(), 1);
+            let first = agent_of(&panes[0]).expect("the first pane's agent");
+            assert!(agent_of(&panes[1]).is_some());
+
+            daemon.service.sync_pane_records().await;
+            assert_eq!(records.listings_taken(), 1, "both agents are recorded");
+
+            write(&panes[0]);
+            printed(&daemon, &panes[0], "agent-gone", 1).await;
+            write(&panes[0]);
+            printed(&daemon, &panes[0], "stub-ready", 2).await;
+            report(&panes[0]);
+            daemon.service.sync_pane_records().await;
+
+            assert_eq!(records.listings_taken(), 2);
+            let second = agent_of(&panes[0]).expect("the new agent");
+            assert_ne!(second.pid, first.pid);
+            daemon.close_all().await;
+        },
+    );
+}
+
+fn close_from_phone(
+    daemon: &Daemon,
+    epoch: u64,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+    let service = daemon.service.clone();
+    async move {
+        service
+            .close_machine(MachineClose {
+                device: "phone",
+                request: &uuid(),
+                digest: "close",
+                id: "survivor",
+                expected_epoch: Epoch(epoch),
+                remove_panes: true,
+                check: Arc::new(|| Ok(())),
+            })
+            .await
+    }
+}
+
+#[test]
+fn a_refused_close_leaves_the_survivor_running() {
+    isolated(
+        "single_resumer::a_refused_close_leaves_the_survivor_running",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            // Parked because an older version ran; a close still ends what survived.
+            let (mut record, mut agent) = survivor(&daemon, &id, &["/bin/cat"]);
+            record.continuity.reason = Some(OLDER_VERSION_RAN.into());
+            daemon.seed(vec![record]).await;
+            let epoch = daemon.service.epoch;
+
+            let refused = close_from_phone(&daemon, epoch + 1).await;
+            assert_eq!(refused.unwrap_err(), "STALE_EPOCH");
+            assert!(agent.try_wait().unwrap().is_none());
+
+            // Reaped as init would reap an orphan.
+            let reaped = tokio::task::spawn_blocking(move || agent.wait().unwrap());
+            tokio::time::timeout(BOUND, close_from_phone(&daemon, epoch))
+                .await
+                .expect("the close finished")
+                .unwrap();
+            tokio::time::timeout(BOUND, reaped)
+                .await
+                .expect("the survivor ended")
+                .unwrap();
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn a_close_waits_for_a_stubborn_survivor_without_the_spawn_lock() {
+    isolated(
+        "single_resumer::a_close_waits_for_a_stubborn_survivor_without_the_spawn_lock",
+        |daemon| async move {
+            use std::io::BufRead as _;
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            // Reports SIGTERM and stays, until SIGKILL.
+            let script = daemon.repo.join("claude");
+            std::fs::write(
+                &script,
+                "trap 'echo term' TERM\nexec 3<&0\ncat <&3 >/dev/null &\necho ready\n\
+                 while kill -0 $! 2>/dev/null; do wait $!; done\n",
+            )
+            .unwrap();
+            let program = script.to_string_lossy().into_owned();
+            let (record, mut agent) = survivor(&daemon, &id, &["/bin/sh", &program]);
+            let input = agent.stdin.take();
+            let mut lines = std::io::BufReader::new(agent.stdout.take().unwrap()).lines();
+            let said = |mut lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+                        expected: &'static str| async move {
+                tokio::time::timeout(
+                    BOUND,
+                    tokio::task::spawn_blocking(move || {
+                        assert_eq!(lines.next().unwrap().unwrap(), expected);
+                        lines
+                    }),
+                )
+                .await
+                .expect("the survivor answered")
+                .unwrap()
+            };
+            lines = said(lines, "ready").await;
+            daemon.seed(vec![record]).await;
+
+            let close = tokio::spawn(close_from_phone(&daemon, daemon.service.epoch));
+            let _lines = said(lines, "term").await;
+
+            assert!(daemon.service.spawn_lock.try_lock().is_ok());
+            assert!(daemon.service.machine_controllers.try_lock().is_ok());
+            assert!(matches!(
+                local_resume(&daemon, "during".into(), &id).await.unwrap(),
+                Err(SpawnError::AgentSurvived { .. })
+            ));
+            let reaped = tokio::task::spawn_blocking(move || agent.wait().unwrap());
+            tokio::time::timeout(BOUND, close)
+                .await
+                .expect("the close finished")
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(BOUND, reaped)
+                .await
+                .expect("the survivor ended")
+                .unwrap();
+            drop(input);
             daemon.close_all().await;
         },
     );

@@ -1,6 +1,7 @@
 //! What clients see of panes that have no process: the id that replaced a lost session, and the
 //! rows of panes being restored, interrupted or failed, including layout leaves without a record.
 
+use super::generation::OLDER_VERSION_RAN;
 use super::recovery::{living_agent, process_alive, REASON_PROCESS_SURVIVED};
 use super::shell::unrecorded_pane;
 use super::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
@@ -25,6 +26,19 @@ const CLOSING_AGENT_EXIT_BOUND: Duration = Duration::from_secs(5);
 
 /// How a restore is told that the conversation's agent is still running.
 pub(super) const AGENT_PROCESS_SURVIVED: &str = "AGENT_PROCESS_SURVIVED";
+
+/// Ends each process, signalled only while its pid and start time match; one that does not end
+/// fails the close.
+pub(crate) async fn end_processes(processes: Vec<PaneProcess>) -> Result<(), String> {
+    processes
+        .into_iter()
+        .map(end_process)
+        .collect::<futures_util::stream::FuturesUnordered<_>>()
+        .collect::<Vec<Result<(), String>>>()
+        .await
+        .into_iter()
+        .collect()
+}
 
 /// SIGTERM, then SIGKILL, each given [`CLOSING_AGENT_EXIT_BOUND`] to take effect.
 async fn end_process(process: PaneProcess) -> Result<(), String> {
@@ -272,17 +286,19 @@ impl DaemonSessionService {
         })
     }
 
-    /// Ends what still runs of an interrupted pane the user closes. Each process is signalled only
-    /// while its pid and start time match; one that does not end fails the close.
-    pub(crate) async fn end_survivor(&self, session_id: &str) -> Result<(), String> {
+    /// What still runs of an interrupted pane whose processes this daemon does not hold.
+    pub(crate) async fn survivors(&self, session_id: &str) -> Result<Vec<PaneProcess>, String> {
         let Some(mut record) = self.pane_records.get(session_id).filter(|record| {
             record.state == PaneState::NotRunning
-                && record.continuity.reason.as_deref() == Some(REASON_PROCESS_SURVIVED)
+                && matches!(
+                    record.continuity.reason.as_deref(),
+                    Some(REASON_PROCESS_SURVIVED | OLDER_VERSION_RAN)
+                )
                 && !self.session_is_live(&record.session_id)
         }) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
-        ferryx_foundation::task::spawn_blocking(move || {
+        let processes = ferryx_foundation::task::spawn_blocking(move || {
             if let Some((found, _)) = living_agent(&record) {
                 if !record.processes.contains(&found) {
                     record.processes.push(found);
@@ -291,15 +307,30 @@ impl DaemonSessionService {
             record.processes
         })
         .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|process| process.start_time.is_some() && process_alive(process))
-        .map(end_process)
-        .collect::<futures_util::stream::FuturesUnordered<_>>()
-        .collect::<Vec<Result<(), String>>>()
-        .await
-        .into_iter()
-        .collect()
+        .map_err(|error| error.to_string())?;
+        Ok(processes
+            .into_iter()
+            .filter(|process| process.start_time.is_some() && process_alive(process))
+            .collect())
+    }
+
+    /// The survivors a close has to end first; none once it has ended them.
+    pub(crate) async fn survivors_to_end(
+        &self,
+        session_id: &str,
+        ended: bool,
+    ) -> Result<Option<Vec<PaneProcess>>, String> {
+        if ended {
+            return Ok(None);
+        }
+        let current = self.pane_records.current_id(session_id);
+        let survivors = self.survivors(&current).await?;
+        Ok((!survivors.is_empty()).then_some(survivors))
+    }
+
+    /// Ends what still runs of an interrupted pane the user closes.
+    pub(crate) async fn end_survivor(&self, session_id: &str) -> Result<(), String> {
+        end_processes(self.survivors(session_id).await?).await
     }
 
     /// The record of a pane that clients must still see although nothing runs it.
