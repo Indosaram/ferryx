@@ -396,6 +396,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             ),
         )
         .route(
+            "/api/v1/workspace/view",
+            get(view_get_boundary).put(view_put_boundary).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+                ),
+            ),
+        )
+        .route(
             "/api/v1/workspace/operations/{requestId}",
             get(operation_boundary),
         )

@@ -21,7 +21,7 @@ pub mod session_service {
         acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
         validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
         LayoutPutError, MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
-        LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS,
+        ViewPutError, LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS,
         MAX_SHARED_PANE_DEPTH, MAX_SHARED_PANE_LEAVES,
     };
     pub use ferryx_foundation::util::normalize_process_cwd;

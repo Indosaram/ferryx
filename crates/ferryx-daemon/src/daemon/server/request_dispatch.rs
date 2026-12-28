@@ -191,6 +191,7 @@ impl DaemonServer {
                             // A layout long-poll parks for up to 25 s; it must not pin a
                             // retiring daemon that long.
                             | Ok(DaemonRequest::LayoutGet { .. })
+                            | Ok(DaemonRequest::WorkspaceViewGet { .. })
                             | Ok(DaemonRequest::SubscribeRemoteEvents { .. })
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
@@ -1096,6 +1097,57 @@ impl DaemonServer {
                         DaemonResponse::LayoutConflict { layout }
                     }
                     Err(LayoutPutError::Unavailable) => DaemonResponse::Error {
+                        message: "MACHINE_SERVICE_UNAVAILABLE".into(),
+                        code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
+                        details: Some(serde_json::json!({ "retryable": true })),
+                    },
+                },
+                Ok(DaemonRequest::WorkspaceViewGet {
+                    workspace_id,
+                    after_revision,
+                }) => {
+                    let views = &self.session_service.workspace_views;
+                    let view = match after_revision {
+                        Some(after) => {
+                            Box::pin(views.wait_view(
+                                &workspace_id,
+                                after,
+                                crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
+                            ))
+                            .await
+                        }
+                        None => Box::pin(views.view(&workspace_id)).await,
+                    };
+                    DaemonResponse::WorkspaceViewOk { view }
+                }
+                Ok(DaemonRequest::WorkspaceViewPut {
+                    workspace_id,
+                    base_revision,
+                    worktree_order,
+                    read,
+                }) => match Box::pin(self.session_service.workspace_views.put(
+                    &workspace_id,
+                    base_revision,
+                    worktree_order,
+                    read,
+                ))
+                .await
+                {
+                    Ok(view) => DaemonResponse::WorkspaceViewOk { view },
+                    Err(ViewPutError::Conflict(view)) => {
+                        DaemonResponse::WorkspaceViewConflict { view }
+                    }
+                    Err(ViewPutError::HubOwnsOrder(view)) => DaemonResponse::Error {
+                        message: crate::daemon::protocol::HUB_OWNS_ORDER.into(),
+                        code: Some(crate::daemon::protocol::HUB_OWNS_ORDER.into()),
+                        details: Some(serde_json::json!({ "view": view })),
+                    },
+                    Err(ViewPutError::Invalid) => DaemonResponse::Error {
+                        message: "INVALID_REQUEST".into(),
+                        code: Some("INVALID_REQUEST".into()),
+                        details: None,
+                    },
+                    Err(ViewPutError::Unavailable) => DaemonResponse::Error {
                         message: "MACHINE_SERVICE_UNAVAILABLE".into(),
                         code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
                         details: Some(serde_json::json!({ "retryable": true })),

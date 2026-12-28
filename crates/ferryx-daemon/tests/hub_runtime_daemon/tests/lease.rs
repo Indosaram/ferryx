@@ -1096,6 +1096,95 @@ async fn a_failed_open_is_retried_by_surfaces_only_after_the_backoff() {
     slot_set(&HUB_INPUTS, None);
 }
 
+/// A view read or order write is not a supervisor surface: the parked hub stays parked.
+#[tokio::test]
+async fn workspace_view_read_and_put_leave_a_parked_hub_parked() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let effects = CountingEffects::new();
+    // A database under the temporary root, so a regression that opens the hub stays out of HOME.
+    let config = HubConfig {
+        database_path: Some(root.path().join("hub.sqlite")),
+        ..HubConfig::default()
+    };
+    let (launch, _control) = test_launch(pool, config, &effects);
+    let server = DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    );
+    slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
+    assert!(hub_parked());
+
+    let views = Arc::clone(&server.session_service().workspace_views);
+    let view = views.view("ws").await;
+    let order = vec!["wt:ws/main".to_owned()];
+    let written = views
+        .put("ws", view.revision, Some(order.clone()), Vec::new())
+        .await
+        .expect("a parked hub holds no order");
+
+    assert_eq!(written.worktree_order, Some(order));
+    assert!(hub_parked() && supervisor_view().is_none());
+    assert!(slot_get(&OPEN_FAILED_AT).is_none(), "no open was attempted");
+    assert!(!root.path().join("hub.sqlite").exists());
+    slot_set(&HUB_INPUTS, None);
+}
+
+/// A write arriving while the boot still decides waits for the decision instead of treating
+/// the hub about to open as parked.
+#[tokio::test]
+async fn workspace_view_put_waits_for_the_boot_decision() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let effects = CountingEffects::new();
+    let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+    let server = DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    );
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reading = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let facts = {
+        let (reading, release) = (Arc::clone(&reading), Arc::clone(&release));
+        move || async move {
+            reading.notify_one();
+            release.notified().await;
+            BootLeaseFacts {
+                enrolled: true,
+                persisted: None,
+                hosted: HostedBot::Bot(Default::default()),
+            }
+        }
+    };
+    let booting = tokio::spawn(boot(
+        inputs_of(&launch),
+        true,
+        facts,
+        counting_open(&launch, &opens, Ok(())),
+    ));
+    reading.notified().await;
+    let views = Arc::clone(&server.session_service().workspace_views);
+    let writing = tokio::spawn(async move {
+        views
+            .put("ws", 0, Some(vec!["wt:ws/main".to_owned()]), Vec::new())
+            .await
+    });
+    // One turn of this (current-thread) runtime lets the write reach the transition lock.
+    tokio::task::yield_now().await;
+    assert!(!writing.is_finished(), "the write waits for the boot");
+    release.notify_one();
+    booting.await.unwrap().unwrap();
+    writing
+        .await
+        .unwrap()
+        .expect("the opened hub has no lanes for this workspace");
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+}
+
 /// Without a `start`, nothing is parked: the surfaces answer as before (no hub here).
 #[tokio::test]
 async fn a_daemon_that_never_started_the_hub_parks_nothing() {

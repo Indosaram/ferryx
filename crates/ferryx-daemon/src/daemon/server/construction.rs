@@ -173,6 +173,14 @@ impl DaemonServer {
             crate::daemon::pane_continuity::store::PaneContinuityStore::load(&durable_dir),
         );
         handover_manager.guard_pane_writes(Arc::clone(&pane_continuity));
+        let workspace_views = Arc::new(
+            crate::daemon::pane_continuity::view::WorkspaceViewService::new(Arc::clone(
+                &pane_continuity,
+            )),
+        );
+        #[cfg(feature = "hub")]
+        workspace_views
+            .set_lane_order_holder(crate::daemon::pane_continuity::view::hub_lane_order_holder());
         let session_service = Arc::new(DaemonSessionService {
             epoch,
             machine_identity_dir: auth_path
@@ -215,6 +223,7 @@ impl DaemonServer {
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
             layout_recency: Arc::new(Mutex::new(HashMap::new())),
             layout_generation: tokio::sync::watch::channel(0).0,
+            workspace_views,
             lineage_generation: tokio::sync::watch::channel(0).0,
             #[cfg(feature = "test-support")]
             test_shell_command: parking_lot::Mutex::new(None),
@@ -406,6 +415,13 @@ impl DaemonServer {
         // desktop Inbox as `agentPromptChanged`, so its rows re-read the prompt without waiting
         // for the pane's activity to flip.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(ferryx_foundation::task::boxed(
+                Arc::clone(&session_service.workspace_views).follow(
+                    Arc::clone(&remote_state.agent_events),
+                    Arc::clone(&session_service.pane_records),
+                    session_service.layout_generation.subscribe(),
+                ),
+            ));
             let mut observations = remote_state.agent_events.subscribe();
             let prompt_tx = remote_event_tx.clone();
             // The owner panel channel also reaches the desktop UI, which listens for

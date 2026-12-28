@@ -877,6 +877,23 @@ pub enum DaemonRequest {
         base_revision: u64,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
     },
+    /// Reads one workspace's view document (worktree order and pane marks), parking while its
+    /// revision is `after_revision` (long-poll).
+    #[serde(rename_all = "camelCase")]
+    WorkspaceViewGet {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_revision: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    WorkspaceViewPut {
+        workspace_id: String,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_order: Option<Vec<String>>,
+        #[serde(default)]
+        read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
+    },
     #[serde(rename_all = "camelCase")]
     CreateWorktree {
         workspace_id: String,
@@ -2300,6 +2317,15 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     LayoutConflict {
         layout: crate::remote::machine_protocol::SharedLayout,
+    },
+    #[serde(rename_all = "camelCase")]
+    WorkspaceViewOk {
+        view: crate::remote::machine_protocol::WorkspaceView,
+    },
+    /// The caller's base revision was stale; `view` is the stored document to rebase onto.
+    #[serde(rename_all = "camelCase")]
+    WorkspaceViewConflict {
+        view: crate::remote::machine_protocol::WorkspaceView,
     },
     #[serde(rename_all = "camelCase")]
     CreateWorktreeOk {

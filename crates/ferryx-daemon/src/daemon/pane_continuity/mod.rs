@@ -5,3 +5,4 @@ pub mod generation;
 pub mod records;
 pub mod recovery;
 pub mod store;
+pub mod view;

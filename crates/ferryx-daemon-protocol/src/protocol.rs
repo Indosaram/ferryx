@@ -78,6 +78,12 @@ pub struct SessionSummaryEntry {
 /// Capability name of a host that restores its own panes after an abnormal loss.
 pub const PANE_CONTINUITY_CAPABILITY: &str = "paneContinuityV1";
 
+/// Capability name of a host that holds each workspace's worktree order and unread marks.
+pub const WORKSPACE_VIEW_CAPABILITY: &str = "workspaceViewV1";
+
+/// Error code of a view write that names an order the supervisor hub owns.
+pub const HUB_OWNS_ORDER: &str = "HUB_OWNS_ORDER";
+
 /// Error code of a `RetryPaneRestore` for a pane that cannot be restored.
 pub const PANE_NOT_RESTORABLE: &str = "PANE_NOT_RESTORABLE";
 
