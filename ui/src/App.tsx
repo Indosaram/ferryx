@@ -8905,7 +8905,7 @@ function WorkspaceApp({
                   startup: resumeStartup,
                 });
                 if (tabId === null) {
-                  toast.warning("The agent could not be resumed into a tab, so its session was closed.");
+                  toast.warning("The agent could not be resumed into a tab. Its session is closed unless something else uses it.");
                 }
                 return;
               }
@@ -8942,7 +8942,7 @@ function WorkspaceApp({
                   getSessions: () => stateRef.current.sessions,
                   close: closeTerminal,
                 });
-                toast.warning("The agent could not be resumed into a tab, so its session was closed.");
+                toast.warning("The agent could not be resumed into a tab. Its session is closed unless something else uses it.");
                 return;
               }
               setHistoryProject(null);
