@@ -46,10 +46,11 @@ vi.mock("./layoutSync", async (importOriginal) => {
   };
 });
 
+import { notePaneContinuitySupport, resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
 import { isTerminalTab, type RegisteredProject, type TerminalSession, type WorkspaceTab, type Worktree } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
-import type { SharedLayout, SharedTab } from "./layoutSync";
+import { applySharedLayoutToState, type SharedLayout, type SharedTab } from "./layoutSync";
 import { useLayoutSync } from "./useLayoutSync";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
 
@@ -811,5 +812,47 @@ describe("useLayoutSync fast-path guard", () => {
     rerender(<FastPathHarness state={restoredState!} dispatch={dispatch} />);
     expect(syncMocks.toSharedLayoutSpy).not.toHaveBeenCalled();
     expect(syncMocks.localChanged).not.toHaveBeenCalled();
+  });
+});
+
+describe("useLayoutSync restored panes", () => {
+  afterEach(() => resetPaneContinuitySupport());
+
+  /** A window showing `backend-9` in a leaf the host now names `backend-10`. */
+  async function applyRenamedLeaf(capabilities: string[]) {
+    notePaneContinuitySupport("host-1", capabilities);
+    mocks.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy-10");
+    const shown = terminalTab("remote", "backend-9");
+    const renamed = terminalTab("remote", "backend-10");
+    const state = stateWith([featureWorktree], featureWorktree.path);
+    const applied = applySharedLayoutToState({ sessions: {}, layout: state.layout }, doc(1, [shown]));
+    const adapter = pairedAdapter(doc(2, [renamed]), async () => hostSessionRow("backend-10"));
+    const rendered = renderSync({
+      project: pairedProject(),
+      adapter,
+      state: { ...state, layout: applied.state.layout, sessions: applied.state.sessions },
+    });
+    return { adapter, ...rendered };
+  }
+
+  it("moves the leaf's own pane to the new session on a host that restores panes", async () => {
+    const { calls, unmount } = await applyRenamedLeaf(["paneContinuityV1"]);
+    await waitFor(() => expect(calls.map((action) => action.type)).toContain("REBIND_SESSION_BACKEND"));
+
+    expect(calls.find((action) => action.type === "REBIND_SESSION_BACKEND")).toMatchObject({
+      sessionId: "layout-sync:backend-9",
+      backendSessionId: "daemon-session:proxy-10",
+      ownerSessionId: "backend-10",
+    });
+    unmount();
+  });
+
+  it("keeps the old behavior on a host without the capability", async () => {
+    const { calls, unmount } = await applyRenamedLeaf([]);
+    await waitFor(() => expect(enrichedRestores(calls)).toHaveLength(1));
+
+    expect(Object.keys(enrichedRestores(calls)[0].state.sessions)).toContain("layout-sync:backend-10");
+    expect(calls.map((action) => action.type)).not.toContain("REBIND_SESSION_BACKEND");
+    unmount();
   });
 });

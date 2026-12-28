@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { remoteHostStore, type RemoteHostStore } from "../state/remoteHostStore";
+import { notePaneContinuitySupport } from "./paneContinuity";
 import { decodeMachineJson, decodePairedProject, decodeU64, type DiscoveredRepositories } from "./pairedDaemonContracts";
 import { decodeSharedLayout, isValidSharedWorktreeKey, type SharedLayout } from "../state/layoutSync";
 import type { AgentContinueStartup } from "./tauri";
@@ -206,6 +207,7 @@ export function createPairedDaemonProjectAdapter(
       // Unknown capabilities are additive host features; admission is enforced per operation above.
       if (result.accessScope !== "machine" || result.permission !== "control") return invalid("UNSUPPORTED_CAPABILITY");
       negotiated = result;
+      notePaneContinuitySupport(hostId, result.capabilities);
       return result;
     }),
     directories: (path?: string, includeHidden = false) => execute({ kind: "directories", path, includeHidden }, directories),

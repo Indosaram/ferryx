@@ -19,6 +19,8 @@
  */
 
 import type { SessionForeground } from "./sessionLabel";
+import { decodePaneContinuity } from "../lib/pairedDaemonContracts";
+import type { PaneContinuity } from "../lib/types";
 
 export type SessionActivityState = "working" | "waiting" | "done";
 
@@ -56,6 +58,8 @@ export type RemoteSessionInventoryEntry = {
   /** Program outcome of an unacknowledged `done`; dropped when the session is opened. */
   readonly activityOutcome?: SessionActivityOutcome;
   readonly activityKind?: SessionBlockedKind;
+  /** The owning daemon's continuity record; absent from older hosts. */
+  readonly continuity?: PaneContinuity;
 };
 
 export type RemoteSessionInventory = {
@@ -325,6 +329,7 @@ export function parseSessionsPayload(
       agentType: text(row.agentType ?? row.agent_type),
       providerSessionId: text(record(row.providerSession ?? row.provider_session)?.id),
       activityState: null,
+      ...decodePaneContinuity(row.continuity),
     });
   }
   const unavailable = Array.isArray(body.unavailableWorkspaceIds)

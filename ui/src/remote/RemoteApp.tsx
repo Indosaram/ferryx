@@ -263,6 +263,8 @@ import {
   type RemoteSessionInventory,
   type RemoteSessionInventoryEntry,
 } from "./remoteSessionInventory";
+import { findReplacementRow, paneContinuityNotice } from "../lib/paneContinuity";
+import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
 
 const EXTERNAL_WORKTREE_SPAWN_V1 = "externalWorktreeSpawnV1";
 
@@ -3327,10 +3329,39 @@ export const RemoteHostConnection: React.FC<{
           ? getAccountPreferredSessionId(relayUrl, machineId, currentWs, currentSlug)
           : null;
         const pendingSid = retainedWorkspace ? currentTarget?.sessionId ?? null : null;
-        const candidateSid = pendingSid ?? preferredSid ?? requestedSessionId;
-        const candidateEpoch = pendingSid
-          ? currentTarget?.daemonEpoch ?? sessionEpochsRef.current.get(pendingSid) ?? null
-          : sessionEpochsRef.current.get(candidateSid ?? "") ?? null;
+        const heldSid = pendingSid ?? preferredSid ?? requestedSessionId;
+        /* A host that restored this pane lists it under a new id: the selection, the message box
+           draft and the remembered pick move there, and nothing is started. */
+        const replacement = heldSid && inventory ? findReplacementRow(inventory.entries, heldSid) : undefined;
+        const candidateSid = replacement?.sessionId ?? heldSid;
+        const candidateEpoch = replacement
+          ? replacement.daemonEpoch
+          : pendingSid
+            ? currentTarget?.daemonEpoch ?? sessionEpochsRef.current.get(pendingSid) ?? null
+            : sessionEpochsRef.current.get(candidateSid ?? "") ?? null;
+        if (replacement && heldSid) {
+          const gateway = chatGatewayRef.current;
+          if (gateway?.referenceOwnerId) {
+            const draftOf = (backendSessionId: string) => ({
+              target: {
+                hostId: gateway.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
+                ownerId: gateway.referenceOwnerId!,
+                epoch: replacement.daemonEpoch ?? "",
+                backendSessionId,
+              },
+            });
+            referenceDrafts.move(draftOf(heldSid), draftOf(replacement.sessionId));
+          }
+          if (preferredSid === heldSid && currentWs) {
+            setAccountPreferredSessionId(relayUrl, machineId, currentWs, currentSlug, replacement.sessionId);
+          }
+          if (pendingSid === heldSid) {
+            setInitialAccountTarget((target) => target && target.sessionId === heldSid
+              ? { ...target, sessionId: replacement.sessionId, daemonEpoch: replacement.daemonEpoch }
+              : target);
+          }
+          setOptimisticSessionId((optimistic) => (optimistic === heldSid ? replacement.sessionId : optimistic));
+        }
 
         const chosen = candidateSid && inventory
           ? selectInventorySession(inventory, {
@@ -5437,6 +5468,16 @@ export const RemoteHostConnection: React.FC<{
   const sessionScreenRef = useEdgeSwipeBack({ enabled: phoneHome && edgeSwipeHost, onBack: phoneBack });
   const activeMachineInventory = activeTunnelConnection
     ? accountDiscovery.sessionInventories[activeTunnelConnection.machine.machineId] ?? null
+    : null;
+  const selectedSessionEntry = effectiveSessionId === null
+    ? undefined
+    : activeMachineInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId);
+  const selectedSessionRestoring = selectedSessionEntry?.continuity?.state === "restoring";
+  const selectedContinuityNotice = selectedSessionEntry
+    ? paneContinuityNotice({
+        continuity: selectedSessionEntry.continuity,
+        lifecycle: selectedSessionEntry.running ? "working" : "exited",
+      })
     : null;
   inventoryRef.current = activeMachineInventory;
 
@@ -9931,6 +9972,12 @@ export const RemoteHostConnection: React.FC<{
         </div>
       ) : null}
 
+      {selectedContinuityNotice ? (
+        <div data-testid="remote-pane-continuity" role="status" className="mx-3 mt-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-sm text-chat-foreground">
+          {selectedContinuityNotice}
+        </div>
+      ) : null}
+
       {connectionStripModel && token ? (
         <div
           data-testid="remote-connection-strip"
@@ -10400,6 +10447,9 @@ export const RemoteHostConnection: React.FC<{
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
+              ownerRestoresPanes={chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true}
+              restoring={selectedSessionRestoring}
+              onOwnerLost={() => { void refreshWorkspaceRef.current(); }}
               optionsContainer={desktopSidebar ? undefined : terminalOptionsSlot}
               onOptionsClose={() => setMenuOpen(false)}
             />

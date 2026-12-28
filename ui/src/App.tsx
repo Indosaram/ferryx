@@ -264,6 +264,7 @@ import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLi
 import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
+import { settleLostPairedPane } from "./lib/pairedPaneRebind";
 import { reconnectAgentSession } from "./lib/agentReconnect";
 import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
 import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
@@ -3094,6 +3095,29 @@ function WorkspaceApp({
         let pendingStatus: import("./lib/types").TerminalRemoteStatus | undefined;
         let admissionIdentity: import("./lib/types").PairedSessionActorIdentity | null = null;
 
+        // The owner may have restored this pane under another id, so it decides whether it is lost.
+        const settleLoss = (status: import("./lib/types").TerminalRemoteStatus | undefined) => {
+          const descriptor = status?.descriptor;
+          const target = descriptor && "hostId" in descriptor ? descriptor.target : null;
+          const outcome = settleLostPairedPane(
+            { getState: workspaceStateFor, dispatch: dispatchToWorkspace },
+            project,
+            {
+              sessionId,
+              backendSessionId: captured.backendSessionId,
+              ownerSessionId: target && "machineId" in target ? target.sessionId : null,
+              daemonEpoch: captured.daemonEpoch,
+            },
+          );
+          if (outcome === "lost") {
+            settle({ kind: "exited" });
+            return;
+          }
+          void outcome.then((answer) => settle(
+            answer === "lost" ? { kind: "exited" } : answer === "rebound" ? { kind: "rebound" } : { kind: "cancelled" },
+          ));
+        };
+
         const handleStatus = (status: import("./lib/types").TerminalRemoteStatus) => {
           if (!live || settled) return;
           if (status.sessionId !== captured.backendSessionId) return;
@@ -3135,8 +3159,7 @@ function WorkspaceApp({
             // same host instead of blocking or retrying the vanished backend forever.
             if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
                 admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
-            dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
-            settle({ kind: "exited" });
+            settleLoss(status);
             return;
           }
 
@@ -3276,16 +3299,14 @@ function WorkspaceApp({
             // it to REMOTE_SESSION_GONE so the pane resumes/respawns instead of staying blocked.
             const reason = localRecoveryBlockReason(outcome.blockedCode);
             if (isRemoteSessionGoneCode(reason)) {
-              dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
-              settle({ kind: "exited" });
+              settleLoss(pendingStatus);
               return;
             }
             settle({ kind: "blocked", reason });
           } else if (outcome.affirmativeExit) {
             // retry_owned matched the exact (backend, epoch, incarnation) tuple before reporting
             // exit: the remote process is gone. Recover the pane on the same host.
-            dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
-            settle({ kind: "exited" });
+            settleLoss(pendingStatus);
           } else if (outcome.admitted) {
             admissionIdentity = outcome.actorIdentity ?? null;
             retryAdmitted = true;
