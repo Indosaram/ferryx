@@ -2311,6 +2311,22 @@ impl<L> DaemonClient<L> {
                     .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
                     .saturating_add(15_000),
             ),
+            // A blocking ask holds the connection until the user answers or `expires_at_ms`
+            // elapses (plus a short grace window so the daemon returns its structured expiry).
+            DaemonRequest::AgentControl {
+                request: ferryx_agent_control_proto::AgentControlOp::Ask(payload),
+                ..
+            } if payload.hold.blocking => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_millis() as u64);
+                let wait_ms = payload
+                    .expires_at_ms
+                    .map(|deadline| deadline.saturating_sub(now_ms))
+                    .unwrap_or(600_000)
+                    .min(86_400_000);
+                std::time::Duration::from_millis(wait_ms.saturating_add(15_000))
+            }
             // A delivery waits for the pane to be ready, the target's submit, then its turn
             // start, on top of the paired host's own budget for all three.
             DaemonRequest::AgentControl {

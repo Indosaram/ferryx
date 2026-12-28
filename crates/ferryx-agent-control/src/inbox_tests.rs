@@ -518,3 +518,87 @@ fn collapse_never_crosses_sessions_or_distinct_questions() {
     };
     assert_eq!(inbox.open_ask(padded, 3).unwrap().item_id, first.item_id);
 }
+
+#[tokio::test]
+async fn ask_user_inbox_restart_persistence_and_timeout_cancel() {
+    let (dir, inbox) = fixture();
+    let item = inbox
+        .open_ask(
+            OpenAskRequest {
+                request_id: "ask-user-restart".into(),
+                session_id: "s-mcp".into(),
+                kind: InboxKind::Question,
+                question: "Pick target environment?".into(),
+                options: vec!["dev".into(), "staging".into(), "prod".into()],
+                blocking: true,
+                replace_key: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    // Simulate daemon restart by reopening CompanionStateStore on the same file.
+    let reopened = InboxStore::new(Arc::new(
+        CompanionStateStore::open(dir.path().join("state.json")).unwrap(),
+    ));
+    let persisted = reopened.get(&item.item_id).unwrap();
+    assert_eq!(persisted.status, InboxStatus::Open);
+    assert_eq!(persisted.options, vec!["dev", "staging", "prod"]);
+
+    // Resolve with option #2 ("staging") after restart.
+    let claim = reopened
+        .answer_ask(
+            &item.item_id,
+            "ans-1",
+            AnswerPayload {
+                answer: Some("staging".into()),
+                sealed_payload: None,
+            },
+            200,
+        )
+        .unwrap();
+    assert!(matches!(claim, Claim::Won(_)));
+    let (_tx, cancel) = tokio::sync::oneshot::channel();
+    let rec = reopened
+        .await_answer(&item.item_id, cancel, Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert_eq!(rec.answer.as_deref(), Some("staging"));
+
+    // Timeout returns InboxError::Timeout.
+    let slow = reopened
+        .open_ask(
+            OpenAskRequest {
+                request_id: "ask-user-timeout".into(),
+                session_id: "s-mcp".into(),
+                kind: InboxKind::Question,
+                question: "Will time out?".into(),
+                options: vec!["A".into(), "B".into()],
+                blocking: true,
+                replace_key: None,
+            },
+            300,
+        )
+        .unwrap();
+    let (_tx2, cancel2) = tokio::sync::oneshot::channel();
+    let timeout_err = reopened
+        .await_answer(&slow.item_id, cancel2, Duration::from_millis(25))
+        .await
+        .err()
+        .expect("timed-out ask should return InboxError::Timeout");
+    assert!(matches!(timeout_err, InboxError::Timeout));
+
+    // Cancel transitions open ask to Cancelled and unblocks waiters with InboxError::Cancelled.
+    reopened.cancel_ask(&slow.item_id, "cancel-1", 400).unwrap();
+    assert_eq!(
+        reopened.get(&slow.item_id).unwrap().status,
+        InboxStatus::Cancelled
+    );
+    let (_tx3, cancel3) = tokio::sync::oneshot::channel();
+    let cancel_err = reopened
+        .await_answer(&slow.item_id, cancel3, Duration::from_millis(50))
+        .await
+        .err()
+        .expect("cancelled ask should return InboxError::Cancelled");
+    assert!(matches!(cancel_err, InboxError::Cancelled));
+}

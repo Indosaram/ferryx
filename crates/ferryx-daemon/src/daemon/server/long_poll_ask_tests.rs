@@ -14,6 +14,8 @@ fn ask(blocking: bool) -> DaemonRequest {
                 blocking,
                 ..AskHold::default()
             },
+            deliver_to_session: false,
+            expected_conversation_id: None,
         }),
         host_id: None,
         supervisor_fence: None,

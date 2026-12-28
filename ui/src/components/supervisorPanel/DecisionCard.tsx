@@ -1,9 +1,12 @@
 import { Check, ChevronRight, Copy } from "lucide-react";
-import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import type { PromptOrigin } from "../../lib/supervisorPanel/contract";
-import { useDecisionCardChrome } from "../../remote/chat/DockedDecisionShelf";
+import {
+  decisionShortcutIndex,
+  useDecisionCardChrome,
+} from "../../remote/chat/DockedDecisionShelf";
 import { SUPERVISOR_COPY } from "./copy";
 import { StatusGlyph } from "./StatusGlyph";
 import type { DecisionCardProps } from "./types";
@@ -141,9 +144,24 @@ function InboxAskCard({
 }: DecisionCardProps & DecisionCardExtraProps) {
   const shelfChrome = useDecisionCardChrome();
   const inShelf = shelfChrome !== null;
+  const cardRef = useRef<HTMLElement | null>(null);
   const [answered, setAnswered] = useState(false);
   const [reply, setReply] = useState("");
   const locked = answered || pending === true || guard?.kind === "blocked";
+
+  useEffect(() => {
+    if (locked || options.length === 0) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      const idx = decisionShortcutIndex(event, cardRef.current);
+      if (idx === null || idx >= options.length) return;
+      event.preventDefault();
+      setAnswered(true);
+      onAnswer(idx);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [locked, onAnswer, options.length]);
+
   const submitReply = (event: FormEvent) => {
     event.preventDefault();
     const text = reply.trim();
@@ -153,6 +171,7 @@ function InboxAskCard({
   };
   return (
     <article
+      ref={cardRef}
       data-testid="decision-card"
       data-origin="inboxAsk"
       aria-label={`Question from ${sessionName}`}
