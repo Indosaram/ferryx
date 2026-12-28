@@ -1142,6 +1142,83 @@ describe("layouts that converge", () => {
     expect(ids({ ...emptyDoc(2), tabs: merged })).toEqual(["a", "daemon-session:new"]);
   });
 
+  it("places relative and managed-worktree directories", () => {
+    const listed = (sessionId: string, cwd: string) =>
+      ({ target: { sessionId }, cwd, worktree: null, running: true, providerSession: null });
+    const rows = [listed("dot", "."), listed("lane", "/repo/.ferryx-worktrees/ws/x/src"), listed("old", ".orca-worktrees/wt-x")] as unknown as
+      Parameters<typeof ownerLayoutSessions>[0];
+    expect(ownerLayoutSessions(rows, "main", "/repo").map((item) => item.inWorktree)).toEqual([true, false, false]);
+    expect(ownerLayoutSessions(rows, "wt:x", "/repo").map((item) => item.inWorktree)).toEqual([false, true, true]);
+  });
+
+  it("does not wait for a pane that died without an owner id", () => {
+    const tabs = [paneTab("a"), paneTab("refused", pane(""))];
+    expect(firstSharedTabs(tabs, [row("a")])).toBeNull();
+    expect(firstSharedTabs(tabs, [row("a")], new Set(["leaf-"]))?.map((tab) => tab.id)).toEqual(["tab-a"]);
+  });
+
+  it.each(["poll", "conflict"])("keeps both panes of two windows starting from revision 0 (%s)", async (path) => {
+    const owner = ownerMock();
+    const one = windowOn(owner);
+    const transport = owner.transport();
+    let reads = 0;
+    const shown = { tabs: [] as SharedTab[] };
+    const two = createLayoutSyncLoop({
+      isPaired: true,
+      // On the conflict path the second window never hears of the first put by reading.
+      transport: path === "poll" ? transport : {
+        get: (after) => (++reads === 1 ? transport.get(after) : new Promise<SharedLayout>(() => {})),
+        put: transport.put,
+      },
+      firstDocument: async (tabs) => tabs,
+      liveSessions: async () => new Set(owner.running),
+      readLocal: () => shown.tabs,
+      applyRemote: (doc) => { shown.tabs = doc.tabs; },
+    });
+    void one.loop.start();
+    void two.start();
+    await settle();
+    one.edit([paneTab("a")]);
+    await vi.advanceTimersByTimeAsync(200);
+    shown.tabs = [paneTab("b")];
+    two.localChanged();
+    await settle();
+    await settle();
+
+    expect(ids(owner.stored())).toEqual(["a", "b"]);
+    one.loop.stop();
+    two.stop();
+  });
+
+  it("keeps a pane started while the loop was reading the session list", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const shown = { tabs: [] as SharedTab[] };
+    const transport = owner.transport();
+    let reads = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: true,
+      transport: {
+        get: (after) => (++reads === 1 ? transport.get(after) : new Promise<SharedLayout>(() => {})),
+        put: transport.put,
+      },
+      liveSessions: async () => {
+        shown.tabs = [...shown.tabs, paneTab("late")];
+        return new Set(["a", "b", "near"]);
+      },
+      readLocal: () => shown.tabs,
+      applyRemote: (doc) => { shown.tabs = doc.tabs; },
+    });
+    void loop.start();
+    await settle();
+    await transport.put(1, [paneTab("a"), paneTab("near")]);
+    shown.tabs = [paneTab("a"), paneTab("b")];
+    loop.localChanged();
+    await settle();
+
+    expect(ids(owner.stored())).toEqual(["a", "b", "late", "near"]);
+    loop.stop();
+  });
+
   it("waits for a proxy pane's owner id instead of splitting its tab up", () => {
     const tabs = [paneTab("a", split(pane("a"), pane("daemon-session:b")))];
     expect(firstSharedTabs(tabs, [row("a"), row("b")])).toBeNull();

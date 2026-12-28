@@ -468,7 +468,16 @@ export function useLayoutSync({
       if (paneContinuitySupport(hostId) !== true) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
       if (listed.completeness !== "complete") return null;
-      return firstSharedTabs(local, ownerLayoutSessions(listed.sessions, wireKey, project.repoRoot));
+      const { layout, sessions } = stateRef.current;
+      const dead = new Set(Object.values(layout.layoutsByTabId ?? {})
+        .flatMap((tab) => Object.entries(tab?.sessionIdsByLeafId ?? {}))
+        .filter(([, id]) => {
+          const session = sessions[id];
+          return (session?.lifecycle === "exited" || session?.lifecycle === "failed")
+            && !ownerSessionIdOf(session) && !adoptedHostIdsRef.current.has(id);
+        })
+        .map(([leafId]) => leafId));
+      return firstSharedTabs(local, ownerLayoutSessions(listed.sessions, wireKey, project.repoRoot), dead);
     };
     const liveSessions = async (): Promise<ReadonlySet<string> | null> => {
       if (!adapter || !remoteWorkspaceId) return null;
