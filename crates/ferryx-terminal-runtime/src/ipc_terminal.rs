@@ -1605,7 +1605,41 @@ static WATCHED_SESSIONS: Mutex<Vec<Arc<WatchedSession>>> = Mutex::new(Vec::new()
 pub struct SessionWatch(Arc<WatchedSession>);
 
 impl SessionWatch {
-    pub fn start(host_id: &str, session_id: &str) -> Self {
+    /// Starts the watch of an attempt that is about to attach `descriptor`. A late create answer can
+    /// name a session another attempt attached before this watch existed, which only the daemon's
+    /// proxies still show. The daemon is asked before this attempt attaches, so the proxy found is
+    /// never its own. An unanswered question counts as attached: a running pane outweighs an idle
+    /// session.
+    pub async fn before_attach<L: DaemonLifecycle>(
+        daemon_client: &DaemonClient<L>,
+        descriptor: &crate::paired_daemon::Descriptor,
+    ) -> Self {
+        let host_id = &descriptor.host_id;
+        let session_id = &descriptor.target.session_id;
+        let watch = Self::start(host_id, session_id);
+        let attached = match machine_protocol::proxy_backend_id(host_id, &descriptor.target) {
+            Ok(proxy_id) => daemon_client
+                .paired_terminal_descriptor(proxy_id)
+                .await
+                .map(|held| held.is_some())
+                .map_err(|error| error.code),
+            Err(error) => Err(error.to_string()),
+        };
+        if attached.as_ref().copied().unwrap_or(true) {
+            watch.0.attached.store(true, Ordering::SeqCst);
+        }
+        if let Err(error) = attached {
+            tracing::warn!(
+                %host_id,
+                %session_id,
+                %error,
+                "Could not tell whether a pane holds the session; it stays open if this attach fails"
+            );
+        }
+        watch
+    }
+
+    fn start(host_id: &str, session_id: &str) -> Self {
         let watched = Arc::new(WatchedSession {
             host_id: host_id.to_owned(),
             session_id: session_id.to_owned(),
@@ -2256,8 +2290,56 @@ mod tests {
     #[cfg(unix)]
     static CLEANUPS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// A daemon that answers every close as ambiguous and every journal query as unknown. With
-    /// `attach` a pane attaches the session before the journal answer.
+    /// The session the fake daemon answers every create with.
+    #[cfg(unix)]
+    fn created_session(workspace_id: String) -> machine_protocol::Session {
+        machine_protocol::Session {
+            title: None,
+            agent_type: None,
+            target: machine_protocol::RemoteTerminalTarget {
+                machine_id: "machine".into(),
+                daemon_epoch: Epoch(1),
+                session_id: "created".into(),
+            },
+            workspace_id,
+            worktree: None,
+            cwd: "/remote".into(),
+            cols: 80,
+            rows: 24,
+            running: true,
+            provider_session: None,
+            launch_provider_session: None,
+            start_sequence: Epoch(0),
+            end_sequence: Epoch(0),
+            pid: None,
+            thread_title: None,
+            foreground: None,
+            continuity: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn paired_host() -> ferryx_paired_host_runtime::inventory::HostView {
+        use ferryx_paired_host_runtime::inventory::{AuthStatus, GrantScope, HostView};
+        HostView {
+            host_id: "host".into(),
+            relay_origin: "https://relay.example".into(),
+            machine_id: "machine".into(),
+            display_label: "host".into(),
+            grant_scope: GrantScope::Machine,
+            generation: Epoch(1),
+            auth_status: AuthStatus::Paired,
+            online: true,
+            ssh_host_id: None,
+            device_id: None,
+            unavailable_reason: None,
+            published_origins: Vec::new(),
+        }
+    }
+
+    /// A daemon that answers every close as ambiguous, every journal query as unknown and every
+    /// attach as busy. With `attach` a pane attaches the session before the journal answer, and
+    /// before a create is answered with it.
     #[cfg(unix)]
     fn serve_ambiguous_closes(
         listener: tokio::net::UnixListener,
@@ -2303,6 +2385,21 @@ mod tests {
                             },
                             DaemonRequest::PairedHostOperation { request } => {
                                 match request.operation {
+                                    Operation::CreateSession { request } => {
+                                        if let Some((host_id, session_id)) = attach {
+                                            let _newer = SessionWatch::start(host_id, session_id);
+                                            forget_pending_cleanups(host_id, session_id).await;
+                                        }
+                                        DaemonResponse::PairedHostOperationOk {
+                                            response: OperationResponse {
+                                                host_id: "host".into(),
+                                                generation: Epoch(1),
+                                                result: OperationResult::CreateSession(
+                                                    created_session(request.workspace_id),
+                                                ),
+                                            },
+                                        }
+                                    }
                                     Operation::CloseSession { .. } => {
                                         closes.fetch_add(1, Ordering::SeqCst);
                                         refuse("TIMEOUT", true)
@@ -2315,6 +2412,26 @@ mod tests {
                                     }
                                     other => panic!("unexpected operation {other:?}"),
                                 }
+                            }
+                            DaemonRequest::PairedHostList => DaemonResponse::PairedHostListOk {
+                                hosts: vec![paired_host()],
+                            },
+                            DaemonRequest::PairedTerminalDescriptor { session_id } => {
+                                let target = created_session("ws".into()).target;
+                                let proxy_id =
+                                    machine_protocol::proxy_backend_id("host", &target).unwrap();
+                                assert_eq!(session_id, proxy_id);
+                                DaemonResponse::PairedTerminalDescriptorOk {
+                                    descriptor: attach.map(|_| crate::paired_daemon::Descriptor {
+                                        host_id: "host".into(),
+                                        generation: Epoch(1),
+                                        target,
+                                        after_sequence: None,
+                                    }),
+                                }
+                            }
+                            DaemonRequest::PairedTerminalReattach { .. } => {
+                                refuse("PAIRED_PROXY_BUSY", false)
                             }
                             _ => panic!("unexpected request {line}"),
                         };
@@ -2359,6 +2476,67 @@ mod tests {
         assert_eq!(closes.load(Ordering::SeqCst), 1);
         assert_eq!(get_pending_cleanups().len(), 1);
         clear_pending_cleanups_for_test();
+    }
+
+    /// Spawns on the paired host with an attach that fails as busy; returns how many closes it sent.
+    #[cfg(unix)]
+    async fn closes_of_a_spawn_that_cannot_attach(
+        attach: Option<(&'static str, &'static str)>,
+    ) -> usize {
+        use ferryx_daemon_client::daemon::client::ConnectOnlyLifecycle;
+        let _guard = CLEANUPS_LOCK.lock().await;
+        clear_pending_cleanups_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("spawn.sock");
+        let closes =
+            serve_ambiguous_closes(tokio::net::UnixListener::bind(&socket).unwrap(), attach);
+        let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
+        let request = SpawnTerminalRequest {
+            workspace_id: "daemon:project".into(),
+            worktree: None,
+            cwd: None,
+            cols: None,
+            rows: None,
+            client_request_id: None,
+            shell: None,
+            startup: Some(TerminalStartup::PairedDaemon {
+                host_id: "host".into(),
+                remote_workspace_id: "ws".into(),
+            }),
+            inherit_from_session_id: None,
+            create_only: None,
+            prepared_local_split: None,
+            remaining_ms: None,
+            session_id: None,
+        };
+        let error = crate::spawn_orchestrator::spawn_terminal_headless(
+            &client,
+            &ferryx_worktree::WorkspaceRegistry::new(),
+            request,
+            None,
+            Some(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&error.code).unwrap(),
+            "PAIRED_PROXY_BUSY"
+        );
+        clear_pending_cleanups_for_test();
+        closes.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_create_answer_later_than_another_attempts_attach_does_not_close_its_session() {
+        let attached = Some(("host", "created"));
+        assert_eq!(closes_of_a_spawn_that_cannot_attach(attached).await, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_created_session_that_no_pane_holds_is_closed_when_its_attach_fails() {
+        assert_eq!(closes_of_a_spawn_that_cannot_attach(None).await, 1);
     }
 
     #[cfg(unix)]

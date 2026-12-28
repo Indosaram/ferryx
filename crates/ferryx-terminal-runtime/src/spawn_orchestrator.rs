@@ -607,7 +607,7 @@ pub async fn spawn_terminal_headless<L: DaemonLifecycle>(
             after_sequence: None,
         };
 
-        let watch = SessionWatch::start(&host_id, &remote_session.target.session_id);
+        let watch = SessionWatch::before_attach(daemon_client, &descriptor).await;
         let (proxy_session_id, _gen) = match daemon_client
             .paired_terminal_reattach(descriptor.clone())
             .await
