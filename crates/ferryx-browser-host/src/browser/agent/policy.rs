@@ -1378,6 +1378,14 @@ mod tests {
                 ),
                 ToolId::DriverHeartbeat,
             ),
+            (
+                op(json!({"operation":"requestHelp","browserId":"b1","reason":"Log in"})),
+                ToolId::RequestHelp,
+            ),
+            (
+                op(json!({"operation":"doneHandoff","browserId":"b1"})),
+                ToolId::RequestHelp,
+            ),
         ]
     }
 
