@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegisteredProject } from "./lib/tauri";
 import type { RegisteredRemoteProject } from "./lib/remoteProject";
+import type { PersistedWorkspaceSession, Worktree } from "./lib/types";
 
 const native = vi.hoisted(() => ({
   registerProject: vi.fn(), registerRemoteProject: vi.fn(), listWorktrees: vi.fn(),
@@ -79,7 +80,10 @@ vi.mock("./lib/browserTauri", async (importOriginal) => ({
     browserId: "browser-split", url: request.url, title: "", loading: false, canGoBack: false, canGoForward: false, profileId: "default",
   }),
 }));
-vi.mock("./state/pairedProjectWorktrees", () => ({ listPairedProjectWorktrees: native.listPairedProjectWorktrees }));
+vi.mock("./state/pairedProjectWorktrees", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./state/pairedProjectWorktrees")>(),
+  listPairedProjectWorktrees: native.listPairedProjectWorktrees,
+}));
 vi.mock("./lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("./lib/sshHosts")>(), useSshHosts: () => ({
   hosts: hosts.current, loading: false, error: null, refresh: async () => hosts.current,
 }) }));
@@ -156,12 +160,12 @@ import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PRO
 import { getWorkspaceRestoreStatus, resetWorkspaceRestore, setWorkspaceRestoreStatus } from "./state/workspaceRestore";
 import { saveGeneralSettings } from "./lib/generalSettings";
 import { remoteHostStore } from "./state/remoteHostStore";
-import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { resetAttentionStoreForTests, setAttentionSnapshotForTests } from "./lib/attentionStore";
 import type { AttentionItem } from "./lib/attentionTypes";
 import { isMacShortcutPlatform } from "./lib/shortcuts";
-import { getStartupSettledSnapshot, resetStartupSettledForTests, scheduleStartupBootstraps } from "./state/startupSettled";
+import { getStartupSettledSnapshot, markStartupSettled, resetStartupSettledForTests, scheduleStartupBootstraps } from "./state/startupSettled";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -742,14 +746,15 @@ describe("App SSH project lifecycle", () => {
         remoteHostStore.setState((state) => ({ ...state, nativeStatus, machineFeaturesEnabled: nativeStatus === "ready" })));
       stop = scheduleStartupBootstraps(run);
     }
+    beforeEach(() => { stop = () => undefined; });
     afterEach(() => { stop(); cleanup(); resetStartupSettledForTests(); });
 
     it.each([
-      ["lists its worktrees", async () => [{ workspaceId: paired.workspaceId, path: "/srv/paired", head: "", branch: "main", bare: false, detached: false, locked: null, prunable: null }], "first-meaningful-paint"],
-      ["cannot be reached", async () => null, "first-meaningful-paint"],
-      ["does not know the project", async () => { throw { code: "PROJECT_NOT_FOUND", message: "Alpha has no such project." }; }, "boot-error"],
+      ["lists its worktrees", async (): Promise<Worktree[] | null> => [{ workspaceId: paired.workspaceId, path: "/srv/paired", head: "", branch: "main", bare: false, detached: false, locked: null, prunable: null }], "first-meaningful-paint"],
+      ["cannot be reached", async (): Promise<Worktree[] | null> => null, "first-meaningful-paint"],
+      ["does not know the project", async (): Promise<Worktree[] | null> => { throw { code: "PROJECT_NOT_FOUND", message: "Alpha has no such project." }; }, "boot-error"],
     ] as const)("settles when the machine %s", async (_case, listing, reason) => {
-      native.listPairedProjectWorktrees.mockImplementation(listing as typeof import("./state/pairedProjectWorktrees").listPairedProjectWorktrees);
+      native.listPairedProjectWorktrees.mockImplementation(listing);
       seed([paired]);
       start("ready");
       await mount();
@@ -767,6 +772,71 @@ describe("App SSH project lifecycle", () => {
       await mount();
       await waitFor(() => expect(getStartupSettledSnapshot().reason).toBe("boot-error"));
       expect(run.secondary).toHaveBeenCalledTimes(1);
+    });
+
+    const pairedRow = (path: string): Worktree => ({
+      workspaceId: paired.workspaceId, path, head: "", branch: "main", bare: false, detached: false, locked: null, prunable: null,
+    });
+    const feature = "/srv/paired/.ferryx-worktrees/paired-root/feature";
+    /** A saved session with one pane in the project's root and one parked in its second worktree. */
+    function savePanes() {
+      const pane = (id: string, worktreePath: string) => ({ localSessionId: id, backendSessionId: `proxy-${id}`, worktreePath,
+        cwd: worktreePath, createdAt: 1, daemonEpoch: "epoch", incarnation: `life-${id}` });
+      const layout = (id: string) => ({ splitMode: "none", primaryTabId: `tab-${id}`, secondaryTabId: null, activeTabId: `tab-${id}`,
+        tabs: [{ id: `tab-${id}`, label: id, sessionId: id, kind: "terminal" as const }] });
+      const saved: PersistedWorkspaceSession = { version: 2, timestamp: 1, activeWorkspaceId: paired.workspaceId, workspaces: {
+        [paired.workspaceId]: { activeWorktreePath: "/srv/paired", workspaceId: paired.workspaceId, repoRoot: "/srv/paired",
+          target: paired.target, remoteWorkspaceId: "paired-root",
+          worktrees: ["/srv/paired", feature].map((path) => ({ path, branch: "main", head: "HEAD", isMain: path !== feature, isLocked: false })),
+          terminalSessions: { root: pane("root", "/srv/paired"), feature: pane("feature", feature) },
+          layout: layout("root"), worktreeLayouts: { [feature]: layout("feature") } },
+      } };
+      native.loadSession.mockResolvedValue(saved);
+    }
+    const setHost = (online: boolean) => remoteHostStore.setState((state) => ({ ...state, nativeStatus: "ready", machineFeaturesEnabled: true,
+      hosts: { "host-a": { hostId: "host-a", machineId: "machine-a", generation: "1", name: "Alpha", address: "", transport: "relay",
+        authStatus: "paired", grantScope: "machine", online } } }));
+    const sessionIds = () => Object.keys(getWorkspaceSnapshot(paired.workspaceId)?.sessions ?? {}).sort();
+
+    it.each([["is offline", false], ["does not have the project ready", true]] as const)(
+      "keeps the panes of every worktree while the machine %s and the window is focused", async (_case, online) => {
+        savePanes();
+        native.listPairedProjectWorktrees.mockResolvedValue(null);
+        setHost(online);
+        seed([paired]);
+        await mount();
+        await waitFor(() => expect(sessionIds()).toEqual(["feature", "root"]));
+
+        const before = native.listPairedProjectWorktrees.mock.calls.length;
+        await act(async () => { fireEvent.focus(window); });
+        await waitFor(() => expect(native.listPairedProjectWorktrees.mock.calls.length).toBeGreaterThan(before));
+
+        // The next listing that names worktrees proves that the one before it was settled.
+        const added = "/srv/paired/.ferryx-worktrees/paired-root/added";
+        native.listPairedProjectWorktrees.mockResolvedValue(["/srv/paired", feature, added].map(pairedRow));
+        // The machine coming online lists again by itself; a project becoming ready is seen on focus.
+        await act(async () => { if (online) fireEvent.focus(window); else setHost(true); });
+        await waitFor(() => expect(getWorkspaceSnapshot(paired.workspaceId)?.worktrees.map((row) => row.path)).toEqual(["/srv/paired", feature, added]));
+        expect(sessionIds()).toEqual(["feature", "root"]);
+        expect(getWorkspaceSnapshot(paired.workspaceId)?.worktreeLayouts?.[feature]?.tabs.map((tab) => tab.id)).toEqual(["tab-feature"]);
+        expect(native.closeTerminal).not.toHaveBeenCalled();
+      });
+
+    it("opens the project with its panes when the machine answers after the startup deadline", async () => {
+      savePanes();
+      native.listPairedProjectWorktrees.mockResolvedValue(["/srv/paired", feature].map(pairedRow));
+      resetStartupSettledForTests({ reveal: async () => undefined, scheduleFrame: () => undefined });
+      stop = scheduleStartupBootstraps(run);
+      seed([paired]);
+      await mount();
+      await act(async () => { markStartupSettled("deadline"); });
+      expect(getStartupSettledSnapshot().reason).toBe("deadline");
+      expect(sessionIds()).toEqual([]);
+
+      await act(async () => { setHost(true); });
+      await waitFor(() => expect(sessionIds()).toEqual(["feature", "root"]));
+      expect(await screen.findByTestId("active-tab")).toHaveTextContent("tab-root");
+      expect(native.closeTerminal).not.toHaveBeenCalled();
     });
 
     it("keeps the paired bootstraps behind the restore of a local project", async () => {

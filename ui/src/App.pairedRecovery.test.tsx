@@ -133,7 +133,8 @@ vi.mock("./lib/remoteProject", async (importOriginal) => ({
   registerRemoteProject: native.registerRemoteProject,
 }));
 
-vi.mock("./state/pairedProjectWorktrees", () => ({
+vi.mock("./state/pairedProjectWorktrees", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./state/pairedProjectWorktrees")>(),
   listPairedProjectWorktrees: async (project: RegisteredProject) => [{
     path: project.repoRoot, branch: "main", head: "HEAD", bare: false,
     detached: false, locked: null, prunable: null,

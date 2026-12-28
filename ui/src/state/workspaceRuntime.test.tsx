@@ -262,7 +262,7 @@ describe("useWorkspaceRuntime", () => {
 
     expect(services.onWorktreeChanged).toHaveBeenCalledTimes(1);
     expect(services.listWorktrees).toHaveBeenCalledTimes(1);
-    expect(syncWorktrees).toHaveBeenCalledWith([plainRoot()]);
+    expect(syncWorktrees).toHaveBeenCalledWith([], { root: plainRoot() });
   });
 
   it("ignores an older refresh for the same workspace after a newer one resolved", async () => {

@@ -1042,6 +1042,7 @@ import { getHmrWorkspaceState, setHmrWorkspaceState } from "./hmrWorkspaceState"
 import { getWorkspaceSnapshot, listWorkspaceSnapshots, setWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
 import { createWorkspaceStateStore, useExternalSelector, type WorkspaceStateStore } from "./workspaceStateStore";
 import { getWorkspaceRestoreStatus } from "./workspaceRestore";
+import { ownerHeldSessions } from "./ownerHeldSessions";
 
 export type WorkspaceAction =
   | { type: "LOCAL_RECOVERY_ATTEMPT"; sessionId: string; key: string; token: number }
@@ -1052,6 +1053,8 @@ export type WorkspaceAction =
        *  worktree they point at is no longer listed (a removed worktree keeps its PTY alive). */
       retainedSessionIds?: readonly string[];
     }
+  /** Adds rows, or replaces those with the same path; it never removes a worktree, tab or session. */
+  | { type: "ADD_WORKTREES"; worktrees: readonly Worktree[] }
   | { type: "RESTORE_WORKSPACE"; state: WorkspaceState }
   | { type: "SELECT_WORKTREE"; path: string }
   | { type: "ADD_TAB_WITH_SESSION"; tab: WorkspaceTab; session?: TerminalSession; targetWorktreePath?: string; activate?: boolean; view?: PaneView; leafId?: string }
@@ -2057,7 +2060,7 @@ function useWorkspaceStoreCore({
             const originSnapshot = getWorkspaceSnapshot(workspaceId);
             if (originSnapshot) {
               if (!originSnapshot.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-                dispatchToOwner({ type: "SET_WORKTREES", worktrees: [...originSnapshot.worktrees, worktree] }, workspaceId);
+                dispatchToOwner({ type: "ADD_WORKTREES", worktrees: [worktree] }, workspaceId);
               }
               dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view }, workspaceId);
               dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
@@ -2073,7 +2076,7 @@ function useWorkspaceStoreCore({
           return null;
         }
         if (!stateRef.current.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+          dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
         }
         dispatch({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: capturedWorktreePath, view });
         dispatch({ type: "SELECT_WORKTREE", path: capturedWorktreePath });
@@ -2124,13 +2127,13 @@ function useWorkspaceStoreCore({
       spawningSessionIdsRef.current.add(sessionId);
       if (isMountedOwner) {
         if (!stateRef.current.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+          dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
         }
         dispatch({ type: "ADD_TAB_WITH_SESSION", tab, session, targetWorktreePath: capturedWorktreePath, view, leafId });
         dispatch({ type: "SELECT_WORKTREE", path: capturedWorktreePath });
       } else if (originSnapshot) {
         if (!originSnapshot.worktrees.some((candidate) => candidate.path === capturedWorktreePath)) {
-          dispatchToOwner({ type: "SET_WORKTREES", worktrees: [...originSnapshot.worktrees, worktree] }, workspaceId);
+          dispatchToOwner({ type: "ADD_WORKTREES", worktrees: [worktree] }, workspaceId);
         }
         dispatchToOwner({ type: "ADD_TAB_WITH_SESSION", tab, session, targetWorktreePath: capturedWorktreePath, view, leafId }, workspaceId);
         dispatchToOwner({ type: "SELECT_WORKTREE", path: capturedWorktreePath }, workspaceId);
@@ -2308,8 +2311,8 @@ function useWorkspaceStoreCore({
       const survivor = Object.values(stateRef.current.sessions).find(
         (session) =>
           session.backendSessionId === backend.sessionId &&
-          // Reusing an entry whose worktree is gone would put the tab nowhere, and the
-          // `SET_WORKTREES` dispatch below would prune the very entry being reused.
+          // Reusing an entry whose worktree is gone would put the tab nowhere: the
+          // survivor's own worktree is not added below.
           stateRef.current.worktrees.some(
             (candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(sessionWorktreePath(session)),
           ),
@@ -2322,7 +2325,7 @@ function useWorkspaceStoreCore({
       // the pane cannot claim to belong to a worktree the process never ran in.
       const tabWorktreePath = (survivor ? sessionWorktreePath(survivor) : "") || worktree.path;
       if (!survivor && !stateRef.current.worktrees.some((candidate) => candidate.path === tabWorktreePath)) {
-        dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+        dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
       }
       const activate = options?.activate === true;
       dispatch({ type: "ADD_TAB_WITH_SESSION", ...binding, targetWorktreePath: tabWorktreePath, activate });
@@ -2729,7 +2732,7 @@ function useWorkspaceStoreCore({
 
       const selectWorktreeImmediately = () => {
         if (!stateRef.current.worktrees.some((candidate) => candidate.path === worktree.path)) {
-          dispatch({ type: "SET_WORKTREES", worktrees: [...stateRef.current.worktrees, worktree] });
+          dispatch({ type: "ADD_WORKTREES", worktrees: [worktree] });
         }
         dispatch({ type: "SELECT_WORKTREE", path: worktree.path });
       };
@@ -3414,21 +3417,91 @@ function useWorkspaceStoreCore({
     userDeletedWorktreesRef.current.add(canonicalWorktreeKey(worktreePath));
   }, []);
 
+  const registeredProjectsRef = useRef(registeredProjects);
+  registeredProjectsRef.current = registeredProjects;
+
+  /**
+   * Every worktree listing enters the store here. Null, or an empty listing nobody confirmed, means
+   * the owner did not say which worktrees exist: it adds rows and never takes a worktree or pane
+   * away. A listing that names worktrees removes the others, except for sessions their owner still
+   * holds; when the owner cannot tell which those are, nothing is removed either.
+   * Returns the rows the store holds afterwards.
+   */
   const syncWorktrees = useCallback(
-    async (worktrees: Worktree[], options?: { confirmedRemoval?: boolean }) => {
-      const snapshot = stateRef.current;
-      // An empty listing next to live sessions is far more often a transient listing failure
-      // than every worktree vanishing at once; applying it would close every PTY. Callers
-      // that know the removal is real pass confirmedRemoval.
-      if (worktrees.length === 0 && Object.keys(snapshot.sessions).length > 0 && !options?.confirmedRemoval) {
-        switchDebug("worktree.sync.refused-empty", {
+    async (
+      listed: Worktree[] | null,
+      options?: { confirmedRemoval?: boolean; root?: Worktree | null },
+    ): Promise<Worktree[]> => {
+      const keepKnown = (rows: readonly Worktree[]): Worktree[] => {
+        const state = stateRef.current;
+        const known = new Set(state.worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
+        const added: Worktree[] = [];
+        const add = (worktree: Worktree) => {
+          const key = canonicalWorktreeKey(worktree.path);
+          if (known.has(key)) return;
+          known.add(key);
+          added.push(worktree);
+        };
+        rows.forEach(add);
+        // Tabs restored from a saved layout stay reachable through the worktree they were saved for.
+        const shown = Object.entries(state.worktreeLayouts ?? {});
+        if (state.activeWorktreePath) shown.unshift([state.activeWorktreePath, state.layout]);
+        for (const [path, layout] of shown) {
+          if (layout.tabs.length === 0) continue;
+          add({
+            ...(isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId) ? { workspaceId } : {}),
+            path, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null,
+          });
+        }
+        if (options?.root) {
+          const rootKey = canonicalWorktreeKey(options.root.path);
+          const root = state.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === rootKey);
+          // An owner that answered describes the root as the project does now.
+          if (root && listed) added.push({ ...options.root, path: root.path });
+          else if (known.size === 0) add(options.root);
+        }
+        if (added.length > 0) dispatch({ type: "ADD_WORKTREES", worktrees: added });
+        return stateRef.current.worktrees;
+      };
+      if (!listed || (listed.length === 0 && !options?.confirmedRemoval)) {
+        switchDebug("worktree.sync.unknown-listing", {
           workspaceId,
-          sessionCount: Object.keys(snapshot.sessions).length,
+          sessionCount: Object.keys(stateRef.current.sessions).length,
         });
-        return;
+        return keepKnown([]);
       }
-      const validWorktreePaths = new Set(worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
-      const staleSessions = Object.values(snapshot.sessions).filter((session) => !validWorktreePaths.has(canonicalWorktreeKey(sessionWorktreePath(session))));
+      const validWorktreePaths = new Set(listed.map((worktree) => canonicalWorktreeKey(worktree.path)));
+      const isStale = (session: TerminalSession) => !validWorktreePaths.has(canonicalWorktreeKey(sessionWorktreePath(session)));
+      const isUserDeleted = (session: TerminalSession) =>
+        userDeletedWorktreesRef.current.has(canonicalWorktreeKey(sessionWorktreePath(session)));
+      const isElsewhere = isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId);
+      const needsProof = (session: TerminalSession) => isStale(session) && !(isElsewhere && isUserDeleted(session));
+      const asked = stateRef.current.sessions;
+      let isRetained = (_session: TerminalSession): boolean => false;
+      if (Object.values(asked).some(needsProof)) {
+        const mountedWorkspaceId = mountedWorkspaceIdRef.current;
+        const held = await ownerHeldSessions(
+          workspaceId,
+          registeredProjectsRef.current.find((project) => project.workspaceId === workspaceId),
+          services.listTerminalSessions,
+        ).catch((error: unknown) => {
+          switchDebug("worktree.sync.list-failed", {
+            workspaceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        // Another project took the store over while the owner was asked.
+        if (mountedWorkspaceIdRef.current !== mountedWorkspaceId) return listed;
+        if (!held) return keepKnown(listed);
+        // A pane opened or moved to another session meanwhile is not what the owner was asked about.
+        isRetained = (session) => needsProof(session) &&
+          (asked[session.id]?.backendSessionId !== session.backendSessionId || held(session));
+      }
+      const snapshot = stateRef.current;
+      const stale = Object.values(snapshot.sessions).filter(isStale);
+      const removedSessions = stale.filter((session) => !isRetained(session));
+      const retainedSessionIds = stale.filter(isRetained).map((session) => session.backendSessionId ?? session.id);
       const removedLayouts = Object.entries(snapshot.worktreeLayouts ?? {})
         .filter(([path]) => !validWorktreePaths.has(canonicalWorktreeKey(path)))
         .map(([, layout]) => layout);
@@ -3448,40 +3521,12 @@ function useWorkspaceStoreCore({
           }
         }
       }
-      // A session the daemon still runs keeps its tab even when the worktree listing no longer
-      // names its directory; otherwise a transient or partial listing silently kills live PTYs.
-      // When the inventory cannot be read, pruning is skipped rather than guessed.
-      let retainedSessionIds: string[] | undefined;
-      const localInventory =
-        !isRemoteWorkspaceId(workspaceId) && !isPairedWorkspaceId(workspaceId)
-          ? services.listTerminalSessions
-          : undefined;
-      if (staleSessions.length > 0 && typeof localInventory === "function") {
-        try {
-          const live = await localInventory();
-          retainedSessionIds = live
-            .filter((summary) => summary.running !== false)
-            .map((summary) => summary.sessionId);
-        } catch (error: unknown) {
-          switchDebug("worktree.sync.list-failed", {
-            workspaceId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          // The live inventory is unknown: skip pruning this sync instead of killing live PTYs.
-          return;
-        }
-      }
-      dispatch({ type: "SET_WORKTREES", worktrees, retainedSessionIds });
+      dispatch({ type: "SET_WORKTREES", worktrees: listed, retainedSessionIds });
       // Removing a worktree drops its parked layout, file tabs included.
       releaseOrphanPreviews(stateRef.current);
-      const retained = new Set(retainedSessionIds ?? []);
       await Promise.allSettled([
-        ...staleSessions
-          .filter((session) => !retained.has(session.backendSessionId ?? session.id))
-          .map((session) => closeBackendSession(session, services,
-            userDeletedWorktreesRef.current.has(canonicalWorktreeKey(sessionWorktreePath(session)))
-              ? { removePanes: true }
-              : undefined)),
+        ...removedSessions.map((session) =>
+          closeBackendSession(session, services, isUserDeleted(session) ? { removePanes: true } : undefined)),
         ...[...browserIds]
           .filter((browserId) => !isBrowserIdReferenced(stateRef.current, browserId))
           .map((browserId) => {
@@ -3489,6 +3534,7 @@ function useWorkspaceStoreCore({
             return closeBrowser(browserId);
           }),
       ]);
+      return stateRef.current.worktrees;
     },
     [dispatch, services, workspaceId],
   );
@@ -5106,6 +5152,22 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         worktreeLayouts: action.state.worktreeLayouts ?? {},
         activityBySessionId: action.state.activityBySessionId ?? {},
       };
+    case "ADD_WORKTREES": {
+      const added = new Map(action.worktrees.map((worktree) => [worktree.path, worktree] as const));
+      const worktrees = state.worktrees.map((worktree) => added.get(worktree.path) ?? worktree);
+      const listedPaths = new Set(worktrees.map((worktree) => worktree.path));
+      worktrees.push(...[...added.values()].filter((worktree) => !listedPaths.has(worktree.path)));
+      const activeKey = canonicalWorktreeKey(state.activeWorktreePath ?? "");
+      const activePath = worktrees[0]?.path;
+      if (!activePath || state.layout.tabs.length > 0 ||
+          worktrees.some((worktree) => canonicalWorktreeKey(worktree.path) === activeKey)) {
+        return { ...state, worktrees };
+      }
+      const worktreeLayouts = { ...(state.worktreeLayouts ?? {}) };
+      const parked = findWorktreeLayoutEntry(worktreeLayouts, activePath);
+      if (parked) delete worktreeLayouts[parked[0]];
+      return { ...state, worktrees, activeWorktreePath: activePath, layout: parked?.[1] ?? createLayoutState(), worktreeLayouts };
+    }
     case "SET_WORKTREES": {
       const validWorktreePaths = new Set(action.worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
       const retainedSessionIds = new Set(action.retainedSessionIds ?? []);
