@@ -708,8 +708,9 @@ impl DaemonBrowserSyncService {
                     long_poll,
                 } => {
                     if long_poll {
-                        // Hold ONE parked long-poll (`waitMs = 25_000`) while debouncing any local
-                        // change by 300 ms. Dropping the long-poll future cancels the HTTP request
+                        // Hold ONE parked long-poll (`waitMs = 25_000`) while collecting local changes
+                        // for 300 ms from the first one: later wakes never move the deadline, so a
+                        // steady stream of them cannot hold a push back. Dropping the long-poll future cancels the HTTP request
                         // immediately on local push, pause, or shutdown.
                         let mut poll_fut = Arc::clone(&server).changes_wait_async(
                             cursor,
@@ -734,10 +735,10 @@ impl DaemonBrowserSyncService {
                                 }
                                 _ = self.immediate_wake.notified() => break,
                                 _ = self.local_change_notify.notified() => {
-                                    debounce_deadline = Some(tokio::time::Instant::now() + timings.local_push_debounce);
+                                    debounce_deadline.get_or_insert_with(|| tokio::time::Instant::now() + timings.local_push_debounce);
                                 }
                                 _ = registry_notify.notified() => {
-                                    debounce_deadline = Some(tokio::time::Instant::now() + timings.local_push_debounce);
+                                    debounce_deadline.get_or_insert_with(|| tokio::time::Instant::now() + timings.local_push_debounce);
                                 }
                                 () = sleep_until_debounce => break,
                                 poll_res = &mut poll_fut => {
@@ -781,10 +782,10 @@ impl DaemonBrowserSyncService {
                                 }
                                 _ = self.immediate_wake.notified() => break,
                                 _ = self.local_change_notify.notified() => {
-                                    debounce_deadline = Some(tokio::time::Instant::now() + timings.local_push_debounce);
+                                    debounce_deadline.get_or_insert_with(|| tokio::time::Instant::now() + timings.local_push_debounce);
                                 }
                                 _ = registry_notify.notified() => {
-                                    debounce_deadline = Some(tokio::time::Instant::now() + timings.local_push_debounce);
+                                    debounce_deadline.get_or_insert_with(|| tokio::time::Instant::now() + timings.local_push_debounce);
                                 }
                                 () = tokio::time::sleep_until(next_deadline) => break,
                             }

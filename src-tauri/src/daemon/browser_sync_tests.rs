@@ -448,6 +448,83 @@ async fn two_daemons_sync_tabs_over_long_poll_without_app_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_steady_stream_of_local_wakes_does_not_hold_a_push_back() {
+    let server = TestAccountServer::start().await;
+    let token = server.session("alice");
+    let vault = Arc::new(TestVault::default());
+    // The long poll outlives the test, so only the debounce can end A's wait.
+    let timings = LoopTimings {
+        long_poll_wait_ms: 25_000,
+        local_push_debounce: Duration::from_millis(200),
+        ..fast_timings()
+    };
+    let node = || DaemonSyncNode::new(server.url.clone(), token.clone(), &vault, true, timings);
+    let (daemon_a, daemon_b) = (node(), node());
+    daemon_a
+        .sync
+        .handle_sync_op(BrowserSyncOp::Enable {
+            device_name: "DaemonA".into(),
+            show_secret: false,
+            adopt_different_account: false,
+        })
+        .await
+        .unwrap();
+    daemon_a.sync.sync_now().await.unwrap();
+
+    let mut events_b = daemon_b.subscribe();
+    daemon_a.sync.start_background_loop();
+    daemon_b.sync.start_background_loop();
+    let waker = Arc::clone(&daemon_a.sync);
+    let wakes = tokio::spawn(async move {
+        loop {
+            waker.notify_local_change();
+            tokio::task::yield_now().await;
+        }
+    });
+
+    // Each tab opens once the one before has arrived, so A is waiting on its long poll again.
+    for tab_id in ["tab-1", "tab-2", "tab-3"] {
+        daemon_a
+            .registry
+            .apply(
+                vec![BrowserRegistryOp::OpenTab {
+                    tab_id: Some(tab_id.into()),
+                    space_id: None,
+                    profile_id: None,
+                    section: BrowserRegistryTabSection::Today,
+                    folder_id: None,
+                    rank: None,
+                    url: "https://wakes.example/".into(),
+                    title: tab_id.into(),
+                    favicon_url: None,
+                    engine_hint: None,
+                    origin_machine_id: None,
+                    origin_workspace_key: None,
+                    page_state: None,
+                    is_private: false,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !daemon_b
+                .projected()
+                .await
+                .tabs
+                .iter()
+                .any(|tab| tab.tab_id == tab_id)
+            {
+                let _ = events_b.recv().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{tab_id} must reach daemon B while A keeps being woken"));
+    }
+    wakes.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn old_app_pauses_daemon_closes_library_releases_lock_and_reloads_on_exit() {
     let server = TestAccountServer::start().await;
     let token = server.session("old-app-user");
