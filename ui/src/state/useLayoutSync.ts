@@ -259,8 +259,8 @@ export function useLayoutSync({
   const wireKeyRef = useRef<string | undefined>(wireKey);
   wireKeyRef.current = wireKey;
   // The host session behind each local proxy this window adopted. A proxy id is derived from its
-  // target, so an entry never goes stale.
-  const adoptedOwnersRef = useRef<Map<string, string>>(new Map());
+  // target, so an entry stays right for as long as a pane shows it.
+  const adoptedOwnersRef = useRef<Map<string, { workspaceId: string; owner: string }>>(new Map());
   const proxyOwnersVersion = useSyncExternalStore(subscribePairedSessionOwners, pairedSessionOwnersVersion);
   /**
    * The host session each pane shows, as far as this window knows it. The document always names
@@ -272,7 +272,7 @@ export function useLayoutSync({
       const id = session?.backendSessionId ?? session?.lastBackendSessionId;
       return isPairedProxySessionId(id) ? id : null;
     };
-    const owners = new Map(adoptedOwnersRef.current);
+    const owners = new Map([...adoptedOwnersRef.current].map(([proxy, { owner }]) => [proxy, owner] as const));
     // Two panes on one proxy show one host session, so what one of them knows names both.
     for (const session of Object.values(sessions)) {
       const proxy = proxyOf(session);
@@ -414,7 +414,7 @@ export function useLayoutSync({
           if (adoption.status === "rejected") errorRef.current?.(adoption.reason);
           const hostSessionId = pick.row.target.sessionId;
           const proxySessionId = adoption.status === "fulfilled" ? adoption.value : null;
-          if (proxySessionId) adoptedOwnersRef.current.set(proxySessionId, hostSessionId);
+          if (proxySessionId) adoptedOwnersRef.current.set(proxySessionId, { workspaceId, owner: hostSessionId });
           const backendSessionId = proxySessionId ?? (pick.rebound ? hostSessionId : null);
           const row = pick.row;
           const epoch = /^(0|[1-9][0-9]*)$/.test(row.target.daemonEpoch) ? row.target.daemonEpoch : null;
@@ -645,7 +645,26 @@ export function useLayoutSync({
     for (const [key, { workspaceId: remembered }] of memoriesRef.current) {
       if (!projects.some((item) => item.workspaceId === remembered)) memoriesRef.current.delete(key);
     }
+    for (const [proxy, { workspaceId: adoptedIn }] of adoptedOwnersRef.current) {
+      if (!projects.some((item) => item.workspaceId === adoptedIn)) adoptedOwnersRef.current.delete(proxy);
+    }
   }, [projects, workspaceId]);
+
+  // An adopted proxy is forgotten once the last session that showed it is gone. One that no session
+  // has shown yet is still on its way into the store.
+  const shownProxiesRef = useRef<{ workspaceId: string; proxies: ReadonlySet<string> } | null>(null);
+  useEffect(() => {
+    if (state.workspaceId !== undefined && state.workspaceId !== workspaceId) return;
+    const proxies = new Set(Object.values(state.sessions)
+      .flatMap((session) => [session.backendSessionId, session.lastBackendSessionId])
+      .filter((id): id is string => isPairedProxySessionId(id)));
+    const before = shownProxiesRef.current;
+    shownProxiesRef.current = { workspaceId, proxies };
+    if (before?.workspaceId !== workspaceId) return;
+    for (const proxy of before.proxies) {
+      if (!proxies.has(proxy)) adoptedOwnersRef.current.delete(proxy);
+    }
+  }, [state.sessions, state.workspaceId, workspaceId]);
 
   const seenOwnersVersionRef = useRef(proxyOwnersVersion);
   useEffect(() => {

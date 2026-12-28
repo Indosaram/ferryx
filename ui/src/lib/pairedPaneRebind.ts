@@ -105,7 +105,8 @@ export async function followOwnerSession(
   return true;
 }
 
-async function ownerReplacementId(
+/** What the owner says about a pane its session list does not show. */
+async function ownerPaneState(
   owner: PairedOwnerAdapter,
   lostSessionId: string,
   daemonEpoch: string | null | undefined,
@@ -287,7 +288,7 @@ export function settleLostPairedPane(
       if (!stillBound()) return "waiting";
       let row = findReplacementRow(rows, lostId) ?? rows.find((candidate) => candidate.target.sessionId === lostId);
       if (!row) {
-        const held = await ownerReplacementId(owner, lostId, epoch);
+        const held = await ownerPaneState(owner, lostId, epoch);
         // A recorded exit is proof by itself; any other absence needs a complete list.
         if (held === "exited" || held === "closed") return stillBound() ? lose(true) : "waiting";
         if (held === "present" || (held === "gone" && completeness !== "complete")) {
