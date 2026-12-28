@@ -1172,6 +1172,8 @@ function canonicalJson(value: unknown): string {
       : part);
 }
 
+const MAX_UNANSWERED_PUTS = 8;
+
 export function createLayoutSyncLoop({
   transport,
   isPaired,
@@ -1255,6 +1257,15 @@ export function createLayoutSyncLoop({
     return settled;
   }
 
+  /** Every entry is for the current base, of which the owner saves at most one. */
+  function remember(saved: number, tabs: string): void {
+    if (unanswered.some((sent) => sent.revision === saved && sent.tabs === tabs)) return;
+    unanswered.push({ revision: saved, tabs });
+    // Any may be it, so the bound keeps the first sends (made as the owner went away) and the
+    // latest (made as it came back).
+    if (unanswered.length > MAX_UNANSWERED_PUTS) unanswered.splice(MAX_UNANSWERED_PUTS / 2, 1);
+  }
+
   async function publishNow(): Promise<void> {
     // Publishing before then would put the old layout back over that document.
     if (applying) await applying;
@@ -1269,7 +1280,7 @@ export function createLayoutSyncLoop({
     const baseRevision = revision;
     let result: { layout: SharedLayout; conflict: boolean };
     try {
-      unanswered.push({ revision: baseRevision + 1, tabs: canonicalJson(tabs) });
+      remember(baseRevision + 1, canonicalJson(tabs));
       const request = transport.put(baseRevision, tabs);
       // Registered before the await below, so a waiting poll resumes after the answer is recorded.
       putAnswered = request.then(() => {}, () => {});
