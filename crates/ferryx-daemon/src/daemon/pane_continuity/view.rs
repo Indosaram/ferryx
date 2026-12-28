@@ -168,7 +168,15 @@ fn apply_reading(marks: &mut Vec<PaneMark>, leaf_id: &str, reading: &PaneReading
             if let Some(index) = waiting {
                 marks.remove(index);
             }
-            return;
+            // The next turn can begin before the finished one was applied; it is still unread.
+            let Some(episode) = reading
+                .episode_id
+                .clone()
+                .filter(|episode| episode.starts_with("done:") && !reading.read)
+            else {
+                return;
+            };
+            (PaneMarkState::Unread, episode)
         }
         AgentControlState::Blocked => {
             let prompt = reading
@@ -200,6 +208,8 @@ fn apply_reading(marks: &mut Vec<PaneMark>, leaf_id: &str, reading: &PaneReading
         }
     };
     let read = reading.read && reading.episode_id.as_ref() == Some(&episode_id);
+    // Looked up again: the answered prompt's mark may be gone.
+    let held = marks.iter().position(|mark| mark.leaf_id == leaf_id);
     match held {
         Some(index) if marks[index].episode_id == episode_id => {
             let mark = &mut marks[index];

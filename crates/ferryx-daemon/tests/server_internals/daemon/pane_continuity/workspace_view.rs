@@ -209,6 +209,21 @@ async fn workspace_view_queued_observations_never_undo_a_newer_reading() {
 }
 
 #[tokio::test]
+async fn workspace_view_marks_a_turn_that_finished_before_the_next_one_started() {
+    let root = tempfile::tempdir().unwrap();
+    let server = daemon_in(root.path());
+    publish_layout(&server, 0, vec![tab("leaf-1", "s1")]).await;
+    // No await in between: on this current-thread runtime the follower reads only `Working`.
+    finish_a_turn(&server, "s1");
+    observe(&server, "s1", AgentControlState::Working, None);
+    let view = view_where(&server, |view| mark(view, "leaf-1").is_some()).await;
+    let mark = mark(&view, "leaf-1").unwrap();
+    assert_eq!(mark.state, PaneMarkState::Unread);
+    assert!(mark.episode_id.starts_with("done:"));
+    assert_eq!(mark.read_at, None);
+}
+
+#[tokio::test]
 async fn workspace_view_answered_prompt_clears_needs_input() {
     let root = tempfile::tempdir().unwrap();
     let server = daemon_in(root.path());

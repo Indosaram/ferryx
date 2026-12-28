@@ -734,6 +734,36 @@ async fn a_handover_takes_over_queued_restores_and_loses_nothing_else() {
 }
 
 #[tokio::test]
+async fn a_handover_still_lists_leaves_without_a_record() {
+    let host = Host::new();
+    let first = host.start();
+    first.seed(vec![host.pane("a")]).await;
+    let paired = "daemon-session:host:1";
+    let mut published = tabs(&["a"]);
+    published[0].pane_tree = Some(split(vec![
+        SharedPane::leaf("a", "a"),
+        SharedPane::leaf("unknown", "unknown"),
+        SharedPane::leaf("paired", paired),
+    ]));
+    first.publish(published).await;
+    drop(first);
+
+    let successor = host.start();
+    let queued = successor
+        .plan_after(true, PaneRecordsHeader::default())
+        .await;
+
+    assert!(queued.is_empty());
+    assert_eq!(successor.record("a").state, PaneState::Running);
+    assert_eq!(successor.layout().revision, 1);
+    let recovery = &successor.service.recovery;
+    assert!(recovery.orphan_continuity("unknown").is_some());
+    for id in ["a", paired] {
+        assert!(recovery.orphan_continuity(id).is_none(), "{id}");
+    }
+}
+
+#[tokio::test]
 async fn leaves_owned_elsewhere_stay_untouched() {
     let host = Host::new();
     let daemon = host.start();

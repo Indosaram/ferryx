@@ -696,24 +696,21 @@ impl DaemonSessionService {
             let records = store.records();
             // The records hold the mapping, so a failure here loses nothing.
             let layouts = rewrite_layouts(&store);
-            let orphans = if evidence.handover {
-                HashSet::new()
-            } else {
-                let ssh_panes = crate::daemon::paired_ssh_panes::load(&ssh_panes)
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(%error, "Could not read the SSH pane records");
-                        Default::default()
-                    });
-                unrecorded_leaves(&store, &records.records, &|id| {
-                    held.contains(id)
-                        || ssh_panes.contains_key(id)
-                        || crate::terminal::paired_runtime::Runtime::owns(id)
-                        || terminals.remote().contains(id)
-                        || router.is_local_session(id)
-                        || router.find_legacy_peer_for_session(id).is_some()
-                        || terminals.keeper_holds(id)
-                })
-            };
+            // A handover too: its leaves that nothing adopted or drains are still unrecorded.
+            let ssh_panes = crate::daemon::paired_ssh_panes::load(&ssh_panes)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Could not read the SSH pane records");
+                    Default::default()
+                });
+            let orphans = unrecorded_leaves(&store, &records.records, &|id| {
+                held.contains(id)
+                    || ssh_panes.contains_key(id)
+                    || crate::terminal::paired_runtime::Runtime::owns(id)
+                    || terminals.remote().contains(id)
+                    || router.is_local_session(id)
+                    || router.find_legacy_peer_for_session(id).is_some()
+                    || terminals.keeper_holds(id)
+            });
             let (queue, pending): (Vec<QueuedRestore>, Vec<QueuedRestore>) = restores
                 .into_iter()
                 .map(|record| queue_restore(&claims, record))
