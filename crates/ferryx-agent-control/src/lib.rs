@@ -222,9 +222,7 @@ pub enum ParsedAgentsCommand {
     Follow(FollowPlan),
 }
 
-fn parse_expected_conversation_flag(
-    rest: &mut Vec<String>,
-) -> Result<Option<String>, UsageError> {
+fn parse_expected_conversation_flag(rest: &mut Vec<String>) -> Result<Option<String>, UsageError> {
     let Some(raw) = take_flag(rest, "--expect-conversation")? else {
         return Ok(None);
     };
@@ -653,12 +651,13 @@ fn cli_timeout(op: &AgentControlOp, remote: bool) -> std::time::Duration {
     // whether the request left, reports the outcome instead of a bare local timeout.
     let slack = if remote { 40_000 } else { 5_000 };
     let budget = match op {
-        AgentControlOp::Wait { timeout_ms, .. }
-        | AgentControlOp::WaitMulti { timeout_ms, .. } => std::time::Duration::from_millis(
-            (*timeout_ms)
-                .min(policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
-                .saturating_add(slack),
-        ),
+        AgentControlOp::Wait { timeout_ms, .. } | AgentControlOp::WaitMulti { timeout_ms, .. } => {
+            std::time::Duration::from_millis(
+                (*timeout_ms)
+                    .min(policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
+                    .saturating_add(slack),
+            )
+        }
         AgentControlOp::Deliver { observe_ms, .. } => {
             delivery::PANE_READY_WAIT
                 + delivery::observe_deadline(*observe_ms)
@@ -1516,7 +1515,11 @@ mod tests {
         assert_eq!(policy::audit_text(&op), None);
     }
 
-    fn draft_for(session_id: &str, state: AgentControlState, prompt_id: Option<&str>) -> events::ObservationDraft {
+    fn draft_for(
+        session_id: &str,
+        state: AgentControlState,
+        prompt_id: Option<&str>,
+    ) -> events::ObservationDraft {
         events::ObservationDraft {
             session_id: session_id.into(),
             workspace_id: None,
@@ -1634,7 +1637,9 @@ mod tests {
                 ..
             })
         ));
-        assert!(parse_agents_cli(&argv(&["agents", "queue", "s-1", "x", "--mode", "at-ms"])).is_err());
+        assert!(
+            parse_agents_cli(&argv(&["agents", "queue", "s-1", "x", "--mode", "at-ms"])).is_err()
+        );
 
         // wait-any & wait-all
         let wait_any = parse_agents_cli(&argv(&[
@@ -1670,7 +1675,9 @@ mod tests {
             }
         );
         assert!(parse_agents_cli(&argv(&["agents", "wait-any"])).is_err());
-        assert!(parse_agents_cli(&argv(&["agents", "wait-all", "s-1", "--timeout-ms", "0"])).is_err());
+        assert!(
+            parse_agents_cli(&argv(&["agents", "wait-all", "s-1", "--timeout-ms", "0"])).is_err()
+        );
 
         // unified follow
         let follow = parse_agents_command(&argv(&[

@@ -637,10 +637,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             )
                         })?;
                     let overview = crate::browser::agent::service::agent_overview();
-                    let reclaimed = overview
-                        .reclaimed_tabs
-                        .iter()
-                        .any(|id| id == &browser_id);
+                    let reclaimed = overview.reclaimed_tabs.iter().any(|id| id == &browser_id);
                     let leased = overview
                         .leases
                         .iter()
@@ -929,10 +926,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string(),
-                        text: args
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
+                        text: args.get("text").and_then(Value::as_str).map(str::to_string),
                         until: args
                             .get("until")
                             .and_then(Value::as_str)
@@ -962,9 +956,8 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             .filter(|s| !s.is_empty())
                             .map(str::to_string),
                     };
-                    let (value, code) = ferryx_agent_control::execute_follow_with(
-                        plan,
-                        move |op, host_id| {
+                    let (value, code) =
+                        ferryx_agent_control::execute_follow_with(plan, move |op, host_id| {
                             let daemon = Arc::clone(&daemon);
                             async move {
                                 match daemon
@@ -1000,9 +993,8 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                     ),
                                 }
                             }
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     if code == ferryx_agent_control::EXIT_OK {
                         Ok(McpToolCallResult::ok_json(&value))
                     } else {
@@ -1072,15 +1064,14 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     };
                     match resp {
                         DaemonResponse::AgentControlOk { result } => {
-                            let formatted =
-                                crate::mcp::tools_ask_user::format_ask_user_reply(&parsed, &result)?;
+                            let formatted = crate::mcp::tools_ask_user::format_ask_user_reply(
+                                &parsed, &result,
+                            )?;
                             Ok(McpToolCallResult::ok_json(&formatted))
                         }
-                        DaemonResponse::Error { code, message, .. } => {
-                            Err(crate::mcp::tools_ask_user::map_ask_user_error(
-                                &code, message,
-                            ))
-                        }
+                        DaemonResponse::Error { code, message, .. } => Err(
+                            crate::mcp::tools_ask_user::map_ask_user_error(&code, message),
+                        ),
                         _ => Err(McpToolError::internal(
                             "UNEXPECTED_RESPONSE",
                             "unexpected daemon response for AgentControlOp::Ask",
@@ -1107,7 +1098,8 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                     crate::paired_host::client::OperationRequest {
                                         host_id: host.host_id.clone(),
                                         generation: host.generation,
-                                        operation: crate::paired_host::client::Operation::AgentAccounts,
+                                        operation:
+                                            crate::paired_host::client::Operation::AgentAccounts,
                                     },
                                 )
                                 .await

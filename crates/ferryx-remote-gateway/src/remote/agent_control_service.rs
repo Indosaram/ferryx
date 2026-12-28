@@ -1763,8 +1763,9 @@ pub async fn dispatch_with_runtime(
                 std::time::Duration::from_millis(timeout_ms),
             )
             .await;
-            serde_json::to_value(&outcome)
-                .map_err(|err| reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string()))
+            serde_json::to_value(&outcome).map_err(|err| {
+                reference_chat_scope(ScopeErrorCode::InvalidRequest, err.to_string())
+            })
         }
         AgentControlOp::Events { instance, after } => Ok(replay_value(
             state
@@ -2612,15 +2613,14 @@ fn queued_send_authorize(
         row.submitted_by_device_id.clone().map(|device_id| {
             let auth = Arc::clone(&state.auth_manager);
             let switch = Arc::clone(&state.agent_control_policy);
-            let op = AgentControlOp::ScheduledSend(
-                ferryx_agent_control_proto::ScheduledSendPayload {
+            let op =
+                AgentControlOp::ScheduledSend(ferryx_agent_control_proto::ScheduledSendPayload {
                     request_id: row.request_id.clone(),
                     session_id: row.session_id.clone(),
                     text: row.text.clone(),
                     mode: row.mode,
                     expected_conversation_id: row.expected_conversation_id.clone(),
-                },
-            );
+                });
             Arc::new(move || {
                 let device = auth.live_device(&device_id).ok_or_else(|| {
                     reference_chat_scope(

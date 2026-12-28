@@ -184,8 +184,7 @@ fn validate_optional_expected_conversation_id(args: &Value) -> Result<(), McpToo
                 "optional argument `expectedConversationId` must be a string",
             )
         })?;
-        if s.bytes().any(|b| b < 0x20 || b == 0x7f) || s.trim().is_empty() || s.trim().len() > 512
-        {
+        if s.bytes().any(|b| b < 0x20 || b == 0x7f) || s.trim().is_empty() || s.trim().len() > 512 {
             return Err(McpToolError::invalid_params(
                 "INVALID_PARAMS",
                 "optional argument `expectedConversationId` must be a non-empty string without control characters (max 512 bytes)",
@@ -213,10 +212,7 @@ fn validate_optional_until(args: &Value) -> Result<(), McpToolError> {
 fn validate_optional_positive_timeout(args: &Value) -> Result<(), McpToolError> {
     if let Some(raw) = args.get("timeoutMs").filter(|v| !v.is_null()) {
         let ms = raw.as_u64().ok_or_else(|| {
-            McpToolError::invalid_params(
-                "INVALID_PARAMS",
-                "`timeoutMs` must be a positive integer",
-            )
+            McpToolError::invalid_params("INVALID_PARAMS", "`timeoutMs` must be a positive integer")
         })?;
         if ms == 0 {
             return Err(McpToolError::invalid_params(

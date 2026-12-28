@@ -706,7 +706,10 @@ mod tests {
         // Ask with deliver_to_session: true MUST enforce the exact same policy as Deliver:
         // governed by switch, forbidden when switch off, forbidden for View/Mirror, allowed for Machine+Control+switch on.
         assert!(governed_by_switch(&deliver_ask));
-        assert_eq!(governed_by_switch(&deliver_ask), governed_by_switch(&deliver_op));
+        assert_eq!(
+            governed_by_switch(&deliver_ask),
+            governed_by_switch(&deliver_op)
+        );
 
         for (dev, allowed) in [
             (&control_machine, false),
