@@ -3785,7 +3785,7 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
         sessions
             .retry_pane_restore(&pending)
             .await
-            .map_err(|error| anyhow::anyhow!("retry: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("retry: {error:?}"))?;
         let opened = sessions.read_layout(&ssh_id, None).await;
         assert!(!leaf_session(&opened).starts_with("ssh-pending:"));
         assert!(desktop

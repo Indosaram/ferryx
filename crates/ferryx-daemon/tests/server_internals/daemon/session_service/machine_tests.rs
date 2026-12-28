@@ -99,11 +99,11 @@ async fn provider_resume_child() {
         }).await.unwrap();
         let mut duplicate = request.clone(); duplicate.request_id = uuid::Uuid::new_v4().to_string();
         let duplicate = service.spawn_machine(duplicate, "other-device".into(), "other-digest".into(), target(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await;
-        assert_eq!(duplicate.unwrap_err(), "AGENT_SESSION_CONFLICT");
+        assert_eq!(duplicate.unwrap_err().code, "AGENT_SESSION_CONFLICT");
         assert_eq!(service.terminal_service.list_sessions(), vec![id]);
         let mut invalid = request.clone(); invalid.request_id = uuid::Uuid::new_v4().to_string();
         if let Startup::AgentResume { provider_session, .. } = &mut invalid.startup { provider_session.key = crate::daemon::protocol::AgentProviderSessionKey::ConversationId; }
-        assert_eq!(service.spawn_machine(invalid, "device".into(), "invalid".into(), target(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await.unwrap_err(), "AGENT_RESUME_INVALID");
+        assert_eq!(service.spawn_machine(invalid, "device".into(), "invalid".into(), target(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await.unwrap_err().code, "AGENT_RESUME_INVALID");
         eprintln!("A09 provider: remote executable fixture consumed --session/existing-provider-id; transcript CWD verified; cross-device claim conflict; typed key rejected; no generated provider ID");
     }).catch_unwind().await;
     for id in service.terminal_service.list_sessions() {
@@ -559,8 +559,8 @@ async fn a_session_the_keeper_recovered_blocks_a_duplicate_requested_id() {
         .await
         .expect_err("a recovered keeper session's id is already owned");
     assert!(
-        error.contains("REQUEST_CONFLICT"),
-        "the refusal must be the ownership conflict, not a spawn failure: {error}"
+        error.code.contains("REQUEST_CONFLICT"),
+        "the refusal must be the ownership conflict, not a spawn failure: {error:?}"
     );
     drop(root);
 }
@@ -1450,7 +1450,7 @@ async fn interrupted_spawn_never_repeats_preallocated_intent() {
             assert_eq!(pty.is_some(), phase == "sessionSpawned");
             let pid = pty.as_ref().and_then(|p| p.pid());
             let retried = service.spawn_machine(request.clone(), "device".into(), "digest".into(), super::machine_tests::target(), Instant::now() + Duration::from_secs(10), Arc::new(|| Ok(()))).await;
-            assert_eq!(retried.unwrap_err(), "OPERATION_OUTCOME_UNKNOWN");
+            assert_eq!(retried.unwrap_err().code, "OPERATION_OUTCOME_UNKNOWN");
             assert_eq!(service.terminal_service.list_sessions().len(), usize::from(pty.is_some()));
             assert_eq!(service.terminal_service.get_session(&target.session_id).and_then(|p| p.pid()), pid);
             assert!(service.machine_only(&target.session_id));
@@ -1568,7 +1568,7 @@ async fn sixty_four_live_machine_sessions_are_the_admission_limit() {
                 Arc::new(|| Ok(())),
             )
             .await;
-        assert_eq!(result.unwrap_err(), "CAPACITY_EXCEEDED");
+        assert_eq!(result.unwrap_err().code, "CAPACITY_EXCEEDED");
         assert!(service
             .workspace_service
             .journal
@@ -2667,7 +2667,7 @@ async fn spawn_machine_supports_verified_external_git_worktree_and_refuses_unreg
         )
         .await
         .expect_err("unregistered directory must be refused");
-    assert_eq!(err, "WORKTREE_NOT_FOUND");
+    assert_eq!(err.code, "WORKTREE_NOT_FOUND");
 
     let _ = service.handle_close(&session_id).await;
     drop(root);
@@ -2861,7 +2861,7 @@ async fn agent_launch_child() {
                     Arc::new(|| Ok(())),
                 )
                 .await
-                .unwrap_err(),
+                .unwrap_err().code,
             crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED
         );
 
@@ -2883,7 +2883,7 @@ async fn agent_launch_child() {
                     Arc::new(|| Ok(())),
                 )
                 .await
-                .unwrap_err(),
+                .unwrap_err().code,
             crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED
         );
 
@@ -2906,7 +2906,7 @@ async fn agent_launch_child() {
                     Arc::new(|| Ok(())),
                 )
                 .await
-                .unwrap_err(),
+                .unwrap_err().code,
             crate::terminal::launch_startup::AGENT_NOT_INSTALLED
         );
         assert_eq!(service.terminal_service.list_sessions().len(), pane_count);
