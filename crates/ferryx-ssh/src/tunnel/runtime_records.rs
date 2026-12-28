@@ -650,8 +650,11 @@ mod tests {
     fn swept_groups(saved: Option<&'static str>, read: Option<&'static str>) -> Vec<i32> {
         let dir = tempfile::tempdir().unwrap();
         let open = |owner, child| {
-            RuntimeRecords::open(dir.path().to_path_buf(), Arc::new(Identity { owner, child }))
-                .unwrap()
+            RuntimeRecords::open(
+                dir.path().to_path_buf(),
+                Arc::new(Identity { owner, child }),
+            )
+            .unwrap()
         };
         let dead = open("owner", saved);
         dead.record_pid(
@@ -667,7 +670,10 @@ mod tests {
         let successor = open("", read);
         let kills = Kills::default();
         successor.sweep(&kills);
-        assert!(successor.load().unwrap().is_empty(), "the claim is released");
+        assert!(
+            successor.load().unwrap().is_empty(),
+            "the claim is released"
+        );
         kills.0.into_inner().unwrap()
     }
 
