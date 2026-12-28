@@ -2412,6 +2412,8 @@ mod tests {
         let runtime = Arc::new(Runtime::new(Some(store_path)));
         let hub = Arc::new(TerminalOutputHub::new(32));
 
+        let (step, mut steps) = mpsc::unbounded_channel();
+        let step1 = step.clone();
         let r1 = runtime.clone();
         let h1 = hub.clone();
         let t1 = tokio::task::spawn_blocking(move || {
@@ -2429,6 +2431,7 @@ mod tests {
                 if let Ok(proxy) = Proxy::new(desc, h1.clone()) {
                     let _ = r1.install(proxy);
                 }
+                step1.send(()).unwrap();
             }
         });
 
@@ -2437,25 +2440,19 @@ mod tests {
             for i in 0..200 {
                 let id = format!("daemon-session:https://relay.example.com:m-{i}:1:s-{i}");
                 r2.simulate_cursor_persistence(&id, Some(Epoch(i as u64)));
+                step.send(()).unwrap();
             }
         });
 
-        // The deadline exists to catch an opposite-lock-order deadlock, which
-        // never completes; 200 serialized temp-file+rename cycles on this
-        // volume legitimately exceed a few seconds under load, so a tight
-        // bound produces false failures (and, before the ReapOwner try-lock
-        // fix, a wedged suite shutdown). Keep it generous but finite.
-        let res = tokio::time::timeout(Duration::from_secs(30), async {
-            let (res1, res2) = tokio::join!(t1, t2);
-            res1.unwrap();
-            res2.unwrap();
-        })
-        .await;
-
-        assert!(
-            res.is_ok(),
-            "deadlock detected: opposite lock order hung tasks"
-        );
+        // The bound is on each step, not on the run: a deadlock ends all steps, while 200 synced
+        // file replacements only take as long as the disk needs. The channel closes when both end.
+        while tokio::time::timeout(Duration::from_secs(30), steps.recv())
+            .await
+            .expect("deadlock detected: opposite lock order hung tasks")
+            .is_some()
+        {}
+        t1.await.unwrap();
+        t2.await.unwrap();
     }
 
     enum FixtureCommand {

@@ -5144,8 +5144,11 @@ mod tests {
         let (session_id, mut rx) = manager
             .spawn(interactive_bash(), 80, 24)
             .expect("spawn bash");
+        // The prompt itself is the tag: readline draws it only once it handles SIGHUP. Bash records a
+        // hangup that lands between a command's output and that point but does not act on it before
+        // the next key, so a command's own output does not prove the shell idle.
         manager
-            .write_input(&session_id, b"echo READY=$((40+2))\n")
+            .write_input(&session_id, b"PS1='READY=$((40+2)) '\n")
             .expect("probe the shell");
         assert_eq!(read_tagged_number(&mut rx, "READY=").await, 42);
 
