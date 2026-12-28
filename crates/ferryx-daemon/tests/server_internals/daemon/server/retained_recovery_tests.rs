@@ -181,7 +181,17 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
         let added = request(&daemon, register("other", other.path())).await;
         assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
 
+        // Behind the run the first sync started, so the next sync finds none active.
+        assert!(service.finish_recorded_removals().await.contains("ws"));
+        let mut events = service.remote_event_tx.subscribe();
         std::fs::remove_dir(&path).unwrap();
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+            .await
+            .expect("the desktop is asked for its list again")
+            .unwrap();
+        assert_eq!(event.event, "desktop_local_projects_resync");
         let synced = request(&daemon, sync()).await;
         assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
         assert_eq!(members(), 1, "{file}");

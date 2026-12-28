@@ -922,6 +922,116 @@ async fn a_removed_project_added_again_does_not_get_its_panes_back() {
     assert_eq!(next.record("a").state, PaneState::Closed);
 }
 
+/// An older daemon that still runs `pane` and answers nothing by itself.
+#[cfg(unix)]
+fn add_older_daemon(
+    daemon: &Daemon,
+    pane: &str,
+) -> (tempfile::TempDir, std::os::unix::net::UnixListener) {
+    let sockets = tempfile::Builder::new()
+        .prefix("fx")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(
+        sockets.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let socket = sockets.path().join("older.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    daemon
+        ._server
+        .session_router
+        .add_legacy_peer(Arc::new(ferryx_daemon::daemon::proxy::LegacyPeer::new(
+            socket,
+            vec![pane.into()],
+        )));
+    (sockets, listener)
+}
+
+/// The desktop's requests share one connection, so its project list must not wait for a close.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_sync_does_not_wait_for_a_removal_and_is_asked_for_again_after_it() {
+    use ferryx_daemon::daemon::protocol::{DaemonRequest, DAEMON_PROTOCOL_VERSION};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+    let host = Host::new();
+    {
+        let daemon = host.start();
+        daemon.seed(vec![host.pane("older")]).await;
+        daemon.service.record_removal("ws").await.unwrap();
+        daemon.service.workspace_service.unregister("ws").unwrap();
+    }
+    let daemon = host.start_registered();
+    let (_sockets, listener) = add_older_daemon(&daemon, "older");
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    assert!(daemon.plan().await.is_empty());
+    let mut events = daemon.service.remote_event_tx.subscribe();
+    let sync = || {
+        daemon.service.sync_desktop_local_projects(vec![
+            ferryx_daemon::remote::workspace_catalog::DesktopLocalProject {
+                workspace_id: "ws".into(),
+                repo_root: host.repo.path().to_path_buf(),
+            },
+        ])
+    };
+    let members = || {
+        let catalog = daemon.service.workspace_service.catalog().unwrap();
+        catalog.desktop_local_projects.unwrap_or_default().len()
+    };
+
+    sync().await.unwrap();
+    // The sync started the close, which is still waiting for its first answer.
+    let (stream, _) = tokio::time::timeout(BOUND, listener.accept())
+        .await
+        .expect("the older daemon is asked")
+        .unwrap();
+    sync().await.unwrap();
+    assert_eq!(members(), 0);
+    let layouts = daemon.service.pane_continuity.layouts();
+    assert!(layouts.removals.contains("ws"));
+    assert!(events.try_recv().is_err());
+
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    for _ in 0..2 {
+        let line = tokio::time::timeout(BOUND, lines.next_line())
+            .await
+            .expect("the older daemon is asked")
+            .unwrap()
+            .expect("the close still waits for its answer");
+        let answer = match serde_json::from_str::<DaemonRequest>(&line).unwrap() {
+            DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
+                version: DAEMON_PROTOCOL_VERSION,
+                pid: 1,
+                epoch: 1,
+                binary_path: None,
+                binary_mtime_ms: None,
+                daemon_version: None,
+                capabilities: Vec::new(),
+                admission_time_unix_ms: None,
+            },
+            DaemonRequest::Close { .. } => DaemonResponse::CloseOk,
+            other => panic!("unexpected request: {other:?}"),
+        };
+        let mut json = serde_json::to_string(&answer).unwrap();
+        json.push('\n');
+        writer.write_all(json.as_bytes()).await.unwrap();
+    }
+
+    let event = tokio::time::timeout(BOUND, events.recv())
+        .await
+        .expect("the desktop is told")
+        .unwrap();
+    assert_eq!(event.event, "desktop_local_projects_resync");
+    assert_eq!(daemon.record("older").state, PaneState::Closed);
+    sync().await.unwrap();
+    assert_eq!(members(), 1);
+}
+
 /// A pane that an older daemon still runs, and one whose process outlived its daemon: the start
 /// only writes, and what it could not end is ended by a later one.
 #[cfg(unix)]
@@ -937,27 +1047,8 @@ async fn a_start_does_not_wait_for_the_closes_of_a_removed_project() {
         daemon.service.workspace_service.unregister("ws").unwrap();
     }
 
-    // An older daemon that takes connections and never answers.
-    let sockets = tempfile::Builder::new()
-        .prefix("fx")
-        .tempdir_in("/tmp")
-        .unwrap();
-    std::fs::set_permissions(
-        sockets.path(),
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .unwrap();
-    let socket = sockets.path().join("older.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let restarted = host.start_registered();
-    restarted
-        ._server
-        .session_router
-        .add_legacy_peer(Arc::new(ferryx_daemon::daemon::proxy::LegacyPeer::new(
-            socket,
-            vec!["older".into()],
-        )));
+    let (_sockets, listener) = add_older_daemon(&restarted, "older");
     assert!(restarted.plan().await.is_empty());
     // Nobody was asked to close anything, and nothing was ended.
     assert_eq!(
@@ -970,7 +1061,11 @@ async fn a_start_does_not_wait_for_the_closes_of_a_removed_project() {
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
     let finishing = restarted.service.finish_recorded_removals();
     let hang_up = async {
-        let connection = listener.accept().await.unwrap();
+        let connection =
+            tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
+                .await
+                .expect("the older daemon is asked")
+                .unwrap();
         // Refuses any further attempt before this one ends.
         drop(listener);
         drop(connection);

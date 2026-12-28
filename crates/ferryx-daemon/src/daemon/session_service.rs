@@ -2367,6 +2367,17 @@ impl DaemonSessionService {
             if let Err(error) = self.finish_removal(&workspace_id).await {
                 tracing::warn!(%error, workspace_id, "Could not finish a project removal");
                 pending.insert(workspace_id);
+            } else if !self
+                .pane_continuity
+                .layouts()
+                .removals
+                .contains(&workspace_id)
+            {
+                // A sync left the project out until now.
+                let _ = self.remote_event_tx.send(DaemonRemoteEvent {
+                    event: "desktop_local_projects_resync".into(),
+                    payload: serde_json::Value::Null,
+                });
             }
         }
         pending
@@ -2381,18 +2392,23 @@ impl DaemonSessionService {
         self.clear_removals([workspace_id.to_owned()].into()).await
     }
 
-    /// Takes over the desktop's project list. Earlier removals are finished first, and a project
-    /// whose removal is still pending is left out: listed, it would count as present and its
-    /// removal as undone, which would bring its panes back.
+    /// Takes over the desktop's project list. A project whose removal is still pending is left out:
+    /// listed, it would count as present and its removal as undone, which would bring its panes
+    /// back. The removal is finished in the background, and the desktop is then asked to send its
+    /// list again; it is not kept waiting, since its other requests share the connection.
     pub async fn sync_desktop_local_projects(
         &self,
         mut projects: Vec<crate::remote::workspace_catalog::DesktopLocalProject>,
     ) -> Result<(), String> {
-        self.finish_recorded_removals().await;
-        // No removal may begin between the check and the write.
-        let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+        let _listing = self.recovery.project_list.lock().await;
         let (_, pending) = self.recorded_removals().await?;
         projects.retain(|project| !pending.contains(&project.workspace_id));
+        if !pending.is_empty() && self.recovery.finishing_removals.try_lock().is_ok() {
+            let service = self.owned();
+            ferryx_foundation::task::spawn(async move {
+                service.finish_recorded_removals().await;
+            });
+        }
         let service = Arc::clone(&self.workspace_service);
         ferryx_foundation::blocking::run_blocking(move || {
             service
@@ -6138,6 +6154,7 @@ impl DaemonSessionService {
         // SSH owns a separate inventory, but still needs the session cleanup
         // below. Never send remote identities through the local catalog gate.
         if !crate::ssh::projects::is_remote(workspace_id) {
+            let _listing = self.recovery.project_list.lock().await;
             // Stays when the catalog write fails: that write may still have reached the disk.
             self.record_removal(workspace_id).await?;
             let workspaces = Arc::clone(&self.workspace_service);
