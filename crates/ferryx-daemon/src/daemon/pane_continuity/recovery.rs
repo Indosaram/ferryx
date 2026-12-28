@@ -10,7 +10,7 @@
 use super::records::{awaits_exit, mark_awaiting_exit};
 use crate::terminal::foreground::ProcessSnapshot;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
-use super::generation::{stamp_generation, Generation, GenerationGap, PendingGeneration};
+use super::generation::{Generation, GenerationGap, PendingGeneration};
 use super::records::{current_id_in, RestoreSpawn};
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords,
@@ -1054,6 +1054,8 @@ impl DaemonSessionService {
         &self,
         pending: Arc<PendingGeneration>,
     ) -> Option<Generation> {
+        // Any records write from here on stamps it first.
+        self.pane_continuity.hold_generation(Arc::clone(&pending));
         match self.open_pane_generation_now(Arc::clone(&pending)).await {
             Ok(generation) => Some(generation),
             Err(error) => {
@@ -1069,16 +1071,8 @@ impl DaemonSessionService {
         pending: Arc<PendingGeneration>,
     ) -> Result<Generation, PaneStoreError> {
         let store = Arc::clone(&self.pane_continuity);
-        let opened = self.terminal_service.list_sessions().into_iter().collect();
-        let generation = ferryx_foundation::task::spawn_blocking(move || {
-            stamp_generation(
-                &store,
-                &pending,
-                &opened,
-                &ferryx_foundation::util::process_start_time,
-            )
-        })
-        .await??;
+        ferryx_foundation::task::spawn_blocking(move || store.stamp_held_generation()).await??;
+        let generation = pending.generation();
         *self.recovery.unopened.lock() = None;
         if generation.gap != GenerationGap::None {
             tracing::warn!(gap = ?generation.gap, "An older daemon ran since the pane records were written");

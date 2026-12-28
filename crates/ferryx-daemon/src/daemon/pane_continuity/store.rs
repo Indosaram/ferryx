@@ -13,6 +13,7 @@
 //! cannot be read, does not decode or names another schema version is set aside as
 //! `<name>.corrupt-<ms>` and read as empty.
 
+use super::generation::{stamp_generation, PendingGeneration};
 use crate::daemon::protocol::PaneContinuityState;
 use crate::remote::machine_protocol::{SharedLayout, WorkspaceView};
 use crate::worktree::WorktreeIdentity;
@@ -287,7 +288,6 @@ impl<T: ContinuityFile> Document<T> {
             writer: Mutex::new(()),
             current,
             writes_closed,
-            closed_changes: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -365,6 +365,7 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
 /// on disk, so a compare-and-set inside it holds. `Err` from the closure discards its changes, and
 /// a closure that changes nothing writes nothing. The closure must not call back into an update
 /// or reload of the same file.
+#[derive(Clone)]
 pub struct PaneContinuityStore {
     layouts: Arc<Document<PaneLayouts>>,
     records: Arc<Document<PaneRecords>>,
@@ -372,6 +373,9 @@ pub struct PaneContinuityStore {
     writes_closed: Arc<RwLock<bool>>,
     /// Follows `writes_closed`, for writers waiting out a handover.
     closed_changes: tokio::sync::watch::Sender<bool>,
+    /// A generation read but not stamped yet. A records write would hide the evidence of an
+    /// older daemon from the next start, so it stamps this first or is refused.
+    unstamped: Arc<Mutex<Option<Arc<PendingGeneration>>>>,
 }
 
 impl PaneContinuityStore {
@@ -393,7 +397,30 @@ impl PaneContinuityStore {
             )),
             writes_closed,
             closed_changes: tokio::sync::watch::Sender::new(false),
+            unstamped: Arc::default(),
         }
+    }
+
+    pub(super) fn hold_generation(&self, pending: Arc<PendingGeneration>) {
+        *self.unstamped.lock() = Some(pending);
+    }
+
+    /// Blocking: stamps the held generation, if one is left.
+    pub(super) fn stamp_held_generation(&self) -> Result<(), PaneStoreError> {
+        let mut unstamped = self.unstamped.lock();
+        if let Some(pending) = unstamped.as_ref() {
+            stamp_generation(self, pending, &ferryx_foundation::util::process_start_time)?;
+            *unstamped = None;
+        }
+        Ok(())
+    }
+
+    /// The records write under [`Self::stamp_held_generation`] itself.
+    pub(super) fn write_records<R, E>(
+        &self,
+        change: impl FnOnce(&mut PaneRecords) -> Result<R, E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        self.records.update(change)
     }
 
     /// Returns once writes are open; never, after a handover that committed.
@@ -484,8 +511,9 @@ impl PaneContinuityStore {
         R: Send + 'static,
         E: Send + 'static,
     {
-        let document = Arc::clone(&self.records);
-        ferryx_foundation::task::spawn_blocking(move || document.update(change)).await?
+        let store = self.clone();
+        ferryx_foundation::task::spawn_blocking(move || store.update_records_blocking(change))
+            .await?
     }
 
     /// Blocking form of [`Self::update_layouts`]; never call it on an async runtime thread.
@@ -501,7 +529,8 @@ impl PaneContinuityStore {
         &self,
         change: impl FnOnce(&mut PaneRecords) -> Result<R, E>,
     ) -> Result<Result<R, E>, PaneStoreError> {
-        self.records.update(change)
+        self.stamp_held_generation()?;
+        self.write_records(change)
     }
 
     /// Reads every file again, for a successor whose predecessor wrote after this store loaded.

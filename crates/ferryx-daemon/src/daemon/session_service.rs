@@ -4292,7 +4292,7 @@ impl DaemonSessionService {
                 ..close
             };
             let Some(survivors) = self
-                .try_close_machine_pane(attempt, survivor_ended)
+                .try_close_machine_pane(attempt, survivors)
                 .await?
             else {
                 return Ok(());
@@ -5636,6 +5636,7 @@ impl DaemonSessionService {
             state: crate::terminal::remote::RemoteConnectionState::Reconnecting,
             generation: 0,
             failure: None,
+            ended_on_target: None,
             replacement: Some(ferryx_daemon_client::terminal::paired_runtime::PairedReplacement {
                 session_id: current.to_owned(),
                 daemon_epoch: descriptor.target.daemon_epoch.0.to_string(),
