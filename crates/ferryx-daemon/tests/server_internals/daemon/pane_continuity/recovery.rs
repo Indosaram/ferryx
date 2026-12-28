@@ -837,6 +837,109 @@ async fn nothing_is_planned_until_the_generation_is_opened() {
     }
 }
 
+/// The start of a daemon that finds a header of epoch 1, with its open refused by the disk.
+async fn deferred_older_generation(host: &Host, daemon: &Daemon) {
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_records_blocking(|file| {
+            file.header.daemon_epoch = 1;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    let start = GenerationStart {
+        epoch: daemon.service.epoch,
+        start: DaemonStart::Cold,
+        crash_log: None,
+        remote_sessions: host.root.path().join("remote_sessions.json"),
+        previous_owner: Some(PreviousOwner {
+            epoch: 2,
+            modified_ms: u64::MAX,
+        }),
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let pending = Arc::new(read_generation(&daemon.service.pane_continuity, start));
+    let path = host.root.path().join(PANE_RECORDS_FILE_NAME);
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(daemon
+        .service
+        .open_pane_generation_or_defer(pending)
+        .await
+        .is_none());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, saved).unwrap();
+}
+
+#[tokio::test]
+async fn a_write_before_the_stamp_keeps_the_gap_for_the_next_start() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.seed(vec![host.pane("a")]).await;
+    deferred_older_generation(&host, &daemon).await;
+
+    // The daemon dies after this write, before its settling loop ran.
+    daemon.service.pane_records.mark_stopping().await;
+    drop(daemon);
+    let next = host.start_registered();
+
+    assert!(next.plan().await.is_empty());
+    assert_eq!(
+        continuity(&next.record("a")),
+        (
+            PaneState::NotRunning,
+            PaneContinuityState::Interrupted,
+            Some(OLDER_VERSION_RAN)
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_late_stamp_leaves_a_pane_recorded_since_the_read() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.seed(vec![host.pane("a")]).await;
+    let start = GenerationStart {
+        epoch: daemon.service.epoch,
+        start: DaemonStart::Cold,
+        crash_log: None,
+        remote_sessions: host.root.path().join("remote_sessions.json"),
+        previous_owner: Some(PreviousOwner {
+            epoch: daemon.service.epoch + 1,
+            modified_ms: u64::MAX,
+        }),
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_records_blocking(|file| {
+            file.header.daemon_epoch = 1;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    let pending = Arc::new(read_generation(&daemon.service.pane_continuity, start));
+    daemon.seed(vec![host.pane("late")]).await;
+
+    assert!(daemon
+        .service
+        .open_pane_generation_or_defer(pending)
+        .await
+        .is_some());
+
+    assert_eq!(
+        continuity(&daemon.record("late")),
+        (PaneState::Running, PaneContinuityState::None, None)
+    );
+    assert_eq!(
+        daemon.record("a").continuity.reason.as_deref(),
+        Some(OLDER_VERSION_RAN)
+    );
+}
+
 #[tokio::test]
 async fn a_layout_put_waits_for_the_generation_and_survives_the_open() {
     let host = Host::new();
