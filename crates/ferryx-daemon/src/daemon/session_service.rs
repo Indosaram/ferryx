@@ -4155,7 +4155,9 @@ impl DaemonSessionService {
             })
             .await?;
             if remove_panes {
-                this.remove_panes_of(vec![id, current]).await;
+                // A Retry can replace the pane while the close waits for a survivor to end.
+                let closed = this.current_pane_id(&id).await;
+                this.remove_panes_of(vec![id, current, closed]).await;
             }
             Ok(())
         })
@@ -6908,7 +6910,7 @@ impl DaemonSessionService {
                 }
                 let on_worktree_exit = pane_options.on_worktree_exit;
                 #[cfg(feature = "test-support")]
-                if machine.is_some() {
+                if machine.is_some() || restore.is_some() {
                     let probe = workspace_service.transaction_probe.read().clone();
                     if let Some(probe) = probe {
                         probe("sessionSpawned");
