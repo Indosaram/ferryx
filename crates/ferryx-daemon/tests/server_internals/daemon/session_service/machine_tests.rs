@@ -3011,3 +3011,112 @@ async fn spawn_machine_agent_launch_covers_checkouts_replay_and_refusals() {
         .unwrap();
     assert!(result.unwrap().unwrap().success());
 }
+
+/// Answers one gateway connection of an older daemon generation and returns the body of its
+/// `DELETE`.
+#[cfg(unix)]
+async fn older_owner_delete(
+    owner: &tokio::net::UnixListener,
+    id: &str,
+    status: &str,
+    reply: &str,
+) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (stream, _) = owner.accept().await.unwrap();
+    let mut io = BufReader::new(stream);
+    let hello = serde_json::json!({
+        "type": "handshakeOk",
+        "version": crate::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+        "pid": 1,
+        "epoch": 1,
+    });
+    let gateway = serde_json::json!({ "type": "machineGatewayOk" });
+    for (kind, answer) in [("handshake", hello), ("machineGateway", gateway)] {
+        let mut line = String::new();
+        io.read_line(&mut line).await.unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["type"], kind);
+        io.get_mut()
+            .write_all(format!("{answer}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let mut line = String::new();
+    io.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        line.trim_end(),
+        format!("DELETE /api/v1/sessions/{id} HTTP/1.1")
+    );
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert!(io.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    io.read_exact(&mut body).await.unwrap();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+    io.get_mut().write_all(response.as_bytes()).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// An older generation with a closed key list answers 400 to `removePanes`: it is asked again
+/// without the key. Any other refusal status is the answer of the close.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_close_an_older_generation_refuses_is_asked_again_without_remove_panes() {
+    use ferryx_remote_gateway::machine_backend::MachineDaemonBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, server, _) = fixture().await;
+    let backend = DaemonSessionBackend(server.session_service.clone());
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.path().join("owner.sock");
+    let owner = tokio::net::UnixListener::bind(&path).unwrap();
+    let (refused, kept) = ("held-by-old-keys", "held-and-refused");
+    server.session_service.router().add_legacy_peer(Arc::new(
+        crate::daemon::proxy::LegacyPeer::new(path, vec![refused.into(), kept.into()]),
+    ));
+    let asked = serde_json::json!({
+        "requestId": uuid::Uuid::new_v4(), "daemonEpoch": 1, "removePanes": true,
+    });
+    let body = serde_json::to_vec(&asked).unwrap();
+    let mut bare = asked.clone();
+    bare.as_object_mut().unwrap().remove("removePanes");
+
+    let serve = async {
+        let first = older_owner_delete(&owner, refused, "400 Bad Request", "{}").await;
+        let second = older_owner_delete(&owner, refused, "204 No Content", "").await;
+        (first, second)
+    };
+    let close = backend.try_close_legacy_peer_http(refused, "token", &body);
+    let ((first, second), closed) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, close) })
+            .await
+            .unwrap();
+    assert_eq!(first, asked);
+    assert_eq!(second, bare);
+    assert_eq!(closed, Some(Ok((204, Vec::new()))));
+    assert!(!backend.has_legacy_peer_for_session(refused));
+
+    // A second request would find no one answering and could not return the 409.
+    let reply = r#"{"error":{"code":"CONTROL_CONFLICT"}}"#;
+    let serve = older_owner_delete(&owner, kept, "409 Conflict", reply);
+    let close = backend.try_close_legacy_peer_http(kept, "token", &body);
+    let (first, closed) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, close) })
+            .await
+            .unwrap();
+    assert_eq!(first, asked);
+    assert_eq!(closed, Some(Ok((409, reply.as_bytes().to_vec()))));
+    assert!(backend.has_legacy_peer_for_session(kept));
+}
