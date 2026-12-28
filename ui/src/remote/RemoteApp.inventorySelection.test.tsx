@@ -976,9 +976,10 @@ describe("RemoteApp machine inventory selection", () => {
     // The row names no earlier id: only the host's answer for the held one does.
     hostAnswers.set(`/api/v1/sessions/${SID_SECOND}`, () =>
       respond({ error: { code: "SESSION_NOT_FOUND", details: { replacementSessionId: restored } } }, 404));
-    harness.setSessions([session(SID_FIRST, "alpha-shell"), session(restored, "beta-agent")]);
+    const rows = [session(SID_FIRST, "alpha-shell"), session(restored, "beta-agent")];
+    harness.setSessions(rows);
     act(() => {
-      harness.publishInventoryEvent({ completeness: "complete" });
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
     });
 
     await waitFor(() => {
@@ -993,12 +994,13 @@ describe("RemoteApp machine inventory selection", () => {
     const restorePath = `/api/v1/sessions/${SID_SECOND}/restore`;
     const harness = await attachSecondSession();
     hostAnswers.set(restorePath, () => respond({}));
-    harness.setSessions([
+    const rows = [
       session(SID_FIRST, "alpha-shell"),
       session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true, reason: "spawnFailed" } }),
-    ]);
+    ];
+    harness.setSessions(rows);
     act(() => {
-      harness.publishInventoryEvent({ completeness: "complete" });
+      harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) });
     });
 
     const retry = await screen.findByRole("button", { name: "Retry" });

@@ -54,7 +54,7 @@ describe("paired pane loss and rebind", () => {
 
     await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("waiting");
 
-    expect(context.session().backendUnavailableReason).toBeUndefined();
+    expect(context.session().backendUnavailableReason).toBeNull();
   });
 
   it("loses at once on a host that confirmed it restores nothing, and drops its continuity", () => {
@@ -77,7 +77,7 @@ describe("paired pane loss and rebind", () => {
     } as Parameters<typeof followOwnerSession>[4]);
 
     expect(context.session()).toMatchObject({ backendSessionId: "proxy-new", ownerSessionId: "host-new" });
-    expect(context.session().agentType).toBeUndefined();
-    expect(context.session().providerSession).toBeUndefined();
+    expect(context.session().agentType).toBeNull();
+    expect(context.session().providerSession).toBeNull();
   });
 });
