@@ -363,6 +363,133 @@ describe("mobile terminal input lifecycle", () => {
     expect(sink()).toHaveValue("");
   });
 
+  describe("Android virtual-keyboard space+digit and IME regression", () => {
+    const sent = () => Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array));
+
+    it("strips already-committed space prefix when synthetic digit keydown interleaves before mirrored input", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      // Android Gboard / Samsung Keyboard emits a synthetic non-229 digit keydown before the
+      // coalesced input event that still carries the committed space prefix (" 1").
+      expect(fireEvent.keyDown(input, { key: "1", code: "Digit1", keyCode: 49 })).toBe(true);
+      fireEvent.input(input, { target: { value: " 1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual([" ", "1"]);
+      expect(sent().join("")).toBe(" 1");
+      expect(input).toHaveValue("");
+    });
+
+    it("strips already-committed word+space prefix on Android word+digit input", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: "word " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: "word " });
+      expect(fireEvent.keyDown(input, { key: "2", code: "Digit2", keyCode: 50 })).toBe(true);
+      fireEvent.input(input, { target: { value: "word 2" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["word ", "2"]);
+      expect(sent().join("")).toBe("word 2");
+      expect(input).toHaveValue("");
+    });
+
+    it("handles Samsung Keyboard / Gboard synthetic keydown interleaving across spaces, NBSP, and Unidentified keys", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      fireEvent.keyDown(input, { key: "3", code: "Digit3", keyCode: 51 });
+      fireEvent.input(input, { target: { value: " 3" }, inputType: "insertText" });
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      fireEvent.keyDown(input, { key: "Unidentified", keyCode: 0 });
+      fireEvent.input(input, { target: { value: "\u00a04" }, inputType: "insertText" });
+
+      expect(sent().join("")).toBe(" 3 4");
+      expect(input).toHaveValue("");
+    });
+
+    it("clears pendingCompositionInputRef cleanly on Escape so subsequent input is not swallowed or stripped", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: "한" }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: "한" });
+      fireEvent.keyDown(input, { key: "Escape", code: "Escape", keyCode: 27 });
+      fireEvent.input(input, { target: { value: "1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["한", "\u001b", "1"]);
+
+      // Also verify prefix stripping does not trigger after Escape cleared the pending commit.
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      fireEvent.keyDown(input, { key: "Escape", code: "Escape", keyCode: 27 });
+      fireEvent.input(input, { target: { value: " 1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["한", "\u001b", "1", " ", "\u001b", " 1"]);
+    });
+
+    it("expires unmirrored pendingCompositionInputRef on the next animation frame so a later identical keystroke is emitted", () => {
+      let scheduled: FrameRequestCallback | null = null;
+      vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+        scheduled = cb;
+        return 1;
+      }));
+      vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      expect(scheduled).not.toBeNull();
+
+      act(() => { scheduled?.(16); });
+      fireEvent.input(input, { target: { value: " " }, inputType: "insertText" });
+
+      expect(sent()).toEqual([" ", " "]);
+    });
+
+    it("preserves Korean Hangul jamo reassembly when the final jamo mirror coalesces with space and digit", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+      const commitJamo = (jamo: string, mirrorValue = jamo) => {
+        fireEvent.compositionStart(input);
+        fireEvent.input(input, { target: { value: jamo }, isComposing: true, inputType: "insertCompositionText" });
+        fireEvent.compositionEnd(input, { data: jamo });
+        fireEvent.input(input, { target: { value: mirrorValue }, inputType: "insertFromComposition" });
+      };
+
+      for (const jamo of "ㅇㅣㄹㅓㅎㄱ") commitJamo(jamo);
+      // Final jamo mirror arrives coalesced with the trailing space.
+      commitJamo("ㅔ", "ㅔ ");
+      fireEvent.keyDown(input, { key: "1", code: "Digit1", keyCode: 49 });
+      fireEvent.input(input, { target: { value: "1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["이렇게 ", "1"]);
+      expect(sent().join("")).toBe("이렇게 1");
+      expect(screen.queryByTestId("remote-terminal-preedit")).toBeNull();
+    });
+  });
+
   describe("mobile key dock modifiers", () => {
     const sent = () => Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array));
     const type = (value: string) => fireEvent.input(sink(), { target: { value }, inputType: "insertText" });

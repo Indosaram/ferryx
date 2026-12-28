@@ -954,6 +954,28 @@ export function RemoteTerminal({
   const inputSinkRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
   const pendingCompositionInputRef = useRef<string | null>(null);
+  const pendingCompositionFrameRef = useRef<number | null>(null);
+  const clearPendingCompositionInput = useCallback(() => {
+    pendingCompositionInputRef.current = null;
+    if (pendingCompositionFrameRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(pendingCompositionFrameRef.current);
+      }
+      pendingCompositionFrameRef.current = null;
+    }
+  }, []);
+  const armPendingCompositionInput = useCallback((committed: string) => {
+    clearPendingCompositionInput();
+    if (committed.length === 0) return;
+    pendingCompositionInputRef.current = committed;
+    if (typeof requestAnimationFrame === "function") {
+      pendingCompositionFrameRef.current = requestAnimationFrame(() => {
+        pendingCompositionFrameRef.current = null;
+        pendingCompositionInputRef.current = null;
+      });
+    }
+  }, [clearPendingCompositionInput]);
+  useEffect(() => clearPendingCompositionInput, [clearPendingCompositionInput]);
   // Text a cancelled composition withdrew, held for the insertion that may replay it. The replay
   // can arrive in a later task than the cancel, so the hold is released only by the replay itself
   // or by an action that takes the sink over (resetSinkState) - never by a timer or a turn.
@@ -1684,7 +1706,7 @@ export function RemoteTerminal({
     const discardPendingInput = () => {
       resetSinkState();
       isComposingRef.current = false;
-      pendingCompositionInputRef.current = null;
+      clearPendingCompositionInput();
       outboundBufferRef.current = [];
       outboundBytesRef.current = 0;
       setPendingInputBytes(0);
@@ -3006,6 +3028,7 @@ export function RemoteTerminal({
 
   /// Commit a pending IME tail before anything that must not overtake it (keys, paste, blur).
   const flushSinkText = () => {
+    clearPendingCompositionInput();
     const sink = inputSinkRef.current;
     emitSettled(sink ? sink.value.slice(Math.min(sinkEmittedCharsRef.current, sink.value.length)) : "");
     resetSinkState();
@@ -3014,9 +3037,9 @@ export function RemoteTerminal({
   const commitComposition = (data: string) => {
     isComposingRef.current = false;
     clearDiscardedComposition();
+    clearPendingCompositionInput();
     const sink = inputSinkRef.current;
     // Empty compositionend is cancellation, never a request to send preedit.
-    pendingCompositionInputRef.current = data;
     const emitted = sink
       ? Math.min(sinkEmittedCharsRef.current, commonPrefixLength(sinkValueRef.current, sink.value))
       : 0;
@@ -3031,6 +3054,7 @@ export function RemoteTerminal({
     // The sink is authoritative while it still carries the committed text; browsers that clear it
     // themselves only report the commit through compositionend's payload.
     const committed = sink && remainder.includes(data) ? remainder : data;
+    armPendingCompositionInput(committed);
     if (isUncomposedJamoRun(committed)) {
       // Jamo-only commits are not composition at all: Android WebKit and Gboard hand over one jamo
       // per composition and the browser drops the previous keystroke from the field before the next
@@ -3109,7 +3133,7 @@ export function RemoteTerminal({
     // even when no replay ever comes.
     clearDiscardedComposition();
     const committed = pendingCompositionInputRef.current;
-    pendingCompositionInputRef.current = null;
+    clearPendingCompositionInput();
     // Only a composition's own insertion can be the withdrawn preedit coming back. Text the user
     // inserted themselves - even the very text just withdrawn - must reach the PTY.
     if (withdrawn !== null && text === withdrawn && COMPOSITION_INPUT_TYPES.has(inputType)) {
@@ -3118,12 +3142,21 @@ export function RemoteTerminal({
     }
     // A commit is matched by text alone, not by input type like the cancelled hold above: the commit
     // was already sent, so failing to absorb its mirror doubles the syllable, while the hold guards
-    // text that must never be sent at all. An engine's own replay of a commit is the likelier case
-    // on this path, and nothing else inserts exactly the text just committed.
-    if (committed !== null && committed.length > 0 && text === committed) {
-      // The mirror of a commit the client already holds; the held jamo run survives it.
-      resetSinkField();
-      return;
+    // text that must never be sent at all. Android virtual keyboards (Gboard / Samsung Keyboard)
+    // can also coalesce the committed mirror with the next keystroke (e.g. space + digit -> " 1"
+    // or "word " + "2" -> "word 2") in a single input event, so strip an already-committed prefix
+    // and let only the new suffix flow through.
+    if (committed !== null && committed.length > 0) {
+      const normalizedText = text.replace(/\u00a0/g, " ");
+      const normalizedCommitted = committed.replace(/\u00a0/g, " ");
+      if (normalizedText === normalizedCommitted) {
+        // The mirror of a commit the client already holds; the held jamo run survives it.
+        resetSinkField();
+        return;
+      }
+      if (normalizedText.startsWith(normalizedCommitted)) {
+        sink.value = text.slice(committed.length);
+      }
     }
     // Anything but the commit's mirror is a fresh insertion, even right after compositionend: a
     // browser that sends no mirror (Chrome on Android) must not let the next keystroke skip the
@@ -3617,7 +3650,6 @@ export function RemoteTerminal({
             inputSinkRef.current?.focus();
             return;
           }
-          pendingCompositionInputRef.current = null;
           const ctrlChordChar =
             event.ctrlKey && !event.metaKey && !event.altKey
               ? physicalChordChar(event.key, event.nativeEvent.code)
@@ -3627,20 +3659,25 @@ export function RemoteTerminal({
             // Ctrl+V (with or without Shift) lets the native paste event run.
             if (ctrlChordChar === "c" && event.shiftKey) return;
             if (ctrlChordChar === "v") return;
+            clearPendingCompositionInput();
             event.preventDefault();
             sendKey(`ctrl-${ctrlChordChar}`);
           } else if (!event.metaKey) {
             const modifiedSequence = modifiedNavigationSequence(event.key, event.ctrlKey, event.altKey);
             if (modifiedSequence) {
+              clearPendingCompositionInput();
               event.preventDefault();
               sendKey(modifiedSequence);
             } else if (event.key === "Enter") {
+              clearPendingCompositionInput();
               event.preventDefault();
               sendKey("\r");
             } else if (event.key === "Tab" && event.shiftKey) {
+              clearPendingCompositionInput();
               event.preventDefault();
               sendKey("\u001b[Z");
             } else if (BROWSER_KEY_NAMES[event.key]) {
+              clearPendingCompositionInput();
               // Backspace/Delete belongs to the editable while it still holds a pending IME tail;
               // deleting echoed terminal content instead would lose what the user just typed.
               if (event.key === "Backspace" && dropHeldJamo()) {
@@ -3661,14 +3698,19 @@ export function RemoteTerminal({
                   event.shiftKey && metaChar >= "a" && metaChar <= "z"
                     ? metaChar.toUpperCase()
                     : metaChar;
+                clearPendingCompositionInput();
                 event.preventDefault();
                 sendKey(`alt-${cased}`);
               }
             } else if (event.key.length === 1 && !event.altKey && !event.ctrlKey) {
               // Let the editable element own printable input, including the key
               // that starts composition before the browser reports isComposing.
+              // Preserve pendingCompositionInputRef across synthetic non-229
+              // digit/printable keydowns that Android keyboards emit before the
+              // mirrored input event after compositionend.
               if (event.target === inputSinkRef.current) return;
               if (event.key.charCodeAt(0) <= 0x7f) {
+                clearPendingCompositionInput();
                 event.preventDefault();
                 sendKey(event.key);
               } else {
@@ -3933,7 +3975,7 @@ export function RemoteTerminal({
             lineHeight: 1,
           }}
           onCompositionStart={() => {
-            pendingCompositionInputRef.current = null;
+            clearPendingCompositionInput();
             clearDiscardedComposition();
             isComposingRef.current = true;
           }}
@@ -3958,7 +4000,7 @@ export function RemoteTerminal({
               flushSinkText();
             }
             isComposingRef.current = false;
-            pendingCompositionInputRef.current = null;
+            clearPendingCompositionInput();
           }}
         />
         {grid?.lines.map((line) => (
