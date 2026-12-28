@@ -420,6 +420,19 @@ describe("App SSH project lifecycle", () => {
     view.rerender(shown());
     expect(notice.getByRole("heading")).toHaveTextContent("Open on Laptop");
     expect(native.retryPairedSession).toHaveBeenCalledTimes(1);
+
+    // The machine refuses the next takeover because a third device got there first.
+    native.retryPairedSession.mockImplementation(async () => {
+      paired = heldBy("Phone");
+      native.remoteStatusHandler!({ sessionId, replayGap: null, ...heldBy("Phone") });
+      return { admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false, actorIdentity: null };
+    });
+    await act(async () => { fireEvent.click(notice.getByRole("button", { name: "Use here" })); });
+    await waitFor(() => expect(pane().remoteFailure).toMatchObject({ holder: "Phone", takeover: true }));
+    view.rerender(shown());
+    expect(notice.getByRole("heading")).toHaveTextContent("Open on Phone");
+    await waitFor(() => expect(notice.getByRole("button", { name: "Use here" })).toBeEnabled());
+    expect(native.retryPairedSession).toHaveBeenCalledTimes(2);
     expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
   });
   it("suppresses a cancelled SSH Retry callback and cancels when its owner tuple changes", async () => {

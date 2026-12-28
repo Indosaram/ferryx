@@ -410,7 +410,10 @@ impl DaemonServer {
                         },
                     ));
                     let desktop = self.remote_event_tx.clone();
+                    let held_lists = Arc::clone(&self.session_service.held_ssh_lists);
                     watcher.set_inventory_sink(Arc::new(move |host_id| {
+                        // Before the desktop hears of it and asks again.
+                        held_lists.forget(host_id);
                         let _ = desktop.send(DaemonRemoteEvent {
                             event:
                                 crate::paired_host::fleet_watcher::PAIRED_HOST_PANES_CHANGED_EVENT

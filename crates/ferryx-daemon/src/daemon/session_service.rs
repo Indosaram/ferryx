@@ -1301,6 +1301,8 @@ pub struct DaemonSessionService {
     pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
     /// Per-pane locks of SSH panes being moved or closed.
     pub(super) ssh_pane_moves: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// What each SSH target last listed, for its panes another device controls.
+    pub(super) held_ssh_lists: Arc<crate::ssh::daemon_route::HeldSessionLists>,
     /// Documents of `ssh:` workspaces are served from their target's daemon.
     pub(super) ssh_documents: Mutex<super::ssh_layouts::SshDocuments>,
     pub session_metadata: Arc<RwLock<SessionMetaTable>>,
@@ -5752,7 +5754,7 @@ impl DaemonSessionService {
         session_id: &str,
         outcome: Option<&crate::terminal::paired_runtime::PairedRecoveryOutcome>,
     ) -> Option<crate::terminal::paired_runtime::PairedSessionStatus> {
-        use crate::ssh::daemon_route::LostSession;
+        use crate::ssh::daemon_route::{self, LostSession};
         use crate::terminal::paired_runtime::PairedSessionStatus;
         use crate::terminal::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
         use ferryx_daemon_client::terminal::paired_runtime::is_remote_session_gone_code;
@@ -5773,14 +5775,29 @@ impl DaemonSessionService {
             replacement: None,
             ended_on_target: None,
         };
-        match crate::ssh::daemon_route::locate_lost_session(
-            &service,
-            &descriptor.host_id,
-            descriptor.generation,
-            &descriptor.target,
-        )
-        .await
-        {
+        let (host_id, generation) = (&descriptor.host_id, descriptor.generation);
+        let list = || daemon_route::list_target_sessions(&service, host_id, generation);
+        // A held pane is asked about again and again while nothing happens to it, so all of a
+        // host's share one list.
+        let listed = if held {
+            self.held_ssh_lists.get(host_id, generation, list).await
+        } else {
+            list().await
+        };
+        let found = match &listed {
+            Some(sessions) => {
+                daemon_route::locate_lost_session(
+                    &service,
+                    host_id,
+                    generation,
+                    &descriptor.target,
+                    sessions,
+                )
+                .await
+            }
+            None => LostSession::Pending,
+        };
+        match found {
             LostSession::Replaced(session) => {
                 match self.rebind_paired_ssh_pane(session_id, &session).await {
                     Ok(current) => self.replaced_ssh_status(&current, session.continuity.clone()),
@@ -8076,6 +8093,12 @@ impl DaemonSessionService {
             .iter()
             .any(|listed| listed == id)
             .then(|| self.describe_processless(id, 0))?
+    }
+
+    /// The host announced that its sessions changed, as its watcher reports it.
+    #[cfg(feature = "test-support")]
+    pub fn announce_ssh_host_change_for_test(&self, host_id: &str) {
+        self.held_ssh_lists.forget(host_id);
     }
 
     /// The status request of an SSH pane whose attach was refused with `refusal`.

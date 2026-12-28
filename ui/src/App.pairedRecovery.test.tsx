@@ -847,10 +847,11 @@ describe("App paired recovery boundary", () => {
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
   it.each([
-    ["a replaced proxy", "inc-after-update", { targetEpoch: "epoch-target" }, "epoch-target"],
-    ["a matching proxy under a stale local epoch", "inc-before-update", { targetEpoch: "epoch-target" }, "epoch-target"],
-    ["a replaced proxy of an older daemon", "inc-after-update", {}, "epoch-before-update"],
-  ])("adopts %s for a pane of an SSH project", async (_label, incarnation, epochs, daemonEpoch) => {
+    ["a replaced proxy", "inc-after-update", { targetEpoch: "epoch-target" }, "epoch-target", false],
+    ["a matching proxy under a stale local epoch", "inc-before-update", { targetEpoch: "epoch-target" }, "epoch-target", false],
+    ["a replaced proxy of an older daemon", "inc-after-update", {}, "epoch-before-update", false],
+    ["a replaced proxy, without a takeover on Use here,", "inc-after-update", { targetEpoch: "epoch-target" }, "epoch-target", true],
+  ])("adopts %s for a pane of an SSH project", async (_label, incarnation, epochs, daemonEpoch, takeover) => {
     const workspaceId = `ssh:${"b".repeat(64)}`;
     const backendSessionId = `daemon-session:${"c".repeat(64)}`;
     const target = { kind: "ssh", hostId: "ssh-host-a" } as const;
@@ -884,13 +885,14 @@ describe("App paired recovery boundary", () => {
         requestRecoveryAdmission!("ssh-session", result => {
           outcomes.push(result);
           if (result.kind !== "pending") fixtureEvents.dispatchEvent(new Event("ssh-admission-settled"));
-        });
+        }, undefined, takeover);
         await settled.promise;
       });
     } finally {
       settled.dispose();
     }
     expect(outcomes.map(outcome => outcome.kind)).toEqual(["pending", "rebound"]);
+    expect(native.retryPairedSession).not.toHaveBeenCalled();
     expect(storeObservation.state?.sessions["ssh-session"]).toMatchObject({
       backendSessionId, daemonEpoch, incarnation,
     });

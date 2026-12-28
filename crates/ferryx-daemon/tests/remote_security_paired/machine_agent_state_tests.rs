@@ -2878,6 +2878,11 @@ async fn daemon_route_status_request_follows_the_target_or_waits_for_it() {
             .await
             .expect("status with an unreachable target");
         assert_eq!(waiting.state, RemoteConnectionState::Reconnecting);
+        // Another device holds the pane: its refusal, with the holder, stays on screen.
+        assert!(sessions
+            .restored_ssh_pane_status_for_test(&replacement.session_id, "CONTROL_CONFLICT")
+            .await
+            .is_none());
         assert!(waiting.failure.is_none());
         assert!(waiting.replacement.is_none());
         Ok::<_, anyhow::Error>(())
@@ -3329,6 +3334,7 @@ async fn daemon_route_reports_a_pane_its_target_closed_as_ended() {
             .handle_close(&session.target.session_id)
             .await
             .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+        sessions.announce_ssh_host_change_for_test(&host.host_id);
 
         // A desktop kept out by another device learns of the end as well.
         for refusal in ["SESSION_NOT_FOUND", "CONTROL_CONFLICT"] {

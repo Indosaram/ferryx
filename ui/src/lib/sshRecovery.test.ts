@@ -364,11 +364,11 @@ describe("SSH recovery", () => {
     const descriptor = { backendSessionId: "stable", hostId: "paired-host", incarnation: "life", daemonEpoch: "7",
       target: { machineId: "m", daemonEpoch: "7", sessionId: "target" } };
 
-    function start(status: () => Promise<RemoteSessionStatusResponse>) {
+    function start(status: (id: string) => Promise<RemoteSessionStatusResponse>, sessions = [session]) {
       const seams = { emit: (_status: object) => {}, panesChanged: (_hostId: string) => {} };
       const dispatch = vi.fn();
       const retry = vi.fn(async () => undefined);
-      const recovery = startSshRecovery({ sessions: [session], dispatch, retry, onError: error => { throw error; },
+      const recovery = startSshRecovery({ sessions, dispatch, retry, onError: error => { throw error; },
         status, list: async () => [], slowProbeIntervalMs: SSH_PAUSED_PROBE_INTERVAL_MS,
         subscribe: async listener => {
           seams.emit = status => listener({ ...sshAuthority, sessionId: "stable", replayGap: null, descriptor, ...status } as TerminalRemoteStatus);
@@ -401,6 +401,26 @@ describe("SSH recovery", () => {
       seams.emit(paired);
       await vi.advanceTimersByTimeAsync(0);
       expect(retry).toHaveBeenCalled();
+      recovery.stop();
+    });
+
+    it("is checked in one round with the others, whenever each of them was refused", async () => {
+      let held = ["pane-0"];
+      const status = vi.fn(async (id: string) => answer(held.includes(id) ? heldBy("Studio")
+        : { state: "connected", generation: 0, failure: null }));
+      const ids = Array.from({ length: 20 }, (_, index) => `pane-${index}`);
+      const { recovery, seams } = start(status, ids.map(id => ({ ...session, id, backendSessionId: id })));
+      await recovery.ready;
+      await vi.advanceTimersByTimeAsync(SSH_PAUSED_PROBE_INTERVAL_MS / 2);
+      held = ids;
+      for (const sessionId of ids.slice(1)) {
+        seams.emit({ sessionId, descriptor: { ...descriptor, backendSessionId: sessionId }, ...heldBy("Studio") });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      status.mockClear();
+
+      await vi.advanceTimersByTimeAsync(SSH_PAUSED_PROBE_INTERVAL_MS / 2);
+      expect(status.mock.calls.map(([id]) => id).sort()).toEqual([...ids].sort());
       recovery.stop();
     });
 
