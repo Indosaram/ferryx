@@ -25,7 +25,9 @@ import {
   sharedFileRelPath,
   toRevision,
   toSharedLayout,
+  unshownSharedTabs,
   wireWorktreeKey,
+  withUnshownTabs,
   type SharedLayout,
   type SharedTab,
 } from "./layoutSync";
@@ -95,7 +97,10 @@ describe("toSharedLayout", () => {
     };
     const layout = createLayoutState([terminalTab("tab", "s1"), browser], "tab");
     const shared = toSharedLayout(layout, { s1: session("s1", "backend-1") });
-    expect(shared[1]).toEqual({ id: "browser", kind: "browser", label: "Docs", pinned: true, paneTree: null });
+    expect(shared[1]).toEqual({
+      id: "browser", kind: "browser", label: "Docs", pinned: true, paneTree: null,
+      content: { paneKind: "browser", url: "https://example.com" },
+    });
   });
 
   it("keeps publishing the backend a pane last showed while it has none", () => {
@@ -740,9 +745,12 @@ describe("non-terminal pane leaves", () => {
       type: "SPLIT_PANE", tabId: "browser", direction: "horizontal", newLeafId: "leaf-extra",
       content: createDagPaneContent({ runId: null }),
     });
-    // A single-pane non-terminal tab has no leaf metadata to publish at all.
+    // A non-terminal tab publishes its own content and never a pane tree.
     expect(toSharedLayout(layout, {}, undefined, "/repo")).toEqual([
-      { id: "browser", kind: "browser", label: "Docs", pinned: true, paneTree: null },
+      {
+        id: "browser", kind: "browser", label: "Docs", pinned: true, paneTree: null,
+        content: { paneKind: "browser", url: "https://example.com" },
+      },
     ]);
   });
 });
@@ -784,6 +792,84 @@ describe("rebuildTab session identity", () => {
     const { layout } = applySharedLayout(createLayoutState(), doc, (id) => `front-${id}`);
     expect(layout.layoutsByTabId.t.sessionIdsByLeafId.l1).toBe("front-backend-1");
     expect(firstTerminalTab(layout).sessionId).toBe("front-backend-1");
+  });
+});
+
+describe("standalone tabs", () => {
+  const fileTab: WorkspaceTab = {
+    kind: "file", id: "file", label: "main.rs", path: "/repo/src/main.rs", backendSessionId: "backend-1",
+    line: null, col: null, workspaceId: "ws", previewId: "file",
+  };
+  const browserTab: WorkspaceTab = {
+    kind: "browser", id: "web", label: "Docs", browserId: "b1", url: "https://example.com/docs",
+  };
+  /** What window A publishes, as another window receives it. */
+  const published = (tabs: WorkspaceTab[]): SharedLayout => decodeSharedLayout(JSON.parse(JSON.stringify({
+    workspaceId: "ws",
+    revision: 1,
+    tabs: toSharedLayout(createLayoutState(tabs, tabs[0].id), { s1: session("s1", "backend-1") }, undefined, "/repo"),
+  })));
+
+  it("publishes a workspace-relative file path and shows both tabs on another window", () => {
+    const doc = published([fileTab, browserTab]);
+    expect(doc.tabs.map((tab) => tab.content)).toEqual([
+      { paneKind: "file", fileRelPath: "src/main.rs" },
+      { paneKind: "browser", url: "https://example.com/docs" },
+    ]);
+
+    const { layout } = applySharedLayout(createLayoutState(), doc, () => null, { workspaceRoot: "/repo", workspaceId: "ws" });
+
+    expect(layout.tabs).toMatchObject([
+      { kind: "file", id: "file", path: "/repo/src/main.rs", previewId: "file" },
+      { kind: "browser", id: "web", url: "https://example.com/docs" },
+    ]);
+    expect(toSharedLayout(layout, {}, undefined, "/repo")).toEqual(doc.tabs);
+  });
+
+  it("fetches a file tab of a paired workspace from its host", () => {
+    const { layout } = applySharedLayout(createLayoutState(), published([fileTab]), () => null, {
+      workspaceRoot: "/repo", workspaceId: "daemon:host:ws",
+    });
+    expect(layout.tabs[0]).toMatchObject({
+      kind: "file", remote: { workspaceId: "daemon:host:ws", path: "/repo/src/main.rs", sessionId: null },
+    });
+    expect(toSharedLayout(layout, {}, undefined, "/repo")[0].content).toEqual({ paneKind: "file", fileRelPath: "src/main.rs" });
+  });
+
+  it("publishes an unknown kind back unchanged and in place after this window splits a pane", () => {
+    const unknown: SharedTab = {
+      id: "board", kind: "whiteboard", label: "Board", pinned: false, paneTree: null,
+      content: { paneKind: "whiteboard", hostId: "h1" },
+    };
+    const [terminal] = published([terminalTab("tab", "s1")]).tabs;
+    const doc = decodeSharedLayout({ workspaceId: "ws", revision: 2, tabs: [unknown, terminal] });
+    const { layout } = applySharedLayout(createLayoutState(), doc, () => "s1");
+    const unshown = unshownSharedTabs(doc, layout);
+    const split = layoutReducer(layout, { type: "SPLIT_PANE", tabId: "tab", direction: "horizontal", sessionId: "s2" });
+
+    const republished = withUnshownTabs(
+      toSharedLayout(split, { s1: session("s1", "backend-1"), s2: session("s2", "backend-2") }),
+      unshown,
+    );
+
+    expect(republished.map((tab) => tab.id)).toEqual(["board", "tab"]);
+    expect(republished[0]).toEqual(unknown);
+  });
+
+  it("refuses an absolute content path and never publishes one or a file URL", () => {
+    expect(() => decodeSharedLayout({
+      workspaceId: "ws",
+      revision: 1,
+      tabs: [{
+        id: "f", kind: "file", label: "f", pinned: false, paneTree: null,
+        content: { paneKind: "file", fileRelPath: "/etc/passwd" },
+      }],
+    })).toThrow(/INVALID_SHARED_LAYOUT:tab.content.fileRelPath/);
+    const outside = toSharedLayout(
+      createLayoutState([{ ...fileTab, path: "/etc/passwd" }, { ...browserTab, url: "file:///etc/passwd" }], "file"),
+      {}, undefined, "/repo",
+    );
+    expect(outside.map((tab) => tab.content)).toEqual([undefined, undefined]);
   });
 });
 

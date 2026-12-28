@@ -2521,6 +2521,7 @@ fn discover_repos_route_and_desktop_id_rewrite() {
 
 fn layout_tab(id: &str, session: &str) -> m::SharedTab {
     m::SharedTab {
+        content: None,
         id: id.into(),
         kind: "terminal".into(),
         label: id.into(),

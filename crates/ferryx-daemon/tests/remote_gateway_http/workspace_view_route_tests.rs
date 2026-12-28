@@ -60,6 +60,7 @@ async fn workspace_view_route_read_by_one_client_reaches_the_others_long_poll() 
             None,
             0,
             vec![crate::remote::machine_protocol::SharedTab {
+                content: None,
                 id: "t1".into(),
                 kind: "terminal".into(),
                 label: "t1".into(),

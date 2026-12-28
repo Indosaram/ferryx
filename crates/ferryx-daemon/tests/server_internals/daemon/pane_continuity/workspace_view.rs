@@ -32,6 +32,7 @@ fn hub_holds(server: &DaemonServer, held: bool) {
 
 fn tab(leaf: &str, session: &str) -> SharedTab {
     SharedTab {
+        content: None,
         id: format!("tab-{leaf}"),
         kind: "terminal".into(),
         label: leaf.into(),

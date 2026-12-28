@@ -16,12 +16,15 @@ import {
   createLeafSessionResolver,
   leafAgentIdentity,
   toSharedLayout,
+  unshownSharedTabs,
+  withUnshownTabs,
   wireWorktreeKey,
   worktreeLayoutKey,
   type LayoutSyncTransport,
   type SharedLayout,
   type SharedLeaf,
   type SharedTab,
+  type UnshownSharedTab,
 } from "./layoutSync";
 import { remoteHostStore } from "./remoteHostStore";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
@@ -193,6 +196,8 @@ export function useLayoutSync({
   const errorRef = useRef(onError);
   errorRef.current = onError;
   const snapshotRef = useRef<string>("");
+  // Standalone tabs of the applied document that this window cannot show, published back with it.
+  const unshownRef = useRef<UnshownSharedTab[]>([]);
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
   const prevBackendIdsRef = useRef<Map<string, string | null>>(new Map());
   const loopRef = useRef<ReturnType<typeof createLayoutSyncLoop> | null>(null);
@@ -240,7 +245,11 @@ export function useLayoutSync({
       ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
       : layoutSyncHostTransport(workspaceId, wireKey);
     const readShared = (layout: WorkspaceState["layout"], sessions: WorkspaceState["sessions"]): SharedTab[] =>
-      toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, project.repoRoot);
+      withUnshownTabs(
+        toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, project.repoRoot),
+        unshownRef.current,
+      );
+    unshownRef.current = [];
     // Every async continuation below runs after this effect may have been torn down by a
     // workspace switch, a worktree switch or unmount; none of them may dispatch then.
     let cancelled = false;
@@ -404,7 +413,11 @@ export function useLayoutSync({
         moved.set(bound.id, backendSessionId);
         return bound.id;
       };
-      const { layout } = applySharedLayout(current.layout, doc, resolveSession, { workspaceRoot: project.repoRoot });
+      const { layout } = applySharedLayout(current.layout, doc, resolveSession, {
+        workspaceRoot: project.repoRoot,
+        workspaceId,
+      });
+      unshownRef.current = unshownSharedTabs(doc, layout);
       const sessions = { ...current.sessions, ...Object.fromEntries(minted) };
       for (const [id, ownerSessionId] of moved) sessions[id] = { ...sessions[id], ownerSessionId };
       // The document is bucketed per worktree, so the parked copy of this worktree keeps the
@@ -462,11 +475,14 @@ export function useLayoutSync({
     }
     prevLayoutRef.current = state.layout;
     recordBackendIds(state.sessions, prevBackendIdsRef.current);
-    const shared: SharedTab[] = toSharedLayout(
-      state.layout,
-      state.sessions,
-      isPaired ? pairedHostBackends(state.sessions) : undefined,
-      project.repoRoot,
+    const shared: SharedTab[] = withUnshownTabs(
+      toSharedLayout(
+        state.layout,
+        state.sessions,
+        isPaired ? pairedHostBackends(state.sessions) : undefined,
+        project.repoRoot,
+      ),
+      unshownRef.current,
     );
     const key = JSON.stringify(shared);
     if (key === snapshotRef.current) return;

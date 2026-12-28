@@ -12,11 +12,13 @@ import {
   type PersistedTab,
   type TabPaneLayout,
   type TerminalSession,
+  type TerminalTab,
   type Worktree,
   type WorkspaceTab,
 } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { mapLimit } from "../lib/mapLimit";
+import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import { normalizeLayout } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
@@ -84,6 +86,18 @@ export type SharedTab = {
   pinned: boolean;
   /** `null` for non-terminal tabs: only terminal tabs carry a pane tree. */
   paneTree: SharedPane | null;
+  /** What a standalone (non-terminal) tab shows. Never part of `paneTree`, which older clients read as a terminal. */
+  content?: SharedTabContent;
+};
+
+/** Mirrors the Rust `SharedTabContent`. A `paneKind` this build does not know is carried unchanged. */
+export type SharedTabContent = {
+  paneKind: string;
+  url?: string;
+  /** Workspace-relative POSIX path; never an absolute desktop path. */
+  fileRelPath?: string;
+  dagRunId?: string;
+  hostId?: string;
 };
 
 export type SharedLayout = {
@@ -151,6 +165,8 @@ const MAX_SHARED_FILE_REL_PATH_BYTES = 512;
 /** Mirrors the Rust layout validation bounds for a leaf's conversation identity. */
 const MAX_SHARED_AGENT_TYPE_BYTES = 64;
 const MAX_SHARED_PROVIDER_SESSION_ID_BYTES = 512;
+/** Mirrors the Rust bounds on a standalone tab's content strings. */
+const MAX_SHARED_URL_BYTES = 8 * 1024;
 const SHARED_PROVIDER_SESSION_KEYS: readonly AgentProviderSessionKey[] = ["session_id", "conversation_id"];
 const WORKTREE_SLUG_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -311,7 +327,10 @@ export function toSharedLayout(
       label: tab.label,
       pinned: tab.pinned === true,
     };
-    if (!isTerminalTab(tab)) return { ...base, paneTree: null };
+    if (!isTerminalTab(tab)) {
+      const content = sharedTabContent(tab, workspaceRoot);
+      return { ...base, paneTree: null, ...(content ? { content } : {}) };
+    }
     const tabLayout = workspaceLayout.layoutsByTabId?.[tab.id];
     if (!tabLayout) return { ...base, paneTree: null };
     return {
@@ -319,6 +338,74 @@ export function toSharedLayout(
       paneTree: toSharedPane(tabLayout.root, tabLayout.sessionIdsByLeafId, tabLayout.contentsByLeafId, resolveLeaf, workspaceRoot),
     };
   });
+}
+
+/** What a standalone tab publishes, or `null` when nothing about it can travel to another machine. */
+function sharedTabContent(
+  tab: Exclude<WorkspaceTab, TerminalTab>,
+  workspaceRoot?: string | null,
+): SharedTabContent | null {
+  if (tab.kind === "browser") {
+    const url = nonEmpty(tab.url);
+    // `file:` names a path on this machine and `data:` carries file contents.
+    if (!url || /^(file|data|javascript):/i.test(url) || utf8Length(url) > MAX_SHARED_URL_BYTES) return null;
+    return { paneKind: "browser", url };
+  }
+  if (tab.kind === "file") {
+    // A remote preview's `path` is this machine's cached copy; the origin names the workspace file.
+    const fileRelPath = sharedFileRelPath(tab.remote?.path ?? tab.path, workspaceRoot);
+    return fileRelPath ? { paneKind: "file", fileRelPath } : null;
+  }
+  if (tab.kind === "remoteDesktop") {
+    const hostId = nonEmpty(tab.hostId);
+    return hostId ? { paneKind: "remoteDesktop", hostId } : null;
+  }
+  return null;
+}
+
+/** A tab this window has never shown, built from its content; `null` when it cannot be shown here. */
+function rebuildStandaloneTab(sharedTab: SharedTab, options: ApplySharedLayoutOptions): WorkspaceTab | null {
+  const content = sharedTab.content;
+  if (!content || content.paneKind !== sharedTab.kind) return null;
+  const base = { id: sharedTab.id, label: sharedTab.label || sharedTab.id, pinned: sharedTab.pinned ? true : undefined };
+  if (content.paneKind === "browser" && content.url) {
+    // Derived from the tab id, so applying the document again names the same browser session.
+    const browserId = `browser-shared-${sharedTab.id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+    return { ...base, kind: "browser", browserId, url: content.url };
+  }
+  if (content.paneKind === "file" && content.fileRelPath && options.workspaceRoot) {
+    const path = joinWorkspacePath(options.workspaceRoot, content.fileRelPath);
+    const workspaceId = options.workspaceId ?? null;
+    const remote = workspaceId && (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId))
+      ? { workspaceId, path, sessionId: null }
+      : undefined;
+    return {
+      ...base, kind: "file", path, backendSessionId: "", line: null, col: null,
+      workspaceId, previewId: sharedTab.id, ...(remote ? { remote } : {}),
+    };
+  }
+  if (content.paneKind === "remoteDesktop" && content.hostId) {
+    return { ...base, kind: "remoteDesktop", hostId: content.hostId, sessionId: "" };
+  }
+  return null;
+}
+
+/** A document tab this window does not show, with the position it had. */
+export type UnshownSharedTab = { index: number; tab: SharedTab };
+
+/** The tree-less tabs of `doc` that `layout` has no tab for; the window publishes them back unchanged. */
+export function unshownSharedTabs(doc: SharedLayout, layout: LayoutState): UnshownSharedTab[] {
+  const shown = new Set(layout.tabs.map((tab) => tab.id));
+  return doc.tabs.flatMap((tab, index) => (!tab.paneTree && !shown.has(tab.id) ? [{ index, tab }] : []));
+}
+
+export function withUnshownTabs(tabs: SharedTab[], unshown: readonly UnshownSharedTab[]): SharedTab[] {
+  if (unshown.length === 0) return tabs;
+  const merged = [...tabs];
+  for (const { index, tab } of unshown) {
+    if (!merged.some((candidate) => candidate.id === tab.id)) merged.splice(Math.min(index, merged.length), 0, tab);
+  }
+  return merged;
 }
 
 function toSharedPane(
@@ -493,7 +580,11 @@ function joinWorkspacePath(root: string | null | undefined, relative: string): s
 }
 
 /** Where a rebuilt document lands: the workspace root turns a `file` leaf's relative path back into one. */
-export type ApplySharedLayoutOptions = { workspaceRoot?: string | null };
+export type ApplySharedLayoutOptions = {
+  workspaceRoot?: string | null;
+  /** The local workspace id; a remote one makes a rebuilt `file` tab fetch from its host. */
+  workspaceId?: string | null;
+};
 
 /**
  * Rebuilds local tabs and pane trees from a shared document. Leaves keep the frontend
@@ -516,9 +607,13 @@ export function applySharedLayout(
   for (const sharedTab of doc.tabs) {
     const existing = existingTabs.get(sharedTab.id);
     if (!sharedTab.paneTree) {
-      // Non-terminal tabs carry no pane tree, so only a tab already present locally can
-      // be rebuilt: browser/file panes own local objects the document cannot describe.
-      if (!existing || isTerminalTab(existing)) continue;
+      // A tab already present keeps its live local objects; a new one is built from its content.
+      if (!existing) {
+        const rebuilt = rebuildStandaloneTab(sharedTab, options);
+        if (rebuilt) tabs.push(rebuilt);
+        continue;
+      }
+      if (isTerminalTab(existing)) continue;
       const existingLayout = currentLayout.layoutsByTabId?.[sharedTab.id];
       tabs.push({ ...existing, label: sharedTab.label || existing.label, pinned: sharedTab.pinned || undefined });
       if (existingLayout) layoutsByTabId[sharedTab.id] = existingLayout;
@@ -788,6 +883,7 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
       label: tab.label,
       pinned: tab.pinned,
       paneTree,
+      ...decodeTabContent(tab.content),
     }];
   });
   return {
@@ -796,6 +892,20 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
     revision: revision as number,
     tabs,
   };
+}
+
+function decodeTabContent(value: unknown): { content?: SharedTabContent } {
+  if (value === undefined || value === null) return {};
+  const content = asRecord(value, "tab.content");
+  if (typeof content.paneKind !== "string" || !content.paneKind) invalid("tab.content.paneKind");
+  if (isSharedPaneKind(content.paneKind)) {
+    decodeOptionalText(content.url, "tab.content.url");
+    decodeOptionalText(content.dagRunId, "tab.content.dagRunId");
+    decodeOptionalText(content.hostId, "tab.content.hostId");
+    const fileRelPath = decodeOptionalText(content.fileRelPath, "tab.content.fileRelPath");
+    if (fileRelPath && !isValidSharedFileRelPath(fileRelPath)) invalid("tab.content.fileRelPath");
+  }
+  return { content: content as SharedTabContent };
 }
 
 /** `undefined` for a legacy document; anything present must be a key the host would accept. */
@@ -882,6 +992,7 @@ export type LayoutSyncTransport = {
 /** The persisted shape of one workspace, as far as layout publishing needs it. */
 export type PersistedLayoutSource = {
   workspaceId: string;
+  repoRoot?: string;
   target?: { kind: string } | null;
   layout: { tabs: ReadonlyArray<PersistedTab>; layoutsByTabId?: LayoutState["layoutsByTabId"] };
   terminalSessions: Record<string, {
@@ -950,6 +1061,8 @@ export async function publishPersistedLayouts(
       const tabs = toSharedLayout(
         { tabs: workspace.layout.tabs, layoutsByTabId, activeTabId: null } as unknown as LayoutState,
         sessions,
+        undefined,
+        workspace.repoRoot,
       );
       if (tabs.length === 0) return null;
       const result = await transport.put(0, tabs);

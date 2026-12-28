@@ -65,6 +65,7 @@ impl Daemon {
 
     async fn publish(&self, session_id: &str) {
         let tab = SharedTab {
+            content: None,
             id: "tab".into(),
             kind: "terminal".into(),
             label: "tab".into(),

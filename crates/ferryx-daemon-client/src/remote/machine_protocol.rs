@@ -897,6 +897,54 @@ impl SharedLayout {
     }
 }
 
+/// Longest URL a standalone tab may carry.
+const MAX_SHARED_URL_BYTES: usize = 8 * 1024;
+/// Longest pane kind, DAG run id or host id a standalone tab may carry.
+const MAX_SHARED_CONTENT_ID_BYTES: usize = 512;
+
+/// What a standalone (non-terminal) tab shows. It is kept out of `pane_tree`, which an older
+/// client reads as a terminal tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedTabContent {
+    /// A kind this build does not know is stored as published.
+    pub pane_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Workspace-relative POSIX path a `file` tab shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+}
+
+/// Whether a standalone tab's content is within bounds and names no absolute path or file data.
+pub fn validate_shared_tab_content(content: &SharedTabContent) -> bool {
+    let id = |value: &str| {
+        !value.is_empty()
+            && value.len() <= MAX_SHARED_CONTENT_ID_BYTES
+            && !value.chars().any(char::is_control)
+    };
+    let url = |value: &str| {
+        let scheme = value.split(':').next().unwrap_or_default();
+        value.len() <= MAX_SHARED_URL_BYTES
+            && !value.chars().any(char::is_control)
+            && !scheme.eq_ignore_ascii_case("file")
+            && !scheme.eq_ignore_ascii_case("data")
+            && !scheme.eq_ignore_ascii_case("javascript")
+    };
+    id(&content.pane_kind)
+        && content.url.as_deref().is_none_or(url)
+        && content
+            .file_rel_path
+            .as_deref()
+            .is_none_or(validate_shared_file_rel_path)
+        && content.dag_run_id.as_deref().is_none_or(id)
+        && content.host_id.as_deref().is_none_or(id)
+}
+
 /// One tab. `pane_tree` is null for tabs that own no panes (non-terminal kinds).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -906,6 +954,8 @@ pub struct SharedTab {
     pub label: String,
     pub pinned: bool,
     pub pane_tree: Option<SharedPane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<SharedTabContent>,
 }
 
 /// A pane tree node. Field names and the split shape mirror the desktop's `PaneNode`.

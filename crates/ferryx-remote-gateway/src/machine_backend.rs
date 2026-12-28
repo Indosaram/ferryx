@@ -19,7 +19,7 @@ use ferryx_daemon_client::daemon::agent_state::{AgentStateHub, AgentStateSubscri
 use ferryx_daemon_client::daemon::protocol::{AgentProviderSession, TerminalStartup};
 use ferryx_daemon_client::remote::machine_protocol::{
     validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
-    validate_shared_provider_session, CreateSessionRequest, PaneMarkRead, RemoteTerminalTarget,
+    validate_shared_provider_session, validate_shared_tab_content, CreateSessionRequest, PaneMarkRead, RemoteTerminalTarget,
     Session, SessionDetail, Sessions, SharedLayout, SharedPane, SharedTab, WorkspaceView,
 };
 use ferryx_foundation::ipc_error::IpcError;
@@ -81,6 +81,13 @@ pub fn validate_layout_tabs(tabs: &[SharedTab]) -> bool {
     let mut tab_ids = HashSet::new();
     for tab in tabs {
         if tab.id.trim().is_empty() || !tab_ids.insert(tab.id.as_str()) {
+            return false;
+        }
+        if tab
+            .content
+            .as_ref()
+            .is_some_and(|content| !validate_shared_tab_content(content))
+        {
             return false;
         }
         let mut leaf_ids = HashSet::new();

@@ -49,6 +49,7 @@ fn layout(revision: u64) -> SharedLayout {
         worktree_key: Some("main".into()),
         revision,
         tabs: vec![SharedTab {
+            content: None,
             id: "tab".into(),
             kind: "terminal".into(),
             label: "tab".into(),
