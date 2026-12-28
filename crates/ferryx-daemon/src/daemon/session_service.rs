@@ -1189,6 +1189,16 @@ pub struct DaemonSessionService {
     pub local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
 }
 
+/// A pane's worktree identity as the machine protocol names it.
+pub(crate) fn wire_worktree(
+    identity: &WorktreeIdentity,
+) -> crate::remote::machine_protocol::WorktreeIdentity {
+    crate::remote::machine_protocol::WorktreeIdentity {
+        ws_id: identity.ws_id.clone(),
+        slug: identity.slug.clone(),
+    }
+}
+
 /// Thin `Arc<DaemonSessionService>` adapter implementing `ferryx_remote_gateway::machine_backend::MachineDaemonBackend`.
 pub struct DaemonSessionBackend(pub Arc<DaemonSessionService>);
 
@@ -3225,12 +3235,7 @@ impl DaemonSessionService {
             daemon_epoch: epoch,
             session_id: session_id.to_owned(),
         };
-        let worktree = meta.worktree.as_ref().map(|identity| {
-            crate::remote::machine_protocol::WorktreeIdentity {
-                ws_id: identity.ws_id.clone(),
-                slug: identity.slug.clone(),
-            }
-        });
+        let worktree = meta.worktree.as_ref().map(wire_worktree);
         // The provider an agent reported for this PTY, when one did: the same retained state
         // session details and the inbox read. The agent name is the live sighting only, so a
         // shell left behind after the agent exited is not served as that agent.
