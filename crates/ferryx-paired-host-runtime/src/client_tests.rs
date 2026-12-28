@@ -3275,7 +3275,9 @@ async fn a_failed_capability_probe_sends_no_close() {
             "/api/v1/capabilities",
             get(move || {
                 let failing = probe
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
                     .is_ok();
                 async move {
                     use axum::response::IntoResponse;

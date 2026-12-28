@@ -76,8 +76,8 @@ impl DaemonSessionService {
             }
             Ok(service.machine_detail(&id, epoch))
         })
-            .await
-            .map_err(machine_service_join_failed)?
+        .await
+        .map_err(machine_service_join_failed)?
     }
 
     /// Routed lookup restricted to machine-journal-owned sessions on this daemon (no

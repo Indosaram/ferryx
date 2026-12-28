@@ -328,8 +328,7 @@ fn set_state(
 }
 
 fn prune(records: &mut BTreeMap<String, PaneRecord>, now: u64) {
-    let ended =
-        |record: &PaneRecord| matches!(record.state, PaneState::Closed | PaneState::Exited);
+    let ended = |record: &PaneRecord| matches!(record.state, PaneState::Closed | PaneState::Exited);
     records.retain(|_, record| {
         !ended(record) || now.saturating_sub(record.updated_at_ms) <= ENDED_RECORD_RETENTION_MS
     });
@@ -520,9 +519,8 @@ impl PaneRecorder {
 
     /// Whether a close already claimed the pane a restore would replace.
     pub fn restore_cancelled(&self, recovered_from: &str) -> bool {
-        self.get(recovered_from).is_some_and(|record| {
-            matches!(record.state, PaneState::Closing | PaneState::Closed)
-        })
+        self.get(recovered_from)
+            .is_some_and(|record| matches!(record.state, PaneState::Closing | PaneState::Closed))
     }
 
     pub fn is_unsaved(&self, session_id: &str) -> bool {
@@ -976,14 +974,11 @@ impl DaemonSessionService {
         let Some(record) = self.pane_records.get(session_id) else {
             return self.recovery.orphan_continuity(session_id);
         };
-        let not_saved = self
-            .session_metadata
-            .try_read()
-            .is_some_and(|table| {
-                table
-                    .get(session_id)
-                    .is_some_and(|meta| meta.continuity_not_saved)
-            });
+        let not_saved = self.session_metadata.try_read().is_some_and(|table| {
+            table
+                .get(session_id)
+                .is_some_and(|meta| meta.continuity_not_saved)
+        });
         let saved = !not_saved
             && self
                 .pane_continuity

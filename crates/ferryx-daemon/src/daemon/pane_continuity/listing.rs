@@ -13,11 +13,11 @@ use crate::daemon::session_service::{
     command_name, launched_conversation, wire_worktree, DaemonSessionService, SpawnError,
     RESTORE_SPAWN,
 };
-use crate::terminal::foreground::same_agent_family;
-use crate::worktree::WorktreeIdentity;
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
 use crate::remote::workspace_catalog::Catalog;
 use crate::scoped_contracts::Epoch;
+use crate::terminal::foreground::same_agent_family;
+use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
 use futures_util::StreamExt as _;
 use std::{collections::BTreeSet, path::Path, time::Duration};
@@ -47,7 +47,12 @@ pub(crate) async fn end_processes(processes: Vec<PaneProcess>) -> Result<(), Str
 
 /// SIGTERM, then SIGKILL, each given [`CLOSING_AGENT_EXIT_BOUND`] to take effect.
 async fn end_process(process: PaneProcess) -> Result<(), String> {
-    let failed = || format!("SURVIVOR_NOT_ENDED: process {} is still running", process.pid);
+    let failed = || {
+        format!(
+            "SURVIVOR_NOT_ENDED: process {} is still running",
+            process.pid
+        )
+    };
     #[cfg(unix)]
     for signal in [libc::SIGTERM, libc::SIGKILL] {
         let watch = ExitWatch::observe(process.pid).map_err(|_| failed())?;
@@ -346,7 +351,11 @@ impl DaemonSessionService {
         .map_err(|error| SpawnError::Other(error.to_string()))?;
         let restoring = RESTORE_SPAWN.try_with(|_| ()).is_ok();
         let Ok(survivor) = survivor else {
-            let code = if restoring { PROCESSES_UNLISTED } else { "MACHINE_SERVICE_UNAVAILABLE" };
+            let code = if restoring {
+                PROCESSES_UNLISTED
+            } else {
+                "MACHINE_SERVICE_UNAVAILABLE"
+            };
             return Err(SpawnError::Other(code.into()));
         };
         let Some((existing_session_id, pid, command)) = survivor else {

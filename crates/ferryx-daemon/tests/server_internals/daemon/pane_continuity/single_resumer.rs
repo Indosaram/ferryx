@@ -2,15 +2,15 @@
 use super::recovery::lost_leader;
 use super::resume::{conversation, isolated, uuid, Daemon};
 use ferryx_agent_control_proto::AgentControlOp;
+use ferryx_daemon::daemon::agent_state::AgentState;
 use ferryx_daemon::daemon::pane_continuity::generation::OLDER_VERSION_RAN;
 use ferryx_daemon::daemon::pane_continuity::recovery::REASON_PROCESS_SURVIVED;
-use ferryx_daemon::daemon::session_service::MachineClose;
 use ferryx_daemon::daemon::pane_continuity::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
 use ferryx_daemon::daemon::protocol::{
     AgentStateOrigin, ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
 };
-use ferryx_daemon::daemon::agent_state::AgentState;
 use ferryx_daemon::daemon::server::DaemonServer;
+use ferryx_daemon::daemon::session_service::MachineClose;
 use ferryx_daemon::daemon::session_service::{SpawnError, SpawnOptions};
 use ferryx_daemon::remote::machine_protocol::{
     CreateSessionRequest, RemoteTerminalTarget, SharedPane, SharedTab, Startup,
@@ -59,95 +59,104 @@ fn local_resume(
 
 #[test]
 fn clients_waiting_on_a_restore_get_its_session() {
-    isolated("single_resumer::clients_waiting_on_a_restore_get_its_session", |daemon| async move {
-        let id = uuid();
-        daemon.store(&id, &daemon.repo);
-        daemon.seed(vec![daemon.agent("lost", &id)]).await;
-        daemon.plan().await;
+    isolated(
+        "single_resumer::clients_waiting_on_a_restore_get_its_session",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            daemon.seed(vec![daemon.agent("lost", &id)]).await;
+            daemon.plan().await;
 
-        let clients: Vec<_> = (0..7)
-            .map(|n| local_resume(&daemon, format!("client-{n}"), &id))
-            .collect();
-        let request: CreateSessionRequest = serde_json::from_value(serde_json::json!({
-            "requestId": uuid(), "workspaceId": "ws", "worktree": null, "cols": 80, "rows": 24,
-            "inheritFromSessionId": null, "cwdRelative": null,
-            "startup": serde_json::to_value(Startup::AgentResume {
-                agent_type: "claude".into(),
-                provider_session: conversation(&id),
-            }).unwrap(),
-        }))
-        .unwrap();
-        let machine = {
-            let service = Arc::clone(&daemon.service);
-            let target = RemoteTerminalTarget {
-                machine_id: "machine".into(),
-                daemon_epoch: Epoch(1),
-                session_id: uuid(),
-            };
-            tokio::spawn(async move {
-                service
-                    .spawn_machine(
-                        request,
-                        "device".into(),
-                        "digest".into(),
-                        target,
-                        Instant::now() + BOUND,
-                        Arc::new(|| Ok(())),
-                    )
-                    .await
-            })
-        };
-        // All eight are parked on the planner's claim before the recovery spawn begins.
-        while daemon.service.spawn_claims.waiters() < 8 {
-            tokio::task::yield_now().await;
-        }
-        daemon.restore().await;
-
-        let restored = daemon.current("lost").session_id;
-        for client in clients {
-            match client.await.unwrap() {
-                Err(SpawnError::AgentSessionConflict {
-                    existing_session_id,
-                    ..
-                }) => assert_eq!(existing_session_id, restored),
-                other => panic!("unexpected answer: {other:?}"),
-            }
-        }
-        assert_eq!(machine.await.unwrap().unwrap_err(), "AGENT_SESSION_CONFLICT");
-        daemon.ready(&restored).await;
-        assert_eq!(daemon.launches().len(), 1);
-        daemon
-            .service
-            .handle_spawn("later", "ws", options(&daemon), None)
-            .await
+            let clients: Vec<_> = (0..7)
+                .map(|n| local_resume(&daemon, format!("client-{n}"), &id))
+                .collect();
+            let request: CreateSessionRequest = serde_json::from_value(serde_json::json!({
+                "requestId": uuid(), "workspaceId": "ws", "worktree": null, "cols": 80, "rows": 24,
+                "inheritFromSessionId": null, "cwdRelative": null,
+                "startup": serde_json::to_value(Startup::AgentResume {
+                    agent_type: "claude".into(),
+                    provider_session: conversation(&id),
+                }).unwrap(),
+            }))
             .unwrap();
-        daemon.close_all().await;
-    });
+            let machine = {
+                let service = Arc::clone(&daemon.service);
+                let target = RemoteTerminalTarget {
+                    machine_id: "machine".into(),
+                    daemon_epoch: Epoch(1),
+                    session_id: uuid(),
+                };
+                tokio::spawn(async move {
+                    service
+                        .spawn_machine(
+                            request,
+                            "device".into(),
+                            "digest".into(),
+                            target,
+                            Instant::now() + BOUND,
+                            Arc::new(|| Ok(())),
+                        )
+                        .await
+                })
+            };
+            // All eight are parked on the planner's claim before the recovery spawn begins.
+            while daemon.service.spawn_claims.waiters() < 8 {
+                tokio::task::yield_now().await;
+            }
+            daemon.restore().await;
+
+            let restored = daemon.current("lost").session_id;
+            for client in clients {
+                match client.await.unwrap() {
+                    Err(SpawnError::AgentSessionConflict {
+                        existing_session_id,
+                        ..
+                    }) => assert_eq!(existing_session_id, restored),
+                    other => panic!("unexpected answer: {other:?}"),
+                }
+            }
+            assert_eq!(
+                machine.await.unwrap().unwrap_err(),
+                "AGENT_SESSION_CONFLICT"
+            );
+            daemon.ready(&restored).await;
+            assert_eq!(daemon.launches().len(), 1);
+            daemon
+                .service
+                .handle_spawn("later", "ws", options(&daemon), None)
+                .await
+                .unwrap();
+            daemon.close_all().await;
+        },
+    );
 }
 
 #[test]
 fn a_client_can_resume_by_hand_after_a_failed_restore() {
-    isolated("single_resumer::a_client_can_resume_by_hand_after_a_failed_restore", |daemon| async move {
-        let id = uuid();
-        daemon.seed(vec![daemon.agent("lost", &id)]).await;
-        daemon.plan().await;
-        // No store record yet, so the restore is refused.
-        daemon.restore().await;
-        assert_eq!(
-            daemon.current("lost").continuity.state,
-            PaneContinuityState::Interrupted
-        );
-        daemon.store(&id, &daemon.repo);
+    isolated(
+        "single_resumer::a_client_can_resume_by_hand_after_a_failed_restore",
+        |daemon| async move {
+            let id = uuid();
+            daemon.seed(vec![daemon.agent("lost", &id)]).await;
+            daemon.plan().await;
+            // No store record yet, so the restore is refused.
+            daemon.restore().await;
+            assert_eq!(
+                daemon.current("lost").continuity.state,
+                PaneContinuityState::Interrupted
+            );
+            daemon.store(&id, &daemon.repo);
 
-        let session = local_resume(&daemon, "client".into(), &id)
-            .await
-            .unwrap()
-            .unwrap();
+            let session = local_resume(&daemon, "client".into(), &id)
+                .await
+                .unwrap()
+                .unwrap();
 
-        daemon.ready(&session).await;
-        assert_eq!(daemon.launches().len(), 1);
-        daemon.close_all().await;
-    });
+            daemon.ready(&session).await;
+            assert_eq!(daemon.launches().len(), 1);
+            daemon.close_all().await;
+        },
+    );
 }
 
 #[test]
@@ -362,7 +371,10 @@ fn the_gateway_names_the_replacement_of_a_replaced_id() {
                 assert_eq!(status, 404, "{body}");
                 let body: serde_json::Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(body["error"]["details"]["paneEnded"].as_str(), ended);
-                assert!(body["error"]["details"]["replacementSessionId"].is_null(), "{body}");
+                assert!(
+                    body["error"]["details"]["replacementSessionId"].is_null(),
+                    "{body}"
+                );
             }
             daemon.close_all().await;
         },
@@ -497,7 +509,9 @@ fn agents_waiting_for_a_listing_hold_up_neither_a_shell_nor_a_handover() {
             daemon.plan().await;
 
             let recovery = &daemon.service.recovery;
-            recovery.listing_failures.store(usize::MAX, Ordering::SeqCst);
+            recovery
+                .listing_failures
+                .store(usize::MAX, Ordering::SeqCst);
             let mut changed = daemon.service.pane_records.subscribe();
             let restoring = tokio::spawn(Arc::clone(&daemon.service).run_pane_restores());
             while daemon.current("shell").state != PaneState::Running {
@@ -561,7 +575,10 @@ fn a_live_replacement_without_the_claim_does_not_hide_a_survivor() {
                 other => panic!("unexpected answer: {other:?}"),
             }
             daemon.service.provider_session_claims.lock().clear();
-            match local_resume(&daemon, "unclaimed".into(), &id).await.unwrap() {
+            match local_resume(&daemon, "unclaimed".into(), &id)
+                .await
+                .unwrap()
+            {
                 Err(SpawnError::AgentSurvived {
                     existing_session_id,
                     ..
@@ -711,13 +728,16 @@ async fn closed_agent_still_exiting(daemon: &Daemon, id: &str) -> std::process::
     let mut closed = daemon.agent("closed", id);
     closed.state = PaneState::Closed;
     // The second entry is the pane's recorded agent; its own child is gone.
-    closed.processes = vec![PaneProcess {
-        pid: u32::MAX,
-        start_time: Some(1),
-    }, PaneProcess {
-        pid: agent.id(),
-        start_time: None,
-    }];
+    closed.processes = vec![
+        PaneProcess {
+            pid: u32::MAX,
+            start_time: Some(1),
+        },
+        PaneProcess {
+            pid: agent.id(),
+            start_time: None,
+        },
+    ];
     daemon.seed(vec![closed]).await;
     agent
 }

@@ -450,7 +450,8 @@ impl PairedFleetWatcher {
         if let Some(stale) = self.followed.lock().get_mut(host_id) {
             *stale = false;
         }
-        self.contacts.send_modify(|count| *count = count.wrapping_add(1));
+        self.contacts
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 
     /// Changes each time a host answers, by listing or on its event socket.

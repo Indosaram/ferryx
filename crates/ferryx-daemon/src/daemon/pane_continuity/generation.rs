@@ -13,12 +13,12 @@
 //! [`open_generation`] reads the evidence before this start overwrites any of it, and records
 //! what it found in the same update that stamps the header, so a crash cannot lose it.
 
-use crate::daemon::protocol::PaneContinuityState;
 use super::store::{
-    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecords,
-    PaneRecordsHeader, PaneState, PaneStoreError,
+    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecords, PaneRecordsHeader, PaneState,
+    PaneStoreError,
 };
 use crate::daemon::handover::{HandoverManager, HandoverStatus};
+use crate::daemon::protocol::PaneContinuityState;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,

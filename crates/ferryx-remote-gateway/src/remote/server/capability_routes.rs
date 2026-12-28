@@ -114,7 +114,8 @@ pub fn gateway_capability_names(
         // Lets the continuity harness play a host older than the capability.
         #[cfg(feature = "test-support")]
         if std::env::var_os("FERRYX_TEST_WITHOUT_PANE_CONTINUITY").is_some() {
-            capabilities.retain(|name| *name != crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
+            capabilities
+                .retain(|name| *name != crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
         }
         capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);

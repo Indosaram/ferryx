@@ -321,7 +321,9 @@ impl Machine {
     }
 
     fn new(root: PathBuf, stubs_address: &str) -> Self {
-        for dir in ["data", "runtime", "sessions", "home", "tmp", "bin", "project"] {
+        for dir in [
+            "data", "runtime", "sessions", "home", "tmp", "bin", "project",
+        ] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let exe = std::env::current_exe().unwrap();
@@ -754,8 +756,10 @@ impl Pair {
         let relay =
             MockE2eRelay::spawn_enrolled(&machine_id, "1", relay_router(Arc::clone(&route))).await;
         let response = owner
-            .request(json!({"type": "registerWorkspace", "workspaceId": WORKSPACE,
-                "repoRoot": owner.project()}))
+            .request(
+                json!({"type": "registerWorkspace", "workspaceId": WORKSPACE,
+                "repoRoot": owner.project()}),
+            )
             .await;
         assert!(
             matches!(response, DaemonResponse::RegisterWorkspaceOk),

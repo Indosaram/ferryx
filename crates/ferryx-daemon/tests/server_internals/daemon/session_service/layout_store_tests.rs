@@ -632,7 +632,10 @@ async fn layout_store_keeps_standalone_tab_content_including_an_unknown_kind() {
 
     assert_eq!(service.layout("ws-standalone").tabs, tabs);
     let wire = serde_json::to_value(&tabs[2]).expect("serialize");
-    assert_eq!(wire["content"], serde_json::json!({"paneKind": "whiteboard"}));
+    assert_eq!(
+        wire["content"],
+        serde_json::json!({"paneKind": "whiteboard"})
+    );
     assert_eq!(
         serde_json::from_value::<SharedTab>(wire).expect("deserialize"),
         tabs[2]

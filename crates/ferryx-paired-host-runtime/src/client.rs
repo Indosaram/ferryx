@@ -214,7 +214,11 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             .get("survivorCommand")
             .and_then(serde_json::Value::as_str)
         {
-            let command: String = command.chars().filter(|c| !c.is_control()).take(256).collect();
+            let command: String = command
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect();
             details.insert("survivorCommand".into(), command.into());
         }
     }

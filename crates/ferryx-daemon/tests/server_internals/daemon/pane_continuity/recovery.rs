@@ -1,8 +1,8 @@
 //! The plan a start makes for the panes of an earlier daemon.
-use ferryx_daemon::daemon::pane_continuity::records::mark_awaiting_exit;
 use ferryx_daemon::daemon::pane_continuity::generation::{
     read_generation, DaemonStart, GenerationStart, PreviousOwner, OLDER_VERSION_RAN,
 };
+use ferryx_daemon::daemon::pane_continuity::records::mark_awaiting_exit;
 use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
 use ferryx_daemon::daemon::pane_continuity::recovery::{
     QueuedRestore, REASON_AGENT_NOT_RESUMABLE, REASON_ATTEMPTS_EXHAUSTED, REASON_ENDED_AT_SHUTDOWN,
@@ -234,7 +234,10 @@ async fn two_lost_panes_and_one_closed_pane_give_two_replacements() {
     let queued = daemon.plan().await;
 
     let (a, b) = (daemon.replacement("a"), daemon.replacement("b"));
-    let ids: Vec<_> = queued.iter().map(|q| q.restore.session_id.clone()).collect();
+    let ids: Vec<_> = queued
+        .iter()
+        .map(|q| q.restore.session_id.clone())
+        .collect();
     assert_eq!(ids, [a.clone(), b.clone()]);
     assert_eq!(queued[0].restore.recovered_from, "a");
     assert!(queued[0].startup.is_none());
@@ -647,7 +650,11 @@ async fn a_missing_worktree_or_workspace_fails_the_pane() {
     {
         assert_eq!(
             continuity(&daemon.record(id)),
-            (PaneState::NotRunning, PaneContinuityState::Failed, Some(reason))
+            (
+                PaneState::NotRunning,
+                PaneContinuityState::Failed,
+                Some(reason)
+            )
         );
     }
     assert_eq!(sessions(&daemon.layout()), parked);
@@ -682,7 +689,10 @@ async fn a_workspace_that_appears_after_the_plan_is_restored() {
 
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].restore.session_id, planned);
-    assert_eq!(continuity(&daemon.record("sleeping")).1, PaneContinuityState::None);
+    assert_eq!(
+        continuity(&daemon.record("sleeping")).1,
+        PaneContinuityState::None
+    );
 }
 
 #[tokio::test]
@@ -734,17 +744,18 @@ async fn a_close_from_another_machine_cancels_a_restore_and_no_process_starts() 
     let planned = queued.restore.clone();
 
     let bound = std::time::Duration::from_secs(30);
-    let closed = daemon
-        .service
-        .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
-            device: "phone",
-            request: "close-restoring",
-            digest: "close",
-            id: &planned.session_id,
-            expected_epoch: ferryx_foundation::scoped_contracts::Epoch(daemon.service.epoch),
-            remove_panes: false,
-            check: Arc::new(|| Ok(())),
-        });
+    let closed =
+        daemon
+            .service
+            .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
+                device: "phone",
+                request: "close-restoring",
+                digest: "close",
+                id: &planned.session_id,
+                expected_epoch: ferryx_foundation::scoped_contracts::Epoch(daemon.service.epoch),
+                remove_panes: false,
+                check: Arc::new(|| Ok(())),
+            });
     tokio::time::timeout(bound, closed)
         .await
         .expect("the close of a queued restore returned")
@@ -804,7 +815,10 @@ async fn a_workspace_still_missing_parks_the_pane_until_a_later_start_finds_it()
     let queued = back.plan().await;
 
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].restore.session_id, planned, "no process ever had it");
+    assert_eq!(
+        queued[0].restore.session_id, planned,
+        "no process ever had it"
+    );
     assert_eq!(
         continuity(&back.record("sleeping")),
         (PaneState::Hibernated, PaneContinuityState::None, None)
@@ -854,7 +868,11 @@ async fn a_failed_records_or_layout_write_is_made_again_in_the_same_run() {
 
         assert_eq!(early.len() + late.len(), 1, "{file}");
         assert_eq!(daemon.layout().revision, 2, "{file}");
-        assert_eq!(sessions(&daemon.layout()), [daemon.replacement("a")], "{file}");
+        assert_eq!(
+            sessions(&daemon.layout()),
+            [daemon.replacement("a")],
+            "{file}"
+        );
     }
 }
 
@@ -1389,7 +1407,9 @@ async fn a_handover_takes_over_queued_restores_and_loses_nothing_else() {
     let mut queued_record = first.record(&planned);
     queued_record.attempts = 1;
     queued_record.last_attempt_at_ms = Some(queued_record.updated_at_ms);
-    first.seed(vec![queued_record, host.pane("elsewhere")]).await;
+    first
+        .seed(vec![queued_record, host.pane("elsewhere")])
+        .await;
     drop(first);
 
     let successor = host.start();
@@ -1475,7 +1495,10 @@ async fn leaves_owned_elsewhere_stay_untouched() {
         (PaneContinuityState::Interrupted, false)
     );
     for id in ["ssh-session", paired, ""] {
-        assert!(daemon.service.recovery.orphan_continuity(id).is_none(), "{id}");
+        assert!(
+            daemon.service.recovery.orphan_continuity(id).is_none(),
+            "{id}"
+        );
     }
 }
 

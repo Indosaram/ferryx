@@ -1,9 +1,9 @@
 //! The durable continuity files. Concurrency is ordered by channels, never by timing.
-use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::daemon::pane_continuity::store::{
-    PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord,
-    PaneState, PaneStoreError, PANE_LAYOUTS_FILE_NAME, PANE_RECORDS_FILE_NAME,
+    PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneState,
+    PaneStoreError, PANE_LAYOUTS_FILE_NAME, PANE_RECORDS_FILE_NAME,
 };
+use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::remote::machine_protocol::{SharedLayout, SharedPane, SharedTab};
 use std::{convert::Infallible, path::Path, sync::mpsc, time::Duration};
 

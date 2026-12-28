@@ -219,17 +219,20 @@ impl DaemonSessionService {
             .and_then(|claim| self.provider_session_claims.lock().get(&claim).cloned())
             .filter(|owner| owner != own_id && self.session_is_live(owner));
         claimed.or_else(|| {
-            self.terminal_service.list_sessions().into_iter().find(|id| {
-                id != own_id
-                    && self.session_is_live(id)
-                    && !self.session_agent_released(id)
-                    && self
-                        .session_provider_session(id)
-                        .is_some_and(|provider| provider.id == provider_id)
-                    && self.session_agent_type(id).is_some_and(|agent| {
-                        crate::terminal::foreground::same_agent_family(&agent, agent_type)
-                    })
-            })
+            self.terminal_service
+                .list_sessions()
+                .into_iter()
+                .find(|id| {
+                    id != own_id
+                        && self.session_is_live(id)
+                        && !self.session_agent_released(id)
+                        && self
+                            .session_provider_session(id)
+                            .is_some_and(|provider| provider.id == provider_id)
+                        && self.session_agent_type(id).is_some_and(|agent| {
+                            crate::terminal::foreground::same_agent_family(&agent, agent_type)
+                        })
+                })
         })
     }
 

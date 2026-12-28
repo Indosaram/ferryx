@@ -19,8 +19,9 @@ use ferryx_daemon_client::daemon::agent_state::{AgentStateHub, AgentStateSubscri
 use ferryx_daemon_client::daemon::protocol::{AgentProviderSession, TerminalStartup};
 use ferryx_daemon_client::remote::machine_protocol::{
     validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
-    validate_shared_provider_session, validate_shared_tab_content, CreateSessionRequest, PaneMarkRead, RemoteTerminalTarget,
-    Session, SessionDetail, Sessions, SharedLayout, SharedPane, SharedTab, WorkspaceView,
+    validate_shared_provider_session, validate_shared_tab_content, CreateSessionRequest,
+    PaneMarkRead, RemoteTerminalTarget, Session, SessionDetail, Sessions, SharedLayout, SharedPane,
+    SharedTab, WorkspaceView,
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::{Epoch, ScopeErrorCode};

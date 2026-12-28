@@ -620,9 +620,8 @@ pub(crate) fn launched_conversation(
     command: &str,
     args: &[String],
 ) -> Option<(&'static str, String)> {
-    let forks = |arg: &String| {
-        arg == "--fork-session" || arg == "--fork" || arg.starts_with("--fork=")
-    };
+    let forks =
+        |arg: &String| arg == "--fork-session" || arg == "--fork" || arg.starts_with("--fork=");
     if args.iter().any(forks) {
         return None;
     }
@@ -1915,12 +1914,13 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
             let closed = self
                 .0
                 .pane_records
-                .closing(session_id, close, |closed| {
-                    !matches!(closed, Ok((status, _)) if (200..300).contains(status))
-                })
+                .closing(
+                    session_id,
+                    close,
+                    |closed| !matches!(closed, Ok((status, _)) if (200..300).contains(status)),
+                )
                 .await;
-            if remove_panes
-                && matches!(&closed, Ok(Ok((status, _))) if (200..300).contains(status))
+            if remove_panes && matches!(&closed, Ok(Ok((status, _))) if (200..300).contains(status))
             {
                 self.0.remove_panes_of(vec![session_id.to_string()]).await;
             }
@@ -2029,7 +2029,9 @@ impl DaemonSessionService {
                     touch_layout(&recency, key.clone());
                     return Ok::<_, std::convert::Infallible>(false);
                 }
-                store_bucket(file, position, layout, &store, &recency, &metadata, &terminals);
+                store_bucket(
+                    file, position, layout, &store, &recency, &metadata, &terminals,
+                );
                 touch_layout(&recency, key.clone());
                 Ok(true)
             });
@@ -2105,11 +2107,9 @@ impl DaemonSessionService {
                 let records = store.records();
                 recovery::name_current_ids(&mut tabs, &records.records);
                 match super::paired_close::load(&intents_path) {
-                    Ok(intents) => super::paired_close::restore_hidden(
-                        &mut tabs,
-                        &current.tabs,
-                        &intents,
-                    ),
+                    Ok(intents) => {
+                        super::paired_close::restore_hidden(&mut tabs, &current.tabs, &intents)
+                    }
                     Err(error) => tracing::warn!(%error, "Could not read the pending closes"),
                 }
                 let removed = removed.lock();
@@ -2127,7 +2127,15 @@ impl DaemonSessionService {
                     revision: current.revision.saturating_add(1),
                     tabs,
                 };
-                store_bucket(file, position, next.clone(), &store, &recency, &metadata, &terminals);
+                store_bucket(
+                    file,
+                    position,
+                    next.clone(),
+                    &store,
+                    &recency,
+                    &metadata,
+                    &terminals,
+                );
                 touch_layout(&recency, key.clone());
                 Ok(next)
             });
@@ -4283,11 +4291,7 @@ impl DaemonSessionService {
     /// Records the close of a pane that has no process, then ends one that a restore started
     /// meanwhile. No gap: a restore registers its PTY before it reads whether the pane was
     /// closed, so it either sees the record written here or is found here.
-    pub async fn close_absent_pane(
-        &self,
-        id: &str,
-        remove_panes: bool,
-    ) -> Result<(), String> {
+    pub async fn close_absent_pane(&self, id: &str, remove_panes: bool) -> Result<(), String> {
         self.pane_records
             .close_absent(id)
             .await
@@ -4377,10 +4381,7 @@ impl DaemonSessionService {
                 check: close.check.clone(),
                 ..close
             };
-            let Some(survivors) = self
-                .try_close_machine_pane(attempt, survivors)
-                .await?
-            else {
+            let Some(survivors) = self.try_close_machine_pane(attempt, survivors).await? else {
                 return Ok(());
             };
             super::pane_continuity::end_processes(survivors).await?;
@@ -4500,7 +4501,11 @@ impl DaemonSessionService {
             spawn = self.spawn_lock.lock().await;
             controllers = self.machine_controllers.lock().await;
             check()?;
-            record = self.workspace_service.journal.session(id)?.unwrap_or(record);
+            record = self
+                .workspace_service
+                .journal
+                .session(id)?
+                .unwrap_or(record);
             process = self.machine_process(id);
         }
         // Held until the close of this daemon's own PTY is recorded.
@@ -5723,12 +5728,14 @@ impl DaemonSessionService {
             generation: 0,
             failure: None,
             ended_on_target: None,
-            replacement: Some(ferryx_daemon_client::terminal::paired_runtime::PairedReplacement {
-                session_id: current.to_owned(),
-                daemon_epoch: descriptor.target.daemon_epoch.0.to_string(),
-                incarnation: crate::remote::machine_protocol::proxy_incarnation(current),
-                continuity,
-            }),
+            replacement: Some(
+                ferryx_daemon_client::terminal::paired_runtime::PairedReplacement {
+                    session_id: current.to_owned(),
+                    daemon_epoch: descriptor.target.daemon_epoch.0.to_string(),
+                    incarnation: crate::remote::machine_protocol::proxy_incarnation(current),
+                    continuity,
+                },
+            ),
         })
     }
 
@@ -5770,9 +5777,7 @@ impl DaemonSessionService {
         {
             LostSession::Replaced(session) => {
                 match self.rebind_paired_ssh_pane(session_id, &session).await {
-                    Ok(current) => {
-                        self.replaced_ssh_status(&current, session.continuity.clone())
-                    }
+                    Ok(current) => self.replaced_ssh_status(&current, session.continuity.clone()),
                     Err(error) => {
                         tracing::warn!(%session_id, error = %error.message, "Could not move an SSH pane to the session its target restored");
                         Some(waiting)
@@ -7553,9 +7558,9 @@ impl DaemonSessionService {
     ) -> Result<(), crate::terminal::PtyError> {
         let this = self.owned();
         let session_id = session_id.to_string();
-        ferryx_foundation::task::spawn(async move {
-            this.close_pane(&session_id, false, true).await
-        })
+        ferryx_foundation::task::spawn(
+            async move { this.close_pane(&session_id, false, true).await },
+        )
         .await
         .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
     }
@@ -7569,11 +7574,11 @@ impl DaemonSessionService {
     ) -> Result<(), crate::terminal::PtyError> {
         let this = self.owned();
         let session_id = session_id.to_string();
-        ferryx_foundation::task::spawn(
-            async move { this.close_pane(&session_id, remove_panes, false).await },
-        )
-            .await
-            .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
+        ferryx_foundation::task::spawn(async move {
+            this.close_pane(&session_id, remove_panes, false).await
+        })
+        .await
+        .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
     }
 
     async fn close_pane(
@@ -7599,12 +7604,9 @@ impl DaemonSessionService {
             .await
             .map_err(crate::terminal::PtyError::Other)?;
         if remove_panes && crate::terminal::paired_runtime::Runtime::owns(session_id) {
-            return self
-                .close_with_intent(session_id)
-                .await
-                .map_err(|code| {
-                    crate::terminal::PtyError::Other(format!("REMOTE_CLOSE_FAILED: {code}"))
-                });
+            return self.close_with_intent(session_id).await.map_err(|code| {
+                crate::terminal::PtyError::Other(format!("REMOTE_CLOSE_FAILED: {code}"))
+            });
         }
         let ticket = self
             .pane_records
@@ -8028,9 +8030,7 @@ impl DaemonSessionService {
 
     /// Every close a paired desktop sends here waits for the test's answer.
     #[cfg(feature = "test-support")]
-    pub fn hold_machine_closes_for_test(
-        &self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<HeldClose> {
+    pub fn hold_machine_closes_for_test(&self) -> tokio::sync::mpsc::UnboundedReceiver<HeldClose> {
         let (hook, held) = tokio::sync::mpsc::unbounded_channel();
         *self.machine_close_hook.lock() = Some(hook);
         held

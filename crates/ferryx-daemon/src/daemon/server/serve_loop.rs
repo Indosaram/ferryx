@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::daemon::pane_continuity::generation::{
-    read_generation, DaemonStart, Generation, GenerationStart, PreviousOwner, read_previous_owner,
+    read_generation, read_previous_owner, DaemonStart, Generation, GenerationStart, PreviousOwner,
 };
 
 /// QA gate (local-split-qa): while the file named by FERRYX_QA_OWNER_PUBLISH_HOLD exists, every
@@ -165,10 +165,11 @@ impl DaemonServer {
         })
         .await;
         match read {
-            Ok(pending) => self
-                .session_service
-                .open_pane_generation_or_defer(Arc::new(pending))
-                .await,
+            Ok(pending) => {
+                self.session_service
+                    .open_pane_generation_or_defer(Arc::new(pending))
+                    .await
+            }
             Err(error) => {
                 tracing::warn!(%error, "Reading the pane records failed");
                 None
@@ -1207,11 +1208,10 @@ impl DaemonServer {
         // not wait for it.
         // Read first: the publication replaces what the previous daemon left.
         let owner_path = admission_paths.owner.clone();
-        let previous_owner = ferryx_foundation::task::spawn_blocking(move || {
-            read_previous_owner(&owner_path)
-        })
-        .await
-        .unwrap_or_default();
+        let previous_owner =
+            ferryx_foundation::task::spawn_blocking(move || read_previous_owner(&owner_path))
+                .await
+                .unwrap_or_default();
         Arc::clone(&self).spawn_owner_publication(admission_paths, previous_owner);
 
         // Durable admission opens before a single listener exists: the data listener, the

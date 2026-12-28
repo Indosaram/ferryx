@@ -49,25 +49,23 @@ async fn publish_layout(server: &DaemonServer, base: u64, tabs: Vec<SharedTab>) 
         .expect("layout saved");
 }
 
-fn observe(
-    server: &DaemonServer,
-    session: &str,
-    state: AgentControlState,
-    prompt: Option<&str>,
-) {
-    server.remote_state().agent_events.publish(ObservationDraft {
-        session_id: session.into(),
-        state,
-        state_source: AgentStateSource::Provider,
-        tier: AgentTier::Native,
-        prompt_id: prompt.map(str::to_owned),
-        kind: None,
-        screen_revision: None,
-        workspace_id: Some("ws".into()),
-        outcome: None,
-        interrupted: false,
-        lease_expires_at_ms: None,
-    });
+fn observe(server: &DaemonServer, session: &str, state: AgentControlState, prompt: Option<&str>) {
+    server
+        .remote_state()
+        .agent_events
+        .publish(ObservationDraft {
+            session_id: session.into(),
+            state,
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            prompt_id: prompt.map(str::to_owned),
+            kind: None,
+            screen_revision: None,
+            workspace_id: Some("ws".into()),
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
 }
 
 fn finish_a_turn(server: &DaemonServer, session: &str) {
@@ -177,7 +175,10 @@ async fn workspace_view_stale_episode_does_not_clear_a_newer_mark() {
     publish_layout(&server, 0, vec![tab("leaf-1", "s1")]).await;
     observe(&server, "s1", AgentControlState::Blocked, Some("p1"));
     let first = view_where(&server, |view| has_episode(view, "leaf-1", "prompt:p1")).await;
-    assert_eq!(mark(&first, "leaf-1").unwrap().state, PaneMarkState::NeedsInput);
+    assert_eq!(
+        mark(&first, "leaf-1").unwrap().state,
+        PaneMarkState::NeedsInput
+    );
     observe(&server, "s1", AgentControlState::Working, None);
     observe(&server, "s1", AgentControlState::Blocked, Some("p2"));
     let second = view_where(&server, |view| has_episode(view, "leaf-1", "prompt:p2")).await;

@@ -1035,8 +1035,14 @@ async fn pane_on_host(
 ) -> anyhow::Result<(DaemonServer, String, String)> {
     let host = fixture.pair().await?;
     let desktop = desktop_daemon(fixture, root);
-    let (local, remote) =
-        pane_on(&desktop, &fixture.paired_service, &fixture.host_state, host, root).await?;
+    let (local, remote) = pane_on(
+        &desktop,
+        &fixture.paired_service,
+        &fixture.host_state,
+        host,
+        root,
+    )
+    .await?;
     Ok((desktop, local, remote))
 }
 
@@ -1181,7 +1187,10 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
         let sessions = desktop.session_service();
         // The daemon's own retry loop: one request may be spent on a connection that died
         // while the host was away.
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
         let (_contacts, heard) = tokio::sync::watch::channel(0_u64);
         sessions.spawn_close_intent_sender_for_test(heard);
         set_host_online(&fixture, true).await?;
@@ -1192,7 +1201,11 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
         })
         .await?;
         anyhow::ensure!(seen == [pending[0].request_id.clone()], "{seen:?}");
-        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        anyhow::ensure!(!fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1267,7 +1280,11 @@ async fn a_close_whose_answer_was_lost_is_resent_with_its_id_after_a_restart_and
             .filter(|record| record.completed_at.is_some())
             .ok_or_else(|| anyhow::anyhow!("the close is not journaled as run"))?;
         anyhow::ensure!(
-            !fixture.host.terminal_service().list_sessions().contains(&remote),
+            !fixture
+                .host
+                .terminal_service()
+                .list_sessions()
+                .contains(&remote),
             "the owner's session outlived its journaled close"
         );
         drop(sessions);
@@ -1346,7 +1363,11 @@ async fn a_refused_close_drops_its_intent_and_keeps_the_owner_session() {
         let woken = tokio::time::timeout(Duration::from_secs(30), parked).await??;
         anyhow::ensure!(woken.revision > stored.revision);
         anyhow::ensure!(woken.tabs.len() == 1, "the pane is served again");
-        anyhow::ensure!(fixture.host.terminal_service().list_sessions().contains(&remote));
+        anyhow::ensure!(fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1415,7 +1436,11 @@ async fn a_host_that_reconnects_without_an_inventory_event_gets_the_close() {
                 fixture.host_state.relay_client.read().is_some()
             )
         })?;
-        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        anyhow::ensure!(!fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1494,7 +1519,11 @@ async fn removing_the_host_drops_its_pending_close() {
         sessions.flush_close_intents().await;
 
         anyhow::ensure!(sessions.close_intents().await.is_empty());
-        anyhow::ensure!(desktop.terminal_service().paired().descriptor(&local).is_none());
+        anyhow::ensure!(desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&local)
+            .is_none());
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1534,7 +1563,10 @@ async fn a_close_racing_a_flush_reaches_the_owner_once() {
     let outcome = async {
         let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service().clone();
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
         let close = |sessions: Arc<crate::daemon::session_service::DaemonSessionService>| {
             let local = local.clone();
             tokio::spawn(async move {
@@ -1588,7 +1620,10 @@ async fn a_retry_after_an_unreachable_answer_reuses_the_request_id() {
     let outcome = async {
         let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service();
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
 
         let (first, closed) = answer_until(
             &mut held,
@@ -1600,14 +1635,16 @@ async fn a_retry_after_an_unreachable_answer_reuses_the_request_id() {
         anyhow::ensure!(!first.is_empty());
         anyhow::ensure!(sessions.close_intents().await.len() == 1);
 
-        let (second, ()) =
-            answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+        let (second, ()) = answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
         anyhow::ensure!(second.len() == 1, "{second:?}");
         anyhow::ensure!(first.iter().all(|request| request == &second[0]));
         anyhow::ensure!(sessions.close_intents().await.is_empty());
 
         let (third, ()) = answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
-        anyhow::ensure!(third.is_empty(), "an answered close was sent again: {third:?}");
+        anyhow::ensure!(
+            third.is_empty(),
+            "an answered close was sent again: {third:?}"
+        );
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1653,10 +1690,16 @@ async fn a_host_that_does_not_answer_does_not_delay_a_close_on_another() {
             .await?
             .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
 
-        tokio::time::timeout(Duration::from_secs(30), sessions.close_with(&other_pane, true))
-            .await?
-            .map_err(|error| anyhow::anyhow!("close: {error}"))?;
-        anyhow::ensure!(sessions.close_intents().await.len() == 1, "only the slow one waits");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            sessions.close_with(&other_pane, true),
+        )
+        .await?
+        .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+        anyhow::ensure!(
+            sessions.close_intents().await.len() == 1,
+            "only the slow one waits"
+        );
 
         let _ = reply.send(Ok(()));
         let (_, stuck) = answer_until(&mut held, Ok(()), stuck).await?;
@@ -1692,7 +1735,12 @@ async fn a_corrupt_intent_file_is_set_aside_and_an_unreadable_one_refuses_the_cl
         anyhow::ensure!(sessions.close_intents().await.len() == 1);
         let kept = std::fs::read_dir(path.parent().expect("parent"))?
             .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().contains(".json.corrupt-"));
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".json.corrupt-")
+            });
         anyhow::ensure!(kept);
 
         std::fs::remove_file(&path)?;
@@ -1713,7 +1761,10 @@ async fn a_close_the_owner_lost_the_outcome_of_is_sent_again_under_a_new_id() {
     let outcome = async {
         let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service();
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
         let device = fixture.host_state.auth_manager.list_devices()[0].id.clone();
         let closing = tokio::spawn({
             let (sessions, local) = (sessions.clone(), local.clone());
@@ -1743,7 +1794,11 @@ async fn a_close_the_owner_lost_the_outcome_of_is_sent_again_under_a_new_id() {
         .await?;
         later.dedup();
         anyhow::ensure!(later.len() == 1 && later[0] != lost, "{later:?}");
-        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        anyhow::ensure!(!fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -1837,7 +1892,11 @@ async fn close_of_a_pane_restored_under_another_id(with_target: bool) {
 
         anyhow::ensure!(sent.len() == 1, "the close was not sent once: {sent:?}");
         anyhow::ensure!(
-            !fixture.host.terminal_service().list_sessions().contains(&remote),
+            !fixture
+                .host
+                .terminal_service()
+                .list_sessions()
+                .contains(&remote),
             "the pane the user closed is still running"
         );
         Ok::<_, anyhow::Error>(())
@@ -1882,7 +1941,9 @@ async fn send_close(server: &Arc<DaemonServer>, session_id: &str) -> anyhow::Res
     let (client, server_side) = tokio::io::duplex(64 * 1024);
     let serving = tokio::spawn(Arc::clone(server).handle_client(server_side));
     let (read_half, mut write_half) = tokio::io::split(client);
-    write_half.write_all(format!("{frame}\n").as_bytes()).await?;
+    write_half
+        .write_all(format!("{frame}\n").as_bytes())
+        .await?;
     let mut line = String::new();
     let mut reader = tokio::io::BufReader::new(read_half);
     tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line)).await??;
@@ -1926,7 +1987,11 @@ async fn closing_a_pane_pointed_at_a_live_session_leaves_that_session_running() 
         send_close(&fixture.host, &waiting).await?;
 
         anyhow::ensure!(
-            fixture.host.terminal_service().list_sessions().contains(&remote),
+            fixture
+                .host
+                .terminal_service()
+                .list_sessions()
+                .contains(&remote),
             "the session the user did not close was ended"
         );
         let closed = owner.pane_records.get(&waiting).map(|record| record.state);
@@ -1990,7 +2055,11 @@ async fn a_restore_that_finishes_during_a_close_leaves_no_process() {
             "the late restore did not start a process"
         );
         anyhow::ensure!(
-            !fixture.host.terminal_service().list_sessions().contains(&waiting),
+            !fixture
+                .host
+                .terminal_service()
+                .list_sessions()
+                .contains(&waiting),
             "the restored process runs on after the close"
         );
 
@@ -2019,7 +2088,10 @@ async fn a_close_answered_but_not_cleaned_up_is_finished_by_the_next_daemon() {
             .put_layout_for("ws", None, 0, vec![leaf_tab("t", &local)])
             .await
             .map_err(|_| anyhow::anyhow!("seed"))?;
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
         let closing = tokio::spawn({
             let (sessions, local) = (sessions.clone(), local.clone());
             async move {
@@ -2070,7 +2142,10 @@ async fn a_close_its_owner_has_not_answered_holds_no_spawn_lock() {
     let outcome = async {
         let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service().clone();
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
         let mut closing = tokio::spawn({
             let (sessions, local) = (sessions.clone(), local.clone());
             async move {
@@ -2122,7 +2197,10 @@ async fn a_retryable_refusal_keeps_the_close_pending() {
     let outcome = async {
         let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service();
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
         let (_, closed) = answer_until(
             &mut held,
             Err("HANDOVER_BUSY: handover is committing".into()),
@@ -2131,7 +2209,11 @@ async fn a_retryable_refusal_keeps_the_close_pending() {
         .await?;
         closed.map_err(|error| anyhow::anyhow!("close: {error}"))?;
         anyhow::ensure!(sessions.close_intents().await.len() == 1);
-        anyhow::ensure!(fixture.host.terminal_service().list_sessions().contains(&remote));
+        anyhow::ensure!(fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -2173,9 +2255,7 @@ async fn a_dropped_tab_keeps_its_hidden_leaf_as_its_own_tab() {
 
         let on_disk = sessions.layout_for("ws", None);
         anyhow::ensure!(on_disk.tabs.len() == 1);
-        anyhow::ensure!(
-            on_disk.tabs[0].pane_tree == leaf_tab("split", &local).pane_tree
-        );
+        anyhow::ensure!(on_disk.tabs[0].pane_tree == leaf_tab("split", &local).pane_tree);
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -2239,7 +2319,10 @@ async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
             )
             .await
             .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
 
         let (_, closed) = answer_until(
             &mut held,
@@ -2250,11 +2333,9 @@ async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
         anyhow::ensure!(closed.is_err(), "{closed:?}");
         // With the pane lock held across the read, the rebind waits for it while holding the
         // spawn lock, and neither of these returns.
-        let shown = tokio::time::timeout(
-            Duration::from_secs(30),
-            sessions.read_layout(&ssh_id, None),
-        )
-        .await?;
+        let shown =
+            tokio::time::timeout(Duration::from_secs(30), sessions.read_layout(&ssh_id, None))
+                .await?;
         anyhow::ensure!(leaf_session(&shown) != old, "the pane was not rebound");
         let local = std::fs::canonicalize(root.path())?.join("local-project");
         std::fs::create_dir_all(&local)?;
@@ -2342,7 +2423,11 @@ async fn a_close_is_delivered_while_the_offline_pause_is_still_running() {
             "pending after {:?}: {left:?}",
             sessions.unanswered_close_for_test(&descriptor.host_id)
         );
-        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        anyhow::ensure!(!fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&remote));
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -2358,7 +2443,10 @@ async fn a_send_that_never_answers_does_not_block_the_next_one() {
     let outcome = async {
         let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service().clone();
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let mut held = fixture
+            .host
+            .session_service()
+            .hold_machine_closes_for_test();
         let closing = tokio::spawn({
             let sessions = sessions.clone();
             async move {
@@ -2378,8 +2466,7 @@ async fn a_send_that_never_answers_does_not_block_the_next_one() {
         tokio::time::timeout(Duration::from_secs(30), closing)
             .await??
             .map_err(anyhow::Error::msg)?;
-        let (second, ()) =
-            answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+        let (second, ()) = answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
 
         anyhow::ensure!(second == [first], "{second:?}");
         anyhow::ensure!(sessions.close_intents().await.is_empty());
@@ -2662,7 +2749,11 @@ async fn daemon_route_bare_close_ends_only_what_the_target_allows() {
                 .is_err_and(|error| error.to_string().contains("SESSION_STILL_RUNNING")),
             "{refused:?}"
         );
-        assert!(fixture.host.terminal_service().list_sessions().contains(&restored));
+        assert!(fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&restored));
         assert!(pane
             .desktop
             .terminal_service()
@@ -2685,7 +2776,11 @@ async fn daemon_route_bare_close_ends_only_what_the_target_allows() {
             .close_for_test(&current)
             .await
             .map_err(|error| anyhow::anyhow!("close: {error}"))?;
-        assert!(!fixture.host.terminal_service().list_sessions().contains(&restored));
+        assert!(!fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&restored));
         assert_eq!(
             leaf_session(&target.layout_for(&pane.workspace_id, None)),
             restored
@@ -2778,7 +2873,11 @@ async fn removing_an_ssh_project_detaches_a_pane_the_target_opened() {
             .await
             .map_err(anyhow::Error::msg)?;
 
-        assert!(fixture.host.terminal_service().list_sessions().contains(&running));
+        assert!(fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&running));
         assert!(pane
             .desktop
             .terminal_service()
@@ -4056,7 +4155,10 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
             .write_layout(&ssh_id, None, waiting.revision, waiting.tabs.clone())
             .await
             .map_err(|error| anyhow::anyhow!("forwarded put: {error:?}"))?;
-        assert_eq!(leaf_session(&target.layout_for(&remote_id, None)), "not-started");
+        assert_eq!(
+            leaf_session(&target.layout_for(&remote_id, None)),
+            "not-started"
+        );
         let held = target.layout_for(&remote_id, None);
         target
             .put_layout_for(&remote_id, None, held.revision, one_leaf(restored))
@@ -4218,7 +4320,10 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
             Arc::clone(target).run_pane_restores().await;
         });
         assert_eq!(started.revision, restoring.revision);
-        assert_eq!(target.layout_for(&remote_id, None).revision, target_revision);
+        assert_eq!(
+            target.layout_for(&remote_id, None).revision,
+            target_revision
+        );
         assert!(!leaf_session(&started).starts_with("ssh-pending:"));
         assert!(sessions.processless_details_for_test(&pending).is_none());
         // A client that was away while another one saw the rename still holds the pending leaf.

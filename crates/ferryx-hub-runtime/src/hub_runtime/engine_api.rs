@@ -601,9 +601,7 @@ pub async fn lane_model_without_opening(
     let Some((hub, _)) = supervisor_view() else {
         return Ok(None);
     };
-    lane_lifecycle_on(&hub, "read", Value::Null)
-        .await
-        .map(Some)
+    lane_lifecycle_on(&hub, "read", Value::Null).await.map(Some)
 }
 
 async fn lane_lifecycle_on(

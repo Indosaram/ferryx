@@ -1196,7 +1196,10 @@ fn linger_off_is_enabled_without_a_prompt_or_sudo() {
 #[test]
 fn denied_linger_reports_the_command() {
     let loginctl = FakeLoginctl::new(Ok("no"), Err(DENIED));
-    assert_eq!(enable_linger_with(&loginctl, "dev"), Err(DENIED.to_string()));
+    assert_eq!(
+        enable_linger_with(&loginctl, "dev"),
+        Err(DENIED.to_string())
+    );
     let report = boot(&loginctl, &["ferryx-daemon.service"]);
     assert_eq!(report.state, BootStartState::Never);
     assert_eq!(report.fix, Some(linger_command("dev")));
@@ -1205,7 +1208,10 @@ fn denied_linger_reports_the_command() {
 #[test]
 fn missing_loginctl_reports_the_command() {
     let loginctl = FakeLoginctl::new(Err(MISSING), Err(MISSING));
-    assert_eq!(enable_linger_with(&loginctl, "dev"), Err(MISSING.to_string()));
+    assert_eq!(
+        enable_linger_with(&loginctl, "dev"),
+        Err(MISSING.to_string())
+    );
     let report = boot(&loginctl, &["ferryx-daemon.service"]);
     assert_eq!(report.state, BootStartState::Never);
     assert_eq!(report.fix, Some(linger_command("dev")));

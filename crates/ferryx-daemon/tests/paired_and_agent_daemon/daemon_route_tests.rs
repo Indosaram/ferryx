@@ -137,8 +137,8 @@ async fn live_route_installs_ferryx_and_opens_a_session() {
         &reopened.target,
         false,
     )
-        .await
-        .expect("the reopened session closes on the target");
+    .await
+    .expect("the reopened session closes on the target");
     assert_eq!(install_progress(&host.id), None);
 }
 

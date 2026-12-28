@@ -332,7 +332,7 @@ impl DaemonSessionService {
             result
         })
         .await
-            .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".to_string())?
+        .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".to_string())?
     }
 
     async fn workspace_is_gone(&self, record: PaneRecord) -> Result<bool, String> {
@@ -444,7 +444,10 @@ impl DaemonSessionService {
         if record.kind == PaneKind::Agent {
             let session_id = record.session_id.clone();
             let resumed = Box::pin(self.resume_pane(record, None)).await;
-            if resumed.as_ref().is_err_and(|code| code == PROCESSES_UNLISTED) {
+            if resumed
+                .as_ref()
+                .is_err_and(|code| code == PROCESSES_UNLISTED)
+            {
                 // Left to another Retry, as before this one.
                 self.fail_restore(session_id).await;
                 return Err(UNAVAILABLE.into());

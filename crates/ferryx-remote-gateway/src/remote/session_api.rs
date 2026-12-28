@@ -622,9 +622,7 @@ async fn read(
                     Err(code) if code == "SESSION_NOT_FOUND" => {
                         match (sessions.ended_pane(&path), sessions.replaced_session(&path)) {
                             (Some(end), _) => ended_failure(end, &request_id),
-                            (None, Some(replacement)) => {
-                                replaced_failure(replacement, &request_id)
-                            }
+                            (None, Some(replacement)) => replaced_failure(replacement, &request_id),
                             (None, None) => return Err(code),
                         }
                     }

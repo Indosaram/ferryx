@@ -894,7 +894,14 @@ impl ProcessSnapshot {
         let rows: Vec<Listed> = self
             .processes
             .iter()
-            .map(|process| (process.pid, process.parent, process.created, process.name.as_str()))
+            .map(|process| {
+                (
+                    process.pid,
+                    process.parent,
+                    process.created,
+                    process.name.as_str(),
+                )
+            })
             .collect();
         let command = |pid: u32| {
             let process = self.processes.iter().find(|process| process.pid == pid)?;
@@ -2200,7 +2207,11 @@ mod conversation_tests {
         let editor = r"notepad.exe C:\Users\a\.claude\projects\p\c0ffee-1.jsonl";
         assert!(names_conversation(editor, "claude", "c0ffee-1"));
         assert!(!is_agent_process("notepad.exe", Some(editor), "claude"));
-        assert!(is_agent_process("claude.exe", Some("claude --resume c0ffee-1"), "claude"));
+        assert!(is_agent_process(
+            "claude.exe",
+            Some("claude --resume c0ffee-1"),
+            "claude"
+        ));
     }
 
     #[test]
@@ -2211,21 +2222,33 @@ mod conversation_tests {
         let none = |_: u32| Some(String::from("helper"));
         let runs = |_: u32| false;
         let unreadable = (14, 10, Some(103), "node.exe");
-        assert_eq!(living_in(&[shell, unreadable], 10, "claude", |_| None, runs), Some(14));
+        assert_eq!(
+            living_in(&[shell, unreadable], 10, "claude", |_| None, runs),
+            Some(14)
+        );
         // It ended after the listing was taken; an agent it started still counts.
         let ended = |pid: u32| pid == 14;
-        assert_eq!(living_in(&[shell, unreadable], 10, "claude", |_| None, ended), None);
+        assert_eq!(
+            living_in(&[shell, unreadable], 10, "claude", |_| None, ended),
+            None
+        );
         let orphan = (15, 14, Some(104), "claude.exe");
         let rows = [shell, unreadable, orphan];
         assert_eq!(living_in(&rows, 10, "claude", |_| None, ended), Some(15));
         assert_eq!(living_in(&rows, 14, "claude", |_| None, ended), Some(15));
-        assert_eq!(living_in(&[shell, agent, helper], 10, "claude", none, runs), Some(11));
+        assert_eq!(
+            living_in(&[shell, agent, helper], 10, "claude", none, runs),
+            Some(11)
+        );
         assert_eq!(living_in(&[shell, helper], 10, "claude", none, runs), None);
         assert_eq!(living_in(&[agent], 11, "claude", none, runs), Some(11));
         assert_eq!(living_in(&[shell], 11, "claude", none, runs), None);
         // Older than the shell: the parent pid was reused.
         let stranger = (13, 10, Some(99), "claude.exe");
-        assert_eq!(living_in(&[shell, stranger], 10, "claude", none, runs), None);
+        assert_eq!(
+            living_in(&[shell, stranger], 10, "claude", none, runs),
+            None
+        );
     }
 
     #[test]
@@ -2234,7 +2257,11 @@ mod conversation_tests {
         assert!(names_conversation(shell, "claude", "c0ffee-1"));
         assert!(!names_conversation(shell, "claude", "c0ffee-2"));
         assert!(!names_conversation(shell, "codex", "c0ffee-1"));
-        assert!(!names_conversation("notepad c0ffee-1.txt", "claude", "c0ffee-1"));
+        assert!(!names_conversation(
+            "notepad c0ffee-1.txt",
+            "claude",
+            "c0ffee-1"
+        ));
         assert!(!names_conversation(shell, "claude", ""));
     }
 }

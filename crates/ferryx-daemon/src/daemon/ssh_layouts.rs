@@ -98,7 +98,8 @@ impl SshDocuments {
     }
 
     pub(super) fn forget_workspace(&mut self, workspace_id: &str) {
-        self.pending.retain(|_, pane| pane.workspace_id != workspace_id);
+        self.pending
+            .retain(|_, pane| pane.workspace_id != workspace_id);
         self.checks.retain(|key, _| key.0 != workspace_id);
     }
 }
@@ -234,13 +235,17 @@ impl DaemonSessionService {
         if layout.revision != 0 {
             return false;
         }
-        let Ok(OperationResult::Projects(listed)) = target.execute(Operation::Projects).await else {
+        let Ok(OperationResult::Projects(listed)) = target.execute(Operation::Projects).await
+        else {
             return false;
         };
         // The listing names unavailable projects by the id this desktop would show.
         let shown = crate::paired_host::projects::id(&target.view.host_id, remote);
         if listed.completeness != m::Completeness::Complete
-            || listed.projects.iter().any(|row| row.remote_workspace_id == remote)
+            || listed
+                .projects
+                .iter()
+                .any(|row| row.remote_workspace_id == remote)
             || listed.unavailable_workspace_ids.contains(&shown)
         {
             return false;
@@ -536,9 +541,12 @@ impl DaemonSessionService {
     fn holds_unsettled(&self, layout: &m::SharedLayout) -> bool {
         let shown = backend_ids(&mut layout.tabs.clone());
         let documents = self.ssh_documents.lock();
-        shown
-            .iter()
-            .any(|id| documents.pending.get(id).is_some_and(PendingPane::unsettled))
+        shown.iter().any(|id| {
+            documents
+                .pending
+                .get(id)
+                .is_some_and(PendingPane::unsettled)
+        })
     }
 
     fn recheck_interval(&self) -> Duration {

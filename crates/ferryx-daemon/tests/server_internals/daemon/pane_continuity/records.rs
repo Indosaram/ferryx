@@ -1,13 +1,12 @@
 //! The life of pane records. Every wait is on the recorder's change signal, never on timing.
-use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::daemon::pane_continuity::records::{
-    awaits_exit, client_view, endable, mark_awaiting_exit, BareShells, QUIT_CONFIRM,
-    AgentSighting, PaneObservation, SpawnedPane, ENDED_RECORD_RETENTION_MS, MAX_ENDED_RECORDS,
+    awaits_exit, client_view, endable, mark_awaiting_exit, AgentSighting, BareShells,
+    PaneObservation, SpawnedPane, ENDED_RECORD_RETENTION_MS, MAX_ENDED_RECORDS, QUIT_CONFIRM,
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
-    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecord, PaneState,
-    PANE_RECORDS_FILE_NAME,
+    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecord, PaneState, PANE_RECORDS_FILE_NAME,
 };
+use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::DaemonSessionService;
 use std::{sync::Arc, time::Duration};
@@ -157,7 +156,10 @@ async fn an_exit_that_beats_the_running_write_is_not_lost() {
         .await;
     daemon.service.pane_records.flush_blocking().unwrap();
     let record = daemon.on_disk("p").unwrap();
-    assert_eq!((record.state, record.exit_code), (PaneState::Exited, Some(3)));
+    assert_eq!(
+        (record.state, record.exit_code),
+        (PaneState::Exited, Some(3))
+    );
 }
 
 #[tokio::test]
@@ -185,7 +187,10 @@ async fn an_exit_during_a_close_that_fails_is_recorded() {
     assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Closing);
     recorder.settle(ticket, true).await;
     let record = daemon.on_disk("p").unwrap();
-    assert_eq!((record.state, record.exit_code), (PaneState::Exited, Some(3)));
+    assert_eq!(
+        (record.state, record.exit_code),
+        (PaneState::Exited, Some(3))
+    );
 }
 
 #[tokio::test]
@@ -256,8 +261,16 @@ async fn close_on_failed_interrupted_and_restoring_panes_records_closed() {
     let daemon = Daemon::new();
     let cases = [
         ("failed", PaneState::NotRunning, PaneContinuityState::Failed),
-        ("interrupted", PaneState::NotRunning, PaneContinuityState::Interrupted),
-        ("restoring", PaneState::Restoring, PaneContinuityState::Restoring),
+        (
+            "interrupted",
+            PaneState::NotRunning,
+            PaneContinuityState::Interrupted,
+        ),
+        (
+            "restoring",
+            PaneState::Restoring,
+            PaneContinuityState::Restoring,
+        ),
     ];
     for (id, state, continuity) in cases {
         let mut record = pane(id);
@@ -304,7 +317,10 @@ async fn closing_an_exited_pane_keeps_its_exit_time() {
     daemon.service.handle_close("p").await.unwrap();
     let record = daemon.on_disk("p").unwrap();
     assert_eq!(record.state, PaneState::Closed);
-    assert_eq!((record.updated_at_ms, record.exit_code), (exited_at, Some(0)));
+    assert_eq!(
+        (record.updated_at_ms, record.exit_code),
+        (exited_at, Some(0))
+    );
 }
 
 #[tokio::test]
@@ -377,14 +393,16 @@ async fn failed_writes_report_the_error_and_queue_no_waiter() {
     daemon.seed(pane("p")).await;
     daemon.block_writes();
     for cwd in ["/one", "/two", "/three"] {
-        let written = daemon.service.pane_records.observe(vec![seen("p", cwd)]).await;
+        let written = daemon
+            .service
+            .pane_records
+            .observe(vec![seen("p", cwd)])
+            .await;
         assert!(written.is_err());
     }
     assert_eq!(daemon.service.pane_records.retry_waiters(), 0);
     daemon.unblock_writes();
-    daemon
-        .committed("p", |record| record.cwd == "/three")
-        .await;
+    daemon.committed("p", |record| record.cwd == "/three").await;
 }
 
 #[tokio::test]
@@ -458,15 +476,15 @@ mod spawned {
     use ferryx_daemon::daemon::agent_state::AgentState;
     use ferryx_daemon::daemon::pane_continuity::records::RestoreSpawn;
     use ferryx_daemon::daemon::pane_continuity::store::PaneKind;
+    use ferryx_daemon::daemon::protocol::DaemonResponse;
     use ferryx_daemon::daemon::protocol::{
         AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
     };
-    use ferryx_daemon::daemon::protocol::DaemonResponse;
     use ferryx_daemon::daemon::session_service::{
         SpawnOptions, SpawnRequestFingerprint, StoredSessionMeta,
     };
-    use ferryx_foundation::scoped_contracts::Epoch;
     use ferryx_daemon_client::remote::machine_protocol::SharedTab;
+    use ferryx_foundation::scoped_contracts::Epoch;
 
     fn options() -> SpawnOptions {
         SpawnOptions {
@@ -675,7 +693,12 @@ mod spawned {
         })
         .await
         .expect("the trap is installed");
-        let pid = service.terminal_service.get_session(&id).unwrap().pid().unwrap() as i32;
+        let pid = service
+            .terminal_service
+            .get_session(&id)
+            .unwrap()
+            .pid()
+            .unwrap() as i32;
         let leftover = KillOnDrop(pid);
         // Calls: entry, journal intent, before the close, the PTY manager's entry, then the one
         // right before the kill, reached only because the child ignores the gentle signals.
@@ -762,8 +785,7 @@ mod spawned {
         for id in [&saved, &unsaved] {
             let response = daemon._server.describe_session_identity(id).await;
             let ferryx_daemon::daemon::protocol::DaemonResponse::DescribeSessionOk {
-                session,
-                ..
+                session, ..
             } = response
             else {
                 panic!("{id} is described");
@@ -807,7 +829,13 @@ mod spawned {
         };
         let first = start();
         tokio::time::timeout(BOUND, async {
-            while daemon.service.session_metadata.read().sessions_for_request(&request).is_empty() {
+            while daemon
+                .service
+                .session_metadata
+                .read()
+                .sessions_for_request(&request)
+                .is_empty()
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -868,8 +896,8 @@ mod spawned {
             .await
             .unwrap();
         let mut changed = service.pane_records.subscribe();
-        abandon(service.close_machine(
-            ferryx_daemon::daemon::session_service::MachineClose {
+        abandon(
+            service.close_machine(ferryx_daemon::daemon::session_service::MachineClose {
                 device: "device",
                 request: "abandoned",
                 digest: "abandoned",
@@ -877,8 +905,8 @@ mod spawned {
                 expected_epoch: issued.daemon_epoch,
                 remove_panes: false,
                 check: Arc::new(|| Ok(())),
-            },
-        ))
+            }),
+        )
         .await;
         tokio::time::timeout(BOUND, async {
             while service.pane_records.get(&id).unwrap().state != PaneState::Closed {
@@ -1038,7 +1066,12 @@ mod spawned {
             .await
             .unwrap();
         service
-            .put_layout_for("ws", Some("wt:feature"), 0, vec![tab("parked", false, leaf(&shared))])
+            .put_layout_for(
+                "ws",
+                Some("wt:feature"),
+                0,
+                vec![tab("parked", false, leaf(&shared))],
+            )
             .await
             .unwrap();
 
@@ -1071,7 +1104,11 @@ mod spawned {
         }
         let bare = close_from_phone(&daemon, &id, epoch, false).await;
         assert_eq!(bare.unwrap_err(), "SESSION_NOT_FOUND");
-        assert!(daemon.service.terminal_service.list_sessions().contains(&id));
+        assert!(daemon
+            .service
+            .terminal_service
+            .list_sessions()
+            .contains(&id));
         daemon.service.handle_close(&id).await.unwrap();
     }
 
@@ -1095,7 +1132,11 @@ mod spawned {
     async fn shared_session_close_ends_a_pane_that_is_only_a_record_or_a_leaf() {
         let daemon = Daemon::new();
         for (id, state, continuity) in [
-            ("restoring", PaneState::Restoring, PaneContinuityState::Restoring),
+            (
+                "restoring",
+                PaneState::Restoring,
+                PaneContinuityState::Restoring,
+            ),
             ("failed", PaneState::NotRunning, PaneContinuityState::Failed),
         ] {
             let mut record = pane(id);
@@ -1106,7 +1147,11 @@ mod spawned {
         let tabs = ["restoring", "failed", "leaf-only"]
             .map(|id| tab(id, false, leaf(id)))
             .to_vec();
-        daemon.service.put_layout_for("ws", None, 0, tabs).await.unwrap();
+        daemon
+            .service
+            .put_layout_for("ws", None, 0, tabs)
+            .await
+            .unwrap();
         for id in ["restoring", "failed", "leaf-only"] {
             close_from_phone(&daemon, id, daemon.service.epoch, false)
                 .await
@@ -1216,7 +1261,8 @@ mod spawned {
                 .count();
             let desktop = std::iter::from_fn(|| desktop.try_recv().ok())
                 .filter(|event| {
-                    event.event == "local_panes_changed" && event.payload["sessionId"] == id.as_str()
+                    event.event == "local_panes_changed"
+                        && event.payload["sessionId"] == id.as_str()
                 })
                 .count();
             (machine, desktop)
@@ -1411,9 +1457,18 @@ fn one_bare_listing_does_not_end_an_agent_and_two_apart_do() {
 
 #[test]
 fn a_close_never_ends_a_process_of_a_live_pane() {
-    let own = PaneProcess { pid: 1, start_time: Some(10) };
-    let other = PaneProcess { pid: 2, start_time: Some(20) };
-    assert_eq!(endable(vec![own.clone(), other.clone()], &[other]), vec![own]);
+    let own = PaneProcess {
+        pid: 1,
+        start_time: Some(10),
+    };
+    let other = PaneProcess {
+        pid: 2,
+        start_time: Some(20),
+    };
+    assert_eq!(
+        endable(vec![own.clone(), other.clone()], &[other]),
+        vec![own]
+    );
 }
 
 #[test]

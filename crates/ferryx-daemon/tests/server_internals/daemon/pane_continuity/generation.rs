@@ -1,16 +1,16 @@
 //! Gaps left by a daemon that does not keep pane continuity. Process liveness is injected.
-use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use super::store::{put_layout, put_record};
 use ferryx_daemon::daemon::crash_supervisor::RestartLog;
 use ferryx_daemon::daemon::owner_admission::{publish_owner, AdmissionPaths};
 use ferryx_daemon::daemon::pane_continuity::generation::{
-    older_start_logged, open_generation, read_remote_sessions, release_exited_predecessors,
-    read_previous_owner, DaemonStart, Generation, GenerationGap, GenerationStart, PreviousOwner, RemoteSessionsFile,
-    OLDER_VERSION_RAN,
+    older_start_logged, open_generation, read_previous_owner, read_remote_sessions,
+    release_exited_predecessors, DaemonStart, Generation, GenerationGap, GenerationStart,
+    PreviousOwner, RemoteSessionsFile, OLDER_VERSION_RAN,
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
 };
+use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 const PREDECESSOR: u32 = 100;
@@ -207,9 +207,15 @@ fn continuity_generation_gap_an_ordinary_restart_still_restores() {
     let later = 99_999_999_999_999;
     for previous_owner in [
         // A crash: the record is the dead daemon's own.
-        Some(PreviousOwner { epoch: 1, modified_ms: later }),
+        Some(PreviousOwner {
+            epoch: 1,
+            modified_ms: later,
+        }),
         // Left over from before the records were written.
-        Some(PreviousOwner { epoch: 7, modified_ms: 0 }),
+        Some(PreviousOwner {
+            epoch: 7,
+            modified_ms: 0,
+        }),
         // A reboot cleared the runtime directory.
         None,
     ] {

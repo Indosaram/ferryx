@@ -206,8 +206,7 @@ trait GatewayIo: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> GatewayIo for T {}
 
-type GatewayDial =
-    Pin<Box<dyn Future<Output = io::Result<Box<dyn GatewayIo>>> + Send + 'static>>;
+type GatewayDial = Pin<Box<dyn Future<Output = io::Result<Box<dyn GatewayIo>>> + Send + 'static>>;
 type GatewayConnector = Arc<dyn Fn() -> GatewayDial + Send + Sync>;
 
 /// Where each resumable mux dials the gateway. A mux outlives the gateway listener it was opened

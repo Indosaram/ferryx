@@ -319,7 +319,12 @@ async fn only_a_recorded_end_is_named_for_a_missing_pane() {
     }
     daemon.seed(failed("parked", daemon.repo.path())).await;
 
-    for (id, end) in [("closed", Some("closed")), ("exited", Some("exited")), ("parked", None), ("unknown", None)] {
+    for (id, end) in [
+        ("closed", Some("closed")),
+        ("exited", Some("exited")),
+        ("parked", None),
+        ("unknown", None),
+    ] {
         assert_eq!(daemon.service.ended_pane(id), end, "{id}");
     }
 }
@@ -357,7 +362,11 @@ async fn retrying_a_leaf_without_a_record_opens_a_shell_and_records_it() {
     assert_eq!(record.state, PaneState::Running);
     assert_eq!(record.workspace_id, "ws");
     assert_eq!(daemon.published(), record.session_id);
-    assert!(daemon.service.recovery.orphan_continuity("orphan").is_none());
+    assert!(daemon
+        .service
+        .recovery
+        .orphan_continuity("orphan")
+        .is_none());
     daemon.close_all().await;
 }
 
@@ -385,9 +394,8 @@ fn invalidated(
     events: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
     session_id: &str,
 ) -> bool {
-    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
-        event["type"] == "inventoryInvalidated" && event["sessionId"] == session_id
-    })
+    std::iter::from_fn(|| events.try_recv().ok())
+        .any(|event| event["type"] == "inventoryInvalidated" && event["sessionId"] == session_id)
 }
 
 #[tokio::test]

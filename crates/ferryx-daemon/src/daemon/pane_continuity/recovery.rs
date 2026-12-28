@@ -7,19 +7,23 @@
 //! start applies all recorded replacements to the layouts again, which repairs a crash between the
 //! two writes.
 
-use super::records::{awaits_exit, mark_awaiting_exit};
-use crate::terminal::foreground::ProcessSnapshot;
-use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
 use super::generation::{Generation, GenerationGap, PendingGeneration};
+use super::records::{awaits_exit, mark_awaiting_exit};
 use super::records::{current_id_in, RestoreSpawn};
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords,
     PaneRecordsHeader, PaneState, PaneStoreError,
 };
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup};
-use crate::daemon::session_service::{DaemonSessionService, SpawnClaim, SpawnClaimKeys, SpawnClaims};
+use crate::daemon::session_service::{
+    DaemonSessionService, SpawnClaim, SpawnClaimKeys, SpawnClaims,
+};
 use crate::remote::machine_protocol::{SharedPane, SharedTab};
+use crate::terminal::foreground::ProcessSnapshot;
+use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
 use parking_lot::Mutex;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
@@ -30,8 +34,6 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[cfg(feature = "test-support")]
-use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "test-support")]
 use tokio::sync::oneshot;
 
@@ -198,7 +200,9 @@ enum Verdict {
     /// Judge it again: whether its agent still runs could not be seen.
     Wait,
     /// Restore under a new id, or under the record's own id when `reuse_id`.
-    Restore { reuse_id: bool },
+    Restore {
+        reuse_id: bool,
+    },
 }
 
 /// The process listing of one recovery pass, taken when first needed.
@@ -220,7 +224,9 @@ impl Listing {
                 #[cfg(feature = "test-support")]
                 if self
                     .failures
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
                     .is_ok()
                 {
                     return None;
@@ -236,17 +242,19 @@ impl Listing {
     }
 
     fn shows_alive(&self, process: &PaneProcess) -> bool {
-        let is_it = |started: u64| process.start_time.is_none_or(|recorded| recorded == started);
+        let is_it = |started: u64| {
+            process
+                .start_time
+                .is_none_or(|recorded| recorded == started)
+        };
         match ferryx_foundation::util::process_start_time(process.pid) {
             Some(started) => is_it(started),
             // One that may not be opened still runs; the listing dates it without opening it.
             #[cfg(windows)]
-            None if !crate::terminal::foreground::process_exited(process.pid) => {
-                match self.get() {
-                    Ok(snapshot) => snapshot.start_time(process.pid).is_some_and(is_it),
-                    Err(Unlisted) => true,
-                }
-            }
+            None if !crate::terminal::foreground::process_exited(process.pid) => match self.get() {
+                Ok(snapshot) => snapshot.start_time(process.pid).is_some_and(is_it),
+                Err(Unlisted) => true,
+            },
             None => false,
         }
     }
@@ -305,10 +313,7 @@ fn parked_as_missing(record: &PaneRecord) -> bool {
 /// An agent of the pane's family in the session its child led, no older than that child. A child
 /// pid that now names another process proves nothing.
 #[cfg(unix)]
-fn session_agent(
-    record: &PaneRecord,
-    listing: &Listing,
-) -> Result<Option<PaneProcess>, Unlisted> {
+fn session_agent(record: &PaneRecord, listing: &Listing) -> Result<Option<PaneProcess>, Unlisted> {
     let (Some(leader), Some(agent)) = (record.processes.first(), record.agent_type.as_deref())
     else {
         return Ok(None);
@@ -335,13 +340,11 @@ fn session_agent(
 /// with the daemon at once (one still starting, or busy in its close handler). A command line that
 /// names this conversation finds them, recorded or not.
 #[cfg(windows)]
-fn session_agent(
-    record: &PaneRecord,
-    listing: &Listing,
-) -> Result<Option<PaneProcess>, Unlisted> {
-    let (Some(agent), Some(provider)) =
-        (record.agent_type.as_deref(), record.provider_session.as_ref())
-    else {
+fn session_agent(record: &PaneRecord, listing: &Listing) -> Result<Option<PaneProcess>, Unlisted> {
+    let (Some(agent), Some(provider)) = (
+        record.agent_type.as_deref(),
+        record.provider_session.as_ref(),
+    ) else {
         return Ok(None);
     };
     let found = listing.get()?.resuming(agent, &provider.id);
@@ -409,7 +412,10 @@ fn adopt_unobserved_agent(record: &mut PaneRecord, listing: &Listing) {
     // close ends what the record holds.
     if cfg!(unix)
         && record.kind == PaneKind::Agent
-        && !record.processes.iter().any(|process| listing.shows_alive(process))
+        && !record
+            .processes
+            .iter()
+            .any(|process| listing.shows_alive(process))
     {
         // Without a listing `living_agent` says so too, and the pane waits.
         if let Ok(found) = session_agent(record, listing) {
@@ -474,7 +480,10 @@ fn classify(
     let alive = if record.kind == PaneKind::Agent && record.agent_type.is_some() {
         living_agent(record, listing).map(|found| found.is_some())
     } else {
-        Ok(record.processes.iter().any(|process| listing.shows_alive(process)))
+        Ok(record
+            .processes
+            .iter()
+            .any(|process| listing.shows_alive(process)))
     };
     // A handover only continues the restores its predecessor had not started or decided.
     let carried = evidence.handover && !awaits_exit(record);
@@ -492,7 +501,11 @@ fn classify(
         return Verdict::Wait;
     };
     if alive {
-        park(record, PaneContinuityState::Interrupted, REASON_PROCESS_SURVIVED);
+        park(
+            record,
+            PaneContinuityState::Interrupted,
+            REASON_PROCESS_SURVIVED,
+        );
         return Verdict::Keep;
     }
     if restore_ended_agent(record, evidence) {
@@ -500,14 +513,17 @@ fn classify(
         return Verdict::Keep;
     }
     if !resumable(record) {
-        park(record, PaneContinuityState::Interrupted, REASON_AGENT_NOT_RESUMABLE);
+        park(
+            record,
+            PaneContinuityState::Interrupted,
+            REASON_AGENT_NOT_RESUMABLE,
+        );
         return Verdict::Keep;
     }
     let planned = record.state == PaneState::Restoring
         || (record.state == PaneState::NotRunning && record.recovered_from.is_some());
-    let never_started = planned
-        && record.processes.is_empty()
-        && record.last_attempt_at_ms.is_none();
+    let never_started =
+        planned && record.processes.is_empty() && record.last_attempt_at_ms.is_none();
     // A handover takes the planned id and attempt count over as they are.
     if carried {
         return Verdict::Restore { reuse_id: true };
@@ -521,7 +537,11 @@ fn classify(
     {
         record.attempts = 0;
     } else if record.attempts >= MAX_RESTORE_ATTEMPTS {
-        park(record, PaneContinuityState::Failed, REASON_ATTEMPTS_EXHAUSTED);
+        park(
+            record,
+            PaneContinuityState::Failed,
+            REASON_ATTEMPTS_EXHAUSTED,
+        );
         return Verdict::Keep;
     }
     Verdict::Restore {
@@ -715,7 +735,11 @@ fn plan_tabs(tabs: &[SharedTab], records: &BTreeMap<String, PaneRecord>) -> Vec<
         let state = records.get(session_id).map(|record| record.state);
         let ended = matches!(state, Some(PaneState::Closed | PaneState::Exited));
         if ended {
-            tracing::info!(session_id, ?state, "Removed an ended pane from the shared layout");
+            tracing::info!(
+                session_id,
+                ?state,
+                "Removed an ended pane from the shared layout"
+            );
         }
         ended
     });
@@ -848,8 +872,7 @@ impl DaemonSessionService {
                     .map(|member| member.repo_root.clone())
             });
         let gone = |path: &Path| {
-            std::fs::metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         };
         if root.as_deref().is_none_or(gone) {
             return Workspace::Missing(REASON_WORKSPACE_MISSING);
@@ -898,9 +921,7 @@ impl DaemonSessionService {
                     rebooted_at_ms: previous
                         .host_boot_time_ms
                         .zip(boot)
-                        .filter(|(before, now)| {
-                            *now > before.saturating_add(BOOT_TIME_JITTER_MS)
-                        })
+                        .filter(|(before, now)| *now > before.saturating_add(BOOT_TIME_JITTER_MS))
                         .map(|(_, now)| now),
                     now_ms: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -966,7 +987,12 @@ impl DaemonSessionService {
                             }
                         }
                     } else {
-                        record.processes.iter().filter(|p| listing.shows_alive(p)).cloned().collect()
+                        record
+                            .processes
+                            .iter()
+                            .filter(|p| listing.shows_alive(p))
+                            .cloned()
+                            .collect()
                     };
                 if !blocking.is_empty() {
                     dying.extend(blocking);
@@ -1007,7 +1033,10 @@ impl DaemonSessionService {
             })
             .await;
         if let Err(error) = written {
-            tracing::warn!(?error, "Could not mark the panes waiting for their processes");
+            tracing::warn!(
+                ?error,
+                "Could not mark the panes waiting for their processes"
+            );
         }
         let now = part(input.ids.difference(&deferred).cloned().collect());
         *self.recovery.dying.lock() = Some((part(deferred), dying));
@@ -1023,7 +1052,9 @@ impl DaemonSessionService {
         let router = Arc::clone(&self.session_router);
         let metadata = Arc::clone(&self.session_metadata);
         let claims = Arc::clone(&self.spawn_claims);
-        let ssh_panes = self.remote_sessions_path.with_file_name("paired_ssh_panes.json");
+        let ssh_panes = self
+            .remote_sessions_path
+            .with_file_name("paired_ssh_panes.json");
         let listing = self.recovery.listing();
         let evidence = input.evidence;
         let planned = ferryx_foundation::task::spawn_blocking(move || {
@@ -1065,8 +1096,8 @@ impl DaemonSessionService {
             // The records hold the mapping, so a failure here loses nothing.
             let layouts = rewrite_layouts(&store);
             // A handover too: its leaves that nothing adopted or drains are still unrecorded.
-            let ssh_panes = crate::daemon::paired_ssh_panes::load(&ssh_panes)
-                .unwrap_or_else(|error| {
+            let ssh_panes =
+                crate::daemon::paired_ssh_panes::load(&ssh_panes).unwrap_or_else(|error| {
                     tracing::warn!(%error, "Could not read the SSH pane records");
                     Default::default()
                 });
@@ -1116,7 +1147,9 @@ impl DaemonSessionService {
                 .send_modify(|value| *value = value.wrapping_add(1)),
             Err(error) => {
                 tracing::warn!(%error, "Could not write the recovered pane layouts");
-                self.recovery.unwritten_layouts.store(true, Ordering::Release);
+                self.recovery
+                    .unwritten_layouts
+                    .store(true, Ordering::Release);
             }
         }
         if !queue.is_empty() || !pending.is_empty() || !orphans.is_empty() {
@@ -1155,10 +1188,16 @@ impl DaemonSessionService {
                     self.publish_processless_panes();
                 }
                 written
-            } else if self.recovery.unwritten_layouts.swap(false, Ordering::AcqRel) {
+            } else if self
+                .recovery
+                .unwritten_layouts
+                .swap(false, Ordering::AcqRel)
+            {
                 let written = self.write_layouts().await;
                 if written.is_err() {
-                    self.recovery.unwritten_layouts.store(true, Ordering::Release);
+                    self.recovery
+                        .unwritten_layouts
+                        .store(true, Ordering::Release);
                 }
                 written
             } else {

@@ -148,7 +148,10 @@ async fn sidebar_route_serves_null_before_sync_then_the_synced_model() {
     expected["revision"] = json!(1);
     assert_eq!(
         (status, body),
-        (200, json!({"model": expected, "live": false, "removedProjects": []}))
+        (
+            200,
+            json!({"model": expected, "live": false, "removedProjects": []})
+        )
     );
 
     // A project the desktop's list no longer names keeps its registry row and is reported.
@@ -171,9 +174,7 @@ async fn sidebar_route_serves_null_before_sync_then_the_synced_model() {
             .unwrap();
         assert!(init.success());
         let repo = std::fs::canonicalize(&repo).unwrap();
-        service
-            .register("dropped", repo.to_str().unwrap())
-            .unwrap();
+        service.register("dropped", repo.to_str().unwrap()).unwrap();
         service.sync_desktop_local_projects(vec![]).unwrap();
         Ok(())
     })

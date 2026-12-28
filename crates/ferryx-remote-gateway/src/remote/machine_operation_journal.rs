@@ -406,10 +406,12 @@ impl MachineOperationJournal {
         directory.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
-        directory.create(self.path.parent().expect("journal parent")).map_err(|error| {
-            tracing::warn!(%error, path = %self.path.display(), "no machine journal directory");
-            "MACHINE_SERVICE_UNAVAILABLE"
-        })?;
+        directory
+            .create(self.path.parent().expect("journal parent"))
+            .map_err(|error| {
+                tracing::warn!(%error, path = %self.path.display(), "no machine journal directory");
+                "MACHINE_SERVICE_UNAVAILABLE"
+            })?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]

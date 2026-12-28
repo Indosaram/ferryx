@@ -6597,8 +6597,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                     _ => serde_json::Map::new(),
                 };
                 merged.insert("code".into(), serde_json::json!(code));
-                Err(IpcError::new(IpcErrorCode::InternalError, message)
-                    .with_details(merged.into()))
+                Err(IpcError::new(IpcErrorCode::InternalError, message).with_details(merged.into()))
             }
             _ => Err(IpcError::new(
                 IpcErrorCode::InternalError,

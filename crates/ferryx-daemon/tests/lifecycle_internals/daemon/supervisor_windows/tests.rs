@@ -1357,8 +1357,14 @@ fn autostart_counts_the_legacy_task_and_ignores_a_disabled_one() {
     ];
     let legacy = || FakeScheduler::default().with_task(&names[0], &logon);
 
-    assert!(login_autostart_of(&mut legacy().with_state("Ready"), &names));
-    assert!(!login_autostart_of(&mut legacy().with_state("Disabled"), &names));
+    assert!(login_autostart_of(
+        &mut legacy().with_state("Ready"),
+        &names
+    ));
+    assert!(!login_autostart_of(
+        &mut legacy().with_state("Disabled"),
+        &names
+    ));
     assert!(!login_autostart_of(&mut legacy(), &names));
     assert!(!login_autostart_of(
         &mut FakeScheduler::default().with_state("Ready"),

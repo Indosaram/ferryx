@@ -59,7 +59,8 @@ fn daemon_child() {
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let handover = std::env::var_os(harness::HANDOVER_ENV).map(std::path::PathBuf::from);
             let serving = tokio::spawn(
-                Arc::clone(&server).run_server_with_handover_and_readiness(handover, Some(ready_tx)),
+                Arc::clone(&server)
+                    .run_server_with_handover_and_readiness(handover, Some(ready_tx)),
             );
             if ready_rx.await.is_err() {
                 // The daemon gave up before readiness; its own answer says why.

@@ -468,7 +468,15 @@ pub async fn close_session(
     remove_panes: bool,
 ) -> Result<(), crate::client::ClientError> {
     let request_id = uuid::Uuid::new_v4().to_string();
-    close_session_as(service, host_id, generation, target, remove_panes, &request_id).await
+    close_session_as(
+        service,
+        host_id,
+        generation,
+        target,
+        remove_panes,
+        &request_id,
+    )
+    .await
 }
 
 /// [`close_session`] under a request id the caller keeps, so a resend is the same close.
@@ -480,7 +488,16 @@ pub async fn close_session_as(
     remove_panes: bool,
     request_id: &str,
 ) -> Result<(), crate::client::ClientError> {
-    let error = match close_once(service, host_id, generation, target, remove_panes, request_id).await {
+    let error = match close_once(
+        service,
+        host_id,
+        generation,
+        target,
+        remove_panes,
+        request_id,
+    )
+    .await
+    {
         Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => error,
         other => return other,
     };
@@ -515,7 +532,9 @@ fn listing_shows_stopped(
         return Err(crate::client::ClientError::local("SESSION_STILL_RUNNING"));
     }
     if listed.completeness != Completeness::Complete {
-        return Err(crate::client::ClientError::local("MACHINE_SERVICE_UNAVAILABLE"));
+        return Err(crate::client::ClientError::local(
+            "MACHINE_SERVICE_UNAVAILABLE",
+        ));
     }
     Ok(())
 }

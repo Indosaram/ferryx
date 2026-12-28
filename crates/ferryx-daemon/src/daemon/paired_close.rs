@@ -2,11 +2,11 @@
 //! the close is answered, and is sent with one request id until the owner says yes or no. An
 //! older daemon never opens the file.
 
+use super::pane_continuity::recovery::remove_leaves;
 use super::session_service::{DaemonSessionService, RemoteSnapshotFileLock};
 use crate::paired_host::client::{
     ClientError, MachineClient, Operation, OperationRequest, OperationResponse, OperationResult,
 };
-use super::pane_continuity::recovery::remove_leaves;
 use crate::remote::machine_protocol::{
     Completeness, RemoteTerminalTarget, Session, SharedPane, SharedPaneDirection, SharedTab,
 };
@@ -80,8 +80,7 @@ fn load_locked(path: &Path) -> Result<Vec<CloseIntent>, String> {
     let mut aside = path.as_os_str().to_owned();
     aside.push(format!(".corrupt-{now_ms}"));
     let aside = std::path::PathBuf::from(aside);
-    std::fs::rename(path, &aside)
-        .map_err(|error| format!("PAIRED_CLOSE_QUARANTINE: {error}"))?;
+    std::fs::rename(path, &aside).map_err(|error| format!("PAIRED_CLOSE_QUARANTINE: {error}"))?;
     tracing::warn!(
         %problem,
         path = %aside.display(),
@@ -183,7 +182,11 @@ fn shows(tree: &SharedPane, intent: &CloseIntent) -> bool {
 
 /// A view that does not see a hidden leaf saves a tree without it. Puts the tabs of `current`
 /// that show one back into `sent`, keeping their shape when that is the only difference.
-pub(super) fn restore_hidden(sent: &mut Vec<SharedTab>, current: &[SharedTab], intents: &[CloseIntent]) {
+pub(super) fn restore_hidden(
+    sent: &mut Vec<SharedTab>,
+    current: &[SharedTab],
+    intents: &[CloseIntent],
+) {
     let hidden = |id: &str| intents.iter().any(|intent| intent.names(id));
     for (position, tab) in current.iter().enumerate() {
         let Some(tree) = &tab.pane_tree else { continue };
@@ -247,14 +250,12 @@ impl DaemonSessionService {
 
     pub async fn close_intents(&self) -> Vec<CloseIntent> {
         let path = self.close_intents_path();
-        ferryx_foundation::blocking::run_blocking(move || {
-            load(&path).map_err(IpcError::internal)
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "Could not read the pending closes");
-            Vec::new()
-        })
+        ferryx_foundation::blocking::run_blocking(move || load(&path).map_err(IpcError::internal))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "Could not read the pending closes");
+                Vec::new()
+            })
     }
 
     async fn change_intents(
@@ -303,7 +304,8 @@ impl DaemonSessionService {
             local_ids: vec![session_id.to_owned()],
         };
         let saved = intent.clone();
-        self.change_intents(move |intents| intents.push(saved)).await?;
+        self.change_intents(move |intents| intents.push(saved))
+            .await?;
         self.answer_close(intent).await
     }
 
@@ -326,20 +328,27 @@ impl DaemonSessionService {
 
     fn report_refusal(&self, intent: &CloseIntent, reason: String) {
         tracing::warn!(host_id = %intent.host_id, %reason, "The owner refused a close");
-        let _ = self.remote_event_tx.send(super::protocol::DaemonRemoteEvent {
-            event: "paired-close-refused".into(),
-            payload: serde_json::json!({
-                "hostId": intent.host_id,
-                "sessionId": intent.session_id,
-                "reason": reason,
-            }),
-        });
+        let _ = self
+            .remote_event_tx
+            .send(super::protocol::DaemonRemoteEvent {
+                event: "paired-close-refused".into(),
+                payload: serde_json::json!({
+                    "hostId": intent.host_id,
+                    "sessionId": intent.session_id,
+                    "reason": reason,
+                }),
+            });
     }
 
     /// Ends the local proxy of a pane whose close is settled. Until then it is only hidden, so a
     /// refusal has nothing to rebuild.
     async fn drop_closed_proxy(&self, session_id: &str) {
-        if self.terminal_service.paired().descriptor(session_id).is_none() {
+        if self
+            .terminal_service
+            .paired()
+            .descriptor(session_id)
+            .is_none()
+        {
             // A repeat: only this record outlives the daemon that dropped the proxy.
             self.forget_paired_ssh_pane(session_id).await;
             return;
@@ -363,7 +372,8 @@ impl DaemonSessionService {
     /// Saves a close of a pane that has no proxy here and sends it.
     pub(super) async fn defer_close(&self, intent: CloseIntent) -> Result<(), String> {
         let saved = intent.clone();
-        self.change_intents(move |intents| intents.push(saved)).await?;
+        self.change_intents(move |intents| intents.push(saved))
+            .await?;
         self.answer_close(intent).await
     }
 
@@ -377,7 +387,10 @@ impl DaemonSessionService {
             return Ok(());
         }
         let pending = self.close_intents().await;
-        if !pending.iter().any(|other| other.request_id == intent.request_id) {
+        if !pending
+            .iter()
+            .any(|other| other.request_id == intent.request_id)
+        {
             return Ok(());
         }
         let Some(service) = self.paired_hosts.lock().clone() else {
@@ -820,9 +833,7 @@ impl DaemonSessionService {
     pub async fn hide_closing(&self, tabs: &mut Vec<SharedTab>) {
         let intents = self.close_intents().await;
         if !intents.is_empty() {
-            remove_leaves(tabs, &|id| {
-                intents.iter().any(|intent| intent.names(id))
-            });
+            remove_leaves(tabs, &|id| intents.iter().any(|intent| intent.names(id)));
         }
     }
 }

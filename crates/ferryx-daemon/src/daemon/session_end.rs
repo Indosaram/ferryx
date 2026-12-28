@@ -54,7 +54,9 @@ unsafe extern "system" fn window_proc(
 /// message-only window: those get no broadcasts. One per process.
 pub fn start_session_end_window(handler: SessionEndHandler) -> std::io::Result<isize> {
     if HANDLER.set(handler).is_err() {
-        return Err(std::io::Error::other("the session-end window already exists"));
+        return Err(std::io::Error::other(
+            "the session-end window already exists",
+        ));
     }
     let (created, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()

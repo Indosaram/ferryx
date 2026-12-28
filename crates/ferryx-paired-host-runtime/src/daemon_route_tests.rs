@@ -394,8 +394,16 @@ fn only_a_restoring_target_settles_a_session_it_no_longer_has() {
     use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
     let new = vec![ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY.to_owned()];
     for (capabilities, recorded, ended) in [
-        (&new[..], Some(TargetPaneEnd::Ended), Some(TargetPaneEnd::Ended)),
-        (&new[..], Some(TargetPaneEnd::Closed), Some(TargetPaneEnd::Closed)),
+        (
+            &new[..],
+            Some(TargetPaneEnd::Ended),
+            Some(TargetPaneEnd::Ended),
+        ),
+        (
+            &new[..],
+            Some(TargetPaneEnd::Closed),
+            Some(TargetPaneEnd::Closed),
+        ),
         (&new[..], None, None),
         (&[], Some(TargetPaneEnd::Ended), None),
     ] {

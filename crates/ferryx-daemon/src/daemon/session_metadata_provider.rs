@@ -1,4 +1,5 @@
 //! Agent reports are hints; only the PTY owner can admit provider metadata.
+use crate::daemon::pane_continuity::store::PaneStoreError;
 use crate::daemon::{
     pane_continuity::records::{AgentSighting, PaneObservation},
     protocol::{
@@ -8,7 +9,6 @@ use crate::daemon::{
 };
 use crate::remote::companion_state::{CompanionState, CompanionStateStore, FileEditStamp};
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
-use crate::daemon::pane_continuity::store::PaneStoreError;
 use std::path::PathBuf;
 use std::sync::Arc;
 

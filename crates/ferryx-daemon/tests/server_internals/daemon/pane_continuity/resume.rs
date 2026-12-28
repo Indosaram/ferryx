@@ -220,192 +220,245 @@ pub(super) fn uuid() -> String {
 
 #[test]
 fn lost_agent_panes_resume_once_each_three_at_a_time() {
-    isolated("resume::lost_agent_panes_resume_once_each_three_at_a_time", |daemon| async move {
-        let panes: Vec<(String, String)> = (0..5).map(|n| (format!("lost-{n}"), uuid())).collect();
-        for (_, id) in &panes {
-            daemon.store(id, &daemon.repo);
-        }
-        daemon
-            .seed(panes.iter().map(|(pane, id)| daemon.agent(pane, id)).collect())
-            .await;
-        daemon.plan().await;
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = std::sync::Mutex::new(held);
-        *daemon.service.local_spawn_hook.lock() = Some(Arc::new(move |_: &str| {
-            // Released by dropping the sender.
-            let _ = held.lock().unwrap().recv_timeout(BOUND);
-            Ok(())
-        }));
-
-        let mut changed = daemon.service.pane_records.subscribe();
-        let restoring = tokio::spawn(Arc::clone(&daemon.service).run_pane_restores());
-        let counted = || {
+    isolated(
+        "resume::lost_agent_panes_resume_once_each_three_at_a_time",
+        |daemon| async move {
+            let panes: Vec<(String, String)> =
+                (0..5).map(|n| (format!("lost-{n}"), uuid())).collect();
+            for (_, id) in &panes {
+                daemon.store(id, &daemon.repo);
+            }
             daemon
-                .service
-                .pane_continuity
-                .records()
-                .records
-                .values()
-                .filter(|record| record.replacement_id.is_none() && record.attempts == 1)
-                .count()
-        };
-        while counted() < 3 {
-            changed.changed().await.unwrap();
-        }
-        assert_eq!(counted(), 3);
-        drop(release);
-        restoring.await.unwrap();
+                .seed(
+                    panes
+                        .iter()
+                        .map(|(pane, id)| daemon.agent(pane, id))
+                        .collect(),
+                )
+                .await;
+            daemon.plan().await;
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = std::sync::Mutex::new(held);
+            *daemon.service.local_spawn_hook.lock() = Some(Arc::new(move |_: &str| {
+                // Released by dropping the sender.
+                let _ = held.lock().unwrap().recv_timeout(BOUND);
+                Ok(())
+            }));
 
-        for (pane, id) in &panes {
-            let record = daemon.current(pane);
-            assert_eq!(record.state, PaneState::Running, "{pane}");
-            assert_eq!(record.continuity.state, PaneContinuityState::Restored);
-            assert_eq!(record.recovered_from.as_deref(), Some(pane.as_str()));
-            daemon.ready(&record.session_id).await;
-            assert_eq!(
-                daemon.launches().iter().filter(|line| line.contains(id)).count(),
-                1,
-                "{pane}"
-            );
-        }
-        assert_eq!(daemon.service.spawn_claims.in_flight(), 0);
-        daemon.close_all().await;
-    });
+            let mut changed = daemon.service.pane_records.subscribe();
+            let restoring = tokio::spawn(Arc::clone(&daemon.service).run_pane_restores());
+            let counted = || {
+                daemon
+                    .service
+                    .pane_continuity
+                    .records()
+                    .records
+                    .values()
+                    .filter(|record| record.replacement_id.is_none() && record.attempts == 1)
+                    .count()
+            };
+            while counted() < 3 {
+                changed.changed().await.unwrap();
+            }
+            assert_eq!(counted(), 3);
+            drop(release);
+            restoring.await.unwrap();
+
+            for (pane, id) in &panes {
+                let record = daemon.current(pane);
+                assert_eq!(record.state, PaneState::Running, "{pane}");
+                assert_eq!(record.continuity.state, PaneContinuityState::Restored);
+                assert_eq!(record.recovered_from.as_deref(), Some(pane.as_str()));
+                daemon.ready(&record.session_id).await;
+                assert_eq!(
+                    daemon
+                        .launches()
+                        .iter()
+                        .filter(|line| line.contains(id))
+                        .count(),
+                    1,
+                    "{pane}"
+                );
+            }
+            assert_eq!(daemon.service.spawn_claims.in_flight(), 0);
+            daemon.close_all().await;
+        },
+    );
 }
 
 #[test]
 fn two_panes_on_one_conversation_get_one_session() {
-    isolated("resume::two_panes_on_one_conversation_get_one_session", |daemon| async move {
-        let id = uuid();
-        daemon.store(&id, &daemon.repo);
-        daemon
-            .seed(vec![daemon.agent("a", &id), daemon.agent("b", &id)])
-            .await;
-        daemon.plan().await;
-        daemon.restore().await;
+    isolated(
+        "resume::two_panes_on_one_conversation_get_one_session",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            daemon
+                .seed(vec![daemon.agent("a", &id), daemon.agent("b", &id)])
+                .await;
+            daemon.plan().await;
+            daemon.restore().await;
 
-        let (first, second) = (daemon.current("a"), daemon.current("b"));
-        assert_eq!(first.session_id, second.session_id);
-        daemon.ready(&first.session_id).await;
-        assert_eq!(daemon.launches().len(), 1);
-        assert_eq!(daemon.service.terminal_service.list_sessions().len(), 1);
-        daemon.close_all().await;
-    });
+            let (first, second) = (daemon.current("a"), daemon.current("b"));
+            assert_eq!(first.session_id, second.session_id);
+            daemon.ready(&first.session_id).await;
+            assert_eq!(daemon.launches().len(), 1);
+            assert_eq!(daemon.service.terminal_service.list_sessions().len(), 1);
+            daemon.close_all().await;
+        },
+    );
 }
 
 #[test]
 fn a_conversation_that_is_already_live_takes_the_pane() {
-    isolated("resume::a_conversation_that_is_already_live_takes_the_pane", |daemon| async move {
-        let id = uuid();
-        daemon.store(&id, &daemon.repo);
-        let live = daemon
-            .service
-            .handle_spawn(
-                "client",
-                "ws",
-                SpawnOptions {
-                    worktree: None,
-                    cwd: Some(daemon.repo.to_string_lossy().into_owned()),
-                    cols: 80,
-                    rows: 24,
-                    shell: None,
-                },
-                Some(TerminalStartup::AgentResume {
-                    agent_type: "claude".into(),
-                    provider_session: conversation(&id),
-                }),
-            )
-            .await
-            .unwrap();
-        daemon.seed(vec![daemon.agent("lost", &id)]).await;
-        daemon.plan().await;
-        daemon.restore().await;
+    isolated(
+        "resume::a_conversation_that_is_already_live_takes_the_pane",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let live = daemon
+                .service
+                .handle_spawn(
+                    "client",
+                    "ws",
+                    SpawnOptions {
+                        worktree: None,
+                        cwd: Some(daemon.repo.to_string_lossy().into_owned()),
+                        cols: 80,
+                        rows: 24,
+                        shell: None,
+                    },
+                    Some(TerminalStartup::AgentResume {
+                        agent_type: "claude".into(),
+                        provider_session: conversation(&id),
+                    }),
+                )
+                .await
+                .unwrap();
+            daemon.seed(vec![daemon.agent("lost", &id)]).await;
+            daemon.plan().await;
+            daemon.restore().await;
 
-        assert_eq!(daemon.service.pane_records.current_id("lost"), live);
-        daemon.ready(&live).await;
-        assert_eq!(daemon.launches().len(), 1);
-        daemon.close_all().await;
-    });
+            assert_eq!(daemon.service.pane_records.current_id("lost"), live);
+            daemon.ready(&live).await;
+            assert_eq!(daemon.launches().len(), 1);
+            daemon.close_all().await;
+        },
+    );
 }
 
 #[test]
 fn every_unresumable_pane_says_why_and_keeps_no_claim() {
-    isolated("resume::every_unresumable_pane_says_why_and_keeps_no_claim", |daemon| async move {
-        let elsewhere = daemon.home.join("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        let mismatched = uuid();
-        daemon.store(&mismatched, &elsewhere);
-        let mut gone = daemon.agent("cwd-missing", &uuid());
-        gone.cwd = daemon.home.join("deleted").to_string_lossy().into_owned();
-        let mut uninstalled = daemon.agent("not-installed", &uuid());
-        uninstalled.agent_type = Some("crush".into());
-        let mut account = daemon.agent("account", &uuid());
-        account.account_id = Some("gone".into());
-        let mut unsupported = daemon.agent("unsupported", &uuid());
-        unsupported.agent_type = Some("pi".into());
-        let mut exhausted = daemon.agent("exhausted", &uuid());
-        exhausted.attempts = 2;
-        exhausted.last_attempt_at_ms = Some(u64::MAX);
-        exhausted.processes = vec![PaneProcess {
-            pid: u32::MAX,
-            start_time: Some(1),
-        }];
-        daemon
-            .seed(vec![
-                daemon.agent("conversation", &uuid()),
-                daemon.agent("mismatch", &mismatched),
-                gone,
-                uninstalled,
-                account,
-                unsupported,
-                exhausted,
-            ])
-            .await;
-        daemon.plan().await;
-        daemon.restore().await;
+    isolated(
+        "resume::every_unresumable_pane_says_why_and_keeps_no_claim",
+        |daemon| async move {
+            let elsewhere = daemon.home.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let mismatched = uuid();
+            daemon.store(&mismatched, &elsewhere);
+            let mut gone = daemon.agent("cwd-missing", &uuid());
+            gone.cwd = daemon.home.join("deleted").to_string_lossy().into_owned();
+            let mut uninstalled = daemon.agent("not-installed", &uuid());
+            uninstalled.agent_type = Some("crush".into());
+            let mut account = daemon.agent("account", &uuid());
+            account.account_id = Some("gone".into());
+            let mut unsupported = daemon.agent("unsupported", &uuid());
+            unsupported.agent_type = Some("pi".into());
+            let mut exhausted = daemon.agent("exhausted", &uuid());
+            exhausted.attempts = 2;
+            exhausted.last_attempt_at_ms = Some(u64::MAX);
+            exhausted.processes = vec![PaneProcess {
+                pid: u32::MAX,
+                start_time: Some(1),
+            }];
+            daemon
+                .seed(vec![
+                    daemon.agent("conversation", &uuid()),
+                    daemon.agent("mismatch", &mismatched),
+                    gone,
+                    uninstalled,
+                    account,
+                    unsupported,
+                    exhausted,
+                ])
+                .await;
+            daemon.plan().await;
+            daemon.restore().await;
 
-        for (pane, state, reason) in [
-            ("conversation", PaneContinuityState::Interrupted, REASON_CONVERSATION_MISSING),
-            ("mismatch", PaneContinuityState::Interrupted, REASON_CWD_MISMATCH),
-            ("cwd-missing", PaneContinuityState::Interrupted, REASON_CWD_MISSING),
-            ("not-installed", PaneContinuityState::Interrupted, REASON_AGENT_NOT_INSTALLED),
-            ("account", PaneContinuityState::Interrupted, REASON_ACCOUNT_MISSING),
-            ("unsupported", PaneContinuityState::Interrupted, REASON_AGENT_NOT_RESUMABLE),
-            ("exhausted", PaneContinuityState::Failed, REASON_ATTEMPTS_EXHAUSTED),
-        ] {
-            let record = daemon.current(pane);
-            assert_eq!(record.state, PaneState::NotRunning, "{pane}");
-            assert_eq!(record.kind, PaneKind::Agent, "{pane}");
-            assert_eq!(record.continuity.state, state, "{pane}");
-            assert_eq!(record.continuity.reason.as_deref(), Some(reason), "{pane}");
-        }
-        assert!(daemon.service.terminal_service.list_sessions().is_empty());
-        assert!(daemon.launches().is_empty());
-        assert_eq!(daemon.service.spawn_claims.in_flight(), 0);
-        assert_eq!(daemon.service.provider_claim_len_for_test(), 0);
-    });
+            for (pane, state, reason) in [
+                (
+                    "conversation",
+                    PaneContinuityState::Interrupted,
+                    REASON_CONVERSATION_MISSING,
+                ),
+                (
+                    "mismatch",
+                    PaneContinuityState::Interrupted,
+                    REASON_CWD_MISMATCH,
+                ),
+                (
+                    "cwd-missing",
+                    PaneContinuityState::Interrupted,
+                    REASON_CWD_MISSING,
+                ),
+                (
+                    "not-installed",
+                    PaneContinuityState::Interrupted,
+                    REASON_AGENT_NOT_INSTALLED,
+                ),
+                (
+                    "account",
+                    PaneContinuityState::Interrupted,
+                    REASON_ACCOUNT_MISSING,
+                ),
+                (
+                    "unsupported",
+                    PaneContinuityState::Interrupted,
+                    REASON_AGENT_NOT_RESUMABLE,
+                ),
+                (
+                    "exhausted",
+                    PaneContinuityState::Failed,
+                    REASON_ATTEMPTS_EXHAUSTED,
+                ),
+            ] {
+                let record = daemon.current(pane);
+                assert_eq!(record.state, PaneState::NotRunning, "{pane}");
+                assert_eq!(record.kind, PaneKind::Agent, "{pane}");
+                assert_eq!(record.continuity.state, state, "{pane}");
+                assert_eq!(record.continuity.reason.as_deref(), Some(reason), "{pane}");
+            }
+            assert!(daemon.service.terminal_service.list_sessions().is_empty());
+            assert!(daemon.launches().is_empty());
+            assert_eq!(daemon.service.spawn_claims.in_flight(), 0);
+            assert_eq!(daemon.service.provider_claim_len_for_test(), 0);
+        },
+    );
 }
 
 #[test]
 fn retrying_an_agent_pane_resumes_its_conversation() {
-    isolated("resume::retrying_an_agent_pane_resumes_its_conversation", |daemon| async move {
-        let id = uuid();
-        daemon.store(&id, &daemon.repo);
-        let mut failed = daemon.agent("lost", &id);
-        failed.state = PaneState::NotRunning;
-        failed.continuity.state = PaneContinuityState::Failed;
-        failed.attempts = 2;
-        daemon.seed(vec![failed]).await;
+    isolated(
+        "resume::retrying_an_agent_pane_resumes_its_conversation",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let mut failed = daemon.agent("lost", &id);
+            failed.state = PaneState::NotRunning;
+            failed.continuity.state = PaneContinuityState::Failed;
+            failed.attempts = 2;
+            daemon.seed(vec![failed]).await;
 
-        daemon.service.retry_pane_restore("lost").await.unwrap();
+            daemon.service.retry_pane_restore("lost").await.unwrap();
 
-        let record = daemon.current("lost");
-        assert_eq!(record.state, PaneState::Running);
-        assert_eq!(record.kind, PaneKind::Agent);
-        assert_eq!(record.continuity.state, PaneContinuityState::Restored);
-        assert_eq!(record.attempts, 1);
-        daemon.ready(&record.session_id).await;
-        assert!(daemon.launches()[0].contains(&id));
-        daemon.close_all().await;
-    });
+            let record = daemon.current("lost");
+            assert_eq!(record.state, PaneState::Running);
+            assert_eq!(record.kind, PaneKind::Agent);
+            assert_eq!(record.continuity.state, PaneContinuityState::Restored);
+            assert_eq!(record.attempts, 1);
+            daemon.ready(&record.session_id).await;
+            assert!(daemon.launches()[0].contains(&id));
+            daemon.close_all().await;
+        },
+    );
 }

@@ -13,9 +13,8 @@ const RESTORE_ONE_THEN_HOLD_ENV: &str = "FERRYX_TEST_RESTORE_ONE_THEN_HOLD";
 const WITHOUT_CONTINUITY_ENV: &str = "FERRYX_TEST_WITHOUT_PANE_CONTINUITY";
 
 /// The UI's own operation JSON; the layout long poll below starts from it.
-const OPERATIONS: &str = include_str!(
-    "../../../../docs/evidence/paired-daemon/fixtures/revision-operations.json"
-);
+const OPERATIONS: &str =
+    include_str!("../../../../docs/evidence/paired-daemon/fixtures/revision-operations.json");
 
 struct Pane {
     leaf: String,
@@ -259,7 +258,9 @@ fn split(first: Value, second: Value) -> Value {
 async fn owner_layout(pair: &Pair, after: Option<u64>) -> (u64, Value) {
     let client = pair.owner.client();
     let get = client.layout_get(WORKSPACE, None, after, Vec::new());
-    let layout = bounded("the owner layout", get).await.expect("owner layout");
+    let layout = bounded("the owner layout", get)
+        .await
+        .expect("owner layout");
     (layout.revision, serde_json::to_value(layout.tabs).unwrap())
 }
 
@@ -304,10 +305,12 @@ async fn publish_from_owner(pair: &Pair, tabs: Value) -> u64 {
 
 async fn publish_from_viewer(pair: &Pair, tabs: &Value) {
     let (base, _) = viewer_layout(pair, None).await;
-    pair.operation(json!({"kind": "layoutPut", "workspaceId": WORKSPACE, "worktreeKey": null,
-        "baseRevision": base, "tabs": tabs}))
-        .await
-        .expect("viewer layout put");
+    pair.operation(
+        json!({"kind": "layoutPut", "workspaceId": WORKSPACE, "worktreeKey": null,
+        "baseRevision": base, "tabs": tabs}),
+    )
+    .await
+    .expect("viewer layout put");
 }
 
 /// `(tab id, leaf id, session id)` in display order.
@@ -320,13 +323,20 @@ fn leaves(tabs: &Value) -> Vec<(String, String, String)> {
             out.push((
                 tab.to_string(),
                 node["leafId"].as_str().unwrap_or_default().to_string(),
-                node["backendSessionId"].as_str().unwrap_or_default().to_string(),
+                node["backendSessionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
             ));
         }
     }
     let mut out = Vec::new();
     for tab in tabs.as_array().into_iter().flatten() {
-        walk(tab["id"].as_str().unwrap_or_default(), &tab["paneTree"], &mut out);
+        walk(
+            tab["id"].as_str().unwrap_or_default(),
+            &tab["paneTree"],
+            &mut out,
+        );
     }
     out
 }
@@ -413,7 +423,11 @@ async fn assert_restored(pair: &Pair, panes: &[Pane], before: &Value) -> Value {
             .all(|(_, leaf, session)| *session != session_of(before, leaf))
     })
     .await;
-    assert_eq!(positions(&tabs), positions(before), "same tabs and leaf ids");
+    assert_eq!(
+        positions(&tabs),
+        positions(before),
+        "same tabs and leaf ids"
+    );
     for pane in panes {
         let session = session_of(&tabs, &pane.leaf);
         match &pane.conversation {
@@ -434,9 +448,12 @@ async fn assert_restored(pair: &Pair, panes: &[Pane], before: &Value) -> Value {
                 .await;
                 assert_eq!(row["running"], true, "a reopened shell runs: {row}");
                 let client = pair.owner.client();
-                let shown = bounded("the reopened shell's history", client.attach(&session, None))
-                    .await
-                    .expect("attach");
+                let shown = bounded(
+                    "the reopened shell's history",
+                    client.attach(&session, None),
+                )
+                .await
+                .expect("attach");
                 let history = String::from_utf8_lossy(&shown.history).into_owned();
                 assert!(
                     history.contains("[Ferryx:") && history.contains("interrupted"),
@@ -473,7 +490,10 @@ async fn assert_gone_everywhere(pair: &Pair, session: &str, pid: u64) {
     let absent = |tabs: &Value| leaves(tabs).iter().all(|row| row.2 != session);
     owner_layout_until(pair, "closed session to leave every tab", absent).await;
     let (_, seen) = viewer_layout(pair, None).await;
-    assert!(absent(&seen), "second machine still shows {session}: {seen}");
+    assert!(
+        absent(&seen),
+        "second machine still shows {session}: {seen}"
+    );
     assert!(!session_ids(pair).await.iter().any(|id| id == session));
 }
 
@@ -488,7 +508,11 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
     let pair = Pair::start().await;
     let first = spawn(&pair, "shell-1", None).await;
     let second = spawn(&pair, "shell-2", None).await;
-    let file = content_tab("f", "file", json!({"paneKind": "file", "fileRelPath": "README.md"}));
+    let file = content_tab(
+        "f",
+        "file",
+        json!({"paneKind": "file", "fileRelPath": "README.md"}),
+    );
     let browser = content_tab(
         "b",
         "browser",
@@ -546,9 +570,16 @@ async fn forced_kill(ignore_hangup: bool, wait_for_record: bool) {
     if wait_for_record {
         // A survivor is known by the agent process the daemon observed beside the pane's child.
         for pane in panes.iter().filter(|pane| pane.conversation.is_some()) {
-            record_until(&pair, "the agent process to be recorded", &pane.session, |record| {
-                record["processes"].as_array().is_some_and(|list| list.len() > 1)
-            })
+            record_until(
+                &pair,
+                "the agent process to be recorded",
+                &pane.session,
+                |record| {
+                    record["processes"]
+                        .as_array()
+                        .is_some_and(|list| list.len() > 1)
+                },
+            )
             .await;
         }
     }
@@ -561,7 +592,9 @@ async fn forced_kill(ignore_hangup: bool, wait_for_record: bool) {
         if ignore_hangup {
             // A survivor keeps the conversation: it must never be resumed beside itself.
             for pane in &panes {
-                let Some(id) = &pane.conversation else { continue };
+                let Some(id) = &pane.conversation else {
+                    continue;
+                };
                 let session = session_of(&owner_layout(&pair, None).await.1, &pane.leaf);
                 session_row_until(&pair, &session, |row| {
                     row["continuity"]["state"] == "interrupted"
@@ -574,9 +607,17 @@ async fn forced_kill(ignore_hangup: bool, wait_for_record: bool) {
                 let DaemonResponse::Error { code, details, .. } = &response else {
                     panic!("expected a conflict naming {session}, round {round}: {response:?}");
                 };
-                assert_eq!(code.as_deref(), Some("AGENT_SESSION_CONFLICT"), "{response:?}");
+                assert_eq!(
+                    code.as_deref(),
+                    Some("AGENT_SESSION_CONFLICT"),
+                    "{response:?}"
+                );
                 let details = details.as_ref().expect("conflict details");
-                assert_eq!(details["existingSessionId"], session.as_str(), "{response:?}");
+                assert_eq!(
+                    details["existingSessionId"],
+                    session.as_str(),
+                    "{response:?}"
+                );
                 assert_eq!(details["survivorPid"], live[0].pid, "{response:?}");
                 assert_eq!(pair.stubs.starts(id), 1, "resumed twice, round {round}");
             }
@@ -629,7 +670,10 @@ async fn scenario_c_offline_client_returns_after_recovery() {
     pair.restart_owner().await;
     let restored = assert_restored(&pair, &panes, &before).await;
     pair.viewer.start().await;
-    assert_eq!(leaves(&viewer_layout(&pair, None).await.1), leaves(&restored));
+    assert_eq!(
+        leaves(&viewer_layout(&pair, None).await.1),
+        leaves(&restored)
+    );
     for pane in &panes {
         let (status, body) = pair
             .gateway(&format!("/api/v1/sessions/{}", pane.session))
@@ -657,24 +701,36 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     let kept = spawn(&pair, "kept", None).await;
     publish_from_owner(
         &pair,
-        json!([tab("a", "terminal", leaf(&closed)), tab("b", "terminal", leaf(&exited)),
-            tab("c", "terminal", leaf(&quit)), tab("d", "terminal", leaf(&kept))]),
+        json!([
+            tab("a", "terminal", leaf(&closed)),
+            tab("b", "terminal", leaf(&exited)),
+            tab("c", "terminal", leaf(&quit)),
+            tab("d", "terminal", leaf(&kept))
+        ]),
     )
     .await;
     record_until(&pair, "the agent to be observed", &quit.session, |record| {
-        record["processes"].as_array().is_some_and(|list| list.len() > 1)
+        record["processes"]
+            .as_array()
+            .is_some_and(|list| list.len() > 1)
     })
     .await;
     pair.stubs.tell(quit.pid, "exit 0");
-    record_until(&pair, "the agent's quit to be recorded", &quit.session, |record| {
-        record["kind"] == "shell" && record["agentEndedAtMs"].is_number()
-    })
+    record_until(
+        &pair,
+        "the agent's quit to be recorded",
+        &quit.session,
+        |record| record["kind"] == "shell" && record["agentEndedAtMs"].is_number(),
+    )
     .await;
     let response = pair
         .owner
         .request(json!({"type": "close", "sessionId": closed.session, "removePanes": true}))
         .await;
-    assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+    assert!(
+        !matches!(response, DaemonResponse::Error { .. }),
+        "{response:?}"
+    );
     let exit_pid = exited.pid;
     #[cfg(not(windows))]
     pair.stubs.tell(exit_pid, "exit 0");
@@ -686,7 +742,10 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
             .request(json!({"type": "write", "sessionId": exited.session,
                 "data": "ZXhpdCAwDQ=="}))
             .await;
-        assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+        assert!(
+            !matches!(response, DaemonResponse::Error { .. }),
+            "{response:?}"
+        );
     }
     pair.stubs
         .until("exit 0", |stubs| {
@@ -697,9 +756,12 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
         leaves(tabs).iter().all(|row| row.2 != closed.session)
     })
     .await;
-    record_until(&pair, "the exit to be recorded", &exited.session, |record| {
-        record["state"] == "exited"
-    })
+    record_until(
+        &pair,
+        "the exit to be recorded",
+        &exited.session,
+        |record| record["state"] == "exited",
+    )
     .await;
     // Rebooted within 30 s of the exit.
     pair.owner.kill();
@@ -713,7 +775,10 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     })
     .await;
     for gone in ["closed", "exited"] {
-        assert!(leaves(&tabs).iter().all(|row| row.1 != gone), "{gone}: {tabs}");
+        assert!(
+            leaves(&tabs).iter().all(|row| row.1 != gone),
+            "{gone}: {tabs}"
+        );
     }
     assert_eq!(pair.stubs.starts(&pair.conversation(1)), 1);
     let session = session_of(&tabs, "quit");
@@ -832,9 +897,12 @@ async fn probe(pair: &Pair, proxy: &str, generation: u64, stream: &mut Messages,
 #[cfg(unix)]
 async fn worktree_order(pair: &Pair) -> Value {
     let client = pair.owner.client();
-    let view = bounded("the workspace view", client.workspace_view_get(WORKSPACE, None))
-        .await
-        .expect("view");
+    let view = bounded(
+        "the workspace view",
+        client.workspace_view_get(WORKSPACE, None),
+    )
+    .await
+    .expect("view");
     serde_json::to_value(view).unwrap()
 }
 
@@ -899,7 +967,12 @@ async fn scenario_g_handover_keeps_ids_layout_and_marks() {
             "handover lost the process of {leaf}: {stub:?}"
         );
     }
-    assert_eq!(all.len(), seen, "handover started a process: {:?}", &all[seen..]);
+    assert_eq!(
+        all.len(),
+        seen,
+        "handover started a process: {:?}",
+        &all[seen..]
+    );
 }
 
 #[cfg(unix)]
@@ -1002,7 +1075,10 @@ async fn scenario_i_old_requests_and_a_host_without_the_capability() {
     let DaemonResponse::LayoutOk { layout } = old else {
         panic!("layoutGet without pendingLeaves: {old:?}");
     };
-    assert_eq!(leaves(&serde_json::to_value(layout.tabs).unwrap()), leaves(&tabs));
+    assert_eq!(
+        leaves(&serde_json::to_value(layout.tabs).unwrap()),
+        leaves(&tabs)
+    );
     let capabilities = pair
         .operation(json!({"kind": "capabilities"}))
         .await
@@ -1024,18 +1100,25 @@ async fn scenario_i_old_requests_and_a_host_without_the_capability() {
     publish_from_owner(&pair, json!([tab("old", "terminal", leaf(&closed))])).await;
     let proxy = attach(&pair, &closed.session).await;
     let row = session_row_until(&pair, &closed.session, |_| true).await;
-    pair.operation(json!({"kind": "closeSession", "sessionId": closed.session, "request": {
-        "requestId": uuid::Uuid::new_v4(), "daemonEpoch": row["target"]["daemonEpoch"]}}))
-        .await
-        .expect("an older client's close on the owner");
+    pair.operation(
+        json!({"kind": "closeSession", "sessionId": closed.session, "request": {
+        "requestId": uuid::Uuid::new_v4(), "daemonEpoch": row["target"]["daemonEpoch"]}}),
+    )
+    .await
+    .expect("an older client's close on the owner");
     let response = pair
         .viewer
         .request(json!({"type": "close", "sessionId": proxy}))
         .await;
-    assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+    assert!(
+        !matches!(response, DaemonResponse::Error { .. }),
+        "{response:?}"
+    );
     pair.stubs
         .until("closed process to end", |stubs| {
-            stubs.iter().all(|stub| stub.pid != closed.pid || !stub.alive)
+            stubs
+                .iter()
+                .all(|stub| stub.pid != closed.pid || !stub.alive)
         })
         .await;
     let (_, tabs) = owner_layout(&pair, None).await;
@@ -1106,7 +1189,10 @@ async fn close_on_viewer(pair: &Pair, proxy: &str) {
         .viewer
         .request(json!({"type": "close", "sessionId": proxy, "removePanes": true}))
         .await;
-    assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+    assert!(
+        !matches!(response, DaemonResponse::Error { .. }),
+        "{response:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1122,7 +1208,9 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
     // Closed panes, with how often their conversation had started when they were closed.
     let mut closed: Vec<(String, u32, usize)> = Vec::new();
     for round in 0..30 {
-        pair.stubs.round.store(round, std::sync::atomic::Ordering::SeqCst);
+        pair.stubs
+            .round
+            .store(round, std::sync::atomic::Ordering::SeqCst);
         // A pane restored twice is parked by the product, so fresh ones keep arriving. The odd
         // rounds spawn nothing: their kill follows the last restart closely.
         if round % 2 == 0 {
@@ -1139,7 +1227,8 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
         let target = pair.stubs.all().len() + random.gen_range(0..=2);
         let _ = tokio::time::timeout(
             Duration::from_millis(random.gen_range(0..1500)),
-            pair.stubs.until("process events", |stubs| stubs.len() >= target),
+            pair.stubs
+                .until("process events", |stubs| stubs.len() >= target),
         )
         .await;
         let tabs = owner_layout(&pair, None).await.1;
@@ -1152,7 +1241,10 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
         pair.restart_owner().await;
         pair.stubs
             .until("a restore of this round", |stubs| {
-                stubs.iter().skip(mark).any(|stub| conversation_of(stub).is_some())
+                stubs
+                    .iter()
+                    .skip(mark)
+                    .any(|stub| conversation_of(stub).is_some())
             })
             .await;
         if closing {
@@ -1180,7 +1272,10 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
                 .owner
                 .request(json!({"type": "close", "sessionId": session, "removePanes": true}))
                 .await;
-            assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+            assert!(
+                !matches!(response, DaemonResponse::Error { .. }),
+                "{response:?}"
+            );
             closed.push((name, index, starts));
             pair.owner.switch_off(RESTORE_ONE_THEN_HOLD_ENV);
         }
@@ -1192,7 +1287,10 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
     assert_eq!(closed.len(), 3, "seed {seed}");
     for (name, index, starts) in closed {
         let now = pair.stubs.starts(&pair.conversation(index));
-        assert_eq!(now, starts, "seed {seed}: closed pane {name} was started again");
+        assert_eq!(
+            now, starts,
+            "seed {seed}: closed pane {name} was started again"
+        );
     }
 }
 
@@ -1262,10 +1360,12 @@ impl std::fmt::Display for Violation {
 fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Option<Violation> {
     let all = pair.stubs.all();
     for stub in &all {
-        let Some(id) = conversation_of(stub) else { continue };
-        let overlapped = all.iter().find(|other| {
-            stub.beside.contains(&other.pid) && conversation_of(other) == Some(id)
-        });
+        let Some(id) = conversation_of(stub) else {
+            continue;
+        };
+        let overlapped = all
+            .iter()
+            .find(|other| stub.beside.contains(&other.pid) && conversation_of(other) == Some(id));
         if let Some(other) = overlapped {
             let index: u64 = id[24..].parse().unwrap();
             let mut detail = String::new();
@@ -1313,7 +1413,9 @@ async fn scenario_j_without_the_resume_claim_the_duplicate_is_detected() {
     spawn(&pair, "again", Some(1)).await;
     let tabs = owner_layout(&pair, None).await.1;
     assert_eq!(
-        violation(&pair, &[], &tabs).map(|broken| broken.rule).as_deref(),
+        violation(&pair, &[], &tabs)
+            .map(|broken| broken.rule)
+            .as_deref(),
         Some("two live processes of conversation 1")
     );
 }
@@ -1352,10 +1454,16 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
     };
     publish_from_owner(
         &pair,
-        json!([tab("one", "terminal", leaf(&pane)), tab("two", "terminal", leaf(&pane))]),
+        json!([
+            tab("one", "terminal", leaf(&pane)),
+            tab("two", "terminal", leaf(&pane))
+        ]),
     )
     .await;
-    assert_eq!(viewer_layout(&pair, None).await.1.as_array().unwrap().len(), 2);
+    assert_eq!(
+        viewer_layout(&pair, None).await.1.as_array().unwrap().len(),
+        2
+    );
     let pid = process(&pair, &pane).pid;
     let proxy = attach(&pair, &pane.session).await;
     let viewer = pair.viewer.client();
@@ -1369,7 +1477,10 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
             .owner
             .request(json!({"type": "close", "sessionId": pane.session, "removePanes": true}))
             .await;
-        assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+        assert!(
+            !matches!(response, DaemonResponse::Error { .. }),
+            "{response:?}"
+        );
     }
     assert_gone_everywhere(&pair, &pane.session, pid).await;
     if from_viewer {
@@ -1377,17 +1488,22 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
         let listed = bounded("the viewer's session list", client.list_sessions())
             .await
             .expect("sessions");
-        assert!(!listed.contains(&proxy), "the proxy outlived the close: {listed:?}");
+        assert!(
+            !listed.contains(&proxy),
+            "the proxy outlived the close: {listed:?}"
+        );
     } else {
-        message_until(&mut stream, "the second machine's pane to end", |message| {
-            match message {
+        message_until(
+            &mut stream,
+            "the second machine's pane to end",
+            |message| match message {
                 DaemonStreamMessage::Exit { .. } => true,
                 DaemonStreamMessage::RemoteStatus { state, .. } => {
                     format!("{state:?}") == "Expired"
                 }
                 _ => false,
-            }
-        })
+            },
+        )
         .await;
     }
 }

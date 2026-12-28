@@ -1398,7 +1398,9 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         let (ended_tx, ended_rx) = watch::channel(());
-        self.adopted_ends.lock().push((session_id.clone(), ended_rx));
+        self.adopted_ends
+            .lock()
+            .push((session_id.clone(), ended_rx));
         ferryx_foundation::task::spawn(async move {
             let _ended_tx = ended_tx;
             pump_output(
