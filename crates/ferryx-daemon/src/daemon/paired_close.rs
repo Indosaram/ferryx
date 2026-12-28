@@ -166,6 +166,10 @@ pub(super) struct CloseGate {
     flush_waiting: AtomicBool,
     /// When a send last dialed past the host's offline pause.
     forced: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// Why the last send left its intent pending.
+    unanswered: parking_lot::Mutex<Option<String>>,
+    /// Ends the running send as `SEND_BUDGET` does.
+    expired: tokio::sync::Notify,
 }
 
 fn shows(tree: &SharedPane, intent: &CloseIntent) -> bool {
@@ -396,20 +400,24 @@ impl DaemonSessionService {
             loop {
                 // Bounded: a send that hangs would hold the host's gate against later ones.
                 // The next one reuses the request id.
-                let Ok(sent) = tokio::time::timeout(
-                    SEND_BUDGET,
-                    crate::ssh::daemon_route::close_session_as(
-                        &service,
-                        &intent.host_id,
-                        intent.generation,
-                        &target,
-                        true,
-                        &request_id,
-                    ),
-                )
-                .await
-                else {
-                    return self.close_stays_pending();
+                let sending = crate::ssh::daemon_route::close_session_as(
+                    &service,
+                    &intent.host_id,
+                    intent.generation,
+                    &target,
+                    true,
+                    &request_id,
+                );
+                let sent = tokio::select! {
+                    sent = sending => sent,
+                    () = tokio::time::sleep(SEND_BUDGET) => {
+                        *gate.unanswered.lock() = Some("SEND_BUDGET".into());
+                        return self.close_stays_pending();
+                    }
+                    () = gate.expired.notified() => {
+                        *gate.unanswered.lock() = Some("SEND_BUDGET".into());
+                        return self.close_stays_pending();
+                    }
                 };
                 let Err(error) = sent else {
                     break None;
@@ -443,6 +451,7 @@ impl DaemonSessionService {
                 );
                 // A second unknown outcome is a failed close, not a lost answer.
                 if unanswered || (error.ambiguous && error.code != "OPERATION_OUTCOME_UNKNOWN") {
+                    *gate.unanswered.lock() = Some(error.code);
                     return self.close_stays_pending();
                 }
                 break Some(error.code);
@@ -698,6 +707,16 @@ impl DaemonSessionService {
     #[cfg(any(test, feature = "test-support"))]
     pub fn close_senders_for_test(&self, host_id: &str) -> usize {
         Arc::strong_count(&self.close_gate(host_id)).saturating_sub(2)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unanswered_close_for_test(&self, host_id: &str) -> Option<String> {
+        self.close_gate(host_id).unanswered.lock().clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expire_close_send_for_test(&self, host_id: &str) {
+        self.close_gate(host_id).expired.notify_one();
     }
 
     /// A desktop's operation on a paired host, with the same rules for its layout documents.
