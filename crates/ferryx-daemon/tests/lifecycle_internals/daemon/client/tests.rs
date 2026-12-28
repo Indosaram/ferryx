@@ -1151,6 +1151,7 @@ async fn a_silent_handshake_with_an_unknown_owner_is_daemon_busy_and_starts_noth
             epoch: 1,
             supervisor_pid: None,
             supervisor_start_time: None,
+            audit_session_id: None,
         },
     )
     .unwrap();
@@ -1264,6 +1265,7 @@ async fn a_silent_handshake_with_an_alive_owner_is_daemon_busy() {
             epoch: 1,
             supervisor_pid: None,
             supervisor_start_time: None,
+            audit_session_id: None,
         },
     )
     .unwrap();

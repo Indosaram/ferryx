@@ -17,6 +17,104 @@ pub(super) fn owner_publish_held() -> bool {
     }
 }
 
+/// When a new daemon starts inside a live GUI session (e.g. after a macOS
+/// WindowServer restart or console re-login) while an existing live owner is
+/// stranded in an older audit session, ask that predecessor to prepare a
+/// rolling `SCM_RIGHTS` handover so PTYs and authority transfer cleanly into
+/// the active GUI session.
+#[cfg(unix)]
+async fn maybe_prepare_stale_gui_session_handover(socket_path: &Path) -> Option<PathBuf> {
+    use crate::daemon::owner_admission::{
+        classify_owner, current_audit_session_id, current_process_has_live_gui_session,
+        should_take_over_stale_gui_session, AdmissionPaths, OwnerProbe, OwnerState, RuntimeProbe,
+    };
+
+    let candidate_pid = std::process::id();
+    let stale_owner = ferryx_foundation::blocking::run_blocking(move || {
+        let candidate_asid = current_audit_session_id();
+        let candidate_live_gui = current_process_has_live_gui_session();
+        if !candidate_live_gui || candidate_asid.is_none() {
+            return Ok(None);
+        }
+        let paths = AdmissionPaths::for_runtime();
+        let probe = RuntimeProbe { paths: &paths };
+        if !matches!(classify_owner(&probe), OwnerState::Alive { .. }) {
+            return Ok(None);
+        }
+        let Ok(Some(owner)) = probe.read_record() else {
+            return Ok(None);
+        };
+        if !should_take_over_stale_gui_session(
+            &owner,
+            candidate_pid,
+            candidate_asid,
+            candidate_live_gui,
+        ) {
+            return Ok(None);
+        }
+        Ok(Some((owner, candidate_asid)))
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    let (owner, candidate_asid) = stale_owner;
+    tracing::info!(
+        target: crate::daemon::logging::HANDOVER_TARGET,
+        predecessor_pid = owner.pid,
+        predecessor_asid = ?owner.audit_session_id,
+        candidate_asid = ?candidate_asid,
+        "Live daemon belongs to a stale GUI audit session; requesting rolling handover into active session"
+    );
+    let peer = crate::daemon::proxy::LegacyPeer::new(socket_path.to_path_buf(), Vec::new());
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        peer.send_request(&DaemonRequest::PrepareHandover),
+    )
+    .await
+    {
+        Ok(Ok(DaemonResponse::PrepareHandoverOk {
+            legacy_socket_path,
+            active_sessions,
+        })) => {
+            tracing::info!(
+                target: crate::daemon::logging::HANDOVER_TARGET,
+                predecessor_pid = owner.pid,
+                active_sessions = active_sessions.len(),
+                legacy_socket = %legacy_socket_path,
+                "Predecessor prepared rolling handover for GUI session migration"
+            );
+            Some(PathBuf::from(legacy_socket_path))
+        }
+        Ok(Ok(other)) => {
+            tracing::warn!(
+                target: crate::daemon::logging::HANDOVER_TARGET,
+                predecessor_pid = owner.pid,
+                response = ?other,
+                "Stale-GUI-session handover refused by predecessor; leaving predecessor intact"
+            );
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: crate::daemon::logging::HANDOVER_TARGET,
+                predecessor_pid = owner.pid,
+                %error,
+                "Failed to request stale-GUI-session handover from predecessor; leaving predecessor intact"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: crate::daemon::logging::HANDOVER_TARGET,
+                predecessor_pid = owner.pid,
+                "Timed out requesting stale-GUI-session handover from predecessor; leaving predecessor intact"
+            );
+            None
+        }
+    }
+}
+
 impl DaemonServer {
     /// Records why this daemon is going away, then flushes the state that outlives it.
     ///
@@ -195,6 +293,18 @@ impl DaemonServer {
 
         let socket_path = get_socket_path();
         let lock_path = get_lock_path();
+        #[cfg(unix)]
+        if handover_from.is_none() {
+            if let Some(legacy_socket_path) =
+                maybe_prepare_stale_gui_session_handover(&socket_path).await
+            {
+                handover_from = Some(legacy_socket_path);
+                handover_expires_at = Some(
+                    crate::daemon::owner_admission::unix_now_ms()
+                        .saturating_add(crate::daemon::handover_request::REQUEST_TTL_MS),
+                );
+            }
+        }
         // A committed HandoverCandidate serves the predecessor's own public listener and holds
         // its locks through the descriptors it inherited (todo 8): no bind and no lock
         // acquisition happen after commit, so the locks are never free and the public socket

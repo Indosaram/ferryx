@@ -32,6 +32,7 @@ impl FakeProbe {
             epoch: 1,
             supervisor_pid: None,
             supervisor_start_time: None,
+            audit_session_id: None,
         }));
         self
     }
@@ -418,6 +419,7 @@ fn atomic_record_round_trips_and_is_private() {
         epoch: 3,
         supervisor_pid: Some(4),
         supervisor_start_time: Some(5),
+        audit_session_id: Some(100_002),
     };
     write_record_atomic(&path, &record).unwrap();
     assert_eq!(read_record::<OwnerRecord>(&path).unwrap(), Some(record));
@@ -857,6 +859,7 @@ async fn owner_publication_retries_until_published_and_admits_nothing_meanwhile(
             epoch: 1,
             supervisor_pid: None,
             supervisor_start_time: None,
+            audit_session_id: None,
         },
     )
     .unwrap();
@@ -1106,4 +1109,68 @@ fn legacy_migration_runs_under_admission_with_the_classified_owner() {
             );
         }
     }
+}
+
+#[test]
+fn stale_gui_session_takeover_requires_live_gui_candidate_and_different_audit_session() {
+    let owner = OwnerRecord {
+        pid: 4451,
+        start_time: 100,
+        generation_key: "2026.1228.1-25f6f80a".into(),
+        epoch: 1,
+        supervisor_pid: None,
+        supervisor_start_time: None,
+        audit_session_id: Some(100_002),
+    };
+
+    // Different audit session + live GUI candidate -> hand over.
+    assert!(should_take_over_stale_gui_session(
+        &owner,
+        9999,
+        Some(100_003),
+        true
+    ));
+    // Non-GUI candidate (SSH/cron/background) -> never steal.
+    assert!(!should_take_over_stale_gui_session(
+        &owner,
+        9999,
+        Some(100_003),
+        false
+    ));
+    // Same audit session -> duplicate launch must not take over.
+    assert!(!should_take_over_stale_gui_session(
+        &owner,
+        9999,
+        Some(100_002),
+        true
+    ));
+    // Same pid -> never take over from self.
+    assert!(!should_take_over_stale_gui_session(
+        &owner,
+        4451,
+        Some(100_003),
+        true
+    ));
+    // Missing audit_session_id on candidate or older owner.json -> never take over.
+    assert!(!should_take_over_stale_gui_session(
+        &owner, 9999, None, true
+    ));
+    let legacy_owner = OwnerRecord {
+        audit_session_id: None,
+        ..owner
+    };
+    assert!(!should_take_over_stale_gui_session(
+        &legacy_owner,
+        9999,
+        Some(100_003),
+        true
+    ));
+}
+
+#[test]
+fn legacy_owner_record_json_without_audit_session_id_deserializes_as_none() {
+    let raw = r#"{"pid":10,"startTime":20,"generationKey":"gen-old","epoch":2}"#;
+    let parsed: OwnerRecord = serde_json::from_str(raw).expect("legacy owner.json parses");
+    assert_eq!(parsed.audit_session_id, None);
+    assert_eq!(parsed.pid, 10);
 }

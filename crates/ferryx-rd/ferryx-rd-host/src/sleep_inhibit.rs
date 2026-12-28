@@ -55,13 +55,51 @@ unsafe extern "C" {
         name: core_foundation::string::CFStringRef,
         id: *mut u32,
     ) -> i32;
+    fn IOPMAssertionDeclareUserActivity(
+        name: core_foundation::string::CFStringRef,
+        user_type: u32,
+        id: *mut u32,
+    ) -> i32;
     fn IOPMAssertionRelease(id: u32) -> i32;
+}
+
+/// Declares local user activity so macOS powers on an idle-sleeping display.
+///
+/// `PreventUserIdleDisplaySleep` alone only prevents future sleep; it does not
+/// wake a display that is already asleep when a remote viewer connects. The
+/// returned assertion ID is timed and auto-released by `powerd`, and Apple
+/// documents passing the previous ID back on subsequent declarations.
+#[cfg(target_os = "macos")]
+pub(crate) fn wake_display() -> bool {
+    use core_foundation::{base::TCFType, string::CFString};
+
+    const IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+    static WAKE_ASSERTION_ID: Mutex<u32> = Mutex::new(0);
+
+    let name = CFString::new("Ferryx remote desktop display wake");
+    let mut id = WAKE_ASSERTION_ID.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `name` stays alive across the call and `id` points to a valid
+    // `IOPMAssertionID` initialized to 0 or the previous declaration's ID.
+    let status = unsafe {
+        IOPMAssertionDeclareUserActivity(
+            name.as_concrete_TypeRef(),
+            IOPM_USER_ACTIVE_LOCAL,
+            &mut *id,
+        )
+    };
+    if status != 0 {
+        tracing::warn!(status, "IOPMAssertionDeclareUserActivity failed");
+        return false;
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]
 impl Native {
     fn acquire() -> std::io::Result<Self> {
         use core_foundation::{base::TCFType, string::CFString};
+        // Wake an already-sleeping display before holding it awake.
+        let _ = wake_display();
         let kind = CFString::new("PreventUserIdleDisplaySleep");
         let name = CFString::new("MahoRD active remote session");
         let mut id = 0;

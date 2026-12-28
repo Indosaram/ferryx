@@ -288,6 +288,30 @@ pub mod platform {
     extern "C" {
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_getClass(name: *const std::ffi::c_char) -> *const c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *const c_void;
+        fn objc_msgSend(obj: *const c_void, sel: *const c_void) -> *const c_void;
+    }
+
+    /// Queries `+[NSPasteboard generalPasteboard]` without panicking when
+    /// AppKit returns `nil` (non-Aqua / detached WindowServer session).
+    /// Must be called inside `autoreleasepool`; the borrowed reference stays
+    /// valid for the pool's lifetime.
+    unsafe fn general_pasteboard<'a>() -> Result<&'a NSPasteboard, ClipboardError> {
+        let cls = objc_getClass(c"NSPasteboard".as_ptr());
+        if cls.is_null() {
+            return Err(ClipboardError::Unavailable(
+                "NSPasteboard class unavailable".to_owned(),
+            ));
+        }
+        let sel = sel_registerName(c"generalPasteboard".as_ptr());
+        let raw = objc_msgSend(cls, sel);
+        if raw.is_null() {
+            return Err(ClipboardError::Unavailable(
+                "macOS pasteboard unavailable in this session".to_owned(),
+            ));
+        }
+        Ok(&*raw.cast::<NSPasteboard>())
     }
 
     struct AutoreleasePoolGuard(*mut c_void);
@@ -313,7 +337,8 @@ pub mod platform {
     impl PlatformClipboard for SystemClipboard {
         fn snapshot(&self) -> Result<ClipboardSnapshot, ClipboardError> {
             autoreleasepool(|| {
-                let pasteboard = NSPasteboard::generalPasteboard();
+                // SAFETY: called inside `autoreleasepool`; `pasteboard` is only borrowed here.
+                let pasteboard = unsafe { general_pasteboard()? };
                 let change_count = pasteboard.changeCount() as u64;
                 let types = pasteboard
                     .types()
@@ -338,7 +363,8 @@ pub mod platform {
 
         fn set_text(&self, text: &str) -> Result<u64, ClipboardError> {
             autoreleasepool(|| {
-                let pasteboard = NSPasteboard::generalPasteboard();
+                // SAFETY: called inside `autoreleasepool`; `pasteboard` is only borrowed here.
+                let pasteboard = unsafe { general_pasteboard()? };
                 let text = NSString::from_str(text);
                 unsafe {
                     pasteboard.clearContents();

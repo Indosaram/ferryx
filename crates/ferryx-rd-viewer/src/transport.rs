@@ -42,6 +42,9 @@ pub const RD_REPAIR_REQUIRED: &str = "RD_REPAIR_REQUIRED";
 pub const RD_NOT_FOUND: &str = "RD_NOT_FOUND";
 pub const RD_CONNECT_FAILED: &str = "RD_CONNECT_FAILED";
 pub const RD_HOST_START_FAILED: &str = "RD_HOST_START_FAILED";
+pub const RD_NO_DISPLAY: &str = "RD_NO_DISPLAY";
+pub const RD_DISPLAY_SESSION_UNAVAILABLE: &str = "RD_DISPLAY_SESSION_UNAVAILABLE";
+pub const RD_PERMISSION_DENIED: &str = "RD_PERMISSION_DENIED";
 
 pub fn rd_error(code: &str, message: impl Into<String>) -> IpcError {
     IpcError::new(IpcErrorCode::Custom(code.to_owned()), message)
@@ -59,6 +62,18 @@ pub fn map_client_error(error: &ClientError) -> IpcError {
         | ("TIMEOUT", _)
         | ("MACHINE_SERVICE_UNAVAILABLE", _)
         | ("RATE_LIMITED", _) => (RD_HOST_OFFLINE, "The paired host is not reachable"),
+        ("RD_PERMISSION_DENIED", _) => (
+            RD_PERMISSION_DENIED,
+            "Screen Recording permission is not granted to Ferryx on that machine",
+        ),
+        ("RD_NO_DISPLAY", _) => (
+            RD_NO_DISPLAY,
+            "No active display is available on that machine (display asleep or lid closed)",
+        ),
+        ("RD_DISPLAY_SESSION_UNAVAILABLE", _) => (
+            RD_DISPLAY_SESSION_UNAVAILABLE,
+            "That machine's Ferryx daemon lost its macOS GUI display session; restart Ferryx on that machine",
+        ),
         ("RD_HOST_UNAVAILABLE", _) => (
             RD_HOST_START_FAILED,
             "That machine's remote desktop host could not start",
@@ -1907,6 +1922,22 @@ mod tests {
                 "RD_HOST_UNAVAILABLE"
             ))),
             RD_HOST_START_FAILED
+        );
+        assert_eq!(
+            code_of(&map_client_error(&ClientError::local("RD_NO_DISPLAY"))),
+            RD_NO_DISPLAY
+        );
+        assert_eq!(
+            code_of(&map_client_error(&ClientError::local(
+                "RD_DISPLAY_SESSION_UNAVAILABLE"
+            ))),
+            RD_DISPLAY_SESSION_UNAVAILABLE
+        );
+        assert_eq!(
+            code_of(&map_client_error(&ClientError::local(
+                "RD_PERMISSION_DENIED"
+            ))),
+            RD_PERMISSION_DENIED
         );
     }
 

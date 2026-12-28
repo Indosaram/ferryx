@@ -463,6 +463,8 @@ pub enum CaptureError {
     Unsupported,
     #[error("Screen Recording access is not granted")]
     PermissionDenied,
+    #[error("macOS GUI display session is unavailable (daemon needs restart in active session)")]
+    DisplaySessionUnavailable,
     #[error("no display is available")]
     NoDisplay,
     #[error("ScreenCaptureKit failed: {0}")]
@@ -471,6 +473,36 @@ pub enum CaptureError {
     Timeout,
     #[error("capture startup cancelled")]
     Cancelled,
+}
+
+impl CaptureError {
+    /// Machine-readable diagnostic code propagated across the gateway and viewer.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "RD_PERMISSION_DENIED",
+            Self::DisplaySessionUnavailable => "RD_DISPLAY_SESSION_UNAVAILABLE",
+            Self::NoDisplay => "RD_NO_DISPLAY",
+            Self::Unsupported | Self::ScreenCaptureKit(_) | Self::Timeout | Self::Cancelled => {
+                "RD_HOST_UNAVAILABLE"
+            }
+        }
+    }
+}
+
+/// Maps a stringified capture/session error back to its structured gateway code.
+pub fn classify_capture_error_message(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("screen recording") || lower.contains("permission") {
+        "RD_PERMISSION_DENIED"
+    } else if lower.contains("display session is unavailable")
+        || lower.contains("rd_display_session_unavailable")
+    {
+        "RD_DISPLAY_SESSION_UNAVAILABLE"
+    } else if lower.contains("no display is available") || lower.contains("rd_no_display") {
+        "RD_NO_DISPLAY"
+    } else {
+        "RD_HOST_UNAVAILABLE"
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -538,8 +570,117 @@ mod macos {
     };
     use std::ptr::NonNull;
 
+    use crate::virtual_display_macos::{VirtualDisplay, VirtualDisplayLease};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGSessionCopyCurrentDictionary() -> *const std::ffi::c_void;
+        fn CGDisplayIsAsleep(display: u32) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+
+    /// Maximum wait for an idle-sleeping display to wake after declaring user activity.
+    const DISPLAY_WAKE_BUDGET: Duration = Duration::from_secs(3);
+    /// Maximum wait for ScreenCaptureKit to observe a freshly created `CGVirtualDisplay`.
+    const VIRTUAL_DISPLAY_READY_BUDGET: Duration = Duration::from_secs(3);
+    const DISPLAY_POLL_STEP: Duration = Duration::from_millis(150);
+
+    /// Whether this process is currently attached to a live macOS Aqua GUI session.
+    ///
+    /// Returns `false` inside a LaunchDaemon, pre-login context, or an orphaned
+    /// daemon stranded in a pre-WindowServer-restart Mach bootstrap namespace
+    /// (where `CGSessionCopyCurrentDictionary()` returns `NULL` and
+    /// `SCShareableContent` hangs indefinitely).
+    pub(super) fn has_live_gui_session() -> bool {
+        // SAFETY: `CGSessionCopyCurrentDictionary` takes no arguments and returns
+        // a +1 `CFDictionaryRef` or `NULL`. When non-null we release it once.
+        let dict = unsafe { CGSessionCopyCurrentDictionary() };
+        if dict.is_null() {
+            return false;
+        }
+        // SAFETY: `dict` is a valid non-null `CFTypeRef` returned above.
+        unsafe { CFRelease(dict) };
+        true
+    }
+
+    fn wait_step_cancellable(
+        stop: &AtomicBool,
+        deadline: Instant,
+        step: Duration,
+    ) -> Result<(), CaptureError> {
+        let target = Instant::now() + step;
+        let wait_until = target.min(deadline);
+        loop {
+            check_start(stop, deadline)?;
+            let now = Instant::now();
+            if now >= wait_until {
+                return Ok(());
+            }
+            let slice = wait_until
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            std::thread::sleep(slice);
+        }
+    }
+
+    unsafe fn fetch_shareable_content(
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Retained<SCShareableContent>, CaptureError> {
+        let (content_tx, content_rx) =
+            mpsc::sync_channel::<Result<Retained<SCShareableContent>, String>>(1);
+        let completion = RcBlock::new(
+            move |content: *mut SCShareableContent, error: *mut NSError| {
+                if !error.is_null() {
+                    let msg = (*error).localizedDescription().to_string();
+                    let _ = content_tx.send(Err(msg));
+                } else if !content.is_null() {
+                    let retained =
+                        Retained::retain(content).ok_or_else(|| "null shareable content".into());
+                    // Send failure releases the late retained content.
+                    let _ = content_tx.send(retained);
+                } else {
+                    let _ = content_tx.send(Err("null content and null error".into()));
+                }
+            },
+        );
+        SCShareableContent::getShareableContentWithCompletionHandler(&completion);
+        wait_for_callback(
+            content_rx,
+            stop,
+            deadline.min(Instant::now() + Duration::from_secs(5)),
+        )
+    }
+
+    unsafe fn pick_sc_display(
+        content: &SCShareableContent,
+        explicit_id: Option<u32>,
+        preferred_id: Option<u32>,
+    ) -> Option<Retained<objc2_screen_capture_kit::SCDisplay>> {
+        let displays = content.displays();
+        let count = displays.count();
+        if count == 0 {
+            return None;
+        }
+        if let Some(target_id) = explicit_id {
+            return (0..count)
+                .map(|index| displays.objectAtIndex(index))
+                .find(|display| display.displayID() == target_id);
+        }
+        if let Some(pref_id) = preferred_id {
+            if let Some(found) = (0..count)
+                .map(|index| displays.objectAtIndex(index))
+                .find(|display| display.displayID() == pref_id)
+            {
+                return Some(found);
+            }
+        }
+        Some(displays.objectAtIndex(0))
     }
 
     struct SinkIvars {
@@ -858,13 +999,30 @@ mod macos {
         _delegate: Retained<StreamDelegate>,
         stopping: Arc<AtomicBool>,
         _queue: dispatch2::DispatchRetained<dispatch2::DispatchQueue>,
+        _virtual_display: Option<VirtualDisplayLease>,
         running: bool,
         #[cfg(test)]
         stop_request: Option<Box<dyn Fn(&block2::DynBlock<dyn Fn(*mut NSError)>)>>,
     }
 
     impl MacScreenCapture {
+        /// Fast, non-blocking preflight check of Screen Recording access and
+        /// Aqua GUI session attachment. Safe to call from host health/state checks.
+        pub fn host_capture_health() -> Result<(), CaptureError> {
+            if !has_live_gui_session() {
+                return Err(CaptureError::DisplaySessionUnavailable);
+            }
+            // SAFETY: CoreGraphics preflight has no arguments or ownership transfer.
+            if !unsafe { CGPreflightScreenCaptureAccess() } {
+                return Err(CaptureError::PermissionDenied);
+            }
+            Ok(())
+        }
+
         pub fn display_info() -> Result<DisplayInfo, CaptureError> {
+            if !has_live_gui_session() {
+                return Err(CaptureError::DisplaySessionUnavailable);
+            }
             Self::display_info_for(CGDisplay::main().id)
         }
 
@@ -1003,48 +1161,116 @@ mod macos {
             deadline: Instant,
         ) -> Result<(Self, CaptureOutputs), CaptureError> {
             check_start(stop, deadline)?;
-            // SAFETY: CoreGraphics preflight has no arguments or ownership transfer.
-            if !unsafe { CGPreflightScreenCaptureAccess() } {
-                return Err(CaptureError::PermissionDenied);
+            Self::host_capture_health()?;
+            let preferred_id = config.display_id.unwrap_or_else(|| CGDisplay::main().id);
+            // If the target display is currently asleep, proactively declare
+            // user activity so macOS can power it back on before SCK queries it.
+            if preferred_id != 0 && unsafe { CGDisplayIsAsleep(preferred_id) } {
+                let _ = crate::sleep_inhibit::wake_display();
             }
-            let selected_id = config.display_id.unwrap_or_else(|| CGDisplay::main().id);
-            let display_info = Self::display_info_for(selected_id)?;
 
             // SAFETY: SCK callback arguments are borrowed only during invocation;
             // retained values own every object crossing the callback boundary.
             objc2::rc::autoreleasepool(|_| unsafe {
-                let (content_tx, content_rx) =
-                    mpsc::sync_channel::<Result<Retained<SCShareableContent>, String>>(1);
-                let completion = RcBlock::new(
-                    move |content: *mut SCShareableContent, error: *mut NSError| {
-                        if !error.is_null() {
-                            let msg = (*error).localizedDescription().to_string();
-                            let _ = content_tx.send(Err(msg));
-                        } else if !content.is_null() {
-                            let retained = Retained::retain(content)
-                                .ok_or_else(|| "null shareable content".into());
-                            // Send failure releases the late retained content.
-                            let _ = content_tx.send(retained);
-                        } else {
-                            let _ = content_tx.send(Err("null content and null error".into()));
-                        }
-                    },
+                let mut virtual_display: Option<VirtualDisplayLease> = None;
+                let mut content = fetch_shareable_content(stop, deadline)?;
+                let mut target = pick_sc_display(
+                    &content,
+                    config.display_id,
+                    (preferred_id != 0).then_some(preferred_id),
                 );
-                SCShareableContent::getShareableContentWithCompletionHandler(&completion);
-                let content = wait_for_callback(
-                    content_rx,
-                    stop,
-                    deadline.min(Instant::now() + Duration::from_secs(5)),
-                )?;
-                let displays = content.displays();
-                if displays.count() == 0 {
-                    return Err(CaptureError::NoDisplay);
+
+                // Retry briefly after waking an idle-sleeping display.
+                if target.is_none() {
+                    let woke = crate::sleep_inhibit::wake_display();
+                    if woke {
+                        let wake_deadline = deadline.min(Instant::now() + DISPLAY_WAKE_BUDGET);
+                        while target.is_none() && Instant::now() < wake_deadline {
+                            wait_step_cancellable(stop, wake_deadline, DISPLAY_POLL_STEP)?;
+                            content = fetch_shareable_content(stop, deadline)?;
+                            let current_main = CGDisplay::main().id;
+                            target = pick_sc_display(
+                                &content,
+                                config.display_id,
+                                config
+                                    .display_id
+                                    .or((current_main != 0).then_some(current_main)),
+                            );
+                        }
+                    }
                 }
-                let main_id = selected_id;
-                let display = (0..displays.count())
-                    .map(|index| displays.objectAtIndex(index))
-                    .find(|display| display.displayID() == main_id)
-                    .ok_or(CaptureError::NoDisplay)?;
+
+                // Clamshell-closed MacBook or headless Mac with zero active displays:
+                // create an on-demand CGVirtualDisplay for this capture's lifetime.
+                if target.is_none()
+                    && config.display_id.is_none()
+                    && content.displays().count() == 0
+                {
+                    let (req_w, req_h) = if video {
+                        (config.width, config.height)
+                    } else {
+                        (0, 0)
+                    };
+                    let req_fps = if config.frames_per_second > 0 {
+                        f64::from(config.frames_per_second)
+                    } else {
+                        crate::virtual_display_macos::DEFAULT_VIRTUAL_REFRESH_HZ
+                    };
+                    if let Some(vd) = VirtualDisplay::acquire(req_w, req_h, req_fps) {
+                        let vd_id = vd.display_id();
+                        let vd_deadline =
+                            deadline.min(Instant::now() + VIRTUAL_DISPLAY_READY_BUDGET);
+                        while target.is_none() && Instant::now() < vd_deadline {
+                            wait_step_cancellable(stop, vd_deadline, DISPLAY_POLL_STEP)?;
+                            content = fetch_shareable_content(stop, deadline)?;
+                            target = pick_sc_display(&content, Some(vd_id), Some(vd_id));
+                        }
+                        if target.is_some() {
+                            virtual_display = Some(vd);
+                        }
+                    }
+                }
+
+                let display = target.ok_or(CaptureError::NoDisplay)?;
+                let actual_id = display.displayID();
+                if virtual_display.is_none() {
+                    virtual_display = VirtualDisplay::retain_if_matching(actual_id);
+                }
+                let display_info = match Self::display_info_for(actual_id) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        let (w, h) = virtual_display
+                            .as_ref()
+                            .map(|vd| vd.dimensions())
+                            .unwrap_or((
+                                display.width().max(0) as u32,
+                                display.height().max(0) as u32,
+                            ));
+                        if w == 0 || h == 0 {
+                            return Err(CaptureError::NoDisplay);
+                        }
+                        DisplayInfo {
+                            desktop_x: 0,
+                            desktop_y: 0,
+                            logical_width: w,
+                            logical_height: h,
+                            pixel_width: w,
+                            pixel_height: h,
+                            scale_factor_milli: 1_000,
+                        }
+                    }
+                };
+
+                let stream_width = if config.width > 0 {
+                    config.width
+                } else {
+                    display_info.pixel_width
+                };
+                let stream_height = if config.height > 0 {
+                    config.height
+                } else {
+                    display_info.pixel_height
+                };
 
                 let filter = SCContentFilter::initWithDisplay_excludingWindows(
                     SCContentFilter::alloc(),
@@ -1052,8 +1278,8 @@ mod macos {
                     &NSArray::new(),
                 );
                 let stream_config = SCStreamConfiguration::new();
-                stream_config.setWidth(config.width as usize);
-                stream_config.setHeight(config.height as usize);
+                stream_config.setWidth(stream_width as usize);
+                stream_config.setHeight(stream_height as usize);
                 // Surface mode parks one surface in the latest slot and one in
                 // the encoder, so SCK needs a deeper pool to keep producing.
                 stream_config.setQueueDepth(if surface_mode { 5 } else { 3 });
@@ -1125,6 +1351,7 @@ mod macos {
                     _delegate: delegate,
                     stopping,
                     _queue: queue,
+                    _virtual_display: virtual_display,
                     running: false,
                     #[cfg(test)]
                     stop_request: None,
@@ -1288,6 +1515,7 @@ mod macos {
                     _delegate: delegate,
                     stopping,
                     _queue: dispatch2::DispatchQueue::new("ferryx-rd-host.stop-test", None),
+                    _virtual_display: None,
                     running: true,
                     stop_request: Some(Box::new(request)),
                 },
@@ -1752,6 +1980,31 @@ mod handoff_tests {
     }
 
     #[test]
+    fn capture_error_codes_and_message_classification_stay_aligned() {
+        assert_eq!(
+            CaptureError::PermissionDenied.error_code(),
+            "RD_PERMISSION_DENIED"
+        );
+        assert_eq!(
+            CaptureError::DisplaySessionUnavailable.error_code(),
+            "RD_DISPLAY_SESSION_UNAVAILABLE"
+        );
+        assert_eq!(CaptureError::NoDisplay.error_code(), "RD_NO_DISPLAY");
+        assert_eq!(
+            classify_capture_error_message(&CaptureError::PermissionDenied.to_string()),
+            "RD_PERMISSION_DENIED"
+        );
+        assert_eq!(
+            classify_capture_error_message(&CaptureError::DisplaySessionUnavailable.to_string()),
+            "RD_DISPLAY_SESSION_UNAVAILABLE"
+        );
+        assert_eq!(
+            classify_capture_error_message(&CaptureError::NoDisplay.to_string()),
+            "RD_NO_DISPLAY"
+        );
+    }
+
+    #[test]
     fn source_instant_maps_presentation_time_onto_the_monotonic_clock() {
         let now = Instant::now();
         // A sample captured 8 ms before the host clock's current reading.
@@ -1770,6 +2023,10 @@ mod handoff_tests {
 
 #[cfg(not(target_os = "macos"))]
 impl ScreenCapture {
+    pub fn host_capture_health() -> Result<(), CaptureError> {
+        Err(CaptureError::Unsupported)
+    }
+
     pub fn display_info() -> Result<DisplayInfo, CaptureError> {
         Err(CaptureError::Unsupported)
     }

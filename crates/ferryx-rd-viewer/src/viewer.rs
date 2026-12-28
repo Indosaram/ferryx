@@ -1348,6 +1348,18 @@ fn run_session(
                 Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(_))) => {
                     ended = Some("The host ended the session".to_owned());
                 }
+                Ok(SessionEvent::StreamConfig(ControlMessage::StreamConfigError(error))) => {
+                    if let Some(detail) = error.message.strip_prefix("capture-failed: ") {
+                        ended = Some(format_host_capture_error(detail));
+                    } else {
+                        tracing::warn!(
+                            request_id = error.request_id,
+                            code = ?error.error_code,
+                            message = %error.message,
+                            "remote desktop host reported stream config error"
+                        );
+                    }
+                }
                 Ok(SessionEvent::StreamConfig(ControlMessage::StreamOptionsActive(active))) => {
                     if should_reset_decoder(last_active.as_ref(), &active) {
                         // Codec or size changed: the next keyframe builds a fresh decoder.
@@ -1806,6 +1818,21 @@ fn decode_loop(context: DecodeContext) {
                 shared.send_last_picture(&frames);
             }
         }
+    }
+}
+
+/// Formats a host-reported fatal capture error into an actionable viewer message.
+fn format_host_capture_error(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("screen recording") || lower.contains("permission") {
+        "Screen Recording permission is not granted to Ferryx on the host".to_owned()
+    } else if lower.contains("display session is unavailable") {
+        "The host's Ferryx daemon lost its macOS GUI display session; restart Ferryx on the host"
+            .to_owned()
+    } else if lower.contains("no display is available") {
+        "No active display is available on the host (display asleep or lid closed)".to_owned()
+    } else {
+        format!("Host screen capture failed: {detail}")
     }
 }
 
@@ -2270,5 +2297,25 @@ mod tests {
             Err(mpsc::TryRecvError::Disconnected)
         ));
         assert!(shared.begin_sas().is_ok());
+    }
+
+    #[test]
+    fn format_host_capture_error_classifies_known_macos_causes() {
+        assert!(
+            format_host_capture_error("capture failed: no display is available")
+                .contains("No active display")
+        );
+        assert!(format_host_capture_error(
+            "capture failed: Screen Recording access is not granted"
+        )
+        .contains("Screen Recording permission"));
+        assert!(format_host_capture_error(
+            "capture failed: macOS GUI display session is unavailable"
+        )
+        .contains("macOS GUI display session"));
+        assert_eq!(
+            format_host_capture_error("encoder timeout"),
+            "Host screen capture failed: encoder timeout"
+        );
     }
 }
