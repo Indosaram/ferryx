@@ -1897,11 +1897,11 @@ function WorkspaceApp({
     closeTabsToRight,
     closeTabsToLeft,
     splitPane: splitPaneInStore,
-    openBrowserPane,
-    openRemoteBrowserTab,
-    moveTabToGroup,
-    moveTabToSplit,
-    detachPaneToTab,
+    openBrowserPane: openBrowserPaneInStore,
+    openRemoteBrowserTab: openRemoteBrowserTabInStore,
+    moveTabToGroup: moveTabToGroupInStore,
+    moveTabToSplit: moveTabToSplitInStore,
+    detachPaneToTab: detachPaneToTabInStore,
     closePane,
     killSession,
     markWorktreeDeleted,
@@ -1935,7 +1935,9 @@ function WorkspaceApp({
     subscription: "structure",
   });
   // What the user opens replaces a selection still waiting for this project's restore: landing the
-  // older one afterwards would pull them back.
+  // older one afterwards would pull them back. Work the user did not just ask for (a landing
+  // selection, the CLI, a step after an await) uses the `InStore` actions, which leave a newer
+  // selection queued.
   const openTab = useCallback<typeof openTabInStore>((...args) => {
     dropQueuedSelection();
     return openTabInStore(...args);
@@ -1952,6 +1954,26 @@ function WorkspaceApp({
     dropQueuedSelection();
     return openFilePreviewTabInStore(...args);
   }, [dropQueuedSelection, openFilePreviewTabInStore]);
+  const openBrowserPane = useCallback<typeof openBrowserPaneInStore>((...args) => {
+    dropQueuedSelection();
+    return openBrowserPaneInStore(...args);
+  }, [dropQueuedSelection, openBrowserPaneInStore]);
+  const openRemoteBrowserTab = useCallback<typeof openRemoteBrowserTabInStore>((...args) => {
+    dropQueuedSelection();
+    return openRemoteBrowserTabInStore(...args);
+  }, [dropQueuedSelection, openRemoteBrowserTabInStore]);
+  const moveTabToGroup = useCallback<typeof moveTabToGroupInStore>((...args) => {
+    dropQueuedSelection();
+    return moveTabToGroupInStore(...args);
+  }, [dropQueuedSelection, moveTabToGroupInStore]);
+  const moveTabToSplit = useCallback<typeof moveTabToSplitInStore>((...args) => {
+    dropQueuedSelection();
+    return moveTabToSplitInStore(...args);
+  }, [dropQueuedSelection, moveTabToSplitInStore]);
+  const detachPaneToTab = useCallback<typeof detachPaneToTabInStore>((...args) => {
+    dropQueuedSelection();
+    return detachPaneToTabInStore(...args);
+  }, [dropQueuedSelection, detachPaneToTabInStore]);
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
@@ -3997,16 +4019,20 @@ function WorkspaceApp({
        Losing the CAS race is already a normal outcome inside the publisher. */
     onError: (error: unknown) => console.warn("[continuity] desktop selection publish failed", error),
   });
-  const handleContinuityFocusPane = useCallback((tabId: string, leafId: string) => {
+  const focusPaneAndPublish = useCallback((tabId: string, leafId: string) => {
     /* Focusing the pane that is already the committed selection is not a new intent: publishing
        it again would start a GET and a PUT, bump the account revision, and make a phone
        publication in flight lose its CAS for no change at all. */
     if (continuitySelectionRef.current.tabId !== tabId || continuitySelectionRef.current.leafId !== leafId) {
       recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, tabId, leafId });
-      dropQueuedSelection();
     }
     focusPane(tabId, leafId);
-  }, [dropQueuedSelection, focusPane, recordContinuityIntent]);
+  }, [focusPane, recordContinuityIntent]);
+  /** The user's own focus: it also replaces a queued selection, even in the pane already focused. */
+  const handleContinuityFocusPane = useCallback((tabId: string, leafId: string) => {
+    dropQueuedSelection();
+    focusPaneAndPublish(tabId, leafId);
+  }, [dropQueuedSelection, focusPaneAndPublish]);
   /**
    * Pane zoom: the leaf covers its tab and its siblings stay mounted but hidden, so a browser,
    * remote desktop, mail or terminal pane all reach a full-screen form without unmounting. With
@@ -4315,13 +4341,12 @@ function WorkspaceApp({
     state.worktrees,
   ]);
 
-  const handleSelectTerminalTab = useCallback(
+  const showTerminalTab = useCallback(
     (tabId: string) => {
       if (activeRemoteHostRef.current) return;
       const currentState = stateRef.current;
       const tab = currentState.layout.tabs.find((candidate) => candidate.id === tabId);
       if (!tab) return;
-      dropQueuedSelection();
       recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, tabId });
       if (!isTerminalTab(tab)) {
         activateTab(tabId);
@@ -4340,8 +4365,12 @@ function WorkspaceApp({
         .then(() => activateTab(tabId))
         .catch(reportRuntimeError);
     },
-    [activateTab, dropQueuedSelection, ensureTabForWorktree, reportRuntimeError, recordContinuityIntent],
+    [activateTab, ensureTabForWorktree, reportRuntimeError, recordContinuityIntent],
   );
+  const handleSelectTerminalTab = useCallback((tabId: string) => {
+    dropQueuedSelection();
+    showTerminalTab(tabId);
+  }, [dropQueuedSelection, showTerminalTab]);
 
   useEffect(() => {
     let live = true;
@@ -4385,7 +4414,7 @@ function WorkspaceApp({
     const requestedEntryId = pendingRemoteSlug.tabId ?? null;
     setPendingRemoteSlug(null);
     if (pendingRemoteSlug.createTerminal) {
-      runTabOperation(() => openTab(target));
+      runTabOperation(() => openTabInStore(target));
       return;
     }
     if (!isTerminalTabInWorktree(state, target, requestedEntryId)) return;
@@ -4395,7 +4424,7 @@ function WorkspaceApp({
           activateRemoteEntry(requestedEntryId);
         }
       }));
-  }, [activeProject.repoRoot, activeProject.workspaceId, activateRemoteEntry, ensureTabForWorktree, openTab, pendingRemoteSlug, registeredProjectId, registrationError, runTabOperation, selectionMustWait, state.worktrees, state.workspaceId, workspaceRestoreStatus]);
+  }, [activeProject.repoRoot, activeProject.workspaceId, activateRemoteEntry, ensureTabForWorktree, openTabInStore, pendingRemoteSlug, registeredProjectId, registrationError, runTabOperation, selectionMustWait, state.worktrees, state.workspaceId, workspaceRestoreStatus]);
 
   const handleRemoteSelectionRequested = useCallback(
     (payload: RemoteSelectionRequestedPayload) => {
@@ -4553,6 +4582,7 @@ function WorkspaceApp({
           toast.info("Open a project to show this session");
           return;
         }
+        dropQueuedSelection();
         setPendingAdoptions((queue) => [
           ...queue,
           { backendSessionIds: [backendSessionId], activate: true, attemptGenerations: {}, attempts: 0, origin: "supervisor" },
@@ -4814,7 +4844,7 @@ function WorkspaceApp({
         const args = splitAgentArgs(agent.args);
         const label = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
         const startedWorkspaceId = activeProjectRef.current.workspaceId;
-        const tabId = await openTab(
+        const tabId = await openTabInStore(
           targetWorktree,
           label,
           undefined,
@@ -4841,7 +4871,7 @@ function WorkspaceApp({
         reportRuntimeError(error);
       }
     },
-    [openTab, refuseTerminalOpen, reportRuntimeError],
+    [openTabInStore, refuseTerminalOpen, reportRuntimeError],
   );
 
   const handleLaunchAgent = useCallback(
@@ -4851,9 +4881,10 @@ function WorkspaceApp({
         refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
         return;
       }
+      dropQueuedSelection();
       await launchAgentInWorktree(targetWorktree, agent, { accountId });
     },
-    [launchAgentInWorktree, refuseTerminalOpen],
+    [dropQueuedSelection, launchAgentInWorktree, refuseTerminalOpen],
   );
 
   // New chats may start in any project's view; whether a pane shows chat is decided per pane:
@@ -4884,9 +4915,10 @@ function WorkspaceApp({
         refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
         return;
       }
+      dropQueuedSelection();
       await launchAgentInWorktree(targetWorktree, agent, { view: "chat" });
     },
-    [launchAgentInWorktree, refuseTerminalOpen],
+    [dropQueuedSelection, launchAgentInWorktree, refuseTerminalOpen],
   );
 
   const handleNewChatShortcut = useCallback(() => {
@@ -4961,6 +4993,7 @@ function WorkspaceApp({
         setPendingWorktree(worktree);
         return;
       }
+      dropQueuedSelection();
       await refreshWorktrees();
       await openCreatedWorktree({
         owner,
@@ -4973,7 +5006,7 @@ function WorkspaceApp({
         launchAgent: launch ? () => launchAgentByIdInWorktree(worktree, launch.agentId) : undefined,
       }, worktreeSetupIo);
     },
-    [ensureTabForNewWorktree, ensureTabForWorktree, handleSelectProject, launchAgentByIdInWorktree, refreshWorktrees, reportRuntimeError, revealWorktreeProject],
+    [dropQueuedSelection, ensureTabForNewWorktree, ensureTabForWorktree, handleSelectProject, launchAgentByIdInWorktree, refreshWorktrees, reportRuntimeError, revealWorktreeProject],
   );
 
   useEffect(() => {
@@ -5688,6 +5721,7 @@ function WorkspaceApp({
       toast.info("That session has already exited.");
       return;
     }
+    dropQueuedSelection();
     setPendingAdoptions((queue) => [
       ...queue,
       {
@@ -6060,9 +6094,10 @@ function WorkspaceApp({
 
   const handleDuplicateBrowserTab = useCallback(
     (tabId: string, profileId?: string) => {
+      dropQueuedSelection();
       void duplicateBrowserTab(tabId, profileId).catch(reportRuntimeError);
     },
-    [duplicateBrowserTab, reportRuntimeError],
+    [dropQueuedSelection, duplicateBrowserTab, reportRuntimeError],
   );
   const handleNavigateBrowserTab = useCallback(
     (tabId: string, url: string, browserId?: string) => {
@@ -6247,10 +6282,10 @@ function WorkspaceApp({
         // Every caller here is a Remote Desktop surface, which draws over the hidden worktree
         // surface: reveal the panes or the new one lands where the user cannot see it.
         selectActivityMode("worktrees");
-        handleContinuityFocusPane(activeTab.id, leafId);
+        focusPaneAndPublish(activeTab.id, leafId);
       });
     },
-    [handleContinuityFocusPane, handleSplitRemoteDesktop, refuseTerminalOpen, selectActivityMode],
+    [focusPaneAndPublish, handleSplitRemoteDesktop, refuseTerminalOpen, selectActivityMode],
   );
 
   /**
@@ -6294,8 +6329,9 @@ function WorkspaceApp({
       const worktreeTag = tab.worktreeTag;
       // A suspended tab has no backend session: it is restored on the SAME browserId through the
       // shared on-show path, so the pane shows the clicked tab and no other caller creates it twice.
+      dropQueuedSelection();
       return ensureBrowserSessionOnShow(browserId)
-        .then(() => splitPane(targetTabId, targetLeafId, "horizontal", {
+        .then(() => splitPaneInStore(targetTabId, targetLeafId, "horizontal", {
           content: createBrowserPaneContent({
             browserId: tab.browserId,
             url: tab.url,
@@ -6317,7 +6353,7 @@ function WorkspaceApp({
           }
           browserStore.touch(browserId);
           selectActivityMode("worktrees");
-          handleContinuityFocusPane(targetTabId, leafId);
+          focusPaneAndPublish(targetTabId, leafId);
           return { tabId: targetTabId, leafId };
         })
         .catch((error: unknown) => {
@@ -6325,7 +6361,7 @@ function WorkspaceApp({
           return null;
         });
     },
-    [handleContinuityFocusPane, refuseTerminalOpen, reportRuntimeError, selectActivityMode, splitPane],
+    [dropQueuedSelection, focusPaneAndPublish, refuseTerminalOpen, reportRuntimeError, selectActivityMode, splitPaneInStore],
   );
   const handleOpenBrowserBeside = useCallback(
     (browserId: string) => {
@@ -6821,7 +6857,7 @@ function WorkspaceApp({
         col: parsed.col ?? null,
       };
 
-      openFilePreviewTab(source, request);
+      openFilePreviewTabInStore(source, request);
       // Routed to the focused window (emit_to); only that window opens the file.
     }, { target: currentWindowLabel() }).then((cleanup) => {
       if (disposed) cleanup();
@@ -6831,7 +6867,7 @@ function WorkspaceApp({
       disposed = true;
       unlisten?.();
     };
-  }, [openFilePreviewTab, reportRuntimeError]);
+  }, [openFilePreviewTabInStore, reportRuntimeError]);
 
   // Named browser profiles on macOS follow the Chromium engine, which the status read installs
   // from a release bundle; Settings and the sign-in bar announce later installs and removals.
@@ -6896,8 +6932,8 @@ function WorkspaceApp({
         // Only a worktree layout shows this browser (Browser mode has no row for it), and that
         // layout is hidden outside Worktrees mode; selected from there it would stay hidden.
         if (activityModeRef.current !== "worktrees") selectActivityMode("worktrees");
-        handleSelectTerminalTab(resolved.tabId);
-        if (resolved.leafId) handleContinuityFocusPane(resolved.tabId, resolved.leafId);
+        showTerminalTab(resolved.tabId);
+        if (resolved.leafId) focusPaneAndPublish(resolved.tabId, resolved.leafId);
         return;
       }
       if (resolved.target === "browser-mode") {
@@ -6916,7 +6952,7 @@ function WorkspaceApp({
       disposed = true;
       unlisten?.();
     };
-  }, [handleContinuityFocusPane, handleSelectTerminalTab, reportRuntimeError, selectActivityMode]);
+  }, [focusPaneAndPublish, reportRuntimeError, selectActivityMode, showTerminalTab]);
 
   // Terminal links and markdown editors route through routeHttpLink, which needs a live
   // opener to reach the built-in browser; without this registration every link silently
@@ -8782,6 +8818,7 @@ function WorkspaceApp({
           onResume={async (entry: AgentHistoryEntry) => {
             const project = historyProject;
             try {
+              dropQueuedSelection();
               const targetWorktree =
                 (project.workspaceId === activeProjectRef.current.workspaceId ? activeWorktreeRef.current : null) ??
                 stateRef.current.worktrees.find((wt) => resolveWorktreeOwnerId(wt, projectsRef.current, project.workspaceId) === project.workspaceId) ??
@@ -8802,7 +8839,7 @@ function WorkspaceApp({
               const label = agentHistoryProviderLabel(entry.provider);
               if (targetWorktree && project.workspaceId === activeProjectRef.current.workspaceId) {
                 setHistoryProject(null);
-                const tabId = await openTab(targetWorktree, label, undefined, undefined, undefined, {
+                const tabId = await openTabInStore(targetWorktree, label, undefined, undefined, undefined, {
                   cwd: entry.cwd || targetWorktree.path || project.repoRoot,
                   startup: resumeStartup,
                 });
@@ -8824,7 +8861,7 @@ function WorkspaceApp({
                 startup: resumeStartup,
               });
               const tabId = targetWorktree
-                ? await openTab(targetWorktree, label, {
+                ? await openTabInStore(targetWorktree, label, {
                     sessionId: spawned.sessionId,
                     daemonEpoch: spawned.daemonEpoch ?? null,
                     incarnation: spawned.session?.incarnation ?? null,

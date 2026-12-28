@@ -73,6 +73,12 @@ vi.mock("./lib/remoteProject", async (importOriginal) => ({
   ...await importOriginal<typeof import("./lib/remoteProject")>(),
   registerRemoteProject: native.registerRemoteProject,
 }));
+vi.mock("./lib/browserTauri", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./lib/browserTauri")>(),
+  createBrowser: async (request: { url: string }) => ({
+    browserId: "browser-split", url: request.url, title: "", loading: false, canGoBack: false, canGoForward: false, profileId: "default",
+  }),
+}));
 vi.mock("./state/pairedProjectWorktrees", () => ({ listPairedProjectWorktrees: native.listPairedProjectWorktrees }));
 vi.mock("./lib/sshHosts", async (importOriginal) => ({ ...await importOriginal<typeof import("./lib/sshHosts")>(), useSshHosts: () => ({
   hosts: hosts.current, loading: false, error: null, refresh: async () => hosts.current,
@@ -118,10 +124,11 @@ vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: ({ initialSectio
   <button onClick={onClose}>Close settings</button>
   <button onClick={() => onOpenMachineProject?.({ kind: "pairedDaemon", hostId: "h", generation: "1" }, { page: "machines", filter: "all" })}>Open paired project</button>
 </div> }));
-vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTab, onCloseTab, onSplitPane, layout, sessions, onReconnectSshSession, onOpenNewShell, onRefreshSessionIdentity }: {
+vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTab, onCloseTab, onSplitPane, onSplitWithBrowser, layout, sessions, onReconnectSshSession, onOpenNewShell, onRefreshSessionIdentity }: {
   onAddTab: () => void;
   onCloseTab: (tabId: string) => void;
   onSplitPane: (tabId: string, leafId: string, direction: "horizontal") => void;
+  onSplitWithBrowser: (tabId: string, leafId: string, direction: "horizontal") => void;
   layout: import("./lib/types").LayoutState;
   sessions: Record<string, import("./lib/types").TerminalSession>;
   onReconnectSshSession: (sessionId: string) => Promise<void>;
@@ -136,6 +143,12 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
     const leaf = layout.layoutsByTabId![tab.id].activeLeafId!;
     onSplitPane(tab.id, leaf, "horizontal");
   }}>Split remote pane</button>
+  <output data-testid="browser-pane-count">{Object.values(layout.layoutsByTabId ?? {}).flatMap((tab) =>
+    JSON.stringify(tab).match(/"browserId"/g) ?? []).length}</output>
+  <button onClick={() => {
+    const tab = layout.tabs[0];
+    onSplitWithBrowser(tab.id, layout.layoutsByTabId![tab.id].activeLeafId!, "horizontal");
+  }}>Split with browser</button>
 </div>; } }));
 
 import { App } from "./App";
@@ -804,6 +817,24 @@ describe("App SSH project lifecycle", () => {
       await act(async () => { registration.resolve(); await registration.promise; });
       await waitFor(() => expect(getWorkspaceRestoreStatus("other")).toBe("restored"));
       expect(openedPaths()).toEqual(["/other-bravo", "/other-bravo"]);
+    });
+
+    it("does not return to the queued worktree after a browser split", async () => {
+      let gate: Promise<unknown> | undefined;
+      await mountBoth(() => gate);
+      await clickRow("bravo");
+      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
+      await selectProjectRoot("local", "local", "local");
+      act(() => { resetWorkspaceRestore("other"); });
+      const registration = deferred<void>();
+      gate = registration.promise;
+      await clickRow("charlie");
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Split with browser" })); });
+      await waitFor(() => expect(screen.getByTestId("browser-pane-count")).not.toHaveTextContent(/^0$/));
+
+      await act(async () => { registration.resolve(); await registration.promise; });
+      await waitFor(() => expect(getWorkspaceRestoreStatus("other")).toBe("restored"));
+      expect(openedPaths()).toEqual(["/other-bravo"]);
     });
 
     it("opens a worktree at once when the project was already restored", async () => {
