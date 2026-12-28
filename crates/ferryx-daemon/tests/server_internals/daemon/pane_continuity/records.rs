@@ -1,0 +1,546 @@
+//! The life of pane records. Every wait is on the recorder's change signal, never on timing.
+use ferryx_daemon::daemon::pane_continuity::records::{SpawnedPane, ENDED_RECORD_RETENTION_MS};
+use ferryx_daemon::daemon::pane_continuity::store::{
+    ContinuityState, PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
+    PANE_RECORDS_FILE_NAME,
+};
+use ferryx_daemon::daemon::server::DaemonServer;
+use ferryx_daemon::daemon::session_service::DaemonSessionService;
+use std::{sync::Arc, time::Duration};
+
+const BOUND: Duration = Duration::from_secs(30);
+
+struct Daemon {
+    service: Arc<DaemonSessionService>,
+    _server: DaemonServer,
+    root: tempfile::TempDir,
+    _repo: tempfile::TempDir,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let server = DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        server
+            .handle_register_workspace("ws", repo.path().to_str().unwrap())
+            .unwrap();
+        Self {
+            service: server.session_service.clone(),
+            _server: server,
+            root,
+            _repo: repo,
+        }
+    }
+
+    /// The record a daemon starting now would read.
+    fn on_disk(&self, session_id: &str) -> Option<PaneRecord> {
+        PaneContinuityStore::load(self.root.path())
+            .records()
+            .records
+            .get(session_id)
+            .cloned()
+    }
+
+    async fn seed(&self, record: PaneRecord) {
+        let Ok(()) = self
+            .service
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.insert(record.session_id.clone(), record);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Makes every records write fail: a file cannot be renamed over a directory.
+    fn block_writes(&self) {
+        let path = self.root.path().join(PANE_RECORDS_FILE_NAME);
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+    }
+
+    fn unblock_writes(&self) {
+        std::fs::remove_dir(self.root.path().join(PANE_RECORDS_FILE_NAME)).unwrap();
+    }
+
+    async fn committed(
+        &self,
+        session_id: &str,
+        wanted: impl Fn(&PaneRecord) -> bool,
+    ) -> PaneRecord {
+        let mut changed = self.service.pane_records.subscribe();
+        tokio::time::timeout(BOUND, async {
+            loop {
+                let records = self.service.pane_continuity.records();
+                if let Some(record) = records.records.get(session_id).filter(|r| wanted(r)) {
+                    return record.clone();
+                }
+                changed.changed().await.expect("the recorder is alive");
+            }
+        })
+        .await
+        .expect("the record was committed")
+    }
+}
+
+fn pane(session_id: &str) -> PaneRecord {
+    SpawnedPane {
+        session_id,
+        workspace_id: "ws",
+        worktree: None,
+        cwd: "/work".into(),
+        size: (80, 24),
+        client_request_id: session_id,
+        account_id: None,
+        startup: None,
+        pid: None,
+        restore: None,
+    }
+    .into_record()
+}
+
+#[tokio::test]
+async fn exit_code_unknown_is_recorded_as_exited() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    daemon
+        .service
+        .pane_records
+        .process_ended("p", None, false)
+        .await;
+    let record = daemon.on_disk("p").unwrap();
+    assert_eq!((record.state, record.exit_code), (PaneState::Exited, None));
+}
+
+#[tokio::test]
+async fn exit_during_stopping_changes_nothing() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    daemon.service.pane_records.mark_stopping().await;
+    daemon
+        .service
+        .pane_records
+        .process_ended("p", Some(1), false)
+        .await;
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Running);
+    let store = PaneContinuityStore::load(daemon.root.path());
+    assert!(store.records().header.stopping);
+    assert!(store.records().header.stopping_at_ms.is_some());
+}
+
+#[tokio::test]
+async fn an_exit_that_beats_the_running_write_is_not_lost() {
+    let daemon = Daemon::new();
+    daemon.service.pane_records.stage(pane("p"));
+    daemon
+        .service
+        .pane_records
+        .process_ended("p", Some(3), false)
+        .await;
+    daemon.service.pane_records.flush_blocking().unwrap();
+    let record = daemon.on_disk("p").unwrap();
+    assert_eq!((record.state, record.exit_code), (PaneState::Exited, Some(3)));
+}
+
+#[tokio::test]
+async fn a_close_whose_process_survives_returns_the_record_to_running() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    let ticket = daemon
+        .service
+        .pane_records
+        .begin("p", PaneState::Closing)
+        .await
+        .unwrap();
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Closing);
+    daemon.service.pane_records.settle(ticket, true).await;
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Running);
+}
+
+#[tokio::test]
+async fn close_on_failed_interrupted_and_restoring_panes_records_closed() {
+    let daemon = Daemon::new();
+    let cases = [
+        ("failed", PaneState::NotRunning, ContinuityState::Failed),
+        ("interrupted", PaneState::NotRunning, ContinuityState::Interrupted),
+        ("restoring", PaneState::Restoring, ContinuityState::Restoring),
+    ];
+    for (id, state, continuity) in cases {
+        let mut record = pane(id);
+        record.state = state;
+        record.continuity = PaneContinuity {
+            state: continuity,
+            reason: None,
+        };
+        daemon.seed(record).await;
+        daemon.service.handle_close(id).await.unwrap();
+        assert_eq!(daemon.on_disk(id).unwrap().state, PaneState::Closed, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn close_on_a_replaced_id_closes_the_replacement_and_cancels_its_restore() {
+    let daemon = Daemon::new();
+    let mut old = pane("old");
+    old.state = PaneState::NotRunning;
+    old.replacement_id = Some("new".into());
+    daemon.seed(old).await;
+    let mut new = pane("new");
+    new.state = PaneState::Restoring;
+    new.recovered_from = Some("old".into());
+    daemon.seed(new).await;
+
+    daemon.service.handle_close("old").await.unwrap();
+
+    assert_eq!(daemon.on_disk("old").unwrap().state, PaneState::Closed);
+    assert_eq!(daemon.on_disk("new").unwrap().state, PaneState::Closed);
+    assert!(daemon.service.pane_records.restore_cancelled("old"));
+}
+
+#[tokio::test]
+async fn closing_an_exited_pane_keeps_its_exit_time() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    daemon
+        .service
+        .pane_records
+        .process_ended("p", Some(0), false)
+        .await;
+    let exited_at = daemon.on_disk("p").unwrap().updated_at_ms;
+    daemon.service.handle_close("p").await.unwrap();
+    let record = daemon.on_disk("p").unwrap();
+    assert_eq!(record.state, PaneState::Closed);
+    assert_eq!((record.updated_at_ms, record.exit_code), (exited_at, Some(0)));
+}
+
+#[tokio::test]
+async fn ended_records_past_retention_are_dropped_by_the_next_write() {
+    let daemon = Daemon::new();
+    let mut stale = pane("stale");
+    stale.state = PaneState::Closed;
+    stale.updated_at_ms -= ENDED_RECORD_RETENTION_MS + 1;
+    daemon.seed(stale).await;
+    daemon.service.pane_records.stage(pane("p"));
+    daemon.service.pane_records.flush_blocking().unwrap();
+    assert_eq!(daemon.on_disk("stale"), None);
+    assert!(daemon.on_disk("p").is_some());
+}
+
+#[cfg(unix)]
+mod spawned {
+    use super::*;
+    use ferryx_daemon::daemon::agent_state::AgentState;
+    use ferryx_daemon::daemon::pane_continuity::records::RestoreSpawn;
+    use ferryx_daemon::daemon::pane_continuity::store::PaneKind;
+    use ferryx_daemon::daemon::protocol::{
+        AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
+    };
+    use ferryx_daemon::daemon::session_service::SpawnOptions;
+
+    fn options() -> SpawnOptions {
+        SpawnOptions {
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+        }
+    }
+
+    fn daemon_running(script: &str) -> Daemon {
+        let daemon = Daemon::new();
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", script]);
+        daemon.service.set_test_shell_command(command);
+        daemon
+    }
+
+    async fn spawn(daemon: &Daemon) -> String {
+        daemon
+            .service
+            .handle_spawn(&uuid::Uuid::new_v4().to_string(), "ws", options(), None)
+            .await
+            .unwrap()
+    }
+
+    fn publish(daemon: &Daemon, session_id: &str, conversation: &str) {
+        daemon
+            .service
+            .agent_state_hub()
+            .publish_canonical(AgentState {
+                session_id: session_id.into(),
+                state: "idle".into(),
+                agent: Some("claude".into()),
+                provider_session: Some(AgentProviderSession {
+                    launcher: None,
+                    key: AgentProviderSessionKey::SessionId,
+                    id: conversation.into(),
+                    transcript_path: None,
+                }),
+                detail: None,
+                origin: AgentStateOrigin::Agent,
+                outcome: None,
+                kind: None,
+            });
+    }
+
+    #[tokio::test]
+    async fn spawn_writes_a_running_record_before_the_id_is_returned() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let record = daemon.on_disk(&id).expect("recorded");
+        assert_eq!(record.state, PaneState::Running);
+        assert_eq!(record.kind, PaneKind::Shell);
+        assert_eq!(record.workspace_id, "ws");
+        assert_eq!(record.processes.len(), 1);
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reported_conversation_is_recorded_and_the_agent_quitting_leaves_a_shell() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+
+        publish(&daemon, &id, "conversation-1");
+        daemon.service.sync_pane_records().await;
+        let record = daemon.on_disk(&id).unwrap();
+        assert_eq!(record.kind, PaneKind::Agent);
+        assert_eq!(record.agent_type.as_deref(), Some("claude"));
+        assert_eq!(
+            record.provider_session.map(|provider| provider.id),
+            Some("conversation-1".into())
+        );
+
+        daemon.service.agent_state_hub().release_foreground(&id);
+        daemon.service.sync_pane_records().await;
+        let record = daemon.on_disk(&id).unwrap();
+        assert_eq!(record.kind, PaneKind::Shell);
+        assert!(record.agent_ended_at_ms.is_some());
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exit_code_zero_is_recorded() {
+        let daemon = daemon_running("exit 0");
+        let id = spawn(&daemon).await;
+        let record = daemon
+            .committed(&id, |record| record.state == PaneState::Exited)
+            .await;
+        assert_eq!(record.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn exit_code_non_zero_is_recorded() {
+        let daemon = daemon_running("exit 3");
+        let id = spawn(&daemon).await;
+        let record = daemon
+            .committed(&id, |record| record.state == PaneState::Exited)
+            .await;
+        assert_eq!(record.exit_code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_relinquished_pty_records_nothing() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let mut changed = daemon.service.pane_records.subscribe();
+        daemon
+            .service
+            .terminal_service
+            .pty_manager()
+            .relinquish_transferred_session(&id)
+            .await
+            .unwrap();
+        tokio::time::timeout(BOUND, changed.changed())
+            .await
+            .expect("the lifecycle watcher ran")
+            .unwrap();
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Running);
+    }
+
+    #[tokio::test]
+    async fn hibernate_is_recorded_and_the_exit_it_causes_is_not() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        daemon.service.handle_hibernate(&id).await.unwrap();
+        daemon
+            .service
+            .pane_records
+            .process_ended(&id, Some(1), false)
+            .await;
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Hibernated);
+    }
+
+    #[tokio::test]
+    async fn close_records_closed_before_it_returns() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        daemon.service.handle_close(&id).await.unwrap();
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Closed);
+    }
+
+    #[tokio::test]
+    async fn a_failed_close_does_not_leave_the_record_closed() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        daemon.block_writes();
+        assert!(daemon.service.handle_close(&id).await.is_err());
+        assert_eq!(
+            daemon.service.pane_records.get(&id).unwrap().state,
+            PaneState::Running
+        );
+        assert!(daemon.service.session_is_live(&id));
+        daemon.unblock_writes();
+        daemon.service.handle_close(&id).await.unwrap();
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Closed);
+    }
+
+    #[tokio::test]
+    async fn workspace_close_records_live_and_processless_panes_closed() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let mut failed = pane("failed");
+        failed.state = PaneState::NotRunning;
+        daemon.seed(failed).await;
+        daemon
+            .service
+            .handle_close_workspace_sessions("ws")
+            .await
+            .unwrap();
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Closed);
+        assert_eq!(daemon.on_disk("failed").unwrap().state, PaneState::Closed);
+    }
+
+    #[tokio::test]
+    async fn adoption_records_a_pane_and_repeated_adoption_keeps_its_mark() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let key = id.clone();
+        let Ok(()) = daemon
+            .service
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.remove(&key);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await
+            .unwrap();
+
+        let (first, ended) = tokio::sync::watch::channel(());
+        daemon
+            .service
+            .record_adopted_panes(vec![(id.clone(), ended)])
+            .await;
+        let mut record = daemon.on_disk(&id).expect("adopted pane recorded");
+        assert_eq!(record.state, PaneState::Running);
+
+        record.continuity = PaneContinuity {
+            state: ContinuityState::Interrupted,
+            reason: Some("olderVersionRan".into()),
+        };
+        daemon.seed(record.clone()).await;
+        let (_second, ended) = tokio::sync::watch::channel(());
+        daemon
+            .service
+            .record_adopted_panes(vec![(id.clone(), ended)])
+            .await;
+        assert_eq!(daemon.on_disk(&id).unwrap().continuity, record.continuity);
+
+        // The first adoption's output ending is an exit with no known code.
+        drop(first);
+        let exited = daemon
+            .committed(&id, |record| record.state == PaneState::Exited)
+            .await;
+        assert_eq!(exited.exit_code, None);
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_user_spawn_that_cannot_be_saved_stays_open_and_is_saved_later() {
+        let daemon = daemon_running("exec sleep 60");
+        daemon.block_writes();
+        let id = spawn(&daemon).await;
+        assert!(daemon.service.session_is_live(&id));
+        assert!(daemon.service.session_metadata.read()[&id].continuity_not_saved);
+
+        let mut changed = daemon.service.pane_records.subscribe();
+        daemon.unblock_writes();
+        tokio::time::timeout(BOUND, async {
+            while daemon.service.session_metadata.read()[&id].continuity_not_saved {
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the write is retried");
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Running);
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    fn restore() -> RestoreSpawn {
+        RestoreSpawn {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            recovered_from: "lost".into(),
+            attempts: 1,
+            continuity: PaneContinuity {
+                state: ContinuityState::Restored,
+                reason: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restore_spawn_records_its_attempt_count() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = daemon
+            .service
+            .handle_restore_spawn(restore(), "restore-request", "ws", options(), None)
+            .await
+            .unwrap();
+        let record = daemon.on_disk(&id).unwrap();
+        assert_eq!(record.attempts, 1);
+        assert_eq!(record.recovered_from.as_deref(), Some("lost"));
+        assert!(record.last_attempt_at_ms.is_some());
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restore_spawn_that_cannot_be_saved_leaves_no_pty() {
+        let daemon = daemon_running("exec sleep 60");
+        daemon.block_writes();
+        let error = daemon
+            .service
+            .handle_restore_spawn(restore(), "restore-request", "ws", options(), None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("PANE_RECORD_NOT_SAVED"));
+        assert!(daemon.service.terminal_service.list_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restore_of_a_closed_pane_is_refused() {
+        let daemon = daemon_running("exec sleep 60");
+        let mut lost = pane("lost");
+        lost.state = PaneState::Closed;
+        daemon.seed(lost).await;
+        let error = daemon
+            .service
+            .handle_restore_spawn(restore(), "restore-request", "ws", options(), None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("PANE_RESTORE_CANCELLED"));
+        assert!(daemon.service.terminal_service.list_sessions().is_empty());
+    }
+}

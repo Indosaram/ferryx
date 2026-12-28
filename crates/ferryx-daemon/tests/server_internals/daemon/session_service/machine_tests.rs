@@ -861,6 +861,7 @@ async fn recover_keeper_session(
         crate::daemon::session_service::StoredSessionMeta {
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             client_request_id: request.request_id.clone(),
             machine_session: Some(session),
             workspace_id: request.workspace_id.clone(),

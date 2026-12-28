@@ -769,6 +769,7 @@ async fn regression_daemon_remote_spawn_8_retry_remote_session_preserves_structu
         crate::daemon::session_service::StoredSessionMeta {
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             machine_session: None,
             client_request_id: "retry-local-validation".into(),
             workspace_id: missing_project.clone(),

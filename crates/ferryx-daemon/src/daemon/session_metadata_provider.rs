@@ -1,5 +1,6 @@
 //! Agent reports are hints; only the PTY owner can admit provider metadata.
 use crate::daemon::{
+    pane_continuity::records::{AgentSighting, PaneObservation},
     protocol::{
         AgentStateReport, AgentStateReportLine, DaemonRequest, DaemonResponse, TerminalStartup,
     },
@@ -202,13 +203,29 @@ impl DaemonSessionService {
             };
         }
         let owner = self.clone();
-        ferryx_foundation::blocking::run_blocking(move || {
+        let session = ferryx_foundation::blocking::run_blocking(move || {
             owner
                 .admit_agent_report(&target, &report, launch_argv)
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        // A learned conversation is on disk before the report is acknowledged.
+        if !launch_argv {
+            self.pane_records
+                .observe(vec![PaneObservation {
+                    session_id: session.target.session_id.clone(),
+                    cwd: Some(session.cwd.clone()),
+                    size: None,
+                    agent: session
+                        .agent_type
+                        .clone()
+                        .map_or(AgentSighting::Unknown, AgentSighting::Live),
+                    provider_session: session.provider_session.clone(),
+                }])
+                .await;
+        }
+        Ok(session)
     }
 
     fn admit_agent_report(

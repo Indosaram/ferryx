@@ -1187,6 +1187,7 @@ fn insert_live_pane(service: &crate::daemon::session_service::DaemonSessionServi
         StoredSessionMeta {
             lineage: None,
             spawned_agent: None,
+            continuity_not_saved: false,
             client_request_id: "live-request".into(),
             machine_session: None,
             workspace_id: "ws-0".into(),

@@ -260,6 +260,9 @@ pub fn open_generation(
     let Ok(()) = store.update_records_blocking(|file| {
         mark_gap(file, gap, &start.held);
         file.header.daemon_epoch = start.epoch;
+        // The marker belonged to the previous daemon; `Generation::previous` still carries it.
+        file.header.stopping = false;
+        file.header.stopping_at_ms = None;
         stamp_header(&mut file.header, remote_sessions);
         let draining = &mut file.header.draining_predecessors;
         draining.retain(|process| is_running(process, start_time_of));

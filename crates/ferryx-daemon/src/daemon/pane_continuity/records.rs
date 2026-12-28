@@ -1,0 +1,747 @@
+//! The life of every daemon-owned pane, kept in `pane-records.v1.json`.
+//!
+//! A record that is not on disk yet (just spawned, or whose write failed) is held in memory and
+//! written by the next change, so an exit or a close that arrives first applies to it and is not
+//! lost. Paired proxy and SSH link panes are never recorded: their owner is another daemon.
+
+use super::store::{
+    PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords, PaneState,
+    PaneStoreError,
+};
+use crate::daemon::protocol::TerminalStartup;
+use crate::daemon::session_service::DaemonSessionService;
+use crate::worktree::WorktreeIdentity;
+use ferryx_foundation::agent_session::AgentProviderSession;
+use parking_lot::Mutex;
+use std::{
+    collections::{BTreeMap, HashSet},
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::watch;
+
+/// How long a `closed` or `exited` record is kept.
+pub const ENDED_RECORD_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Most `closed` and `exited` records kept; the oldest go first.
+pub const MAX_ENDED_RECORDS: usize = 2_000;
+/// Size, cwd and agent changes are written at most once per this interval.
+const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+const FIRST_RETRY: Duration = Duration::from_millis(200);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// A daemon-initiated restore of a lost pane. Its spawn fails unless the record, with the attempt
+/// count, is on disk.
+#[derive(Debug, Clone)]
+pub struct RestoreSpawn {
+    /// The pre-allocated id of the replacement pane.
+    pub session_id: String,
+    /// The lost pane this one replaces.
+    pub recovered_from: String,
+    pub attempts: u32,
+    pub continuity: PaneContinuity,
+}
+
+/// What a successful local PTY spawn knows about its pane.
+pub struct SpawnedPane<'a> {
+    pub session_id: &'a str,
+    pub workspace_id: &'a str,
+    pub worktree: Option<WorktreeIdentity>,
+    pub cwd: String,
+    pub size: (u16, u16),
+    pub client_request_id: &'a str,
+    pub account_id: Option<String>,
+    pub startup: Option<&'a TerminalStartup>,
+    pub pid: Option<u32>,
+    pub restore: Option<&'a RestoreSpawn>,
+}
+
+fn process_of(pid: u32) -> PaneProcess {
+    PaneProcess {
+        pid,
+        start_time: ferryx_foundation::util::process_start_time(pid),
+    }
+}
+
+impl SpawnedPane<'_> {
+    /// Blocking: reads the process start time.
+    pub fn into_record(self) -> PaneRecord {
+        let (kind, agent_type, provider_session) = match self.startup {
+            Some(
+                TerminalStartup::AgentResume {
+                    agent_type,
+                    provider_session,
+                }
+                | TerminalStartup::AgentContinue {
+                    agent_type,
+                    provider_session,
+                    ..
+                },
+            ) => (
+                PaneKind::Agent,
+                Some(agent_type.clone()),
+                Some(provider_session.clone()),
+            ),
+            _ => (PaneKind::Shell, None, None),
+        };
+        PaneRecord {
+            session_id: self.session_id.to_string(),
+            workspace_id: self.workspace_id.to_string(),
+            worktree: self.worktree,
+            cwd: self.cwd,
+            cols: self.size.0,
+            rows: self.size.1,
+            kind,
+            agent_type,
+            provider_session,
+            agent_ended_at_ms: None,
+            remove_panes: false,
+            account_id: self.account_id,
+            client_request_id: self.client_request_id.to_string(),
+            processes: self.pid.map(process_of).into_iter().collect(),
+            state: PaneState::Running,
+            continuity: self
+                .restore
+                .map(|restore| restore.continuity.clone())
+                .unwrap_or_default(),
+            attempts: self.restore.map_or(0, |restore| restore.attempts),
+            last_attempt_at_ms: self.restore.map(|_| now_ms()),
+            replacement_id: None,
+            recovered_from: self.restore.map(|restore| restore.recovered_from.clone()),
+            exit_code: None,
+            reason: None,
+            updated_at_ms: now_ms(),
+        }
+    }
+}
+
+/// What the daemon currently sees of the agent in a pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentSighting {
+    Unknown,
+    /// The agent is the live foreground sighting.
+    Live(String),
+    /// The agent quit and left its shell behind.
+    Left,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneObservation {
+    pub session_id: String,
+    pub cwd: Option<String>,
+    pub size: Option<(u16, u16)>,
+    pub agent: AgentSighting,
+    pub provider_session: Option<AgentProviderSession>,
+}
+
+fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObservation) {
+    let Some(record) = records.get_mut(&seen.session_id) else {
+        return;
+    };
+    if !matches!(record.state, PaneState::Running | PaneState::Restoring) {
+        return;
+    }
+    let before = record.clone();
+    if let Some(cwd) = &seen.cwd {
+        record.cwd.clone_from(cwd);
+    }
+    if let Some((cols, rows)) = seen.size {
+        record.cols = cols;
+        record.rows = rows;
+    }
+    match &seen.agent {
+        AgentSighting::Live(agent) => {
+            if record.agent_type.as_deref().is_some_and(|previous| {
+                !crate::terminal::foreground::same_agent_family(previous, agent)
+            }) {
+                record.provider_session = None;
+            }
+            record.kind = PaneKind::Agent;
+            record.agent_type = Some(agent.clone());
+            record.agent_ended_at_ms = None;
+        }
+        AgentSighting::Left => {
+            if record.kind == PaneKind::Agent {
+                record.kind = PaneKind::Shell;
+                record.agent_ended_at_ms = Some(now_ms());
+            }
+        }
+        AgentSighting::Unknown => {}
+    }
+    if seen.agent != AgentSighting::Left {
+        if let Some(provider) = &seen.provider_session {
+            record.provider_session = Some(provider.clone());
+        }
+    }
+    if *record != before {
+        record.updated_at_ms = now_ms();
+    }
+}
+
+/// The id that now stands for `id`, following replacements.
+fn current_id_in(records: &BTreeMap<String, PaneRecord>, id: &str) -> String {
+    let mut current = id.to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(current.clone()) {
+        match records
+            .get(&current)
+            .and_then(|record| record.replacement_id.clone())
+        {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    current
+}
+
+/// Every recorded id that stands for the same pane as `id`.
+fn chain_of(records: &BTreeMap<String, PaneRecord>, id: &str) -> Vec<String> {
+    let current = current_id_in(records, id);
+    records
+        .keys()
+        .filter(|key| current_id_in(records, key) == current)
+        .cloned()
+        .collect()
+}
+
+/// Moves a pane to `target` (`Closing` or `Hibernated`) and returns the states it had.
+fn set_state(
+    records: &mut BTreeMap<String, PaneRecord>,
+    id: &str,
+    target: PaneState,
+) -> Vec<(String, PaneState)> {
+    let mut previous = Vec::new();
+    for key in chain_of(records, id) {
+        let Some(record) = records.get_mut(&key) else {
+            continue;
+        };
+        let moves = if target == PaneState::Hibernated {
+            record.state == PaneState::Running
+        } else {
+            record.state != target && record.state != PaneState::Closed
+        };
+        if !moves {
+            continue;
+        }
+        previous.push((key, record.state));
+        // The exit time of an exited pane stays.
+        if record.state != PaneState::Exited {
+            record.updated_at_ms = now_ms();
+        }
+        record.state = target;
+    }
+    previous
+}
+
+fn prune(records: &mut BTreeMap<String, PaneRecord>, now: u64) {
+    let ended =
+        |record: &PaneRecord| matches!(record.state, PaneState::Closed | PaneState::Exited);
+    records.retain(|_, record| {
+        !ended(record) || now.saturating_sub(record.updated_at_ms) <= ENDED_RECORD_RETENTION_MS
+    });
+    let mut oldest: Vec<(u64, String)> = records
+        .iter()
+        .filter(|(_, record)| ended(record))
+        .map(|(id, record)| (record.updated_at_ms, id.clone()))
+        .collect();
+    let excess = oldest.len().saturating_sub(MAX_ENDED_RECORDS);
+    oldest.sort();
+    for (_, id) in oldest.into_iter().take(excess) {
+        records.remove(&id);
+    }
+}
+
+/// A `closing` or `hibernated` transition that is not settled yet.
+#[derive(Debug)]
+#[must_use = "settle the ticket once the process is known to be gone or alive"]
+pub struct PaneTicket {
+    target: PaneState,
+    previous: Vec<(String, PaneState)>,
+}
+
+/// Applies the pane transitions to the store.
+pub struct PaneRecorder {
+    store: Arc<PaneContinuityStore>,
+    /// Records, or newer versions of records, that are not on disk yet. Never held across I/O.
+    unsaved: Mutex<BTreeMap<String, PaneRecord>>,
+    stopping: AtomicBool,
+    changed: watch::Sender<u64>,
+}
+
+impl PaneRecorder {
+    pub fn new(store: Arc<PaneContinuityStore>) -> Self {
+        Self {
+            store,
+            unsaved: Mutex::new(BTreeMap::new()),
+            stopping: AtomicBool::new(false),
+            changed: watch::channel(0).0,
+        }
+    }
+
+    /// Ticks after each completed transition.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn tick(&self) {
+        self.changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    fn view(&self) -> BTreeMap<String, PaneRecord> {
+        let mut records = self.store.records().records.clone();
+        records.extend(self.unsaved.lock().clone());
+        records
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<PaneRecord> {
+        let unsaved = self.unsaved.lock().get(session_id).cloned();
+        unsaved.or_else(|| self.store.records().records.get(session_id).cloned())
+    }
+
+    pub fn current_id(&self, session_id: &str) -> String {
+        current_id_in(&self.view(), session_id)
+    }
+
+    /// The ids of a workspace's panes that have not ended.
+    pub fn open_ids_of(&self, workspace_id: &str) -> Vec<String> {
+        self.view()
+            .into_values()
+            .filter(|record| {
+                record.workspace_id == workspace_id
+                    && !matches!(record.state, PaneState::Closed | PaneState::Exited)
+            })
+            .map(|record| record.session_id)
+            .collect()
+    }
+
+    /// Whether a close already claimed the pane a restore would replace.
+    pub fn restore_cancelled(&self, recovered_from: &str) -> bool {
+        self.get(recovered_from).is_some_and(|record| {
+            matches!(record.state, PaneState::Closing | PaneState::Closed)
+        })
+    }
+
+    pub fn is_unsaved(&self, session_id: &str) -> bool {
+        self.unsaved.lock().contains_key(session_id)
+    }
+
+    /// Holds a new record in memory; [`Self::flush_blocking`] or any later change writes it.
+    pub fn stage(&self, record: PaneRecord) {
+        self.unsaved
+            .lock()
+            .insert(record.session_id.clone(), record);
+    }
+
+    /// Drops a record that was never written, for a spawn that failed.
+    pub fn discard(&self, session_id: &str) {
+        self.unsaved.lock().remove(session_id);
+    }
+
+    fn apply_blocking<R>(
+        &self,
+        change: impl FnOnce(&mut PaneRecords) -> R,
+    ) -> Result<R, PaneStoreError> {
+        let mut included = BTreeMap::new();
+        let Ok(value) = self.store.update_records_blocking(|file| {
+            included = self.unsaved.lock().clone();
+            file.records.extend(included.clone());
+            let value = change(file);
+            prune(&mut file.records, now_ms());
+            Ok::<_, Infallible>(value)
+        })?;
+        self.unsaved
+            .lock()
+            .retain(|id, record| included.get(id) != Some(&*record));
+        self.tick();
+        Ok(value)
+    }
+
+    /// Blocking: writes what is held in memory.
+    pub fn flush_blocking(&self) -> Result<(), PaneStoreError> {
+        self.apply_blocking(|_| ())
+    }
+
+    async fn apply<R: Send + 'static>(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut PaneRecords) -> R + Send + 'static,
+    ) -> Result<R, PaneStoreError> {
+        let recorder = Arc::clone(self);
+        ferryx_foundation::task::spawn_blocking(move || recorder.apply_blocking(change)).await?
+    }
+
+    /// Keeps the outcome of a change that could not be written, for the next write.
+    fn keep_unsaved(&self, change: impl FnOnce(&mut PaneRecords)) {
+        let committed = self.store.records();
+        let mut unsaved = self.unsaved.lock();
+        let mut next = PaneRecords::clone(&committed);
+        next.records.extend(unsaved.clone());
+        let before = next.records.clone();
+        change(&mut next);
+        for (id, record) in next.records {
+            if unsaved.contains_key(&id) || before.get(&id) != Some(&record) {
+                unsaved.insert(id, record);
+            }
+        }
+    }
+
+    /// Writes a change that must not be lost: a failed write is kept and retried.
+    async fn record(
+        self: &Arc<Self>,
+        change: impl Fn(&mut PaneRecords) + Clone + Send + 'static,
+    ) {
+        match self.apply(change.clone()).await {
+            Ok(()) | Err(PaneStoreError::HandedOver) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Could not write a pane record; retrying");
+                self.keep_unsaved(change);
+                self.tick();
+                let waiting: Vec<String> = self.unsaved.lock().keys().cloned().collect();
+                for session_id in waiting {
+                    self.retry_until_saved(session_id, || {});
+                }
+            }
+        }
+    }
+
+    /// Retries the write with backoff until the pane's record is on disk, then runs `saved`.
+    pub fn retry_until_saved(
+        self: &Arc<Self>,
+        session_id: String,
+        saved: impl FnOnce() + Send + 'static,
+    ) {
+        let recorder = Arc::clone(self);
+        ferryx_foundation::task::spawn(async move {
+            let mut delay = FIRST_RETRY;
+            while recorder.is_unsaved(&session_id) {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY);
+                match recorder.apply(|_| ()).await {
+                    Ok(()) => {}
+                    Err(PaneStoreError::HandedOver) => return,
+                    Err(error) => {
+                        tracing::debug!(%error, %session_id, "Pane record still not saved");
+                    }
+                }
+            }
+            saved();
+            recorder.tick();
+        });
+    }
+
+    /// The daemon entered shutdown: later PTY exits do not change records.
+    pub async fn mark_stopping(self: &Arc<Self>) {
+        self.stopping.store(true, Ordering::Release);
+        let now = now_ms();
+        match self
+            .apply(move |file| {
+                file.header.stopping = true;
+                file.header.stopping_at_ms = Some(now);
+            })
+            .await
+        {
+            Ok(()) | Err(PaneStoreError::HandedOver) => {}
+            Err(error) => tracing::warn!(%error, "Could not write the shutdown marker"),
+        }
+    }
+
+    /// The pane's PTY output ended. A relinquished PTY still runs under a successor daemon.
+    pub async fn process_ended(
+        self: &Arc<Self>,
+        session_id: &str,
+        code: Option<i32>,
+        relinquished: bool,
+    ) {
+        if !relinquished && !self.stopping.load(Ordering::Acquire) {
+            let recorder = Arc::clone(self);
+            let id = session_id.to_string();
+            let now = now_ms();
+            self.record(move |file| {
+                // Read under the store's writer: a shutdown that started meanwhile wins.
+                if recorder.stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(record) = file.records.get_mut(&id) {
+                    if record.state == PaneState::Running {
+                        record.state = PaneState::Exited;
+                        record.exit_code = code;
+                        record.updated_at_ms = now;
+                    }
+                }
+            })
+            .await;
+        }
+        self.tick();
+    }
+
+    /// Writes `closing` or `hibernated` before the process is ended. Fails, changing nothing,
+    /// when a record that is on disk cannot be updated.
+    pub async fn begin(
+        self: &Arc<Self>,
+        session_id: &str,
+        target: PaneState,
+    ) -> Result<PaneTicket, PaneStoreError> {
+        let id = session_id.to_string();
+        let previous = match self
+            .apply(move |file| set_state(&mut file.records, &id, target))
+            .await
+        {
+            Ok(previous) => previous,
+            // The successor owns the records now.
+            Err(PaneStoreError::HandedOver) => Vec::new(),
+            Err(error) => {
+                let committed = self.store.records();
+                if chain_of(&self.view(), session_id)
+                    .iter()
+                    .any(|id| committed.records.contains_key(id))
+                {
+                    return Err(error);
+                }
+                // Nothing on disk could bring this pane back.
+                let mut unsaved = self.unsaved.lock();
+                set_state(&mut unsaved, session_id, target)
+            }
+        };
+        Ok(PaneTicket { target, previous })
+    }
+
+    /// Finishes a transition: a pane whose process survived gets its old state back, otherwise
+    /// `closing` becomes `closed`.
+    pub async fn settle(self: &Arc<Self>, ticket: PaneTicket, alive: bool) {
+        let PaneTicket { target, previous } = ticket;
+        if previous.is_empty() || (!alive && target != PaneState::Closing) {
+            return;
+        }
+        self.record(move |file| {
+            for (id, state) in &previous {
+                if let Some(record) = file.records.get_mut(id) {
+                    if record.state == target {
+                        record.state = if alive { *state } else { PaneState::Closed };
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Closes a pane that has no process here.
+    pub async fn close_absent(self: &Arc<Self>, session_id: &str) -> Result<(), PaneStoreError> {
+        let ticket = self.begin(session_id, PaneState::Closing).await?;
+        self.settle(ticket, false).await;
+        Ok(())
+    }
+
+    pub async fn observe(self: &Arc<Self>, observations: Vec<PaneObservation>) {
+        if observations.is_empty() {
+            return;
+        }
+        self.record(move |file| {
+            for seen in &observations {
+                apply_observation(&mut file.records, seen);
+            }
+        })
+        .await;
+    }
+
+    /// Records panes this daemon took over from its predecessor. An existing record keeps its
+    /// continuity mark, and a closed or exited one stays that way.
+    pub async fn adopt(self: &Arc<Self>, panes: Vec<PaneRecord>) {
+        if panes.is_empty() {
+            return;
+        }
+        self.record(move |file| {
+            for pane in &panes {
+                match file.records.get_mut(&pane.session_id) {
+                    None => {
+                        file.records.insert(pane.session_id.clone(), pane.clone());
+                    }
+                    Some(record) => {
+                        if matches!(record.state, PaneState::Closed | PaneState::Exited) {
+                            continue;
+                        }
+                        record.state = PaneState::Running;
+                        record.processes.clone_from(&pane.processes);
+                    }
+                }
+            }
+        })
+        .await;
+    }
+}
+
+impl DaemonSessionService {
+    /// Spawns the replacement of a lost pane. No PTY is left when its record cannot be saved or
+    /// the lost pane was closed meanwhile.
+    pub async fn handle_restore_spawn(
+        &self,
+        restore: RestoreSpawn,
+        client_request_id: &str,
+        workspace_id: &str,
+        options: crate::daemon::session_service::SpawnOptions,
+        startup: Option<TerminalStartup>,
+    ) -> Result<String, crate::daemon::session_service::SpawnError> {
+        let session_id = restore.session_id.clone();
+        crate::daemon::session_service::RESTORE_SPAWN
+            .scope(
+                restore,
+                self.handle_spawn_requested(
+                    client_request_id,
+                    workspace_id,
+                    options,
+                    startup,
+                    Some(session_id),
+                ),
+            )
+            .await
+    }
+
+    /// Records what changed in the live panes since the last pass.
+    pub async fn sync_pane_records(&self) {
+        let mut observations = Vec::new();
+        for (session_id, record) in self.pane_records.view() {
+            if !matches!(record.state, PaneState::Running | PaneState::Restoring) {
+                continue;
+            }
+            let Some(pty) = self.terminal_service.get_session(&session_id) else {
+                continue;
+            };
+            let agent = if self.session_agent_released(&session_id) {
+                AgentSighting::Left
+            } else {
+                self.session_agent_type(&session_id)
+                    .map_or(AgentSighting::Unknown, AgentSighting::Live)
+            };
+            // An id read only from the launch arguments was not learned from the agent.
+            let from_argv = self.session_launch_provider_session(&session_id);
+            let provider_session = self
+                .session_provider_session(&session_id)
+                .filter(|provider| from_argv.as_ref() != Some(provider));
+            observations.push((
+                pty.pid(),
+                PaneObservation {
+                    session_id,
+                    cwd: None,
+                    size: Some(pty.get_size()),
+                    agent,
+                    provider_session,
+                },
+            ));
+        }
+        if observations.is_empty() {
+            return;
+        }
+        let with_cwd = ferryx_foundation::task::spawn_blocking(move || {
+            observations
+                .into_iter()
+                .map(|(pid, mut seen)| {
+                    seen.cwd = pid
+                        .and_then(ferryx_foundation::util::process_cwd)
+                        .and_then(|cwd| cwd.to_str().map(str::to_owned));
+                    seen
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        match with_cwd {
+            Ok(observations) => self.pane_records.observe(observations).await,
+            Err(error) => tracing::warn!(%error, "Reading pane directories failed"),
+        }
+    }
+
+    /// Runs [`Self::sync_pane_records`] for as long as the service lives.
+    pub fn spawn_pane_record_sync(self: &Arc<Self>) {
+        let service = Arc::downgrade(self);
+        ferryx_foundation::task::spawn(async move {
+            let mut interval = tokio::time::interval(SYNC_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
+                service.sync_pane_records().await;
+            }
+        });
+    }
+
+    /// Records every PTY adopted in a handover, then watches for its exit. Each receiver is the
+    /// one `pump_adopted_output` returned, which closes when the pane's output ends.
+    pub async fn record_adopted_panes(&self, adopted: Vec<(String, watch::Receiver<()>)>) {
+        let mut panes = Vec::new();
+        for (session_id, _) in &adopted {
+            let meta = self.session_metadata.read().get(session_id).cloned();
+            let Some(meta) = meta else {
+                tracing::warn!(%session_id, "Adopted session has no metadata to record");
+                continue;
+            };
+            if crate::ssh::projects::is_remote(&meta.workspace_id) {
+                continue;
+            }
+            let pty = self.terminal_service.get_session(session_id);
+            let resume = meta
+                .provider_claim
+                .as_ref()
+                .map(|claim| claim.resume_startup());
+            panes.push((
+                pty.as_ref().and_then(|pty| pty.pid()),
+                session_id.clone(),
+                meta.workspace_id,
+                meta.worktree,
+                meta.cwd.to_string_lossy().into_owned(),
+                pty.map_or((80, 24), |pty| pty.get_size()),
+                meta.client_request_id,
+                resume,
+            ));
+        }
+        let built = ferryx_foundation::task::spawn_blocking(move || {
+            panes
+                .into_iter()
+                .map(
+                    |(pid, session_id, workspace_id, worktree, cwd, size, request, resume)| {
+                        SpawnedPane {
+                            session_id: &session_id,
+                            workspace_id: &workspace_id,
+                            worktree,
+                            cwd,
+                            size,
+                            client_request_id: &request,
+                            account_id: None,
+                            startup: resume.as_ref(),
+                            pid,
+                            restore: None,
+                        }
+                        .into_record()
+                    },
+                )
+                .collect::<Vec<_>>()
+        })
+        .await;
+        match built {
+            Ok(records) => self.pane_records.adopt(records).await,
+            Err(error) => tracing::warn!(%error, "Recording adopted panes failed"),
+        }
+        for (session_id, mut ended) in adopted {
+            let pty = self.terminal_service.get_session(&session_id);
+            let records = Arc::clone(&self.pane_records);
+            ferryx_foundation::task::spawn(async move {
+                // The sender is only ever dropped.
+                let _ = ended.changed().await;
+                let relinquished = pty.as_ref().is_some_and(|pty| pty.is_relinquished());
+                let code = pty.and_then(|pty| match pty.state() {
+                    crate::terminal::PtySessionState::Exited { code } => code,
+                    _ => None,
+                });
+                records.process_ended(&session_id, code, relinquished).await;
+            });
+        }
+    }
+}

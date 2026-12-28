@@ -1504,6 +1504,8 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Close { session_id }) => {
+                    // A replaced id closes the pane that stands for it now.
+                    let session_id = self.session_service.pane_records.current_id(&session_id);
                     self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
@@ -1518,20 +1520,37 @@ impl DaemonServer {
                             Err(e) => daemon_error(e),
                         }
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
-                        match peer.close(&session_id).await {
+                        let records = &self.session_service.pane_records;
+                        match records
+                            .begin(&session_id, crate::daemon::pane_continuity::store::PaneState::Closing)
+                            .await
+                        {
+                            Ok(ticket) => {
+                                let closed = peer.close(&session_id).await;
+                                records.settle(ticket, closed.is_err()).await;
+                                match closed {
+                                    Ok(()) => {
+                                        #[cfg(feature = "local-split-qa")]
+                                        crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
+                                        self.agent_states.remove(&session_id);
+                                        DaemonResponse::CloseOk
+                                    }
+                                    Err(message) => daemon_error(message),
+                                }
+                            }
+                            Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
+                        }
+                    } else {
+                        // Idempotent close: closing an already closed or non-existent session is a
+                        // success. A pane with no process still has its close recorded.
+                        match self.session_service.pane_records.close_absent(&session_id).await {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
-                                self.agent_states.remove(&session_id);
                                 DaemonResponse::CloseOk
                             }
-                            Err(message) => daemon_error(message),
+                            Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
                         }
-                    } else {
-                        // Idempotent close: closing an already closed or non-existent session is a success.
-                        #[cfg(feature = "local-split-qa")]
-                        crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
-                        DaemonResponse::CloseOk
                     }
                 }
                 Ok(DaemonRequest::Hibernate { session_id }) => {

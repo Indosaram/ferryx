@@ -2,4 +2,5 @@
 //! after it loses them.
 
 pub mod generation;
+pub mod records;
 pub mod store;

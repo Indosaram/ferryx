@@ -1359,13 +1359,13 @@ impl TerminalService {
     /// session, which kills the very child the handover was supposed to preserve. Unlike
     /// `register_output`, the hub state is already present (the predecessor's snapshot was
     /// imported during adoption), so this must not register the session again or record a new
-    /// initial size.
+    /// initial size. The returned receiver closes when the session's output ends.
     #[cfg(unix)]
     pub fn pump_adopted_output(
         &self,
         session_id: String,
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    ) {
+    ) -> watch::Receiver<()> {
         // The imported mirror was seeded muted; from here on it answers like a fresh session.
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
@@ -1373,7 +1373,9 @@ impl TerminalService {
         let reply_service = self.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
+        let (ended_tx, ended_rx) = watch::channel(());
         ferryx_foundation::task::spawn(async move {
+            let _ended_tx = ended_tx;
             pump_output(
                 &reply_service,
                 &session_id,
@@ -1388,6 +1390,7 @@ impl TerminalService {
                 registry.remove(&session_id);
             }
         });
+        ended_rx
     }
 
     /// Records that a recovered session's history begins **mid-stream**, so a later attach is told

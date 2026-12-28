@@ -101,6 +101,8 @@ impl DaemonServer {
     /// 2026-10-07 incident had to be reconstructed from, and it could not be.
     pub async fn shutdown_gracefully(&self, reason: &str) {
         tracing::warn!(reason, "Daemon shutting down");
+        // First, so PTYs that exit because the machine is going down keep their records.
+        self.session_service.pane_records.mark_stopping().await;
         // Runs beside the other steps; the exit waits for it below.
         let cron = crate::hub_runtime::settle_cron_before_exit();
         // Stop the daemon browser agent endpoint and flush/release the single-writer authority
@@ -197,6 +199,9 @@ impl DaemonServer {
         // does not carry them.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut described = Vec::new();
+        // Each adopted pane's output-ended signal, watched once the pane records are reloaded.
+        #[cfg(unix)]
+        let mut adopted_exits = Vec::new();
         // A committed handover's session accounting, finished and written once the keeper pass
         // below has run, so keeper ownership is checked against what this successor reattached.
         #[cfg(unix)]
@@ -640,7 +645,10 @@ impl DaemonServer {
                         // Dropping it here marks the session's output channel closed, and the lifecycle
                         // watcher would then close the session -- terminating the very child this
                         // handover exists to preserve.
-                        self.terminal_service.pump_adopted_output(session_id, output_rx);
+                        let ended = self
+                            .terminal_service
+                            .pump_adopted_output(session_id.clone(), output_rx);
+                        adopted_exits.push((session_id, ended));
                     }
 
                     #[cfg(feature = "local-split-qa")]
@@ -1472,6 +1480,10 @@ impl DaemonServer {
         let identity = predecessor.and_then(|peer| peer.handshake_identity());
         self.open_pane_generation(handover_from.is_some(), identity)
             .await;
+        #[cfg(unix)]
+        self.session_service
+            .record_adopted_panes(adopted_exits)
+            .await;
 
         if handover_from.is_none() {
             self.restore_remote_sessions_at(self.remote_sessions_path.clone())
@@ -1508,6 +1520,7 @@ impl DaemonServer {
         self.reconcile_pane_custody().await;
         let agent_state_ingress = self.spawn_agent_state_listener();
         self.spawn_foreground_observer();
+        self.session_service.spawn_pane_record_sync();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
         #[cfg(feature = "mail")]

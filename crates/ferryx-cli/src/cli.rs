@@ -7646,6 +7646,24 @@ fn daemon_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// The first console or session-end notification that is about to end this daemon.
+#[cfg(windows)]
+pub async fn next_session_end_event() -> Option<&'static str> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let mut interrupt = ctrl_c().ok()?;
+    let mut break_key = ctrl_break().ok()?;
+    let mut close = ctrl_close().ok()?;
+    let mut logoff = ctrl_logoff().ok()?;
+    let mut shutdown = ctrl_shutdown().ok()?;
+    tokio::select! {
+        _ = interrupt.recv() => Some("console interrupt"),
+        _ = break_key.recv() => Some("console break"),
+        _ = close.recv() => Some("console close"),
+        _ = logoff.recv() => Some("session logoff"),
+        _ = shutdown.recv() => Some("system shutdown"),
+    }
+}
+
 pub fn run_daemon_headless(
     handover_from: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -7754,6 +7772,20 @@ pub fn run_daemon_headless(
                         &crate::daemon::logging::signal_record(signal),
                     );
                     signal_server.shutdown_gracefully("termination signal").await;
+                    std::process::exit(0);
+                });
+            }
+
+            // Logoff, shutdown and console close end the PTY children too: the shutdown marker
+            // has to be set before their exits are seen.
+            #[cfg(windows)]
+            {
+                let session_end_server = Arc::clone(&server);
+                ferryx_foundation::task::spawn(async move {
+                    let Some(event) = next_session_end_event().await else {
+                        return;
+                    };
+                    session_end_server.shutdown_gracefully(event).await;
                     std::process::exit(0);
                 });
             }

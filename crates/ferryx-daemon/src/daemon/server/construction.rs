@@ -199,6 +199,9 @@ impl DaemonServer {
             machine_lifecycles: Arc::new(Mutex::new(HashMap::new())),
             remote_persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
             remote_sessions_path: durable_dir.join("remote_sessions.json"),
+            pane_records: Arc::new(crate::daemon::pane_continuity::records::PaneRecorder::new(
+                Arc::clone(&pane_continuity),
+            )),
             pane_continuity,
             ssh_store_path: isolated_dir
                 .clone()
