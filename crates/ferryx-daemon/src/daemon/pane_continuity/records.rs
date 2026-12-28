@@ -9,7 +9,7 @@ use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords, PaneState,
     PaneStoreError,
 };
-use crate::daemon::protocol::TerminalStartup;
+use crate::daemon::protocol::{PaneContinuityState, TerminalStartup};
 use crate::daemon::session_service::DaemonSessionService;
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
