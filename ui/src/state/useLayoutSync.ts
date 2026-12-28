@@ -11,7 +11,7 @@ import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
-import { layoutGet, layoutPut, pairedTerminalReattach } from "../lib/tauri";
+import { layoutGet, layoutPut, listTerminalSessions, pairedTerminalReattach } from "../lib/tauri";
 import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
@@ -19,6 +19,7 @@ import {
   canonicalJson,
   createLayoutSyncLoop,
   createLeafSessionResolver,
+  isHeldPane,
   mergeLayouts,
   ownerLayoutSessions,
   leafAgentIdentity,
@@ -28,6 +29,7 @@ import {
   withUnshownTabs,
   wireWorktreeKey,
   worktreeLayoutKey,
+  type LayoutSyncMemory,
   type LayoutSyncTransport,
   type OwnerSessionList,
   type SharedLayout,
@@ -230,6 +232,8 @@ export function useLayoutSync({
   const unshownRef = useRef<UnshownSharedTab[]>([]);
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
   const prevIdsRef = useRef<Map<string, string>>(new Map());
+  // What each document's last loop knew, so switching away and back loses no edit it had not sent.
+  const memoriesRef = useRef<Map<string, LayoutSyncMemory>>(new Map());
   const loopRef = useRef<ReturnType<typeof createLayoutSyncLoop> | null>(null);
 
   const paired = project.target?.kind === "pairedDaemon" ? project : null;
@@ -452,6 +456,21 @@ export function useLayoutSync({
     const canSeed = (): boolean | null =>
       !wireKey || !hostId ? false : paneContinuitySupport(hostId) ?? null;
     const ownerSessions = async (): Promise<OwnerSessionList | null> => {
+      if (!isPaired) {
+        const listed = await listTerminalSessions();
+        return {
+          rows: listed.map((row) => ({
+            sessionId: row.sessionId,
+            running: row.running !== false,
+            held: isHeldPane(row.continuity),
+            recoveredFrom: row.continuity?.recoveredFrom,
+            // Only a paired owner's first document is filled from this list.
+            inWorktree: false,
+          })),
+          // The local daemon cannot say that it knows every session of an SSH target.
+          complete: isLocal,
+        };
+      }
       if (!adapter || !remoteWorkspaceId) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
       const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
@@ -583,10 +602,13 @@ export function useLayoutSync({
       }
     };
 
+    const documentKey = JSON.stringify([workspaceId, hostId, remoteWorkspaceId, wireKey]);
     const loop = createLayoutSyncLoop({
+      resume: memoriesRef.current.get(documentKey),
       transport,
       isPaired,
-      ...(isPaired ? { ownerSessions, canSeed } : {}),
+      ownerSessions,
+      ...(isPaired ? { canSeed } : {}),
       readLocal: () => (stillCurrent() ? localTabs() : null),
       applyRemote,
       onPublished: (doc) => followRef.current.published(doc),
@@ -606,6 +628,7 @@ export function useLayoutSync({
       prevLayoutRef.current = null;
       prevIdsRef.current.clear();
       loop.stop();
+      memoriesRef.current.set(documentKey, loop.memory());
     };
   }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, project.repoRoot, contentRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 

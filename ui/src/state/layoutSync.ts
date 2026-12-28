@@ -1204,6 +1204,20 @@ export type LayoutSyncLoopOptions = {
   onPublished?: (doc: SharedLayout) => void;
   onError?: (error: unknown) => void;
   debounceMs?: number;
+  /** What an earlier loop for the same document left behind (see `LayoutSyncLoop.memory`). */
+  resume?: LayoutSyncMemory;
+};
+
+type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
+
+/** What tells the unsent edits of a layout from the document, kept while nothing syncs it. */
+export type LayoutSyncMemory = {
+  known: SharedLayout | null;
+  seen: SharedTab[] | null;
+  unanswered: SentLayout[];
+  doubted: ReadonlySet<string>;
+  /** The layout when it was last read. */
+  mine: SharedTab[];
 };
 
 export type LayoutSyncLoop = {
@@ -1215,6 +1229,8 @@ export type LayoutSyncLoop = {
   /** Publishes now; resolves once this publish settled. */
   flush: () => Promise<void>;
   revision: () => number;
+  /** For the next loop of this document, which then takes up the edits this one did not send. */
+  memory: () => LayoutSyncMemory;
 };
 
 /** Which session each leaf of a document names. */
@@ -1330,7 +1346,7 @@ export type OwnerSessionList = { rows: readonly OwnerLayoutSession[]; complete: 
  * A pane the owner keeps: a failed or interrupted restore still shows its notice and Retry. A
  * closed or ended pane is not listed at all, and a restored one that no longer runs has ended.
  */
-function isHeldPane(continuity: PaneContinuity | null | undefined): boolean {
+export function isHeldPane(continuity: PaneContinuity | null | undefined): boolean {
   return continuity?.owned === true && continuity.state !== "restored" && continuity.state !== "none";
 }
 
@@ -1507,9 +1523,8 @@ export function mergeLayouts({
     // Gone from the document while this pane kept its session: another window closed or moved it.
     if (theirLeaves.has(key) || (known && (nameless(leaf) || sessionOf(leaf) === sessionOf(known)))) continue;
     if (nameless(leaf)) held.add(key);
-    else if (leaf.paneKind) {
-      if (base) added.add(key);
-    } else {
+    else if (leaf.paneKind) added.add(key);
+    else {
       const session = sessionOf(leaf);
       if (placedByWindow.has(session) || (baseSessions.has(session) && !theirSessions.has(session))) continue;
       const existence = theirSessions.has(session) ? "live" : confirm(key, session);
@@ -1572,7 +1587,7 @@ export function mergeLayouts({
     if (own.paneTree) {
       const paneTree = placeTrees(own.id, [own.paneTree]);
       if (paneTree) insertTab(merged, index, { ...own, paneTree });
-    } else if (base && !baseTabs.has(own.id) && !isWindowOnly(own)) {
+    } else if ((base || own.kind !== "terminal") && !baseTabs.has(own.id) && !isWindowOnly(own)) {
       insertTab(merged, index, own);
     }
   });
@@ -1634,6 +1649,25 @@ function editBaseline(theirs: SharedTab[], merged: SharedTab[], shown: SharedTab
   return theirs.flatMap((their) => (same(mergedTabs.get(their.id), their) ? shownTabs.get(their.id) ?? [] : [their]));
 }
 
+/**
+ * `tabs` without what `last` held and `now` lacks. A parked layout can lose a pane without anyone
+ * closing it, so only what was already gone while the layout was shown counts as closed here.
+ */
+function withoutLost(tabs: SharedTab[], last: SharedTab[], now: SharedTab[]): SharedTab[] {
+  const lastTabs = new Set(last.map((tab) => tab.id));
+  const nowTabs = new Set(now.map((tab) => tab.id));
+  const lastLeaves = leavesByKey(last);
+  const nowLeaves = leavesByKey(now);
+  return tabs.flatMap((tab) => {
+    if (!tab.paneTree) return lastTabs.has(tab.id) && !nowTabs.has(tab.id) ? [] : [tab];
+    const paneTree = mapPane(tab.paneTree, (leaf) => {
+      const key = paneKey(tab.id, leaf.leafId);
+      return lastLeaves.has(key) && !nowLeaves.has(key) ? null : leaf;
+    });
+    return paneTree ? [{ ...tab, paneTree }] : [];
+  });
+}
+
 /** Adds the running panes of the worktree that `tabs` does not name, each in a tab of its own. */
 function withUnplacedSessions(tabs: SharedTab[], named: SharedTab[], owner: OwnerSessionList): SharedTab[] {
   const sessions = new Set([...leavesByKey(named).values()].map((leaf) => leaf.backendSessionId));
@@ -1674,6 +1708,7 @@ export function createLayoutSyncLoop({
   onPublished,
   onError,
   debounceMs = 300,
+  resume,
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   // The document last read from or accepted by the owner; `null` until it answered once.
   let known: SharedLayout | null = null;
@@ -1692,7 +1727,8 @@ export function createLayoutSyncLoop({
   // Attempts in a row that the owner's answer left undecided.
   let undecided = 0;
   // Puts not answered since the last recorded document: the owner may have saved any of them.
-  let unanswered: { revision: number; tabs: string; mine: SharedTab[] }[] = [];
+  let unanswered: SentLayout[] = [];
+  let lastMine: SharedTab[] = resume?.mine ?? [];
   const savedUnanswered = (doc: SharedLayout) =>
     unanswered.find((sent) => sent.revision === doc.revision && sent.tabs === canonicalJson(doc.tabs));
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
@@ -1731,12 +1767,25 @@ export function createLayoutSyncLoop({
   /** `null` when the local layout could not be read: publishing then would blank the document. */
   function localDocument(): SharedTab[] | null {
     try {
-      return readLocal();
+      const tabs = readLocal();
+      if (tabs) lastMine = tabs;
+      return tabs;
     } catch (error) {
       fail(error);
       return null;
     }
   }
+
+  const resumed = resume ? localDocument() : null;
+  if (resume && resumed) {
+    known = resume.known;
+    seen = resume.seen && withoutLost(resume.seen, resume.mine, resumed);
+    unanswered = resume.unanswered.map((sent) => ({ ...sent, mine: withoutLost(sent.mine, resume.mine, resumed) }));
+    doubted = resume.doubted;
+    pending = true;
+  }
+  // The document may have changed in any way since, so the first read asks for whatever it is.
+  let unread = true;
 
   type Rebased = {
     merged: MergedLayout;
@@ -1750,10 +1799,11 @@ export function createLayoutSyncLoop({
   /**
    * This window's edits since `base` on top of `theirs`. With `check`, a pane only this window has is
    * published only once the owner lists it: another window may have closed it in a document this one
-   * never saw. With `seed`, the panes of the worktree that no window placed are added.
+   * never saw. With `later` such a pane stays in the view and the owner is asked by the next
+   * publish instead. With `seed`, the panes of the worktree that no window placed are added.
    */
   async function rebase(
-    theirs: SharedTab[], base: SharedTab[] | null, { check, seed }: { check: boolean; seed: boolean },
+    theirs: SharedTab[], base: SharedTab[] | null, { check, seed, later = false }: { check: boolean; seed: boolean; later?: boolean },
   ): Promise<Rebased | null> {
     const before = localDocument();
     if (before === null) return null;
@@ -1761,14 +1811,14 @@ export function createLayoutSyncLoop({
     const doubtful = (key: string) => check || doubted.has(key);
     const presume = (key: string): Existence => {
       if (!doubtful(key)) return "live";
-      // Without a list the owner itself drops what it closed, but nothing explains an unknown past.
-      if (!ownerSessions) return base ? "live" : "gone";
+      // Without a list the owner itself drops what it closed.
+      if (!ownerSessions) return "live";
       ask = true;
       return "unknown";
     };
     const offered = unanswered.flatMap((sent) => sent.mine);
     const presumed = mergeLayouts({ base, seen, mine: before, offered, theirs, isLocalId, confirm: presume });
-    if (!ownerSessions || (!ask && !seed)) return { merged: presumed, mine: before, owner: null, confirm: presume };
+    if (!ownerSessions || later || (!ask && !seed)) return { merged: presumed, mine: before, owner: null, confirm: presume };
 
     const listing = ownerSessions().catch(() => null);
     const owner = (await settledWithin(listing, ANSWER_WAIT_MS)) ? await listing : null;
@@ -1818,6 +1868,7 @@ export function createLayoutSyncLoop({
         shown = localDocument() ?? mine;
       }
     }
+    lastMine = shown;
     seen = editBaseline(doc.tabs, merged.tabs, shown);
     if (merged.unconfirmed.size > 0) retryUndecided();
     else undecided = 0;
@@ -1825,7 +1876,7 @@ export function createLayoutSyncLoop({
   }
 
   /** Every entry is for the current base, of which the owner saves at most one. */
-  function remember(sent: { revision: number; tabs: string; mine: SharedTab[] }): void {
+  function remember(sent: SentLayout): void {
     if (unanswered.some((other) => other.revision === sent.revision && other.tabs === sent.tabs)) return;
     unanswered.push(sent);
     // Any may be it, so the bound keeps the first sends (made as the owner went away) and the
@@ -1962,6 +2013,7 @@ export function createLayoutSyncLoop({
 
   function localChanged() {
     if (stopped) return;
+    localDocument();
     rebases = 0;
     undecided = 0;
     schedulePublish(debounceMs);
@@ -1992,17 +2044,20 @@ export function createLayoutSyncLoop({
     // A lower revision comes from an owner that lost documents. What it lacks was not closed.
     const base = known && doc.revision < known.revision ? [] : known?.tabs ?? null;
     const seed = isPaired && known?.revision === 0 && ownerSessions !== undefined && canSeed?.() === true;
-    const rebased = await rebase(doc.tabs, base, { check: true, seed });
+    const rebased = await rebase(doc.tabs, base, { check: true, seed, later: !isPaired });
     if (stopped || !rebased) return false;
     record(doc);
     const ahead = await show(doc, rebased.merged, rebased.mine, { check: true });
-    if (ahead && !stopped) schedulePublish(debounceMs);
+    if (stopped) return true;
+    // Shown without waiting for the owner's list: ask for it now.
+    if (!isPaired && rebased.merged.unconfirmed.size > 0) schedulePublish(0);
+    else if (ahead) schedulePublish(debounceMs);
     return true;
   }
 
   /** One long poll: resolves once a document arrived, the poll ended, or the loop stopped. */
   async function pollOnce(): Promise<boolean> {
-    const after = known?.revision ?? null;
+    const after = unread ? null : known?.revision ?? null;
     let doc: SharedLayout | null;
     try {
       doc = await transport.get(after);
@@ -2011,6 +2066,7 @@ export function createLayoutSyncLoop({
       return false;
     }
     if (stopped || !doc) return false;
+    unread = false;
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
     // The owner wakes long polls before it answers a put, so this may be the window's own write:
@@ -2059,5 +2115,6 @@ export function createLayoutSyncLoop({
     localChanged,
     flush,
     revision: () => known?.revision ?? 0,
+    memory: () => ({ known, seen, unanswered, doubted, mine: lastMine }),
   };
 }
