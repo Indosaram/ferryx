@@ -659,6 +659,8 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "pairedFileListV1",
             "pairedFileMkdirV1",
             "layoutSyncV1",
+            "workspaceViewV1",
+            "paneContinuityV1",
             "repoDiscoveryV1",
             "resourceUsageV1",
             "resourceProcessesV1",
