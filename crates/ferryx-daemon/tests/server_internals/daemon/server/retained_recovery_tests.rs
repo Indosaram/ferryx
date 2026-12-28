@@ -153,6 +153,22 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
         }
         assert!(service.pane_continuity.layouts().removals.contains("ws"));
 
+        // The desktop still lists the project, which must not make the removal count as undone.
+        let sync = || DaemonRequest::SyncDesktopLocalProjects {
+            projects: vec![crate::remote::workspace_catalog::DesktopLocalProject {
+                workspace_id: "ws".into(),
+                repo_root: repo.path().to_path_buf(),
+            }],
+        };
+        let members = || {
+            let catalog = service.workspace_service.catalog().unwrap();
+            catalog.desktop_local_projects.unwrap_or_default().len()
+        };
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        assert_eq!(members(), 0, "{file}");
+        assert!(service.pane_continuity.layouts().removals.contains("ws"));
+
         match request(&daemon, register("ws", repo.path())).await {
             DaemonResponse::Error { code, details, .. } => {
                 assert_eq!(code.as_deref(), Some("MACHINE_SERVICE_UNAVAILABLE"));
@@ -166,6 +182,11 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
         assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
 
         std::fs::remove_dir(&path).unwrap();
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        assert_eq!(members(), 1, "{file}");
+        let records = service.pane_continuity.records();
+        assert_eq!(records.records["a"].state, PaneState::Closed, "{file}");
         let added = request(&daemon, register("ws", repo.path())).await;
         assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
         assert_eq!(service.layout("ws").revision, 0, "{file}");

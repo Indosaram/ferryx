@@ -906,6 +906,8 @@ async fn a_removed_project_added_again_does_not_get_its_panes_back() {
 
     let restarted = host.start_registered();
     assert!(restarted.plan().await.is_empty());
+    let pending = restarted.service.finish_recorded_removals().await;
+    assert!(pending.is_empty());
     for id in ["a", "parked", "exited"] {
         assert_eq!(restarted.record(id).state, PaneState::Closed, "{id}");
     }
@@ -918,6 +920,73 @@ async fn a_removed_project_added_again_does_not_get_its_panes_back() {
     assert!(next.plan().await.is_empty());
     assert!(next.settle().await.is_empty());
     assert_eq!(next.record("a").state, PaneState::Closed);
+}
+
+/// A pane that an older daemon still runs, and one whose process outlived its daemon: the start
+/// only writes, and what it could not end is ended by a later one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_does_not_wait_for_the_closes_of_a_removed_project() {
+    let host = Host::new();
+    let (surviving, mut child) = waiting_shell(&host);
+    let survivor = surviving.session_id.clone();
+    {
+        let daemon = host.start();
+        daemon.seed(vec![host.pane("older"), surviving]).await;
+        daemon.service.record_removal("ws").await.unwrap();
+        daemon.service.workspace_service.unregister("ws").unwrap();
+    }
+
+    // An older daemon that takes connections and never answers.
+    let sockets = tempfile::Builder::new()
+        .prefix("fx")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(
+        sockets.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let socket = sockets.path().join("older.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let restarted = host.start_registered();
+    restarted
+        ._server
+        .session_router
+        .add_legacy_peer(Arc::new(ferryx_daemon::daemon::proxy::LegacyPeer::new(
+            socket,
+            vec!["older".into()],
+        )));
+    assert!(restarted.plan().await.is_empty());
+    // Nobody was asked to close anything, and nothing was ended.
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(restarted.record(&survivor).state, PaneState::NotRunning);
+
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    let finishing = restarted.service.finish_recorded_removals();
+    let hang_up = async {
+        let connection = listener.accept().await.unwrap();
+        // Refuses any further attempt before this one ends.
+        drop(listener);
+        drop(connection);
+    };
+    let (pending, ()) = tokio::join!(finishing, hang_up);
+    assert!(pending.contains("ws"));
+    child.wait().unwrap();
+    assert_eq!(restarted.record(&survivor).state, PaneState::Closed);
+    let layouts = restarted.service.pane_continuity.layouts();
+    assert!(layouts.removals.contains("ws"));
+
+    let next = host.start_registered();
+    assert!(next.plan().await.is_empty());
+    assert!(next.service.finish_recorded_removals().await.is_empty());
+    assert_eq!(next.record("older").state, PaneState::Closed);
+    assert!(next.service.pane_continuity.layouts().removals.is_empty());
 }
 
 #[tokio::test]

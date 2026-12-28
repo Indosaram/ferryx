@@ -1001,11 +1001,9 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::SyncDesktopLocalProjects { projects }) => {
-                    let service = Arc::clone(&self.session_service.workspace_service);
-                    match ferryx_foundation::blocking::run_blocking(move || service.sync_desktop_local_projects(projects)
-                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)).await {
+                    match Box::pin(self.session_service.sync_desktop_local_projects(projects)).await {
                         Ok(()) => DaemonResponse::RegisterWorkspaceOk,
-                        Err(error) => daemon_error(error.to_string()),
+                        Err(error) => daemon_error(error),
                     }
                 }
                 Ok(DaemonRequest::ListCatalogProjects) => {

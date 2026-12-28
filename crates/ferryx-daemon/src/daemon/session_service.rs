@@ -2299,20 +2299,22 @@ impl DaemonSessionService {
         }
     }
 
-    /// Finishes the removals that were cut off: forgets the layouts and closes the panes of a
-    /// recorded project the catalog no longer holds, then drops its record. The record of a
-    /// project the catalog still holds is dropped alone. Returns the removals that could not be
-    /// finished, all of them while the catalog is unreadable; their records stay.
-    pub async fn finish_recorded_removals(&self) -> std::collections::BTreeSet<String> {
-        if self.pane_continuity.layouts().removals.is_empty() {
-            return Default::default();
-        }
-        // A removal in progress holds this until its own record is gone.
-        let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+    /// The recorded removals whose project the catalog still holds, and those it no longer does.
+    pub(crate) async fn recorded_removals(
+        &self,
+    ) -> Result<
+        (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ),
+        String,
+    > {
         let recorded = self.pane_continuity.layouts().removals.clone();
-        let ids = recorded.clone();
+        if recorded.is_empty() {
+            return Ok(Default::default());
+        }
         let workspaces = Arc::clone(&self.workspace_service);
-        let sorted = ferryx_foundation::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             let catalog = workspaces.catalog()?;
             let held = |id: &String| {
                 catalog.workspaces.contains_key(id)
@@ -2323,42 +2325,82 @@ impl DaemonSessionService {
                         .any(|project| &project.workspace_id == id)
             };
             Ok::<(std::collections::BTreeSet<_>, std::collections::BTreeSet<_>), String>(
-                ids.into_iter().partition(held),
+                recorded.into_iter().partition(held),
             )
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()));
-        let (mut settled, gone) = match sorted {
-            Ok(sorted) => sorted,
-            Err(error) => {
-                tracing::warn!(%error, "Could not finish the recorded project removals");
-                return recorded;
+        .unwrap_or_else(|error| Err(error.to_string()))
+    }
+
+    /// Finishes the removals that were cut off: forgets the layouts and closes the panes of a
+    /// recorded project the catalog no longer holds, then drops its record. The record of a
+    /// project the catalog still holds is dropped alone. Returns the removals that could not be
+    /// finished, all of them while the catalog is unreadable; their records stay.
+    ///
+    /// The closes can take long, so they do not hold `spawn_lock`: until the record is gone the
+    /// project cannot be added, so nothing can start in it.
+    pub async fn finish_recorded_removals(&self) -> std::collections::BTreeSet<String> {
+        if self.pane_continuity.layouts().removals.is_empty() {
+            return Default::default();
+        }
+        let _finishing = self.recovery.finishing_removals.lock().await;
+        let gone = {
+            // A removal in progress holds this until its own record is gone.
+            let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+            match self.recorded_removals().await {
+                Ok((held, gone)) => {
+                    if !held.is_empty() {
+                        if let Err(error) = self.clear_removals(held).await {
+                            tracing::warn!(%error, "Could not drop the records of undone project removals");
+                        }
+                    }
+                    gone
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Could not finish the recorded project removals");
+                    return self.pane_continuity.layouts().removals.clone();
+                }
             }
         };
         let mut pending = std::collections::BTreeSet::new();
         for workspace_id in gone {
-            let finished = match self.forget_workspace_panes_locked(&workspace_id).await {
-                Ok(()) => self
-                    .pane_records
-                    .close_exited_of(&workspace_id)
-                    .await
-                    .map_err(|error| error.to_string()),
-                failed => failed,
-            };
-            match finished {
-                Ok(()) => {
-                    settled.insert(workspace_id);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, workspace_id, "Could not finish a project removal");
-                    pending.insert(workspace_id);
-                }
+            if let Err(error) = self.finish_removal(&workspace_id).await {
+                tracing::warn!(%error, workspace_id, "Could not finish a project removal");
+                pending.insert(workspace_id);
             }
         }
-        if let Err(error) = self.clear_removals(settled).await {
-            tracing::warn!(%error, "Could not drop the records of finished project removals");
-        }
         pending
+    }
+
+    async fn finish_removal(&self, workspace_id: &str) -> Result<(), String> {
+        self.forget_workspace_panes(workspace_id).await?;
+        self.pane_records
+            .close_exited_of(workspace_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.clear_removals([workspace_id.to_owned()].into()).await
+    }
+
+    /// Takes over the desktop's project list. Earlier removals are finished first, and a project
+    /// whose removal is still pending is left out: listed, it would count as present and its
+    /// removal as undone, which would bring its panes back.
+    pub async fn sync_desktop_local_projects(
+        &self,
+        mut projects: Vec<crate::remote::workspace_catalog::DesktopLocalProject>,
+    ) -> Result<(), String> {
+        self.finish_recorded_removals().await;
+        // No removal may begin between the check and the write.
+        let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+        let (_, pending) = self.recorded_removals().await?;
+        projects.retain(|project| !pending.contains(&project.workspace_id));
+        let service = Arc::clone(&self.workspace_service);
+        ferryx_foundation::blocking::run_blocking(move || {
+            service
+                .sync_desktop_local_projects(projects)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .map_err(|error| error.to_string())
     }
 
     /// Whether an earlier removal of the workspace is unfinished and cannot be finished now.
@@ -6081,6 +6123,17 @@ impl DaemonSessionService {
     /// PTYs of a workspace the user removed. Idempotent: unregistering an
     /// unknown workspace (e.g. after a daemon restart) succeeds as a no-op.
     pub async fn handle_unregister_workspace(&self, workspace_id: &str) -> Result<(), String> {
+        // One already being finished ends first: it would drop the record made here.
+        let recorded = self
+            .pane_continuity
+            .layouts()
+            .removals
+            .contains(workspace_id);
+        let _finishing = if recorded {
+            Some(self.recovery.finishing_removals.lock().await)
+        } else {
+            None
+        };
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
         // SSH owns a separate inventory, but still needs the session cleanup
         // below. Never send remote identities through the local catalog gate.
@@ -6100,16 +6153,17 @@ impl DaemonSessionService {
         // Only once the catalog has dropped the project: a removal that fails or is cut off before
         // that leaves the project with its layout. One cut off or failing here keeps its record
         // and is finished from it.
-        self.forget_workspace_panes_locked(workspace_id).await?;
+        self.forget_workspace_panes(workspace_id).await?;
         self.clear_removals([workspace_id.to_owned()].into())
             .await
     }
 
-    /// Forgets the layouts of a workspace and closes its panes; the caller holds `spawn_lock`.
+    /// Forgets the layouts of a workspace and closes its panes; see
+    /// [`Self::close_workspace_sessions`] for what the caller has to hold.
     /// A failed layout write is reported after the sessions are closed, so it strands none of them.
-    async fn forget_workspace_panes_locked(&self, workspace_id: &str) -> Result<(), String> {
+    async fn forget_workspace_panes(&self, workspace_id: &str) -> Result<(), String> {
         let forgotten = self.forget_layout(workspace_id).await;
-        self.close_workspace_sessions_locked(workspace_id).await?;
+        self.close_workspace_sessions(workspace_id).await?;
         forgotten
     }
 
@@ -6119,12 +6173,12 @@ impl DaemonSessionService {
     /// unregistering it from any daemon. Idempotent.
     pub async fn handle_close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
         let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
-        self.forget_workspace_panes_locked(workspace_id).await
+        self.forget_workspace_panes(workspace_id).await
     }
 
-    /// The session half of a workspace removal; the caller holds `spawn_lock`
-    /// so no spawn can add a session of the workspace meanwhile.
-    async fn close_workspace_sessions_locked(&self, workspace_id: &str) -> Result<(), String> {
+    /// The session half of a workspace removal. The caller holds `spawn_lock`, or a removal record
+    /// keeps the workspace out of the catalog, so no spawn can add a session of it meanwhile.
+    async fn close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
         let mut owned_sessions: Vec<String> = self
             .session_metadata
             .read()
@@ -6182,10 +6236,15 @@ impl DaemonSessionService {
                     Err(error) => Err(error.to_string()),
                 }
             } else {
-                self.pane_records
-                    .close_absent(&session_id)
-                    .await
-                    .map_err(|error| error.to_string())
+                // Its process can have outlived the daemon that ran it.
+                match self.end_survivor(&session_id).await {
+                    Ok(()) => self
+                        .pane_records
+                        .close_absent(&session_id)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    failed => failed,
+                }
             };
             if let Err(error) = closed {
                 first_error.get_or_insert(error);

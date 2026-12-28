@@ -74,6 +74,8 @@ pub struct QueuedRestore {
 #[derive(Default)]
 pub struct RecoveryPlan {
     queue: Mutex<VecDeque<QueuedRestore>>,
+    /// Held while recorded project removals are finished; taken before `spawn_lock`.
+    pub(crate) finishing_removals: tokio::sync::Mutex<()>,
     /// Told when a restore is queued.
     pub(super) queued: tokio::sync::Notify,
     /// Restores that could not see whether their agent still runs, until a listing works.
@@ -1020,9 +1022,7 @@ impl DaemonSessionService {
                 let _ = release.await;
             }
         }
-        // Before planning, so no pane of a removed project is restored or parked. What cannot be
-        // finished keeps its record, and the project cannot be added again until it is.
-        Box::pin(self.finish_recorded_removals()).await;
+        self.park_removed_panes().await;
         let store = Arc::clone(&self.pane_continuity);
         let input = ferryx_foundation::task::spawn_blocking(move || {
             let records = store.records();
@@ -1064,6 +1064,53 @@ impl DaemonSessionService {
         if let Err(error) = self.write_plan(Arc::clone(&input)).await {
             tracing::warn!(%error, "Could not write the pane recovery plan");
             *self.recovery.unwritten_records.lock() = Some(input);
+        }
+    }
+
+    /// Keeps the panes of cut-off project removals from being restored. Only writes: ending their
+    /// processes can take long and is left to [`Self::finish_recorded_removals`], which finds them
+    /// through the reason given here. Panes an older daemon still runs are not restored anyway.
+    async fn park_removed_panes(&self) {
+        let gone = match self.recorded_removals().await {
+            Ok((_, gone)) => gone,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read the recorded project removals");
+                return;
+            }
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for workspace_id in &gone {
+            // Logged there; the removal stays recorded.
+            let _ = self.forget_layout(workspace_id).await;
+        }
+        let store = Arc::clone(&self.pane_continuity);
+        let terminals = Arc::clone(&self.terminal_service);
+        let router = Arc::clone(&self.session_router);
+        let metadata = Arc::clone(&self.session_metadata);
+        let parked = self
+            .pane_records
+            .apply(move |file| {
+                let held = held_sessions(&store, &terminals, &router, &metadata);
+                for (id, record) in &mut file.records {
+                    if !gone.contains(&record.workspace_id) || held.contains(id) {
+                        continue;
+                    }
+                    match record.state {
+                        PaneState::Closed => {}
+                        PaneState::Exited => record.state = PaneState::Closed,
+                        _ => park(
+                            record,
+                            PaneContinuityState::Interrupted,
+                            REASON_PROCESS_SURVIVED,
+                        ),
+                    }
+                }
+            })
+            .await;
+        if let Err(error) = parked {
+            tracing::warn!(%error, "Could not park the panes of removed projects");
         }
     }
 

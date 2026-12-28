@@ -1695,7 +1695,12 @@ impl DaemonServer {
             }
         });
         // Planned panes come back once clients can watch them.
-        ferryx_foundation::task::spawn(Arc::clone(&self.session_service).run_pane_restores());
+        let restoring = Arc::clone(&self.session_service);
+        ferryx_foundation::task::spawn(async move {
+            Arc::clone(&restoring).run_pane_restores().await;
+            // After the restores: the pane records are open for writing by then.
+            restoring.finish_recorded_removals().await;
+        });
 
         ferryx_foundation::task::spawn(async {
             let mut ticks = tokio::time::interval(Duration::from_secs(30));

@@ -440,6 +440,7 @@ async fn a_start_finishes_only_a_recorded_removal_of_an_absent_project() {
         let restarted = daemon_in(root.path());
         let service = &restarted.session_service;
         service.plan_pane_recovery(false, None).await;
+        service.finish_recorded_removals().await;
         let kept = matches!(cut, Cut::BeforeCatalog | Cut::AfterCatalogUnreadable);
         assert_eq!(service.layout("ws").revision > 0, kept, "{cut:?}");
         assert!(service.layout("unlisted").revision > 0, "{cut:?}");
