@@ -23,7 +23,7 @@ use ferryx_foundation::remote_paths::write_private_json;
 use parking_lot::{Mutex, RwLock};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -42,6 +42,10 @@ pub struct PaneLayouts {
     pub schema_version: u32,
     #[serde(default)]
     pub layouts: Vec<SharedLayout>,
+    /// Workspaces whose removal was started. Written before the catalog drops the project, so a
+    /// removal cut off in between is finished later instead of leaving its layouts behind.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removals: BTreeSet<String>,
 }
 
 impl Default for PaneLayouts {
@@ -49,6 +53,7 @@ impl Default for PaneLayouts {
         Self {
             schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
             layouts: Vec::new(),
+            removals: BTreeSet::new(),
         }
     }
 }

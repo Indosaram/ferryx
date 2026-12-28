@@ -1020,6 +1020,7 @@ impl DaemonSessionService {
                 let _ = release.await;
             }
         }
+        self.finish_recorded_removals().await;
         let store = Arc::clone(&self.pane_continuity);
         let input = ferryx_foundation::task::spawn_blocking(move || {
             let records = store.records();

@@ -365,6 +365,102 @@ async fn a_removal_the_catalog_refuses_keeps_the_layout() {
     assert!(service.handle_unregister_workspace("ws").await.is_err());
     assert!(server.workspace_registry.contains("ws"));
     assert_eq!(service.layout("ws"), stored);
+    // The removal was recorded before the catalog was touched.
+    let layouts = service.pane_continuity.layouts();
+    assert!(layouts.removals.contains("ws"));
+}
+
+/// A removal that cannot be recorded does not start.
+#[tokio::test]
+async fn a_removal_that_cannot_be_recorded_keeps_the_project() {
+    let server = service();
+    let service = &server.session_service;
+    let repo = tempfile::tempdir().unwrap();
+    server
+        .handle_register_workspace("ws", repo.path().to_str().unwrap())
+        .expect("registered");
+    let stored = service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .await
+        .unwrap();
+    let path = service
+        .remote_sessions_path
+        .with_file_name(PANE_LAYOUTS_FILE_NAME);
+    std::fs::create_dir(path.with_extension(format!("tmp.{}", std::process::id()))).unwrap();
+
+    assert!(service.handle_unregister_workspace("ws").await.is_err());
+    assert!(server.workspace_registry.contains("ws"));
+    assert_eq!(service.layout("ws"), stored);
+}
+
+/// Each point at which a crash can cut a removal off, and what the next start makes of it.
+#[tokio::test]
+async fn a_start_finishes_only_a_recorded_removal_of_an_absent_project() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Cut {
+        BeforeCatalog,
+        AfterCatalog,
+        AfterCatalogUnreadable,
+        Done,
+    }
+    for cut in [
+        Cut::BeforeCatalog,
+        Cut::AfterCatalog,
+        Cut::AfterCatalogUnreadable,
+        Cut::Done,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let folder = repo.path().to_str().unwrap();
+        let catalog = {
+            let server = daemon_in(root.path());
+            let service = &server.session_service;
+            server.handle_register_workspace("ws", folder).unwrap();
+            // The catalog does not know "unlisted", and nobody removed it.
+            for workspace in ["ws", "unlisted"] {
+                service
+                    .put_layout(workspace, 0, vec![tab("t1", "s1")])
+                    .await
+                    .unwrap();
+            }
+            match cut {
+                Cut::Done => service.handle_unregister_workspace("ws").await.unwrap(),
+                _ => service.record_removal("ws").await.unwrap(),
+            }
+            if matches!(cut, Cut::AfterCatalog | Cut::AfterCatalogUnreadable) {
+                service.workspace_service.unregister("ws").unwrap();
+            }
+            service.workspace_service.catalog_path.clone()
+        };
+        let readable = std::fs::read(&catalog).unwrap();
+        if cut == Cut::AfterCatalogUnreadable {
+            std::fs::write(&catalog, "damaged").unwrap();
+        }
+
+        let restarted = daemon_in(root.path());
+        let service = &restarted.session_service;
+        service.plan_pane_recovery(false, None).await;
+        let kept = matches!(cut, Cut::BeforeCatalog | Cut::AfterCatalogUnreadable);
+        assert_eq!(service.layout("ws").revision > 0, kept, "{cut:?}");
+        assert!(service.layout("unlisted").revision > 0, "{cut:?}");
+        assert_eq!(
+            service.pane_continuity.layouts().removals.is_empty(),
+            cut != Cut::AfterCatalogUnreadable,
+            "{cut:?}"
+        );
+        if cut != Cut::AfterCatalogUnreadable {
+            // Adding the same folder again brings back only what was never removed.
+            restarted.handle_register_workspace("ws", folder).unwrap();
+            assert_eq!(service.layout("ws").revision > 0, kept, "{cut:?}");
+            continue;
+        }
+        std::fs::write(&catalog, readable).unwrap();
+        let next = daemon_in(root.path());
+        next.session_service.plan_pane_recovery(false, None).await;
+        next.handle_register_workspace("ws", folder).unwrap();
+        assert_eq!(next.session_service.layout("ws").revision, 0);
+        assert!(next.session_service.layout("unlisted").revision > 0);
+    }
 }
 
 #[tokio::test]

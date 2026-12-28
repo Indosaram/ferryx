@@ -1032,6 +1032,7 @@ impl DaemonServer {
                     workspace_id,
                     repo_root,
                 }) => {
+                    self.session_service.finish_recorded_removals().await;
                     let service = Arc::clone(&self.session_service.workspace_service);
                     let registered = ferryx_foundation::blocking::run_blocking(move || service.register(&workspace_id, &repo_root)
                         .map_err(ferryx_foundation::ipc_error::IpcError::internal)).await;
@@ -1800,7 +1801,8 @@ impl DaemonServer {
                         }
                     }
                     skipped.retain(|id| !sessions.iter().any(|entry| &entry.session_id == id));
-                    let completeness = if skipped.is_empty() {
+                    // Until the earlier panes have been looked at, an absent one proves nothing.
+                    let completeness = if skipped.is_empty() && !self.session_service.recovery_unplanned() {
                         crate::remote::machine_protocol::Completeness::Complete
                     } else {
                         crate::remote::machine_protocol::Completeness::Partial

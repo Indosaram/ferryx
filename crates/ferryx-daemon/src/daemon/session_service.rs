@@ -2242,6 +2242,7 @@ impl DaemonSessionService {
                 let before = file.layouts.len();
                 file.layouts
                     .retain(|layout| layout.workspace_id != workspace);
+                file.removals.remove(&workspace);
                 Ok::<_, std::convert::Infallible>(before != file.layouts.len())
             });
             if matches!(forgotten, Ok(Ok(true))) {
@@ -2259,6 +2260,70 @@ impl DaemonSessionService {
                 Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}"))
             }
             Err(error) => Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}")),
+        }
+    }
+
+    /// Records on disk that a project is being removed, before the catalog drops it.
+    pub async fn record_removal(&self, workspace_id: &str) -> Result<(), String> {
+        let workspace = workspace_id.to_owned();
+        let recorded = self
+            .pane_continuity
+            .update_layouts(move |file| {
+                file.removals.insert(workspace);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await;
+        match recorded {
+            Ok(Ok(())) | Err(PaneStoreError::HandedOver) => Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, workspace_id, "Could not record a project removal");
+                Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}"))
+            }
+        }
+    }
+
+    /// Finishes the removals that were cut off: forgets the layouts of a recorded project the
+    /// catalog no longer holds, and drops the record of one it still holds. An unreadable catalog
+    /// or a failed write leaves the records for the next start or registration.
+    pub async fn finish_recorded_removals(&self) {
+        if self.pane_continuity.layouts().removals.is_empty() {
+            return;
+        }
+        // A removal in progress holds this until its own record is gone.
+        let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+        let store = Arc::clone(&self.pane_continuity);
+        let workspaces = Arc::clone(&self.workspace_service);
+        let recency = Arc::clone(&self.layout_recency);
+        let generation = self.layout_generation.clone();
+        let finished = ferryx_foundation::task::spawn_blocking(move || {
+            let catalog = workspaces.catalog()?;
+            let held = |id: &String| {
+                catalog.workspaces.contains_key(id)
+                    || catalog
+                        .desktop_local_projects
+                        .iter()
+                        .flatten()
+                        .any(|project| &project.workspace_id == id)
+            };
+            let Ok(gone) = store
+                .update_layouts_blocking(|file| {
+                    let mut gone = std::mem::take(&mut file.removals);
+                    gone.retain(|id| !held(id));
+                    file.layouts
+                        .retain(|layout| !gone.contains(&layout.workspace_id));
+                    Ok::<_, std::convert::Infallible>(gone)
+                })
+                .map_err(|error| error.to_string())?;
+            if !gone.is_empty() {
+                recency.lock().retain(|key, _| !gone.contains(&key.0));
+                bump_layout_generation(&generation);
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        if let Err(error) = finished {
+            tracing::warn!(%error, "Could not finish the recorded project removals");
         }
     }
 
@@ -5973,6 +6038,8 @@ impl DaemonSessionService {
         // SSH owns a separate inventory, but still needs the session cleanup
         // below. Never send remote identities through the local catalog gate.
         if !crate::ssh::projects::is_remote(workspace_id) {
+            // Stays when the catalog write fails: that write may still have reached the disk.
+            self.record_removal(workspace_id).await?;
             let workspaces = Arc::clone(&self.workspace_service);
             let workspace = workspace_id.to_string();
             ferryx_foundation::blocking::run_blocking(move || {
@@ -5984,7 +6051,7 @@ impl DaemonSessionService {
             .map_err(|error| error.to_string())?;
         }
         // Only once the catalog has dropped the project: a removal that fails or is cut off before
-        // that leaves the project with its layout, and a repeated one forgets a layout left behind.
+        // that leaves the project with its layout. One cut off here is finished from its record.
         // A failed write is reported after the sessions are closed, so it strands none of them.
         let forgotten = self.forget_layout(workspace_id).await;
         self.close_workspace_sessions_locked(workspace_id).await?;

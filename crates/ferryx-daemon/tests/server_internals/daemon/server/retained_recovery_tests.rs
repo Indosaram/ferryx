@@ -43,6 +43,47 @@ async fn request(daemon: &Arc<DaemonServer>, value: DaemonRequest) -> DaemonResp
     serde_json::from_str(&line).unwrap()
 }
 
+/// Until the panes of the earlier daemon have been looked at, the list lacks them.
+#[tokio::test]
+async fn summaries_are_partial_until_the_earlier_panes_are_planned() {
+    use crate::remote::machine_protocol::Completeness;
+    use ferryx_daemon::daemon::pane_continuity::generation::{
+        read_generation, DaemonStart, GenerationStart,
+    };
+    use ferryx_daemon::daemon::pane_continuity::store::PANE_RECORDS_FILE_NAME;
+    let (dir, daemon) = fixture();
+    let service = &daemon.session_service;
+    let completeness = || async {
+        match request(&daemon, DaemonRequest::ListSessionSummaries).await {
+            DaemonResponse::ListSessionSummariesOk { completeness, .. } => completeness,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    };
+    assert_eq!(completeness().await, Completeness::Complete);
+
+    let start = GenerationStart {
+        epoch: service.epoch,
+        start: DaemonStart::Cold,
+        crash_log: None,
+        remote_sessions: dir.path().join("remote_sessions.json"),
+        previous_owner: None,
+        held: Default::default(),
+        predecessor_pids: Vec::new(),
+    };
+    let pending = Arc::new(read_generation(&service.pane_continuity, start));
+    // A file cannot be renamed over a directory.
+    let records = dir.path().join(PANE_RECORDS_FILE_NAME);
+    if records.exists() {
+        std::fs::remove_file(&records).unwrap();
+    }
+    std::fs::create_dir(&records).unwrap();
+    assert!(service
+        .open_pane_generation_or_defer(pending)
+        .await
+        .is_none());
+    assert_eq!(completeness().await, Completeness::Partial);
+}
+
 fn persist_ssh(daemon: &DaemonServer, id: &str) {
     let mut saved = crate::session::PersistedWorkspaceSession {
         version: 3,
