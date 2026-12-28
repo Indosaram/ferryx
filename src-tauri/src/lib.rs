@@ -2811,7 +2811,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             {
                 // Started first: the watchers wait (bounded) for the channel the
                 // call below installs, so no boot ordering can leave them without it.
-                crate::ipc::terminal::start_qa_split_watchers(Arc::clone(&qa_boot_daemon_client));
+                // They spawn Tokio tasks, and the setup hook runs outside the runtime.
+                tauri::async_runtime::block_on(async {
+                    crate::ipc::terminal::start_qa_split_watchers(Arc::clone(
+                        &qa_boot_daemon_client,
+                    ));
+                });
                 crate::ipc::qa_barrier::start_gui_boot_channel(
                     app.handle().clone(),
                     qa_boot_daemon_client,
