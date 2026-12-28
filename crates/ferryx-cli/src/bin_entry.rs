@@ -2,7 +2,7 @@ use crate::cli::{
     api_catalog::{run_api_cli, CLI_GROUPS},
     dispatch,
     join_link::{parse_join_cli, run_join_cli},
-    parse_account_cli, parse_session_cli, run_account_cli, run_session_cli, AccountCliError,
+    parse_account_cli, parse_session_cli, run_account_cli, AccountCliError,
     SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
@@ -219,14 +219,21 @@ pub fn main() -> std::process::ExitCode {
         }
     }
     if group == Some("session") {
-        let command = match parse_session_cli(&args) {
+        let (stripped, wait) = match crate::cli::extract_daemon_wait_args(&args) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(SESSION_EXIT_INVALID_OR_UNAVAILABLE);
+            }
+        };
+        let command = match parse_session_cli(&stripped) {
             Ok(command) => command,
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(SESSION_EXIT_INVALID_OR_UNAVAILABLE);
             }
         };
-        match run_session_cli(command) {
+        match crate::cli::run_session_cli_with_wait(command, wait) {
             Ok(()) => return std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{}", error.message);

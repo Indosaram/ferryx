@@ -13,7 +13,7 @@ use super::{
     run_browser_adapter_cli, run_browser_cli, run_browser_cli_on_daemon, run_browser_cli_on_host,
     run_browser_controllers_cli, run_browser_driver_on_host, run_daemon_crash_supervisor,
     run_daemon_headless, run_daemon_supervisor, run_direct_trust_cli, run_open_cli,
-    run_pair_list_cli, run_rd_bridge_cli, run_remote_cli, LaunchMode,
+    run_pair_list_cli, run_rd_bridge_cli, LaunchMode,
 };
 
 /// Which executable is running. Used only where a message names the program.
@@ -122,7 +122,13 @@ pub fn run_shared_command(args: &[String]) -> Option<i32> {
         "direct-trust" => {
             exit_code_or_one(parse_direct_trust_cli(args).and_then(run_direct_trust_cli))
         }
-        "remote" => exit_code_or_one(parse_remote_cli(args).and_then(run_remote_cli)),
+        "remote" => exit_code_or_one(
+            crate::cli::extract_daemon_wait_args(args)
+                .and_then(|(stripped, wait)| {
+                    parse_remote_cli(stripped).map(|command| (command, wait))
+                })
+                .and_then(|(command, wait)| crate::cli::run_remote_cli_with_wait(command, wait)),
+        ),
         // Collects crash evidence only: it never starts, stops or signals a daemon, so it cannot
         // disturb live PTY sessions.
         "daemon" if args.get(2).is_some_and(|arg| arg == "crash-report") => {

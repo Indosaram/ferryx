@@ -42,6 +42,9 @@ pub enum IpcErrorCode {
     /// A daemon owner is alive or cannot be identified, and it did not answer in time. Nothing
     /// was started or replaced.
     DaemonBusy,
+    /// A daemon endpoint exists on this machine, but access was denied (e.g. socket permission
+    /// denied or failed ownership/trust validation). Distinct from DAEMON_NOT_RUNNING.
+    DaemonAccessDenied,
     /// Windows: the GUI runs in a job object that forbids breakaway, so a detached daemon would die
     /// with the GUI. Nothing was spawned.
     DaemonDetachUnavailable,
@@ -284,6 +287,7 @@ impl IpcErrorCode {
             "DAEMON_RETIRING" => Self::DaemonRetiring,
             "DAEMON_UPDATE_PENDING" => Self::DaemonUpdatePending,
             "DAEMON_BUSY" => Self::DaemonBusy,
+            "DAEMON_ACCESS_DENIED" => Self::DaemonAccessDenied,
             "DAEMON_DETACH_UNAVAILABLE" => Self::DaemonDetachUnavailable,
             "NATIVE_RENDERER_UNAVAILABLE" => Self::NativeRendererUnavailable,
             other => Self::Custom(other.to_string()),
@@ -395,6 +399,7 @@ mod tests {
             (IpcErrorCode::DaemonRetiring, "DAEMON_RETIRING"),
             (IpcErrorCode::DaemonUpdatePending, "DAEMON_UPDATE_PENDING"),
             (IpcErrorCode::DaemonBusy, "DAEMON_BUSY"),
+            (IpcErrorCode::DaemonAccessDenied, "DAEMON_ACCESS_DENIED"),
             (
                 IpcErrorCode::DaemonDetachUnavailable,
                 "DAEMON_DETACH_UNAVAILABLE",

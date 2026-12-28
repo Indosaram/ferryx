@@ -673,10 +673,7 @@ impl DaemonOwner for DaemonClient {
             return Ok(stream);
         }
         if let Some(wait) = self.existing_only {
-            return match self.wait_for_supervised_daemon(wait).await {
-                Ok(stream) => Ok(stream),
-                Err(_) => Err(self.existing_only_absence().await),
-            };
+            return self.wait_for_existing_daemon(wait).await;
         }
 
         // Bounded retry loop only if the socket file already exists on disk (e.g. during rolling handover when old
@@ -1848,9 +1845,9 @@ mod tests {
         std::fs::remove_file(&socket).unwrap();
         let _listener = UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreachable = client.existing_only_absence().await;
-        assert_eq!(unreachable.code, IpcErrorCode::HostUnavailable);
-        assert_eq!(unreachable.message, EXISTING_ONLY_UNREACHABLE_MESSAGE);
+        let denied = client.existing_only_absence().await;
+        assert_eq!(denied.code, IpcErrorCode::DaemonAccessDenied);
+        assert_eq!(denied.message, EXISTING_ONLY_ACCESS_DENIED_MESSAGE);
     }
 
     /// `remote ssh-grant` on a target whose daemon is down must get the code it exits with

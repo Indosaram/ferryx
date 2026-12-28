@@ -225,6 +225,7 @@ pub fn format_report<T: Serialize>(report: &T, json: bool) -> String {
 fn status_failure(error: &IpcError) -> (String, i32) {
     let (reason, code) = match error.code {
         IpcErrorCode::DaemonUpgradeRequired => ("daemon_too_old", EXIT_DAEMON_TOO_OLD),
+        IpcErrorCode::DaemonAccessDenied => ("daemon_access_denied", EXIT_OTHER),
         IpcErrorCode::HostUnavailable => ("daemon_unavailable", EXIT_OTHER),
         _ => ("daemon_error", EXIT_OTHER),
     };
@@ -501,7 +502,14 @@ async fn probe(
 }
 
 pub fn run_direct_cli(args: &[String]) -> i32 {
-    let command = match parse_direct_cli(args) {
+    let (stripped, daemon_wait) = match crate::cli::extract_daemon_wait_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return EXIT_USAGE;
+        }
+    };
+    let command = match parse_direct_cli(&stripped) {
         Ok(command) => command,
         Err(message) => {
             eprintln!("{message}");
@@ -524,7 +532,7 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
     };
     let (output, code) = match command {
         DirectCliCommand::Status { json } => {
-            let client = crate::daemon::DaemonClient::existing_only(Duration::ZERO);
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
             match runtime.block_on(client.direct_path_status()) {
                 Ok(status) => (format_report(&status, json), EXIT_OK),
                 Err(error) => status_failure(&error),
