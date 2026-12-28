@@ -1041,6 +1041,48 @@ describe("RemoteApp machine inventory selection", () => {
     expect(harness.sessionCreatePosts()).toEqual([]);
   });
 
+  it("retries a failed pane after a reboot with no desktop and types into the restored one", async () => {
+    hostAnswers.set("/api/v1/capabilities", () => respond({ daemonEpoch: EPOCH, machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"] }));
+    const restorePath = `/api/v1/sessions/${SID_SECOND}/restore`;
+    hostAnswers.set(restorePath, () => respond({}));
+    const restored = deferred<RecordingSocket>();
+    const harness = await mountAccountHarness([
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true } }),
+    ], {
+      request: () => undefined,
+      terminalReady: (socket) => { if (socket.path.includes(SID_FIRST)) restored.resolve(socket); },
+    });
+    await openWorkspacePicker();
+    const row = await findSidebarRow("ws-ferryx", "main");
+    await act(async () => { fireEvent.click(row); });
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    await act(async () => openRemoteTerminalView());
+    await act(async () => { fireEvent.click(retry); });
+    await waitFor(() => expect(harness.postPaths()).toContain(restorePath));
+
+    const rows = [session(SID_FIRST, "beta-agent", {
+      continuity: { state: "restored", owned: true, recoveredFrom: SID_SECOND },
+    })];
+    harness.setSessions(rows);
+    act(() => { harness.publishInventoryEvent({ completeness: "complete", sessions: payload(rows) }); });
+
+    const socket = await restored.promise;
+    await act(async () => {
+      socket.onmessage?.({ data: JSON.stringify({
+        type: "attached", target: { machineId: MACHINE_ID, sessionId: SID_FIRST, daemonEpoch: EPOCH }, generation: "1",
+      }) });
+      socket.onmessage?.({ data: JSON.stringify({
+        type: "grid", cols: 80, rows: 20, cursor: { row: 0, col: 0, visible: false }, lines: [],
+      }) });
+    });
+    fireEvent.keyDown(screen.getByTestId("remote-terminal-grid"), { key: "Enter" });
+
+    expect(socket.sent.map((frame) => (typeof frame === "string" ? frame : new TextDecoder().decode(frame))))
+      .toContainEqual(expect.stringContaining("\r"));
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
   it("rejects a row the machine payload attributes to another machine", async () => {
     const harness = await mountAccountHarness([
       session(SID_FIRST, "alpha-shell"),
