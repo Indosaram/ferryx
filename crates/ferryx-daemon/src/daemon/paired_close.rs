@@ -13,7 +13,9 @@ use crate::remote::machine_protocol::{
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::Epoch;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const FILE_NAME: &str = "paired-close-intents.v1.json";
@@ -42,26 +44,69 @@ impl CloseIntent {
     }
 }
 
-pub(super) fn load(path: &Path) -> Result<Vec<CloseIntent>, String> {
+/// The outer error is a failed read; the inner one a file this build cannot parse.
+fn read(path: &Path) -> Result<serde_json::Result<Vec<CloseIntent>>, String> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| format!("PAIRED_CLOSE_PARSE: {error}")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Ok(Vec::new())),
         Err(error) => Err(format!("PAIRED_CLOSE_READ: {error}")),
     }
 }
 
+/// Blocking. A file that cannot be parsed is set aside and read as empty.
+pub(super) fn load(path: &Path) -> Result<Vec<CloseIntent>, String> {
+    if let Ok(intents) = read(path)? {
+        return Ok(intents);
+    }
+    let _lock = lock(path)?;
+    load_locked(path)
+}
+
+fn lock(path: &Path) -> Result<RemoteSnapshotFileLock, String> {
+    RemoteSnapshotFileLock::acquire(&path.with_extension("lock"))
+        .map_err(|error| format!("PAIRED_CLOSE_LOCK: {error}"))
+}
+
+/// Reads again under the lock, so that a file another writer has just replaced is not set aside.
+fn load_locked(path: &Path) -> Result<Vec<CloseIntent>, String> {
+    let problem = match read(path)? {
+        Ok(intents) => return Ok(intents),
+        Err(problem) => problem,
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".corrupt-{now_ms}"));
+    let aside = std::path::PathBuf::from(aside);
+    std::fs::rename(path, &aside)
+        .map_err(|error| format!("PAIRED_CLOSE_QUARANTINE: {error}"))?;
+    tracing::warn!(
+        %problem,
+        path = %aside.display(),
+        "pending close file set aside; starting empty"
+    );
+    Ok(Vec::new())
+}
+
 /// Blocking. Replaces the file atomically under a lock shared with a draining predecessor.
 fn update(path: &Path, change: impl FnOnce(&mut Vec<CloseIntent>)) -> Result<(), String> {
-    let _lock = RemoteSnapshotFileLock::acquire(&path.with_extension("lock"))
-        .map_err(|error| format!("PAIRED_CLOSE_LOCK: {error}"))?;
-    let mut intents = load(path)?;
+    let _lock = lock(path)?;
+    let mut intents = load_locked(path)?;
     change(&mut intents);
     let bytes = serde_json::to_vec(&intents).map_err(|error| error.to_string())?;
     let staged = path.with_extension("tmp");
     super::paired_ssh_panes::write_synced(&staged, &bytes)
         .and_then(|()| std::fs::rename(&staged, path))
         .map_err(|error| format!("PAIRED_CLOSE_WRITE: {error}"))
+}
+
+/// Closes of one host are sent one at a time; hosts do not wait for each other.
+#[derive(Default)]
+pub(super) struct CloseGate {
+    sending: tokio::sync::Mutex<()>,
+    flushing: tokio::sync::Mutex<()>,
+    flush_waiting: AtomicBool,
 }
 
 fn shows(tree: &SharedPane, intent: &CloseIntent) -> bool {
@@ -129,7 +174,7 @@ fn collect_hidden(tree: &SharedPane, hidden: &dyn Fn(&str) -> bool, found: &mut 
 }
 
 impl DaemonSessionService {
-    pub(super) fn close_intents_path(&self) -> std::path::PathBuf {
+    pub fn close_intents_path(&self) -> std::path::PathBuf {
         self.paired_ssh_aliases_path().with_file_name(FILE_NAME)
     }
 
@@ -217,8 +262,9 @@ impl DaemonSessionService {
 
     /// An error is the owner's refusal, or the daemon failing to reach its own host list.
     async fn send_close_intent(&self, intent: &CloseIntent) -> Result<(), String> {
-        // One sender at a time: a close that was answered is never sent again.
-        let _sending = self.close_sending.lock().await;
+        // One sender per host: a close that was answered is never sent again.
+        let gate = self.close_gate(&intent.host_id);
+        let _sending = gate.sending.lock().await;
         let pending = self.close_intents().await;
         if !pending.iter().any(|other| other.request_id == intent.request_id) {
             return Ok(());
@@ -377,7 +423,36 @@ impl DaemonSessionService {
 
     /// Sends every pending close; a refused one is reported to the desktop with its reason.
     pub async fn flush_close_intents(&self) {
+        let hosts: BTreeSet<String> = self
+            .close_intents()
+            .await
+            .into_iter()
+            .map(|intent| intent.host_id)
+            .collect();
+        futures_util::future::join_all(hosts.iter().map(|host| self.flush_host(host))).await;
+    }
+
+    fn close_gate(&self, host_id: &str) -> Arc<CloseGate> {
+        Arc::clone(
+            self.close_gates
+                .lock()
+                .entry(host_id.to_owned())
+                .or_default(),
+        )
+    }
+
+    async fn flush_host(&self, host_id: &str) {
+        let gate = self.close_gate(host_id);
+        // One flush may wait behind the running one: it reads the intents when it starts.
+        if gate.flush_waiting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _flushing = gate.flushing.lock().await;
+        gate.flush_waiting.store(false, Ordering::SeqCst);
         for intent in self.close_intents().await {
+            if intent.host_id != host_id {
+                continue;
+            }
             if let Err(reason) = self.send_close_intent(&intent).await {
                 tracing::warn!(host_id = %intent.host_id, %reason, "The owner refused a close");
                 let _ = self.remote_event_tx.send(super::protocol::DaemonRemoteEvent {
@@ -407,8 +482,8 @@ impl DaemonSessionService {
                 let Some(service) = owner.upgrade() else {
                     return;
                 };
-                service.flush_close_intents().await;
-                drop(service);
+                // Not awaited: a host that does not answer must not delay the next signal.
+                ferryx_foundation::task::spawn(async move { service.flush_close_intents().await });
                 tokio::select! {
                     contact = contacts.changed() => {
                         if contact.is_err() {
@@ -431,6 +506,12 @@ impl DaemonSessionService {
         contacts: tokio::sync::watch::Receiver<u64>,
     ) {
         self.spawn_close_intent_sender(contacts);
+    }
+
+    /// Sends of `host_id` that are running or waiting for their turn.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn close_senders_for_test(&self, host_id: &str) -> usize {
+        Arc::strong_count(&self.close_gate(host_id)).saturating_sub(2)
     }
 
     /// A desktop's operation on a paired host, with the same rules for its layout documents.
