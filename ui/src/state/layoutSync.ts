@@ -22,7 +22,7 @@ import { mapLimit } from "../lib/mapLimit";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { MachineSession } from "../lib/pairedDaemonContracts";
-import { defaultContentForTab, normalizeLayout } from "./layout";
+import { defaultContentForTab, withTabOrder } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
 
 /** Leaf kinds the shared document may name; mirrors the Rust `SHARED_PANE_KINDS` contract. */
@@ -458,6 +458,78 @@ function followContent(tab: WorkspaceTab, sharedTab: SharedTab, options: ApplySh
 /** A document tab this window does not show, with the position it had. */
 export type UnshownSharedTab = { index: number; tab: SharedTab };
 
+const tabIdsOf = (tabs: readonly SharedTab[]): string[] => tabs.map((tab) => tab.id);
+
+/**
+ * The fewest ids of `to` whose moves turn the order of `from` into that of `to`; ids in only one are
+ * ignored. Where several answers are as short, `likely` is the one that moved.
+ */
+function movedIds(from: readonly string[], to: readonly string[], likely: string | null = null): Set<string> {
+  const common = to.filter((id) => from.includes(id));
+  const places = common.map((id) => from.indexOf(id));
+  // The longest run of ids that kept their order, by where it ends: those stayed, the rest moved.
+  type Run = { ids: string[]; weight: number };
+  const runs: Run[] = [];
+  let kept: Run = { ids: [], weight: 0 };
+  common.forEach((id, index) => {
+    let run: Run = { ids: [], weight: 0 };
+    for (let before = 0; before < index; before += 1) {
+      if (places[before] < places[index] && runs[before].weight > run.weight) run = runs[before];
+    }
+    runs.push({ ids: [...run.ids, id], weight: run.weight + (id === likely ? 1 : 2) });
+    if (runs[index].weight > kept.weight) kept = runs[index];
+  });
+  const stayed = new Set(kept.ids);
+  return new Set(common.filter((id) => !stayed.has(id)));
+}
+
+/** Where `sequence[index]` goes in `target`: beside its nearest neighbour there, the one before it first. */
+function slotFor(
+  target: readonly string[], sequence: readonly string[], index: number, skip: ReadonlySet<string> = new Set(),
+): number {
+  const find = (id: string) => (skip.has(id) ? -1 : target.indexOf(id));
+  for (let before = index - 1; before >= 0; before -= 1) {
+    const at = find(sequence[before]);
+    if (at >= 0) return at + 1;
+  }
+  for (let after = index + 1; after < sequence.length; after += 1) {
+    const at = find(sequence[after]);
+    if (at >= 0) return at;
+  }
+  return target.length;
+}
+
+/** `order` with the ids of `sequence` in that sequence, moving as few as possible. */
+function inSequence(order: readonly string[], sequence: readonly string[], likely: string | null = null): string[] {
+  const moved = movedIds(order, sequence, likely);
+  const next = order.filter((id) => !moved.has(id));
+  if (!sequence.some((id) => next.includes(id))) return next;
+  sequence.forEach((id, index) => {
+    if (!next.includes(id)) next.splice(slotFor(next, sequence, index), 0, id);
+  });
+  return next;
+}
+
+/**
+ * The tabs of a window in the order of the document it shows last (`reference`), changed only where
+ * one of its groups holds them otherwise. How the groups lie side by side is this window's own view
+ * and never reads as a move. `active` tells which tab was dragged where the groups alone do not: a
+ * tab dropped in another group becomes the active one.
+ */
+export function inDocumentOrder(
+  tabs: SharedTab[], groups: readonly (readonly string[])[], reference: readonly string[], active: string | null = null,
+): SharedTab[] {
+  const byId = new Map(tabs.map((tab) => [tab.id, tab]));
+  let order = [...new Set(reference)].filter((id) => byId.has(id));
+  for (const group of groups) order = inSequence(order, group.filter((id) => byId.has(id)), active);
+  // Left are the tabs of groups the document names nothing of.
+  const shown = tabIdsOf(tabs);
+  shown.forEach((id, index) => {
+    if (!order.includes(id)) order.splice(slotFor(order, shown, index), 0, id);
+  });
+  return order.flatMap((id) => byId.get(id) ?? []);
+}
+
 /** The tree-less tabs of `doc` that `layout` has no tab for; the window publishes them back unchanged. */
 export function unshownSharedTabs(doc: SharedLayout, layout: LayoutState): UnshownSharedTab[] {
   const shown = new Set(layout.tabs.map((tab) => tab.id));
@@ -722,9 +794,10 @@ export function applySharedLayout(
     ? currentLayout.activeTabId
     : tabs[0]?.id ?? null;
 
-  // Tab groups are view state too, so they stay local: normalizeLayout prunes any group entry
-  // whose tab left the document, and a workspace that never had groups stays on its default.
-  const layout = normalizeLayout({
+  // Which group holds a tab is view state too, so it stays local: normalizing prunes any group entry
+  // whose tab left the document, and a workspace that never had groups stays on its default. The
+  // order of the tabs is the document's.
+  const layout = withTabOrder({
     tabs,
     activeTabId,
     layoutsByTabId,
@@ -732,7 +805,7 @@ export function applySharedLayout(
     tabGroups: currentLayout.tabGroups,
     tabGroupLayout: currentLayout.tabGroupLayout,
     focusedGroupId: currentLayout.focusedGroupId,
-  });
+  }, doc.tabs.map((tab) => tab.id));
 
   return { layout, unattachedBackendSessionIds: [...unattached] };
 }
@@ -1558,7 +1631,14 @@ export function mergeLayouts({
     return result;
   };
 
-  const merged = theirs.flatMap((their): SharedTab[] => {
+  // Order is edited like the rest: a tab moved here goes to its new neighbours, one moved on both
+  // sides stays where the document has it.
+  const mineOrder = tabIdsOf(mine);
+  const theirMoves = base ? movedIds(tabIdsOf(base), tabIdsOf(theirs)) : new Set<string>();
+  const moved = new Set([...(seen ? movedIds(tabIdsOf(seen), mineOrder) : [])]
+    .filter((id) => theirTabs.has(id) && !theirMoves.has(id)));
+
+  const fromTheirs = theirs.flatMap((their): SharedTab[] => {
     const own = mineTabs.get(their.id);
     const before = seenTabs.get(their.id);
     const known = baseTabs.get(their.id);
@@ -1574,20 +1654,22 @@ export function mergeLayouts({
     const paneTree = placeTrees(their.id, [mineOf("paneTree"), their.paneTree, own?.paneTree]);
     return paneTree ? [{ ...tab, paneTree }] : [];
   });
+  const tabs = fromTheirs.filter((tab) => !moved.has(tab.id));
+  // A tab the other side moved is no sign of where its old neighbours are now.
   const insertTab = (target: SharedTab[], index: number, tab: SharedTab) => {
-    const previous = mine.slice(0, index).reverse().find((candidate) => target.some((item) => item.id === candidate.id));
-    target.splice(previous ? target.findIndex((item) => item.id === previous.id) + 1 : target.length, 0, tab);
+    target.splice(slotFor(tabIdsOf(target), mineOrder, index, theirMoves), 0, tab);
   };
   mine.forEach((own, index) => {
-    if (theirTabs.has(own.id)) return;
-    if (own.paneTree) {
+    if (theirTabs.has(own.id)) {
+      const tab = moved.has(own.id) && fromTheirs.find((candidate) => candidate.id === own.id);
+      if (tab) insertTab(tabs, index, tab);
+    } else if (own.paneTree) {
       const paneTree = placeTrees(own.id, [own.paneTree]);
-      if (paneTree) insertTab(merged, index, { ...own, paneTree });
+      if (paneTree) insertTab(tabs, index, { ...own, paneTree });
     } else if ((base || own.kind !== "terminal") && !baseTabs.has(own.id) && !isWindowOnly(own)) {
-      insertTab(merged, index, own);
+      insertTab(tabs, index, own);
     }
   });
-  const tabs = inMyOrder(merged, base, seen, mine, theirs);
 
   const view = tabs.map((tab) => ({
     ...tab,
@@ -1617,32 +1699,19 @@ export function mergeLayouts({
   return { tabs, view, unconfirmed, unnamed: new Set([...held].filter((key) => !unconfirmed.has(key))) };
 }
 
-/** `merged` in this window's tab order when only this window reordered the tabs. */
-function inMyOrder(
-  merged: SharedTab[], base: SharedTab[] | null, seen: SharedTab[] | null, mine: SharedTab[], theirs: SharedTab[],
-): SharedTab[] {
-  if (!base || !seen) return merged;
-  const lists = [base, seen, mine, theirs].map((tabs) => tabs.map((tab) => tab.id));
-  const [before, shown, now, their] = lists.map((ids) => ids.filter((id) => lists.every((list) => list.includes(id))));
-  if (same(now, shown) || !same(their, before)) return merged;
-  const byId = new Map(merged.map((tab) => [tab.id, tab]));
-  const ordered = mine.flatMap((tab) => byId.get(tab.id) ?? []);
-  merged.forEach((tab, index) => {
-    if (ordered.includes(tab)) return;
-    ordered.splice(index === 0 ? 0 : ordered.indexOf(merged[index - 1]) + 1, 0, tab);
-  });
-  return ordered;
-}
-
 /**
  * What this window's next edits are measured against, once it shows `merged`, which is `theirs` with
  * its unsent edits. A tab it did not edit is taken as it reads back here, so whatever the window
  * cannot show or reads differently is never mistaken for an edit; an edited one as `theirs` has it.
+ * The order likewise: as it reads back here, unless it holds a move `theirs` does not have.
  */
 function editBaseline(theirs: SharedTab[], merged: SharedTab[], shown: SharedTab[]): SharedTab[] {
   const mergedTabs = new Map(merged.map((tab) => [tab.id, tab]));
   const shownTabs = new Map(shown.map((tab) => [tab.id, tab]));
-  return theirs.flatMap((their) => (same(mergedTabs.get(their.id), their) ? shownTabs.get(their.id) ?? [] : [their]));
+  const tabs = theirs.flatMap((their) => (same(mergedTabs.get(their.id), their) ? shownTabs.get(their.id) ?? [] : [their]));
+  if (movedIds(tabIdsOf(theirs), tabIdsOf(merged)).size > 0) return tabs;
+  const byId = new Map(tabs.map((tab) => [tab.id, tab]));
+  return inSequence(tabIdsOf(tabs), tabIdsOf(shown).filter((id) => byId.has(id))).flatMap((id) => byId.get(id) ?? []);
 }
 
 /**
