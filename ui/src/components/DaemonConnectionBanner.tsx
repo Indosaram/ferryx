@@ -34,7 +34,7 @@ export const DAEMON_CONNECTION_COPY: Readonly<Record<string, { readonly title: s
   },
   DAEMON_ACCESS_DENIED: {
     title: "Ferryx isn't allowed to use its background service",
-    body: "It may belong to another user account. Open Ferryx from the account that started it, or fix the permissions of its socket file, then retry.",
+    body: "It may belong to another user account. Open Ferryx from the account that started it, or fix the permissions of its socket file or folder, then retry.",
   },
   DAEMON_RETIRING: {
     title: "The background service is shutting down",
