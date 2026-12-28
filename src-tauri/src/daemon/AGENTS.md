@@ -119,7 +119,11 @@ Standalone background daemon managing persistent terminal PTY processes, session
   close. The owner's own desktop publishes a worktree's first document without a capability check,
   and an empty one counts. A paired client publishes one only to an owner with `paneContinuityV1`,
   after reading revision 0 and a complete session list, and never an empty one. A desktop's put for
-  an SSH project is forwarded to the target.
+  an SSH project is forwarded to the target. The document's tab order is shared by every window,
+  while tab groups and which group holds a tab stay local to each window.
+- **One controller per pane**: an attach refused with `CONTROL_CONFLICT` is not retried by itself. "Use
+  here" makes one attach with `takeover=1`, only if the refusal offered it; the flag is never saved, so a
+  reconnect or restart never takes a pane back.
 - **Layouts and marks**: the records are the source of replaced ids, and every start applies them
   to the layouts again. `view.rs` keeps each workspace's worktree order and its panes' unread and
   needs-input marks. A mark is keyed by layout leaf, so it survives a new session id, and goes when
