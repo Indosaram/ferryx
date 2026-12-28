@@ -1002,6 +1002,8 @@ pub struct DaemonSessionService {
     pub machine_lifecycles: Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>>,
     pub remote_persistence_lock: Arc<tokio::sync::Mutex<()>>,
     pub remote_sessions_path: PathBuf,
+    /// Durable pane layouts and records, beside `remote_sessions_path`.
+    pub pane_continuity: Arc<crate::daemon::pane_continuity::store::PaneContinuityStore>,
     pub(super) ssh_store_path: PathBuf,
     /// The paired-host inventory new SSH panes open their target daemon session through. Set once
     /// the daemon has installed the inventory's event sinks.

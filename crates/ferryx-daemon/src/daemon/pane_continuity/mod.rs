@@ -1,0 +1,4 @@
+//! Durable pane continuity: what the owner daemon keeps on disk so it can restore its panes
+//! after it loses them.
+
+pub mod store;

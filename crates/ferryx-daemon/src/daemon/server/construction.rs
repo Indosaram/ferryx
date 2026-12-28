@@ -158,6 +158,20 @@ impl DaemonServer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1);
+        // The runtime dir (/tmp/ferryx-{uid}) is wiped on reboot, which erased every
+        // persisted remote descriptor even though the host-side helper daemons survived.
+        // Durable remote identity belongs next to the machine identity, and so does pane
+        // continuity.
+        let durable_dir = isolated_dir
+            .clone()
+            .or_else(session_dir_override)
+            .unwrap_or_else(|| {
+                crate::remote::auth::canonical_identity_dir()
+                    .expect("daemon requires a private data directory")
+            });
+        let pane_continuity = Arc::new(
+            crate::daemon::pane_continuity::store::PaneContinuityStore::load(&durable_dir),
+        );
         let session_service = Arc::new(DaemonSessionService {
             epoch,
             machine_identity_dir: auth_path
@@ -183,17 +197,8 @@ impl DaemonServer {
             machine_controllers: tokio::sync::Mutex::new(HashMap::new()),
             machine_lifecycles: Arc::new(Mutex::new(HashMap::new())),
             remote_persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
-            // The runtime dir (/tmp/ferryx-{uid}) is wiped on reboot, which erased every
-            // persisted remote descriptor even though the host-side helper daemons survived.
-            // Durable remote identity belongs next to the machine identity.
-            remote_sessions_path: isolated_dir
-                .clone()
-                .or_else(session_dir_override)
-                .unwrap_or_else(|| {
-                    crate::remote::auth::canonical_identity_dir()
-                        .expect("daemon requires a private data directory")
-                })
-                .join("remote_sessions.json"),
+            remote_sessions_path: durable_dir.join("remote_sessions.json"),
+            pane_continuity,
             ssh_store_path: isolated_dir
                 .clone()
                 .map(|p| p.join("ssh_hosts.json"))
