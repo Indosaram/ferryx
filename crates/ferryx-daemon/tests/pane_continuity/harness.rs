@@ -398,11 +398,11 @@ impl Machine {
         self.boot_ms += 60_000_000;
     }
 
-    /// Sets a test switch for every daemon started from now on, and the processes it spawns.
     pub fn switch_off(&mut self, switch: &'static str) {
         self.switches.retain(|on| *on != switch);
     }
 
+    /// Sets a test switch for every daemon started from now on, and the processes it spawns.
     pub fn switch_on(&mut self, switch: &'static str) {
         self.switches.push(switch);
     }

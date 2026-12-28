@@ -496,7 +496,7 @@ async fn scenario_a_layout_changes_propagate_both_directions() {
         } else {
             let poll = owner_layout(&pair, Some(revision));
             within_propagation("viewer to owner", async {
-                tokio::join!(poll, publish_from_viewer(&pair, tabs.clone())).0
+                tokio::join!(poll, publish_from_viewer(&pair, tabs)).0
             })
             .await
         };
