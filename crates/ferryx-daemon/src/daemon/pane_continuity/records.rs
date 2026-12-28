@@ -476,7 +476,7 @@ impl PaneRecorder {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    fn view(&self) -> BTreeMap<String, PaneRecord> {
+    pub(super) fn view(&self) -> BTreeMap<String, PaneRecord> {
         let mut records = self.store.records().records.clone();
         overlay(&mut records, self.unsaved.lock().clone());
         records
