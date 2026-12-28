@@ -617,6 +617,61 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                     Ok(McpToolCallResult::ok_json(&value))
                 }
 
+                // --- Agent Account Quotas ---
+                "ferryx_agent_accounts_quota" => {
+                    let parsed = crate::mcp::tools_quota::validate_args(&args)?;
+                    match parsed.host {
+                        None => crate::mcp::tools_quota::execute_local_quota(&parsed).await,
+                        Some(host_ref) => {
+                            let hosts = daemon.paired_host_list().await.map_err(|error| {
+                                McpToolError::internal(error.code, error.message)
+                            })?;
+                            let host =
+                                crate::paired_host::host_ref::resolve_host(&hosts, &host_ref)
+                                    .map_err(|miss| {
+                                        McpToolError::invalid_params(miss.code, miss.message)
+                                    })?;
+                            let response = daemon
+                                .paired_host_operation(
+                                    crate::paired_host::client::OperationRequest {
+                                        host_id: host.host_id.clone(),
+                                        generation: host.generation,
+                                        operation: crate::paired_host::client::Operation::AgentAccounts,
+                                    },
+                                )
+                                .await
+                                .map_err(|error| {
+                                    McpToolError::internal(
+                                        error.code.clone(),
+                                        format!(
+                                            "remote host `{}` returned {}",
+                                            host.host_id, error.code
+                                        ),
+                                    )
+                                })?;
+                            let raw_view = match response.result {
+                                crate::paired_host::client::OperationResult::AgentAccounts(v) => v,
+                                _ => {
+                                    return Err(McpToolError::internal(
+                                        "INTERNAL",
+                                        "unexpected paired-host result for agent-accounts",
+                                    ));
+                                }
+                            };
+                            let quota = crate::mcp::tools_quota::project_remote_quota(
+                                raw_view,
+                                &host.host_id,
+                                parsed.provider,
+                                crate::agent_accounts::now_ms(),
+                            )?;
+                            let value = serde_json::to_value(&quota).map_err(|e| {
+                                McpToolError::internal("SERIALIZE_ERROR", e.to_string())
+                            })?;
+                            Ok(McpToolCallResult::ok_json(&value))
+                        }
+                    }
+                }
+
                 other => Err(McpToolError::not_found(other)),
             }
         })

@@ -322,6 +322,8 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
                 "required": ["title"]
             }),
         ),
+        // Agent Account Quotas
+        crate::tools_quota::tool_definition(),
     ]
 }
 
@@ -499,6 +501,9 @@ pub fn dispatch_tool_call<'a>(
             require_generation(&args).map(|_| ())
         }),
         "ferryx_notification_send" => require_non_empty_str(&args, "title").map(|_| ()),
+        crate::tools_quota::TOOL_AGENT_ACCOUNTS_QUOTA => {
+            crate::tools_quota::validate_args(&args).map(|_| ())
+        }
         other => Err(McpToolError::not_found(other)),
     };
 

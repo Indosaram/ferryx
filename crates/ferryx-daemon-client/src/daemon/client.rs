@@ -3371,6 +3371,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             Operation::CloseSession { request, .. } => Some(request.request_id.clone()),
             Operation::PasteUploadChunk { request } => Some(request.request_id.clone()),
             Operation::Capabilities
+            | Operation::AgentAccounts
             | Operation::Directories { .. }
             | Operation::DiscoverRepos { .. }
             | Operation::Projects

@@ -61,6 +61,7 @@ test-support = [
 ]
 
 [dependencies]
+ferryx-agent-accounts = { path = "../ferryx-agent-accounts" }
 ferryx-agent-control = { path = "../ferryx-agent-control" }
 ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
 ferryx-browser = { path = "../ferryx-browser" }

@@ -2671,6 +2671,7 @@ fn map_result(
     }
     Ok(match operation {
         Operation::Capabilities => OperationResult::Capabilities(decode(bytes)?),
+        Operation::AgentAccounts => OperationResult::AgentAccounts(decode(bytes)?),
         Operation::Directories { .. } => OperationResult::Directories(decode(bytes)?),
         Operation::DiscoverRepos { .. } => {
             OperationResult::DiscoverRepos(discovered_repos(&host.host_id, decode(bytes)?)?)

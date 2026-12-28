@@ -21,7 +21,11 @@ pub mod store;
 pub mod view;
 
 pub use store::{AgentAccountProfile, AgentAccountStore, AgentAccountsFile, UpsertAccountRequest};
-pub use view::{accounts_view, toggle_fleet_account, AgentAccountsView, FleetToggleReport};
+pub use view::{
+    accounts_view, project_accounts_quota, redact_quota_text, sanitize_quota_status,
+    toggle_fleet_account, AccountQuotaEntry, AgentAccountsQuotaView, AgentAccountsView,
+    FleetToggleReport,
+};
 
 /// The agent CLIs that support named account homes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
