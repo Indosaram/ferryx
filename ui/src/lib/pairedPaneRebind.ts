@@ -8,6 +8,7 @@ import {
   findReplacementRow,
   isPaneEnded,
   isRemoteSessionGoneCode,
+  OWNER_ENDED_REASON,
   paneContinuitySupport,
 } from "./paneContinuity";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
@@ -108,14 +109,16 @@ async function ownerReplacementId(
   owner: PairedOwnerAdapter,
   lostSessionId: string,
   daemonEpoch: string | null | undefined,
-): Promise<string | null> {
-  if (!daemonEpoch) return null;
+): Promise<{ replacement: string } | "present" | "exited" | "gone"> {
+  if (!daemonEpoch) return "gone";
   try {
-    await owner.session(lostSessionId, daemonEpoch);
-    return null;
+    // `running` also covers a pane the owner keeps without a process, such as one being restored.
+    const { status } = await owner.session(lostSessionId, daemonEpoch);
+    return status === "exited" ? "exited" : status === "expired" ? "gone" : "present";
   } catch (error) {
     const replacement = replacementSessionId(error);
-    if (replacement || isRemoteSessionGoneCode(toIpcError(error).code)) return replacement;
+    if (replacement) return { replacement };
+    if (isRemoteSessionGoneCode(toIpcError(error).code)) return "gone";
     throw error;
   }
 }
@@ -153,6 +156,8 @@ export function pairedPaneRetry(
 /** A pane whose owner is still bringing it back, has not given it a process here yet, or gave up. */
 export function isAwaitingOwner(session: TerminalSession): boolean {
   if (!session.continuity) return false;
+  // An end can be corrected by a later list that names the pane.
+  if (session.continuity.reason === OWNER_ENDED_REASON) return true;
   // Retry may be pressed on any machine, so an ended pane keeps listening.
   if (session.lifecycle === "exited") return isPaneEnded(session.continuity);
   return session.continuity.state === "restoring" || !isPairedProxySessionId(session.backendSessionId);
@@ -200,11 +205,14 @@ async function readRestoringPane(
   const owner = (context.ownerFor ?? pairedOwner)(hostId);
   if (!owner) return;
   await owner.capabilities();
-  const rows = (await owner.sessions(remoteWorkspaceId)).sessions;
-  if (context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId !== backendSessionId) return;
+  const { sessions: rows, completeness } = await owner.sessions(remoteWorkspaceId);
+  const bound = context.getState(workspaceId)?.sessions[sessionId];
+  if (bound?.backendSessionId !== backendSessionId) return;
+  const ownerEnded = bound.continuity?.reason === OWNER_ENDED_REASON;
+  if (ownerEnded && completeness !== "complete") return;
   const row = findReplacementRow(rows, ownerId) ?? rows.find((candidate) => candidate.target.sessionId === ownerId);
   if (!row) {
-    await settleLostPairedPane(context, project, pane);
+    if (!ownerEnded || bound.lifecycle !== "exited") await settleLostPairedPane(context, project, pane);
   } else if (row.running) {
     await followOwnerSession(context, owner, workspaceId, pane, row);
   } else if (row.continuity) {
@@ -265,13 +273,18 @@ export function settleLostPairedPane(
     if (!lostId) return stillBound() ? wait(session?.continuity ?? null) : "waiting";
     // Two consecutive answers without the pane, so one stale listing cannot lose it.
     for (let answer = 0; answer < 2; answer += 1) {
-      const rows = (await owner.sessions(remoteWorkspaceId)).sessions;
+      const { sessions: rows, completeness } = await owner.sessions(remoteWorkspaceId);
       if (!stillBound()) return "waiting";
       let row = findReplacementRow(rows, lostId) ?? rows.find((candidate) => candidate.target.sessionId === lostId);
       if (!row) {
-        const replacement = await ownerReplacementId(owner, lostId, epoch);
-        if (!replacement) continue;
-        row = rows.find((candidate) => candidate.target.sessionId === replacement);
+        const held = await ownerReplacementId(owner, lostId, epoch);
+        // A recorded exit is proof by itself; any other absence needs a complete list.
+        if (held === "exited") return stillBound() ? lose() : "waiting";
+        if (held === "present" || (held === "gone" && completeness !== "complete")) {
+          return wait(session?.continuity ?? null);
+        }
+        if (held === "gone") continue;
+        row = rows.find((candidate) => candidate.target.sessionId === held.replacement);
         // Replaced but not listed yet: the owner is still starting it.
         if (!row) return wait({ state: "restoring", owned: true });
       }

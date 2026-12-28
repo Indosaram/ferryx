@@ -3,7 +3,7 @@ import { remoteHostStore } from "../state/remoteHostStore";
 import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
 import { collectAutoResumeCandidates } from "./agentAutoResume";
 import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./paneContinuity";
-import { followOwnerSession, settleLostPairedPane, type PairedOwnerAdapter } from "./pairedPaneRebind";
+import { followOwnerSession, followRestoringPane, isAwaitingOwner, settleLostPairedPane, type PairedOwnerAdapter } from "./pairedPaneRebind";
 import type { TerminalSession } from "./types";
 
 vi.mock("./tauri", async (importOriginal) => ({
@@ -79,9 +79,9 @@ describe("paired pane loss and rebind", () => {
     ["ended by its agent exiting normally", "exited"],
   ] as const)("ends, and never resumes, a pane %s on its owner while this computer was away", async (_how, lifecycle) => {
     notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
-    const sessions = vi.fn(async () => ({ sessions: [] }));
+    const sessions = vi.fn(async () => ({ sessions: [], completeness: "complete" }));
     const owner = { capabilities: async () => ({}), sessions,
-      session: async () => ({ status: "expired" }) } as unknown as PairedOwnerAdapter;
+      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; } } as unknown as PairedOwnerAdapter;
     const context = { ...workspace(pane({ lifecycle, ownerSessionId: "remote-1", daemonEpoch: "7" })), ownerFor: () => owner };
 
     await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("lost");
@@ -92,6 +92,72 @@ describe("paired pane loss and rebind", () => {
     expect(collectAutoResumeCandidates(context.getState())).toEqual([]);
     // The same pane on an owner that restores nothing is a resumable loss.
     expect(collectAutoResumeCandidates(oldOwnerState())).toEqual(["pane"]);
+  });
+
+  const row = { running: true, cwd: "/srv/repo", continuity: { state: "restored", owned: true, recoveredFrom: "remote-1" },
+    target: { sessionId: "remote-2", daemonEpoch: "8" } };
+  const lost = () => pane({ ownerSessionId: "remote-1", daemonEpoch: "7" });
+
+  it("waits through partial lists and follows the pane once a list names it", async () => {
+    notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
+    const sessions = vi.fn()
+      .mockResolvedValueOnce({ sessions: [], completeness: "partial" })
+      .mockResolvedValueOnce({ sessions: [], completeness: "partial" })
+      .mockResolvedValue({ sessions: [row], completeness: "complete" });
+    const owner = { context: {}, capabilities: async () => ({}), sessions,
+      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; } } as unknown as PairedOwnerAdapter;
+    const context = { ...workspace(lost()), ownerFor: () => owner };
+
+    await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("waiting");
+    await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("waiting");
+    expect(context.session().backendUnavailableReason).toBeNull();
+    expect(context.session().continuity?.reason).not.toBe("endedByOwner");
+
+    await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("rebound");
+    expect(context.session()).toMatchObject({ backendSessionId: "proxy-new", ownerSessionId: "remote-2" });
+  });
+
+  const target = { machineId: "host-a", daemonEpoch: "7", sessionId: "remote-1" };
+  const held = { target, cwd: "/srv/repo", running: false, continuity: { state: "restoring", owned: true } };
+
+  it.each([
+    ["running, a pane being restored", { status: "running", session: held }, "complete", "waiting"],
+    ["exited", { status: "exited", session: held, exit: { code: 0, signal: null } }, "partial", "lost"],
+    ["expired", { status: "expired", target }, "complete", "lost"],
+    ["expired", { status: "expired", target }, "partial", "waiting"],
+    ["not found", null, "complete", "lost"],
+  ] as const)("settles a session answer of %s with a %s list", async (_kind, detail, completeness, outcome) => {
+    notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
+    const owner = { capabilities: async () => ({}), sessions: async () => ({ sessions: [], completeness }),
+      session: async () => {
+        if (!detail) throw { code: "SESSION_NOT_FOUND", message: "gone" };
+        return detail;
+      } } as unknown as PairedOwnerAdapter;
+    const context = { ...workspace(lost()), ownerFor: () => owner };
+
+    await expect(settleLostPairedPane(context, project, binding)).resolves.toBe(outcome);
+
+    expect(context.session().continuity?.reason === "endedByOwner").toBe(outcome === "lost");
+  });
+
+  it("corrects an ended pane only from a complete list that names its replacement", async () => {
+    notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
+    const sessions = vi.fn(async () => ({ sessions: [] as unknown[], completeness: "complete" }));
+    const owner = { context: {}, capabilities: async () => ({}), sessions,
+      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; } } as unknown as PairedOwnerAdapter;
+    const context = { ...workspace(lost()), ownerFor: () => owner };
+    await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("lost");
+    expect(isAwaitingOwner(context.session())).toBe(true);
+
+    sessions.mockResolvedValue({ sessions: [row], completeness: "partial" });
+    await followRestoringPane(context, project, binding);
+    expect(context.session().continuity?.reason).toBe("endedByOwner");
+
+    sessions.mockResolvedValue({ sessions: [row], completeness: "complete" });
+    await followRestoringPane(context, project, binding);
+    expect(context.session()).toMatchObject({ backendSessionId: "proxy-new", ownerSessionId: "remote-2",
+      continuity: { state: "restored", owned: true } });
+    expect(context.session().lifecycle).not.toBe("exited");
   });
 
   it("drops the agent identity of a pane reopened as a plain shell", async () => {
