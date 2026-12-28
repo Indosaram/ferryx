@@ -41,6 +41,7 @@ import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import type { TerminalSession } from "../lib/types";
 import { retryLocalPaneRestore, type LocalRecoveryAdmissionResult } from "../state/workspaceStore";
 import { localPaneSessionId } from "../lib/localPaneRebind";
+import { pairedPaneRetry } from "../lib/pairedPaneRebind";
 import { NativeTerminalPane, type TerminalPaneContextActions } from "./NativeTerminalPane";
 import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
 import { CompatibilityTerminal } from "./CompatibilityTerminal";
@@ -119,6 +120,33 @@ function resolveAffordanceErrorDescription(affordance: ReturnType<typeof getAgen
     default:
       return null;
   }
+}
+
+/** One request per press; the button stays disabled until the owner answers, and a refusal is shown. */
+function PaneRetryButton({ retry }: { retry: () => Promise<void> }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <>
+      {error ? <span role="alert" className="text-destructive">{error}</span> : null}
+      <Button
+        type="button"
+        size="sm"
+        variant="secondary"
+        className="h-7 text-[11px]"
+        disabled={pending}
+        onClick={() => {
+          setPending(true);
+          setError(null);
+          retry()
+            .catch((failure: unknown) => setError(toIpcError(failure).message))
+            .finally(() => setPending(false));
+        }}
+      >
+        Retry
+      </Button>
+    </>
+  );
 }
 
 export function TerminalPane({
@@ -698,6 +726,9 @@ export function TerminalPane({
   const retryablePaneId = paneEnded && !isRemoteWorkspaceId(session.workspaceId) && !isPairedWorkspaceId(session.workspaceId)
     ? localPaneSessionId(session)
     : null;
+  const retryPane = retryablePaneId
+    ? () => retryLocalPaneRestore(retryablePaneId)
+    : paneEnded && isPairedWorkspaceId(session.workspaceId) ? pairedPaneRetry(session) : null;
 
   // If the native paired proxy session has not been established or expired,
   // do not mount local path/PTY tooling or offer SSH/agent respawn.
@@ -776,19 +807,7 @@ export function TerminalPane({
       {paneEnded ? (
         <div role="status" data-testid="pane-restore-failed" className="absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
           <span className="min-w-0 flex-1">{continuityNotice}</span>
-          {retryablePaneId ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              className="h-7 text-[11px]"
-              onClick={() => {
-                retryLocalPaneRestore(retryablePaneId).catch((error: unknown) => console.error("Pane restore retry failed:", error));
-              }}
-            >
-              Retry
-            </Button>
-          ) : null}
+          {retryPane ? <PaneRetryButton key={session.id} retry={retryPane} /> : null}
         </div>
       ) : null}
       {isPaneRestoring(session) ? (

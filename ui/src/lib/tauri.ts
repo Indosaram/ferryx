@@ -963,6 +963,12 @@ export async function startSupervisor(supervisorId?: string): Promise<boolean> {
   return invokeCommand<boolean>("cmd_supervisor_start", botArg(supervisorId));
 }
 
+/** A paired host announced that its panes changed, for example after restoring one. */
+export async function onPairedHostPanesChanged(handler: (hostId: string) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<{ hostId: string }>("paired_host_panes_changed", (event) => handler(event.payload.hostId));
+}
+
 /** `panel.*` owner frames forwarded by the desktop shell as `supervisor_panel_event`. */
 export async function onSupervisorPanelEvent(handler: (event: PanelEvent) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;

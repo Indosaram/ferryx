@@ -11,7 +11,7 @@ import {
   paneContinuitySupport,
 } from "./paneContinuity";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
-import { isPairedProxySessionId } from "./remoteProject";
+import { isPairedProxySessionId, resolvePairedStartup } from "./remoteProject";
 import { describeTerminal, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
 import type { PaneContinuity, TerminalSession } from "./types";
 
@@ -111,17 +111,74 @@ async function ownerReplacementId(
   }
 }
 
-/** A pane whose owner is still bringing it back, or whose new process is not attached yet. */
+const retries = new Map<string, Promise<void>>();
+
+/**
+ * The user's Retry of a paired pane, sent to the machine that owns it; repeated presses share one
+ * request. Null when this window cannot ask: no paired host, or one without pane continuity.
+ */
+export function pairedPaneRetry(
+  session: TerminalSession,
+  ownerFor: (hostId: string) => Pick<PairedDaemonProjectAdapter, "capabilities" | "restorePane"> | null = pairedOwner,
+): (() => Promise<void>) | null {
+  const startup = resolvePairedStartup(session.workspaceId);
+  const hostId = startup?.kind === "pairedDaemon" ? startup.hostId : null;
+  const ownerSessionId = ownerSessionIdOf(session);
+  if (!hostId || !ownerSessionId || paneContinuitySupport(hostId) !== true) return null;
+  return () => {
+    const key = `${hostId}\u0000${ownerSessionId}`;
+    let retry = retries.get(key);
+    if (!retry) {
+      retry = (async () => {
+        const owner = ownerFor(hostId);
+        if (!owner) throw new Error("The computer that owns this pane is not connected.");
+        await owner.capabilities();
+        await owner.restorePane(ownerSessionId);
+      })().finally(() => retries.delete(key));
+      retries.set(key, retry);
+    }
+    return retry;
+  };
+}
+
+/** A pane whose owner is still bringing it back, has not given it a process here yet, or gave up. */
 export function isAwaitingOwner(session: TerminalSession): boolean {
-  if (!session.continuity || session.lifecycle === "exited") return false;
+  if (!session.continuity) return false;
+  // Retry may be pressed on any machine, so an ended pane keeps listening.
+  if (session.lifecycle === "exited") return isPaneEnded(session.continuity);
   return session.continuity.state === "restoring" || !isPairedProxySessionId(session.backendSessionId);
 }
 
+const follows = new Map<string, { again: boolean; done: Promise<void> }>();
+
 /**
  * Reads the owner's rows for a pane that is awaiting it: attaches the pane once its process runs,
- * and ends it with the owner's reason when the restore gave up.
+ * and ends it with the owner's reason when the restore gave up. A change announced while a read is
+ * in flight causes one more read.
  */
-export async function followRestoringPane(
+export function followRestoringPane(
+  context: PairedPaneContext,
+  project: PairedPaneProject,
+  pane: PairedPaneBinding & { backendSessionId: string },
+): Promise<void> {
+  const key = `${project.workspaceId}\u0000${pane.sessionId}\u0000${pane.backendSessionId}`;
+  const running = follows.get(key);
+  if (running) {
+    running.again = true;
+    return running.done;
+  }
+  const follow = { again: false, done: Promise.resolve() };
+  follows.set(key, follow);
+  follow.done = (async () => {
+    do {
+      follow.again = false;
+      await readRestoringPane(context, project, pane);
+    } while (follow.again);
+  })().finally(() => follows.delete(key));
+  return follow.done;
+}
+
+async function readRestoringPane(
   context: PairedPaneContext,
   project: PairedPaneProject,
   pane: PairedPaneBinding & { backendSessionId: string },
@@ -143,6 +200,9 @@ export async function followRestoringPane(
     await followOwnerSession(context, owner, workspaceId, pane, row);
   } else if (row.continuity) {
     const ended = isPaneEnded(row.continuity);
+    const shown = context.getState(workspaceId)?.sessions[sessionId];
+    if (ended && shown?.lifecycle === "exited" && shown.continuity?.state === row.continuity.state &&
+        shown.continuity.reason === row.continuity.reason) return;
     context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
       continuity: row.continuity, ownerSessionId: row.target.sessionId, reconnecting: !ended, ended });
   }

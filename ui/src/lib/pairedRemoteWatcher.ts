@@ -7,7 +7,7 @@ import {
 } from "./pairedHostReachability";
 import { isPairedWorkspaceId } from "./remoteProject";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
-import { onTerminalRemoteStatus, toIpcError } from "./tauri";
+import { onPairedHostPanesChanged, onTerminalRemoteStatus, toIpcError } from "./tauri";
 import type { PairedTerminalStatusDescriptor, TerminalRemoteStatus, TerminalSession } from "./types";
 import type {
   LocalRecoveryAdmissionResult,
@@ -171,6 +171,8 @@ export type PairedRemoteWatcherOptions = {
   /** Optional subscription invoked when workspace snapshots / project lists change. */
   subscribeSnapshots?: (listener: () => void) => () => void;
   onHostOnline?: (hostId: string | null) => void;
+  /** A paired host announced that its panes changed. */
+  subscribePanesChanged?: (listener: (hostId: string) => void) => Promise<() => void>;
   retryIntervalMs?: number;
 };
 
@@ -473,6 +475,29 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     });
   };
 
+  const follow = (project: PairedRemoteWatcherProject, sessionId: string, backendSessionId: string) => {
+    void followRestoringPane(options, project, { sessionId, backendSessionId })
+      .catch((error: unknown) => console.warn("Restoring paired pane is not readable yet:", error));
+  };
+
+  const followAwaitingPanes = (hostId: string) => {
+    if (stopped) return;
+    for (const project of options.listProjects()) {
+      if (pairedProjectHostId(project) !== hostId) continue;
+      for (const session of Object.values(options.getState(project.workspaceId)?.sessions ?? {})) {
+        if (session.backendSessionId && isAwaitingOwner(session)) follow(project, session.id, session.backendSessionId);
+      }
+    }
+  };
+
+  let unsubscribePanesChanged: (() => void) | null = null;
+  void (options.subscribePanesChanged ?? onPairedHostPanesChanged)(followAwaitingPanes)
+    .then((unsubscribe) => {
+      if (stopped) unsubscribe();
+      else unsubscribePanesChanged = unsubscribe;
+    })
+    .catch((error: unknown) => console.warn("Paired pane changes are not observed:", error));
+
   const nudgePairedSessions = (
     targetHostId: string | null,
     nudgeOptions?: { includeConnected?: boolean },
@@ -487,6 +512,11 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       if (!state) continue;
       for (const session of Object.values(state.sessions)) {
         if (!session.backendSessionId || isStandbyBackendSessionId(session.backendSessionId)) continue;
+        // A pane waiting for its owner has no connection to retry: read the owner's rows.
+        if (isAwaitingOwner(session)) {
+          follow(project, session.id, session.backendSessionId);
+          continue;
+        }
         if (session.lifecycle === "exited") continue;
         if (session.recoveryState?.phase === "blocked") {
           if (isRemoteSessionGoneCode(session.recoveryState.reason)) {
@@ -495,12 +525,6 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
               backendSessionId: session.backendSessionId,
             });
           }
-          continue;
-        }
-        // A pane its owner is restoring has no connection to retry: read the owner's rows.
-        if (isAwaitingOwner(session)) {
-          void followRestoringPane(options, project, { sessionId: session.id, backendSessionId: session.backendSessionId })
-            .catch((error: unknown) => console.warn("Restoring paired pane is not readable yet:", error));
           continue;
         }
         const stateNeedsNudge =
@@ -599,6 +623,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     eventTarget?.removeEventListener("focus", handleWindowFocus);
     unsubscribeSnapshots?.();
     unsubscribeReachability();
+    unsubscribePanesChanged?.();
     unlistenStatus?.();
     unlistenStatus = null;
     for (const dispose of inFlight.values()) dispose();

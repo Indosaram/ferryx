@@ -263,7 +263,7 @@ import {
   type RemoteSessionInventory,
   type RemoteSessionInventoryEntry,
 } from "./remoteSessionInventory";
-import { findReplacementRow, paneContinuityNotice } from "../lib/paneContinuity";
+import { findReplacementRow, isPaneEnded, paneContinuityNotice } from "../lib/paneContinuity";
 import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
 
 const EXTERNAL_WORKTREE_SPAWN_V1 = "externalWorktreeSpawnV1";
@@ -5480,6 +5480,44 @@ export const RemoteHostConnection: React.FC<{
       })
     : null;
   inventoryRef.current = activeMachineInventory;
+  const selectedSessionEnded = selectedSessionEntry?.running === false && isPaneEnded(selectedSessionEntry.continuity);
+  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
+  const paneRetryInFlightRef = useRef<string | null>(null);
+  const retrySelectedPane = async (sessionId: string): Promise<void> => {
+    if (paneRetryInFlightRef.current === sessionId) return;
+    paneRetryInFlightRef.current = sessionId;
+    setPaneRetry({ sessionId, pending: true, error: null });
+    let error: string | null = null;
+    try {
+      const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}/restore`;
+      const init = { method: "POST", headers: { Authorization: `Bearer ${token}` } };
+      const response = activeTunnelConnection
+        ? tunnelRawToResponse(await activeTunnelConnection.transport.fetchLike(path, init))
+        : await remoteFetch(transportBaseUrl, path, init);
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { code?: unknown } | null;
+        error = typeof body?.code === "string" ? body.code : `HTTP ${response.status}`;
+      } else {
+        await refreshWorkspaceRef.current();
+      }
+    } catch (failure) {
+      error = failure instanceof Error ? failure.message : String(failure);
+    } finally {
+      paneRetryInFlightRef.current = null;
+    }
+    setPaneRetry({ sessionId, pending: false, error });
+  };
+  /* An ended pane can be retried from any machine; its terminal stopped dialling, so remount it
+     once the owner reports it running again. */
+  const endedPaneRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (selectedSessionEnded) {
+      endedPaneRef.current = effectiveSessionId;
+    } else if (selectedSessionEntry?.running && endedPaneRef.current === effectiveSessionId) {
+      endedPaneRef.current = null;
+      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+    }
+  }, [effectiveSessionId, selectedSessionEnded, selectedSessionEntry?.running]);
 
   /* The sidebar draws each machine's desktop-published model with the desktop's own view. */
   const directSidebarFetch = useMemo(
@@ -9975,6 +10013,22 @@ export const RemoteHostConnection: React.FC<{
       {selectedContinuityNotice ? (
         <div data-testid="remote-pane-continuity" role="status" className="mx-3 mt-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-sm text-chat-foreground">
           {selectedContinuityNotice}
+          {selectedSessionEnded && effectiveSessionId !== null &&
+          chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true ? (
+            <div className="mt-1 flex items-center gap-3">
+              <button
+                type="button"
+                disabled={paneRetry?.sessionId === effectiveSessionId && paneRetry.pending}
+                onClick={() => { void retrySelectedPane(effectiveSessionId); }}
+                className="inline-flex min-h-11 items-center rounded-lg border border-chat-border bg-chat-surface px-3.5 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+              >
+                Retry
+              </button>
+              {paneRetry?.sessionId === effectiveSessionId && paneRetry.error ? (
+                <span role="alert">{paneRetry.error}</span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

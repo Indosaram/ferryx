@@ -409,6 +409,14 @@ impl DaemonServer {
                             approvals.handle_peer_event(host_id, event_type, payload);
                         },
                     ));
+                    let desktop = self.remote_event_tx.clone();
+                    watcher.set_inventory_sink(Arc::new(move |host_id| {
+                        let _ = desktop.send(DaemonRemoteEvent {
+                            event: crate::paired_host::fleet_watcher::PAIRED_HOST_PANES_CHANGED_EVENT
+                                .to_owned(),
+                            payload: serde_json::json!({ "hostId": host_id }),
+                        });
+                    }));
                     self.remote_state.set_paired_fleet(watcher);
                 }
                 self.spawn_paired_fleet_forwarder();

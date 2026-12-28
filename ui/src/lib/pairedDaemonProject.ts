@@ -33,6 +33,7 @@ export type PairedHostOperation =
   | { kind: "session"; sessionId: string; daemonEpoch: string }
   | { kind: "createSession"; request: CreateSessionRequest }
   | { kind: "closeSession"; sessionId: string; request: CloseSessionRequest }
+  | { kind: "restorePane"; sessionId: string }
   | { kind: "operation"; requestId: string }
   | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: number }
   | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: number; tabs: unknown }
@@ -96,7 +97,7 @@ const requiredCapability = {
   directories: "directoryBrowseV1", discoverRepos: "repoDiscoveryV1", projects: "machineWorkspaceV1", registerProject: "machineWorkspaceV1",
   unregisterProject: "machineWorkspaceV1", worktrees: "managedWorktreesV1", worktreeStatus: "managedWorktreesV1",
   createWorktree: "managedWorktreesV1", deleteWorktree: "managedWorktreesV1", sessions: "terminalCreateV1",
-  session: "terminalCreateV1", createSession: "terminalCreateV1", closeSession: "terminalCreateV1", operation: "machineWorkspaceV1",
+  session: "terminalCreateV1", createSession: "terminalCreateV1", closeSession: "terminalCreateV1", restorePane: "paneContinuityV1", operation: "machineWorkspaceV1",
   layoutGet: "layoutSyncV1", layoutPut: "layoutSyncV1",
   viewGet: "workspaceViewV1", viewPut: "workspaceViewV1",
   browserSessions: "browserRemoteV1", browserOpen: "browserHeadlessV1", browserClose: "browserHeadlessV1",
@@ -231,6 +232,7 @@ export function createPairedDaemonProjectAdapter(
     session: (sessionId: string, daemonEpoch: string) => execute({ kind: "session", sessionId, daemonEpoch: decodeU64(daemonEpoch) }, sessionDetail),
     createSession: (request: CreateSessionRequest) => execute({ kind: "createSession", request }, session),
     closeSession: (sessionId: string, request: CloseSessionRequest) => execute({ kind: "closeSession", sessionId, request }, noContent),
+    restorePane: (sessionId: string) => execute({ kind: "restorePane", sessionId }, noContent),
     operation: (requestId: string) => execute({ kind: "operation", requestId }, value => {
       const parsed = operation(value);
       if (parsed.requestId !== requestId) return invalid();

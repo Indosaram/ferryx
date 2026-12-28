@@ -828,7 +828,7 @@ describe("restored local panes", () => {
     setLocalRecoveryClockForTests(virtualRecoveryClock());
     setWorkspaceSnapshot("local", stateWith([session("open-s", "local", "open-old")]));
     setWorkspaceSnapshot("parked", stateWith([{ ...session("parked-s", "parked", "parked-old"), remoteConnectionState: undefined }], "parked"));
-    describeTerminalMock.mockRejectedValue({ code: "SESSION_NOT_FOUND",
+    describeTerminalMock.mockRejectedValue({ code: "SESSION_NOT_FOUND", message: "Session 'open-old' not found",
       details: { source: "daemon_describe", kind: "session_not_found" } });
     listTerminalSessionsMock.mockResolvedValue([restored("open-old", "open-new"), restored("parked-old", "parked-new")]);
     const moved = waitForSnapshotUpdate(() =>

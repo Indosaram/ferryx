@@ -152,6 +152,9 @@ pub enum FleetChange {
 
 type Rows = BTreeMap<String, BTreeMap<String, FleetSession>>;
 
+/// Desktop event naming a paired host whose panes may have changed; payload `{ hostId }`.
+pub const PAIRED_HOST_PANES_CHANGED_EVENT: &str = "paired_host_panes_changed";
+
 /// The watched rows of every paired host and the change feed over them.
 pub struct PairedFleetWatcher {
     rows: parking_lot::Mutex<Rows>,
@@ -166,6 +169,8 @@ pub struct PairedFleetWatcher {
     /// Optional sink invoked for `remoteApprovalOffered` and `remoteApprovalResolved` frames
     /// received over a paired host's `/api/v1/events` stream.
     remote_approval_sink: parking_lot::Mutex<Option<Arc<dyn Fn(&str, &str, Value) + Send + Sync>>>,
+    /// Called with the host id whenever a paired host announces that its inventory changed.
+    inventory_sink: parking_lot::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 /// Starts a watcher over `service` for one daemon, which keeps it. It runs until `alive` turns
@@ -202,6 +207,7 @@ impl PairedFleetWatcher {
             task: parking_lot::Mutex::new(None),
             backoff_jitter,
             remote_approval_sink: parking_lot::Mutex::new(None),
+            inventory_sink: parking_lot::Mutex::new(None),
         })
     }
 
@@ -209,6 +215,18 @@ impl PairedFleetWatcher {
     /// `remoteApprovalResolved` on its machine events socket.
     pub fn set_remote_approval_sink(&self, sink: Arc<dyn Fn(&str, &str, Value) + Send + Sync>) {
         *self.remote_approval_sink.lock() = Some(sink);
+    }
+
+    /// Installs a sink notified of each inventory boundary of a paired host: after a pane was
+    /// restored or failed to, and after a reconnect.
+    pub fn set_inventory_sink(&self, sink: Arc<dyn Fn(&str) + Send + Sync>) {
+        *self.inventory_sink.lock() = Some(sink);
+    }
+
+    fn dispatch_inventory_changed(&self, host_id: &str) {
+        if let Some(sink) = self.inventory_sink.lock().clone() {
+            sink(host_id);
+        }
     }
 
     fn dispatch_remote_approval_event(&self, host_id: &str, event_type: &str, payload: Value) {
@@ -1078,6 +1096,8 @@ impl HostTask {
                     *established = true;
                     self.backoff = BACKOFF_MIN;
                 }
+                let host_id = self.host.borrow().host_id.clone();
+                self.watcher.dispatch_inventory_changed(&host_id);
                 if let Some(current) = boundary_sessions(&frame) {
                     if let Some(previous) = boundary.replace(current.clone()) {
                         for id in previous.difference(&current) {

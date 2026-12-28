@@ -79,6 +79,16 @@ export function planLocalPaneUpdate(
   };
 }
 
+/** The longest the restore waits for one replacement answer; recovery follows a later one. */
+export const REPLACEMENT_LOOKUP_DEADLINE_MS = 1_000;
+
+function withinDeadline<Value>(answer: Promise<Value>): Promise<Value> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("The daemon did not answer in time.")), REPLACEMENT_LOOKUP_DEADLINE_MS);
+    answer.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
 /**
  * Startup only: a saved id the daemon no longer lists, and that no row says it recovered, is asked
  * for once. A named replacement is added to the inventory so the saved pane restores as it,
@@ -92,21 +102,22 @@ export async function resolveReplacedSessions(
 ): Promise<LiveSessionInventory | null> {
   const workspace = persisted.workspaces?.[workspaceId];
   if (!Array.isArray(inventory) || !workspace || (workspace.target && workspace.target.kind !== "local") ||
-      workspaceId.startsWith("ssh:") || workspaceId.startsWith("daemon:")) {
+      workspaceId.startsWith("ssh:") || workspaceId.startsWith("daemon:") ||
+      // A daemon that restores panes lists every one of them, restoring or ended included, so one
+      // that lists nothing has no replacement to name.
+      inventory.length === 0) {
     return inventory;
   }
   const rows = (inventory as LiveSessionInventoryItem[]).filter(
     (item): item is Exclude<LiveSessionInventoryItem, string> => typeof item !== "string",
   );
-  // An empty or continuity-free inventory can still follow a restore: the daemon restores a few
-  // panes at a time after it starts serving.
   const unlisted = Object.values(workspace.terminalSessions ?? {})
     .map((session) => session.backendSessionId)
     .filter((id): id is string => typeof id === "string" && id !== "" && !isStandbyBackendSessionId(id) &&
       !rows.some((row) => row.sessionId === id) && !findReplacementRow(rows, id));
   const added = await Promise.all(unlisted.map(async (id) => {
     try {
-      await describe(id);
+      await withinDeadline(describe(id));
       return null;
     } catch (error) {
       const replacement = replacementSessionId(error);

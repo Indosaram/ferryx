@@ -6,7 +6,7 @@ import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { saveBrowserSettings } from "./browserSettings";
 import { resetSessionLifecycleForTests, restoreSessionRecentScrollback } from "./sessionLifecycle";
 import { buildResumeArgv } from "./agentResume";
-import { resolveReplacedSessions } from "./localPaneRebind";
+import { REPLACEMENT_LOOKUP_DEADLINE_MS, resolveReplacedSessions } from "./localPaneRebind";
 import {
   deserializeWorkspaceState,
   migrateLegacyAgentType,
@@ -2268,12 +2268,26 @@ describe("a saved pane the daemon replaced", () => {
       incarnation: "inc-new", lifecycle: "working", continuity: { owned: true } });
   });
 
+  it("restores without waiting for a daemon that does not answer about a saved id", async () => {
+    vi.useFakeTimers();
+    try {
+      const listed = [{ sessionId: "another-pane", running: true }];
+      const resolved = resolveReplacedSessions("ws", persisted, listed, () => new Promise(() => {}));
+
+      await vi.advanceTimersByTimeAsync(REPLACEMENT_LOOKUP_DEADLINE_MS);
+
+      expect(await resolved).toEqual(listed);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("asks the daemon once for a replacement that is not listed yet", async () => {
     const describeSaved = vi.fn(async () => {
       throw { code: "SESSION_NOT_FOUND", message: "replaced", details: { replacementSessionId: "planned-id" } };
     });
 
-    const inventory = await resolveReplacedSessions("ws", persisted, [], describeSaved);
+    const inventory = await resolveReplacedSessions("ws", persisted, [{ sessionId: "another-pane", running: true }], describeSaved);
     const restored = deserializeWorkspaceState("ws", persisted, inventory, { hostBootMs: 500 });
 
     expect(describeSaved).toHaveBeenCalledOnce();

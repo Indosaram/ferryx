@@ -5643,6 +5643,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         ...(action.reconnecting
           ? { remoteConnectionState: "reconnecting" as const, recoveryState: null, backendUnavailableReason: null }
           : {}),
+        // An ended pane the owner is bringing back is no longer over.
+        ...(action.reconnecting && session.lifecycle === "exited" ? { lifecycle: "starting" as const } : {}),
         ...(action.ended
           ? { lifecycle: "exited" as const, processState: "standby" as const,
               remoteConnectionState: "disconnected" as const, reconnectLifecycle: "idle" as const, recoveryState: null }
