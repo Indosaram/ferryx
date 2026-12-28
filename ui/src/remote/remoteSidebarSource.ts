@@ -439,7 +439,10 @@ async function showsLeaf(
   return (await layoutLeaves(fetchLike, workspaceId, worktreeKey)).some((leaf) => leafIds.has(String(leaf.leafId)));
 }
 
-/** The leaves that show `sessionId` in the selected worktree's shared layout. */
+/**
+ * The leaves that show `sessionId` in the selected worktree's shared layout, else in the main
+ * checkout's: a session row's folder follows `cd`, so a pane of the main checkout can name another worktree.
+ */
 export async function sessionLeafIds(
   fetchLike: SidebarFetch,
   { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
@@ -447,7 +450,7 @@ export async function sessionLeafIds(
 ): Promise<ReadonlySet<string>> {
   // Without a slug the selection is the main checkout or an external worktree.
   const keys = worktreeSlug
-    ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" })]
+    ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" }), "main"]
     : ["main", worktreePath ? wireWorktreeKey({ identity: null, path: worktreePath }) : undefined];
   for (const key of keys) {
     const shown = (await layoutLeaves(fetchLike, workspaceId, key)).filter((leaf) => leaf.backendSessionId === sessionId);

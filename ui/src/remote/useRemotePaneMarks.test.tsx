@@ -7,7 +7,7 @@ import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
 import type { PaneMark, PaneMarkRead } from "../lib/workspaceView";
 import { RemoteApp } from "./RemoteApp";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
-import type { SidebarFetch } from "./remoteSidebarSource";
+import { sessionLeafIds, type SidebarFetch } from "./remoteSidebarSource";
 import { openRemoteSessionSwitcher } from "./testOpenTerminal";
 import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY, type RemotePaneMarksInput } from "./useRemotePaneMarks";
 import { useRemoteSidebarModel, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
@@ -227,6 +227,34 @@ describe("useRemotePaneMarks", () => {
 
     await waitFor(() => expect(owner.marks).toEqual([{ ...mark("done:2"), readAt: 1 }]));
     expect(owner.writes).toHaveLength(1);
+  });
+
+  it.each([
+    ["a managed", `${ROOT}/.ferryx-worktrees/alpha/fix`, { wsId: "alpha", slug: "fix" }],
+    ["an external", "/elsewhere/side", undefined],
+  ])("clears the mark of a main checkout pane that moved into %s worktree's folder", async (_kind, path, identity) => {
+    const worktrees = [{ path: ROOT }, { path, identity }];
+    const owner = fakeOwner([mark("done:1")], { worktrees });
+    const machines = [owner.machine];
+    const sidebar = renderHook(() => useRemoteSidebarModel({ machines }));
+    await waitFor(() => expect(sidebar.result.current[0]?.state).toBe("ok"));
+    const selection = paneSelection({
+      machineId: "m1", workspaceId: "alpha", worktreeSlug: null, worktreeLabel: null, cwd: path, sessionId: "s1",
+      daemonEpoch: null, title: null, running: true, agentType: null, providerSessionId: null, activityState: null,
+    }, null, sidebar.result.current[0])!;
+    expect(selection).toEqual(identity
+      ? { workspaceId: "alpha", worktreeSlug: "fix" }
+      : { workspaceId: "alpha", worktreeSlug: null, worktreePath: path });
+
+    show(owner, { selection });
+
+    await waitFor(() => expect(owner.marks).toEqual([{ ...mark("done:1"), readAt: 1 }]));
+    expect(owner.writes).toHaveLength(1);
+
+    // The first layout that holds the pane ends the search.
+    const direct = fakeOwner([], { worktrees, shownIn: identity ? "wt:fix" : "main" });
+    expect(await sessionLeafIds(direct.machine.fetchLike!, selection, "s1")).toEqual(new Set(["leaf"]));
+    expect(layoutReads(direct)).toBe(1);
   });
 
   it("reads an SSH target's marks again when the desktop republishes its sidebar", async () => {
