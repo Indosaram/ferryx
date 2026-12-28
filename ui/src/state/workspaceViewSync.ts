@@ -29,7 +29,7 @@ export type WorkspaceViewSnapshot = {
   /** The non-empty owner orders, the sidebar's input. */
   readonly orders: Readonly<Record<string, readonly string[]>>;
   /** Worktree paths with an unread mark in a pane this window has a layout for. */
-  readonly unreadPaths: Readonly<Record<string, boolean>>;
+  readonly unreadKeys: Readonly<Record<string, boolean>>;
 };
 
 const UNSUPPORTED_REPROBE_MS = 10 * 60_000;
@@ -52,7 +52,7 @@ type Follow = {
 export function createWorkspaceViewStore() {
   const follows = new Map<string, Follow>();
   const listeners = new Set<() => void>();
-  let snapshot: WorkspaceViewSnapshot = { views: {}, orders: {}, unreadPaths: {} };
+  let snapshot: WorkspaceViewSnapshot = { views: {}, orders: {}, unreadKeys: {} };
 
   const notify = () => {
     for (const listener of [...listeners]) listener();
@@ -134,8 +134,11 @@ export function createWorkspaceViewStore() {
         if (!change) return;
         const result = await follow.transport.write(follow.view.revision, change);
         if (follow.stopped) return;
-        follow.view = result.view;
-        publish();
+        // A late answer must not replace a newer view the long poll already delivered.
+        if (result.conflict || !follow.view || result.view.revision >= follow.view.revision) {
+          follow.view = result.view;
+          publish();
+        }
         if (!result.conflict) return;
       }
       throw new Error("Workspace view write kept conflicting");
@@ -221,10 +224,10 @@ export function createWorkspaceViewStore() {
           : null);
     },
 
-    setUnreadPaths(unreadPaths: Readonly<Record<string, boolean>>): void {
-      const keys = Object.keys(unreadPaths);
-      if (keys.length === Object.keys(snapshot.unreadPaths).length && keys.every((key) => snapshot.unreadPaths[key])) return;
-      snapshot = { ...snapshot, unreadPaths };
+    setUnreadKeys(unreadKeys: Readonly<Record<string, boolean>>): void {
+      const keys = Object.keys(unreadKeys);
+      if (keys.length === Object.keys(snapshot.unreadKeys).length && keys.every((key) => snapshot.unreadKeys[key])) return;
+      snapshot = { ...snapshot, unreadKeys };
       notify();
     },
   };

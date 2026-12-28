@@ -7,6 +7,7 @@ import type { Worktree } from "../lib/types";
 import { workspaceViewStore } from "../state/workspaceViewSync";
 import { createFakeViewOwner, whenViews } from "../test/fakeViewOwner";
 import { ownerRowKey } from "./sidebar/ownerOrder";
+import { worktreeActivityKey } from "./sidebar/sidebarModel";
 import { Sidebar } from "./Sidebar";
 
 function worktree(slug: string): Worktree {
@@ -56,6 +57,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   workspaceViewStore.follow([]);
+  workspaceViewStore.setUnreadKeys({});
 });
 
 describe("Sidebar owner order", () => {
@@ -122,5 +124,20 @@ describe("Sidebar owner order", () => {
 
     expect(visibleWorktreeNames()).toEqual(["second", "first"]);
     expect(workspaceViewStore.getSnapshot().views).toEqual({});
+  });
+});
+
+describe("Sidebar owner marks", () => {
+  it("lights only the row of the workspace that owns the mark", () => {
+    renderSidebar();
+    const unreadDots = () => screen.getByRole("list", { name: "alpha worktrees" })
+      .querySelectorAll('[data-status-state="unread"]');
+
+    act(() => workspaceViewStore.setUnreadKeys({ [worktreeActivityKey("daemon:other", second.path)]: true }));
+    expect(unreadDots()).toHaveLength(0);
+
+    act(() => workspaceViewStore.setUnreadKeys({ [worktreeActivityKey("alpha", second.path)]: true }));
+    expect(unreadDots()).toHaveLength(1);
+    expect(unreadDots()[0].closest("button")).toHaveTextContent("second");
   });
 });

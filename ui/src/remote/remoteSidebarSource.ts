@@ -1,12 +1,13 @@
 // One machine's sidebar as its desktop draws it: the model the desktop published, or, when the
 // desktop has not published one (or predates the route), the same model rebuilt with the shared
 // builder from the machine's project inventory.
-import { buildSidebarModel, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { buildSidebarModel, worktreeActivityKey, type SidebarModel } from "../components/sidebar/sidebarModel";
 import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
 import { decodeWorkspaceView } from "../lib/workspaceView";
-import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP } from "../components/sidebar/sidebarSessionSignals";
+import { wireWorktreeKey } from "../state/layoutSync";
+import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP, sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
 import { isSidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
 import { applyLaneLifecycleModel } from "./supervisorPanel/panelModel";
@@ -235,6 +236,7 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
   const ready = parsed.filter((entry) => entry.ready).map((entry) => entry.project);
   const rows: Record<string, Worktree[]> = {};
   const ownerOrders: Record<string, readonly string[]> = {};
+  const unreadKeys: Record<string, boolean> = {};
   const stateRequest = request(fetchLike, "/api/v1/workspace/state").catch(() => null);
   // At most four listings are in flight, like discovery; one project's failure marks only it.
   let next = 0;
@@ -247,8 +249,17 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
         // Optional: a machine without `workspaceViewV1` keeps its own listing order, as does one
         // whose view read fails.
         const view = await request(fetchLike, `/api/v1/workspace/view?workspaceId=${encodeURIComponent(workspaceId)}`).catch(() => null);
-        const order = view && ok(view) ? decodeWorkspaceView(objectOf(view.data)?.view)?.worktreeOrder : undefined;
-        if (order?.length) ownerOrders[workspaceId] = order;
+        const decoded = view && ok(view) ? decodeWorkspaceView(objectOf(view.data)?.view) : null;
+        if (decoded?.worktreeOrder?.length) ownerOrders[workspaceId] = decoded.worktreeOrder;
+        const unreadLeaves = new Set(decoded?.marks.filter((mark) => mark.readAt === undefined).map((mark) => mark.leafId));
+        if (unreadLeaves.size > 0) {
+          const repoRoot = ready.find((project) => project.workspaceId === workspaceId)?.repoRoot;
+          for (const row of rows[workspaceId]) {
+            if (await showsLeaf(fetchLike, workspaceId, wireWorktreeKey(row, repoRoot), unreadLeaves)) {
+              unreadKeys[worktreeActivityKey(workspaceId, row.path)] = true;
+            }
+          }
+        }
       } catch (err) {
         if (!(err instanceof SidebarRequestError)) throw err;
         if (err.code === SIDEBAR_OFFLINE) throw err;
@@ -260,7 +271,7 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
   const stateAnswer = await stateRequest;
   const projects = parsed.map((entry) => entry.project);
   const ssh = stateAnswer && ok(stateAnswer) ? sshProjectsOf(stateAnswer.data, new Set(projects.map((p) => p.workspaceId))) : [];
-  return buildSidebarModel({
+  const model = buildSidebarModel({
     source: "inventory",
     generatedAt: new Date().toISOString(),
     projects: [...projects, ...ssh],
@@ -278,6 +289,31 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
     advancedFeatures: true,
     listingFailures,
   });
+  return Object.keys(unreadKeys).length === 0
+    ? model
+    : { ...model, signals: sidebarSessionSignals(model, { unreadWorktreeKeys: unreadKeys }) };
+}
+
+/** Whether a worktree's shared layout shows one of `leafIds`; an unreadable layout shows none. */
+async function showsLeaf(
+  fetchLike: SidebarFetch,
+  workspaceId: string,
+  worktreeKey: string | undefined,
+  leafIds: ReadonlySet<string>,
+): Promise<boolean> {
+  if (!worktreeKey) return false;
+  const answer = await request(
+    fetchLike,
+    `/api/v1/workspace/layout?workspaceId=${encodeURIComponent(workspaceId)}&worktreeKey=${encodeURIComponent(worktreeKey)}`,
+  ).catch(() => null);
+  if (!answer || !ok(answer)) return false;
+  const has = (pane: unknown): boolean => {
+    const node = objectOf(pane);
+    if (!node) return false;
+    return node.type === "leaf" ? leafIds.has(String(node.leafId)) : has(node.first) || has(node.second);
+  };
+  const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
+  return Array.isArray(tabs) && tabs.some((tab) => has(objectOf(tab)?.paneTree));
 }
 
 /** GET /api/v1/workspace/sidebar; `{model:null}`, a 404 or an unknown schema fall back to the inventory. */

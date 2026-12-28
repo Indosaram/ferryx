@@ -139,7 +139,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
     () => deduplicateSidebarProjects(projects, hosts, remoteState, protectedWorkspaceIds),
     [projects, hosts, remoteState, protectedWorkspaceIds],
   );
-  const { orders: ownerOrders, unreadPaths: ownerUnreadPaths } = useWorkspaceViews();
+  const { orders: ownerOrders, unreadKeys: ownerUnreadKeys } = useWorkspaceViews();
   const [persistenceVersion, bumpPersistence] = useReducer((version: number) => version + 1, 0);
   useEffect(() => {
     const unsubscribe = subscribeSidebarPersistence(bumpPersistence);
@@ -168,11 +168,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- persistenceVersion invalidates the storage reads inside
   }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds, ownerOrders]);
   const built = useSidebarModel({ projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}), ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}) }, persisted).model;
-  const { activityByWorktreePath, activityByWorktreeKey, agents } = input;
-  const unreadWorktreePaths = useMemo(
-    () => ({ ...input.unreadWorktreePaths, ...ownerUnreadPaths }),
-    [input.unreadWorktreePaths, ownerUnreadPaths],
-  );
+  const { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agents } = input;
   const model = useMemo(() => enabled
     ? {
         ...built,
@@ -180,10 +176,11 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
           activityByWorktreePath,
           activityByWorktreeKey,
           unreadWorktreePaths,
+          unreadWorktreeKeys: ownerUnreadKeys,
           agentStateByPath: agentStatesByPath(agents.map((agent) => [agent.worktreePath, agent] as const)),
         }),
       }
-    : null, [activityByWorktreeKey, activityByWorktreePath, agents, built, enabled, unreadWorktreePaths]);
+    : null, [activityByWorktreeKey, activityByWorktreePath, agents, built, enabled, unreadWorktreePaths, ownerUnreadKeys]);
 
   const modelRef = useRef(model);
   modelRef.current = model;

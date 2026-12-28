@@ -71,7 +71,7 @@ import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type Side
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
 import { SupervisorBotHost } from "./supervisorBots/SupervisorBotHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
-import { applyLaneOrder, laneOrderScope, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
+import { worktreeActivityKey, applyLaneOrder, laneOrderScope, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
 import { applyWorktreeOrder, effectiveCollapsedGroupIds, emptyProjectGroupIds, groupAccountKeys, groupWorktreesByProject, initialCollapsedProjects, recordCollapseOverrides, seedCollapsedProjects } from "./sidebar/sidebarRows";
 import { liveAccountCollapse, useAccountCollapse } from "./sidebar/useAccountCollapse";
 import { SidebarProjectHeader } from "./sidebar/SidebarProjectHeader";
@@ -257,7 +257,7 @@ export function Sidebar({
   agents,
   activePath,
   statuses = {},
-  unreadWorktreePaths: localUnreadWorktreePaths,
+  unreadWorktreePaths,
   activityByWorktreePath,
   activityByWorktreeKey,
   syncStatus,
@@ -333,11 +333,7 @@ export function Sidebar({
   const [worktreeOrder, setWorktreeOrder] = useState<WorktreeOrder>(loadWorktreeOrder);
   const worktreeOrderRef = useRef(worktreeOrder);
   worktreeOrderRef.current = worktreeOrder;
-  const { views: ownerViews, orders: ownerOrders, unreadPaths: ownerUnreadPaths } = useWorkspaceViews();
-  const unreadWorktreePaths = useMemo(
-    () => ({ ...localUnreadWorktreePaths, ...ownerUnreadPaths }),
-    [localUnreadWorktreePaths, ownerUnreadPaths],
-  );
+  const { views: ownerViews, orders: ownerOrders, unreadKeys: ownerUnreadKeys } = useWorkspaceViews();
   const [activeDrag, setActiveDrag] = useState<SidebarDragData | null>(null);
   const [laneOrderError, setLaneOrderError] = useState<string | null>(null);
   const [optimisticLaneOrder, setOptimisticLaneOrder] = useState<Record<string, readonly string[]>>({});
@@ -671,11 +667,11 @@ export function Sidebar({
     activityByWorktreePath,
     activityByWorktreeKey,
     // The same reduced signals the publisher sends to the remote (its activity overrides the raw map).
-    ...sidebarSessionSignals(model, { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agentStateByPath: agentStatesByPath(agentsByPath) }),
+    ...sidebarSessionSignals(model, { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, unreadWorktreeKeys: ownerUnreadKeys, agentStateByPath: agentStatesByPath(agentsByPath) }),
     activeWorkspaceId: activeProjectId,
     activePath,
     isSupervisorTyping: (path) => typingPaths.has(path),
-  }, filterQuery), [activePath, activeProjectId, activityByWorktreeKey, activityByWorktreePath, agentsByPath, filterQuery, model, typingPaths, unreadWorktreePaths]);
+  }, filterQuery), [activePath, activeProjectId, activityByWorktreeKey, activityByWorktreePath, agentsByPath, filterQuery, model, typingPaths, unreadWorktreePaths, ownerUnreadKeys]);
   const canCreateWorktree = (project: RegisteredProject) => project.gitRoot !== null && project.target?.kind !== "ssh";
 
   const projectChrome = (node: SidebarProjectNode) => {
@@ -1151,7 +1147,8 @@ export function Sidebar({
                 active={live.rows[worktreeSortableId(activeDrag.workspaceId, activeWorktreeOverlay.path, activeWorktreeOverlay.workspaceId)]?.active ?? false}
                 agent={agents.find((agent) => agent.worktreePath === activeWorktreeOverlay.path)}
                 status={statuses[activeWorktreeOverlay.path]}
-                unread={Boolean(unreadWorktreePaths?.[activeWorktreeOverlay.path] || activityByWorktreePath?.[activeWorktreeOverlay.path]?.hasUnread)}
+                unread={Boolean(unreadWorktreePaths?.[activeWorktreeOverlay.path] || activityByWorktreePath?.[activeWorktreeOverlay.path]?.hasUnread
+                  || ownerUnreadKeys[worktreeActivityKey(activeWorktreeOverlay.workspaceId ?? activeDrag.workspaceId, activeWorktreeOverlay.path)])}
                 activitySummary={activityByWorktreePath?.[activeWorktreeOverlay.path]}
                 onSelect={noop}
                 onDelete={noop}

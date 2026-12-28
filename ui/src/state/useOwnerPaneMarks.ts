@@ -2,6 +2,8 @@
 // those read elsewhere, and marks the viewed pane's episode as read.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
+import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import { getAttentionSnapshot, selectAttentionItemForSession } from "../lib/attentionStore";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { dispatchAttentionAction, type RegisteredProject } from "../lib/tauri";
@@ -71,6 +73,7 @@ export function useOwnerPaneMarks({ enabled, projects, workspaceId, state, parke
   markSeenRef.current = markSessionSeen;
 
   useEffect(() => {
+    // Scoped by owner: the same path on another machine is a different row.
     const unread: Record<string, boolean> = {};
     const snapshots = [[workspaceId, state] as const, ...parked];
     for (const [ownerId, snapshot] of snapshots) {
@@ -83,7 +86,7 @@ export function useOwnerPaneMarks({ enabled, projects, workspaceId, state, parke
         if (!sessionId || !session) continue;
         if (mark.readAt === undefined) {
           const path = session.worktreePath ?? session.cwd;
-          if (path) unread[path] = true;
+          if (path) unread[worktreeActivityKey(ownerId, path)] = true;
           continue;
         }
         const key = `${ownerId}\0${mark.leafId}\0${mark.episodeId}`;
@@ -99,23 +102,24 @@ export function useOwnerPaneMarks({ enabled, projects, workspaceId, state, parke
         }
       }
     }
-    workspaceViewStore.setUnreadPaths(unread);
+    workspaceViewStore.setUnreadKeys(unread);
   }, [parked, state, views, workspaceId]);
 
   // A pane is only "viewed" while its window has focus, so focus changes re-run the read.
-  const [focused, setFocused] = useState(() => document.hasFocus());
+  const [, setFocusChange] = useState(0);
   useEffect(() => {
-    const update = () => setFocused(document.hasFocus());
-    const gained = () => setFocused(true);
+    const update = () => setFocusChange((change) => change + 1);
     window.addEventListener("focus", update);
     window.addEventListener("blur", update);
-    window.addEventListener("ferryx:window-focused", gained);
+    window.addEventListener("ferryx:window-focused", update);
     return () => {
       window.removeEventListener("focus", update);
       window.removeEventListener("blur", update);
-      window.removeEventListener("ferryx:window-focused", gained);
+      window.removeEventListener("ferryx:window-focused", update);
     };
   }, []);
+  // Focusing a native terminal blurs the webview, so the window's own focus wins.
+  const focused = getNativeWindowFocused() ?? document.hasFocus();
   const leafId = viewing && focused ? viewedLeafId(state) : null;
   const marks = views[workspaceId]?.marks;
   useEffect(() => {
