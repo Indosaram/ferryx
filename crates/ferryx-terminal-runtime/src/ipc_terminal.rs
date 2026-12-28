@@ -2360,8 +2360,7 @@ mod tests {
         clear_pending_cleanups_for_test();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("abandoned.sock");
-        let closes =
-            serve_ambiguous_closes(tokio::net::UnixListener::bind(&socket).unwrap(), None);
+        let closes = serve_ambiguous_closes(tokio::net::UnixListener::bind(&socket).unwrap(), None);
         let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
         let close = |watch| close_abandoned_session(&client, watch, Epoch(1), Epoch(1));
 
