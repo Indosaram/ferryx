@@ -153,7 +153,7 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
 
 import { App } from "./App";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
-import { getWorkspaceRestoreStatus, resetWorkspaceRestore } from "./state/workspaceRestore";
+import { getWorkspaceRestoreStatus, resetWorkspaceRestore, setWorkspaceRestoreStatus } from "./state/workspaceRestore";
 import { saveGeneralSettings } from "./lib/generalSettings";
 import { remoteHostStore } from "./state/remoteHostStore";
 import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
@@ -761,7 +761,8 @@ describe("App SSH project lifecycle", () => {
     expect(await screen.findByTestId("active-tab")).not.toBeEmptyDOMElement();
   });
 
-  describe("a sidebar choice in a local project that is still registering", () => {
+  describe("a sidebar choice in a local project", () => {
+    const managed = (slug: string) => `/other/.ferryx-worktrees/other/${slug}`;
     const row = (path: string, branch: string) =>
       ({ path, head: "", branch, bare: false, detached: false, locked: null, prunable: null });
     const clickRow = (name: string) => act(async () => {
@@ -770,97 +771,90 @@ describe("App SSH project lifecycle", () => {
     });
     const openedPaths = () => native.spawnTerminalDetailed.mock.calls
       .map(([request]) => request).filter((request) => request.workspaceId === "other").map((request) => request.cwd);
+    const setOtherLayout = (status: "loading" | "restored") =>
+      act(async () => { setWorkspaceRestoreStatus("other", status); });
 
-    /** Two local projects with the first one open; the second one's registrations wait for `gate`. */
-    async function mountBoth(gate: () => Promise<unknown> | undefined) {
-      seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, { workspaceId: "other", repoRoot: "/other", gitRoot: null }]);
+    /** Two local projects, and a terminal opened in the second one's bravo worktree. */
+    async function openBravo(gate: () => Promise<unknown> | undefined = () => undefined) {
+      seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, { workspaceId: "other", repoRoot: "/other", gitRoot: "/other" }]);
       native.listWorktrees.mockImplementation(async (workspaceId: string) => workspaceId === "other"
-        ? [row("/other", "main"), row("/other-bravo", "bravo"), row("/other-charlie", "charlie")] : []);
+        ? [row("/other", "main"), row(managed("bravo"), "ferryx/other/bravo"), row(managed("charlie"), "ferryx/other/charlie")] : []);
       native.registerProject.mockImplementation(async (request: { workspaceId: string; repoPath: string }) => {
         if (request.workspaceId === "other") await gate();
-        return { workspaceId: request.workspaceId, repoRoot: request.repoPath, gitRoot: null };
+        return { workspaceId: request.workspaceId, repoRoot: request.repoPath, gitRoot: request.workspaceId === "other" ? "/other" : null };
       });
       await mount();
       await showWorktrees();
-      const toggle = screen.getByRole("button", { name: /^(Expand|Collapse) other$/ });
-      if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(toggle); });
-      await waitFor(() => expect(within(screen.getByRole("list", { name: "other worktrees" }))
-        .getByRole("button", { name: /^bravo\b/ })).toBeInTheDocument());
+      const group = screen.getByRole("button", { name: /^(Expand|Collapse) other$/ });
+      if (group.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(group); });
+      // A project shows its checkout row only, until its worktrees are asked for.
+      const rows = screen.getByRole("list", { name: "other worktrees" });
+      await act(async () => { fireEvent.click(within(rows).getByTestId("sidebar-worktrees-toggle")); });
+      await clickRow("bravo");
+      await waitFor(() => expect(openedPaths()).toEqual([managed("bravo")]));
+      await waitFor(() => expect(getWorkspaceRestoreStatus("other")).toBe("restored"));
     }
 
-    it("opens only the last worktree clicked", async () => {
-      const registration = deferred<void>();
-      await mountBoth(() => registration.promise);
-      await clickRow("bravo");
+    it("opens only the last worktree clicked while the saved layout is loading", async () => {
+      await openBravo();
+      await setOtherLayout("loading");
+      await clickRow("main");
       await clickRow("charlie");
-      expect(openedPaths()).toEqual([]);
+      expect(openedPaths()).toEqual([managed("bravo")]);
 
-      await act(async () => { registration.resolve(); await registration.promise; });
-      await waitFor(() => expect(openedPaths()).toEqual(["/other-charlie"]));
+      await setOtherLayout("restored");
+      await waitFor(() => expect(openedPaths()).toEqual([managed("bravo"), managed("charlie")]));
     });
 
-    it("does not return to the queued worktree after New Terminal", async () => {
-      let gate: Promise<unknown> | undefined;
-      await mountBoth(() => gate);
-      await clickRow("bravo");
-      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
-      await selectProjectRoot("local", "local", "local");
-      // Its tabs are still known here, but its restore has to run again.
-      act(() => { resetWorkspaceRestore("other"); });
-      const registration = deferred<void>();
-      gate = registration.promise;
+    it("does not return to the queued worktree after a new terminal", async () => {
+      await openBravo();
+      await setOtherLayout("loading");
       await clickRow("charlie");
-      expect(openedPaths()).toEqual(["/other-bravo"]);
-      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
-      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo", "/other-bravo"]));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New remote tab" })); });
+      await waitFor(() => expect(openedPaths()).toEqual([managed("bravo"), managed("bravo")]));
 
-      await act(async () => { registration.resolve(); await registration.promise; });
-      await waitFor(() => expect(getWorkspaceRestoreStatus("other")).toBe("restored"));
-      expect(openedPaths()).toEqual(["/other-bravo", "/other-bravo"]);
+      await setOtherLayout("restored");
+      expect(openedPaths()).toEqual([managed("bravo"), managed("bravo")]);
     });
 
     it("does not return to the queued worktree after a browser split", async () => {
-      let gate: Promise<unknown> | undefined;
-      await mountBoth(() => gate);
-      await clickRow("bravo");
-      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
-      await selectProjectRoot("local", "local", "local");
-      act(() => { resetWorkspaceRestore("other"); });
-      const registration = deferred<void>();
-      gate = registration.promise;
+      await openBravo();
+      await setOtherLayout("loading");
       await clickRow("charlie");
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Split with browser" })); });
       await waitFor(() => expect(screen.getByTestId("browser-pane-count")).not.toHaveTextContent(/^0$/));
 
-      await act(async () => { registration.resolve(); await registration.promise; });
-      await waitFor(() => expect(getWorkspaceRestoreStatus("other")).toBe("restored"));
-      expect(openedPaths()).toEqual(["/other-bravo"]);
+      await setOtherLayout("restored");
+      expect(openedPaths()).toEqual([managed("bravo")]);
     });
 
     it("opens a worktree at once when the project was already restored", async () => {
       let gate: Promise<unknown> | undefined;
-      await mountBoth(() => gate);
-      await clickRow("bravo");
-      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
+      await openBravo(() => gate);
       await selectProjectRoot("local", "local", "local");
       await waitFor(() => expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local"));
 
       const registration = deferred<void>();
       gate = registration.promise;
       await clickRow("charlie");
-      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo", "/other-charlie"]));
+      await waitFor(() => expect(openedPaths()).toEqual([managed("bravo"), managed("charlie")]));
       await act(async () => { registration.resolve(); await registration.promise; });
     });
 
-    it("opens the queued worktree when the registration fails", async () => {
+    it("opens the chosen worktree when the registration fails", async () => {
+      let gate: Promise<unknown> | undefined;
+      await openBravo(() => gate);
+      await selectProjectRoot("local", "local", "local");
+      await waitFor(() => expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local"));
+
       const registration = deferred<void>();
-      await mountBoth(() => registration.promise);
-      await clickRow("bravo");
+      gate = registration.promise;
+      await clickRow("charlie");
       await act(async () => {
         registration.reject({ code: "IO_ERROR", message: "not readable" });
         await registration.promise.catch(() => undefined);
       });
-      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
+      await waitFor(() => expect(openedPaths()).toEqual([managed("bravo"), managed("charlie")]));
     });
   });
 
@@ -931,7 +925,8 @@ describe("App SSH project lifecycle", () => {
     });
     expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe(remote.workspaceId);
     expect(screen.getByTestId("active-tab").textContent).toBe(first);
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
+    // Selecting the empty local project opened its own first terminal; the SSH one was not opened again.
+    expect(native.spawnTerminalDetailed.mock.calls.map(([request]) => request.workspaceId)).toEqual([remote.workspaceId, "local"]);
   });
 
   it("opens the registered SSH project from remote without a preexisting terminal", async () => {
