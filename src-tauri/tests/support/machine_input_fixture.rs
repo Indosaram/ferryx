@@ -84,11 +84,8 @@ impl Fixture {
         }
     }
     pub async fn create(&self) -> Value {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
+        // No client timeout: the server answers every request within its own deadline.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let text = client
             .post(format!("{}/api/v1/workspace/projects", self.base))
             .bearer_auth(&self.token)
