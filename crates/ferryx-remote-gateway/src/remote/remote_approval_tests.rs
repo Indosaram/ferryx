@@ -483,6 +483,51 @@ async fn happy_path_headless_vault_approval_decided_remotely_with_attested_prese
     fixture.teardown().await;
 }
 
+/// The runtime's only blocking worker is held, so the host name lookup is certainly still pending
+/// when the name is set.
+#[test]
+fn a_machine_name_set_during_the_host_name_lookup_is_the_one_offered() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let service = RemoteApprovalService::new();
+        service.set_online_app_peers_override(Some(true));
+        service.set_target_device_id_override("target-device");
+        let mut offered = service.subscribe_offered();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || held.recv());
+
+        let authorize = service.authorize(RemoteBrowserApprovalRequest {
+            tool: "cookies".to_owned(),
+            browser_id: None,
+            target_origin: None,
+            file_path: None,
+            device_id: "peer-1".to_owned(),
+            controller: None,
+            target_is_headless: true,
+        });
+        let offer = async {
+            service.set_target_machine_name("headless-build-box");
+            release.send(()).expect("the worker is held");
+            tokio::time::timeout(Duration::from_secs(5), offered.recv())
+                .await
+                .expect("the approval is offered")
+                .expect("recv")
+        };
+        // Biased: `authorize` starts its lookup before the name is set.
+        let offer = tokio::select! {
+            biased;
+            _ = authorize => panic!("nobody decided the approval"),
+            offer = offer => offer,
+        };
+        assert_eq!(offer.target_machine_name, "headless-build-box");
+        worker.await.unwrap().unwrap();
+    });
+}
+
 #[tokio::test]
 async fn happy_path_headless_browser_approval_hook_resolves_remotely_and_denies_without_presence() {
     let fixture = TargetFixture::start().await;
