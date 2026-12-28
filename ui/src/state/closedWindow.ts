@@ -1,3 +1,4 @@
+import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
 import { createLayoutState } from "./layout";
@@ -25,8 +26,8 @@ function withFreeId(session: TerminalSession, taken: WorkspaceState["sessions"])
 }
 
 export type MoveOptions = {
-  /** The project as it is registered now; a removed one keeps none of its panes. */
-  project: (workspaceId: string) => RegisteredProject | undefined;
+  /** The list as it is now; a project removed from it keeps none of its panes. */
+  projects: readonly RegisteredProject[];
   /** Set for a file left by an earlier close: asks which of its sessions are still there. */
   listTerminalSessions?: () => Promise<TerminalSessionList>;
 };
@@ -35,10 +36,10 @@ export type MoveOptions = {
  * Moves the terminal panes of a deliberately closed window into this one, each as a background tab
  * of its own worktree: running, restoring, asleep or unlisted alike, so that this window settles
  * them as it settles its own. Only a pane recorded as ended, or one shown here already, stays out.
- * Returns the workspaces that changed and every session the closed window's file named.
+ * Returns the workspaces to save and every session the closed window's file named.
  *
  * With `listTerminalSessions` (a file left by an earlier close) only panes their owner lists as running, restoring or
- * resumable move, and every workspace holding one counts as changed, so that a retry saves it too.
+ * resumable move.
  * `unknown` means an owner could not say: nothing moved, and the file must stay.
  */
 export async function moveClosedWindowPanes(
@@ -46,8 +47,18 @@ export async function moveClosedWindowPanes(
   /** This window's own saved session, for a project it has not read yet. */
   loadOwn: () => Promise<PersistedWorkspaceSession | null>,
   dispatch: (workspaceId: string, action: WorkspaceAction) => void,
-  { project, listTerminalSessions }: MoveOptions,
+  { projects, listTerminalSessions }: MoveOptions,
 ): Promise<{ changed: string[]; named: Set<string>; unknown: boolean }> {
+  const project = (workspaceId: string) => projects.find((candidate) => candidate.workspaceId === workspaceId);
+  /**
+   * An account entry this desktop cannot open now is listed under its key (`<machine>/<id there>`)
+   * instead of the project's own id, until the key leaves the document.
+   */
+  const mayBeUnavailable = (workspaceId: string) => {
+    const ownerId = closed.workspaces[workspaceId]?.remoteWorkspaceId ?? workspaceId;
+    return projects.some(({ workspaceId: id }) =>
+      isAccountPlaceholderWorkspaceId(id) && id.slice(id.indexOf("/") + 1) === ownerId);
+  };
   const changed: string[] = [];
   const named = new Set<string>();
   const found: Array<{ workspaceId: string; saved: WorkspaceState; open: ShownPane[] }> = [];
@@ -57,8 +68,11 @@ export async function moveClosedWindowPanes(
     if (!saved) continue;
     const all = shownPanes(saved);
     for (const { session } of all) if (session.backendSessionId) named.add(session.backendSessionId);
-    if (!project(workspaceId)) continue;
     let open = all.filter(({ session }) => !isRecordedEnded(session, workspaceId));
+    if (!project(workspaceId)) {
+      if (open.length > 0 && mayBeUnavailable(workspaceId)) return { changed, named, unknown: true };
+      continue;
+    }
     if (listTerminalSessions && open.length > 0) {
       let unlookable = false;
       const held = await ownerHeldSessions(workspaceId, project(workspaceId), listTerminalSessions,
@@ -83,8 +97,9 @@ export async function moveClosedWindowPanes(
     const moving: ShownPane[] = open
       .filter(({ session }) => !shownHere.some((pane) => isSamePane(pane.session, session)))
       .map((pane) => ({ ...pane, session: withFreeId(pane.session, here.sessions) }));
+    // Shown already, perhaps by an attempt whose save failed: it still has to be saved.
     if (moving.length === 0) {
-      if (listTerminalSessions) changed.push(workspaceId);
+      changed.push(workspaceId);
       continue;
     }
     // A background tab wakes when it is opened, whatever the restore policy says about visible ones.
