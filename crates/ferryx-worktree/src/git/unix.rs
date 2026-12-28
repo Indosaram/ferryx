@@ -32,12 +32,17 @@ impl Owner {
     pub fn attach(mut self, child: &tokio::process::Child) -> io::Result<Self> {
         let pid = child.id().expect("spawned Git PID") as libc::pid_t;
         let group = unsafe { libc::getpgid(pid) };
-        if group != pid {
-            return Err(if group == -1 {
-                io::Error::last_os_error()
-            } else {
-                io::Error::other("Git did not enter its owned process group")
-            });
+        if group == -1 {
+            let error = io::Error::last_os_error();
+            // macOS answers ESRCH for a child that already ended. `process_group(0)` ran before
+            // its exec and nothing has reaped it, so its PID still names the owned group.
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        } else if group != pid {
+            return Err(io::Error::other(
+                "Git did not enter its owned process group",
+            ));
         }
         self.0 = pid;
         Ok(self)
@@ -194,5 +199,58 @@ mod tests {
             MAX_PGRP_PIDS
         );
         assert!(pid_buffer_len(MAX_PGRP_PIDS * std::mem::size_of::<i32>()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ended_child_tests {
+    use super::*;
+
+    /// Waits for the exit of `pid` and leaves it unreaped.
+    fn wait_unreaped(pid: u32) {
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if waited == 0 {
+                return;
+            }
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ended_before_attach_keeps_its_result_and_its_helpers_are_ended() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 600 >/dev/null 2>&1 & echo done"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let owner = Owner::prepare(&mut command).unwrap();
+        let child = command.spawn().unwrap();
+        let pid = child.id().unwrap();
+        wait_unreaped(pid);
+
+        let owner = owner.attach(&child).expect("an ended child is attached");
+        owner.exit_observer().wait().expect("its exit is observed");
+        assert_eq!(
+            drain::members(pid as i32).unwrap().len(),
+            1,
+            "the helper outlives the leader"
+        );
+        owner.terminate().expect("the helper is ended");
+        assert!(drain::members(pid as i32).unwrap().is_empty());
+
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success(), "{:?}", output.status);
+        assert_eq!(output.stdout, b"done\n");
     }
 }

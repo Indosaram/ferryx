@@ -219,6 +219,17 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             details.insert(key.into(), id.into());
         }
     }
+    // How the target recorded the end of a pane; without it a closed pane looks merely lost.
+    if code == "SESSION_NOT_FOUND" {
+        if let Some(end) = error
+            .details
+            .get("paneEnded")
+            .and_then(serde_json::Value::as_str)
+            .filter(|end| matches!(*end, "closed" | "exited"))
+        {
+            details.insert("paneEnded".into(), end.into());
+        }
+    }
     // What still runs a conversation without a session, so the user can find and end it.
     if matches!(code, "AGENT_SESSION_CONFLICT" | "PANE_NOT_RESTORABLE") {
         if let Some(pid) = error

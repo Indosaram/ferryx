@@ -1032,6 +1032,32 @@ fn a_replacement_session_id_survives_the_projection_only_on_not_found() {
 }
 
 #[test]
+fn a_recorded_pane_end_survives_the_projection_only_on_not_found() {
+    let project = |code: &str, end: serde_json::Value| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"paneEnded": end, "secret": "fixture-secret"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        })
+    };
+    for end in ["closed", "exited"] {
+        assert_eq!(
+            serde_json::to_value(project("SESSION_NOT_FOUND", json!(end)).details).unwrap(),
+            json!({ "paneEnded": end })
+        );
+    }
+    for malformed in [json!("fixture-secret"), json!(7), json!(null)] {
+        assert!(project("SESSION_NOT_FOUND", malformed).details.is_empty());
+    }
+    assert!(project("NOT_FOUND", json!("closed")).details.is_empty());
+}
+
+#[test]
 fn a_live_conversation_owner_survives_the_projection_only_on_a_conflict() {
     let project = |code: &str, existing: serde_json::Value| {
         project_remote_error(m::MachineError {

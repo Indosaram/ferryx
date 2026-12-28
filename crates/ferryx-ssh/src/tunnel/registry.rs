@@ -99,7 +99,11 @@ impl TunnelSpawner for ProcessSpawner {
         // Only the reaper calls this, while owning the unreaped leader. Its pid
         // cannot be recycled. Checking pgid anywhere after reap would be unsound.
         unsafe {
-            if libc::getpgid(pgid) == pgid {
+            let group = libc::getpgid(pgid);
+            // macOS answers ESRCH for a leader that ended unreaped; its helpers may still run.
+            if group == pgid
+                || (group == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+            {
                 libc::kill(
                     -pgid,
                     match sig {
