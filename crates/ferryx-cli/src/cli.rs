@@ -8584,6 +8584,7 @@ mod tests {
                 supervisor_pid: None,
                 supervisor_start_time: None,
                 audit_session_id: None,
+                continuity: false,
             },
         )
         .expect("write owner.json");

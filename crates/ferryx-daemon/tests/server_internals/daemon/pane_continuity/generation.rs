@@ -2,9 +2,11 @@
 use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use super::store::{put_layout, put_record};
 use ferryx_daemon::daemon::crash_supervisor::RestartLog;
+use ferryx_daemon::daemon::owner_admission::{publish_owner, AdmissionPaths};
 use ferryx_daemon::daemon::pane_continuity::generation::{
     older_start_logged, open_generation, read_remote_sessions, release_exited_predecessors,
-    DaemonStart, Generation, GenerationGap, GenerationStart, RemoteSessionsFile, OLDER_VERSION_RAN,
+    read_previous_owner, DaemonStart, Generation, GenerationGap, GenerationStart, PreviousOwner, RemoteSessionsFile,
+    OLDER_VERSION_RAN,
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
@@ -60,6 +62,7 @@ impl Fixture {
             start,
             crash_log: Some(self.log()),
             remote_sessions: self.remote(),
+            previous_owner: None,
             held: held.iter().map(|id| id.to_string()).collect(),
             predecessor_pids: pids.to_vec(),
         };
@@ -68,6 +71,20 @@ impl Fixture {
 
     fn cold(&self, epoch: u64) -> Generation {
         self.open(epoch, DaemonStart::Cold, &[], &[])
+    }
+
+    /// A cold start that found `previous_owner` and no other evidence.
+    fn open_after(&self, epoch: u64, previous_owner: Option<PreviousOwner>) -> Generation {
+        let start = GenerationStart {
+            epoch,
+            start: DaemonStart::Cold,
+            crash_log: Some(self.log()),
+            remote_sessions: self.remote(),
+            previous_owner,
+            held: HashSet::new(),
+            predecessor_pids: Vec::new(),
+        };
+        open_generation(&self.store(), &start, &alive).expect("generation opened")
     }
 
     fn record(&self, session_id: &str) -> PaneRecord {
@@ -112,6 +129,72 @@ fn continuity_generation_gap_new_then_new_keeps_the_records() {
     assert_eq!(generation.previous.daemon_epoch, 1);
     assert_eq!(fixture.record("a"), before);
     assert_eq!(fixture.store().records().header.daemon_epoch, 2);
+}
+
+/// An older daemon killed without a graceful stop leaves only its owner record: no crash log
+/// line (systemd and task start it directly) and, without a paired pane, no remote write.
+#[test]
+fn continuity_generation_gap_an_older_owner_record_interrupts() {
+    let fixture = after_new_daemon();
+    let owner = fixture.directory.path().join("owner.json");
+    std::fs::write(
+        &owner,
+        r#"{"pid":1,"startTime":1,"generationKey":"older","epoch":7}"#,
+    )
+    .expect("write owner record");
+    std::fs::File::options()
+        .write(true)
+        .open(&owner)
+        .expect("open owner record")
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .expect("date the owner record");
+    let previous_owner = read_previous_owner(&owner);
+    assert_eq!(previous_owner.map(|owner| owner.epoch), Some(7));
+
+    let generation = fixture.open_after(2, previous_owner);
+
+    assert_eq!(generation.gap, GenerationGap::OlderVersionRan);
+    assert_interrupted_by_gap(&fixture, "a");
+}
+
+#[test]
+fn continuity_generation_gap_a_daemon_killed_before_its_stamp_still_restores() {
+    let fixture = after_new_daemon();
+    let before = fixture.record("a");
+    let paths = AdmissionPaths::for_endpoint(&fixture.directory.path().join("daemon.sock"));
+    publish_owner(&paths, "newer", 7).expect("publish owner record");
+    std::fs::File::options()
+        .write(true)
+        .open(&paths.owner)
+        .expect("open owner record")
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .expect("date the owner record");
+
+    let generation = fixture.open_after(2, read_previous_owner(&paths.owner));
+
+    assert_eq!(generation.gap, GenerationGap::None);
+    assert_eq!(fixture.record("a"), before);
+}
+
+#[test]
+fn continuity_generation_gap_an_ordinary_restart_still_restores() {
+    let later = 99_999_999_999_999;
+    for previous_owner in [
+        // A crash: the record is the dead daemon's own.
+        Some(PreviousOwner { epoch: 1, modified_ms: later }),
+        // Left over from before the records were written.
+        Some(PreviousOwner { epoch: 7, modified_ms: 0 }),
+        // A reboot cleared the runtime directory.
+        None,
+    ] {
+        let fixture = after_new_daemon();
+        let before = fixture.record("a");
+
+        let generation = fixture.open_after(2, previous_owner);
+
+        assert_eq!(generation.gap, GenerationGap::None, "{previous_owner:?}");
+        assert_eq!(fixture.record("a"), before, "{previous_owner:?}");
+    }
 }
 
 #[test]
@@ -302,6 +385,7 @@ async fn continuity_generation_gap_own_remote_write_is_stamped() {
         start: DaemonStart::Cold,
         crash_log: None,
         remote_sessions: remote.clone(),
+        previous_owner: None,
         held: HashSet::new(),
         predecessor_pids: Vec::new(),
     };

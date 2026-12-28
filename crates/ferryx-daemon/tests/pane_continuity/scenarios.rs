@@ -542,13 +542,15 @@ async fn forced_kill(ignore_hangup: bool, wait_for_record: bool) {
                 .await;
                 // Nor at a client's request, while the old process still runs it.
                 let response = pair.owner.request(resume_request(&pair, id)).await;
-                assert!(
-                    matches!(&response, DaemonResponse::AgentSessionConflict {
-                        existing_session_id, ..
-                    } if *existing_session_id == session),
-                    "expected a conflict naming {session}, round {round}: {response:?}"
-                );
-                assert_eq!(pair.stubs.live(id).len(), 1, "round {round}");
+                let live = pair.stubs.live(id);
+                assert_eq!(live.len(), 1, "round {round}");
+                let DaemonResponse::Error { code, details, .. } = &response else {
+                    panic!("expected a conflict naming {session}, round {round}: {response:?}");
+                };
+                assert_eq!(code.as_deref(), Some("AGENT_SESSION_CONFLICT"), "{response:?}");
+                let details = details.as_ref().expect("conflict details");
+                assert_eq!(details["existingSessionId"], session.as_str(), "{response:?}");
+                assert_eq!(details["survivorPid"], live[0].pid, "{response:?}");
                 assert_eq!(pair.stubs.starts(id), 1, "resumed twice, round {round}");
             }
         } else {

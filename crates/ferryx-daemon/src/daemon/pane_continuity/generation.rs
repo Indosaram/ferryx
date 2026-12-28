@@ -1,9 +1,13 @@
 //! Whether a daemon that does not keep pane continuity ran since the records were written, which
 //! makes them too old to restore panes from on their own.
 //!
-//! Two pieces of evidence cover a cold start: a crash log start line without [`LOG_TOKEN`]
-//! (only the crash supervisor writes them), and a `remote_sessions.json` that differs from the
-//! stamp this daemon leaves in the records header after each of its own writes. A handover shows
+//! Three pieces of evidence cover a cold start: a crash log start line without [`LOG_TOKEN`]
+//! (only the crash supervisor writes them), a `remote_sessions.json` that differs from the
+//! stamp this daemon leaves in the records header after each of its own writes, and an
+//! `owner.json` without the continuity mark, written after the records by a daemon of another
+//! epoch. Every release since
+//! admission records exist writes that file, but Linux and macOS clear it with the runtime
+//! directory at reboot, where only the first two remain. A handover shows
 //! it through the predecessor's epoch, which only a continuity daemon puts in that header.
 //!
 //! [`open_generation`] reads the evidence before this start overwrites any of it, and records
@@ -61,7 +65,8 @@ pub struct GenerationEvidence<'a> {
     /// The header as the previous daemon left it.
     pub header: &'a PaneRecordsHeader,
     pub start: DaemonStart,
-    /// The crash log has a start newer than the records without [`LOG_TOKEN`].
+    /// The crash log has a start without [`LOG_TOKEN`], or `owner.json` names another daemon,
+    /// newer than the records.
     pub older_start_logged: bool,
     pub remote_sessions: &'a RemoteSessionsFile,
 }
@@ -106,6 +111,33 @@ pub fn decide(evidence: &GenerationEvidence<'_>) -> GenerationGap {
             } else {
                 GenerationGap::None
             }
+        }
+    }
+}
+
+/// The `owner.json` the previous daemon left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviousOwner {
+    pub epoch: u64,
+    pub modified_ms: u64,
+}
+
+/// The record an older build left, if any. Blocking; call it before this daemon publishes its own.
+pub fn read_previous_owner(path: &Path) -> Option<PreviousOwner> {
+    let modified_ms = epoch_ms(std::fs::metadata(path).ok()?.modified().ok()?);
+    match crate::daemon::owner_admission::read_record::<crate::daemon::owner_admission::OwnerRecord>(
+        path,
+    ) {
+        // A marked record may be newer than the records: its daemon can die before stamping them.
+        Ok(owner) => owner
+            .filter(|owner| !owner.continuity)
+            .map(|owner| PreviousOwner {
+                epoch: owner.epoch,
+                modified_ms,
+            }),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the previous owner record");
+            None
         }
     }
 }
@@ -213,6 +245,7 @@ pub struct GenerationStart {
     pub start: DaemonStart,
     pub crash_log: Option<PathBuf>,
     pub remote_sessions: PathBuf,
+    pub previous_owner: Option<PreviousOwner>,
     /// Sessions adopted by this daemon or routed to an older generation.
     pub held: HashSet<String>,
     /// Older daemons that may still write `remote_sessions.json`.
@@ -246,11 +279,20 @@ pub fn open_generation(
         },
         _ => false,
     };
+    // A continuity daemon stamps its epoch into the header, so a newer owner record of another
+    // epoch was left by one that does not.
+    let older_owner = previous.daemon_epoch != 0
+        && start
+            .previous_owner
+            .zip(store.records_modified_ms())
+            .is_some_and(|(owner, since_ms)| {
+                owner.epoch != previous.daemon_epoch && owner.modified_ms > since_ms
+            });
     let remote_sessions = read_remote_sessions(&start.remote_sessions);
     let gap = decide(&GenerationEvidence {
         header: &previous,
         start: start.start,
-        older_start_logged: older_start,
+        older_start_logged: older_start || older_owner,
         remote_sessions: &remote_sessions,
     });
     // Before the header: a crash in between leaves the old epoch, so the gap is found again.

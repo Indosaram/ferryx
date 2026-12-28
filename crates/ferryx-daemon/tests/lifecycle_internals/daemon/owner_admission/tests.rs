@@ -33,6 +33,7 @@ impl FakeProbe {
             supervisor_pid: None,
             supervisor_start_time: None,
             audit_session_id: None,
+            continuity: false,
         }));
         self
     }
@@ -420,6 +421,7 @@ fn atomic_record_round_trips_and_is_private() {
         supervisor_pid: Some(4),
         supervisor_start_time: Some(5),
         audit_session_id: Some(100_002),
+        continuity: false,
     };
     write_record_atomic(&path, &record).unwrap();
     assert_eq!(read_record::<OwnerRecord>(&path).unwrap(), Some(record));
@@ -860,6 +862,7 @@ async fn owner_publication_retries_until_published_and_admits_nothing_meanwhile(
             supervisor_pid: None,
             supervisor_start_time: None,
             audit_session_id: None,
+            continuity: false,
         },
     )
     .unwrap();
@@ -1121,6 +1124,7 @@ fn stale_gui_session_takeover_requires_live_gui_candidate_and_different_audit_se
         supervisor_pid: None,
         supervisor_start_time: None,
         audit_session_id: Some(100_002),
+        continuity: false,
     };
 
     // Different audit session + live GUI candidate -> hand over.

@@ -64,6 +64,10 @@ pub struct OwnerRecord {
     /// this daemon started in. Absent on non-macOS and records written by older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_session_id: Option<i32>,
+    /// Set by builds that keep pane continuity records; a record without it was left by an
+    /// older one.
+    #[serde(default)]
+    pub continuity: bool,
 }
 
 /// Current process's macOS Mach audit session ID (`au_asid_t`), or `None` on
@@ -505,6 +509,7 @@ pub fn publish_owner(
             supervisor_pid: supervisor.map(|(pid, _)| pid),
             supervisor_start_time: supervisor.map(|(_, start_time)| start_time),
             audit_session_id: current_audit_session_id(),
+            continuity: true,
         },
     )?;
     withdraw_pending_start(paths)

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::daemon::pane_continuity::generation::{
-    open_generation, DaemonStart, Generation, GenerationGap, GenerationStart,
+    open_generation, DaemonStart, Generation, GenerationGap, GenerationStart, PreviousOwner, read_previous_owner,
 };
 
 /// QA gate (local-split-qa): while the file named by FERRYX_QA_OWNER_PUBLISH_HOLD exists, every
@@ -126,6 +126,7 @@ impl DaemonServer {
         &self,
         handover: bool,
         predecessor: Option<(u32, u64)>,
+        previous_owner: Option<PreviousOwner>,
     ) -> Option<Generation> {
         let mut held: std::collections::HashSet<String> =
             self.terminal_service.list_sessions().into_iter().collect();
@@ -156,6 +157,7 @@ impl DaemonServer {
                 crash_log: crate::daemon::crash_supervisor::RestartLog::for_runtime()
                     .map(|log| log.path().to_path_buf()),
                 remote_sessions,
+                previous_owner,
                 held,
                 predecessor_pids,
             };
@@ -1205,6 +1207,13 @@ impl DaemonServer {
         let admission_paths = crate::daemon::owner_admission::AdmissionPaths::for_runtime();
         // A failed publication is retried every second on its own task (todo 8); serving does
         // not wait for it.
+        // Read first: the publication replaces what the previous daemon left.
+        let owner_path = admission_paths.owner.clone();
+        let previous_owner = ferryx_foundation::task::spawn_blocking(move || {
+            read_previous_owner(&owner_path)
+        })
+        .await
+        .unwrap_or_default();
         Arc::clone(&self).spawn_owner_publication(admission_paths);
 
         // Durable admission opens before a single listener exists: the data listener, the
@@ -1572,7 +1581,7 @@ impl DaemonServer {
         // Before anything below writes `remote_sessions.json`.
         let identity = predecessor.and_then(|peer| peer.handshake_identity());
         let generation = self
-            .open_pane_generation(handover_from.is_some(), identity)
+            .open_pane_generation(handover_from.is_some(), identity, previous_owner)
             .await;
         #[cfg(unix)]
         self.session_service
