@@ -5773,7 +5773,7 @@ impl DaemonSessionService {
         }
         for session_id in owned_sessions {
             let closed = if self.session_router.is_local_session(&session_id) {
-                self.handle_close(&session_id)
+                self.close_for_workspace_removal(&session_id)
                     .await
                     .map_err(|e| e.to_string())
             } else if let Some(peer) = self
@@ -7261,6 +7261,21 @@ impl DaemonSessionService {
         self.close_with(session_id, false).await
     }
 
+    /// The bare close of a workspace removal. A pane the SSH target's own desktop opened stays
+    /// running there and is only detached here.
+    async fn close_for_workspace_removal(
+        &self,
+        session_id: &str,
+    ) -> Result<(), crate::terminal::PtyError> {
+        let this = self.owned();
+        let session_id = session_id.to_string();
+        ferryx_foundation::task::spawn(async move {
+            this.close_pane(&session_id, false, true).await
+        })
+        .await
+        .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
+    }
+
     /// A user close: also ends a pane on an SSH target's daemon with `removePanes`. The layouts
     /// of this daemon are the caller's to update, with [`Self::remove_panes_of`].
     pub async fn close_with(
@@ -7271,7 +7286,7 @@ impl DaemonSessionService {
         let this = self.owned();
         let session_id = session_id.to_string();
         ferryx_foundation::task::spawn(
-            async move { this.close_pane(&session_id, remove_panes).await },
+            async move { this.close_pane(&session_id, remove_panes, false).await },
         )
             .await
             .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
@@ -7281,6 +7296,7 @@ impl DaemonSessionService {
         &self,
         session_id: &str,
         remove_panes: bool,
+        detach_refused: bool,
     ) -> Result<(), crate::terminal::PtyError> {
         // A pending SSH leaf has neither a pane record nor a paired proxy here.
         if let Some(closed) = self.close_pending_pane(session_id, remove_panes).await {
@@ -7320,7 +7336,7 @@ impl DaemonSessionService {
         let closed = self.terminal_service.close_session(session_id).await;
         let target_closed = match descriptor {
             Some(descriptor) => {
-                self.close_paired_ssh_target(session_id, descriptor, remove_panes)
+                self.close_paired_ssh_target(session_id, descriptor, remove_panes, detach_refused)
                     .await
             }
             // No descriptor: nothing on a target to stop, so a durable record has nothing to keep.
@@ -7396,24 +7412,28 @@ impl DaemonSessionService {
         session_id: &str,
         descriptor: crate::terminal::paired_daemon::Descriptor,
         remove_panes: bool,
+        detach_refused: bool,
     ) -> Result<(), crate::terminal::PtyError> {
         let service = self.paired_hosts.lock().clone().ok_or_else(|| {
             crate::terminal::PtyError::Other("MACHINE_SERVICE_UNAVAILABLE".into())
         })?;
-        crate::ssh::daemon_route::close_session(
+        let closed = crate::ssh::daemon_route::close_session(
             &service,
             &descriptor.host_id,
             descriptor.generation,
             &descriptor.target,
             remove_panes,
         )
-        .await
-        .map_err(|error| {
-            crate::terminal::PtyError::Other(format!(
-                "REMOTE_CLOSE_FAILED: {} (host {}, session {})",
-                error.code, descriptor.host_id, descriptor.target.session_id
-            ))
-        })?;
+        .await;
+        if let Err(error) = closed {
+            // The target's own session is refused, not lost: it stays reachable over there.
+            if !(detach_refused && error.code == "SESSION_STILL_RUNNING") {
+                return Err(crate::terminal::PtyError::Other(format!(
+                    "REMOTE_CLOSE_FAILED: {} (host {}, session {})",
+                    error.code, descriptor.host_id, descriptor.target.session_id
+                )));
+            }
+        }
         self.terminal_service.paired().remove_descriptor(session_id);
         self.forget_paired_ssh_pane(session_id).await;
         Ok(())

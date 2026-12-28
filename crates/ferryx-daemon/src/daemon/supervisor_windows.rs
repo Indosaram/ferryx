@@ -355,6 +355,17 @@ pub trait TaskScheduler {
     fn account(&mut self) -> Result<String>;
 }
 
+/// Whether any task of `names` is registered with a logon trigger and is not disabled. A task
+/// whose state cannot be read counts as one that will not start.
+pub fn login_autostart_of(scheduler: &mut dyn TaskScheduler, names: &[String]) -> bool {
+    names.iter().any(|name| {
+        matches!(scheduler.query_xml(name), Ok(Some(xml)) if has_logon_trigger(&xml))
+            && scheduler
+                .task_state(name)
+                .is_ok_and(|state| state != "Disabled")
+    })
+}
+
 /// Registers one task definition from `content` (`/Create /XML /F`), never `/Run`.
 pub fn import_definition(
     scheduler: &mut dyn TaskScheduler,
@@ -1171,21 +1182,13 @@ pub mod platform {
         })
     }
 
-    /// Whether a registered generation task has a logon trigger.
+    /// Whether the legacy logon task or a generation task will start a daemon at logon.
     pub fn login_autostart(env: Env<'_>) -> bool {
-        let Ok(keys) = recorded_generation_keys(env) else {
-            return false;
-        };
-        keys.iter().any(|key| {
-            let name = generation_task_name(env, key);
-            task_xml_path(env, &name)
-                .ok()
-                .and_then(|path| read_task_xml(&path))
-                .is_some_and(|xml| has_logon_trigger(&xml))
-                && SystemScheduler
-                    .run(&["/Query", "/TN", &name])
-                    .unwrap_or(false)
-        })
+        let mut names = vec![task_name(env)];
+        if let Ok(keys) = recorded_generation_keys(env) {
+            names.extend(keys.iter().map(|key| generation_task_name(env, key)));
+        }
+        login_autostart_of(&mut SystemScheduler, &names)
     }
 
     /// Deletes every recorded generation task, only while no daemon owner exists: a task whose

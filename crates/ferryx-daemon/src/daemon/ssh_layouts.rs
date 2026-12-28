@@ -69,12 +69,14 @@ impl PendingPane {
     }
 }
 
-fn pending_id(host_id: &str, session_id: &str) -> String {
-    format!("{PENDING_PREFIX}{host_id}:{session_id}")
+/// Host ids are URLs, so the host's length, not a separator, ends it.
+pub(super) fn pending_id(host_id: &str, session_id: &str) -> String {
+    format!("{PENDING_PREFIX}{}:{host_id}{session_id}", host_id.len())
 }
 
 fn pending_parts(id: &str) -> Option<(&str, &str)> {
-    id.strip_prefix(PENDING_PREFIX)?.split_once(':')
+    let (length, rest) = id.strip_prefix(PENDING_PREFIX)?.split_once(':')?;
+    rest.split_at_checked(length.parse().ok()?)
 }
 
 /// What this daemon remembers about the targets it forwards documents to.
@@ -184,28 +186,77 @@ fn rename_backend_ids(tabs: &mut [m::SharedTab], names: &HashMap<String, String>
 }
 
 impl DaemonSessionService {
-    async fn ssh_target(&self, workspace_id: &str) -> Option<Target> {
+    /// The daemon that owns the documents of `workspace_id`. Only a workspace that no paired host
+    /// serves is kept here: a lookup that fails must not open a second writable copy.
+    async fn ssh_target(&self, workspace_id: &str) -> Forwarded<Target> {
         if !crate::ssh::projects::is_remote(workspace_id) {
-            return None;
+            return Forwarded::Local;
         }
-        let service = self.paired_hosts.lock().clone()?;
+        let Some(service) = self.paired_hosts.lock().clone() else {
+            return Forwarded::Local;
+        };
+        let hosts = match service.list().await {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                tracing::debug!(code = %error.code, "Could not list the paired hosts");
+                return Forwarded::Unreachable;
+            }
+        };
+        if hosts.iter().all(|host| host.ssh_host_id.is_none()) {
+            return Forwarded::Local;
+        }
         let (store, workspace) = (self.ssh_store_path.clone(), workspace_id.to_owned());
-        let (project, _) = ferryx_foundation::blocking::run_blocking(move || {
+        let project = match ferryx_foundation::blocking::run_blocking(move || {
             crate::ssh::projects::resolve(&store, &workspace)
         })
         .await
-        .ok()?;
-        let view = service
-            .list()
-            .await
-            .ok()?
+        {
+            Ok((project, _)) => project,
+            Err(error) => {
+                tracing::debug!(error = %error.message, "Could not look up an SSH project");
+                return Forwarded::Unreachable;
+            }
+        };
+        match hosts
             .into_iter()
-            .find(|host| host.ssh_host_id.as_deref() == Some(project.host_id.as_str()))?;
-        Some(Target {
-            service,
-            view,
-            repo_root: project.repo_root,
-        })
+            .find(|host| host.ssh_host_id.as_deref() == Some(project.host_id.as_str()))
+        {
+            Some(view) => Forwarded::Answer(Target {
+                service,
+                view,
+                repo_root: project.repo_root,
+            }),
+            None => Forwarded::Local,
+        }
+    }
+
+    /// Whether the target dropped `remote`, which it answers with an empty document. The cached
+    /// id is then forgotten, so the next request registers the project again.
+    async fn target_dropped_project(
+        &self,
+        target: &Target,
+        workspace_id: &str,
+        remote: &str,
+        layout: &m::SharedLayout,
+    ) -> bool {
+        if layout.revision != 0 {
+            return false;
+        }
+        let Ok(OperationResult::Projects(listed)) = target.execute(Operation::Projects).await else {
+            return false;
+        };
+        if listed.completeness != m::Completeness::Complete
+            || listed.projects.iter().any(|row| row.workspace_id == remote)
+            || listed.unavailable_workspace_ids.iter().any(|id| id == remote)
+        {
+            return false;
+        }
+        self.ssh_documents.lock().workspaces.remove(&(
+            target.view.host_id.clone(),
+            target.view.generation.0,
+            workspace_id.to_owned(),
+        ));
+        true
     }
 
     /// The target's own id for the project of `workspace_id`.
@@ -218,10 +269,12 @@ impl DaemonSessionService {
         if let Some(id) = self.ssh_documents.lock().workspaces.get(&key) {
             return Forwarded::Answer(id.clone());
         }
+        // A fresh request: a replayed one would answer the id of a registration since removed.
+        let request = format!("{workspace_id}:{}", uuid::Uuid::new_v4());
         let registered = crate::ssh::daemon_route::register_project(
             &target.service,
             &target.view,
-            workspace_id,
+            &request,
             target.repo_root.clone(),
         )
         .await;
@@ -279,12 +332,8 @@ impl DaemonSessionService {
                     .map(|descriptor| descriptor.target.session_id)
                     .unwrap_or_default();
                 names.insert(id, name);
-            } else if self.session_router.is_local_session(&current)
-                || self
-                    .session_router
-                    .find_legacy_peer_for_session(&current)
-                    .is_some()
-            {
+            } else {
+                // Anything else names nothing the target runs.
                 names.insert(id, String::new());
             }
         }
@@ -419,7 +468,7 @@ impl DaemonSessionService {
             return Some(Err("SESSION_NOT_FOUND".into()));
         };
         Some(match self.ssh_target(&workspace).await {
-            Some(target) if target.view.host_id == host => Ok((
+            Forwarded::Answer(target) if target.view.host_id == host => Ok((
                 target.view.host_id,
                 target.view.generation,
                 session.to_owned(),
@@ -539,10 +588,11 @@ impl DaemonSessionService {
             .pending
             .get(id)
             .map(|pane| pane.workspace_id.clone());
-        let Some(target) = (match workspace {
+        let target = match workspace {
             Some(workspace) => self.ssh_target(&workspace).await,
-            None => None,
-        }) else {
+            None => Forwarded::Local,
+        };
+        let Forwarded::Answer(target) = target else {
             return Some(Err("HOST_UNAVAILABLE".into()));
         };
         if target.view.host_id != host {
@@ -693,8 +743,10 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> Forwarded<m::SharedLayout> {
-        let Some(target) = self.ssh_target(workspace_id).await else {
-            return Forwarded::Local;
+        let target = match self.ssh_target(workspace_id).await {
+            Forwarded::Answer(target) => target,
+            Forwarded::Local => return Forwarded::Local,
+            Forwarded::Unreachable => return Forwarded::Unreachable,
         };
         let remote = match self.target_workspace(&target, workspace_id).await {
             Forwarded::Answer(remote) => remote,
@@ -712,6 +764,12 @@ impl DaemonSessionService {
             Ok(OperationResult::Layout(mut layout)) => {
                 // A target without worktree buckets echoes no key.
                 layout.worktree_key = worktree_key.map(str::to_owned);
+                if self
+                    .target_dropped_project(&target, workspace_id, &remote, &layout)
+                    .await
+                {
+                    return Forwarded::Unreachable;
+                }
                 Forwarded::Answer(
                     self.adopt_layout(&target, workspace_id, &remote, layout)
                         .await,
@@ -795,7 +853,7 @@ impl DaemonSessionService {
                 }
                 continue;
             }
-            let Some(target) = self.ssh_target(workspace_id).await else {
+            let Forwarded::Answer(target) = self.ssh_target(workspace_id).await else {
                 return self
                     .wait_layout_for(workspace_id, worktree_key, after_revision, deadline - now)
                     .await;
@@ -830,6 +888,12 @@ impl DaemonSessionService {
                 None => continue,
                 Some(Ok(OperationResult::Layout(mut layout))) => {
                     layout.worktree_key = worktree_key.map(str::to_owned);
+                    if self
+                        .target_dropped_project(&target, workspace_id, &remote, &layout)
+                        .await
+                    {
+                        return current;
+                    }
                     return self
                         .adopt_layout(&target, workspace_id, &remote, layout)
                         .await;
@@ -873,10 +937,14 @@ impl DaemonSessionService {
         base_revision: u64,
         tabs: Vec<m::SharedTab>,
     ) -> Result<m::SharedLayout, LayoutPutError> {
-        let Some(target) = self.ssh_target(workspace_id).await else {
-            return self
-                .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
-                .await;
+        let target = match self.ssh_target(workspace_id).await {
+            Forwarded::Answer(target) => target,
+            Forwarded::Local => {
+                return self
+                    .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+                    .await
+            }
+            Forwarded::Unreachable => return Err(LayoutPutError::Unavailable),
         };
         let remote = match self.target_workspace(&target, workspace_id).await {
             Forwarded::Answer(remote) => remote,
@@ -957,8 +1025,10 @@ impl DaemonSessionService {
         workspace_id: &str,
         after_revision: Option<u64>,
     ) -> Forwarded<m::WorkspaceView> {
-        let Some(target) = self.ssh_target(workspace_id).await else {
-            return Forwarded::Local;
+        let target = match self.ssh_target(workspace_id).await {
+            Forwarded::Answer(target) => target,
+            Forwarded::Local => return Forwarded::Local,
+            Forwarded::Unreachable => return Forwarded::Unreachable,
         };
         let remote = match self.target_workspace(&target, workspace_id).await {
             Forwarded::Answer(remote) => remote,
@@ -1041,8 +1111,10 @@ impl DaemonSessionService {
                 self.workspace_views
                     .put(workspace_id, base_revision, order, read)
             };
-            let Some(target) = self.ssh_target(workspace_id).await else {
-                return local(worktree_order, read).await;
+            let target = match self.ssh_target(workspace_id).await {
+                Forwarded::Answer(target) => target,
+                Forwarded::Local => return local(worktree_order, read).await,
+                Forwarded::Unreachable => return Err(ViewPutError::Unavailable),
             };
             if !m::validate_workspace_view_put(worktree_order.as_deref(), &read) {
                 return Err(ViewPutError::Invalid);
