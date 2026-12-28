@@ -742,7 +742,9 @@ describe("App SSH project lifecycle", () => {
     expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
     // Switch through a remote selection; the local project opens its own first terminal.
     await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
-    const localTab = screen.getByTestId("active-tab").textContent;
+    // That terminal is opened by effects that may still be running when the selection returns.
+    const localTab = (await screen.findByTestId("active-tab")).textContent;
+    await waitFor(() => expect(native.spawnTerminalDetailed).toHaveBeenCalled());
     await act(async () => {
       registration.reject({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
       await registration.promise.catch(() => undefined);
