@@ -1071,3 +1071,99 @@ async fn time_a_daemon_was_down_does_not_reset_the_attempts() {
         )
     );
 }
+
+/// A pane child that led its own session, started an agent in the background and is gone, as
+/// after a daemon died before it observed that agent. Returns the child's recorded identity and,
+/// with `program`, the pipe the surviving program reads until it is dropped.
+#[cfg(unix)]
+fn lost_leader(
+    bin: &Path,
+    program: Option<&str>,
+) -> (PaneProcess, Option<std::process::ChildStdin>) {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    let script = program.map(|name| {
+        let path = bin.join(name);
+        std::fs::write(&path, "trap '' HUP\necho ready\nread _\n").unwrap();
+        path
+    });
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "read _; if [ -n \"$1\" ]; then exec 3<&0; /bin/sh \"$1\" <&3 & fi",
+            "sh",
+        ])
+        .arg(script.as_deref().unwrap_or_else(|| Path::new("")))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    // SAFETY: setsid is async-signal-safe and runs in the child before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut leader = command.spawn().unwrap();
+    let recorded = PaneProcess {
+        pid: leader.id(),
+        start_time: ferryx_foundation::util::process_start_time(leader.id()),
+    };
+    let mut input = leader.stdin.take().unwrap();
+    std::io::Write::write_all(&mut input, b"go\n").unwrap();
+    if program.is_some() {
+        let mut ready = String::new();
+        BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+    }
+    leader.wait().unwrap();
+    (recorded, program.map(|_| input))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_an_agent_left_in_the_panes_session_counts_as_a_survivor() {
+    // (program left behind, whether the recorded child pid now names another process, survives)
+    for (program, reused, survives) in [
+        (Some("claude"), false, true),
+        (None, false, false),
+        (Some("server"), false, false),
+        (Some("claude"), true, false),
+    ] {
+        let host = Host::new();
+        let daemon = host.start();
+        let bin = tempfile::tempdir().unwrap();
+        let (mut leader, _running) = lost_leader(bin.path(), program);
+        if reused {
+            // This test process holds the pid, with another start than the recorded one.
+            leader = PaneProcess {
+                pid: std::process::id(),
+                start_time: Some(1),
+            };
+        }
+        let mut lost = host.pane("lost");
+        lost.kind = PaneKind::Agent;
+        lost.agent_type = Some("claude".into());
+        lost.provider_session = Some(conversation("11111111-1111-4111-8111-111111111111"));
+        lost.processes = vec![leader];
+        daemon.seed(vec![lost]).await;
+
+        let queued = daemon.plan().await;
+
+        assert_eq!(queued.is_empty(), survives, "{program:?} {reused}");
+        if survives {
+            assert_eq!(
+                continuity(&daemon.record("lost")),
+                (
+                    PaneState::NotRunning,
+                    PaneContinuityState::Interrupted,
+                    Some(REASON_PROCESS_SURVIVED)
+                )
+            );
+        }
+    }
+}

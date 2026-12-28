@@ -202,6 +202,47 @@ fn parked_as_missing(record: &PaneRecord) -> bool {
         )
 }
 
+/// Records an agent that outlived its pane's child before the daemon first observed it. It must
+/// be in the session that child led, be of the pane's agent family and be no older than the
+/// child. A child pid that now names another process proves nothing.
+#[cfg(unix)]
+fn adopt_unobserved_agent(record: &mut PaneRecord) {
+    if record.kind != PaneKind::Agent || record.processes.iter().any(process_alive) {
+        return;
+    }
+    let (Some(leader), Some(agent)) = (record.processes.first(), record.agent_type.as_deref())
+    else {
+        return;
+    };
+    let Some(leader_started) = leader.start_time else {
+        return;
+    };
+    if ferryx_foundation::util::process_start_time(leader.pid)
+        .is_some_and(|started| started != leader_started)
+    {
+        return;
+    }
+    let member = match crate::terminal::foreground::agent_in_session(leader.pid, agent) {
+        Ok(member) => member,
+        Err(error) => {
+            tracing::warn!(%error, "Listing processes for a lost pane failed");
+            return;
+        }
+    };
+    let survivor = member.and_then(|pid| {
+        let started = ferryx_foundation::util::process_start_time(pid)?;
+        (started >= leader_started).then_some(PaneProcess {
+            pid,
+            start_time: Some(started),
+        })
+    });
+    record.processes.extend(survivor);
+}
+
+/// Windows has no sessions to search, and the pseudoconsole closes with the daemon.
+#[cfg(not(unix))]
+fn adopt_unobserved_agent(_record: &mut PaneRecord) {}
+
 /// Applies the loss rules to one record that no live session stands behind.
 fn classify(
     record: &mut PaneRecord,
@@ -235,6 +276,7 @@ fn classify(
         }
         PaneState::NotRunning => return Verdict::Keep,
     }
+    adopt_unobserved_agent(record);
     let alive = record.processes.iter().any(process_alive);
     // A handover only continues the restores its predecessor had not started.
     if evidence.handover && (record.state != PaneState::Restoring || alive) {

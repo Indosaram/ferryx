@@ -529,7 +529,7 @@ impl SpawnClaims {
         })
     }
 
-    #[cfg(all(feature = "test-support", unix))]
+    #[cfg(feature = "test-support")]
     pub fn in_flight(&self) -> usize {
         self.inflight.lock().len()
     }
@@ -7848,7 +7848,7 @@ impl DaemonSessionService {
         self.spawn_idempotency_cache.lock().len()
     }
 
-    #[cfg(all(feature = "test-support", unix))]
+    #[cfg(feature = "test-support")]
     pub fn provider_claim_len_for_test(&self) -> usize {
         self.provider_session_claims.lock().len()
     }

@@ -871,6 +871,22 @@ impl ListingIndex {
     }
 }
 
+/// A process of `agent`'s family in the session `leader` started. Every pane child leads a
+/// session of its own, which its foreground and background jobs stay in after it is gone.
+#[cfg(unix)]
+pub fn agent_in_session(leader: u32, agent: &str) -> std::io::Result<Option<u32>> {
+    let snapshot = capture_process_snapshot()?;
+    Ok(snapshot.processes.iter().find_map(|process| {
+        let pid = process.pid.filter(|pid| *pid != leader)?;
+        // SAFETY: getsid takes a plain pid and only reads kernel state.
+        let session = unsafe { libc::getsid(pid as libc::pid_t) };
+        (session == leader as libc::pid_t
+            && agent_identity(process.command())
+                .is_some_and(|found| same_agent_family(found, agent)))
+        .then_some(pid)
+    }))
+}
+
 /// Capture the process listing one tick's observations share.
 ///
 /// A failed capture is unknown ownership for every session in that tick: report no
