@@ -4,8 +4,14 @@ use crate::session::{
     save_session_to_path, session_path_for_window, PersistedWorkspaceSession,
     PRIMARY_SESSION_WINDOW_LABEL,
 };
+use ferryx_foundation::window_layout::{
+    is_secondary_window_label, multi_window_enabled, read_windows_file, windows_file_beside,
+};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager, Runtime, Window};
 
 /// The UI session file: `FERRYX_SESSION_DIR`, else the `FERRYX_DATA_DIR` isolation root (one
@@ -164,6 +170,141 @@ fn clone_session_file(source: &Path, target: &Path) -> Result<(), IpcError> {
     save_session_to_path(target, &session)
 }
 
+/// The secondary windows that have a session file beside `primary` and are not in `kept`.
+fn closed_window_labels(primary: &Path, kept: &HashSet<String>) -> Result<Vec<String>, IpcError> {
+    let failed = |error: std::io::Error| {
+        IpcError::new(
+            IpcErrorCode::IoError,
+            format!("Failed to list the window sessions: {error}"),
+        )
+    };
+    let directory = primary
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(error)),
+    };
+    let mut labels = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(failed)?.file_name();
+        let label = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("session-")?.strip_suffix(".json"));
+        if let Some(label) = label {
+            if is_secondary_window_label(label) && !kept.contains(label) {
+                labels.push(label.to_string());
+            }
+        }
+    }
+    labels.sort();
+    Ok(labels)
+}
+
+/// Secondary windows the person closed while this app ran.
+fn user_closed() -> &'static Mutex<HashSet<String>> {
+    static CLOSED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    CLOSED.get_or_init(Default::default)
+}
+
+/// Which window takes over each closed window's file (file label, then window label).
+fn claims() -> &'static Mutex<HashMap<String, String>> {
+    static CLAIMS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CLAIMS.get_or_init(Default::default)
+}
+
+pub(crate) fn note_window_closed_by_user(label: &str) {
+    user_closed().lock().insert(label.to_string());
+}
+
+/// Reserves `label`'s file for `claimant`, so that no other window takes it while that one is open.
+pub(crate) fn assign_window_session(label: &str, claimant: &str) {
+    claims()
+        .lock()
+        .insert(label.to_string(), claimant.to_string());
+}
+
+pub(crate) fn release_window_session(label: &str) {
+    claims().lock().remove(label);
+}
+
+/// Claims for `caller` every waiting file that no other open window holds.
+fn claim_waiting(
+    claims: &mut HashMap<String, String>,
+    waiting: Vec<String>,
+    caller: &str,
+    open: &HashSet<String>,
+) -> Vec<String> {
+    waiting
+        .into_iter()
+        .filter(|label| {
+            let free = claims
+                .get(label)
+                .is_none_or(|owner| owner == caller || !open.contains(owner));
+            if free {
+                claims.insert(label.clone(), caller.to_string());
+            }
+            free
+        })
+        .collect()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedWindowSession {
+    label: String,
+    /// Closed by the person while this app ran, not found left over from an earlier run.
+    closed_now: bool,
+}
+
+/// Claims for the calling window the session files of closed secondary windows: those that are not
+/// open and are not on the list that multi-window restore reopens.
+#[tauri::command]
+pub async fn cmd_session_claim_closed_windows<R: Runtime>(
+    app: AppHandle<R>,
+    window: Window<R>,
+) -> Result<Vec<ClosedWindowSession>, IpcError> {
+    if should_skip_session_write(
+        app.try_state::<crate::DemoModeState>()
+            .map(|state| state.is_demo())
+            .unwrap_or(false),
+    ) {
+        return Ok(Vec::new());
+    }
+    let primary = get_session_file_path(&app)?;
+    let closed = user_closed().lock().clone();
+    // A window being closed is still listed for a moment.
+    let open: HashSet<String> = crate::ipc::window::app_window_labels(&app)
+        .into_iter()
+        .filter(|label| !closed.contains(label))
+        .collect();
+    let caller = window.label().to_string();
+    run_blocking(move || {
+        let mut kept = open.clone();
+        if multi_window_enabled() {
+            // The saved list is written late, so it may still name a window just closed.
+            let saved = read_windows_file(&windows_file_beside(&primary));
+            kept.extend(
+                saved
+                    .into_iter()
+                    .map(|window| window.label)
+                    .filter(|label| !closed.contains(label)),
+            );
+        }
+        let waiting = closed_window_labels(&primary, &kept)?;
+        Ok(claim_waiting(&mut claims().lock(), waiting, &caller, &open)
+            .into_iter()
+            .map(|label| ClosedWindowSession {
+                closed_now: closed.contains(&label),
+                label,
+            })
+            .collect())
+    })
+    .await
+}
+
 /// Reads a closed secondary window's session file, so that another window can take over its panes.
 #[tauri::command]
 pub async fn cmd_session_load_closed_window<R: Runtime>(
@@ -209,10 +350,42 @@ pub async fn cmd_session_discard_window<R: Runtime>(
 mod tests {
     use super::*;
     use crate::session::{PersistedLayout, PersistedTab, PersistedWorkspace};
-    use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn only_window_files_that_are_not_kept_are_listed_as_closed() {
+        let dir = tempdir().expect("temp dir");
+        for name in [
+            "session_state.json",
+            "session-ws-gone.json",
+            "session-ws-open.json",
+            "session-ws-gone.json.lock",
+            "session-ws-gone.json.corrupted",
+            "windows.json",
+        ] {
+            std::fs::write(dir.path().join(name), "{}").expect("write");
+        }
+        let kept = HashSet::from(["ws-open".to_string()]);
+        assert_eq!(
+            closed_window_labels(&dir.path().join("session_state.json"), &kept).expect("list"),
+            vec!["ws-gone"]
+        );
+    }
+
+    #[test]
+    fn a_closed_windows_file_goes_to_one_open_window() {
+        let mut claims = HashMap::new();
+        let open = HashSet::from(["main".to_string(), "ws-b".to_string()]);
+        let waiting = || vec!["ws-gone".to_string()];
+        assert_eq!(claim_waiting(&mut claims, waiting(), "ws-b", &open), waiting());
+        assert!(claim_waiting(&mut claims, waiting(), "main", &open).is_empty());
+        assert_eq!(claim_waiting(&mut claims, waiting(), "ws-b", &open), waiting());
+        // The claimant closed before it was done.
+        let open = HashSet::from(["main".to_string()]);
+        assert_eq!(claim_waiting(&mut claims, waiting(), "main", &open), waiting());
+    }
 
     /// An app data dir that must not be consulted.
     fn no_app_dir() -> Result<PathBuf, ()> {

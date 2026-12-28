@@ -244,6 +244,7 @@ vi.mock("./lib/tauri", () => ({
   listExternalWorktrees: vi.fn(async () => []),
   discardWindowSession: vi.fn(async () => undefined),
   loadClosedWindowSession: vi.fn(async () => null),
+  claimClosedWindowSessions: vi.fn(async () => []),
   onWindowSessionsOrphaned: vi.fn(async () => () => undefined),
   reportDesktopWindowFocus: vi.fn(async () => undefined),
   onSessionCorrupted: vi.fn(async () => () => undefined),
@@ -4324,45 +4325,85 @@ describe("App project workspace flow", () => {
     await waitFor(() => expect(native.openNewWindow).toHaveBeenCalledWith("main"));
   });
 
-  it("moves the open panes of a closed secondary window here before its file goes", async () => {
+  const closedWindowFile = (workspaces: Record<string, string>) => ({
+    version: 3, timestamp: 1, activeWorkspaceId: "default",
+    workspaces: Object.fromEntries(Object.entries(workspaces).map(([workspaceId, backendSessionId]) => [workspaceId, {
+      workspaceId, repoRoot: "/repo/main", activeWorktreePath: "/repo/main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "", isMain: true, isLocked: false }],
+      layout: { splitMode: "none", primaryTabId: "tab-w", secondaryTabId: null, activeTabId: "tab-w",
+        tabs: [{ id: "tab-w", kind: "terminal", label: "waiting", sessionId: "pane-w" }] },
+      terminalSessions: { "pane-w": { localSessionId: "pane-w", backendSessionId, worktreePath: "/repo/main", cwd: "/repo/main", createdAt: 1 } },
+    }])),
+  });
+  const movedPane = (backendSessionId: string) => expect.objectContaining({
+    type: "ADD_TAB_WITH_SESSION", targetWorktreePath: "/repo/main", activate: false,
+    session: expect.objectContaining({ backendSessionId }),
+  });
+  const closedWindowMocks = async () => {
     const tauri = await import("./lib/tauri");
-    const orphaned = tauri.onWindowSessionsOrphaned as unknown as ReturnType<typeof vi.fn>;
+    const mocks = {
+      claim: tauri.claimClosedWindowSessions as unknown as ReturnType<typeof vi.fn>,
+      load: tauri.loadClosedWindowSession as unknown as ReturnType<typeof vi.fn>,
+      discard: tauri.discardWindowSession as unknown as ReturnType<typeof vi.fn>,
+      orphaned: tauri.onWindowSessionsOrphaned as unknown as ReturnType<typeof vi.fn>,
+    };
+    mocks.claim.mockClear();
+    mocks.load.mockClear();
+    mocks.discard.mockClear();
+    // The takeover is gated on the native runtime, which beforeEach stubs off.
+    native.isTauriRuntime.mockReturnValue(true);
+    native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "/repo/main" });
+    workspace.dispatchWorkspaceAction.mockClear();
+    return mocks;
+  };
+
+  it("moves the panes of a window closed now here, and discards its file only after they are saved", async () => {
+    const { claim, load, discard, orphaned } = await closedWindowMocks();
     let emitOrphaned!: (payload: { fromLabel: string; sessionIds: string[] }) => void;
-    orphaned.mockImplementation(async (handler: (payload: { fromLabel: string; sessionIds: string[] }) => void) => {
+    orphaned.mockImplementationOnce(async (handler: typeof emitOrphaned) => {
       emitOrphaned = handler;
       return () => {};
     });
-    const discard = tauri.discardWindowSession as unknown as ReturnType<typeof vi.fn>;
-    discard.mockClear();
-    // The orphan subscription is gated on the native runtime, which beforeEach stubs off.
-    native.isTauriRuntime.mockReturnValue(true);
-    native.registerProject.mockResolvedValue({ workspaceId: "default", repoRoot: "/repo/main" });
     render(<App />);
-    await waitFor(() => expect(orphaned).toHaveBeenCalled());
+    await waitFor(() => expect(claim).toHaveBeenCalled());
 
-    const loadClosed = tauri.loadClosedWindowSession as unknown as ReturnType<typeof vi.fn>;
-    loadClosed.mockResolvedValueOnce({
-      version: 3, timestamp: 1, activeWorkspaceId: "default",
-      workspaces: { default: {
-        workspaceId: "default", repoRoot: "/repo/main", activeWorktreePath: "/repo/main",
-        worktrees: [{ path: "/repo/main", branch: "main", head: "", isMain: true, isLocked: false }],
-        layout: { splitMode: "none", primaryTabId: "tab-w", secondaryTabId: null, activeTabId: "tab-w",
-          tabs: [{ id: "tab-w", kind: "terminal", label: "waiting", sessionId: "pane-w" }] },
-        terminalSessions: { "pane-w": { localSessionId: "pane-w", backendSessionId: "still-restoring", worktreePath: "/repo/main", cwd: "/repo/main", createdAt: 1 } },
-      } },
-    });
-    workspace.dispatchWorkspaceAction.mockClear();
+    claim.mockResolvedValueOnce([{ label: "ws-gone", closedNow: true }]);
+    load.mockResolvedValueOnce(closedWindowFile({ default: "still-restoring" }));
+    native.saveSession.mockClear();
+    act(() => emitOrphaned({ fromLabel: "ws-gone", sessionIds: [] }));
 
-    // Windows are handled in order, so the last one proves that the ones before it were decided.
-    act(() => emitOrphaned({ fromLabel: "main", sessionIds: [] }));
-    act(() => emitOrphaned({ fromLabel: "ws-waiting", sessionIds: [] }));
-    act(() => emitOrphaned({ fromLabel: "ws-empty", sessionIds: [] }));
-    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-empty"));
-    expect(discard.mock.calls).toEqual([["ws-waiting"], ["ws-empty"]]);
-    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(expect.objectContaining({
-      type: "ADD_TAB_WITH_SESSION", targetWorktreePath: "/repo/main", activate: false,
-      session: expect.objectContaining({ backendSessionId: "still-restoring" }),
-    }));
+    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-gone"));
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(movedPane("still-restoring"));
+    expect(native.saveSession.mock.invocationCallOrder[0]).toBeLessThan(discard.mock.invocationCallOrder[0]!);
+  });
+
+  it("keeps a file found at start until its panes are saved, and adds nothing of a removed project", async () => {
+    const { claim, load, discard } = await closedWindowMocks();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      native.listTerminalSessions.mockResolvedValue([{ sessionId: "kept", worktreePath: "/repo/main", running: true }]);
+      const file = closedWindowFile({ default: "kept", removed: "kept-elsewhere" });
+      claim.mockResolvedValueOnce([{ label: "ws-left", closedNow: false }]).mockResolvedValueOnce([{ label: "ws-left", closedNow: false }]);
+      load.mockResolvedValueOnce(file).mockResolvedValueOnce(file);
+      native.saveSession.mockRejectedValue(new Error("disk full"));
+      render(<App />);
+      await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-left", expect.anything()));
+      expect(discard).not.toHaveBeenCalled();
+
+      native.saveSession.mockReset();
+      native.saveSession.mockResolvedValue(undefined);
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-left"));
+      expect(native.saveSession.mock.invocationCallOrder[0]).toBeLessThan(discard.mock.invocationCallOrder[0]!);
+      expect(native.saveSession.mock.calls.some(([saved]) => "removed" in saved.workspaces)).toBe(false);
+      expect(localStorage.getItem(PROJECTS_STORAGE_KEY) ?? "").not.toContain("removed");
+    } finally {
+      native.saveSession.mockReset();
+      native.saveSession.mockResolvedValue(undefined);
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it("does not starve debounced session persistence when transient title/activity ticks arrive faster than debounce interval", async () => {
