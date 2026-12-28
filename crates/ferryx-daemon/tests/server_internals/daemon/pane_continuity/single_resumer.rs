@@ -191,6 +191,7 @@ fn a_layout_leaf_without_a_record_is_listed_as_interrupted() {
                 label: "tab".into(),
                 pinned: false,
                 pane_tree: Some(SharedPane::leaf("leaf", "orphan")),
+                content: None,
             };
             daemon.service.put_layout("ws", 0, vec![tab]).await.unwrap();
             daemon.plan().await;
