@@ -148,10 +148,18 @@ fn sync_minimized_webview_visibility<R: Runtime>(window: &Window<R>) {
     }
 }
 
+/// Whether another app window stays open to take over the panes of `label`.
+fn has_other_app_window<R: Runtime>(app: &AppHandle<R>, label: &str) -> bool {
+    app_window_labels(app).iter().any(|open| open != label)
+}
+
 /// Window event hook: a user-closed secondary window is dropped from the saved list. App quit
-/// does not request a close per window, so windows open at quit stay listed and come back.
+/// does not request a close per window, so windows open at quit stay listed and come back. Closing
+/// the last window quits the app with nobody to take its panes over, so that window stays listed.
 pub fn note_window_close_requested<R: Runtime>(window: &Window<R>) {
-    if is_secondary_window_label(window.label()) {
+    if is_secondary_window_label(window.label())
+        && has_other_app_window(window.app_handle(), window.label())
+    {
         closed_labels().lock().insert(window.label().to_string());
         schedule_windows_save(window.app_handle());
     }
@@ -592,5 +600,20 @@ mod tests {
             app_window_labels(app.handle()),
             vec!["main", "ws-a", "ws-b"]
         );
+    }
+
+    #[test]
+    fn only_another_app_window_can_take_over_a_closed_ones_panes() {
+        let app = tauri::test::mock_app();
+        let build = |label: &str| {
+            tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::default())
+                .build()
+                .expect("mock window")
+        };
+        build("ws-last");
+        build("preview-child");
+        assert!(!has_other_app_window(app.handle(), "ws-last"));
+        build("main");
+        assert!(has_other_app_window(app.handle(), "ws-last"));
     }
 }

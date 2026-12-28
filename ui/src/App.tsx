@@ -241,6 +241,7 @@ import {
   getTerminalRemoteStatus,
   listTerminalSessions,
   discardWindowSession,
+  loadClosedWindowSession,
   listAppWindows,
   moveSessionsToWindow,
   onWindowSessionsOrphaned,
@@ -334,6 +335,7 @@ import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./s
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
+import { moveClosedWindowPanes } from "./state/closedWindow";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { getWorkspaceRestoreStatus, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
@@ -5666,57 +5668,8 @@ function WorkspaceApp({
     };
   }, [handleNewWindow]);
 
-  // A closed secondary window hands its live backend sessions to this window (the shell lane
-  // emits `window_sessions_orphaned` to the primary/focused window). They are re-attached as
-  // background tabs by backendSessionId; nothing is spawned or killed. The closed window's
-  // session file is discarded only after every session found a tab here or is recorded as ended.
   const adoptBackendSessionRef = useRef(adoptBackendSession);
   adoptBackendSessionRef.current = adoptBackendSession;
-  useEffect(() => {
-    if (!isNativeRuntime) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    let chain: Promise<void> = Promise.resolve();
-    const adopt = async (fromLabel: string, sessionIds: string[]) => {
-      const live = await listTerminalSessions();
-      if (disposed) return;
-      const plan = planOrphanAdoption(sessionIds, stateRef.current, live);
-      switchDebug("window.orphans.plan", {
-        fromLabel,
-        adopt: plan.adopt.map((entry) => entry.backend.sessionId),
-        alreadyAttached: plan.alreadyAttached,
-        missing: plan.missing,
-      });
-      let adoptedAll = plan.unproven.length === 0;
-      for (const entry of plan.adopt) {
-        if (disposed) return;
-        try {
-          const tabId = await adoptBackendSessionRef.current(entry.worktree, entry.backend);
-          if (tabId === null) adoptedAll = false;
-        } catch (error) {
-          adoptedAll = false;
-          reportRuntimeErrorRef.current(error);
-        }
-      }
-      // The primary window's session file is the app's long-lived session: the backend refuses to
-      // discard it (a clone saves into its own file). Asking anyway would surface a spurious
-      // runtime error every time the primary window closes behind a surviving clone.
-      if (adoptedAll && !disposed && fromLabel !== PRIMARY_WINDOW_LABEL) {
-        await discardWindowSession(fromLabel);
-      }
-    };
-    void onWindowSessionsOrphaned(({ fromLabel, sessionIds }) => {
-      chain = chain
-        .then(() => adopt(fromLabel, sessionIds))
-        .catch((error: unknown) => reportRuntimeErrorRef.current(error));
-    }).then((stop) => {
-      if (disposed) stop(); else unlisten = stop;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [isNativeRuntime]);
 
   useEffect(() => {
     if (activeRemoteHost) {
@@ -5730,7 +5683,7 @@ function WorkspaceApp({
   // then re-attaches by backendSessionId as a tab; nothing is spawned or closed.
   // `origin: "supervisor"` marks a Supervisor panel row's request: nothing was moved between windows.
   const [pendingAdoptions, setPendingAdoptions] = useState<
-    Array<WindowSessionsAdoptPayload & { attempts: number; origin?: "supervisor" | "reopen" }>
+    Array<WindowSessionsAdoptPayload & { attempts: number; origin?: "supervisor" | "reopen" | "closed" }>
   >([]);
   const adoptionBusyRef = useRef(false);
   const [adoptionTick, bumpAdoptionTick] = useState(0);
@@ -5831,7 +5784,7 @@ function WorkspaceApp({
         if (tabId === null) retry.push(entry.backend.sessionId);
         else activateNext = false;
       }
-      if (plan.missing.length > 0) {
+      if (plan.missing.length > 0 && head.origin !== "closed") {
         toast.warning(
           head.origin === "supervisor"
             ? "That session is no longer running."
@@ -5857,6 +5810,72 @@ function WorkspaceApp({
         bumpAdoptionTick((tick) => tick + 1);
       });
   }, [pendingAdoptions, adoptionTick, activeProject.workspaceId, state.workspaceId, workspaceRestoreStatus, handleSelectProject]);
+
+  // A closed window hands its panes to this window (`window_sessions_orphaned`, sent to the focused
+  // or primary one). A secondary window's file names all of them, so every pane that is not recorded
+  // as ended moves over as it is and the file goes once this window saved them. The event's own ids
+  // cover what the file does not hold: the primary window's sessions (its file is the app's own and
+  // is read at the next start) and a pane opened just before the close.
+  const [closedWindows, setClosedWindows] = useState<Array<{ fromLabel: string; sessionIds: string[] }>>([]);
+  const movingClosedWindowRef = useRef(false);
+  useEffect(() => {
+    if (!isNativeRuntime) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onWindowSessionsOrphaned((payload) => {
+      if (!disposed) setClosedWindows((queue) => [...queue, payload]);
+    }).then((stop) => {
+      if (disposed) stop(); else unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isNativeRuntime]);
+  useEffect(() => {
+    const head = closedWindows[0];
+    if (!head || movingClosedWindowRef.current) return;
+    // Panes added before the open project's own tabs are restored would take their place.
+    if (projects.length > 0 && (workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading")) return;
+    movingClosedWindowRef.current = true;
+    let left = head.sessionIds;
+    void (async () => {
+      if (head.fromLabel !== PRIMARY_WINDOW_LABEL) {
+        const saved = await loadClosedWindowSession(head.fromLabel);
+        if (saved) {
+          const { changed, named } = await moveClosedWindowPanes(
+            saved,
+            async () => cachedLoadedSessionRef.current ?? await loadSession(),
+            dispatchToWorkspace,
+          );
+          left = left.filter((sessionId) => !named.has(sessionId));
+          for (const workspaceId of changed) {
+            let project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
+            if (!project) {
+              project = recoverProjectBootstrap(saved)?.projects.find((candidate) => candidate.workspaceId === workspaceId);
+              if (!project) continue;
+              // The save below reads the list before the next render.
+              projectsRef.current = [...projectsRef.current, project];
+              const account = accountProjectsRef.current;
+              const synced = account.active && account.add(project);
+              if (!synced || !project.target || project.target.kind === "local") addLocalProject(project);
+            }
+            await persistSessionStrict(workspaceId, project.repoRoot, getWorkspaceSnapshot(workspaceId)!);
+          }
+        }
+        await discardWindowSession(head.fromLabel);
+      }
+    })()
+      .catch((error: unknown) => reportRuntimeErrorRef.current(error))
+      .finally(() => {
+        // Also after a file that could not be read: what runs is still shown.
+        if (left.length > 0) {
+          setPendingAdoptions((queue) => [...queue, { backendSessionIds: left, activate: false, attemptGenerations: {}, attempts: 0, origin: "closed" }]);
+        }
+        movingClosedWindowRef.current = false;
+        setClosedWindows((queue) => queue.slice(1));
+      });
+  }, [addLocalProject, closedWindows, dispatchToWorkspace, persistSessionStrict, projects.length, workspaceRestoreStatus]);
 
   // "Move to Window": the backend flips ownership and tells the target to adopt; only after it
   // answers does this window drop the tab. The daemon session is never closed here.

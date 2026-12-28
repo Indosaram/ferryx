@@ -1,0 +1,105 @@
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const tauriMocks = vi.hoisted(() => ({
+  listTerminalSessions: vi.fn(),
+  describeTerminal: vi.fn(async () => null),
+  getHostBootTimeMs: vi.fn(async () => null),
+}));
+vi.mock("../lib/tauri", async (importOriginal) => ({ ...await importOriginal<typeof import("../lib/tauri")>(), ...tauriMocks }));
+vi.mock("../lib/terminalTransport/tauriTransport", () => ({ defaultTauriTransport: { listSessions: tauriMocks.listTerminalSessions } }));
+
+import type { PersistedWorkspaceSession } from "../lib/types";
+import { moveClosedWindowPanes } from "./closedWindow";
+import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
+import { shownPanes } from "./shownPanes";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { createOwnedWorkspaceAccess } from "./workspaceOwnerAccess";
+import { resetLocalRecoveryForTests, useWorkspaceStore, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
+import { readSavedWorkspace, resetWorkspaceRestore } from "./workspaceRestore";
+
+type Pane = { id: string; backend: string | null; path?: string; ended?: boolean };
+
+/** A saved session with one tab per pane; panes of /repo are visible, the others parked. */
+function saved(workspaces: Record<string, Pane[]>): PersistedWorkspaceSession {
+  const layoutOf = (panes: Pane[]) => ({
+    splitMode: "none", primaryTabId: null, secondaryTabId: null, activeTabId: panes[0] ? `tab-${panes[0].id}` : null,
+    tabs: panes.map((pane) => ({ id: `tab-${pane.id}`, kind: "terminal", label: pane.id, sessionId: pane.id })),
+  });
+  return {
+    version: 3, timestamp: 1, activeWorkspaceId: Object.keys(workspaces)[0],
+    workspaces: Object.fromEntries(Object.entries(workspaces).map(([workspaceId, panes]) => {
+      const parked = [...new Set(panes.flatMap((pane) => pane.path ?? []))];
+      return [workspaceId, {
+        workspaceId, repoRoot: "/repo", activeWorktreePath: "/repo",
+        worktrees: ["/repo", ...parked].map((path) => ({ path, branch: "main", head: "", isMain: path === "/repo", isLocked: false })),
+        layout: layoutOf(panes.filter((pane) => !pane.path)),
+        worktreeLayouts: Object.fromEntries(parked.map((path) => [path, layoutOf(panes.filter((pane) => pane.path === path))])),
+        terminalSessions: Object.fromEntries(panes.map((pane) => [pane.id, {
+          localSessionId: pane.id, backendSessionId: pane.backend, worktreePath: pane.path ?? "/repo", cwd: pane.path ?? "/repo", createdAt: 1,
+          ...(pane.ended ? { continuity: { state: "interrupted", owned: false, reason: "endedByOwner" } } : {}),
+        }])),
+      }];
+    })),
+  } as unknown as PersistedWorkspaceSession;
+}
+
+const shown = (state: WorkspaceState | null) =>
+  shownPanes(state!).map(({ tab, worktreePath }) => `${tab.label}@${worktreePath}`).sort();
+
+describe("moving the panes of a closed window", () => {
+  afterEach(() => { cleanup(); clearWorkspaceSnapshot(); clearHmrWorkspaceState(); resetWorkspaceRestore(); resetLocalRecoveryForTests(); });
+
+  async function openMain(panes: Pane[]) {
+    const state = await readSavedWorkspace("open", saved({ open: panes }));
+    const view = renderHook(() => useWorkspaceStore({ workspaceId: "open" }));
+    act(() => view.result.current.restoreWorkspace(state!));
+    const move = (closed: PersistedWorkspaceSession, own: PersistedWorkspaceSession | null = null) => {
+      const dispatch = (workspaceId: string, action: WorkspaceAction) => createOwnedWorkspaceAccess(workspaceId, {
+        isMounted: () => workspaceId === "open",
+        getState: () => view.result.current.state,
+        dispatch: view.result.current.dispatchWorkspaceAction,
+      }).dispatch(action);
+      return act(() => moveClosedWindowPanes(closed, async () => own, dispatch));
+    };
+    return { move, state: () => view.result.current.state };
+  }
+
+  it("keeps every pane that is not recorded as ended, once, in its own worktree", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([
+      { sessionId: "b-shared", worktreePath: "/repo", running: true },
+      { sessionId: "b-restoring", worktreePath: "/repo", running: false, continuity: { state: "restoring", owned: true } },
+    ]);
+    const main = await openMain([{ id: "shared", backend: "b-shared" }, { id: "clash", backend: "b-main" }]);
+    const activeTabId = main.state().layout.activeTabId;
+    const result = await main.move(saved({ open: [
+      { id: "shared", backend: "b-shared" },
+      { id: "restoring", backend: "b-restoring" },
+      { id: "clash", backend: "b-other" },
+      { id: "asleep", backend: null },
+      { id: "ended", backend: "b-ended", ended: true },
+      { id: "unlisted", backend: "b-unlisted", path: "/repo/feature" },
+    ] }));
+
+    expect(result.changed).toEqual(["open"]);
+    expect(shown(main.state())).toEqual(["asleep@/repo", "clash@/repo", "clash@/repo", "restoring@/repo", "shared@/repo", "unlisted@/repo/feature"]);
+    const backends = shownPanes(main.state()).map(({ session }) => session.backendSessionId);
+    expect(new Set(backends).size).toBe(6);
+    expect(backends).toEqual(expect.arrayContaining(["b-main", "b-other", "b-restoring", "b-unlisted"]));
+    expect(main.state().worktrees.map((row) => row.path)).toEqual(["/repo", "/repo/feature"]);
+    expect(main.state().layout.activeTabId).toBe(activeTabId);
+  });
+
+  it("adds them beside this window's own saved panes in a project it has not opened", async () => {
+    tauriMocks.listTerminalSessions.mockResolvedValue([]);
+    const main = await openMain([{ id: "main", backend: "b-main" }]);
+    const result = await main.move(
+      saved({ other: [{ id: "theirs", backend: "b-theirs" }], ended: [{ id: "over", backend: "b-over", ended: true }] }),
+      saved({ other: [{ id: "ours", backend: "b-ours" }] }),
+    );
+    expect(result.changed).toEqual(["other"]);
+    expect(shown(getWorkspaceSnapshot("other"))).toEqual(["ours@/repo", "theirs@/repo"]);
+    expect(getWorkspaceSnapshot("ended")).toBeNull();
+    expect(shown(main.state())).toEqual(["main@/repo"]);
+  });
+});

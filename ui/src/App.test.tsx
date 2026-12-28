@@ -243,6 +243,7 @@ vi.mock("./lib/tauri", () => ({
   isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
   discardWindowSession: vi.fn(async () => undefined),
+  loadClosedWindowSession: vi.fn(async () => null),
   onWindowSessionsOrphaned: vi.fn(async () => () => undefined),
   reportDesktopWindowFocus: vi.fn(async () => undefined),
   onSessionCorrupted: vi.fn(async () => () => undefined),
@@ -4323,7 +4324,7 @@ describe("App project workspace flow", () => {
     await waitFor(() => expect(native.openNewWindow).toHaveBeenCalledWith("main"));
   });
 
-  it("discards only a secondary window session after adopting its sessions", async () => {
+  it("moves the open panes of a closed secondary window here before its file goes", async () => {
     const tauri = await import("./lib/tauri");
     const orphaned = tauri.onWindowSessionsOrphaned as unknown as ReturnType<typeof vi.fn>;
     let emitOrphaned!: (payload: { fromLabel: string; sessionIds: string[] }) => void;
@@ -4339,15 +4340,29 @@ describe("App project workspace flow", () => {
     render(<App />);
     await waitFor(() => expect(orphaned).toHaveBeenCalled());
 
-    act(() => emitOrphaned({ fromLabel: "main", sessionIds: [] }));
-    await waitFor(() => expect(native.listTerminalSessions).toHaveBeenCalled());
+    const loadClosed = tauri.loadClosedWindowSession as unknown as ReturnType<typeof vi.fn>;
+    loadClosed.mockResolvedValueOnce({
+      version: 3, timestamp: 1, activeWorkspaceId: "default",
+      workspaces: { default: {
+        workspaceId: "default", repoRoot: "/repo/main", activeWorktreePath: "/repo/main",
+        worktrees: [{ path: "/repo/main", branch: "main", head: "", isMain: true, isLocked: false }],
+        layout: { splitMode: "none", primaryTabId: "tab-w", secondaryTabId: null, activeTabId: "tab-w",
+          tabs: [{ id: "tab-w", kind: "terminal", label: "waiting", sessionId: "pane-w" }] },
+        terminalSessions: { "pane-w": { localSessionId: "pane-w", backendSessionId: "still-restoring", worktreePath: "/repo/main", cwd: "/repo/main", createdAt: 1 } },
+      } },
+    });
+    workspace.dispatchWorkspaceAction.mockClear();
 
     // Windows are handled in order, so the last one proves that the ones before it were decided.
-    act(() => emitOrphaned({ fromLabel: "ws-unproven", sessionIds: ["still-restoring"] }));
-    act(() => emitOrphaned({ fromLabel: "ws-closed", sessionIds: [] }));
-    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-closed"));
-    expect(discard).not.toHaveBeenCalledWith("main");
-    expect(discard).not.toHaveBeenCalledWith("ws-unproven");
+    act(() => emitOrphaned({ fromLabel: "main", sessionIds: [] }));
+    act(() => emitOrphaned({ fromLabel: "ws-waiting", sessionIds: [] }));
+    act(() => emitOrphaned({ fromLabel: "ws-empty", sessionIds: [] }));
+    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-empty"));
+    expect(discard.mock.calls).toEqual([["ws-waiting"], ["ws-empty"]]);
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: "ADD_TAB_WITH_SESSION", targetWorktreePath: "/repo/main", activate: false,
+      session: expect.objectContaining({ backendSessionId: "still-restoring" }),
+    }));
   });
 
   it("does not starve debounced session persistence when transient title/activity ticks arrive faster than debounce interval", async () => {

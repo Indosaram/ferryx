@@ -86,6 +86,7 @@ import type {
   StructuredIpcError,
   TerminalLifecyclePayload,
   TerminalReplayGap,
+  TerminalSessionList,
   TerminalSessionSummary,
   TerminalSignal,
   WorkspaceDiskProgress,
@@ -2308,8 +2309,14 @@ export async function clearSession(): Promise<void> {
   return invokeCommand<void>('cmd_session_clear');
 }
 
+/** Reads a closed secondary window's session file, so that its panes can move to this window. */
+export async function loadClosedWindowSession(label: string): Promise<PersistedWorkspaceSession | null> {
+  if (!isTauri()) return null;
+  return invokeCommand<PersistedWorkspaceSession | null>('cmd_session_load_closed_window', { label });
+}
+
 /**
- * Deletes a closed secondary window's session file once its sessions were adopted elsewhere.
+ * Deletes a closed secondary window's session file once its panes moved elsewhere.
  * Session save/load/clear above are already window-scoped: Tauri injects the calling window.
  */
 export async function discardWindowSession(label: string): Promise<void> {
