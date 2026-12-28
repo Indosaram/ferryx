@@ -346,7 +346,9 @@ import {
   type HostRequest,
 } from "./headlessBrowserApi";
 import { directSidebarInventory } from "./directSidebarInventory";
+import type { SidebarFetch } from "./remoteSidebarSource";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
+import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY } from "./useRemotePaneMarks";
 import { AccountButton } from "./home/AccountButton";
 import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
@@ -5694,11 +5696,14 @@ export const RemoteHostConnection: React.FC<{
   }, [effectiveSessionId, selectedSessionEnded, selectedSessionEntry?.running]);
 
   /* The sidebar draws each machine's desktop-published model with the desktop's own view. */
-  const directSidebarFetch = useMemo(
+  const directSidebarFetch = useMemo<SidebarFetch | null>(
     () =>
       !isAccountMode && token
-        ? async (path: string) => {
-            const response = await remoteFetch(transportBaseUrl, path, { headers: { Authorization: `Bearer ${token}` } });
+        ? async (path, init) => {
+            const response = await remoteFetch(transportBaseUrl, path, {
+              ...init,
+              headers: { ...init?.headers, Authorization: `Bearer ${token}` },
+            });
             return { status: response.status, body: await response.text() };
           }
         : null,
@@ -9566,6 +9571,16 @@ export const RemoteHostConnection: React.FC<{
      the worktree picker uses, then pushes the Session screen once the selection is under way. */
   const showPhoneHome = phoneHome
     && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
+  const shownMachineId = activeMachineId ?? DIRECT_SIDEBAR_MACHINE;
+  useRemotePaneMarks({
+    machine: sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null,
+    selection: paneSelection(selectedSessionEntry, sidebarSelection,
+      sidebarSections.find((section) => section.machineId === shownMachineId)),
+    sessionId: effectiveSessionId,
+    supported: chatGateway?.capabilities.includes(WORKSPACE_VIEW_CAPABILITY) === true,
+    viewing: !showPhoneHome && phoneOpening === null && planLimitNotice === null && !accountPreselection
+      && (viewMode === "chat" || viewMode === "terminal"),
+  });
   const openPhoneSession = (
     option: AccountWorktreeOption,
     createTerminal = false,
