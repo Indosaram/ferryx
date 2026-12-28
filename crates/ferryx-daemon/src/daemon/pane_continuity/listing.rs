@@ -10,7 +10,7 @@ use crate::daemon::protocol::{
     DaemonResponse, DaemonSessionDetails, PaneContinuityState, TerminalStartup,
 };
 use crate::daemon::session_service::{
-    wire_worktree, DaemonSessionService, SpawnError, RESTORE_SPAWN,
+    launched_conversation, wire_worktree, DaemonSessionService, SpawnError, RESTORE_SPAWN,
 };
 use crate::terminal::foreground::same_agent_family;
 use crate::worktree::WorktreeIdentity;
@@ -139,6 +139,7 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree: Option<&WorktreeIdentity>,
     ) -> Vec<PaneRecord> {
+        let launched;
         let (agent, conversation) = match startup {
             Some(
                 TerminalStartup::AgentResume {
@@ -152,14 +153,20 @@ impl DaemonSessionService {
                 },
             ) => (agent_type.as_str(), Some(provider_session.id.trim())),
             Some(TerminalStartup::AgentLaunch { command, args, .. }) => {
-                let agent = Path::new(command)
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(command);
-                if !continues_latest(agent, args) {
-                    return Vec::new();
+                launched = launched_conversation(command, args);
+                match &launched {
+                    Some((agent, id)) => (*agent, Some(id.as_str())),
+                    None => {
+                        let agent = Path::new(command)
+                            .file_stem()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(command);
+                        if !continues_latest(agent, args) {
+                            return Vec::new();
+                        }
+                        (agent, None)
+                    }
                 }
-                (agent, None)
             }
             _ => return Vec::new(),
         };
@@ -279,8 +286,15 @@ impl DaemonSessionService {
         if RESTORE_SPAWN.try_with(|_| ()).is_ok() {
             return Err(SpawnError::Other(AGENT_PROCESS_SURVIVED.into()));
         }
+        let names_it = match startup {
+            Some(TerminalStartup::AgentResume { .. }) => true,
+            Some(TerminalStartup::AgentLaunch { command, args, .. }) => {
+                launched_conversation(command, args).is_some()
+            }
+            _ => false,
+        };
         Err(SpawnError::AgentSurvived {
-            continued: !matches!(startup, Some(TerminalStartup::AgentResume { .. })),
+            continued: !names_it,
             existing_session_id,
             pid,
             command: command.unwrap_or_else(|| "unknown command".into()),

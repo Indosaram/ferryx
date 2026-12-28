@@ -1,6 +1,9 @@
 use crate::daemon::{
     agent_state::AgentState,
-    protocol::{AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin},
+    protocol::{
+        AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin, DaemonRequest,
+        DaemonResponse,
+    },
     server::DaemonServer,
 };
 use crate::paired_host::{
@@ -1866,6 +1869,32 @@ async fn a_close_without_a_terminal_ends_the_pane_that_replaced_it() {
     close_of_a_pane_restored_under_another_id(false).await;
 }
 
+/// Sends the daemon's own `Close` through its request dispatcher.
+async fn send_close(server: &Arc<DaemonServer>, session_id: &str) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let mut frame = serde_json::to_value(DaemonRequest::Close {
+        session_id: session_id.to_string(),
+        remove_panes: true,
+    })?;
+    if let (Some(token), serde_json::Value::Object(map)) = (server.transport_token(), &mut frame) {
+        map.insert("token".into(), token.into());
+    }
+    let (client, server_side) = tokio::io::duplex(64 * 1024);
+    let serving = tokio::spawn(Arc::clone(server).handle_client(server_side));
+    let (read_half, mut write_half) = tokio::io::split(client);
+    write_half.write_all(format!("{frame}\n").as_bytes()).await?;
+    let mut line = String::new();
+    let read = tokio::io::BufReader::new(read_half).read_line(&mut line);
+    tokio::time::timeout(Duration::from_secs(30), read).await??;
+    serving.abort();
+    let response: DaemonResponse = serde_json::from_str(line.trim())?;
+    anyhow::ensure!(
+        matches!(response, DaemonResponse::CloseOk),
+        "the close was answered {response:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn closing_a_pane_pointed_at_a_live_session_leaves_that_session_running() {
     let root = tempfile::tempdir().unwrap();
@@ -1894,15 +1923,7 @@ async fn closing_a_pane_pointed_at_a_live_session_leaves_that_session_running() 
         pointed.processes.clear();
         owner.pane_records.stage(pointed);
 
-        // What the daemon's own `Close` does with a pane that has no process.
-        match owner.close_with(&waiting, true).await {
-            Ok(()) => {}
-            Err(crate::terminal::PtyError::SessionNotFound(_)) => {
-                owner.pane_records.close_absent(&waiting).await?
-            }
-            Err(error) => return Err(error.into()),
-        }
-        owner.remove_panes_of(vec![waiting.clone()]).await;
+        send_close(&fixture.host, &waiting).await?;
 
         anyhow::ensure!(
             fixture.host.terminal_service().list_sessions().contains(&remote),
@@ -1933,25 +1954,43 @@ async fn a_restore_that_finishes_during_a_close_leaves_no_process() {
     let outcome = async {
         let (_desktop, _local, remote) = pane_on_host(&fixture, root.path()).await?;
         let owner = fixture.host.session_service();
-        let restored = owner
+        let waiting = uuid::Uuid::new_v4().to_string();
+        let mut restored = owner
             .pane_records
             .get(&remote)
             .ok_or_else(|| anyhow::anyhow!("the owner has no record of the pane"))?;
+        restored.session_id = waiting.clone();
+        restored.state = crate::daemon::pane_continuity::store::PaneState::Restoring;
+        restored.processes.clear();
+        owner.pane_records.stage(restored.clone());
 
-        // The restore registered its PTY after the close had found no session.
-        owner
-            .close_absent_pane(&remote, true)
-            .await
-            .map_err(anyhow::Error::msg)?;
+        // The restore registers its PTY after the close has found no session.
+        let terminals = Arc::clone(fixture.host.terminal_service());
+        let late = waiting.clone();
+        let output = Arc::new(parking_lot::Mutex::new(None));
+        let kept = Arc::clone(&output);
+        *owner.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase| {
+            if phase == "paneClosedAbsent" {
+                let shell = crate::terminal::shell::resolve_shell_command(None);
+                *kept.lock() = Some(terminals.spawn_with_id(late.clone(), shell, 80, 24));
+            }
+        }));
+        let sent = send_close(&fixture.host, &waiting).await;
+        *owner.workspace_service.transaction_probe.write() = None;
+        sent?;
         anyhow::ensure!(
-            !fixture.host.terminal_service().list_sessions().contains(&remote),
+            matches!(&*output.lock(), Some(Ok(_))),
+            "the late restore did not start a process"
+        );
+        anyhow::ensure!(
+            !fixture.host.terminal_service().list_sessions().contains(&waiting),
             "the restored process runs on after the close"
         );
 
         // A restore that stages its record only now still sees the close.
         owner.pane_records.stage(restored);
         anyhow::ensure!(
-            owner.pane_records.restore_cancelled(&remote),
+            owner.pane_records.restore_cancelled(&waiting),
             "the staged record reopened the closed pane"
         );
         Ok::<_, anyhow::Error>(())

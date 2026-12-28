@@ -491,6 +491,9 @@ impl SpawnClaimKeys {
                 agent_type.trim().to_ascii_lowercase(),
                 provider_session.id.trim().to_string(),
             )),
+            Some(TerminalStartup::AgentLaunch { command, args, .. }) => {
+                launched_conversation(command, args).map(|(agent, id)| (agent.to_string(), id))
+            }
             _ => None,
         };
         Self {
@@ -603,6 +606,28 @@ pub struct SpawnRequestFingerprint {
     pub requested_session_id: Option<String>,
 }
 
+/// The agent and the conversation that launch arguments name with one of the agent's resume
+/// flags. A fork starts a new conversation, so it names none.
+pub(crate) fn launched_conversation(
+    command: &str,
+    args: &[String],
+) -> Option<(&'static str, String)> {
+    let forks = |arg: &String| {
+        arg == "--fork-session" || arg == "--fork" || arg.starts_with("--fork=")
+    };
+    if args.iter().any(forks) {
+        return None;
+    }
+    let name = std::path::Path::new(command)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command);
+    let agent = ferryx_agent_detect::registry::resolve(name)?.id;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let id = ferryx_scope::agent_discovery::resume_id_from_tokens(agent, &args)?;
+    Some((agent, id))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProviderSessionClaimKey {
     agent_type: String,
@@ -630,6 +655,15 @@ impl ProviderSessionClaimKey {
         #[cfg(feature = "test-support")]
         if std::env::var_os("FERRYX_TEST_SKIP_RESUME_CLAIM").is_some() {
             return None;
+        }
+        if let Some(TerminalStartup::AgentLaunch { command, args, .. }) = startup {
+            let (agent, provider_id) = launched_conversation(command, args)?;
+            return Some(Self {
+                agent_type: agent.to_string(),
+                provider_key: AgentProviderSessionKey::SessionId,
+                provider_id,
+                transcript_path: None,
+            });
         }
         let (agent_type, provider_session) = match startup? {
             TerminalStartup::AgentResume {
@@ -4213,6 +4247,13 @@ impl DaemonSessionService {
             .close_absent(id)
             .await
             .map_err(|error| format!("PANE_CLOSE_NOT_SAVED: {error}"))?;
+        #[cfg(feature = "test-support")]
+        {
+            let probe = self.workspace_service.transaction_probe.read().clone();
+            if let Some(probe) = probe {
+                probe("paneClosedAbsent");
+            }
+        }
         let current = self.pane_records.closable_id(id);
         if self.terminal_service.get_session(&current).is_none() {
             return Ok(());
