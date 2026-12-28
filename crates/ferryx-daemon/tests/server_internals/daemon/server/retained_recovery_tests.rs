@@ -510,6 +510,7 @@ fn paired_outcomes_map_to_ssh_connection_states() {
             Some(Kind::Expired),
         ),
     ] {
+        let conflict = reason == Some("CONTROL_CONFLICT");
         let status = PairedSessionStatus::from(&PairedRecoveryOutcome {
             backend_session_id: "daemon-session:pane".into(),
             daemon_epoch: "7".into(),
@@ -517,8 +518,15 @@ fn paired_outcomes_map_to_ssh_connection_states() {
             generation,
             state: state.into(),
             blocked_reason: reason.map(str::to_owned),
+            holder: conflict.then(|| "Studio".to_owned()),
+            takeover: conflict,
             exit_code: None,
         });
+        // The pane builds its "Use here" button from these two fields.
+        let failure = status.failure.clone();
+        assert_eq!(failure.is_some_and(|failure| failure.takeover), conflict);
+        let holder = status.failure.clone().and_then(|failure| failure.holder);
+        assert_eq!(holder.as_deref(), conflict.then_some("Studio"));
         assert_eq!(status.state, expected, "{state} {reason:?}");
         assert_eq!(status.generation, generation.unwrap_or(0), "{state}");
         assert_eq!(

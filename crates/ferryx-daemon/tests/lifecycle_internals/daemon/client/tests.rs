@@ -899,10 +899,10 @@ async fn ssh_reconnect_safety_desktop_missing_generation_never_uses_legacy_write
         reader.read_line(&mut line).await.unwrap();
         let request: DaemonRequest = serde_json::from_str(line.trim()).unwrap();
         let reply = DaemonResponse::RemoteSessionError {
-            failure: crate::terminal::remote::RemoteFailure {
-                kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
-                message: "offline".into(),
-            },
+            failure: crate::terminal::remote::RemoteFailure::new(
+                crate::terminal::remote::RemoteFailureKind::Disconnected,
+                "offline",
+            ),
         };
         write
             .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())

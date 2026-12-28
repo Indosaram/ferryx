@@ -3243,11 +3243,13 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         backend_session_id: String,
         daemon_epoch: String,
         incarnation: String,
+        takeover: bool,
     ) -> Result<DaemonResponse, IpcError> {
         self.paired_host_request(DaemonRequest::RetryPairedSession {
             backend_session_id,
             daemon_epoch,
             incarnation,
+            takeover,
         })
         .await
         .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.message))

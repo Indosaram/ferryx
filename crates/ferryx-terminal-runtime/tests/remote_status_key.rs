@@ -149,10 +149,7 @@ fn remote_status_key_agrees_with_the_typed_server_comparison() {
         (
             "failure",
             |d: &mut RemoteSessionDetails| {
-                d.failure = Some(RemoteFailure {
-                    kind: RemoteFailureKind::Transport,
-                    message: "reset".into(),
-                })
+                d.failure = Some(RemoteFailure::new(RemoteFailureKind::Transport, "reset"))
             },
             false,
         ),

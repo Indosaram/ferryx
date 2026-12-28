@@ -214,7 +214,7 @@ async fn retry_flags(
     incarnation: &str,
 ) -> (bool, bool, bool) {
     match client
-        .retry_paired_session(id.into(), epoch.into(), incarnation.into())
+        .retry_paired_session(id.into(), epoch.into(), incarnation.into(), false)
         .await
         .unwrap()
     {

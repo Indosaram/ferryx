@@ -1378,3 +1378,19 @@ describe("TerminalSplitView tab strip leading content", () => {
     expect(onOpenCommandPalette).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("tab connection icon of a pane another device holds", () => {
+  it("shows none when the machine offers the pane, and the block when it does not", () => {
+    const held = (takeover: boolean): TerminalSession => ({
+      ...session("session-1", "daemon-session:held"),
+      workspaceId: `daemon:${"a".repeat(64)}`,
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      remoteFailure: { kind: "disconnected", message: "CONTROL_CONFLICT", ...(takeover ? { holder: "Studio", takeover } : {}) },
+    });
+    const view = render(<TerminalSplitView layout={singleTabLayout()} sessions={{ "session-1": held(true) }} />);
+    expect(screen.queryByTestId("tab-connection-indicator")).toBeNull();
+    view.rerender(<TerminalSplitView layout={singleTabLayout()} sessions={{ "session-1": held(false) }} />);
+    expect(screen.getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "blocked");
+  });
+});

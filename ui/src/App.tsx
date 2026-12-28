@@ -3048,6 +3048,8 @@ function WorkspaceApp({
       onResult: (result: LocalRecoveryAdmissionResult) => void,
       /** A project other than the mounted one; only paired recovery supports it. */
       targetWorkspaceId?: string,
+      /** The user pressed "Use here": one attach that displaces the pane's holder. Never automatic. */
+      takeover = false,
     ): (() => void) => {
       const project = targetWorkspaceId
         ? projectsRef.current.find((candidate) => candidate.workspaceId === targetWorkspaceId)
@@ -3204,6 +3206,8 @@ function WorkspaceApp({
               case "PAIRED_HOST_STALE_GENERATION": case "PAIRED_HOST_UNAUTHORIZED":
               case "UNAUTHORIZED": case "PERMISSION_DENIED": case "PAIRED_HOST_WRONG_MACHINE":
               case "PAIRED_HOST_MIGRATION_PENDING": case "UNSUPPORTED_PROTOCOL": {
+                // Until the retry answers, a conflict is the one the user just pressed "Use here" on.
+                if (takeover && !retryAdmitted && reason === "CONTROL_CONFLICT") return;
                 if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
                     admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation ||
                     (admissionIdentity.generation != null && (!Number.isSafeInteger(admissionIdentity.generation) ||
@@ -3295,6 +3299,7 @@ function WorkspaceApp({
             backendSessionId: captured.backendSessionId,
             daemonEpoch: captured.daemonEpoch ?? "",
             incarnation: captured.incarnation ?? "",
+            ...(takeover ? { takeover } : {}),
           });
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;

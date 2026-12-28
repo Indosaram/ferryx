@@ -27,6 +27,12 @@ pub struct PairedRecoveryOutcome {
     pub generation: Option<u64>,
     pub state: String,
     pub blocked_reason: Option<String>,
+    /// Who controls the pane, when the host named them in its `CONTROL_CONFLICT` refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// The host announced that a user may take the pane over from its holder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover: bool,
     pub exit_code: Option<i32>,
 }
 
@@ -46,10 +52,7 @@ impl PairedRecoveryOutcome {
         {
             return (
                 RemoteConnectionState::Expired,
-                Some(RemoteFailure {
-                    kind: RemoteFailureKind::Expired,
-                    message: reason.into(),
-                }),
+                Some(RemoteFailure::new(RemoteFailureKind::Expired, reason)),
             );
         }
         let state = match self.state.as_str() {
@@ -65,6 +68,8 @@ impl PairedRecoveryOutcome {
         let failure = reason.map(|message| RemoteFailure {
             kind: RemoteFailureKind::Disconnected,
             message,
+            holder: self.holder.clone(),
+            takeover: self.takeover,
         });
         (state, failure)
     }
@@ -114,10 +119,10 @@ impl PairedSessionStatus {
         Self {
             state: super::remote::RemoteConnectionState::Disconnected,
             generation: 0,
-            failure: Some(super::remote::RemoteFailure {
-                kind: super::remote::RemoteFailureKind::Disconnected,
-                message: "OWNER_UNAVAILABLE".into(),
-            }),
+            failure: Some(super::remote::RemoteFailure::new(
+                super::remote::RemoteFailureKind::Disconnected,
+                "OWNER_UNAVAILABLE",
+            )),
             replacement: None,
             ended_on_target: None,
         }

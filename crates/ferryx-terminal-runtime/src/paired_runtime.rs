@@ -178,6 +178,7 @@ enum Command {
     RetryOwned {
         daemon_epoch: String,
         incarnation: String,
+        takeover: bool,
         reply: Reply,
     },
     #[cfg(test)]
@@ -540,6 +541,24 @@ fn publish_outcome(
         *current = next;
         true
     });
+}
+
+/// Publishes that the proxy is dialing its host and holds no controller.
+fn publish_dialing(
+    status: &Mutex<RecoveryStatus>,
+    sender: &tokio::sync::watch::Sender<PairedRecoveryOutcome>,
+) {
+    *status.lock() = ("owner_unavailable".into(), None, None, None);
+    let dialing = PairedRecoveryOutcome {
+        state: "owner_unavailable".into(),
+        generation: None,
+        blocked_reason: None,
+        holder: None,
+        takeover: false,
+        exit_code: None,
+        ..sender.borrow().clone()
+    };
+    publish_outcome(sender, dialing);
 }
 
 /// How long a mux outage lasts before the panes riding it say Reconnecting.
@@ -934,11 +953,13 @@ impl Runtime {
             .filter(|owner| !owner.task.is_finished())
             .map(|owner| owner.incarnation.clone())
     }
+    /// `takeover` answers a `CONTROL_CONFLICT` block with one attach that displaces the holder.
     pub async fn retry_owned(
         &self,
         backend_session_id: &str,
         daemon_epoch: &str,
         incarnation: &str,
+        takeover: bool,
     ) -> Result<RetryOwnedResult, &'static str> {
         let result = {
             let owners = self.owners.lock();
@@ -961,7 +982,9 @@ impl Runtime {
             if status.0 == "affirmative_exit" {
                 return Ok(RetryOwnedResult::affirmative_exit());
             }
-            if status.0 == "blocked" {
+            if status.0 == "blocked"
+                && !(takeover && status.3.as_deref() == Some("CONTROL_CONFLICT"))
+            {
                 // Carry the owner's own reason so the pane can name it instead of collapsing every
                 // block into a generic identity conflict.
                 return Ok(RetryOwnedResult::blocked(
@@ -977,6 +1000,7 @@ impl Runtime {
                 .try_send(Command::RetryOwned {
                     daemon_epoch: daemon_epoch.to_owned(),
                     incarnation: incarnation.to_owned(),
+                    takeover,
                     reply,
                 })
                 .is_err()
@@ -1093,6 +1117,8 @@ impl Runtime {
             generation: proxy.controller().map(|epoch| epoch.0),
             state: outcome.into(),
             blocked_reason: proxy.blocked_reason().map(str::to_owned),
+            holder: proxy.conflict().holder.clone(),
+            takeover: proxy.conflict().takeover,
             exit_code,
         });
         #[cfg(any(test, feature = "test-support"))]
@@ -1189,6 +1215,8 @@ impl Runtime {
                     generation: proxy.controller().map(|epoch| epoch.0),
                     state: outcome.into(),
                     blocked_reason: proxy.blocked_reason().map(str::to_owned),
+                    holder: proxy.conflict().holder.clone(),
+                    takeover: proxy.conflict().takeover,
                     exit_code,
                 });
                 #[cfg(any(test, feature = "local-split-qa"))]
@@ -1275,17 +1303,21 @@ impl Runtime {
                             }
                             let _ = reply.send(Ok(()));
                         }
-                        Some(Command::RetryOwned { daemon_epoch, incarnation, reply }) => {
+                        Some(Command::RetryOwned { daemon_epoch, incarnation, takeover, reply }) => {
                             if reply.is_closed() { continue; }
                             let descriptor = proxy.descriptor();
                             if daemon_epoch != descriptor.target.daemon_epoch.0.to_string() || incarnation != actor_incarnation {
                                 let _ = reply.send(Err("PAIRED_PROXY_STALE_TUPLE".into()));
                                 continue;
                             }
+                            let takeover = takeover && proxy.arm_takeover();
                             let result = proxy.retry_admission();
-                            if result.is_ok() && proxy.blocked_reason().is_none() && recovery_at.is_none() {
+                            if result.is_ok() && proxy.blocked_reason().is_none() && (takeover || recovery_at.is_none()) {
                                 recovery_at = Some(tokio::time::Instant::now());
                             }
+                            // The caller waits for this dial to settle, so it must not read the
+                            // block the dial answers.
+                            if takeover { publish_dialing(&actor_status, &outcome_tx); }
                             let _ = reply.send(result);
                         }
                         #[cfg(test)]
@@ -1371,15 +1403,7 @@ impl Runtime {
                     _ = async { if let Some(at) = recovery_at { tokio::time::sleep_until(at).await } }, if recovery_at.is_some() => {
                         recovery_at = None;
                         if proxy.can_recover() {
-                            *actor_status.lock() = ("owner_unavailable".into(), None, None, None);
-                            let unavailable = PairedRecoveryOutcome {
-                                state: "owner_unavailable".into(),
-                                generation: None,
-                                blocked_reason: None,
-                                exit_code: None,
-                                ..outcome_tx.borrow().clone()
-                            };
-                            publish_outcome(&outcome_tx, unavailable);
+                            publish_dialing(&actor_status, &outcome_tx);
                             let mut geometry = None;
                             let recovery_host = proxy.descriptor().host_id.clone();
                             let recovery_epoch = proxy.descriptor().target.daemon_epoch.0.to_string();
@@ -1451,7 +1475,7 @@ impl Runtime {
                                                     recovery_events: recovery_receipts.clone(),
                                                 });
                                             }
-                                            Some(Command::RetryOwned { daemon_epoch, incarnation, reply }) => {
+                                            Some(Command::RetryOwned { daemon_epoch, incarnation, reply, .. }) => {
                                                 if reply.is_closed() { continue; }
                                                 if daemon_epoch != recovery_epoch || incarnation != actor_incarnation {
                                                     let _ = reply.send(Err("PAIRED_PROXY_STALE_TUPLE".into()));
@@ -1841,9 +1865,11 @@ impl Runtime {
                 }
                 .into())
             });
-            result.map_err(|message| super::remote::RemoteFailure {
-                kind: super::remote::RemoteFailureKind::Disconnected,
-                message,
+            result.map_err(|message| {
+                super::remote::RemoteFailure::new(
+                    super::remote::RemoteFailureKind::Disconnected,
+                    message,
+                )
             })
         })
     }
@@ -2442,6 +2468,7 @@ mod tests {
     struct FixtureSocket {
         commands: mpsc::Sender<FixtureCommand>,
         received: mpsc::Receiver<Message>,
+        query: String,
     }
     async fn published_status(
         events: &mut tokio::sync::broadcast::Receiver<StatusEvent>,
@@ -3368,7 +3395,7 @@ mod tests {
             )
             .route(
                 "/api/v1/terminal/s",
-                get(move |ws: WebSocketUpgrade| {
+                get(move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
                     let arrivals = arrivals.clone();
                     async move {
                     ws.on_upgrade(move |mut socket| async move {
@@ -3376,7 +3403,7 @@ mod tests {
                         let (receipts, received) = mpsc::channel(64);
                         let controlled = arrivals.is_some();
                         if let Some(arrivals) = arrivals {
-                            arrivals.send(FixtureSocket { commands, received }).await.unwrap();
+                            arrivals.send(FixtureSocket { commands, received, query: query.unwrap_or_default() }).await.unwrap();
                             match control.recv().await {
                                 Some(FixtureCommand::Attach) => {}
                                 Some(FixtureCommand::Frame(value)) => {
@@ -3748,7 +3775,7 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .retry_owned(&second, "10", &incarnation)
+                .retry_owned(&second, "10", &incarnation, false)
                 .await
                 .unwrap(),
             RetryOwnedResult::admitted(),
@@ -3787,13 +3814,22 @@ mod tests {
             .install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap())
             .unwrap();
         let incarnation = runtime.session_incarnation(&id).unwrap();
-        let stale_epoch = runtime.retry_owned(&id, "11", &incarnation).await.unwrap();
+        let stale_epoch = runtime
+            .retry_owned(&id, "11", &incarnation, false)
+            .await
+            .unwrap();
         assert_eq!(stale_epoch, RetryOwnedResult::stale_tuple());
-        let stale_incarnation = runtime.retry_owned(&id, "10", "not-current").await.unwrap();
+        let stale_incarnation = runtime
+            .retry_owned(&id, "10", "not-current", false)
+            .await
+            .unwrap();
         assert_eq!(stale_incarnation, RetryOwnedResult::stale_tuple());
         assert!(stale_epoch.protocol_flags_valid());
         assert!(stale_incarnation.protocol_flags_valid());
-        let admitted = runtime.retry_owned(&id, "10", &incarnation).await.unwrap();
+        let admitted = runtime
+            .retry_owned(&id, "10", &incarnation, false)
+            .await
+            .unwrap();
         assert_eq!(admitted, RetryOwnedResult::admitted());
         assert!(admitted.protocol_flags_valid());
         assert_eq!(
@@ -3826,6 +3862,7 @@ mod tests {
             .try_send(Command::RetryOwned {
                 daemon_epoch: "10".into(),
                 incarnation,
+                takeover: false,
                 reply
             })
             .is_ok());
@@ -3881,6 +3918,8 @@ mod tests {
             generation: None,
             state: "blocked".into(),
             blocked_reason: Some("PAIRED_HOST_UNAUTHORIZED".into()),
+            holder: None,
+            takeover: false,
             exit_code: None,
         };
         let (sender, mut receiver) = tokio::sync::watch::channel(outcome.clone());
@@ -4164,6 +4203,180 @@ mod tests {
         server.await.unwrap();
     }
 
+    async fn next_dial(arrivals: &mut mpsc::Receiver<FixtureSocket>) -> FixtureSocket {
+        tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("the proxy dials its host")
+            .unwrap()
+    }
+
+    /// A host's refusal of a pane `Studio` controls; `offer` is false for a host without takeover.
+    fn held_by_studio(offer: bool) -> FixtureCommand {
+        let details = if offer {
+            json!({"holder": "Studio", "takeover": true})
+        } else {
+            json!({})
+        };
+        FixtureCommand::Frame(json!({
+            "type": "error",
+            "error": {
+                "code": "CONTROL_CONFLICT",
+                "message": "held",
+                "retryable": false,
+                "requestId": "00000000-0000-4000-8000-000000000001",
+                "details": details
+            }
+        }))
+    }
+
+    async fn recovery_scheduled(runtime: &Runtime, id: &str) -> bool {
+        let (reply, scheduled) = oneshot::channel();
+        let sender = runtime.sender(id).unwrap();
+        assert!(sender.send(Command::RecoveryScheduled(reply)).await.is_ok());
+        tokio::time::timeout(Duration::from_secs(5), scheduled)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn displaced() -> FixtureCommand {
+        FixtureCommand::Frame(json!({
+            "type": "terminalOutcome",
+            "target": {"sessionId": "s", "backendSessionId": "s", "daemonEpoch": "1"},
+            "incarnation": "a:1",
+            "generation": "7",
+            "state": "blocked",
+            "blockedReason": "SESSION_OWNERSHIP_CHANGED",
+            "exitCode": null
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_takeover_is_sent_on_one_attach_and_a_displaced_proxy_stays_put() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(8);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let store = root.path().join("descriptors.json");
+        let runtime = Runtime::new(Some(store.clone()));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub, service.clone(), None)
+            .unwrap();
+        let incarnation = runtime.session_incarnation(&id).unwrap();
+        let mut events = runtime.status_events.subscribe();
+
+        let first = next_dial(&mut arrivals).await;
+        assert!(!first.query.contains("takeover"), "{}", first.query);
+        first.commands.send(held_by_studio(true)).await.unwrap();
+        let status = published_status(&mut events, &id, "blocked").await;
+        assert_eq!(status.3.as_deref(), Some("CONTROL_CONFLICT"));
+        let outcome = runtime.recovery_outcome(&id).unwrap();
+        assert_eq!(outcome.holder.as_deref(), Some("Studio"));
+        assert!(outcome.takeover);
+
+        let refused = runtime
+            .retry_owned(&id, "1", &incarnation, false)
+            .await
+            .unwrap();
+        assert_eq!(refused, RetryOwnedResult::blocked("CONTROL_CONFLICT"));
+        assert!(!recovery_scheduled(&runtime, &id).await);
+
+        let mut outcomes = runtime.subscribe_recovery_outcome(&id).unwrap();
+        let admitted = runtime
+            .retry_owned(&id, "1", &incarnation, true)
+            .await
+            .unwrap();
+        assert_eq!(admitted, RetryOwnedResult::admitted());
+        let dialing = outcomes.borrow_and_update().clone();
+        assert_eq!(
+            (dialing.state.as_str(), dialing.takeover),
+            ("owner_unavailable", false),
+            "the block the user answered is gone before the retry returns"
+        );
+        let second = next_dial(&mut arrivals).await;
+        assert!(second.query.contains("takeover=1"), "{}", second.query);
+        second.commands.send(FixtureCommand::Attach).await.unwrap();
+        published_status(&mut events, &id, "proxy_attached").await;
+
+        // Another device takes the pane: one ordinary dial learns who holds it, then nothing.
+        second.commands.send(displaced()).await.unwrap();
+        let third = next_dial(&mut arrivals).await;
+        assert!(!third.query.contains("takeover"), "{}", third.query);
+        third.commands.send(held_by_studio(true)).await.unwrap();
+        published_status(&mut events, &id, "blocked").await;
+        assert!(runtime.recovery_outcome(&id).unwrap().takeover);
+        assert!(
+            !recovery_scheduled(&runtime, &id).await,
+            "a displaced proxy waits for its user"
+        );
+        assert!(arrivals.try_recv().is_err());
+
+        // A restarted daemon reads the saved descriptor and dials without the flag.
+        runtime.flush_descriptors().await.unwrap();
+        let saved = load_descriptors(&store).unwrap().remove(&id).unwrap();
+        runtime.detach(&id).await.unwrap();
+        let restarted = Runtime::new(Some(root.path().join("restarted.json")));
+        let (again, _) = restarted
+            .get_or_rearm(saved, Arc::new(TerminalOutputHub::new(32)), service, None)
+            .unwrap();
+        let fourth = next_dial(&mut arrivals).await;
+        assert!(!fourth.query.contains("takeover"), "{}", fourth.query);
+        drop(fourth);
+        restarted.detach(&again).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_takeover_attach_is_followed_by_ordinary_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(8);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
+        let (id, _) = runtime
+            .get_or_rearm(
+                descriptor,
+                Arc::new(TerminalOutputHub::new(32)),
+                service,
+                None,
+            )
+            .unwrap();
+        let incarnation = runtime.session_incarnation(&id).unwrap();
+        let mut events = runtime.status_events.subscribe();
+        let first = next_dial(&mut arrivals).await;
+        first.commands.send(held_by_studio(true)).await.unwrap();
+        published_status(&mut events, &id, "blocked").await;
+        let admitted = runtime
+            .retry_owned(&id, "1", &incarnation, true)
+            .await
+            .unwrap();
+        assert_eq!(admitted, RetryOwnedResult::admitted());
+        published_status(&mut events, &id, "owner_unavailable").await;
+        let takeover = next_dial(&mut arrivals).await;
+        assert!(takeover.query.contains("takeover=1"), "{}", takeover.query);
+        takeover.commands.send(FixtureCommand::Drop).await.unwrap();
+        let retry = next_dial(&mut arrivals).await;
+        assert!(!retry.query.contains("takeover"), "{}", retry.query);
+
+        // A host that does not offer the takeover keeps the block it always had.
+        retry.commands.send(held_by_studio(false)).await.unwrap();
+        published_status(&mut events, &id, "blocked").await;
+        let outcome = runtime.recovery_outcome(&id).unwrap();
+        assert_eq!((outcome.holder, outcome.takeover), (None, false));
+        let refused = runtime
+            .retry_owned(&id, "1", &incarnation, true)
+            .await
+            .unwrap();
+        assert_eq!(refused, RetryOwnedResult::blocked("CONTROL_CONFLICT"));
+        assert!(!recovery_scheduled(&runtime, &id).await);
+        assert!(arrivals.try_recv().is_err());
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn paired_status_disconnected_recovers_without_blocking() {
         let root = tempfile::tempdir().unwrap();
@@ -4308,6 +4521,8 @@ mod tests {
                 generation: None,
                 state: "blocked".into(),
                 blocked_reason: Some(code.into()),
+                holder: None,
+                takeover: false,
                 exit_code: None,
             };
             let (conn_state, conn_failure) = outcome.connection();
@@ -4433,6 +4648,7 @@ mod tests {
             .send(Command::RetryOwned {
                 daemon_epoch: "1".into(),
                 incarnation: incarnation.clone(),
+                takeover: true,
                 reply,
             })
             .await
@@ -4445,7 +4661,10 @@ mod tests {
             Err("SESSION_NOT_FOUND".into()),
             "queued RetryOwned must return the exact blocked code, not PAIRED_PROXY_BLOCKED"
         );
-        let direct = runtime.retry_owned(&id, "1", &incarnation).await.unwrap();
+        let direct = runtime
+            .retry_owned(&id, "1", &incarnation, true)
+            .await
+            .unwrap();
         assert_eq!(direct, RetryOwnedResult::blocked("SESSION_NOT_FOUND"));
         runtime.detach(&id).await.unwrap();
         shutdown.send(()).unwrap();

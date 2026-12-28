@@ -179,6 +179,43 @@ describe("pairedRemoteWatcher", () => {
     expect(emitStatus).toBeNull();
   });
 
+  it("follows who holds a pane and never retries it by itself", async () => {
+    const project: PairedRemoteWatcherProject = {
+      workspaceId: PAIRED_WORKSPACE_ID,
+      target: { kind: "pairedDaemon", hostId: HOST_ID },
+    };
+    let state = makeState([pairedSession()]);
+    let emitStatus: ((status: TerminalRemoteStatus) => void) | null = null;
+    const refreshPaired = vi.fn(() => () => undefined);
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [project],
+      getState: (id) => (id === PAIRED_WORKSPACE_ID ? state : null),
+      dispatch: (_id, action) => { if (action.type === "RESTORE_WORKSPACE") state = action.state; },
+      refreshPaired,
+      subscribeStatus: async (handler) => {
+        emitStatus = handler;
+        return () => { emitStatus = null; };
+      },
+      subscribeReachability: () => () => undefined,
+      getReachability: () => ({ supported: true, entry: null }),
+    });
+    await Promise.resolve();
+    for (const holder of ["Studio", "Laptop"]) {
+      emitStatus!({
+        sessionId: "paired-proxy-1", descriptor: matchingDescriptor(), state: "disconnected", generation: 0,
+        failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder, takeover: true }, replayGap: null,
+      });
+      expect(state.sessions["pane-1"]).toMatchObject({
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+        remoteFailure: { holder, takeover: true },
+      });
+    }
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(refreshPaired).not.toHaveBeenCalled();
+    stop();
+  });
+
   it("nudges disconnected paired panes on host online transition, window online, and periodic tick", async () => {
     const project: PairedRemoteWatcherProject = {
       workspaceId: PAIRED_WORKSPACE_ID,

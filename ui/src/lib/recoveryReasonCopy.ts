@@ -1,3 +1,6 @@
+import { isPairedWorkspaceId } from "./remoteProject";
+import type { TerminalSession } from "./types";
+
 /**
  * Plain sentences for the reason codes recovery owners attach to a pane. Owners report wire
  * codes (`identity_conflict`, `PAIRED_HOST_UNAUTHORIZED`, ...) so logic can branch on them; the
@@ -92,6 +95,16 @@ export function recoveryReasonCopy(reason: string | null | undefined): string | 
   if (known) return known;
   if (isCodeLike(trimmed)) return "Recovery stopped for an unexpected reason.";
   return trimmed;
+}
+
+/**
+ * Who controls a paired machine's pane that this computer may take over, or null when the pane is
+ * not held or its machine doesn't offer that.
+ */
+export function paneHolder(session: TerminalSession): string | null {
+  if (!isPairedWorkspaceId(session.workspaceId) || session.recoveryState?.phase !== "blocked" ||
+      session.recoveryState.reason !== "CONTROL_CONFLICT" || session.remoteFailure?.takeover !== true) return null;
+  return session.remoteFailure.holder?.trim() || "another device";
 }
 
 export function recoveryReasonCode(reason: string | null | undefined): string | null {

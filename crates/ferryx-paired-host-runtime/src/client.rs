@@ -241,6 +241,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             details.insert("survivorCommand".into(), command.into());
         }
     }
+    if code == "CONTROL_CONFLICT" {
+        details.extend(control_conflict_details(&error.details));
+    }
     if matches!(
         code,
         "WORKTREE_REMOVED_BRANCH_RETAINED" | "WORKTREE_REMOVED_PRUNE_FAILED"
@@ -655,6 +658,29 @@ fn project_known_wire_code(raw: &str) -> Option<String> {
     }
 }
 
+/// Who controls the pane instead, and whether the user may take it over: the only two facts a
+/// `CONTROL_CONFLICT` refusal passes on.
+fn control_conflict_details(
+    refused: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut details = serde_json::Map::new();
+    let holder: String = refused
+        .get("holder")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    if !holder.trim().is_empty() {
+        details.insert("holder".into(), holder.trim().into());
+    }
+    if let Some(takeover) = refused.get("takeover").and_then(serde_json::Value::as_bool) {
+        details.insert("takeover".into(), takeover.into());
+    }
+    details
+}
+
 /// Extracts an allowlisted wire error code from a compact JSON body (`{"code": "..."}` or
 /// `{"error": {"code": "..."}}`) or a plain-text body emitted by `machine_socket_error`.
 fn extract_websocket_upgrade_wire_code(body: &[u8]) -> Option<String> {
@@ -742,6 +768,16 @@ pub fn map_websocket_upgrade_error(
                     "contentTypeClass".into(),
                     serde_json::json!(classify_content_type(content_type.as_ref())),
                 );
+                // The compact refusal has no request id, so it does not parse as a MachineError.
+                if code == "CONTROL_CONFLICT" {
+                    if let Some(refused) = serde_json::from_slice::<serde_json::Value>(body)
+                        .ok()
+                        .as_ref()
+                        .and_then(|refusal| refusal.get("details")?.as_object())
+                    {
+                        details.extend(control_conflict_details(refused));
+                    }
+                }
                 let machine_error = m::MachineError {
                     code: code.clone(),
                     message,
@@ -1245,10 +1281,12 @@ impl MachineClient {
     }
     /// Reattach never creates a session. Authorization and target validation use
     /// the same executor as native HTTP operations before acquiring the socket.
+    /// `takeover` displaces another device that controls the pane, for this attach only.
     pub async fn attach_terminal(
         &self,
         service: &PairedHostService,
         descriptor: &crate::terminal_transport::Descriptor,
+        takeover: bool,
     ) -> Result<crate::terminal_transport::Transport> {
         let response = self
             .execute_with_capability(
@@ -1297,6 +1335,9 @@ impl MachineClient {
         )];
         if let Some(cursor) = descriptor.after_sequence {
             query.push(("afterSequence".to_owned(), cursor.0.to_string()));
+        }
+        if takeover {
+            query.push(("takeover".to_owned(), "1".to_owned()));
         }
         let target_path = format!("/api/v1/terminal/{}", descriptor.target.session_id);
         let (socket, direct_epoch) = self
@@ -1850,6 +1891,7 @@ impl MachineClient {
                 .parse()
                 .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
         );
+        super::secure_http::request_typed_refusal(request.headers_mut(), ticket_target);
         if is_relay_transport(base) {
             request.headers_mut().insert(
                 super::secure_http::CLIENT_BUILD_HEADER,

@@ -281,6 +281,10 @@ export type SessionRecoveryState =
 export type RemoteFailure = {
   kind: "network" | "transport" | "authentication" | "missing" | "expired" | "protocol" | "busy" | "staleGeneration" | "disconnected";
   message: string;
+  /** Who controls the pane, when a paired host refused it with CONTROL_CONFLICT. */
+  holder?: string | null;
+  /** The host lets the user take the pane over from its holder. */
+  takeover?: boolean;
 };
 export type RemoteReplayGap = { requestedAfterCursor: string; availableFromCursor: string };
 export type PairedTerminalStatusDescriptor = {

@@ -1416,6 +1416,10 @@ pub enum DaemonRequest {
         backend_session_id: String,
         daemon_epoch: String,
         incarnation: String,
+        /// The user asked to take the pane from the device that controls it. Good for the one
+        /// attach this retry starts; an older daemon ignores it and retries as usual.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        takeover: bool,
     },
     PairedRecoveryOutcome {
         backend_session_id: String,
@@ -4567,17 +4571,35 @@ mod tests {
             backend_session_id: "daemon-session:host/session".into(),
             daemon_epoch: "10".into(),
             incarnation: "actor-incarnation".into(),
+            takeover: false,
         };
         let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json.get("takeover"),
+            None,
+            "an ordinary retry stays byte-identical for older daemons"
+        );
         assert_eq!(json["type"], "retryPairedSession");
         assert_eq!(json["backendSessionId"], "daemon-session:host/session");
         assert_eq!(json["daemonEpoch"], "10");
         assert_eq!(json["incarnation"], "actor-incarnation");
         let decoded: DaemonRequest = serde_json::from_value(json).unwrap();
         assert!(
-            matches!(decoded, DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }
+            matches!(decoded, DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation, takeover: false }
             if backend_session_id == "daemon-session:host/session" && daemon_epoch == "10" && incarnation == "actor-incarnation")
         );
+        let takeover: DaemonRequest = serde_json::from_value(serde_json::json!({
+            "type": "retryPairedSession",
+            "backendSessionId": "daemon-session:host/session",
+            "daemonEpoch": "10",
+            "incarnation": "actor-incarnation",
+            "takeover": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            takeover,
+            DaemonRequest::RetryPairedSession { takeover: true, .. }
+        ));
 
         let response = DaemonResponse::RetryPairedSessionResult {
             admitted: false,

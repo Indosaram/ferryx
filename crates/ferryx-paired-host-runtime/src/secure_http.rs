@@ -46,6 +46,18 @@ use tokio_tungstenite::{
 /// Build string every updated Rust client sends on relay requests.
 pub const CLIENT_BUILD: &str = concat!("ferryx/", env!("FERRYX_APP_VERSION"));
 pub const CLIENT_BUILD_HEADER: &str = "x-ferryx-client-build";
+/// Asks a terminal attach to name the pane's holder, and whether it may be taken over, as JSON.
+/// A host that predates it answers its plain `CONTROL_CONFLICT`.
+const REFUSAL_FORMAT_HEADER: &str = "x-ferryx-refusal-format";
+
+pub fn request_typed_refusal(headers: &mut tungstenite::http::HeaderMap, path: &str) {
+    if path.starts_with("/api/v1/terminal/") {
+        headers.insert(
+            REFUSAL_FORMAT_HEADER,
+            tungstenite::http::HeaderValue::from_static("json"),
+        );
+    }
+}
 /// Bound on one allocation + tunnel dial + handshake.
 pub const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on one `POST /api/v1/attach/session?e2e=1` allocation round trip so a half-open pooled
@@ -2191,6 +2203,7 @@ pub async fn open_secure_websocket_with_path(
             CLIENT_BUILD_HEADER,
             CLIENT_BUILD.parse().map_err(|_| invalid())?,
         );
+        request_typed_refusal(headers, path_and_query);
         Ok(request)
     };
 
