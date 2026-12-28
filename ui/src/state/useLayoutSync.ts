@@ -9,6 +9,7 @@ import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { isPaneEnded, paneContinuitySupport } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
+import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
 import { layoutGet, layoutPut, pairedTerminalReattach } from "../lib/tauri";
 import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
@@ -18,18 +19,17 @@ import {
   canonicalJson,
   createLayoutSyncLoop,
   createLeafSessionResolver,
-  firstSharedTabs,
-  forEachSharedLeaf,
-  isHeldPane,
-  mergeSharedTabs,
+  mergeLayouts,
   ownerLayoutSessions,
   leafAgentIdentity,
+  sessionsShownAt,
   toSharedLayout,
   unshownSharedTabs,
   withUnshownTabs,
   wireWorktreeKey,
   worktreeLayoutKey,
   type LayoutSyncTransport,
+  type OwnerSessionList,
   type SharedLayout,
   type SharedLeaf,
   type SharedTab,
@@ -180,30 +180,19 @@ export type UseLayoutSyncOptions = {
   debounceMs?: number;
 };
 
-function backendIdsMatch(
-  sessions: WorkspaceState["sessions"],
-  prev: ReadonlyMap<string, string | null>,
-): boolean {
-  let count = 0;
-  for (const id in sessions) {
-    if (!Object.prototype.hasOwnProperty.call(sessions, id)) continue;
-    count += 1;
-    if (!prev.has(id) || prev.get(id) !== (sessions[id]?.backendSessionId ?? null)) {
-      return false;
-    }
-  }
-  return count === prev.size;
+/** The ids a pane is published under: a change of any of them can change the document. */
+function publishedIds(session: TerminalSession | undefined): string {
+  return JSON.stringify([session?.backendSessionId ?? null, session?.lastBackendSessionId ?? null, session?.ownerSessionId ?? null]);
 }
 
-function recordBackendIds(
-  sessions: WorkspaceState["sessions"],
-  target: Map<string, string | null>,
-): void {
+function publishedIdsMatch(sessions: WorkspaceState["sessions"], prev: ReadonlyMap<string, string>): boolean {
+  const ids = Object.keys(sessions);
+  return ids.length === prev.size && ids.every((id) => prev.get(id) === publishedIds(sessions[id]));
+}
+
+function recordPublishedIds(sessions: WorkspaceState["sessions"], target: Map<string, string>): void {
   target.clear();
-  for (const id in sessions) {
-    if (!Object.prototype.hasOwnProperty.call(sessions, id)) continue;
-    target.set(id, sessions[id]?.backendSessionId ?? null);
-  }
+  for (const id of Object.keys(sessions)) target.set(id, publishedIds(sessions[id]));
 }
 
 /**
@@ -240,7 +229,7 @@ export function useLayoutSync({
   // Standalone tabs of the applied document that this window cannot show, published back with it.
   const unshownRef = useRef<UnshownSharedTab[]>([]);
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
-  const prevBackendIdsRef = useRef<Map<string, string | null>>(new Map());
+  const prevIdsRef = useRef<Map<string, string>>(new Map());
   const loopRef = useRef<ReturnType<typeof createLayoutSyncLoop> | null>(null);
 
   const paired = project.target?.kind === "pairedDaemon" ? project : null;
@@ -262,24 +251,35 @@ export function useLayoutSync({
   const contentRoot = wireKey?.startsWith("ext:") && localWorktreePath ? localWorktreePath : project.repoRoot;
   const wireKeyRef = useRef<string | undefined>(wireKey);
   wireKeyRef.current = wireKey;
-  // Host session ids of panes adopted through a local paired proxy, keyed by frontend id.
-  const adoptedHostIdsRef = useRef<Map<string, string>>(new Map());
-  // The document always names host sessions, never the local proxy ids adopted for them. A
-  // minted pane's frontend id carries its host id, so this also holds across a remount.
-  const pairedHostBackends = useCallback(
-    (sessions: WorkspaceState["sessions"]) =>
-      (frontendSessionId: string): string | null => {
-        const followed = sessions[frontendSessionId]?.ownerSessionId;
-        if (followed) return followed;
-        const adopted = adoptedHostIdsRef.current.get(frontendSessionId);
-        if (adopted) return adopted;
-        const backend = sessions[frontendSessionId]?.backendSessionId;
-        return frontendSessionId.startsWith(LAYOUT_SYNC_SESSION_PREFIX) && isPairedProxySessionId(backend)
-          ? frontendSessionId.slice(LAYOUT_SYNC_SESSION_PREFIX.length)
-          : null;
-      },
-    [],
-  );
+  // The host session behind each local proxy this window adopted. A proxy id is derived from its
+  // target, so an entry never goes stale.
+  const adoptedOwnersRef = useRef<Map<string, string>>(new Map());
+  const proxyOwnersVersion = useSyncExternalStore(subscribePairedSessionOwners, pairedSessionOwnersVersion);
+  /**
+   * The host session each pane shows, as far as this window knows it. The document always names
+   * host sessions, never the local proxy ids adopted for them; a pane without one is published
+   * once its owner id arrives.
+   */
+  const pairedHostBackends = useCallback((sessions: WorkspaceState["sessions"]) => {
+    const proxyOf = (session: TerminalSession | undefined) => {
+      const id = session?.backendSessionId ?? session?.lastBackendSessionId;
+      return isPairedProxySessionId(id) ? id : null;
+    };
+    const owners = new Map(adoptedOwnersRef.current);
+    // Two panes on one proxy show one host session, so what one of them knows names both.
+    for (const session of Object.values(sessions)) {
+      const proxy = proxyOf(session);
+      if (proxy && session.ownerSessionId) owners.set(proxy, session.ownerSessionId);
+    }
+    return (frontendSessionId: string): string | null => {
+      const session = sessions[frontendSessionId];
+      if (session?.ownerSessionId) return session.ownerSessionId;
+      const proxy = proxyOf(session);
+      if (!proxy) return null;
+      const owner = owners.get(proxy) ?? owningBackendSessionId(frontendSessionId, proxy);
+      return owner === proxy ? null : owner;
+    };
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -301,7 +301,10 @@ export function useLayoutSync({
     let cancelled = false;
     const stillCurrent = (): boolean => {
       if (cancelled) return false;
-      if (stateRef.current.workspaceId !== undefined && stateRef.current.workspaceId !== workspaceId) return false;
+      const live = stateRef.current;
+      if (live.workspaceId !== undefined && live.workspaceId !== workspaceId) return false;
+      // The store switches worktrees before this hook renders again.
+      if (localWorktreePath !== null && live.activeWorktreePath !== localWorktreePath) return false;
       return wireKeyRef.current === wireKey;
     };
 
@@ -404,7 +407,7 @@ export function useLayoutSync({
           if (adoption.status === "rejected") errorRef.current?.(adoption.reason);
           const hostSessionId = pick.row.target.sessionId;
           const proxySessionId = adoption.status === "fulfilled" ? adoption.value : null;
-          if (proxySessionId) adoptedHostIdsRef.current.set(pick.id, hostSessionId);
+          if (proxySessionId) adoptedOwnersRef.current.set(proxySessionId, hostSessionId);
           const backendSessionId = proxySessionId ?? (pick.rebound ? hostSessionId : null);
           const row = pick.row;
           const epoch = /^(0|[1-9][0-9]*)$/.test(row.target.daemonEpoch) ? row.target.daemonEpoch : null;
@@ -438,54 +441,24 @@ export function useLayoutSync({
     /** Whether a leaf names another local session than the one its pane shows. */
     const renamesLocalLeaf = (doc: SharedLayout): boolean => {
       const { layout, sessions } = stateRef.current;
-      const shown = new Map(
-        Object.values(layout.layoutsByTabId ?? {}).flatMap((tab) => Object.entries(tab?.sessionIdsByLeafId ?? {}))
-          .map(([leafId, sessionId]) => {
-            const session = sessions[sessionId];
-            return [leafId, session ? localPaneSessionId(session) : null] as const;
-          }),
-      );
-      return doc.tabs.some((tab) => {
-        let renamed = false;
-        if (tab.paneTree) {
-          forEachSharedLeaf(tab.paneTree, (leaf) => {
-            const current = shown.get(leaf.leafId);
-            if (current && leaf.backendSessionId && leaf.backendSessionId !== current) renamed = true;
-          });
-        }
-        return renamed;
+      return [...sessionsShownAt(layout, doc)].some(([leaf, sessionId]) => {
+        const current = sessions[sessionId] ? localPaneSessionId(sessions[sessionId]) : null;
+        return Boolean(current && leaf.backendSessionId && leaf.backendSessionId !== current);
       });
     };
     const localTabs = () => readShared(stateRef.current.layout, stateRef.current.sessions);
-    /**
-     * The first document of this worktree for an owner whose own window never wrote one. Only an
-     * owner that restores panes takes it, and only from a complete session list.
-     */
-    const firstDocument = async (local: SharedTab[]): Promise<SharedTab[] | null> => {
-      const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
-      if (!adapter || !remoteWorkspaceId || !wireKey || !hostId || paneContinuitySupport(hostId) === false) return [];
-      // Not negotiated yet, like a partial list below: asked again later.
-      if (paneContinuitySupport(hostId) !== true) return null;
-      const listed = await adapter.sessions(remoteWorkspaceId);
-      if (listed.completeness !== "complete") return null;
-      const { layout, sessions } = stateRef.current;
-      const dead = new Set(Object.values(layout.layoutsByTabId ?? {})
-        .flatMap((tab) => Object.entries(tab?.sessionIdsByLeafId ?? {}))
-        .filter(([, id]) => {
-          const session = sessions[id];
-          return (session?.lifecycle === "exited" || session?.lifecycle === "failed")
-            && !ownerSessionIdOf(session) && !adoptedHostIdsRef.current.has(id);
-        })
-        .map(([leafId]) => leafId));
-      return firstSharedTabs(local, ownerLayoutSessions(listed.sessions, wireKey, project.repoRoot), dead);
-    };
-    const liveSessions = async (): Promise<ReadonlySet<string> | null> => {
+    const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
+    /** Only an owner that restores panes takes a worktree's first document from here. */
+    const canSeed = (): boolean | null =>
+      !wireKey || !hostId ? false : paneContinuitySupport(hostId) ?? null;
+    const ownerSessions = async (): Promise<OwnerSessionList | null> => {
       if (!adapter || !remoteWorkspaceId) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
-      if (listed.completeness !== "complete") return null;
-      return new Set(listed.sessions
-        .filter((row) => row.running || isHeldPane(row.continuity))
-        .flatMap((row) => [row.target.sessionId, ...(row.continuity?.recoveredFrom ? [row.continuity.recoveredFrom] : [])]));
+      const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
+      return {
+        rows: ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees),
+        complete: listed.completeness === "complete",
+      };
     };
     let received = 0;
     // The local tabs when the oldest still-waiting document arrived.
@@ -499,7 +472,8 @@ export function useLayoutSync({
           resolve();
         });
     });
-    const applyRemote = (doc: SharedLayout): void | Promise<void> => {
+    /** Shows `doc` and answers what this window reads back for it. */
+    const applyRemote = (doc: SharedLayout): SharedTab[] | undefined | Promise<SharedTab[] | undefined> => {
       const turn = ++received;
       if (cancelled || !isLocal || !renamesLocalLeaf(doc)) {
         waitingSince = null;
@@ -509,25 +483,30 @@ export function useLayoutSync({
       // The daemon's document can arrive before this window followed a restore: move the panes
       // first, or the new id would replace each with a fresh detached session.
       return followLocalPanesBounded().then(() => {
-        if (turn !== received || !stillCurrent()) return;
+        if (turn !== received || !stillCurrent()) return undefined;
         waitingSince = null;
         // Edits made while the document waited go on top of it.
         const now = localTabs();
-        const tabs = mergeSharedTabs(before, now, doc.tabs);
-        if (canonicalJson(tabs) === canonicalJson(now)) snapshotRef.current = JSON.stringify(now);
-        else applyDocument({ ...doc, tabs });
+        const { view } = mergeLayouts({ base: before, seen: before, mine: now, theirs: doc.tabs });
+        let shown: SharedTab[] | undefined = now;
+        if (canonicalJson(view) === canonicalJson(now)) snapshotRef.current = JSON.stringify(now);
+        else shown = applyDocument({ ...doc, tabs: view });
+        if (canonicalJson(view) === canonicalJson(doc.tabs)) return shown;
         // The loop already holds this document's revision, so the edits publish on top of it.
-        if (canonicalJson(tabs) !== canonicalJson(doc.tabs)) loopRef.current?.localChanged();
+        loopRef.current?.localChanged();
+        return doc.tabs;
       });
     };
 
-    const applyDocument = (doc: SharedLayout) => {
-      if (cancelled) return;
+    const applyDocument = (doc: SharedLayout): SharedTab[] | undefined => {
+      if (!stillCurrent()) return undefined;
       const current = stateRef.current;
-      if (current.workspaceId !== undefined && current.workspaceId !== workspaceId) return;
-      if (wireKeyRef.current !== wireKey) return;
       const minted = new Map<string, TerminalSession>();
-      const resolveLeaf = createLeafSessionResolver(current.sessions, current.layout, doc, (backendSessionId, leaf) => {
+      const hostBackendOf = pairedHostBackends(current.sessions);
+      // A leaf names the host session, so a pane is found by it even while its session does not record it.
+      const named = !isPaired ? current.sessions : Object.fromEntries(Object.entries(current.sessions)
+        .map(([id, session]) => [id, { ...session, ownerSessionId: hostBackendOf(id) ?? undefined }]));
+      const resolveLeaf = createLeafSessionResolver(named, current.layout, doc, (backendSessionId, leaf) => {
         const session = detachedSession(workspaceId, backendSessionId, localWorktreePath, leaf);
         minted.set(session.id, session);
         return session.id;
@@ -535,16 +514,13 @@ export function useLayoutSync({
       // A host that restores panes can name a new session for a leaf this window already shows:
       // the leaf's own frontend session moves there instead of being replaced.
       const moved = new Map<string, string>();
-      const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
-      const boundByLeafId = new Map(
-        hostId && paneContinuitySupport(hostId) === true
-          ? Object.values(current.layout.layoutsByTabId ?? {}).flatMap((tab) => Object.entries(tab?.sessionIdsByLeafId ?? {}))
-          : [],
-      );
+      const boundAt = hostId && paneContinuitySupport(hostId) === true
+        ? sessionsShownAt(current.layout, doc)
+        : new Map<SharedLeaf, string>();
       const resolveSession: typeof resolveLeaf = (backendSessionId, leaf) => {
         const resolved = resolveLeaf(backendSessionId, leaf);
-        const bound = current.sessions[boundByLeafId.get(leaf.leafId) ?? ""];
-        const shown = bound && (ownerSessionIdOf(bound) ?? adoptedHostIdsRef.current.get(bound.id));
+        const bound = current.sessions[boundAt.get(leaf) ?? ""];
+        const shown = bound && (hostBackendOf(bound.id) ?? ownerSessionIdOf(bound));
         // A leaf that resolves to no session has nothing to move to.
         if (resolved === null || !bound || !shown || shown === backendSessionId || moved.has(bound.id)) return resolved;
         if (resolved !== bound.id && !minted.delete(resolved)) return resolved;
@@ -571,18 +547,22 @@ export function useLayoutSync({
         : current.worktreeLayouts;
       // The baseline is what this layout publishes, so applying a document can never replay as
       // a local change (a server-side ratio clamp included) and echo straight back out.
-      const applied = JSON.stringify(readShared(layout, sessions));
-      const unchanged = applied === snapshotRef.current;
+      const shownTabs = readShared(layout, sessions);
+      const applied = JSON.stringify(shownTabs);
+      const unchanged = applied === snapshotRef.current && current.layout === prevLayoutRef.current;
       snapshotRef.current = applied;
       // A document that already matches the local layout is not a change: dispatching it would
       // replace every tab object on each poll.
-      if (unchanged && minted.size === 0 && moved.size === 0) return;
+      if (unchanged && minted.size === 0 && moved.size === 0) return shownTabs;
       const next: WorkspaceState = { ...current, layout, sessions, worktreeLayouts };
       prevLayoutRef.current = layout;
-      recordBackendIds(sessions, prevBackendIdsRef.current);
+      recordPublishedIds(sessions, prevIdsRef.current);
+      // Reads before the next render must see what is now shown.
+      renderedStateRef.current = next;
       dispatchRef.current({ type: "RESTORE_WORKSPACE", state: next });
       showFollowed(current.layout, layout, follow);
       enrichDetached(minted, next, moved);
+      return shownTabs;
     };
 
     /** Brings the live objects of followed tabs to what their tab now names. */
@@ -606,8 +586,8 @@ export function useLayoutSync({
     const loop = createLayoutSyncLoop({
       transport,
       isPaired,
-      ...(isPaired ? { firstDocument, liveSessions } : {}),
-      readLocal: localTabs,
+      ...(isPaired ? { ownerSessions, canSeed } : {}),
+      readLocal: () => (stillCurrent() ? localTabs() : null),
       applyRemote,
       onPublished: (doc) => followRef.current.published(doc),
       onError: (error) => {
@@ -618,28 +598,31 @@ export function useLayoutSync({
     loopRef.current = loop;
     snapshotRef.current = JSON.stringify(readShared(stateRef.current.layout, stateRef.current.sessions));
     prevLayoutRef.current = stateRef.current.layout;
-    recordBackendIds(stateRef.current.sessions, prevBackendIdsRef.current);
+    recordPublishedIds(stateRef.current.sessions, prevIdsRef.current);
     void loop.start();
     return () => {
       cancelled = true;
       loopRef.current = null;
       prevLayoutRef.current = null;
-      prevBackendIdsRef.current.clear();
+      prevIdsRef.current.clear();
       loop.stop();
     };
   }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, project.repoRoot, contentRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 
+  const seenOwnersVersionRef = useRef(proxyOwnersVersion);
   useEffect(() => {
     const loop = loopRef.current;
     if (!loop) return;
     if (
+      seenOwnersVersionRef.current === proxyOwnersVersion &&
       state.layout === prevLayoutRef.current &&
-      backendIdsMatch(state.sessions, prevBackendIdsRef.current)
+      publishedIdsMatch(state.sessions, prevIdsRef.current)
     ) {
       return;
     }
+    seenOwnersVersionRef.current = proxyOwnersVersion;
     prevLayoutRef.current = state.layout;
-    recordBackendIds(state.sessions, prevBackendIdsRef.current);
+    recordPublishedIds(state.sessions, prevIdsRef.current);
     const shared: SharedTab[] = withUnshownTabs(
       followRef.current.outgoing(toSharedLayout(
         state.layout,
@@ -653,5 +636,5 @@ export function useLayoutSync({
     if (key === snapshotRef.current) return;
     snapshotRef.current = key;
     loop.localChanged();
-  }, [state.layout, state.sessions, contentRoot, isPaired, pairedHostBackends]);
+  }, [state.layout, state.sessions, contentRoot, isPaired, pairedHostBackends, proxyOwnersVersion]);
 }

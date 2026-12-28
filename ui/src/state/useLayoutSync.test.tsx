@@ -50,7 +50,7 @@ vi.mock("./layoutSync", async (importOriginal) => {
 
 import { notePaneContinuitySupport, resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
-import { isTerminalTab, type RegisteredProject, type TerminalSession, type WorkspaceTab, type Worktree } from "../lib/types";
+import { createMailPaneContent, createTerminalPaneContent, isTerminalTab, type RegisteredProject, type TerminalSession, type WorkspaceTab, type Worktree } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
 import { applySharedLayoutToState, type SharedLayout, type SharedTab } from "./layoutSync";
 import { useLayoutSync } from "./useLayoutSync";
@@ -1090,7 +1090,7 @@ describe("useLayoutSync fast-path guard", () => {
     expect(syncMocks.localChanged).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps prevLayoutRef and prevBackendIdsRef in sync inside applyRemote so committing remote state hits the fast path", () => {
+  it("keeps prevLayoutRef and prevIdsRef in sync inside applyRemote so committing remote state hits the fast path", () => {
     const initialLayout = createLayoutState([localTerminalTab("tab-1", "s1")], "tab-1");
     const initialState = makeState(initialLayout, {
       s1: makeSession("s1", "backend-1"),
@@ -1181,6 +1181,135 @@ describe("useLayoutSync restored panes", () => {
 
     expect(Object.keys(enrichedRestores(calls)[0].state.sessions)).toContain("layout-sync:backend-10");
     expect(calls.map((action) => action.type)).not.toContain("REBIND_SESSION_BACKEND");
+    unmount();
+  });
+});
+
+describe("useLayoutSync paired panes the document cannot name yet", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mocks.pairedTerminalReattach.mockResolvedValue(null);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    mocks.pairedTerminalReattach.mockReset();
+    resetPaneContinuitySupport();
+  });
+  const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+
+  /** A paired owner that keeps what is put; a read waits for a newer document. */
+  function pairedOwner(initial: SharedLayout, running: string[]) {
+    let stored = initial;
+    let wake: (() => void)[] = [];
+    const list = { running, completeness: "complete" };
+    const save = (tabs: SharedTab[]) => {
+      stored = { ...stored, revision: stored.revision + 1, tabs };
+      for (const waiter of wake.splice(0)) waiter();
+    };
+    const adapter = {
+      context: { hostId: "host-1", generation: "3" },
+      layoutGet: async (_workspaceId: string, after?: number, worktreeKey?: string) => {
+        while (after === stored.revision) await new Promise<void>((resolve) => { wake.push(resolve); });
+        return { layout: { ...stored, worktreeKey } };
+      },
+      layoutPut: vi.fn(async (_workspaceId: string, base: number, tabs: unknown, worktreeKey?: string) => {
+        const conflict = base !== stored.revision;
+        if (!conflict) save(tabs as SharedTab[]);
+        return { layout: { ...stored, worktreeKey }, conflict };
+      }),
+      sessions: async () => ({
+        completeness: list.completeness,
+        sessions: list.running.map((id) => ({ ...hostSessionRow(id).sessions[0], continuity: null })),
+      }),
+    } as unknown as PairedDaemonProjectAdapter;
+    return { adapter, list, save, stored: () => stored };
+  }
+
+  const paired = (id: string, ownerSessionId?: string): TerminalSession => ({
+    id, cwd: "/host/worktree", workspaceId: "ws", worktree: null, lifecycle: "working", processState: "running",
+    backendSessionId: `daemon-session:${id}`, ...(ownerSessionId ? { ownerSessionId } : {}),
+  });
+  const showing = (sessions: TerminalSession[]): WorkspaceState => ({
+    ...stateWith([featureWorktree], featureWorktree.path),
+    sessions: Object.fromEntries(sessions.map((session) => [session.id, session])),
+    layout: createLayoutState(sessions.map((session) => ({ id: `tab-${session.id}`, label: session.id, sessionId: session.id })), `tab-${sessions[0].id}`),
+  });
+  const backends = (layout: SharedLayout) =>
+    [...JSON.stringify(layout.tabs).matchAll(/"backendSessionId":"([^"]*)"/g)].map((match) => match[1]).sort();
+  function current(handle: Handle): WorkspaceState {
+    const states: WorkspaceState[] = [];
+    act(() => handle.setState((state) => {
+      states.push(state);
+      return state;
+    }));
+    return states[states.length - 1];
+  }
+
+  it("publishes a new pane when its owner id arrives and never its proxy id", async () => {
+    const owner = pairedOwner(doc(1, [terminalTab("near", "near")]), ["near", "owner-new"]);
+    const { handle, unmount } = renderSync({ project: pairedProject(), adapter: owner.adapter, state: showing([paired("new")]) });
+    await settle();
+    expect(backends(owner.stored())).toEqual(["near"]);
+    expect(current(handle).layout.tabs.map((tab) => tab.id).sort()).toEqual(["near", "tab-new"]);
+
+    act(() => handle.setState((state) => ({
+      ...state, sessions: { ...state.sessions, new: { ...state.sessions.new, ownerSessionId: "owner-new" } },
+    })));
+    await settle();
+    expect(backends(owner.stored())).toEqual(["near", "owner-new"]);
+    expect(JSON.stringify(vi.mocked(owner.adapter.layoutPut).mock.calls)).not.toContain("daemon-session:");
+    expect(Object.values(current(handle).layout.layoutsByTabId?.["tab-new"]?.sessionIdsByLeafId ?? {})).toEqual(["new"]);
+    unmount();
+  });
+
+  it("writes the first document beside a Mail split and keeps that pane when documents arrive", async () => {
+    notePaneContinuitySupport("host-1", ["paneContinuityV1"]);
+    const owner = pairedOwner(doc(0), ["owner-a"]);
+    const state = showing([paired("a", "owner-a")]);
+    state.layout = {
+      ...state.layout,
+      layoutsByTabId: {
+        "tab-a": {
+          root: {
+            type: "split", direction: "vertical", ratio: 0.5,
+            first: { type: "leaf", leafId: "shell" }, second: { type: "leaf", leafId: "mail" },
+          },
+          activeLeafId: "shell",
+          expandedLeafId: null,
+          sessionIdsByLeafId: { shell: "a", mail: "" },
+          contentsByLeafId: { shell: createTerminalPaneContent("a"), mail: createMailPaneContent() },
+        },
+      },
+    };
+    const { handle, unmount } = renderSync({ project: pairedProject(), adapter: owner.adapter, state });
+    await settle();
+    expect(backends(owner.stored())).toEqual(["owner-a"]);
+
+    owner.list.running.push("b");
+    owner.save([...owner.stored().tabs, terminalTab("b", "b")]);
+    await settle();
+    const { layout } = current(handle);
+    expect(layout.tabs.map((tab) => tab.id)).toEqual(["tab-a", "b"]);
+    expect(layout.layoutsByTabId?.["tab-a"]?.contentsByLeafId?.mail).toEqual({ kind: "mail" });
+    expect(layout.layoutsByTabId?.["tab-a"]?.sessionIdsByLeafId.shell).toBe("a");
+    expect(backends(owner.stored())).toEqual(["b", "owner-a"]);
+    unmount();
+  });
+
+  it("keeps a pane open and unpublished until a complete list says whether it runs", async () => {
+    const owner = pairedOwner(doc(1, [terminalTab("near", "near")]), ["near"]);
+    owner.list.completeness = "partial";
+    const { handle, unmount } = renderSync({
+      project: pairedProject(), adapter: owner.adapter, state: showing([paired("stale", "owner-stale")]),
+    });
+    await settle();
+    expect(backends(owner.stored())).toEqual(["near"]);
+    expect(current(handle).layout.tabs.map((tab) => tab.id).sort()).toEqual(["near", "tab-stale"]);
+
+    owner.list.completeness = "complete";
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(backends(owner.stored())).toEqual(["near"]);
+    expect(current(handle).layout.tabs.map((tab) => tab.id)).toEqual(["near"]);
     unmount();
   });
 });
