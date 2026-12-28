@@ -3244,6 +3244,7 @@ async fn a_disabled_policy_refuses_injection() {
             supervisor_fence: None,
             supervisor_account: None,
             supervisor_id: None,
+            expected_conversation_id: None,
         }))
     };
 
@@ -3454,6 +3455,7 @@ async fn a_paired_send_with_a_stale_fence_is_refused_before_typing() {
             supervisor_fence: Some(4),
             supervisor_account: Some("user-1".into()),
             supervisor_id: None,
+            expected_conversation_id: None,
         })),
     )
     .await;
@@ -3521,6 +3523,7 @@ async fn a_paired_send_with_a_stale_fence_is_refused_before_typing() {
             supervisor_fence: Some(9),
             supervisor_account: Some("user-1".into()),
             supervisor_id: Some("../work".into()),
+            expected_conversation_id: None,
         })),
     )
     .await;
@@ -3550,6 +3553,7 @@ async fn a_paired_send_with_a_stale_fence_is_refused_before_typing() {
             supervisor_fence: None,
             supervisor_account: None,
             supervisor_id: None,
+            expected_conversation_id: None,
         })),
     )
     .await;
