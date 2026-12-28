@@ -6,12 +6,14 @@ import { remoteHostStore } from "../state/remoteHostStore";
 import type { WorkspaceAction, WorkspaceState } from "../state/workspaceStore";
 import {
   findReplacementRow,
+  isPaneEnded,
   isRemoteSessionGoneCode,
   paneContinuitySupport,
 } from "./paneContinuity";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
+import { isPairedProxySessionId } from "./remoteProject";
 import { describeTerminal, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
-import type { PaneContinuity } from "./types";
+import type { PaneContinuity, TerminalSession } from "./types";
 
 export type PairedOwnerAdapter = Pick<PairedDaemonProjectAdapter, "context" | "capabilities" | "sessions" | "session">;
 
@@ -109,6 +111,43 @@ async function ownerReplacementId(
   }
 }
 
+/** A pane whose owner is still bringing it back, or whose new process is not attached yet. */
+export function isAwaitingOwner(session: TerminalSession): boolean {
+  if (!session.continuity || session.lifecycle === "exited") return false;
+  return session.continuity.state === "restoring" || !isPairedProxySessionId(session.backendSessionId);
+}
+
+/**
+ * Reads the owner's rows for a pane that is awaiting it: attaches the pane once its process runs,
+ * and ends it with the owner's reason when the restore gave up.
+ */
+export async function followRestoringPane(
+  context: PairedPaneContext,
+  project: PairedPaneProject,
+  pane: PairedPaneBinding & { backendSessionId: string },
+): Promise<void> {
+  const { workspaceId, remoteWorkspaceId } = project;
+  const { sessionId, backendSessionId } = pane;
+  const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
+  const ownerId = ownerSessionIdOf(context.getState(workspaceId)?.sessions[sessionId]);
+  if (!hostId || !remoteWorkspaceId || !ownerId) return;
+  const owner = (context.ownerFor ?? pairedOwner)(hostId);
+  if (!owner) return;
+  await owner.capabilities();
+  const rows = (await owner.sessions(remoteWorkspaceId)).sessions;
+  if (context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId !== backendSessionId) return;
+  const row = findReplacementRow(rows, ownerId) ?? rows.find((candidate) => candidate.target.sessionId === ownerId);
+  if (!row) {
+    await settleLostPairedPane(context, project, pane);
+  } else if (row.running) {
+    await followOwnerSession(context, owner, workspaceId, pane, row);
+  } else if (row.continuity) {
+    const ended = isPaneEnded(row.continuity);
+    context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
+      continuity: row.continuity, ownerSessionId: row.target.sessionId, reconnecting: !ended, ended });
+  }
+}
+
 const inFlight = new Map<string, Promise<LostPaneOutcome>>();
 
 /**
@@ -171,8 +210,12 @@ export function settleLostPairedPane(
         return await followOwnerSession(context, owner, workspaceId, pane, row) ? "rebound" : "waiting";
       }
       if (row.continuity?.state === "restoring") return wait(row.continuity);
-      // The owner keeps the pane but has no process for it: show why.
-      if (row.continuity) note(row.continuity, row.target.sessionId, false);
+      // The owner keeps the pane but has no process for it: show why, do not lose it.
+      if (row.continuity && isPaneEnded(row.continuity)) {
+        context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
+          continuity: row.continuity, ownerSessionId: row.target.sessionId, reconnecting: false, ended: true });
+        return "waiting";
+      }
     }
     return stillBound() ? lose() : "waiting";
   };

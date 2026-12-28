@@ -155,7 +155,14 @@ impl DaemonSessionService {
                     break;
                 };
                 let service = Arc::clone(&self);
-                running.push(async move { service.restore_queued(queued).await }.boxed());
+                running.push(
+                    async move {
+                        let session_id = queued.restore.session_id.clone();
+                        service.restore_queued(queued).await;
+                        service.publish_settled_pane(&session_id);
+                    }
+                    .boxed(),
+                );
             }
             if settled && running.is_empty() {
                 return;
@@ -263,8 +270,12 @@ impl DaemonSessionService {
             return forwarded;
         }
         // A restore that has started is not cancelled with its caller.
-        ferryx_foundation::task::spawn(async move { service.retry_restore(&session_id).await })
-            .await
+        ferryx_foundation::task::spawn(async move {
+            let result = service.retry_restore(&session_id).await;
+            service.publish_settled_pane(&session_id);
+            result
+        })
+        .await
             .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".to_string())?
     }
 

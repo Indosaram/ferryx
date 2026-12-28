@@ -4,7 +4,7 @@ import {
   createPairedDaemonProjectAdapter,
   type PairedDaemonProjectAdapter,
 } from "../lib/pairedDaemonProject";
-import { paneContinuitySupport } from "../lib/paneContinuity";
+import { isPaneEnded, paneContinuitySupport } from "../lib/paneContinuity";
 import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { isPairedProxySessionId } from "../lib/remoteProject";
 import { layoutGet, layoutPut, pairedTerminalReattach } from "../lib/tauri";
@@ -312,6 +312,7 @@ export function useLayoutSync({
             dispatchRef.current({
               type: "PANE_CONTINUITY", sessionId, backendSessionId: session.backendSessionId,
               continuity: row.continuity, ownerSessionId: hostSessionId, reconnecting: row.continuity.state === "restoring",
+              ended: isPaneEnded(row.continuity),
             });
           }
         }
@@ -341,7 +342,11 @@ export function useLayoutSync({
         // (never spawning) so the ordinary attach path can show it. A pane whose adoption fails
         // keeps the host identity and its unattached state.
         const adoptions = await Promise.allSettled(
-          picks.map((pick) => pairedTerminalReattach({ ...adapter.context, target: pick.row.target })),
+          // There is nothing to attach to while the owner keeps a pane without a process; the
+          // paired watcher attaches it once the owner's row runs.
+          picks.map((pick) => pick.row.continuity && !pick.row.running
+            ? Promise.resolve(null)
+            : pairedTerminalReattach({ ...adapter.context, target: pick.row.target })),
         );
         if (!stillCurrent()) return;
         const base = currentBase();

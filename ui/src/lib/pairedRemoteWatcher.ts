@@ -1,5 +1,5 @@
 import { isRemoteSessionGoneCode } from "./paneContinuity";
-import { settleLostPairedPane, type PairedPaneContext } from "./pairedPaneRebind";
+import { followRestoringPane, isAwaitingOwner, settleLostPairedPane, type PairedPaneContext } from "./pairedPaneRebind";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -495,6 +495,12 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
               backendSessionId: session.backendSessionId,
             });
           }
+          continue;
+        }
+        // A pane its owner is restoring has no connection to retry: read the owner's rows.
+        if (isAwaitingOwner(session)) {
+          void followRestoringPane(options, project, { sessionId: session.id, backendSessionId: session.backendSessionId })
+            .catch((error: unknown) => console.warn("Restoring paired pane is not readable yet:", error));
           continue;
         }
         const stateNeedsNudge =

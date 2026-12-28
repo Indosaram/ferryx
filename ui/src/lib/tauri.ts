@@ -272,8 +272,6 @@ export type TerminalDescribeResult = {
   cols: number;
   rows: number;
   running: boolean;
-  /** See `Session.continuity`; absent from older daemons. */
-  continuity?: import("./types").PaneContinuity | null;
   startSequence?: number | null;
   endSequence?: number | null;
   /** Milliseconds since the daemon last read PTY output. Null/absent = unknown. */
@@ -291,6 +289,7 @@ export type TerminalDescribeResult = {
   targetEpoch?: string | null;
   /** Whether this describes a paired proxy actor whose running=false is connection loss (INV-4). */
   isPairedProxy?: boolean | null;
+  /** See `Session.continuity`; absent from older daemons. */
   continuity?: PaneContinuity | null;
 };
 

@@ -1544,6 +1544,8 @@ describe("App paired recovery boundary", () => {
     });
     native.pairedTerminalReattach.mockResolvedValue("paired-proxy-456");
     await renderRestoredApp();
+    // The store keys hosts by hostId; the owner is only asked when it is found under that key.
+    remoteHostStore.setState((state) => ({ ...state, hosts: { [PAIRED_HOST_ID]: state.hosts["host-a"]! } }));
     notePaneContinuitySupport(PAIRED_HOST_ID, ["paneContinuityV1"]);
     ownerOverride.current = {
       context: { hostId: PAIRED_HOST_ID, generation: "1" },

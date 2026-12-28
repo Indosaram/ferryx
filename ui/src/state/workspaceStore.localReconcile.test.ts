@@ -859,6 +859,40 @@ describe("restored local panes", () => {
     });
   });
 
+  it.each([
+    ["starts", { running: true, incarnation: "incarnation-new", continuity: { state: "restored", owned: true } },
+      { incarnation: "incarnation-new", continuity: { state: "restored" } }],
+    ["fails", { running: false, continuity: { state: "failed", owned: true, reason: "spawn_failed" } },
+      { lifecycle: "exited", continuity: { state: "failed", reason: "spawn_failed" } }],
+  ])("follows a pane first seen while restoring that then %s", async (_name, settled, expected) => {
+    const clock = virtualRecoveryClock();
+    setLocalRecoveryClockForTests(clock);
+    const restoring = { state: "restoring" as const, owned: true };
+    setWorkspaceSnapshot("local", stateWith([{ ...session("first-s", "local", "first-b"),
+      incarnation: null, daemonEpoch: null, lifecycle: "starting", continuity: restoring }]));
+    listTerminalSessionsMock.mockResolvedValue([{ sessionId: "first-b", running: false, continuity: restoring }]);
+    describeTerminalMock.mockReset();
+    describeTerminalMock.mockResolvedValue({ sessionId: "first-b", running: false, daemonEpoch: "epoch-new", ...settled });
+    const retry = clock.waitForTimer(250);
+    setLocalRecoveryPersistence(async () => {});
+    await retry;
+
+    listTerminalSessionsMock.mockResolvedValue([{ sessionId: "first-b", daemonEpoch: "epoch-new", ...settled }]);
+    const followed = clock.waitForSignal((resolve) => {
+      const unsubscribe = subscribeWorkspaceSnapshots(() => {
+        const current = getWorkspaceSnapshot("local")?.sessions["first-s"];
+        if (current?.continuity?.state === "restoring") return;
+        if (_name === "fails" && current?.lifecycle !== "exited") return;
+        unsubscribe();
+        resolve();
+      });
+    });
+    clock.advanceBy(250);
+    await followed;
+
+    expect(getWorkspaceSnapshot("local")?.sessions["first-s"]).toMatchObject(expected);
+  });
+
   it("leaves panes alone when the daemon reports no continuity", async () => {
     const state = stateWith([session("old-s", "local", "old-b")]);
     setWorkspaceSnapshot("local", state);
