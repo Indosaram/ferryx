@@ -16,6 +16,7 @@ use crate::paired_host::client::{
 use crate::paired_host::service::PairedHostService;
 use crate::remote::machine_protocol as m;
 use ferryx_foundation::ipc_error::IpcError;
+use ferryx_remote_gateway::machine_backend::MachineSpawnFailure;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -484,7 +485,10 @@ impl DaemonSessionService {
     }
 
     /// Asks the target to restore the session of a pending leaf again.
-    pub(crate) async fn retry_pending_pane(&self, id: &str) -> Option<Result<(), String>> {
+    pub(crate) async fn retry_pending_pane(
+        &self,
+        id: &str,
+    ) -> Option<Result<(), MachineSpawnFailure>> {
         let (host, session) = pending_parts(id)?;
         let workspace = self
             .ssh_documents
@@ -515,7 +519,18 @@ impl DaemonSessionService {
             self.layout_generation
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
-        Some(restored.map(|_| ()).map_err(|error| error.code))
+        Some(restored.map(|_| ()).map_err(|error| {
+            // The host names what still runs the pane's agent.
+            let survivor = error.machine_error.as_ref().and_then(|refused| {
+                let pid = refused.details.get("survivorPid")?.as_u64()?;
+                let command = refused.details.get("survivorCommand")?.as_str()?;
+                Some((u32::try_from(pid).ok()?, command.to_owned()))
+            });
+            MachineSpawnFailure {
+                survivor,
+                ..error.code.into()
+            }
+        }))
     }
 
     fn holds_unsettled(&self, layout: &m::SharedLayout) -> bool {

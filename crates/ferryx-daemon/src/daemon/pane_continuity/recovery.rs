@@ -299,7 +299,12 @@ fn classify(
         PaneState::NotRunning => return Verdict::Keep,
     }
     adopt_unobserved_agent(record);
-    let alive = record.processes.iter().any(process_alive);
+    // Only a living agent keeps an agent pane from coming back; any process keeps a shell pane.
+    let alive = if record.kind == PaneKind::Agent && record.agent_type.is_some() {
+        living_agent(record).is_some()
+    } else {
+        record.processes.iter().any(process_alive)
+    };
     // A handover only continues the restores its predecessor had not started.
     if evidence.handover && (record.state != PaneState::Restoring || alive) {
         return Verdict::Keep;

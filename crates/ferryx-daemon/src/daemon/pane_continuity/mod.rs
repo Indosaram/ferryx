@@ -3,6 +3,7 @@
 
 pub mod generation;
 mod listing;
+pub(crate) use listing::end_processes;
 pub mod records;
 pub mod recovery;
 pub mod resume;

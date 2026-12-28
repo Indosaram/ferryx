@@ -12,6 +12,7 @@ use crate::daemon::protocol::{PaneContinuityState, PANE_NOT_RESTORABLE};
 use crate::daemon::session_service::{DaemonSessionService, SpawnOptions};
 use crate::remote::machine_protocol::SharedPane;
 use crate::worktree::WorktreeIdentity;
+use ferryx_remote_gateway::machine_backend::MachineSpawnFailure;
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use std::{
     path::Path,
@@ -288,14 +289,15 @@ impl DaemonSessionService {
     }
 
     /// `RetryPaneRestore`: reopens a failed or interrupted pane that has no process. Succeeds
-    /// without doing anything while the pane runs or is being restored. The error is a wire code.
-    pub async fn retry_pane_restore(&self, session_id: &str) -> Result<(), String> {
+    /// without doing anything while the pane runs or is being restored. The refusal is a wire
+    /// code, with the living agent's pid and command when that is what blocks the retry.
+    pub async fn retry_pane_restore(&self, session_id: &str) -> Result<(), MachineSpawnFailure> {
         let Some(service) = self.this.upgrade() else {
             return Err(UNAVAILABLE.into());
         };
         let session_id = session_id.to_string();
         if let Some(forwarded) = Box::pin(service.retry_pending_pane(&session_id)).await {
-            return forwarded;
+            return forwarded.map_err(Into::into);
         }
         // A restore that has started is not cancelled with its caller.
         ferryx_foundation::task::spawn(async move {
@@ -319,19 +321,24 @@ impl DaemonSessionService {
         .map_err(|_| UNAVAILABLE.to_string())
     }
 
-    async fn retry_restore(&self, session_id: &str) -> Result<(), String> {
+    async fn retry_restore(&self, session_id: &str) -> Result<(), MachineSpawnFailure> {
         let _one = self.recovery.retry.lock().await;
         let id = self.pane_records.current_id(session_id);
         let existing = self.pane_records.get(&id);
-        let agent_lives = match existing.clone() {
+        let survivor = match existing.clone() {
             Some(record) if record.kind == PaneKind::Agent => {
                 ferryx_foundation::task::spawn_blocking(move || {
-                    recovery::living_agent(&record).is_some()
+                    recovery::living_agent(&record).map(|(process, command)| {
+                        (
+                            process.pid,
+                            command.unwrap_or_else(|| "unknown command".into()),
+                        )
+                    })
                 })
                 .await
                 .map_err(|error| error.to_string())?
             }
-            _ => false,
+            _ => None,
         };
         let unrecorded = match existing {
             Some(record) => match record.state {
@@ -339,13 +346,19 @@ impl DaemonSessionService {
                 // An agent whose process survived must not get a second one.
                 PaneState::NotRunning
                     if record.kind == PaneKind::Shell
-                        || (recovery::resumable(&record) && !agent_lives) =>
+                        || (recovery::resumable(&record) && survivor.is_none()) =>
                 {
                     // Refused with the record unchanged, so a later start can still restore it.
                     if self.workspace_is_gone(record).await? {
                         return Err(PANE_NOT_RESTORABLE.into());
                     }
                     None
+                }
+                PaneState::NotRunning => {
+                    return Err(MachineSpawnFailure {
+                        survivor,
+                        ..PANE_NOT_RESTORABLE.into()
+                    })
                 }
                 _ => return Err(PANE_NOT_RESTORABLE.into()),
             },
@@ -395,7 +408,7 @@ impl DaemonSessionService {
         self.recovery.forget_orphan(&id);
         self.republish_layouts().await;
         if record.kind == PaneKind::Agent {
-            return Box::pin(self.resume_pane(record, None)).await;
+            return Ok(Box::pin(self.resume_pane(record, None)).await?);
         }
         let (options, restore) = shell_spawn(&record).await;
         match Box::pin(self.handle_restore_spawn(

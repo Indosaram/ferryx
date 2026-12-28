@@ -201,7 +201,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         }
     }
     // What still runs a conversation without a session, so the user can find and end it.
-    if code == "AGENT_SESSION_CONFLICT" {
+    if matches!(code, "AGENT_SESSION_CONFLICT" | "PANE_NOT_RESTORABLE") {
         if let Some(pid) = error
             .details
             .get("survivorPid")

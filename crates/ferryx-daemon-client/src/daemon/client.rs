@@ -6586,9 +6586,19 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
         match resp {
             DaemonResponse::RetryPaneRestoreOk => Ok(()),
-            DaemonResponse::Error { message, code, .. } => {
+            DaemonResponse::Error {
+                message,
+                code,
+                details,
+            } => {
+                // What still runs the pane's agent, when that is why the retry was refused.
+                let mut merged = match details {
+                    Some(serde_json::Value::Object(details)) => details,
+                    _ => serde_json::Map::new(),
+                };
+                merged.insert("code".into(), serde_json::json!(code));
                 Err(IpcError::new(IpcErrorCode::InternalError, message)
-                    .with_details(serde_json::json!({ "code": code })))
+                    .with_details(merged.into()))
             }
             _ => Err(IpcError::new(
                 IpcErrorCode::InternalError,

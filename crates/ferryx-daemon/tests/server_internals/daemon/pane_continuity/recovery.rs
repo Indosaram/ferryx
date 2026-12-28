@@ -268,6 +268,49 @@ async fn a_standalone_tab_survives_the_recovery_layout_rewrite() {
     assert_eq!(daemon.layout().tabs.get(1), Some(&file));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_leftover_shell_does_not_keep_a_lost_agent_pane_from_resuming() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut shell = std::process::Command::new("/bin/sh")
+        .args(["-c", "read _"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let leftover = vec![PaneProcess {
+        pid: shell.id(),
+        start_time: ferryx_foundation::util::process_start_time(shell.id()),
+    }];
+    let mut agent = host.pane("agent");
+    agent.kind = PaneKind::Agent;
+    agent.agent_type = Some("claude".into());
+    agent.provider_session = Some(conversation("conversation-1"));
+    agent.processes = leftover.clone();
+    // A shell pane keeps the rule that any living process keeps it from coming back.
+    let mut plain = host.pane("shell");
+    plain.processes = leftover;
+    daemon.seed(vec![agent, plain]).await;
+
+    let queued = daemon.plan().await;
+
+    assert_eq!(queued.len(), 1);
+    assert!(matches!(
+        &queued[0].startup,
+        Some(TerminalStartup::AgentResume { .. })
+    ));
+    assert_eq!(
+        continuity(&daemon.record("shell")),
+        (
+            PaneState::NotRunning,
+            PaneContinuityState::Interrupted,
+            Some(REASON_PROCESS_SURVIVED)
+        )
+    );
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+}
+
 #[tokio::test]
 async fn a_lost_agent_pane_is_queued_with_its_resume_startup() {
     let host = Host::new();
@@ -1077,7 +1120,7 @@ async fn time_a_daemon_was_down_does_not_reset_the_attempts() {
 /// after a daemon died before it observed that agent. Returns the child's recorded identity and,
 /// with `program`, the pipe the surviving program reads until it is dropped.
 #[cfg(unix)]
-fn lost_leader(
+pub(super) fn lost_leader(
     bin: &Path,
     program: Option<&str>,
 ) -> (PaneProcess, Option<std::process::ChildStdin>) {
