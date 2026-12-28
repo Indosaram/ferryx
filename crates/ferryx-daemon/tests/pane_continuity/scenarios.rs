@@ -20,6 +20,8 @@ struct Pane {
     leaf: String,
     session: String,
     conversation: Option<String>,
+    /// The stub that started for this pane.
+    pid: u64,
 }
 
 fn conversation(index: u32) -> String {
@@ -70,26 +72,100 @@ async fn spawn(pair: &Pair, leaf: &str, agent: Option<u32>) -> Pane {
     let DaemonResponse::SpawnOk { session_id, .. } = response else {
         panic!("spawn {leaf}: {response:?}");
     };
-    pair.stubs
-        .until(leaf, |stubs| stubs.len() > before)
-        .await;
+    let pid = started(pair, leaf, before, conversation.as_deref()).await;
     Pane {
         leaf: leaf.to_string(),
         session: session_id,
         conversation,
+        pid,
     }
 }
 
-/// The stub process of a pane spawned or restored most recently for its kind.
+/// Waits for the stub of one new pane: the process running `conversation`, or a shell in the
+/// project. Other processes a spawn may start are not it.
+async fn started(pair: &Pair, what: &str, before: usize, conversation: Option<&str>) -> u64 {
+    let project = pair.owner.project().canonicalize().ok();
+    let pane_stub = |stub: &Stub| {
+        stub.alive
+            && match conversation {
+                Some(id) => stub.args.contains(id),
+                None => {
+                    stub.role == "shell"
+                        && std::path::Path::new(&stub.cwd).canonicalize().ok() == project
+                }
+            }
+    };
+    pair.stubs
+        .until(what, |stubs| stubs.iter().skip(before).any(pane_stub))
+        .await;
+    let all = pair.stubs.all();
+    all.iter()
+        .skip(before)
+        .find(|stub| pane_stub(stub))
+        .unwrap_or_else(|| panic!("the process of {what} ended at once: {all:?}"))
+        .pid
+}
+
+/// The live stub of a pane: by conversation, which survives a restore, or by its own process.
 fn process(pair: &Pair, pane: &Pane) -> Stub {
     let all = pair.stubs.all();
-    let mut matching = all.into_iter().filter(|stub| match &pane.conversation {
-        Some(id) => stub.alive && stub.args.contains(id),
-        None => stub.alive && stub.role == "shell",
-    });
-    matching
-        .next_back()
-        .unwrap_or_else(|| panic!("no live process for {}", pane.leaf))
+    all.iter()
+        .rev()
+        .find(|stub| {
+            stub.alive
+                && match &pane.conversation {
+                    Some(id) => stub.args.contains(id),
+                    None => stub.pid == pane.pid,
+                }
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no live process for {}: {all:?}", pane.leaf))
+}
+
+/// A killed daemon's panes hang up after it; a restart before they ended would find survivors.
+async fn panes_hung_up(pair: &Pair) {
+    pair.stubs
+        .until("the killed daemon's processes to end", |stubs| {
+            stubs.iter().all(|stub| !stub.alive)
+        })
+        .await;
+}
+
+/// The owner's pane record of `session` once `done` holds for it. The records file has no change
+/// feed, so it is re-read.
+async fn record_until(pair: &Pair, what: &str, session: &str, done: impl Fn(&Value) -> bool) {
+    fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_name() == "pane-records.v1.json" {
+                return Some(path);
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    eprintln!("step: {what}");
+    let mut last = Value::Null;
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let found = tokio::time::timeout(WAIT, async {
+        loop {
+            tick.tick().await;
+            let file = find(&pair.owner.root).and_then(|path| std::fs::read(path).ok());
+            if let Some(file) = file {
+                let file: Value = serde_json::from_slice(&file).unwrap_or_default();
+                last = file["records"][session].clone();
+                if done(&last) {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("timed out waiting for {what}: {last}"));
 }
 
 fn leaf(pane: &Pane) -> Value {
@@ -388,8 +464,20 @@ async fn forced_kill(ignore_hangup: bool) {
     let (panes, before) = standard_layout(&pair).await;
     let mut layout = before.clone();
     pair.viewer.kill();
+    if ignore_hangup {
+        // A survivor is known by the agent process the daemon observed beside the pane's child.
+        for pane in panes.iter().filter(|pane| pane.conversation.is_some()) {
+            record_until(&pair, "the agent process to be recorded", &pane.session, |record| {
+                record["processes"].as_array().is_some_and(|list| list.len() > 1)
+            })
+            .await;
+        }
+    }
     for round in 1..=2 {
         pair.owner.kill();
+        if !ignore_hangup {
+            panes_hung_up(&pair).await;
+        }
         pair.restart_owner().await;
         if ignore_hangup {
             // A survivor keeps the conversation: it must never be resumed beside itself.
@@ -413,8 +501,14 @@ async fn forced_kill(ignore_hangup: bool) {
             }
         } else {
             layout = assert_restored(&pair, &panes, &layout).await;
-            for pane in panes.iter().filter_map(|pane| pane.conversation.as_ref()) {
-                assert_eq!(pair.stubs.starts(pane), 1 + round, "one resume per loss");
+            for id in panes.iter().filter_map(|pane| pane.conversation.as_ref()) {
+                // A resumed process connects after its row already reads `restored`.
+                pair.stubs
+                    .until("the resume of this round", |stubs| {
+                        stubs.iter().filter(|stub| stub.args.contains(id)).count() > round
+                    })
+                    .await;
+                assert_eq!(pair.stubs.starts(id), 1 + round, "one resume per loss");
             }
         }
     }
@@ -443,6 +537,7 @@ async fn scenario_c_offline_client_returns_after_recovery() {
     assert_eq!(leaves(&viewer_layout(&pair, None).await.1), leaves(&before));
     pair.viewer.kill();
     pair.owner.kill();
+    panes_hung_up(&pair).await;
     pair.restart_owner().await;
     let restored = assert_restored(&pair, &panes, &before).await;
     pair.viewer.start().await;
@@ -465,7 +560,8 @@ async fn scenario_c_offline_client_returns_after_recovery() {
 async fn scenario_d_closed_and_exited_panes_stay_gone() {
     let mut pair = Pair::start().await;
     let closed = spawn(&pair, "closed", Some(1)).await;
-    let exited = spawn(&pair, "exited", Some(2)).await;
+    // A shell: an agent's pane goes on to a return shell when the agent exits.
+    let exited = spawn(&pair, "exited", None).await;
     // An agent that quit while its shell stays open.
     let quit = spawn(&pair, "quit", None).await;
     let kept = spawn(&pair, "kept", None).await;
@@ -477,7 +573,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     .await;
     let quit_conversation = conversation(3);
     write_transcript(&pair, &quit_conversation);
-    let quit_pid = pair.stubs.all()[2].pid;
+    let quit_pid = quit.pid;
     pair.stubs.tell(
         quit_pid,
         &format!("osc working;agent=claude;session={quit_conversation}"),
@@ -488,7 +584,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
         .request(json!({"type": "close", "sessionId": closed.session, "removePanes": true}))
         .await;
     assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
-    let exit_pid = process(&pair, &exited).pid;
+    let exit_pid = exited.pid;
     pair.stubs.tell(exit_pid, "exit 0");
     pair.stubs
         .until("exit 0", |stubs| {
@@ -499,8 +595,13 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
         leaves(tabs).iter().all(|row| row.2 != closed.session)
     })
     .await;
+    record_until(&pair, "the exit to be recorded", &exited.session, |record| {
+        record["state"] == "exited"
+    })
+    .await;
     // Rebooted within 30 s of the exit.
     pair.owner.kill();
+    panes_hung_up(&pair).await;
     pair.owner.reboot_clock();
     pair.restart_owner().await;
     let tabs = owner_layout_until(&pair, "kept shell to be replaced", |tabs| {
@@ -512,9 +613,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     for gone in ["closed", "exited"] {
         assert!(leaves(&tabs).iter().all(|row| row.1 != gone), "{gone}: {tabs}");
     }
-    for index in [1, 2] {
-        assert_eq!(pair.stubs.starts(&conversation(index)), 1);
-    }
+    assert_eq!(pair.stubs.starts(&conversation(1)), 1);
     let session = session_of(&tabs, "quit");
     let row = session_row_until(&pair, &session, |row| {
         row["continuity"]["state"] == "interrupted"
@@ -576,7 +675,7 @@ async fn order_and_mark(pair: &Pair, pane: &Pane) -> Value {
     let put = client.workspace_view_put(
         WORKSPACE,
         view["revision"].as_u64().unwrap(),
-        Some(vec!["second".into(), "first".into()]),
+        Some(vec!["wt:second".into(), "main".into()]),
         Vec::new(),
     );
     bounded("the workspace view put", put)
@@ -643,6 +742,7 @@ async fn scenario_g_handover_while_restores_are_queued() {
     publish_from_owner(&pair, json!(tabs)).await;
     let before = owner_layout(&pair, None).await.1;
     pair.owner.kill();
+    panes_hung_up(&pair).await;
     pair.restart_owner().await;
     let planned = owner_layout(&pair, None).await.1;
     pair.handover_owner().await;
@@ -761,13 +861,12 @@ async fn device_pane(pair: &Pair) -> Pane {
         .await
         .expect("device-created pane");
     let target = find_object(&created, "sessionId").expect("a session id");
-    pair.stubs
-        .until("device pane", |stubs| stubs.len() > before)
-        .await;
+    let pid = started(pair, "device pane", before, None).await;
     Pane {
         leaf: "shared".into(),
         session: target["sessionId"].as_str().unwrap().to_string(),
         conversation: None,
+        pid,
     }
 }
 
@@ -855,6 +954,7 @@ async fn scenario_j_without_the_resume_claim_the_duplicate_is_detected() {
     let pane = spawn(&pair, "agent-1", Some(1)).await;
     publish_from_owner(&pair, json!([tab("t", "terminal", leaf(&pane))])).await;
     pair.owner.kill();
+    panes_hung_up(&pair).await;
     pair.restart_owner().await;
     let id = conversation(1);
     pair.stubs
@@ -883,6 +983,7 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
             let pane = spawn(&pair, "shared", Some(1)).await;
             publish_from_owner(&pair, json!([tab("seed", "terminal", leaf(&pane))])).await;
             pair.owner.kill();
+            panes_hung_up(&pair).await;
             pair.restart_owner().await;
             let tabs = owner_layout_until(&pair, "restore", |tabs| {
                 session_of(tabs, "shared") != pane.session
