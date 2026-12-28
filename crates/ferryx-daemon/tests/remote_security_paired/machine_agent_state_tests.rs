@@ -1085,8 +1085,12 @@ async fn pane_on(
             after_sequence: None,
         },
         terminal.output_hub().clone(),
-    )?;
-    let local = terminal.paired().install(proxy)?;
+    )
+    .map_err(|error| anyhow::anyhow!("proxy: {error:?}"))?;
+    let local = terminal
+        .paired()
+        .install(proxy)
+        .map_err(anyhow::Error::msg)?;
     Ok((local, remote))
 }
 
@@ -1100,7 +1104,7 @@ fn desktop_daemon(fixture: &Fixture, root: &Path) -> DaemonServer {
     desktop
 }
 
-fn set_host_online(fixture: &Fixture, online: bool) -> anyhow::Result<()> {
+async fn set_host_online(fixture: &Fixture, online: bool) -> anyhow::Result<()> {
     let mode = if online {
         crate::remote::state::RemoteNetworkMode::Relay
     } else {
@@ -1114,6 +1118,7 @@ fn set_host_online(fixture: &Fixture, online: bool) -> anyhow::Result<()> {
             relay_url: Some(fixture.origin.clone()),
             ..Default::default()
         })
+        .await
         .map(drop)
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -1124,7 +1129,7 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
     let fixture = Fixture::new(root.path()).await.unwrap();
     let outcome = async {
         let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
-        set_host_online(&fixture, false)?;
+        set_host_online(&fixture, false).await?;
 
         desktop
             .session_service()
@@ -1137,7 +1142,7 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
 
         let desktop = desktop_daemon(&fixture, root.path());
         let sessions = desktop.session_service();
-        set_host_online(&fixture, true)?;
+        set_host_online(&fixture, true).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             while !sessions.close_intents().await.is_empty() {
                 sessions.flush_close_intents().await;
@@ -1226,7 +1231,7 @@ async fn a_host_that_reconnects_without_an_inventory_event_gets_the_close() {
     let outcome = async {
         let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service();
-        set_host_online(&fixture, false)?;
+        set_host_online(&fixture, false).await?;
         sessions
             .close_with(&local, true)
             .await
@@ -1234,7 +1239,7 @@ async fn a_host_that_reconnects_without_an_inventory_event_gets_the_close() {
         let (contacts, heard) = tokio::sync::watch::channel(0_u64);
         sessions.spawn_close_intent_sender_for_test(heard);
 
-        set_host_online(&fixture, true)?;
+        set_host_online(&fixture, true).await?;
         tokio::time::timeout(Duration::from_secs(60), async {
             // Only contact with the host is announced; no inventory event is.
             while !sessions.close_intents().await.is_empty() {
@@ -1269,7 +1274,7 @@ async fn an_edit_made_while_a_close_is_pending_keeps_the_hidden_leaf() {
             )
             .await
             .map_err(|_| anyhow::anyhow!("seed"))?;
-        set_host_online(&fixture, false)?;
+        set_host_online(&fixture, false).await?;
         sessions
             .close_with(&local, true)
             .await
@@ -1302,7 +1307,7 @@ async fn removing_the_host_drops_its_pending_close() {
     let outcome = async {
         let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service();
-        set_host_online(&fixture, false)?;
+        set_host_online(&fixture, false).await?;
         sessions
             .close_with(&local, true)
             .await
@@ -1504,7 +1509,7 @@ async fn a_corrupt_intent_file_is_set_aside_and_an_unreadable_one_refuses_the_cl
     let outcome = async {
         let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service();
-        set_host_online(&fixture, false)?;
+        set_host_online(&fixture, false).await?;
         sessions
             .close_with(&local, true)
             .await
