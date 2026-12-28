@@ -65,19 +65,46 @@ fn notice(record: &PaneRecord, cwd_found: bool) -> String {
     text
 }
 
+/// The shell a restored pane opens with, and what to say when the recorded one is gone. Blocking.
+pub(super) fn restore_shell(recorded: Option<String>) -> (Option<String>, Option<String>) {
+    use crate::terminal::shell::{is_on_path, resolve_shell_command_pure, TargetPlatform};
+    let Some(recorded) = recorded else {
+        return (None, None);
+    };
+    let program = resolve_shell_command_pure(
+        Some(&recorded),
+        TargetPlatform::CURRENT,
+        is_on_path,
+        |key| std::env::var(key).ok(),
+    )
+    .program;
+    if is_on_path(&program) || (cfg!(windows) && is_on_path(&format!("{program}.exe"))) {
+        return (Some(recorded), None);
+    }
+    let notice = format!(
+        "\x1b[0m\x1b[33m[Ferryx: the shell {recorded} is gone; this pane uses the default \
+         shell.]\x1b[0m\r\n"
+    );
+    (None, Some(notice))
+}
+
 /// Where a restoring shell opens and what it carries into its new record.
 async fn shell_spawn(record: &PaneRecord) -> (SpawnOptions, RestoreSpawn) {
-    let cwd = record.cwd.clone();
-    let cwd_found = !cwd.is_empty()
-        && ferryx_foundation::task::spawn_blocking(move || Path::new(&cwd).is_dir())
-            .await
-            .unwrap_or(false);
+    let (cwd, recorded) = (record.cwd.clone(), record.shell.clone());
+    let (cwd_found, (shell, shell_gone)) = ferryx_foundation::task::spawn_blocking(move || {
+        (
+            !cwd.is_empty() && Path::new(&cwd).is_dir(),
+            restore_shell(recorded),
+        )
+    })
+    .await
+    .unwrap_or_default();
     let options = SpawnOptions {
         worktree: record.worktree.clone(),
         cwd: cwd_found.then(|| record.cwd.clone()),
         cols: record.cols,
         rows: record.rows,
-        shell: None,
+        shell,
     };
     let restore = RestoreSpawn {
         session_id: record.session_id.clone(),
@@ -91,7 +118,7 @@ async fn shell_spawn(record: &PaneRecord) -> (SpawnOptions, RestoreSpawn) {
             // A record without any directory never had one to lose.
             reason: (!cwd_found && !record.cwd.is_empty()).then(|| REASON_CWD_MISSING.into()),
         },
-        notice: Some(notice(record, cwd_found)),
+        notice: Some(notice(record, cwd_found) + shell_gone.as_deref().unwrap_or_default()),
         account_id: None,
     };
     (options, restore)
@@ -132,6 +159,7 @@ pub(super) fn unrecorded_pane(store: &PaneContinuityStore, session_id: &str) -> 
         size: (80, 24),
         client_request_id: session_id,
         account_id: None,
+        shell: None,
         startup: None,
         pid: None,
         restore: None,

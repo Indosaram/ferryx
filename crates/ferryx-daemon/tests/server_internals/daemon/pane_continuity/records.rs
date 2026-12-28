@@ -108,6 +108,7 @@ fn pane(session_id: &str) -> PaneRecord {
         size: (80, 24),
         client_request_id: session_id,
         account_id: None,
+        shell: None,
         startup: None,
         pid: None,
         restore: None,

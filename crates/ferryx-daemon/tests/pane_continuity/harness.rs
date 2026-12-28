@@ -467,12 +467,25 @@ fn write_stubs(bin: &Path, exe: &Path, address: &str) {
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        // The agent runs under its own program name here too.
+        #[cfg(windows)]
+        let run = if role == "agent" {
+            let dir = bin.join("agent");
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = dir.join(format!("{name}.exe"));
+            if std::fs::hard_link(exe, &run).is_err() {
+                std::fs::copy(exe, &run).unwrap();
+            }
+            run
+        } else {
+            exe.to_path_buf()
+        };
         #[cfg(windows)]
         std::fs::write(
             bin.join(format!("{name}.cmd")),
             format!(
-                "@set {STUB_ADDR_ENV}={address}\r\n@set {STUB_ROLE_ENV}={role}\r\n@set {STUB_ARGS_ENV}=%*\r\n@\"{exe}\" --exact stub_process --nocapture\r\n",
-                exe = exe.display()
+                "@set {STUB_ADDR_ENV}={address}\r\n@set {STUB_ROLE_ENV}={role}\r\n@set {STUB_ARGS_ENV}=%*\r\n@\"{run}\" --exact stub_process --nocapture\r\n",
+                run = run.display()
             ),
         )
         .unwrap();

@@ -5,7 +5,7 @@
 use super::listing::AGENT_PROCESS_SURVIVED;
 use super::records::RestoreSpawn;
 use super::recovery::{REASON_AGENT_NOT_RESUMABLE, REASON_PROCESS_SURVIVED};
-use super::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
+use super::shell::{restore_shell, REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use super::store::{PaneContinuity, PaneRecord, PaneState};
 use crate::agent_accounts::{AccountProvider, AgentAccountStore};
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup, PANE_NOT_RESTORABLE};
@@ -143,11 +143,13 @@ impl DaemonSessionService {
             crate::terminal::shell::resolve_agent_resume_plan(&agent_type, &provider_session)
                 .map_err(|_| Unresumed::Interrupted(REASON_AGENT_NOT_RESUMABLE))?;
         let (cwd, account_id) = (record.cwd.clone(), record.account_id.clone());
-        let account_id = ferryx_foundation::task::spawn_blocking(move || {
+        let recorded = record.shell.clone();
+        let (account_id, (shell, notice)) = ferryx_foundation::task::spawn_blocking(move || {
             if !Path::new(&cwd).is_dir() {
                 return Err(Unresumed::Interrupted(REASON_CWD_MISSING));
             }
-            restore_account(account_id.as_deref(), &plan.program)
+            let account = restore_account(account_id.as_deref(), &plan.program)?;
+            Ok((account, restore_shell(recorded)))
         })
         .await
         .map_err(|_| Unresumed::Failed)??;
@@ -162,7 +164,7 @@ impl DaemonSessionService {
                 state: PaneContinuityState::Restored,
                 reason: None,
             },
-            notice: None,
+            notice,
             account_id,
         };
         let options = SpawnOptions {
@@ -170,7 +172,7 @@ impl DaemonSessionService {
             cwd: Some(record.cwd.clone()),
             cols: record.cols,
             rows: record.rows,
-            shell: None,
+            shell,
         };
         let startup = TerminalStartup::AgentResume {
             agent_type,

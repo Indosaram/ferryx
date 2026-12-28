@@ -203,6 +203,9 @@ pub struct PaneRecord {
     pub remove_panes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// The shell the pane was asked to open with; `None` is the default shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
     pub client_request_id: String,
     #[serde(default)]
     pub processes: Vec<PaneProcess>,

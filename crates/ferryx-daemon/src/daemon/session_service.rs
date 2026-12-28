@@ -6933,6 +6933,7 @@ impl DaemonSessionService {
                         size: pane_pty.as_ref().map_or((cols, rows), |pty| pty.get_size()),
                         client_request_id: &client_request_id,
                         account_id,
+                        shell: shell.as_deref(),
                         startup: spawn_startup.as_ref(),
                         pid: pane_pty.as_ref().and_then(|pty| pty.pid()),
                         restore: restore.as_ref(),

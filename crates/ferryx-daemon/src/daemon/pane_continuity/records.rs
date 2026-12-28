@@ -65,6 +65,7 @@ pub struct SpawnedPane<'a> {
     pub size: (u16, u16),
     pub client_request_id: &'a str,
     pub account_id: Option<String>,
+    pub shell: Option<&'a str>,
     pub startup: Option<&'a TerminalStartup>,
     pub pid: Option<u32>,
     pub restore: Option<&'a RestoreSpawn>,
@@ -111,6 +112,11 @@ impl SpawnedPane<'_> {
             agent_ended_at_ms: None,
             remove_panes: false,
             account_id: self.account_id,
+            shell: self
+                .shell
+                .map(str::trim)
+                .filter(|shell| !shell.is_empty() && !shell.eq_ignore_ascii_case("default"))
+                .map(str::to_owned),
             client_request_id: self.client_request_id.to_string(),
             processes: self.pid.map(process_of).into_iter().collect(),
             state: PaneState::Running,
@@ -893,6 +899,12 @@ impl DaemonSessionService {
                 .flatten();
             #[cfg(not(unix))]
             let group: Option<u32> = None;
+            // ConPTY has no process group, so the listing names the agent. Only until the record
+            // holds it.
+            #[cfg(windows)]
+            let listed = (matches!(agent, AgentSighting::Live(_))
+                && !record.processes.get(1).is_some_and(process_alive))
+            .then(|| pty.clone());
             let agent_pid = group.filter(|group| Some(*group) != pty.pid());
             // The return-shell wrapper runs its agent in the wrapper's own process group, so the
             // group does not name it. Listed only until the record holds it.
@@ -906,8 +918,10 @@ impl DaemonSessionService {
                 }
                 _ => None,
             };
+            #[cfg(not(windows))]
+            let listed = ();
             observations.push((
-                (pty.pid(), agent_pid, wrapped_agent),
+                (pty.pid(), agent_pid, wrapped_agent, listed),
                 PaneObservation {
                     agent_process: None,
                     session_id,
@@ -923,11 +937,19 @@ impl DaemonSessionService {
         }
         let with_cwd = ferryx_foundation::task::spawn_blocking(move || {
             // One process listing serves every pane of this pass, taken only when one needs it.
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let listing = std::cell::OnceCell::new();
+            #[cfg(any(unix, windows))]
+            let snapshot = || {
+                crate::terminal::foreground::capture_process_snapshot()
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "Listing processes for a pane failed");
+                    })
+                    .ok()
+            };
             observations
                 .into_iter()
-                .map(|((pid, agent_pid, wrapped_agent), mut seen)| {
+                .map(|((pid, agent_pid, wrapped_agent, listed), mut seen)| {
                     #[cfg(unix)]
                     let agent_pid = agent_pid.or_else(|| {
                         let (leader, agent) = (pid?, wrapped_agent.as_deref()?);
@@ -939,18 +961,29 @@ impl DaemonSessionService {
                             return None;
                         }
                         listing
-                            .get_or_init(|| {
-                                foreground::capture_process_snapshot()
-                                    .inspect_err(|error| {
-                                        tracing::warn!(%error, "Listing processes for a pane failed");
-                                    })
-                                    .ok()
-                            })
+                            .get_or_init(snapshot)
                             .as_ref()?
                             .agent_in_session(leader, agent)
                     });
+                    #[cfg(windows)]
+                    let agent_pid = agent_pid.or_else(|| {
+                        use crate::terminal::foreground;
+                        let session = listed.as_ref()?;
+                        let listed = listing.get_or_init(snapshot).as_ref()?;
+                        match foreground::observe_with_snapshot(session, listed)
+                            .ok()??
+                            .foreground
+                        {
+                            foreground::Foreground::Agent { pid, .. } => Some(pid),
+                            _ => None,
+                        }
+                    });
+                    #[cfg(not(windows))]
+                    let () = listed;
                     #[cfg(not(unix))]
                     drop(wrapped_agent);
+                    #[cfg(not(any(unix, windows)))]
+                    let agent_pid: Option<u32> = agent_pid;
                     seen.agent_process = agent_pid.map(process_of);
                     seen.cwd = pid
                         .and_then(ferryx_foundation::util::process_cwd)
@@ -1017,6 +1050,7 @@ impl DaemonSessionService {
                     size,
                     client_request_id: &id,
                     account_id: None,
+                    shell: None,
                     startup: None,
                     pid,
                     restore: None,
@@ -1077,6 +1111,7 @@ impl DaemonSessionService {
                             size,
                             client_request_id: &request,
                             account_id: None,
+                            shell: None,
                             startup: resume.as_ref(),
                             pid,
                             restore: None,

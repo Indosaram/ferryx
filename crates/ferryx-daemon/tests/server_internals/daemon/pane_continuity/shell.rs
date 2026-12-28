@@ -159,6 +159,7 @@ fn shell(session_id: &str, cwd: &Path) -> PaneRecord {
         size: (200, 24),
         client_request_id: session_id,
         account_id: None,
+        shell: None,
         startup: None,
         pid: None,
         restore: None,
@@ -271,6 +272,40 @@ async fn retrying_a_failed_pane_twice_gives_one_session() {
     assert_eq!(record.attempts, 1);
     assert_eq!(daemon.published(), record.session_id);
     daemon.close_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reopened_shell_keeps_its_recorded_shell_and_falls_back_when_it_is_gone() {
+    let daemon = Daemon::new();
+    let gone = daemon.repo.path().join("no-such-shell");
+    for (id, recorded, kept) in [
+        ("kept", "/bin/sh".to_string(), Some("/bin/sh")),
+        ("gone", gone.to_string_lossy().into_owned(), None),
+    ] {
+        let mut record = failed(id, daemon.repo.path());
+        record.shell = Some(recorded);
+        daemon.seed(record).await;
+        tokio::time::timeout(BOUND, daemon.service.retry_pane_restore(id))
+            .await
+            .expect("retried in time")
+            .unwrap();
+        let record = daemon.current(id);
+        assert_eq!(record.state, PaneState::Running, "{id}");
+        assert_eq!(record.shell.as_deref(), kept, "{id}");
+    }
+    daemon.close_all().await;
+}
+
+#[test]
+fn a_record_written_without_a_shell_reads_as_the_default() {
+    let mut value = serde_json::to_value(shell("old", Path::new("/work"))).unwrap();
+    assert!(value.get("shell").is_none());
+    let old: PaneRecord = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(old.shell, None);
+    value["shell"] = "cmd".into();
+    let new: PaneRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(new.shell.as_deref(), Some("cmd"));
 }
 
 #[tokio::test]
