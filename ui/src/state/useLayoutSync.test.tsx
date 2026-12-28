@@ -1375,7 +1375,8 @@ describe("useLayoutSync switching worktrees", () => {
     let parked = createLayoutState();
     act(() => handle.setState((state) => {
       const added = layoutReducer(state.layout, { type: "ADD_TAB", tab: { id: "opened", label: "opened", sessionId: "opened" } });
-      parked = { ...added, tabs: added.tabs.map((tab) => (tab.id === "near" ? { ...tab, label: "renamed" } : tab)) };
+      const moved = layoutReducer(added, { type: "REORDER_TAB", tabId: "opened", targetIndex: 0 });
+      parked = { ...moved, tabs: moved.tabs.map((tab) => (tab.id === "near" ? { ...tab, label: "renamed" } : tab)) };
       const opened: TerminalSession = {
         id: "opened", cwd: featureWorktree.path, workspaceId: "ws", worktree: null, backendSessionId: null, lifecycle: "starting",
       };
@@ -1391,7 +1392,7 @@ describe("useLayoutSync switching worktrees", () => {
     await settle();
 
     const saved = read("wt:feat-1").tabs;
-    expect(saved.map((tab) => tab.label).sort()).toEqual(["opened", "renamed"]);
+    expect(saved.map((tab) => tab.label)).toEqual(["opened", "renamed"]);
     expect(JSON.stringify(saved)).toContain('"backendSessionId":"late"');
     const states: WorkspaceState[] = [];
     act(() => handle.setState((state) => {
@@ -1401,6 +1402,207 @@ describe("useLayoutSync switching worktrees", () => {
     expect(states[0].layout.tabs.map((tab) => tab.id).sort()).toEqual(["near", "opened"]);
     unmount();
   });
+});
+
+describe("useLayoutSync tab order across windows", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    mocks.listTerminalSessions.mockReset();
+    mocks.layoutGet.mockReset();
+    mocks.layoutPut.mockReset();
+  });
+  const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+
+  /** Desktop windows on one owner that keeps what is put, each showing `ids` as its document has them. */
+  async function windowsOn(ids: string[], count = 2) {
+    let stored = doc(1, ids.map((id) => terminalTab(id, id)));
+    const running = new Set(ids);
+    const waiting: (() => void)[] = [];
+    mocks.layoutPut.mockClear();
+    mocks.listTerminalSessions.mockImplementation(async () =>
+      [...running].map((sessionId) => ({ sessionId, worktreePath: null, running: true })));
+    mocks.layoutGet.mockImplementation(async (_id: string, after: number | null) => {
+      while (after === stored.revision) await new Promise<void>((resolve) => { waiting.push(resolve); });
+      return stored;
+    });
+    mocks.layoutPut.mockImplementation(async (_id: string, base: number, tabs: SharedTab[]) => {
+      if (base !== stored.revision) return { layout: stored, conflict: true };
+      stored = doc(base + 1, tabs);
+      for (const wake of waiting.splice(0)) wake();
+      return { layout: stored, conflict: false };
+    });
+    const windows = Array.from({ length: count }, () => {
+      const { handle } = renderSync({ project: localProject(), state: stateWith([], null) });
+      const layout = () => {
+        const states: WorkspaceState[] = [];
+        act(() => handle.setState((state) => {
+          states.push(state);
+          return state;
+        }));
+        return states[states.length - 1].layout;
+      };
+      const edit = (action: Parameters<typeof layoutReducer>[1]) => {
+        act(() => handle.setState((state) => ({ ...state, layout: layoutReducer(state.layout, action) })));
+      };
+      return {
+        layout,
+        edit,
+        order: () => layout().tabs.map((tab) => tab.id),
+        /** The tabs of each group, side by side as the window shows them. */
+        groups: () => Object.values(layout().tabGroups ?? {}).map((group) => group.tabIds),
+        groupOf: (id: string) =>
+          Object.values(layout().tabGroups ?? {}).find((group) => group.tabIds.includes(id))?.id ?? "",
+        open: (id: string) => {
+          running.add(id);
+          act(() => handle.setState((state) => ({
+            ...state,
+            sessions: { ...state.sessions, [id]: { ...makeSession(id, id), workspaceId: "ws" } },
+            layout: layoutReducer(state.layout, {
+              type: "ADD_TAB", tab: { id, label: id, sessionId: id }, sessionId: id, leafId: `${id}-leaf`,
+            }),
+          })));
+        },
+        close: (id: string) => {
+          running.delete(id);
+          edit({ type: "CLOSE_TAB", tabId: id });
+        },
+      };
+    });
+    await settle();
+    return { windows, stored: () => stored.tabs.map((tab) => tab.id), storedTabs: () => stored.tabs };
+  }
+
+  it.each([[0, 1], [1, 0]])("shows a tab moved in window %i in window %i, beside a tab pinned there", async (from, to) => {
+    const { windows, stored, storedTabs } = await windowsOn(["a", "b", "c", "d"]);
+    windows[to].edit({ type: "ACTIVATE_TAB", tabId: "c" });
+    windows[to].edit({ type: "SET_TAB_PINNED", tabId: "b", pinned: true });
+    windows[from].edit({ type: "REORDER_TAB", tabId: "a", targetIndex: 2 });
+    await settle();
+
+    expect(stored()).toEqual(["b", "c", "a", "d"]);
+    expect(storedTabs().filter((tab) => tab.pinned).map((tab) => tab.id)).toEqual(["b"]);
+    for (const one of windows) {
+      expect(one.order()).toEqual(["b", "c", "a", "d"]);
+      expect(one.groups()).toEqual([["b", "c", "a", "d"]]);
+      expect(one.layout().tabs.filter((tab) => tab.pinned).map((tab) => tab.id)).toEqual(["b"]);
+    }
+    expect(windows[to].layout().activeTabId).toBe("c");
+  });
+
+  it("publishes no order for its own groups, and the user's moves within and between them once", async () => {
+    const { windows: [one, two], stored } = await windowsOn(["a", "b", "c", "d"]);
+    one.edit({
+      type: "MOVE_TAB_TO_SPLIT", sourceTabId: "c", targetGroupId: one.groupOf("a"), direction: "horizontal", position: "first",
+    });
+    await settle();
+    expect(one.order()).toEqual(["c", "a", "b", "d"]);
+    expect(stored()).toEqual(["a", "b", "c", "d"]);
+    expect(mocks.layoutPut).not.toHaveBeenCalled();
+
+    two.edit({ type: "REORDER_TAB", tabId: "d", targetIndex: 0 });
+    await settle();
+    expect(two.order()).toEqual(["d", "a", "b", "c"]);
+    expect(one.groups()).toEqual(expect.arrayContaining([["c"], ["d", "a", "b"]]));
+    expect(one.layout().activeTabId).toBe("c");
+    expect(mocks.layoutPut).toHaveBeenCalledTimes(1);
+
+    // To a place the document already gives it, then to one it does not.
+    one.edit({ type: "MOVE_TAB_TO_GROUP", sourceTabId: "b", targetGroupId: one.groupOf("c"), targetIndex: 0 });
+    await settle();
+    expect(mocks.layoutPut).toHaveBeenCalledTimes(1);
+    one.edit({ type: "MOVE_TAB_TO_GROUP", sourceTabId: "c", targetGroupId: one.groupOf("a"), targetIndex: 1 });
+    await settle();
+    expect(stored()).toEqual(["d", "c", "a", "b"]);
+    expect(two.order()).toEqual(["d", "c", "a", "b"]);
+    expect(one.groups()).toEqual(expect.arrayContaining([["b"], ["d", "c", "a"]]));
+    expect(mocks.layoutPut).toHaveBeenCalledTimes(2);
+    await settle();
+    await settle();
+    expect(mocks.layoutPut).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["open", "close", "move"])("keeps a move made while the other window makes an unseen %s", async (kind) => {
+    const { windows: [one, two], stored } = await windowsOn(["a", "b", "c", "d"]);
+    one.edit({ type: "REORDER_TAB", tabId: "a", targetIndex: 3 });
+    if (kind === "open") two.open("e");
+    else if (kind === "close") two.close("b");
+    else two.edit({ type: "REORDER_TAB", tabId: "d", targetIndex: 0 });
+    await settle();
+    await settle();
+
+    const order = stored();
+    expect(order.filter((id) => id !== "e")).toEqual(
+      kind === "open" ? ["b", "c", "d", "a"] : kind === "close" ? ["c", "d", "a"] : ["d", "b", "c", "a"]);
+    expect(order.includes("e")).toBe(kind === "open");
+    expect(one.order()).toEqual(order);
+    expect(two.order()).toEqual(order);
+    const writes = mocks.layoutPut.mock.calls.length;
+    await settle();
+    expect(mocks.layoutPut).toHaveBeenCalledTimes(writes);
+  });
+
+  it("settles on one place for a tab both windows moved", async () => {
+    const { windows: [one, two], stored } = await windowsOn(["a", "b", "c", "d"]);
+    one.edit({ type: "REORDER_TAB", tabId: "a", targetIndex: 3 });
+    two.edit({ type: "REORDER_TAB", tabId: "a", targetIndex: 2 });
+    await settle();
+    await settle();
+
+    expect([["b", "c", "d", "a"], ["b", "c", "a", "d"]]).toContainEqual(stored());
+    expect(one.order()).toEqual(stored());
+    expect(two.order()).toEqual(stored());
+  });
+
+  it.each(Array.from({ length: 12 }, (_, index) => index + 1))(
+    "agrees on every tab and its order after random moves in grouped windows (seed %i)",
+    async (seed) => {
+      let state = seed;
+      const random = (limit: number) => {
+        state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
+        return (state >>> 16) % limit;
+      };
+      const { windows, stored } = await windowsOn(["a", "b", "c", "d"], 3);
+      const open = new Set(["a", "b", "c", "d"]);
+      for (let step = 0; step < 30; step += 1) {
+        const one = windows[random(windows.length)];
+        const tabs = one.order();
+        const id = tabs[random(tabs.length)];
+        const other = tabs[random(tabs.length)];
+        const roll = random(10);
+        if (roll < 2) {
+          open.add(`n${step}`);
+          one.open(`n${step}`);
+        } else if (roll === 2 && tabs.length > 2) {
+          open.delete(id);
+          one.close(id);
+        } else if (roll < 6) {
+          one.edit({ type: "REORDER_TAB", tabId: id, targetIndex: random(tabs.length) });
+        } else if (roll < 8) {
+          one.edit({ type: "MOVE_TAB_TO_GROUP", sourceTabId: id, targetGroupId: one.groupOf(other), targetIndex: random(tabs.length) });
+        } else if (roll === 8) {
+          one.edit({
+            type: "MOVE_TAB_TO_SPLIT", sourceTabId: id, targetGroupId: one.groupOf(other),
+            direction: "horizontal", position: random(2) === 0 ? "first" : "second", newGroupId: `group-${step}`,
+          });
+        }
+        await act(async () => { await vi.advanceTimersByTimeAsync(random(3) * 5); });
+      }
+      for (let round = 0; round < 4; round += 1) await settle();
+
+      const order = stored();
+      expect([...order].sort()).toEqual([...open].sort());
+      for (const one of windows) {
+        expect(one.order().sort()).toEqual([...open].sort());
+        // Whatever its groups are, each one holds its tabs in the document's order.
+        for (const group of one.groups()) expect(group).toEqual(order.filter((id) => group.includes(id)));
+      }
+      const writes = mocks.layoutPut.mock.calls.length;
+      await settle();
+      expect(mocks.layoutPut).toHaveBeenCalledTimes(writes);
+    },
+  );
 });
 
 describe("useLayoutSync forgetting what is over", () => {

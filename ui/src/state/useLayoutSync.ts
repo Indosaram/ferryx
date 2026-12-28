@@ -19,6 +19,7 @@ import {
   canonicalJson,
   createLayoutSyncLoop,
   createLeafSessionResolver,
+  inDocumentOrder,
   isHeldPane,
   mergeLayouts,
   ownerLayoutSessions,
@@ -233,6 +234,8 @@ export function useLayoutSync({
   const followRef = useRef(createStandaloneFollow());
   // Standalone tabs of the applied document that this window cannot show, published back with it.
   const unshownRef = useRef<UnshownSharedTab[]>([]);
+  // The tab order of the document last applied or accepted; this window's groups are read against it.
+  const orderRef = useRef<string[]>([]);
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
   const prevIdsRef = useRef<Map<string, string>>(new Map());
   // What each document's last loop knew, so switching away and back loses no edit it had not sent.
@@ -288,19 +291,30 @@ export function useLayoutSync({
     };
   }, []);
 
+  /** What this window publishes for `layout`. */
+  const readShared = useCallback((layout: WorkspaceState["layout"], sessions: WorkspaceState["sessions"]): SharedTab[] =>
+    inDocumentOrder(
+      withUnshownTabs(
+        followRef.current.outgoing(
+          toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, contentRoot),
+        ),
+        unshownRef.current,
+      ),
+      Object.values(layout.tabGroups ?? {}).map((group) => group.tabIds),
+      orderRef.current,
+      layout.activeTabId,
+    ), [contentRoot, isPaired, pairedHostBackends]);
+
   useEffect(() => {
     if (!enabled) return;
     if (isPaired && (!adapter || !remoteWorkspaceId)) return;
     const transport = adapter && remoteWorkspaceId && isPaired
       ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
       : layoutSyncHostTransport(workspaceId, wireKey);
-    const readShared = (layout: WorkspaceState["layout"], sessions: WorkspaceState["sessions"]): SharedTab[] =>
-      withUnshownTabs(
-        followRef.current.outgoing(
-          toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, contentRoot),
-        ),
-        unshownRef.current,
-      );
+    const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
+    const documentKey = JSON.stringify([workspaceId, hostId, remoteWorkspaceId, wireKey]);
+    const resume = memoriesRef.current.get(documentKey)?.memory;
+    orderRef.current = resume?.mine.map((tab) => tab.id) ?? [];
     unshownRef.current = [];
     followRef.current = createStandaloneFollow();
     // Every async continuation below runs after this effect may have been torn down by a
@@ -454,7 +468,6 @@ export function useLayoutSync({
       });
     };
     const localTabs = () => readShared(stateRef.current.layout, stateRef.current.sessions);
-    const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
     /** Only an owner that restores panes takes a worktree's first document from here. */
     const canSeed = (): boolean | null =>
       !wireKey || !hostId ? false : paneContinuitySupport(hostId) ?? null;
@@ -560,6 +573,7 @@ export function useLayoutSync({
         follow,
       });
       unshownRef.current = unshownSharedTabs(doc, layout);
+      orderRef.current = doc.tabs.map((tab) => tab.id);
       const sessions = { ...current.sessions, ...Object.fromEntries(minted) };
       for (const [id, ownerSessionId] of moved) sessions[id] = { ...sessions[id], ownerSessionId };
       // The document is bucketed per worktree, so the parked copy of this worktree keeps the
@@ -605,9 +619,8 @@ export function useLayoutSync({
       }
     };
 
-    const documentKey = JSON.stringify([workspaceId, hostId, remoteWorkspaceId, wireKey]);
     const loop = createLayoutSyncLoop({
-      resume: memoriesRef.current.get(documentKey)?.memory,
+      resume,
       transport,
       isPaired,
       ownerSessions,
@@ -618,7 +631,10 @@ export function useLayoutSync({
       ...(isPaired ? { canSeed } : {}),
       readLocal: () => (stillCurrent() ? localTabs() : null),
       applyRemote,
-      onPublished: (doc) => followRef.current.published(doc),
+      onPublished: (doc) => {
+        orderRef.current = doc.tabs.map((tab) => tab.id);
+        followRef.current.published(doc);
+      },
       onError: (error) => {
         if (!cancelled) errorRef.current?.(error);
       },
@@ -637,7 +653,7 @@ export function useLayoutSync({
       loop.stop();
       memoriesRef.current.set(documentKey, { workspaceId, memory: loop.memory() });
     };
-  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, project.repoRoot, contentRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
+  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, readShared, project.repoRoot, contentRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 
   // Runs after the cleanup above, so the memory of a project removed while shown goes too.
   useEffect(() => {
@@ -680,18 +696,9 @@ export function useLayoutSync({
     seenOwnersVersionRef.current = proxyOwnersVersion;
     prevLayoutRef.current = state.layout;
     recordPublishedIds(state.sessions, prevIdsRef.current);
-    const shared: SharedTab[] = withUnshownTabs(
-      followRef.current.outgoing(toSharedLayout(
-        state.layout,
-        state.sessions,
-        isPaired ? pairedHostBackends(state.sessions) : undefined,
-        contentRoot,
-      )),
-      unshownRef.current,
-    );
-    const key = JSON.stringify(shared);
+    const key = JSON.stringify(readShared(state.layout, state.sessions));
     if (key === snapshotRef.current) return;
     snapshotRef.current = key;
     loop.localChanged();
-  }, [state.layout, state.sessions, contentRoot, isPaired, pairedHostBackends, proxyOwnersVersion]);
+  }, [state.layout, state.sessions, readShared, proxyOwnersVersion]);
 }

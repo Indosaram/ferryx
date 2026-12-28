@@ -1497,6 +1497,29 @@ describe("layouts that converge", () => {
     two.loop.stop();
   });
 
+  it("sends a tab move made offline on top of a rename and a new tab from another window", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a"), paneTab("b"), paneTab("c")] });
+    let code: string | null = null;
+    const one = windowOn(owner, [], () => code);
+    const two = windowOn(owner);
+    void one.loop.start();
+    void two.loop.start();
+    await settle();
+    code = "HOST_UNAVAILABLE";
+    one.edit([paneTab("b"), paneTab("c"), paneTab("a")]);
+    two.edit([{ ...paneTab("a"), label: "renamed" }, paneTab("b"), paneTab("c"), paneTab("near")]);
+    await settle();
+    code = null;
+    await settle();
+    await settle();
+
+    expect(owner.stored().tabs.map((tab) => tab.label)).toEqual(["b", "c", "renamed", "near"]);
+    expect(one.shown.tabs).toEqual(owner.stored().tabs);
+    expect(two.shown.tabs).toEqual(owner.stored().tabs);
+    one.loop.stop();
+    two.loop.stop();
+  });
+
   it.each(["PAIRED_HOST_UNAVAILABLE", "HOST_UNAVAILABLE", "TIMEOUT"])(
     "sends an edit made while the owner answered %s, on top of what moved meanwhile",
     async (code) => {
@@ -1761,7 +1784,7 @@ describe("random edits by several windows", () => {
 
       for (let step = 0; step < 40; step += 1) {
         await vi.advanceTimersByTimeAsync(random(700));
-        const roll = random(20);
+        const roll = random(22);
         const client = pick(clients.filter((one) => one.link.online && !one.away));
         if (roll < 2) {
           const one = clients[random(clients.length)];
@@ -1806,6 +1829,11 @@ describe("random edits by several windows", () => {
           } else if (roll < 19) {
             const target = pick(tabs);
             client.edit(tabs.map((tab) => (tab === target ? { ...tab, label: `name-${step}` } : tab)));
+          } else if (roll >= 20) {
+            const target = pick(tabs);
+            const rest = tabs.filter((tab) => tab !== target);
+            const at = random(tabs.length);
+            if (target) client.edit([...rest.slice(0, at), target, ...rest.slice(at)]);
           } else {
             client.link.losesAnswer = true;
           }
@@ -1827,7 +1855,11 @@ describe("random edits by several windows", () => {
       const renamed = clients[1].shown.tabs[0].id;
       clients[1].edit(clients[1].shown.tabs.map((tab) => (tab.id === renamed ? { ...tab, label: "last name" } : tab)));
       await vi.advanceTimersByTimeAsync(5_000);
+      const [first, ...others] = clients[1].shown.tabs;
+      clients[1].edit([...others, first]);
+      await vi.advanceTimersByTimeAsync(5_000);
 
+      expect(owner.stored().tabs.map((tab) => tab.id)).toEqual([...others, first].map((tab) => tab.id));
       expect(owner.stored().tabs.find((tab) => tab.id === renamed)?.label).toBe("last name");
       expect(ids(owner.stored()).filter(Boolean)).toEqual(owner.running());
       expect(leavesOf(owner.stored().tabs).filter((leaf) => leaf.paneKind).map((leaf) => leaf.leafId).sort()).toEqual([...files].sort());
