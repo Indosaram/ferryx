@@ -911,8 +911,22 @@ impl ProcessSnapshot {
                     .command()
                     .is_some_and(|command| names_conversation(command, agent, conversation))
             })
-            .find_map(|process| self.living(process.pid, agent))
+            .find_map(|process| {
+                let found = self.living(process.pid, agent)?;
+                let row = self.processes.iter().find(|row| row.pid == found)?;
+                is_agent_process(&row.name, row.command(), agent).then_some(found)
+            })
     }
+}
+
+/// Whether the program itself is `agent`, not one that merely mentions it (an editor showing
+/// its transcript).
+#[cfg(any(windows, test))]
+fn is_agent_process(name: &str, command: Option<&str>, agent: &str) -> bool {
+    !is_shell(name)
+        && agent_identity(name)
+            .or_else(|| command.and_then(agent_identity))
+            .is_some_and(|found| same_agent_family(found, agent))
 }
 
 /// `(pid, parent, creation time, image name)` of one listed process.
@@ -941,9 +955,12 @@ fn living_in(
                 continue;
             }
             tree.push((child, created));
-            let identity = agent_identity(name)
-                .or_else(|| command(child).as_deref().and_then(agent_identity));
-            if !is_shell(name) && identity.is_some_and(|found| same_agent_family(found, agent)) {
+            if is_shell(name) || is_named(executable_name(name), &["conhost", "OpenConsole"]) {
+                continue;
+            }
+            // A child whose command line cannot be read may be the agent.
+            let line = command(child);
+            if line.is_none() || is_agent_process(name, line.as_deref(), agent) {
                 return Some(child);
             }
         }
@@ -2060,14 +2077,24 @@ mod platform {
 
 #[cfg(test)]
 mod conversation_tests {
-    use super::{living_in, names_conversation};
+    use super::{is_agent_process, living_in, names_conversation};
+
+    #[test]
+    fn a_program_showing_the_transcript_is_not_the_agent() {
+        let editor = r"notepad.exe C:\Users\a\.claude\projects\p\c0ffee-1.jsonl";
+        assert!(names_conversation(editor, "claude", "c0ffee-1"));
+        assert!(!is_agent_process("notepad.exe", Some(editor), "claude"));
+        assert!(is_agent_process("claude.exe", Some("claude --resume c0ffee-1"), "claude"));
+    }
 
     #[test]
     fn a_wrapper_shell_blocks_only_while_an_agent_lives_under_it() {
         let shell = (10, 1, Some(100), "powershell.exe");
         let agent = (11, 10, Some(101), "claude.exe");
         let helper = (12, 10, Some(102), "conhost.exe");
-        let none = |_: u32| None;
+        let none = |_: u32| Some(String::from("helper"));
+        let unreadable = (14, 10, Some(103), "node.exe");
+        assert_eq!(living_in(&[shell, unreadable], 10, "claude", |_| None), Some(14));
         assert_eq!(living_in(&[shell, agent, helper], 10, "claude", none), Some(11));
         assert_eq!(living_in(&[shell, helper], 10, "claude", none), None);
         assert_eq!(living_in(&[agent], 11, "claude", none), Some(11));

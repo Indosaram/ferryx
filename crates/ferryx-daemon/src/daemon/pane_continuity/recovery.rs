@@ -7,6 +7,7 @@
 //! start applies all recorded replacements to the layouts again, which repairs a crash between the
 //! two writes.
 
+use super::records::{awaits_exit, mark_awaiting_exit};
 use crate::terminal::foreground::ProcessSnapshot;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
 use super::records::{current_id_in, RestoreSpawn};
@@ -305,7 +306,10 @@ pub(super) fn living_agent(
 
 /// Records an agent that outlived its pane's child before the daemon first observed it.
 fn adopt_unobserved_agent(record: &mut PaneRecord, listing: &Listing) {
-    if record.kind == PaneKind::Agent && !record.processes.iter().any(process_alive) {
+    // A Windows match is by command line: it may refuse a resume but is never recorded, since a
+    // close ends what the record holds.
+    if cfg!(unix)
+        && record.kind == PaneKind::Agent && !record.processes.iter().any(process_alive) {
         record.processes.extend(session_agent(record, listing));
     }
 }
@@ -351,8 +355,9 @@ fn classify(
     } else {
         record.processes.iter().any(process_alive)
     };
-    // A handover only continues the restores its predecessor had not started.
-    if evidence.handover && (record.state != PaneState::Restoring || alive) {
+    // A handover only continues the restores its predecessor had not started or decided.
+    let carried = evidence.handover && !awaits_exit(record);
+    if carried && (record.state != PaneState::Restoring || alive) {
         return Verdict::Keep;
     }
     if record.continuity.reason.as_deref()
@@ -379,7 +384,7 @@ fn classify(
         && record.processes.is_empty()
         && record.last_attempt_at_ms.is_none();
     // A handover takes the planned id and attempt count over as they are.
-    if evidence.handover {
+    if carried {
         return Verdict::Restore { reuse_id: true };
     }
     // Downtime is not survival. A live daemon clears the count itself once a pane has lasted;
@@ -775,7 +780,7 @@ impl DaemonSessionService {
         };
         // Windows ends a closed pseudoconsole's processes moments after the daemon. Panes that
         // still have one are judged once it had time to exit, after readiness.
-        let input = if cfg!(windows) && !handover {
+        let input = if cfg!(windows) {
             self.defer_dying_panes(input).await
         } else {
             input
@@ -795,9 +800,16 @@ impl DaemonSessionService {
             let mut dying = Vec::new();
             let mut deferred = HashSet::new();
             for (id, record) in &store.records().records {
-                if !candidates.ids.contains(id)
+                // A successor takes over only what its predecessor had left restoring.
+                if (candidates.evidence.handover
+                    && record.state != PaneState::Restoring
+                    && !awaits_exit(record))
+                    || !candidates.ids.contains(id)
                     || record.replacement_id.is_some()
                     || !matches!(record.state, PaneState::Running | PaneState::Restoring)
+                    // Never restored; marking would erase the reason.
+                    || record.continuity.reason.as_deref()
+                        == Some(crate::daemon::pane_continuity::generation::OLDER_VERSION_RAN)
                 {
                     continue;
                 }
@@ -834,6 +846,23 @@ impl DaemonSessionService {
                 ids,
             })
         };
+        let marked = deferred.clone();
+        let written = self
+            .pane_continuity
+            .update_records(move |file| {
+                for id in &marked {
+                    if let Some(record) = file.records.get_mut(id) {
+                        if record.state == PaneState::Running {
+                            mark_awaiting_exit(record);
+                        }
+                    }
+                }
+                Ok::<_, PaneStoreError>(())
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(?error, "Could not mark the panes waiting for their processes");
+        }
         let now = part(input.ids.difference(&deferred).cloned().collect());
         *self.recovery.dying.lock() = Some((part(deferred), dying));
         now

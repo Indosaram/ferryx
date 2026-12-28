@@ -1,4 +1,5 @@
 //! The plan a start makes for the panes of an earlier daemon.
+use ferryx_daemon::daemon::pane_continuity::records::mark_awaiting_exit;
 use ferryx_daemon::daemon::pane_continuity::generation::OLDER_VERSION_RAN;
 use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
 use ferryx_daemon::daemon::pane_continuity::recovery::{
@@ -393,6 +394,70 @@ async fn a_signal_exit_just_before_shutdown_is_interrupted_and_not_restored() {
         )
     );
     assert_eq!(sessions(&daemon.layout()), ["signalled"]);
+}
+
+#[tokio::test]
+async fn a_pane_that_was_awaiting_an_exit_is_judged_like_a_running_one() {
+    let host = Host::new();
+    let daemon = host.start();
+    let own = PaneProcess {
+        pid: std::process::id(),
+        start_time: ferryx_foundation::util::process_start_time(std::process::id()),
+    };
+    let mut records = Vec::new();
+    for alive in [true, false] {
+        for marked in [true, false] {
+            let mut record = host.pane(&format!("{alive}-{marked}"));
+            if alive {
+                record.processes = vec![own.clone()];
+            }
+            if marked {
+                mark_awaiting_exit(&mut record);
+            }
+            records.push(record);
+        }
+    }
+    daemon.seed(records).await;
+
+    daemon.plan().await;
+    daemon.settle().await;
+
+    for alive in [true, false] {
+        let marked = daemon.record(&format!("{alive}-true"));
+        let running = daemon.record(&format!("{alive}-false"));
+        assert_eq!(continuity(&marked), continuity(&running), "alive {alive}");
+        assert_eq!(marked.attempts, running.attempts, "alive {alive}");
+        assert_eq!(
+            marked.replacement_id.is_some(),
+            running.replacement_id.is_some(),
+            "alive {alive}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_successor_interrupts_a_waiting_pane_whose_process_survived() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut waiting = host.pane("waiting");
+    waiting.processes = vec![PaneProcess {
+        pid: std::process::id(),
+        start_time: ferryx_foundation::util::process_start_time(std::process::id()),
+    }];
+    mark_awaiting_exit(&mut waiting);
+    daemon.seed(vec![waiting]).await;
+
+    daemon.plan_after(true, PaneRecordsHeader::default()).await;
+    daemon.settle().await;
+
+    assert_eq!(
+        continuity(&daemon.record("waiting")),
+        (
+            PaneState::NotRunning,
+            PaneContinuityState::Interrupted,
+            Some(REASON_PROCESS_SURVIVED)
+        )
+    );
 }
 
 #[tokio::test]

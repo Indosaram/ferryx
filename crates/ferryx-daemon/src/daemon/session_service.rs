@@ -879,7 +879,7 @@ pub enum SpawnError {
     #[error("AGENT_CONTINUE_CONFLICT")]
     ContinueConflict { existing_session_id: String },
     /// A conflict with an agent that runs without a session here.
-    #[error("The agent of session '{existing_session_id}' is still running as process {pid} ({command}); close that pane to end it")]
+    #[error("The agent of session '{existing_session_id}' is still running as process {pid} ({command}); end that process to resume here")]
     AgentSurvived {
         /// Whether the refused start was a continue rather than a resume.
         continued: bool,
