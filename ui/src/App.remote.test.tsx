@@ -140,7 +140,7 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
 
 import { App } from "./App";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
-import { resetWorkspaceRestore } from "./state/workspaceRestore";
+import { getWorkspaceRestoreStatus, resetWorkspaceRestore } from "./state/workspaceRestore";
 import { saveGeneralSettings } from "./lib/generalSettings";
 import { remoteHostStore } from "./state/remoteHostStore";
 import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
@@ -746,6 +746,91 @@ describe("App SSH project lifecycle", () => {
     await act(async () => { saved.resolve(null); await saved.promise; });
     await waitFor(() => expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1));
     expect(await screen.findByTestId("active-tab")).not.toBeEmptyDOMElement();
+  });
+
+  describe("a sidebar choice in a local project that is still registering", () => {
+    const row = (path: string, branch: string) =>
+      ({ path, head: "", branch, bare: false, detached: false, locked: null, prunable: null });
+    const clickRow = (name: string) => act(async () => {
+      const rows = screen.getByRole("list", { name: "other worktrees" });
+      fireEvent.click(within(rows).getByRole("button", { name: new RegExp(`^${name}\\b`) }));
+    });
+    const openedPaths = () => native.spawnTerminalDetailed.mock.calls
+      .map(([request]) => request).filter((request) => request.workspaceId === "other").map((request) => request.cwd);
+
+    /** Two local projects with the first one open; the second one's registrations wait for `gate`. */
+    async function mountBoth(gate: () => Promise<unknown> | undefined) {
+      seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, { workspaceId: "other", repoRoot: "/other", gitRoot: null }]);
+      native.listWorktrees.mockImplementation(async (workspaceId: string) => workspaceId === "other"
+        ? [row("/other", "main"), row("/other-bravo", "bravo"), row("/other-charlie", "charlie")] : []);
+      native.registerProject.mockImplementation(async (request: { workspaceId: string; repoPath: string }) => {
+        if (request.workspaceId === "other") await gate();
+        return { workspaceId: request.workspaceId, repoRoot: request.repoPath, gitRoot: null };
+      });
+      await mount();
+      await showWorktrees();
+      const toggle = screen.getByRole("button", { name: /^(Expand|Collapse) other$/ });
+      if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(toggle); });
+      await waitFor(() => expect(within(screen.getByRole("list", { name: "other worktrees" }))
+        .getByRole("button", { name: /^bravo\b/ })).toBeInTheDocument());
+    }
+
+    it("opens only the last worktree clicked", async () => {
+      const registration = deferred<void>();
+      await mountBoth(() => registration.promise);
+      await clickRow("bravo");
+      await clickRow("charlie");
+      expect(openedPaths()).toEqual([]);
+
+      await act(async () => { registration.resolve(); await registration.promise; });
+      await waitFor(() => expect(openedPaths()).toEqual(["/other-charlie"]));
+    });
+
+    it("does not return to the queued worktree after New Terminal", async () => {
+      let gate: Promise<unknown> | undefined;
+      await mountBoth(() => gate);
+      await clickRow("bravo");
+      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
+      await selectProjectRoot("local", "local", "local");
+      // Its tabs are still known here, but its restore has to run again.
+      act(() => { resetWorkspaceRestore("other"); });
+      const registration = deferred<void>();
+      gate = registration.promise;
+      await clickRow("charlie");
+      expect(openedPaths()).toEqual(["/other-bravo"]);
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
+      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo", "/other-bravo"]));
+
+      await act(async () => { registration.resolve(); await registration.promise; });
+      await waitFor(() => expect(getWorkspaceRestoreStatus("other")).toBe("restored"));
+      expect(openedPaths()).toEqual(["/other-bravo", "/other-bravo"]);
+    });
+
+    it("opens a worktree at once when the project was already restored", async () => {
+      let gate: Promise<unknown> | undefined;
+      await mountBoth(() => gate);
+      await clickRow("bravo");
+      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
+      await selectProjectRoot("local", "local", "local");
+      await waitFor(() => expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local"));
+
+      const registration = deferred<void>();
+      gate = registration.promise;
+      await clickRow("charlie");
+      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo", "/other-charlie"]));
+      await act(async () => { registration.resolve(); await registration.promise; });
+    });
+
+    it("opens the queued worktree when the registration fails", async () => {
+      const registration = deferred<void>();
+      await mountBoth(() => registration.promise);
+      await clickRow("bravo");
+      await act(async () => {
+        registration.reject({ code: "IO_ERROR", message: "not readable" });
+        await registration.promise.catch(() => undefined);
+      });
+      await waitFor(() => expect(openedPaths()).toEqual(["/other-bravo"]));
+    });
   });
 
   it("does not leak a late SSH failure into the selected local workspace", async () => {

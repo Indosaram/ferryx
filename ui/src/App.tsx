@@ -336,7 +336,7 @@ import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
-import { preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
+import { getWorkspaceRestoreStatus, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
 import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./state/workspaceOwnerAccess";
@@ -1862,13 +1862,28 @@ function WorkspaceApp({
     },
   );
 
+  // The agent chosen in the Add Worktree dialog for a worktree created in a non-active project
+  // starts once the project switch lands the pending worktree.
+  const { pendingWorktree, setPendingWorktree, pendingWorktreeAgentRef, setPendingWorktreePath } =
+    usePendingWorktree();
+  const [pendingRemoteSlug, setPendingRemoteSlug] = useState<{
+    workspaceId: string;
+    createTerminal?: boolean;
+    slug?: string | null;
+    worktreePath?: string | null;
+    tabId?: string | null;
+  } | null>(null);
+  const dropQueuedSelection = useCallback(() => {
+    setPendingWorktreePath(null);
+    setPendingRemoteSlug(null);
+  }, [setPendingWorktreePath]);
   const {
     state,
     recoveredFromHmr,
     activity,
-    openTab,
-    createBrowserTab,
-    openFilePreviewTab,
+    openTab: openTabInStore,
+    createBrowserTab: createBrowserTabInStore,
+    openFilePreviewTab: openFilePreviewTabInStore,
     adoptBrowserSession,
     adoptBackendSession,
     releaseTabsForMove,
@@ -1881,7 +1896,7 @@ function WorkspaceApp({
     closeOtherTabs,
     closeTabsToRight,
     closeTabsToLeft,
-    splitPane,
+    splitPane: splitPaneInStore,
     openBrowserPane,
     openRemoteBrowserTab,
     moveTabToGroup,
@@ -1919,6 +1934,24 @@ function WorkspaceApp({
     inactiveProjectWorktrees: rawInactiveProjectWorktrees,
     subscription: "structure",
   });
+  // What the user opens replaces a selection still waiting for this project's restore: landing the
+  // older one afterwards would pull them back.
+  const openTab = useCallback<typeof openTabInStore>((...args) => {
+    dropQueuedSelection();
+    return openTabInStore(...args);
+  }, [dropQueuedSelection, openTabInStore]);
+  const createBrowserTab = useCallback<typeof createBrowserTabInStore>((url, label, options) => {
+    if (!options?.background) dropQueuedSelection();
+    return createBrowserTabInStore(url, label, options);
+  }, [createBrowserTabInStore, dropQueuedSelection]);
+  const splitPane = useCallback<typeof splitPaneInStore>((...args) => {
+    dropQueuedSelection();
+    return splitPaneInStore(...args);
+  }, [dropQueuedSelection, splitPaneInStore]);
+  const openFilePreviewTab = useCallback<typeof openFilePreviewTabInStore>((...args) => {
+    dropQueuedSelection();
+    return openFilePreviewTabInStore(...args);
+  }, [dropQueuedSelection, openFilePreviewTabInStore]);
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
@@ -3937,21 +3970,10 @@ function WorkspaceApp({
     runningAgentCount: number;
   } | null>(null);
   const [worktreeStatuses, setWorktreeStatuses] = useState<Record<string, DirtyState | undefined>>({});
-  // The agent chosen in the Add Worktree dialog for a worktree created in a non-active project
-  // starts once the project switch lands the pending worktree.
-  const { pendingWorktree, setPendingWorktree, pendingWorktreeAgentRef, setPendingWorktreePath } =
-    usePendingWorktree();
   const launchAgentByIdInWorktreeRef = useRef<(worktree: Worktree, agentId: string) => Promise<void>>(
     async () => undefined,
   );
   const pendingWorktreePath = pendingWorktree?.path ?? null;
-  const [pendingRemoteSlug, setPendingRemoteSlug] = useState<{
-    workspaceId: string;
-    createTerminal?: boolean;
-    slug?: string | null;
-    worktreePath?: string | null;
-    tabId?: string | null;
-  } | null>(null);
   const [pendingNotificationTarget, setPendingNotificationTarget] = useState<NotificationTarget | null>(null);
 
   // Only the focused worktree's slug comes from the payload, so an activity report that leaves the
@@ -3981,9 +4003,10 @@ function WorkspaceApp({
        publication in flight lose its CAS for no change at all. */
     if (continuitySelectionRef.current.tabId !== tabId || continuitySelectionRef.current.leafId !== leafId) {
       recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, tabId, leafId });
+      dropQueuedSelection();
     }
     focusPane(tabId, leafId);
-  }, [focusPane, recordContinuityIntent]);
+  }, [dropQueuedSelection, focusPane, recordContinuityIntent]);
   /**
    * Pane zoom: the leaf covers its tab and its siblings stay mounted but hidden, so a browser,
    * remote desktop, mail or terminal pane all reach a full-screen form without unmounting. With
@@ -4038,9 +4061,9 @@ function WorkspaceApp({
       persistActiveProjectId(project.workspaceId);
       setWorktreeStatuses({});
       setDeleteTarget(null);
-      setPendingWorktreePath(null);
+      dropQueuedSelection();
     },
-    [],
+    [dropQueuedSelection],
   );
 
   const handleReorderProjects = useCallback((orderedWorkspaceIds: string[]) => {
@@ -4185,6 +4208,19 @@ function WorkspaceApp({
     }
   }, [activeProjectId, closeAccountProjectSessions, pendingProjectRemove, reportRuntimeError]);
 
+  // `ensureTabForWorktree` opens nothing while the saved layout is loading, so a selection made then
+  // is queued. A local project waits for its restore only, not for being registered again on every
+  // switch; one whose registration failed never restores and does not wait.
+  const selectionMustWait = useCallback(() => {
+    const project = activeProjectRef.current;
+    const status = getWorkspaceRestoreStatus(project.workspaceId);
+    const restoring = status === "idle" || status === "loading";
+    if (project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon") {
+      return restoring || registeredProjectIdRef.current !== project.workspaceId;
+    }
+    return restoring && registrationRetryStateRef.current?.workspaceId !== project.workspaceId;
+  }, []);
+
   const handleSelectWorktree = useCallback(
     (worktree: Worktree) => {
       if (activeRemoteHostRef.current) return;
@@ -4208,36 +4244,32 @@ function WorkspaceApp({
         return;
       }
       recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, worktreePath: worktree.path });
+      const queueWorktree = (target: Worktree) => {
+        // Clicking the queued worktree itself keeps the agent chosen when it was created.
+        const agent = pendingWorktreeAgentRef.current;
+        dropQueuedSelection();
+        if (agent?.path === target.path) pendingWorktreeAgentRef.current = agent;
+        setPendingWorktree(target);
+      };
       if (activeProjectRef.current.target?.kind === "pairedDaemon" && remoteHostStore.getState().nativeStatus === "unavailable") {
         void pairedHostInventory.refresh();
-        setPendingWorktree(worktree);
+        queueWorktree(worktree);
         return;
       }
-      if (
-        (activeProjectRef.current.target?.kind === "ssh" || activeProjectRef.current.target?.kind === "pairedDaemon") &&
-        registeredProjectIdRef.current !== activeProjectRef.current.workspaceId
-      ) {
-        setPendingWorktree(worktree);
+      if (selectionMustWait()) {
+        queueWorktree(worktree);
         return;
       }
+      dropQueuedSelection();
       runTabOperation(() => ensureTabForWorktree(worktree));
     },
-    [ensureTabForWorktree, handleSelectProject, runTabOperation, recordContinuityIntent],
+    [dropQueuedSelection, ensureTabForWorktree, handleSelectProject, pendingWorktreeAgentRef, runTabOperation, recordContinuityIntent, selectionMustWait, setPendingWorktree],
   );
-
-  // `ensureTabForWorktree` opens nothing while the saved layout is loading, so a queued selection
-  // used up before the restore settled would leave the project empty. A local project whose
-  // registration failed never restores and does not wait for it.
-  const isRemoteTarget = activeProject.target?.kind === "ssh" || activeProject.target?.kind === "pairedDaemon";
-  const selectionMustWait = isRemoteTarget || registrationError?.workspaceId !== activeProject.workspaceId
-    ? registeredProjectId !== activeProject.workspaceId ||
-      workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading"
-    : false;
 
   useEffect(() => {
     if (!pendingWorktree) return;
     if (activeRemoteHostRef.current) return;
-    if (selectionMustWait) return;
+    if (selectionMustWait()) return;
     const target =
       state.worktrees.find((worktree) => worktree.path === pendingWorktree.path) ??
       inactiveProjectWorktrees[activeProject.workspaceId]?.find((worktree) => worktree.path === pendingWorktree.path) ??
@@ -4273,7 +4305,10 @@ function WorkspaceApp({
     ensureTabForNewWorktree,
     inactiveProjectWorktrees,
     pendingWorktree,
+    registeredProjectId,
+    registrationError,
     selectionMustWait,
+    workspaceRestoreStatus,
     runTabOperation,
     reportRuntimeError,
     state.layout.tabs.length,
@@ -4286,6 +4321,7 @@ function WorkspaceApp({
       const currentState = stateRef.current;
       const tab = currentState.layout.tabs.find((candidate) => candidate.id === tabId);
       if (!tab) return;
+      dropQueuedSelection();
       recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, tabId });
       if (!isTerminalTab(tab)) {
         activateTab(tabId);
@@ -4304,7 +4340,7 @@ function WorkspaceApp({
         .then(() => activateTab(tabId))
         .catch(reportRuntimeError);
     },
-    [activateTab, ensureTabForWorktree, reportRuntimeError, recordContinuityIntent],
+    [activateTab, dropQueuedSelection, ensureTabForWorktree, reportRuntimeError, recordContinuityIntent],
   );
 
   useEffect(() => {
@@ -4337,7 +4373,7 @@ function WorkspaceApp({
       return;
     }
     if (state.workspaceId && state.workspaceId !== pendingRemoteSlug.workspaceId) return;
-    if (selectionMustWait) return;
+    if (selectionMustWait()) return;
     const target = pendingRemoteSlug.slug
       ? matchWorktreeBySlug(state.worktrees, pendingRemoteSlug.slug)
       : pendingRemoteSlug.worktreePath
@@ -4359,7 +4395,7 @@ function WorkspaceApp({
           activateRemoteEntry(requestedEntryId);
         }
       }));
-  }, [activeProject.repoRoot, activeProject.workspaceId, activateRemoteEntry, ensureTabForWorktree, openTab, pendingRemoteSlug, runTabOperation, selectionMustWait, state.worktrees, state.workspaceId]);
+  }, [activeProject.repoRoot, activeProject.workspaceId, activateRemoteEntry, ensureTabForWorktree, openTab, pendingRemoteSlug, registeredProjectId, registrationError, runTabOperation, selectionMustWait, state.worktrees, state.workspaceId, workspaceRestoreStatus]);
 
   const handleRemoteSelectionRequested = useCallback(
     (payload: RemoteSelectionRequestedPayload) => {
@@ -4380,6 +4416,7 @@ function WorkspaceApp({
           .find((candidate) => (candidate.backendSessionId ?? candidate.lastBackendSessionId) === payload.sessionId);
         if (!snapshot || !session || !hasNavigableSession(snapshot, session.id)) return;
         if (isCurrentProject) {
+          dropQueuedSelection();
           dispatchWorkspaceAction({ type: "FOCUS_EXISTING_SESSION", sessionId: session.id });
         } else {
           handleSelectProject(targetProject);
@@ -4389,6 +4426,7 @@ function WorkspaceApp({
       }
 
       if (isCurrentProject) {
+        dropQueuedSelection();
         if (!requestedEntryId) {
           setPendingRemoteSlug({
             workspaceId: payload.workspaceId,
@@ -4433,7 +4471,7 @@ function WorkspaceApp({
         });
       }
     },
-    [activateRemoteEntry, dispatchWorkspaceAction, ensureTabForWorktree, handleSelectProject, isAppStateLeader, reportRuntimeError],
+    [activateRemoteEntry, dispatchWorkspaceAction, dropQueuedSelection, ensureTabForWorktree, handleSelectProject, isAppStateLeader, reportRuntimeError],
   );
 
   useEffect(() => {
@@ -4466,6 +4504,7 @@ function WorkspaceApp({
       // An unregistered/removed project is stale: never navigate or fall back to another pane.
       if (!project) return;
       if (activeProjectRef.current.workspaceId === target.workspaceId) {
+        dropQueuedSelection();
         // No pane here shows the session. If the daemon still runs it, the tab was closed while
         // the PTY kept running: re-attach it through the adoption queue instead of doing nothing.
         // Only a session the daemon no longer has is reported as gone.
