@@ -1,4 +1,4 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegisteredProject } from "./tauri";
 import type { SshHost } from "./sshHosts";
@@ -217,6 +217,32 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
       "ssh:a2e5",
       "ssh:omarchy",
     ]);
+  });
+
+  it("offers no list of this machine's projects while one of them could not be read", async () => {
+    const entry = { key: "machine-air/own", machineId: "machine-air", workspaceId: "own", repoRoot: "/own", name: "own" };
+    const lists = [mocks.snapshot.confirmed.projects, mocks.snapshot.document.projects];
+    lists.forEach((list) => list.push(entry));
+    let latest = null as AccountProjects | null;
+    const show = async () => {
+      const view = render(<Harness localProjects={[]} liveSshWorkspaceIds={new Set()} onResult={(value) => { latest = value; }} />);
+      await waitFor(() => expect(latest?.projects?.map((project) => project.workspaceId)).toContain("daemon:5e8f"));
+      const own = latest?.ownProjects;
+      view.unmount();
+      latest = null;
+      return own;
+    };
+    try {
+      mocks.resolveProject.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+        if (workspaceId === "own") throw new Error("daemon restarting");
+        return daemonProject;
+      });
+      expect(await show()).toBeNull();
+    } finally {
+      lists.forEach((list) => list.splice(list.indexOf(entry), 1));
+    }
+    // An entry that is really gone leaves a complete list without it.
+    expect(await show()).toEqual([]);
   });
 
   it("backfills an already-imported local ssh:* project once its machine recovers and never resurrects it after removal", async () => {

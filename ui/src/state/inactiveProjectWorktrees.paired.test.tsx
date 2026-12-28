@@ -69,7 +69,6 @@ it("retains cached rows with stale/offline freshness metadata on disconnect, inv
   const services = {
     registerProject: vi.fn(async () => project),
     listWorktrees: vi.fn(async () => []),
-    pairedWorktreeTtlMs: 30_000,
   };
 
   const hook = renderHook(() => useInactiveProjectWorktrees([project], "local", [], services));
@@ -106,12 +105,12 @@ it("retains cached rows with stale/offline freshness metadata on disconnect, inv
     generation: "1",
   }));
 
-  // 3. TTL invalidation: while remaining offline, virtual time passes TTL
+  // 3. However long it stays offline
   await act(async () => {
-    vi.advanceTimersByTime(30_000);
+    vi.advanceTimersByTime(3_600_000);
   });
-  // After TTL expires, stale rows are bounded and invalidated
-  expect(hook.result.current[project.workspaceId]).toEqual([]);
+  // its rows stay, marked offline.
+  expect(hook.result.current[project.workspaceId]).toEqual([expect.objectContaining({ stale: true, offline: true })]);
 
   // 4. Reconnect with authoritative data at generation N+1 (generation: "2", online: true)
   const rowGen2 = { ...projectRootWorktree(project), workspaceId: "repo", path: "/srv/repo/feature-gen2" };
@@ -255,7 +254,6 @@ it("transitions cached rows to stale on event-driven relist failure (null/error)
     registerProject: vi.fn(async () => project),
     listWorktrees: vi.fn(async () => []),
     onWorktreeChanged: vi.fn(async (handler: typeof changed) => { changed = handler; return () => {}; }),
-    pairedWorktreeTtlMs: 30_000,
   };
 
   const hook = renderHook(() => useInactiveProjectWorktrees([project], "local", [], services));
@@ -277,9 +275,8 @@ it("transitions cached rows to stale on event-driven relist failure (null/error)
   expect((staleRows[0] as any).disabled).toBe(true);
   expect((staleRows[0] as any).freshness?.stale).toBe(true);
 
-  // TTL expiration
   await act(async () => {
-    vi.advanceTimersByTime(30_000);
+    vi.advanceTimersByTime(3_600_000);
   });
-  expect(hook.result.current[project.workspaceId]).toEqual([]);
+  expect(hook.result.current[project.workspaceId]).toEqual([expect.objectContaining({ stale: true, offline: true })]);
 });

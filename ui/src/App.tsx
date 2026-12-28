@@ -903,6 +903,8 @@ export function App() {
         return () => undefined;
       },
     );
+    // A failed read is not an empty session: the preload asks again rather than restoring nothing.
+    let sessionUnread = false;
     const loadSessionAfterSubscription = async () => {
       // A listener that never settles must not stall startup: loading the session is the priority
       // and the corruption notice is only a notification, so it is given a bounded wait.
@@ -910,7 +912,10 @@ export function App() {
         corruptionReady,
         new Promise<void>((resolve) => setTimeout(resolve, 2000)),
       ]);
-      return loadSession().catch(() => null);
+      return loadSession().catch(() => {
+        sessionUnread = true;
+        return null;
+      });
     };
     const savedSessionPromise = loadSessionAfterSubscription();
     void bootTrace("initial.start");
@@ -937,7 +942,7 @@ export function App() {
         await Promise.all([
           preloadWorkspaceSnapshots(
             prepared.projects.map((project) => project.workspaceId),
-            savedSession,
+            sessionUnread ? loadSession : savedSession,
           ).catch((error) => {
             console.warn("Workspace session preload skipped:", error);
           }),
@@ -965,7 +970,7 @@ export function App() {
             const prepared = secondaryWindowBootstrap(storedBootstrap, recovered);
             await preloadWorkspaceSnapshots(
               prepared.projects.map((project) => project.workspaceId),
-              savedSession,
+              sessionUnread ? loadSession : savedSession,
             ).catch((preloadError) => {
               console.warn("Workspace session preload fallback skipped:", preloadError);
             });
@@ -996,7 +1001,7 @@ export function App() {
           await Promise.all([
             preloadWorkspaceSnapshots(
               prepared.projects.map((project) => project.workspaceId),
-              savedSession,
+              sessionUnread ? loadSession : savedSession,
             ).catch((preloadError) => {
               console.warn("Workspace session preload fallback skipped:", preloadError);
             }),
@@ -2584,7 +2589,11 @@ function WorkspaceApp({
         if (current && !current()) throw new Error("Recovery admission cancelled");
         let existing = cachedLoadedSessionRef.current;
         if (!existing) {
-          existing = await loadSession().catch(() => null);
+          // Saving over a file that could not be read would drop every other project's layout.
+          existing = await loadSession().catch((error: unknown) => {
+            toast.error("The saved layout could not be read, so changes are not being saved yet.", { id: "session-unread" });
+            throw error;
+          });
         }
         const session = serializeWorkspaceState(
           workspaceId,

@@ -3525,7 +3525,8 @@ function useWorkspaceStoreCore({
       // Removing a worktree drops its parked layout, file tabs included.
       releaseOrphanPreviews(stateRef.current);
       await Promise.allSettled([
-        ...removedSessions.map((session) =>
+        // A listing never ends a session on another machine; only deleting its worktree here does.
+        ...removedSessions.filter((session) => !isElsewhere || isUserDeleted(session)).map((session) =>
           closeBackendSession(session, services, isUserDeleted(session) ? { removePanes: true } : undefined)),
         ...[...browserIds]
           .filter((browserId) => !isBrowserIdReferenced(stateRef.current, browserId))

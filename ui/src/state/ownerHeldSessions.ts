@@ -1,14 +1,35 @@
+import { isPaneEnded, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { createPairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
-import type { PaneContinuity, RegisteredProject, TerminalSession, TerminalSessionSummary } from "../lib/types";
+import type { PaneContinuity, RegisteredProject, SessionProcessState, TerminalSession, TerminalSessionSummary } from "../lib/types";
+import { REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { readyPairedHost } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
 
-type SessionRow = { running?: boolean; continuity?: PaneContinuity | null };
+type SessionRow = { running?: boolean; processState?: SessionProcessState; continuity?: PaneContinuity | null };
 
-const isHeld = (row: SessionRow): boolean => row.running !== false || row.continuity?.state === "restoring";
+/** Running, or asleep, or one its owner still means to bring back. */
+const isHeld = (row: SessionRow): boolean =>
+  row.running !== false || row.processState === "hibernated" || row.processState === "suspended" ||
+  row.continuity?.state === "restoring" || row.continuity?.state === "failed";
+
+const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
+  isPaneEnded(continuity) && continuity?.reason === OWNER_ENDED_REASON;
+
+/**
+ * Whether an SSH session is recorded as ended. This computer's list cannot tell: it calls a session
+ * running only while its link is up, and leaves out the ones it cannot reach.
+ */
+function isSshSessionEnded(session: TerminalSession, row: SessionRow | undefined): boolean {
+  if (row && row.running !== false) return false;
+  if (endedByOwner(row?.continuity) || endedByOwner(session.continuity)) return true;
+  if (session.backendUnavailableReason === REMOTE_SESSION_GONE_REASON) return true;
+  // An expired link with any other failure leaves open whether the program still runs.
+  const failure = session.remoteFailure?.kind;
+  return session.remoteConnectionState === "expired" && (!failure || failure === "expired" || failure === "missing");
+}
 
 /**
  * Asks the machine that runs a workspace's sessions which of them it still holds. The answer tells,
@@ -43,7 +64,6 @@ export async function ownerHeldSessions(
   const rows = new Map((await listTerminalSessions()).map((row) => [row.sessionId, row] as const));
   return (session) => {
     const row = rows.get(session.backendSessionId ?? session.id);
-    // The list can lack an SSH session (an older target sends none), so a connected pane counts too.
-    return row ? isHeld(row) : isSsh && session.remoteConnectionState === "connected";
+    return isSsh ? !isSshSessionEnded(session, row) : row !== undefined && isHeld(row);
   };
 }
