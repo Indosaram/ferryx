@@ -2058,7 +2058,9 @@ impl PtyManager {
 
         if exit_code.is_none() && !session.is_reaped() {
             if let Err(error) = authorize() {
-                session.mark_running();
+                session.abort_closing();
+                // The lifecycle watcher skips closing sessions: it has to look at this one again.
+                self.lifecycle_wake.notify_one();
                 return Err(PtyError::Other(error));
             }
             if let Err(signal_error) = session

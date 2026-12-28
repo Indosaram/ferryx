@@ -1117,7 +1117,7 @@ async fn workspace_view_read_and_put_leave_a_parked_hub_parked() {
 
     let views = Arc::clone(&server.session_service().workspace_views);
     let view = views.view("ws").await;
-    let order = vec!["wt:ws/main".to_owned()];
+    let order = vec!["wt:lane".to_owned()];
     let written = views
         .put("ws", view.revision, Some(order.clone()), Vec::new())
         .await
@@ -1167,7 +1167,7 @@ async fn workspace_view_put_waits_for_the_boot_decision() {
     let views = Arc::clone(&server.session_service().workspace_views);
     let writing = tokio::spawn(async move {
         views
-            .put("ws", 0, Some(vec!["wt:ws/main".to_owned()]), Vec::new())
+            .put("ws", 0, Some(vec!["wt:lane".to_owned()]), Vec::new())
             .await
     });
     // One turn of this (current-thread) runtime lets the write reach the transition lock.
