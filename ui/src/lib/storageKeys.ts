@@ -6,6 +6,8 @@ export const SIDEBAR_WIDTH_STORAGE_KEY = "ferryx.sidebar.width";
 export const ACTIVITY_MODE_STORAGE_KEY = "ferryx.activity.mode";
 export const SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY = "ferryx.sidebar.collapsedProjects";
 export const SIDEBAR_WORKTREE_ORDER_STORAGE_KEY = "ferryx.sidebar.worktreeOrder";
+/** Worktrees deleted here whose sessions are not all closed yet, per project. */
+export const DELETED_WORKTREES_STORAGE_KEY = "ferryx.worktrees.deleted";
 export const TERMINAL_SETTINGS_STORAGE_KEY = "ferryx.terminal.settings";
 export const NOTIFICATION_SETTINGS_STORAGE_KEY = "ferryx.settings.notifications:v1";
 export const APPEARANCE_SETTINGS_STORAGE_KEY = "ferryx.settings.appearance";

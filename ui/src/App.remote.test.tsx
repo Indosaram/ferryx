@@ -27,6 +27,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   getInitialProject: async () => ({ workspaceId: "local", repoRoot: "/local", gitRoot: null }),
   detectAgents: async () => [],
   listTerminalSessions: async () => [],
+  listTerminalInventory: async () => [],
   ensureTerminalEvents: async () => undefined,
   onWorktreeChanged: async () => () => undefined,
   onTerminalLifecycle: async () => () => undefined,
@@ -794,6 +795,19 @@ describe("App SSH project lifecycle", () => {
     expect(JSON.parse(screen.getByTestId("settings-remote-context").textContent ?? "null")).toEqual({ page: "machines", filter: "ssh", machine: { kind: "ssh", hostId: "build" } });
   });
 
+  it("does not save over a session file it cannot read, and says so", async () => {
+    seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
+    native.loadSession.mockRejectedValue({ code: "IO_ERROR", message: "locked" });
+    await mount();
+    await act(async () => { await native.closeGuard!(); });
+    expect(native.saveSession).not.toHaveBeenCalled();
+    expect(await screen.findByText(/saved layout could not be read/)).toBeInTheDocument();
+
+    native.loadSession.mockResolvedValue(null);
+    await act(async () => { await native.closeGuard!(); });
+    expect(native.saveSession).toHaveBeenCalled();
+  });
+
   describe("startup with a project on a paired machine", () => {
     const paired: RegisteredProject = { workspaceId: `daemon:${"a".repeat(64)}`, repoRoot: "/srv/paired", gitRoot: null,
       target: { kind: "pairedDaemon", hostId: "host-a" }, remoteWorkspaceId: "paired-root" };
@@ -806,7 +820,8 @@ describe("App SSH project lifecycle", () => {
         remoteHostStore.setState((state) => ({ ...state, nativeStatus, machineFeaturesEnabled: nativeStatus === "ready" })));
       stop = scheduleStartupBootstraps(run);
     }
-    beforeEach(() => { stop = () => undefined; });
+    // clearAllMocks keeps the inventory answer an earlier case gave.
+    beforeEach(() => { stop = () => undefined; run.pairedHosts.mockReset(); });
     afterEach(() => { stop(); cleanup(); resetStartupSettledForTests(); });
 
     it.each([

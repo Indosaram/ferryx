@@ -350,7 +350,7 @@ describe("account project identity", () => {
       .toEqual({ key: "machine-a/gone", machineId: SELF, workspaceId: "gone", label: "Gone", unavailable: "notOnThisMachine" });
     const unreadable = setup({ catalogProjects: vi.fn(async () => { throw new Error("catalog unreadable"); }) });
     expect(await unreadable.identity.projectFromAccountEntry(entry(SELF, "gone"), SELF, remote()))
-      .toMatchObject({ unavailable: "notOnThisMachine" });
+      .toMatchObject({ unavailable: "notRead" });
     expect(missing.deps.addLocalProject).not.toHaveBeenCalled();
     expect(unreadable.deps.addLocalProject).not.toHaveBeenCalled();
   });

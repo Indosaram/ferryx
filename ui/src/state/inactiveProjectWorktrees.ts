@@ -21,13 +21,11 @@ export type WorktreeFreshness = {
   cachedAt?: number;
 };
 
-export const DEFAULT_PAIRED_WORKTREE_TTL_MS = 60_000;
 
 export type InactiveProjectWorktreeServices = {
   registerProject: (request: { workspaceId: string; repoPath: string }) => Promise<RegisteredProject>;
   listWorktrees: (workspaceId: string) => Promise<Worktree[]>;
   onWorktreeChanged?: (handler: (payload: WorktreeChangedPayload) => void) => Promise<() => void>;
-  pairedWorktreeTtlMs?: number;
 };
 
 const defaultServices: InactiveProjectWorktreeServices = {
@@ -120,17 +118,6 @@ export function useInactiveProjectWorktrees(
   onRegisteredRef.current = onRegistered;
 
   const lastAuthoritativeGenRef = useRef<Record<string, string | null>>({});
-  const ttlTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
-
-  useEffect(() => {
-    return () => {
-      for (const timer of Object.values(ttlTimersRef.current)) {
-        clearTimeout(timer);
-      }
-      ttlTimersRef.current = {};
-    };
-  }, []);
-
   // Deletions of an inactive project's worktree (sidebar trash icon, another
   // desktop, remote client) arrive as backend `worktree_changed` events. The
   // active workspace refreshes itself, so this hook only needs to re-list the
@@ -174,20 +161,6 @@ export function useInactiveProjectWorktrees(
               },
             }));
 
-            const ttlMs = servicesRef.current.pairedWorktreeTtlMs ?? DEFAULT_PAIRED_WORKTREE_TTL_MS;
-            if (ttlMs > 0 && !ttlTimersRef.current[workspaceId]) {
-              ttlTimersRef.current[workspaceId] = setTimeout(() => {
-                setWorktreesByProject((curr) => {
-                  const r = curr[workspaceId];
-                  if (r && r.some((item) => item.stale)) {
-                    return { ...curr, [workspaceId]: [] };
-                  }
-                  return curr;
-                });
-                delete ttlTimersRef.current[workspaceId];
-              }, ttlMs);
-            }
-
             return { ...current, [workspaceId]: staleRows };
           });
         };
@@ -197,10 +170,6 @@ export function useInactiveProjectWorktrees(
           if (listed !== null) {
             const host = remoteHostStore.getState().hosts[pairedTarget.hostId];
             lastAuthoritativeGenRef.current[workspaceId] = host?.generation ?? null;
-            if (ttlTimersRef.current[workspaceId]) {
-              clearTimeout(ttlTimersRef.current[workspaceId]);
-              delete ttlTimersRef.current[workspaceId];
-            }
             setWorktreesByProject((current) => ({ ...current, [workspaceId]: listed }));
           } else {
             handleRelistStaleTransition();
@@ -271,6 +240,7 @@ export function useInactiveProjectWorktrees(
     void (async () => {
       const listingFailures: Array<{ project: RegisteredProject; error: unknown }> = [];
       const listedIds: string[] = [];
+      const unlistedIds = new Set<string>();
       const resolved = await Promise.all(
         targets.map(async (project) => {
           // An account entry this desktop cannot open has nothing to list; its row carries the reason.
@@ -288,6 +258,7 @@ export function useInactiveProjectWorktrees(
           // SSH projects still list their remote worktrees on initial load.
           if (project.target?.kind === "ssh") {
             if (project.gitRoot === null) {
+              unlistedIds.add(project.workspaceId);
               return [project.workspaceId, [plainRootWorktree(project)]] as const;
             }
             try {
@@ -316,7 +287,9 @@ export function useInactiveProjectWorktrees(
               registeredWorkspaceId: registered.workspaceId,
             });
             const listed = await services.listWorktrees(project.workspaceId);
-            const worktrees = listed.length > 0 || project.gitRoot !== null ? listed : [plainRootWorktree(project)];
+            const isListed = listed.length > 0 || project.gitRoot !== null;
+            if (!isListed) unlistedIds.add(project.workspaceId);
+            const worktrees = isListed ? listed : [plainRootWorktree(project)];
             switchDebug("inactive-worktrees.listed", {
               workspaceId: project.workspaceId,
               listedCount: listed.length,
@@ -363,14 +336,12 @@ export function useInactiveProjectWorktrees(
         ...current,
         ...Object.fromEntries(resolved.flatMap(([id, rows]) => {
           const project = targets.find(target => target.workspaceId === id);
+          // The root of a project whose git state is not known stands in for a listing, never against one.
+          if (unlistedIds.has(id) && (current[id]?.length ?? 0) > 1) return [];
           if (rows !== null) {
             if (project?.target?.kind === "pairedDaemon") {
               const host = remoteHostStore.getState().hosts[project.target.hostId];
               lastAuthoritativeGenRef.current[id] = host?.generation ?? null;
-              if (ttlTimersRef.current[id]) {
-                clearTimeout(ttlTimersRef.current[id]);
-                delete ttlTimersRef.current[id];
-              }
             }
             return [[id, [...rows]]];
           }
@@ -394,20 +365,6 @@ export function useInactiveProjectWorktrees(
                   cachedAt,
                 },
               }));
-
-              const ttlMs = servicesRef.current.pairedWorktreeTtlMs ?? DEFAULT_PAIRED_WORKTREE_TTL_MS;
-              if (ttlMs > 0 && !ttlTimersRef.current[id]) {
-                ttlTimersRef.current[id] = setTimeout(() => {
-                  setWorktreesByProject(curr => {
-                    const r = curr[id];
-                    if (r && r.some(item => item.stale)) {
-                      return { ...curr, [id]: [] };
-                    }
-                    return curr;
-                  });
-                  delete ttlTimersRef.current[id];
-                }, ttlMs);
-              }
 
               return [[id, staleRows]];
             }

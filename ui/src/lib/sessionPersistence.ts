@@ -701,6 +701,17 @@ export function deserializeWorkspaceState(
     locked: wt.isLocked ? "locked" : null,
     prunable: null,
   }));
+  // A pane can outlive its worktree's row. Its row comes back with it, and the next complete listing
+  // decides with the owner whether it stays.
+  const listedPaths = new Set(worktrees.map((wt) => wt.path));
+  if (listedPaths.size > 0) {
+    const panePaths = new Set(Object.values(ws.terminalSessions ?? {}).map((session) => session.worktreePath));
+    for (const path of Object.keys(ws.worktreeLayouts ?? {})) {
+      if (listedPaths.has(path) || !panePaths.has(path)) continue;
+      worktrees.push({ ...(worktrees[0].workspaceId ? { workspaceId } : {}), path, head: "", branch: null,
+        bare: false, detached: false, locked: null, prunable: null });
+    }
+  }
   const knownWorktreePaths = new Set(worktrees.map((wt) => wt.path));
 
   const sessions: Record<string, TerminalSession> = {};

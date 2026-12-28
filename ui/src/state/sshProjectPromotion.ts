@@ -12,13 +12,14 @@ import {
 import type { RegisteredProject } from "../lib/tauri";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
 import type { RemoteHostState } from "./remoteHostStore";
-import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots } from "./workspaceSnapshotCache";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, isSavedSessionUnread, listWorkspaceSnapshots } from "./workspaceSnapshotCache";
 import type { WorkspaceState } from "./workspaceStore";
 
 /**
  * The local `ssh:*` workspaces that hold a live PTY, sorted and NUL-joined so a caller can keep
  * one `Set` per membership. The rendered workspace reads `activeState`; every other workspace
- * reads its parked snapshot.
+ * reads its parked snapshot. While the saved session could not be read, a workspace without panes
+ * counts as holding one: nobody has looked yet.
  */
 export function liveSshWorkspaceKey(
   localProjects: readonly RegisteredProject[],
@@ -33,7 +34,8 @@ export function liveSshWorkspaceKey(
     const workspaceState = project.workspaceId === activeWorkspaceId && activeState
       ? activeState
       : parkedById.get(project.workspaceId) ?? getWorkspaceSnapshot(project.workspaceId);
-    if (hasLiveWorkspaceSessions(workspaceState?.sessions)) liveIds.push(project.workspaceId);
+    const isUnread = isSavedSessionUnread() && Object.keys(workspaceState?.sessions ?? {}).length === 0;
+    if (isUnread || hasLiveWorkspaceSessions(workspaceState?.sessions)) liveIds.push(project.workspaceId);
   }
   return liveIds.sort().join("\0");
 }

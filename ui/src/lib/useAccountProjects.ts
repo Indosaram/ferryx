@@ -42,6 +42,7 @@ import { DEFAULT_WORKSPACE_ID, type RegisteredProject } from "./tauri";
 /** The text a placeholder row shows through the sidebar's listing-failure slot. */
 export const ACCOUNT_PLACEHOLDER_REASONS: Record<AccountProjectUnavailable, string> = {
   notOnThisMachine: "No longer registered on this machine",
+  notRead: "This machine's project list could not be read",
   serviceTooOld: "This machine's background service needs an update",
   notPaired: "Its machine is not paired with this desktop",
   machineOffline: "Its machine is offline",
@@ -190,7 +191,12 @@ export interface AccountProjects {
   readonly sessionsKept: readonly SessionsKeptEntry[];
 }
 
-type Resolved = { accountId: string; rows: ReadonlyMap<string, AccountProjectResolution> };
+type Resolved = {
+  accountId: string;
+  rows: ReadonlyMap<string, AccountProjectResolution>;
+  /** False while an entry of this machine could not be read: its own list is not complete then. */
+  ownResolved: boolean;
+};
 
 /**
  * Materializes the account sidebar document into this window's project list. Until the account's
@@ -411,15 +417,18 @@ export function useAccountProjects(
     const entries = document.projects;
     // Every self entry missing from the local list reads the same catalog: one daemon call a pass.
     const catalog = identity.catalogOnce();
+    let ownResolved = true;
     void Promise.all(entries.map((entry) =>
-      identity.projectFromAccountEntry(entry, self, remoteState, snapshot.revision, catalog).catch((): AccountProjectResolution => ({
-        key: entry.key, machineId: entry.machineId, workspaceId: entry.workspaceId, label: entry.label, unavailable: "machineOffline",
-      })),
+      identity.projectFromAccountEntry(entry, self, remoteState, snapshot.revision, catalog).catch((): AccountProjectResolution => {
+        if (entry.machineId === self) ownResolved = false;
+        return { key: entry.key, machineId: entry.machineId, workspaceId: entry.workspaceId, label: entry.label, unavailable: "machineOffline" };
+      }),
     )).then((rows) => {
       if (cancelled) return;
+      if (rows.some((row) => isAccountProjectPlaceholder(row) && (row.unavailable === "notRead" || row.unavailable === "serviceTooOld"))) ownResolved = false;
       const next = new Map(entries.map((entry, index) => [entry.key, rows[index]] as const));
-      setResolved((previous) => previous?.accountId === accountId &&
-        JSON.stringify([...previous.rows]) === JSON.stringify([...next]) ? previous : { accountId, rows: next });
+      setResolved((previous) => previous?.accountId === accountId && previous.ownResolved === ownResolved &&
+        JSON.stringify([...previous.rows]) === JSON.stringify([...next]) ? previous : { accountId, rows: next, ownResolved });
     });
     return () => { cancelled = true; };
   }, [accountId, document, identity, identityVersion, imported, localProjects, remoteState, self, snapshot.revision]);
@@ -472,7 +481,7 @@ export function useAccountProjects(
     }
     return {
       projects: keepStable(stableProjects, projects),
-      ownProjects: keepStable(stableOwn, rows ? own : null),
+      ownProjects: keepStable(stableOwn, rows && resolved?.ownResolved ? own : null),
       keyByWorkspaceId,
       failures,
     };

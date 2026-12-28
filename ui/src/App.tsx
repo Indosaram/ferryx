@@ -338,7 +338,7 @@ import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { getWorkspaceRestoreStatus, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
 import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspaceState";
-import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, setSavedSessionUnread, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./state/workspaceOwnerAccess";
 import { emptySidebarWorkspaceIds } from "./state/sidebarWorkspaceState";
 import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./state/shortcutLadder";
@@ -889,6 +889,7 @@ export function App() {
     // the person's layout went. Registration is asynchronous, so the load waits for it: starting
     // the load first would race the event it is meant to report.
     const corruption = onSessionCorrupted((backupPath) => {
+      setSavedSessionUnread(true);
       toast.error("Session layout could not be read", {
         id: "session-corrupted",
         description: `The unreadable file was kept at ${backupPath}, so a starting-from-empty window can be recovered from it.`,
@@ -903,6 +904,8 @@ export function App() {
         return () => undefined;
       },
     );
+    // A failed read is not an empty session: the preload asks again rather than restoring nothing.
+    let sessionUnread = false;
     const loadSessionAfterSubscription = async () => {
       // A listener that never settles must not stall startup: loading the session is the priority
       // and the corruption notice is only a notification, so it is given a bounded wait.
@@ -910,7 +913,11 @@ export function App() {
         corruptionReady,
         new Promise<void>((resolve) => setTimeout(resolve, 2000)),
       ]);
-      return loadSession().catch(() => null);
+      return loadSession().catch(() => {
+        sessionUnread = true;
+        setSavedSessionUnread(true);
+        return null;
+      });
     };
     const savedSessionPromise = loadSessionAfterSubscription();
     void bootTrace("initial.start");
@@ -937,7 +944,7 @@ export function App() {
         await Promise.all([
           preloadWorkspaceSnapshots(
             prepared.projects.map((project) => project.workspaceId),
-            savedSession,
+            sessionUnread ? loadSession : savedSession,
           ).catch((error) => {
             console.warn("Workspace session preload skipped:", error);
           }),
@@ -965,7 +972,7 @@ export function App() {
             const prepared = secondaryWindowBootstrap(storedBootstrap, recovered);
             await preloadWorkspaceSnapshots(
               prepared.projects.map((project) => project.workspaceId),
-              savedSession,
+              sessionUnread ? loadSession : savedSession,
             ).catch((preloadError) => {
               console.warn("Workspace session preload fallback skipped:", preloadError);
             });
@@ -996,7 +1003,7 @@ export function App() {
           await Promise.all([
             preloadWorkspaceSnapshots(
               prepared.projects.map((project) => project.workspaceId),
-              savedSession,
+              sessionUnread ? loadSession : savedSession,
             ).catch((preloadError) => {
               console.warn("Workspace session preload fallback skipped:", preloadError);
             }),
@@ -2584,7 +2591,11 @@ function WorkspaceApp({
         if (current && !current()) throw new Error("Recovery admission cancelled");
         let existing = cachedLoadedSessionRef.current;
         if (!existing) {
-          existing = await loadSession().catch(() => null);
+          // Saving over a file that could not be read would drop every other project's layout.
+          existing = await loadSession().catch((error: unknown) => {
+            toast.error("The saved layout could not be read, so changes are not being saved yet.", { id: "session-unread" });
+            throw error;
+          });
         }
         const session = serializeWorkspaceState(
           workspaceId,
@@ -5658,7 +5669,7 @@ function WorkspaceApp({
   // A closed secondary window hands its live backend sessions to this window (the shell lane
   // emits `window_sessions_orphaned` to the primary/focused window). They are re-attached as
   // background tabs by backendSessionId; nothing is spawned or killed. The closed window's
-  // session file is discarded only after every live session found a tab here.
+  // session file is discarded only after every session found a tab here or is recorded as ended.
   const adoptBackendSessionRef = useRef(adoptBackendSession);
   adoptBackendSessionRef.current = adoptBackendSession;
   useEffect(() => {
@@ -5676,7 +5687,7 @@ function WorkspaceApp({
         alreadyAttached: plan.alreadyAttached,
         missing: plan.missing,
       });
-      let adoptedAll = true;
+      let adoptedAll = plan.unproven.length === 0;
       for (const entry of plan.adopt) {
         if (disposed) return;
         try {
@@ -8803,7 +8814,7 @@ function WorkspaceApp({
             // The browser tabs themselves stay in the global store, so Browser mode keeps them.
             const deletedWorkspaceId = deleteTarget ? worktreeIdentity(deleteTarget)?.wsId ?? deleteTarget.workspaceId : undefined;
             if (deletedWorkspaceId) handleWorktreeDeletedForBrowsers(deletedWorkspaceId, browserStore);
-            markWorktreeDeleted(deleteTarget.path);
+            markWorktreeDeleted(deleteTarget.path, deleteOwnerId ?? activeProject.workspaceId);
             setWorktreeStatuses((current) => {
               const next = { ...current };
               delete next[deleteTarget.path];
@@ -8855,7 +8866,7 @@ function WorkspaceApp({
           projectName={diskManageProject.workspaceId}
           repoRoot={diskManageProject.repoRoot}
           onClose={() => setDiskManageProject(null)}
-          onWorktreeDeleted={markWorktreeDeleted}
+          onWorktreeDeleted={(path) => markWorktreeDeleted(path, diskManageProject.workspaceId)}
         />
       ) : null}
       {historyProject ? (

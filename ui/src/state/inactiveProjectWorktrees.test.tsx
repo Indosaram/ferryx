@@ -117,6 +117,21 @@ describe("useInactiveProjectWorktrees", () => {
     expect(result.current[plainProject.workspaceId]).toBeUndefined();
   });
 
+  it.each(["local", "ssh"] as const)("keeps the known worktrees of a %s project whose git state is not known", async (kind) => {
+    const project: RegisteredProject = kind === "local" ? plainProject
+      : { ...plainProject, workspaceId: "ssh:plain", target: { kind: "ssh", hostId: "host" } };
+    const known = [project.repoRoot, `${project.repoRoot}/.ferryx-worktrees/ws/feature`].map((path) => ({ ...mainWorktree, path }));
+    setWorkspaceSnapshot(project.workspaceId, { workspaceId: project.workspaceId, worktrees: known, activeWorktreePath: known[0].path } as WorkspaceState);
+    const marker: RegisteredProject = { ...gitProject, workspaceId: "marker" };
+    const services = createServices({ listWorktrees: vi.fn(async (workspaceId: string) => workspaceId === "marker" ? [mainWorktree] : []) });
+    const { result } = renderHook(() =>
+      useInactiveProjectWorktrees([gitProject, project, marker], gitProject.workspaceId, [], services),
+    );
+    // Both projects land in one update, so the marker's rows prove that this one was decided.
+    await waitFor(() => expect(result.current.marker).toEqual([mainWorktree]));
+    expect(result.current[project.workspaceId].map((row) => row.path)).toEqual(known.map((row) => row.path));
+  });
+
   it("falls back to the folder root for inactive plain projects", async () => {
     const services = createServices();
     const { result } = renderHook(() =>

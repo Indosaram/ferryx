@@ -30,7 +30,7 @@ import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { closeUnusedSession, type SessionPlace } from "../lib/unusedSession";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
-import { isPaneEnded, OWNER_ENDED_REASON } from "../lib/paneContinuity";
+import { isPaneEnded, isRemoteSessionGoneCode, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
@@ -100,6 +100,7 @@ import type {
   MailTab,
   SessionRecoveryState,
   TerminalSession,
+  TerminalSessionList,
   TerminalSessionSummary,
   TerminalTab,
   WorkspaceTab,
@@ -971,6 +972,8 @@ export type WorkspaceServices = {
   /** Optional daemon inventory; lets a click re-attach a session that already runs in a worktree
    *  and lets a worktree refresh keep sessions whose worktree is gone. Absent means "unknown". */
   listTerminalSessions?: () => Promise<TerminalSessionSummary[]>;
+  /** The same rows with their completeness, for what is decided from a missing one. */
+  listTerminalInventory?: () => Promise<TerminalSessionList>;
   closeTerminal: (sessionId: string, options?: { removePanes?: boolean }) => Promise<void>;
   waitForTerminalExit: (sessionId: string, timeoutMs: number) => Promise<void>;
   writeTerminal?: (request: { sessionId: string; data: string }) => Promise<void>;
@@ -1044,6 +1047,7 @@ import { getHmrWorkspaceState, setHmrWorkspaceState } from "./hmrWorkspaceState"
 import { getWorkspaceSnapshot, listWorkspaceSnapshots, setWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
 import { createWorkspaceStateStore, useExternalSelector, type WorkspaceStateStore } from "./workspaceStateStore";
 import { getWorkspaceRestoreStatus } from "./workspaceRestore";
+import { deletedWorktreeKeys, forgetDeletedWorktrees, markDeletedWorktree } from "./deletedWorktrees";
 import { ownerHeldSessions } from "./ownerHeldSessions";
 
 export type WorkspaceAction =
@@ -1051,6 +1055,8 @@ export type WorkspaceAction =
   | {
       type: "SET_WORKTREES";
       worktrees: Worktree[];
+      /** Rows the listing left out whose worktrees still hold a retained session. */
+      held?: readonly Worktree[];
       /** Backend sessions the daemon still runs; their sessions and tabs survive even when the
        *  worktree they point at is no longer listed (a removed worktree keeps its PTY alive). */
       retainedSessionIds?: readonly string[];
@@ -1271,7 +1277,7 @@ const EMPTY_INACTIVE_WORKTREES: Readonly<Record<string, readonly Worktree[]>> = 
 
 // Optional tauri IPC additions (M8/M9) resolved lazily so test doubles that mock
 // "../lib/tauri" without them keep working; production always has both.
-function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "onSupervisorPanelEvent" | "onLocalPanesChanged"): unknown {
+function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "listTerminalInventory" | "onSupervisorPanelEvent" | "onLocalPanesChanged"): unknown {
   try {
     return (tauriIpc as Record<string, unknown>)[name];
   } catch {
@@ -1291,6 +1297,9 @@ const defaultServices: WorkspaceServices = {
   getTerminalCwd,
   get listTerminalSessions() {
     return optionalTauriFn("listTerminalSessions") as WorkspaceServices["listTerminalSessions"];
+  },
+  get listTerminalInventory() {
+    return optionalTauriFn("listTerminalInventory") as WorkspaceServices["listTerminalInventory"];
   },
   closeTerminal,
   waitForTerminalExit,
@@ -3416,11 +3425,10 @@ function useWorkspaceStoreCore({
   );
 
   // Worktrees the user deleted here: pruning their sessions is a user close, unlike a worktree
-  // that merely dropped out of a listing.
-  const userDeletedWorktreesRef = useRef(new Set<string>());
-  const markWorktreeDeleted = useCallback((worktreePath: string) => {
-    userDeletedWorktreesRef.current.add(canonicalWorktreeKey(worktreePath));
-  }, []);
+  // that merely dropped out of a listing. The project may be another one than the open one.
+  const markWorktreeDeleted = useCallback((worktreePath: string, ownerWorkspaceId: string = workspaceId) => {
+    markDeletedWorktree(ownerWorkspaceId, canonicalWorktreeKey(worktreePath));
+  }, [workspaceId]);
 
   const registeredProjectsRef = useRef(registeredProjects);
   registeredProjectsRef.current = registeredProjects;
@@ -3437,6 +3445,10 @@ function useWorkspaceStoreCore({
       listed: Worktree[] | null,
       options?: { confirmedRemoval?: boolean; root?: Worktree | null },
     ): Promise<Worktree[]> => {
+      const unlistedRow = (path: string): Worktree => ({
+        ...(isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId) ? { workspaceId } : {}),
+        path, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null,
+      });
       const keepKnown = (rows: readonly Worktree[]): Worktree[] => {
         const state = stateRef.current;
         const known = new Set(state.worktrees.map((worktree) => canonicalWorktreeKey(worktree.path)));
@@ -3453,10 +3465,7 @@ function useWorkspaceStoreCore({
         if (state.activeWorktreePath) shown.unshift([state.activeWorktreePath, state.layout]);
         for (const [path, layout] of shown) {
           if (layout.tabs.length === 0) continue;
-          add({
-            ...(isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId) ? { workspaceId } : {}),
-            path, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null,
-          });
+          add(unlistedRow(path));
         }
         if (options?.root) {
           const rootKey = canonicalWorktreeKey(options.root.path);
@@ -3477,18 +3486,19 @@ function useWorkspaceStoreCore({
       }
       const validWorktreePaths = new Set(listed.map((worktree) => canonicalWorktreeKey(worktree.path)));
       const isStale = (session: TerminalSession) => !validWorktreePaths.has(canonicalWorktreeKey(sessionWorktreePath(session)));
+      const deletedHere = deletedWorktreeKeys(workspaceId);
       const isUserDeleted = (session: TerminalSession) =>
-        userDeletedWorktreesRef.current.has(canonicalWorktreeKey(sessionWorktreePath(session)));
+        deletedHere.has(canonicalWorktreeKey(sessionWorktreePath(session)));
       const isElsewhere = isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId);
       const needsProof = (session: TerminalSession) => isStale(session) && !(isElsewhere && isUserDeleted(session));
+      const mountedWorkspaceId = mountedWorkspaceIdRef.current;
       const asked = stateRef.current.sessions;
       let isRetained = (_session: TerminalSession): boolean => false;
       if (Object.values(asked).some(needsProof)) {
-        const mountedWorkspaceId = mountedWorkspaceIdRef.current;
         const held = await ownerHeldSessions(
           workspaceId,
           registeredProjectsRef.current.find((project) => project.workspaceId === workspaceId),
-          services.listTerminalSessions,
+          services.listTerminalInventory ?? services.listTerminalSessions,
         ).catch((error: unknown) => {
           switchDebug("worktree.sync.list-failed", {
             workspaceId,
@@ -3501,8 +3511,21 @@ function useWorkspaceStoreCore({
         if (!held) return keepKnown(listed);
         // A pane opened or moved to another session meanwhile is not what the owner was asked about.
         isRetained = (session) => needsProof(session) &&
-          (asked[session.id]?.backendSessionId !== session.backendSessionId || held(session));
+          (asked[session.id]?.backendSessionId !== session.backendSessionId || held(session, isUserDeleted(session)));
       }
+      // A session on another machine leaves with its deleted worktree only once its close is accepted:
+      // until then its pane stays, and the next listing asks again.
+      const notClosed = new Set<string>();
+      if (isElsewhere) {
+        await Promise.all(Object.values(stateRef.current.sessions)
+          .filter((session) => isStale(session) && isUserDeleted(session))
+          .map((session) => closeBackendSession(session, services, { removePanes: true }).catch((error: unknown) => {
+            if (!isRemoteSessionGoneCode(toIpcError(error).code)) notClosed.add(session.id);
+          })));
+        if (mountedWorkspaceIdRef.current !== mountedWorkspaceId) return listed;
+      }
+      const isHeldByOwner = isRetained;
+      isRetained = (session) => notClosed.has(session.id) || isHeldByOwner(session);
       const snapshot = stateRef.current;
       const stale = Object.values(snapshot.sessions).filter(isStale);
       const removedSessions = stale.filter((session) => !isRetained(session));
@@ -3526,11 +3549,24 @@ function useWorkspaceStoreCore({
           }
         }
       }
-      dispatch({ type: "SET_WORKTREES", worktrees: listed, retainedSessionIds });
+      // A pane that stays needs its row: without one it can be neither chosen nor saved.
+      const heldPaths = new Map(stale.filter(isRetained).map((session) => {
+        const path = sessionWorktreePath(session);
+        return [canonicalWorktreeKey(path), path] as const;
+      }));
+      // A pane without a worktree path only names its folder, which is no row of its own.
+      const held = [...heldPaths].flatMap(([key, path]) => {
+        const row = snapshot.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === key);
+        if (row) return [row];
+        const isShown = canonicalWorktreeKey(snapshot.activeWorktreePath ?? "") === key || findWorktreeLayoutEntry(snapshot.worktreeLayouts ?? {}, path);
+        return isShown ? [unlistedRow(path)] : [];
+      });
+      dispatch({ type: "SET_WORKTREES", worktrees: listed, held, retainedSessionIds });
       // Removing a worktree drops its parked layout, file tabs included.
       releaseOrphanPreviews(stateRef.current);
       await Promise.allSettled([
-        ...removedSessions.map((session) =>
+        // A listing never ends a session on another machine.
+        ...(isElsewhere ? [] : removedSessions).map((session) =>
           closeBackendSession(session, services, isUserDeleted(session) ? { removePanes: true } : undefined)),
         ...[...browserIds]
           .filter((browserId) => !isBrowserIdReferenced(stateRef.current, browserId))
@@ -3539,6 +3575,11 @@ function useWorkspaceStoreCore({
             return closeBrowser(browserId);
           }),
       ]);
+      // The saved panes of a project that is not restored yet may still name a deleted worktree.
+      if (deletedHere.size > 0 && getWorkspaceRestoreStatus(workspaceId) === "restored") {
+        const pending = new Set(Object.values(stateRef.current.sessions).map((session) => canonicalWorktreeKey(sessionWorktreePath(session))));
+        forgetDeletedWorktrees(workspaceId, [...deletedHere].filter((key) => !pending.has(key)));
+      }
       return stateRef.current.worktrees;
     },
     [dispatch, services, workspaceId],
@@ -5231,7 +5272,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
       return {
         ...state,
-        worktrees: action.worktrees,
+        worktrees: action.held?.length ? [...action.worktrees, ...action.held] : action.worktrees,
         activeWorktreePath,
         sessions,
         layout,

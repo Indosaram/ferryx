@@ -89,6 +89,17 @@ describe("planOrphanAdoption", () => {
     expect(plan.missing).toEqual(["b2", "b3"]);
   });
 
+  it("calls only a session with a recorded end ended", () => {
+    const rows = [
+      { sessionId: "ended", worktreePath: "/repo", running: false, continuity: { state: "interrupted" as const, owned: false, reason: "endedByOwner" } },
+      { sessionId: "restoring", worktreePath: "/repo", running: false, continuity: { state: "restoring" as const, owned: true } },
+      { sessionId: "homeless", worktreePath: "/repo", running: true },
+    ];
+    const ids = ["ended", "restoring", "unlisted"];
+    expect(planOrphanAdoption(ids, state({}), rows).unproven).toEqual(["restoring", "unlisted"]);
+    expect(planOrphanAdoption(["homeless"], state({}, []), rows).unproven).toEqual(["homeless"]);
+  });
+
   // Parking or closing a layout drops the tab but keeps the session entry (and its PTY). Reading
   // that entry as "already on screen" made the click that recovers it return silently.
   it("adopts a session whose entry survives but no tab shows any more", () => {

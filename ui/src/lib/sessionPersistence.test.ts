@@ -830,6 +830,18 @@ describe("sessionPersistence v3 serialization and migration", () => {
       lifecycle: "working",
       worktree: { wsId: "default", slug: "feature-x" },
     });
+
+    // The pane outlived its worktree's row: both come back, and a layout without a pane does not.
+    const saved = serialized.workspaces.default;
+    const unlisted = { ...saved, worktrees: saved.worktrees.filter((row) => row.path !== "/workspace/feature"),
+      worktreeLayouts: { ...saved.worktreeLayouts, "/workspace/empty": saved.layout } };
+    const reopened = deserializeWorkspaceState("default", { ...serialized, workspaces: { default: unlisted } },
+      new Set(["backend-main", "backend-feature"]));
+    expect(unlisted.worktrees.length).toBeLessThan(saved.worktrees.length);
+    expect(reopened?.worktrees.map((row) => row.path)).toEqual([...unlisted.worktrees.map((row) => row.path), "/workspace/feature"]);
+    expect(reopened?.worktreeLayouts?.["/workspace/feature"].tabs.map((tab) => tab.id)).toEqual(["tab-feat-term", "tab-feat-browser"]);
+    expect(reopened?.worktreeLayouts?.["/workspace/empty"]).toBeUndefined();
+    expect(reopened?.sessions["sess-feature"]?.backendSessionId).toBe("backend-feature");
   });
 
   it("deserializes existing v2 terminal sessionIdsByLeafId into terminal PaneContent for every leaf", () => {

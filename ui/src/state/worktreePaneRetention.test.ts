@@ -7,7 +7,7 @@ vi.mock("../lib/pairedDaemonProject", async (importOriginal) => ({
   createPairedDaemonProjectAdapter: () => pairedOwner,
 }));
 
-import type { RegisteredProject, TerminalSessionSummary, Worktree } from "../lib/types";
+import type { PaneContinuity, RegisteredProject, TerminalSession, TerminalSessionSummary, Worktree } from "../lib/types";
 import { remoteHostStore } from "./remoteHostStore";
 import { useWorkspaceRuntime, type WorkspaceRuntimeServices } from "./workspaceRuntime";
 import { localRecoveryBlockReason, useWorkspaceStore, workspaceReducer, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
@@ -198,10 +198,10 @@ describe("what a worktree listing may take away", () => {
   const pairedId = `daemon:${"a".repeat(64)}`;
   const pairedProject: RegisteredProject = { workspaceId: pairedId, repoRoot: beta.path, gitRoot: beta.path,
     target: { kind: "pairedDaemon", hostId: "host-a" }, remoteWorkspaceId: "remote" };
-  afterEach(() => { remoteHostStore.reset(); });
+  afterEach(() => { remoteHostStore.reset(); localStorage.clear(); });
 
   /** A store that shows beta, with one pane parked in alpha. */
-  function open(workspaceId: string, rows?: () => Promise<TerminalSessionSummary[]>) {
+  function open(workspaceId: string, rows?: () => Promise<TerminalSessionSummary[]>, pane: Partial<TerminalSession> = {}) {
     remoteHostStore.setState((state) => ({ ...state, nativeStatus: "ready", machineFeaturesEnabled: true,
       hosts: { "host-a": { hostId: "host-a", machineId: "machine-a", generation: "1", name: "Alpha", address: "", transport: "relay",
         authStatus: "paired", grantScope: "machine", online: true } } }));
@@ -227,7 +227,7 @@ describe("what a worktree listing may take away", () => {
       return { store, runtime };
     }, { initialProps: { ownerReadyKey: null as string | null } });
     const visible = stateWithVisibleTab(alpha.path, { activeWorktreePath: beta.path });
-    const session = { ...visible.sessions["session-live"], workspaceId, ownerSessionId: "owner-live" };
+    const session = { ...visible.sessions["session-live"], workspaceId, ownerSessionId: "owner-live", ...pane };
     act(() => view.result.current.store.restoreWorkspace({ ...visible, workspaceId, sessions: { "session-live": session },
       layout: { ...visible.layout, tabs: [], activeTabId: null, layoutsByTabId: {} },
       worktreeLayouts: { [alpha.path]: visible.layout } } as WorkspaceState));
@@ -260,14 +260,14 @@ describe("what a worktree listing may take away", () => {
       expect(closeTerminal).not.toHaveBeenCalled();
     });
 
-  it("removes a worktree its paired owner deleted, and closes only what the owner no longer runs", async () => {
+  it("removes a worktree its paired owner deleted, keeps what the owner still runs, and closes nothing there", async () => {
     for (const running of [true, false]) {
       pairedOwner.sessions.mockResolvedValue({ completeness: "complete", sessions: [ownerRow(running)] });
       const { closeTerminal, state, sync, unmount } = open(pairedId);
       await sync([beta]);
-      expect(state().worktrees.map((row) => row.path)).toEqual([beta.path]);
+      expect(state().worktrees.map((row) => row.path)).toEqual(running ? [beta.path, alpha.path] : [beta.path]);
       expect(Object.keys(state().sessions)).toEqual(running ? ["session-live"] : []);
-      expect(closeTerminal.mock.calls).toEqual(running ? [] : [["backend-live"]]);
+      expect(closeTerminal).not.toHaveBeenCalled();
       unmount();
     }
   });
@@ -281,12 +281,35 @@ describe("what a worktree listing may take away", () => {
     expect(closeTerminal).not.toHaveBeenCalled();
   });
 
-  it.each([true, false])("asks before it closes an SSH pane of a worktree that left the listing (running: %s)", async (running) => {
-    const { closeTerminal, state, sync } = open("ssh:build", async () => [localRow(running)]);
+  const failure = (kind: "transport" | "expired") => ({ kind, message: kind }) as TerminalSession["remoteFailure"];
+  const ended: PaneContinuity = { state: "interrupted", owned: false, reason: "endedByOwner" };
+  it.each([
+    ["keeps", "is connected", {}, localRow(true)],
+    ["keeps", "is reconnecting", { remoteConnectionState: "reconnecting" }, localRow(false)],
+    ["keeps", "is disconnected", { remoteConnectionState: "disconnected" }, localRow(false)],
+    ["keeps", "expired because the link failed", { remoteConnectionState: "expired", remoteFailure: failure("transport") }, localRow(false)],
+    ["keeps", "is missing from the list", { remoteConnectionState: "reconnecting" }, null],
+    ["removes", "exited", { remoteConnectionState: "expired", remoteFailure: null, lifecycle: "exited" }, localRow(false)],
+    ["removes", "expired on its target", { remoteConnectionState: "expired", remoteFailure: failure("expired") }, null],
+    ["removes", "is confirmed gone", { backendUnavailableReason: "remote_session_gone" }, null],
+    ["removes", "is recorded as ended by its target", {}, { ...localRow(false), continuity: ended }],
+  ] as Array<[string, string, Partial<TerminalSession>, TerminalSessionSummary | null]>)(
+    "%s an SSH pane whose session %s, and never sends a close", async (outcome, _case, pane, row) => {
+      const { closeTerminal, state, sync } = open("ssh:build", async () => row ? [row] : [], pane);
+      await sync([beta]);
+      expect(state().worktrees.map((entry) => entry.path)).toEqual(outcome === "keeps" ? [beta.path, alpha.path] : [beta.path]);
+      expect(Object.keys(state().sessions)).toEqual(outcome === "keeps" ? ["session-live"] : []);
+      expect(closeTerminal).not.toHaveBeenCalled();
+    });
+
+  it.each([
+    ["restoring", { continuity: { state: "restoring", owned: true } }],
+    ["hibernated", { processState: "hibernated" }],
+  ] as Array<[string, Partial<TerminalSessionSummary>]>)("keeps a local pane that is %s", async (_case, row) => {
+    const { closeTerminal, state, sync } = open("default", async () => [{ ...localRow(false), ...row }]);
     await sync([beta]);
-    expect(state().worktrees.map((row) => row.path)).toEqual([beta.path]);
-    expect(Object.keys(state().sessions)).toEqual(running ? ["session-live"] : []);
-    expect(closeTerminal).toHaveBeenCalledTimes(running ? 0 : 1);
+    expect(state().sessions["session-live"]).toBeDefined();
+    expect(closeTerminal).not.toHaveBeenCalled();
   });
 
   it("closes the panes of a paired worktree the user deleted here", async () => {
@@ -296,6 +319,46 @@ describe("what a worktree listing may take away", () => {
     await sync([beta]);
     expect(state().sessions).toEqual({});
     expect(closeTerminal).toHaveBeenCalledExactlyOnceWith("backend-live", { removePanes: true });
+  });
+
+  it("closes the panes of a deleted SSH worktree after a restart, once its machine accepts the close", async () => {
+    // Deleted while another project was open; its panes are only in the saved session.
+    const before = open("default");
+    act(() => before.result.current.store.markWorktreeDeleted(alpha.path, "ssh:build"));
+    before.unmount();
+
+    const { closeTerminal, state, sync } = open("ssh:build", async () => [localRow(false)], { remoteConnectionState: "disconnected" });
+    closeTerminal.mockRejectedValueOnce({ code: "SSH_CONNECT_FAILED", message: "offline", details: {} });
+    await sync([beta]);
+    expect(closeTerminal).toHaveBeenCalledExactlyOnceWith("backend-live", { removePanes: true });
+    expect(state().sessions["session-live"]).toBeDefined();
+    expect(state().worktrees.map((row) => row.path)).toEqual([beta.path, alpha.path]);
+
+    await sync([beta]);
+    expect(closeTerminal).toHaveBeenCalledTimes(2);
+    expect(state().sessions).toEqual({});
+    expect(state().worktrees.map((row) => row.path)).toEqual([beta.path]);
+  });
+
+  it("drops a failed local pane only when the user deleted its worktree", async () => {
+    const failed: TerminalSessionSummary = { ...localRow(false), continuity: { state: "failed", owned: true } };
+    const { state, result, sync } = open("default", async () => [failed]);
+    await sync([beta]);
+    expect(state().sessions["session-live"]).toBeDefined();
+    act(() => result.current.store.markWorktreeDeleted(alpha.path));
+    await sync([beta]);
+    expect(state().sessions).toEqual({});
+    expect(state().worktrees.map((row) => row.path)).toEqual([beta.path]);
+  });
+
+  it.each(["default", "ssh:build"])("takes nothing away from %s while the session list is partial", async (workspaceId) => {
+    const partial = Object.assign([] as TerminalSessionSummary[], { completeness: "partial" as const });
+    const { closeTerminal, state, sync } = open(workspaceId, async () => partial,
+      workspaceId === "default" ? {} : { remoteConnectionState: "expired", remoteFailure: null });
+    await sync([beta]);
+    expect(state().worktrees.map((row) => row.path)).toEqual([alpha.path, beta.path]);
+    expect(state().sessions["session-live"]).toBeDefined();
+    expect(closeTerminal).not.toHaveBeenCalled();
   });
 
   it("lists again when the owner comes back, also while an older listing is still open", async () => {
