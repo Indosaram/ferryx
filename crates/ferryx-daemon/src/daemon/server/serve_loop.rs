@@ -1,6 +1,9 @@
 //! Startup, listener serving, owner publication and graceful shutdown.
 
 use super::*;
+use crate::daemon::pane_continuity::generation::{
+    open_generation, DaemonStart, Generation, GenerationGap, GenerationStart,
+};
 
 /// QA gate (local-split-qa): while the file named by FERRYX_QA_OWNER_PUBLISH_HOLD exists, every
 /// owner.json publication attempt fails, so a test controls exactly how long the record stays
@@ -18,6 +21,78 @@ pub(super) fn owner_publish_held() -> bool {
 }
 
 impl DaemonServer {
+    /// Stamps this daemon into the pane records after recording any gap an older daemon left, and
+    /// watches the draining predecessors. A failure keeps the previous header, so the next start
+    /// judges it again.
+    async fn open_pane_generation(
+        &self,
+        handover: bool,
+        predecessor: Option<(u32, u64)>,
+    ) -> Option<Generation> {
+        let mut held: std::collections::HashSet<String> =
+            self.terminal_service.list_sessions().into_iter().collect();
+        let mut predecessor_pids: Vec<u32> = predecessor.iter().map(|(pid, _)| *pid).collect();
+        for peer in self.session_router.legacy_peers() {
+            held.extend(peer.session_ids());
+            predecessor_pids.extend(
+                peer.handshake_identity()
+                    .map(|(pid, _)| pid)
+                    .or_else(|| peer.pid()),
+            );
+        }
+        predecessor_pids.retain(|pid| *pid != std::process::id());
+        let start = if handover {
+            DaemonStart::Handover {
+                predecessor_epoch: predecessor.map_or(0, |(_, epoch)| epoch),
+            }
+        } else {
+            DaemonStart::Cold
+        };
+        let stamper = self.session_service.remote_sessions_stamper();
+        let (store, epoch) = (Arc::clone(&stamper.store), stamper.epoch);
+        let remote_sessions = stamper.remote_sessions.clone();
+        if handover {
+            // The predecessor may have written after this daemon loaded the store.
+            if let Err(error) = store.reload().await {
+                tracing::warn!(%error, "Could not reload the pane continuity store");
+                return None;
+            }
+        }
+        let opened = ferryx_foundation::task::spawn_blocking(move || {
+            let start = GenerationStart {
+                epoch,
+                start,
+                crash_log: crate::daemon::crash_supervisor::RestartLog::for_runtime()
+                    .map(|log| log.path().to_path_buf()),
+                remote_sessions,
+                held,
+                predecessor_pids,
+            };
+            open_generation(&store, &start, &ferryx_foundation::util::process_start_time)
+        })
+        .await;
+        match opened {
+            Ok(Ok(generation)) => {
+                if generation.gap != GenerationGap::None {
+                    tracing::warn!(
+                        gap = ?generation.gap,
+                        "An older daemon ran since the pane records were written"
+                    );
+                }
+                ferryx_foundation::task::spawn(stamper.watch_draining_predecessors());
+                Some(generation)
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "Could not stamp the pane records");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Stamping the pane records failed");
+                None
+            }
+        }
+    }
+
     /// Records why this daemon is going away, then flushes the state that outlives it.
     ///
     /// Local PTYs die with the process, so the only durable state worth writing is the remote
@@ -216,6 +291,10 @@ impl DaemonServer {
                     && get_legacy_runtime_dir().as_deref() == Some(parent)
             });
 
+        // The daemon handing over to this one; its handshake names its pid and epoch.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut predecessor: Option<Arc<crate::daemon::proxy::LegacyPeer>> = None;
+
         if let Some(ref legacy_path) = handover_from {
             crate::daemon::logging::mark_handover_successor();
             tracing::info!(
@@ -233,6 +312,10 @@ impl DaemonServer {
                 legacy_path.clone(),
                 Vec::new(),
             ));
+            #[cfg(unix)]
+            {
+                predecessor = Some(Arc::clone(&legacy_peer));
+            }
 
             #[cfg(unix)]
             if crate::daemon::handover::is_v5_ownership_transfer_enabled() {
@@ -1383,6 +1466,12 @@ impl DaemonServer {
                 tracing::warn!(%error, "Could not adopt the pre-rename handover routes");
             }
         }
+
+        // Before anything below writes `remote_sessions.json`. Recovery planning takes the
+        // returned gap from here.
+        let identity = predecessor.and_then(|peer| peer.handshake_identity());
+        self.open_pane_generation(handover_from.is_some(), identity)
+            .await;
 
         if handover_from.is_none() {
             self.restore_remote_sessions_at(self.remote_sessions_path.clone())

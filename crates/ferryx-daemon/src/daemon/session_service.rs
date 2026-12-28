@@ -3918,6 +3918,17 @@ impl DaemonSessionService {
             .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn remote_sessions_stamper(
+        &self,
+    ) -> crate::daemon::pane_continuity::generation::RemoteSessionsStamper {
+        crate::daemon::pane_continuity::generation::RemoteSessionsStamper {
+            store: Arc::clone(&self.pane_continuity),
+            handover: self.handover_manager.clone(),
+            epoch: self.epoch,
+            remote_sessions: self.remote_sessions_path.clone(),
+        }
+    }
+
     pub async fn persist_remote_sessions_at(&self, path: PathBuf) -> Result<(), String> {
         Self::checkpoint_remote_sessions(
             path,
@@ -3925,7 +3936,9 @@ impl DaemonSessionService {
             Arc::clone(self.terminal_service.remote()),
             Arc::clone(&self.session_metadata),
         )
-        .await
+        .await?;
+        self.remote_sessions_stamper().stamp().await;
+        Ok(())
     }
 
     /// Single ownership-agnostic checkpoint used by explicit saves and watcher
@@ -4224,6 +4237,8 @@ impl DaemonSessionService {
             self.watch_remote_session_with_baseline(&id, Some(baseline))?;
             self.watch_agent_session(&id);
         }
+        // Covers the legacy migration and the terminal record removals above.
+        self.remote_sessions_stamper().stamp().await;
         Ok(())
     }
 
@@ -4340,6 +4355,7 @@ impl DaemonSessionService {
         let cleanup_session_id = id.to_string();
         let terminals = Arc::downgrade(&self.terminal_service);
         let handover = self.handover_manager.clone();
+        let stamper = self.remote_sessions_stamper();
         let claims = self.provider_session_claims.clone();
         let spawn_cache = self.spawn_idempotency_cache.clone();
         let epoch = self.epoch.to_string();
@@ -4420,6 +4436,7 @@ impl DaemonSessionService {
                                 }
                             }
                         }
+                        stamper.stamp().await;
                         #[cfg(feature = "test-support")]
                         if let Some(barrier) = &barrier {
                             barrier.checkpoint("terminal_committed").await;
@@ -4464,6 +4481,7 @@ impl DaemonSessionService {
                                 }
                             }
                         }
+                        stamper.stamp().await;
                         runtime.settle_ended(&cleanup_session_id);
                         if let (Some(manager), Some(terminals)) =
                             (handover.upgrade(), terminals.upgrade())
@@ -4501,7 +4519,10 @@ impl DaemonSessionService {
                     )
                     .await
                     {
-                        Ok(()) => last_checkpointed = Some(durable_key),
+                        Ok(()) => {
+                            last_checkpointed = Some(durable_key);
+                            stamper.stamp().await;
+                        }
                         Err(error) => {
                             tracing::error!(%error, "Remote session checkpoint persistence failed");
                         }
@@ -4557,6 +4578,7 @@ impl DaemonSessionService {
                 {
                     tracing::error!(%error, "Remote session record removal failed");
                 }
+                stamper.stamp().await;
                 if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade())
                 {
                     manager.check_retirement_if_empty(&terminals);

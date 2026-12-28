@@ -57,7 +57,7 @@ fn layout(revision: u64) -> SharedLayout {
     }
 }
 
-fn put_record(store: &PaneContinuityStore, session_id: &str) -> Result<(), PaneStoreError> {
+pub(super) fn put_record(store: &PaneContinuityStore, session_id: &str) -> Result<(), PaneStoreError> {
     store
         .update_records_blocking(|file| {
             file.records.insert(session_id.into(), record(session_id));
@@ -66,7 +66,7 @@ fn put_record(store: &PaneContinuityStore, session_id: &str) -> Result<(), PaneS
         .map(|applied| applied.expect("the change cannot be refused"))
 }
 
-fn put_layout(store: &PaneContinuityStore, revision: u64) -> Result<(), PaneStoreError> {
+pub(super) fn put_layout(store: &PaneContinuityStore, revision: u64) -> Result<(), PaneStoreError> {
     store
         .update_layouts_blocking(|file| {
             file.layouts = vec![layout(revision)];

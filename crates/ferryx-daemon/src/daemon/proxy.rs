@@ -67,6 +67,8 @@ pub struct LegacyPeer {
     dead: Arc<std::sync::atomic::AtomicBool>,
     /// Backoff and warning rate limit for session listings that fail.
     listing: Arc<parking_lot::Mutex<legacy_peer_liveness::ListingHealth>>,
+    /// Pid and epoch from the last successful handshake.
+    identity: Arc<parking_lot::Mutex<Option<(u32, u64)>>>,
 }
 
 type RecoveryFeed =
@@ -103,11 +105,17 @@ impl LegacyPeer {
             recovery_feeds: Arc::default(),
             dead: Arc::default(),
             listing: Arc::default(),
+            identity: Arc::default(),
         }
     }
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// The pid and epoch this predecessor reported in its handshake, once one succeeded.
+    pub fn handshake_identity(&self) -> Option<(u32, u64)> {
+        *self.identity.lock()
     }
 
     pub fn contains_session(&self, session_id: &str) -> bool {
@@ -181,7 +189,10 @@ impl LegacyPeer {
         let hs_resp: DaemonResponse =
             serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
         match hs_resp {
-            DaemonResponse::HandshakeOk { .. } => Ok((reader, write_half)),
+            DaemonResponse::HandshakeOk { pid, epoch, .. } => {
+                *self.identity.lock() = Some((pid, epoch));
+                Ok((reader, write_half))
+            }
             DaemonResponse::ProtocolMismatch {
                 expected_version, ..
             } => {
@@ -216,7 +227,10 @@ impl LegacyPeer {
                 let retry_resp: DaemonResponse =
                     serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
                 match retry_resp {
-                    DaemonResponse::HandshakeOk { .. } => Ok((reader, write_half)),
+                    DaemonResponse::HandshakeOk { pid, epoch, .. } => {
+                        *self.identity.lock() = Some((pid, epoch));
+                        Ok((reader, write_half))
+                    }
                     other => Err(format!(
                         "Unexpected handshake retry response from legacy daemon: {other:?}"
                     )),

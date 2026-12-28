@@ -353,6 +353,13 @@ impl PaneContinuityStore {
         self.layouts.snapshot()
     }
 
+    /// Blocking: when the records file was last written, `None` when it does not exist.
+    pub fn records_modified_ms(&self) -> Option<u64> {
+        let modified = std::fs::metadata(&self.records.path).ok()?.modified().ok()?;
+        let elapsed = modified.duration_since(UNIX_EPOCH).ok()?;
+        Some(elapsed.as_millis() as u64)
+    }
+
     /// The last committed records.
     pub fn records(&self) -> Arc<PaneRecords> {
         self.records.snapshot()
