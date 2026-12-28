@@ -1538,6 +1538,154 @@ async fn a_corrupt_intent_file_is_set_aside_and_an_unreadable_one_refuses_the_cl
     outcome.unwrap();
 }
 
+#[tokio::test]
+async fn a_close_the_owner_lost_the_outcome_of_is_sent_again_under_a_new_id() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let device = fixture.host_state.auth_manager.list_devices()[0].id.clone();
+        let closing = tokio::spawn({
+            let (sessions, local) = (sessions.clone(), local.clone());
+            async move {
+                sessions
+                    .close_with(&local, true)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        });
+        let (lost, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        fixture
+            .host
+            .session_service()
+            .leave_outcome_unknown_for_test(&device, &lost);
+        let _ = reply.send(Err("HOST_UNAVAILABLE".into()));
+
+        let (mut later, ()) = answer_until(&mut held, Ok(()), async {
+            closing.await.ok();
+            while !sessions.close_intents().await.is_empty() {
+                sessions.flush_close_intents().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        later.dedup();
+        anyhow::ensure!(later.len() == 1 && later[0] != lost, "{later:?}");
+        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_retryable_refusal_keeps_the_close_pending() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let (_, closed) = answer_until(
+            &mut held,
+            Err("HANDOVER_BUSY: handover is committing".into()),
+            sessions.close_with(&local, true),
+        )
+        .await?;
+        closed.map_err(|error| anyhow::anyhow!("close: {error}"))?;
+        anyhow::ensure!(sessions.close_intents().await.len() == 1);
+        anyhow::ensure!(fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_tab_keeps_its_hidden_leaf_as_its_own_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let _ = remote;
+        let other = uuid::Uuid::new_v4().to_string();
+        let mut both = leaf_tab("split", &local);
+        both.pane_tree = Some(m::SharedPane::Split {
+            direction: m::SharedPaneDirection::Vertical,
+            ratio: 0.5,
+            first: Box::new(both.pane_tree.take().expect("leaf")),
+            second: Box::new(leaf_tab("other", &other).pane_tree.expect("leaf")),
+        });
+        let stored = sessions
+            .put_layout_for("ws", None, 0, vec![both])
+            .await
+            .map_err(|_| anyhow::anyhow!("seed"))?;
+        set_host_online(&fixture, false).await?;
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+
+        sessions
+            .put_layout_for("ws", None, stored.revision, Vec::new())
+            .await
+            .map_err(|_| anyhow::anyhow!("edit"))?;
+
+        let on_disk = sessions.layout_for("ws", None);
+        anyhow::ensure!(on_disk.tabs.len() == 1);
+        anyhow::ensure!(
+            on_disk.tabs[0].pane_tree == leaf_tab("split", &local).pane_tree
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_close_of_a_restored_ssh_pane_returns_and_frees_its_locks() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let store = root.path().join("descriptors.json");
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        for device in fixture.host_state.auth_manager.list_devices() {
+            fixture
+                .host_state
+                .auth_manager
+                .revoke_device(&device.id)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+
+        let closed = tokio::time::timeout(
+            Duration::from_secs(60),
+            pane.desktop.session_service().close_with(&pane.old, true),
+        )
+        .await?;
+        anyhow::ensure!(closed.is_err(), "{closed:?}");
+        tokio::time::timeout(Duration::from_secs(60), rebind(&pane))
+            .await?
+            .ok();
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// A desktop daemon holding one SSH pane on a session that its target has since replaced with
 /// `restored`.
 struct RestoredPane {

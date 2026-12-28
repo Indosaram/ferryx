@@ -1218,6 +1218,7 @@ pub struct DaemonSessionService {
     /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
     pub(super) layout_recency: LayoutRecency,
     /// Sessions closed with `removePanes`, including those that have no pane record.
+    pub(super) close_pending: Arc<tokio::sync::Notify>,
     pub(super) close_gates: Mutex<HashMap<String, Arc<super::paired_close::CloseGate>>>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) machine_close_hook: Mutex<Option<tokio::sync::mpsc::UnboundedSender<HeldClose>>>,
@@ -5414,6 +5415,10 @@ impl DaemonSessionService {
     }
 
     /// Serializes a pane's move to a restored session against a close under the same id.
+    ///
+    /// Lock order: `spawn_lock`, then a pane lock, then a host's close gate. Never wait for
+    /// `spawn_lock` while holding a pane lock: reading an SSH layout can rebind a pane, which
+    /// takes both, so layouts are not read under either.
     async fn lock_ssh_pane(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = Arc::clone(
             self.ssh_pane_moves
@@ -7224,7 +7229,7 @@ impl DaemonSessionService {
         Ok(())
     }
 
-    fn owned(&self) -> Arc<Self> {
+    pub(super) fn owned(&self) -> Arc<Self> {
         self.this.upgrade().expect("a borrowed service is alive")
     }
 
@@ -7677,6 +7682,18 @@ impl DaemonSessionService {
         let (hook, held) = tokio::sync::mpsc::unbounded_channel();
         *self.machine_close_hook.lock() = Some(hook);
         held
+    }
+
+    /// Leaves `request` as an owner that began it and crashed before recording its outcome does.
+    #[cfg(feature = "test-support")]
+    pub fn leave_outcome_unknown_for_test(&self, device: &str, request: &str) {
+        let journal = &self.workspace_service.journal;
+        journal
+            .begin(device, request, "closeSession", "lost", "lost")
+            .expect("journal begin");
+        journal
+            .mark_unknown(device, request)
+            .expect("journal unknown");
     }
 
     /// What a daemon restart leaves of a pane: its durable records, but no in-memory one.

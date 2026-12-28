@@ -436,7 +436,13 @@ async fn mutation(
                 })
                 .await
                 .map_err(|_| failure("OPERATION_OUTCOME_UNKNOWN", &id))?;
-                return Err(failure(&error, &id));
+                // A peer must see the bare code to know it may try again.
+                let code = if error.starts_with("HANDOVER_BUSY") {
+                    "HANDOVER_BUSY"
+                } else {
+                    error.as_str()
+                };
+                return Err(failure(code, &id));
             }
         } else {
             let request = create.expect("create");

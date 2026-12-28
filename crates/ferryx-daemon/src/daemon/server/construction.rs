@@ -226,6 +226,7 @@ impl DaemonServer {
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
             layout_recency: Arc::new(Mutex::new(HashMap::new())),
             removed_panes: Default::default(),
+            close_pending: Default::default(),
             close_gates: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             machine_close_hook: Default::default(),

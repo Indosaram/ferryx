@@ -69,6 +69,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "MACHINE_SERVICE_UNAVAILABLE"
         | "HOST_UNAVAILABLE"
         | "TIMEOUT"
+        | "HANDOVER_BUSY"
         | "INVALID_REQUEST"
         | "INVALID_PATH"
         | "UNSUPPORTED_PATH"

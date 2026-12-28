@@ -3226,3 +3226,59 @@ fn resource_processes_and_kill_process_routes_are_e2e_only_and_preserve_error_co
         assert!(!projected.message.contains("remote prose"));
     }
 }
+
+#[tokio::test]
+async fn a_failed_capability_probe_sends_no_close() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let failures = std::sync::Arc::new(AtomicUsize::new(0));
+    let changes = std::sync::Arc::new(AtomicUsize::new(0));
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let (probe, seen) = (failures.clone(), changes.clone());
+    let gateway = Router::new()
+        .route(
+            "/api/v1/capabilities",
+            get(move || {
+                let failing = probe
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                    .is_ok();
+                async move {
+                    use axum::response::IntoResponse;
+                    if failing {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        Json(caps("a")).into_response()
+                    }
+                }
+            }),
+        )
+        .fallback(move |method: axum::http::Method| {
+            if method != axum::http::Method::GET {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            async { axum::http::StatusCode::NOT_FOUND }
+        });
+    let relay = MockE2eRelay::spawn("a", gateway).await;
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    failures.store(1, Ordering::SeqCst);
+
+    let closed = crate::daemon_route::close_session_as(
+        &service,
+        &host.host_id,
+        host.generation,
+        &m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(7),
+            session_id: uuid::Uuid::new_v4().to_string(),
+        },
+        true,
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+
+    assert!(closed.is_err(), "{closed:?}");
+    assert_eq!(changes.load(Ordering::SeqCst), 0, "a close was sent");
+    cleanup(root, relay).await;
+}

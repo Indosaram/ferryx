@@ -8,7 +8,7 @@ use crate::paired_host::client::{
 };
 use super::pane_continuity::recovery::remove_leaves;
 use crate::remote::machine_protocol::{
-    Completeness, RemoteTerminalTarget, SharedPane, SharedPaneDirection, SharedTab,
+    Completeness, RemoteTerminalTarget, Session, SharedPane, SharedPaneDirection, SharedTab,
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const FILE_NAME: &str = "paired-close-intents.v1.json";
 
@@ -101,6 +102,32 @@ fn update(path: &Path, change: impl FnOnce(&mut Vec<CloseIntent>)) -> Result<(),
         .map_err(|error| format!("PAIRED_CLOSE_WRITE: {error}"))
 }
 
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The owner's row of the intent's session: `Some(None)` when a complete list lacks it, `None`
+/// when the owner cannot say.
+async fn owner_session(
+    service: &crate::paired_host::service::PairedHostService,
+    intent: &CloseIntent,
+) -> Option<Option<Session>> {
+    let listing = OperationRequest {
+        host_id: intent.host_id.clone(),
+        generation: intent.generation,
+        operation: Operation::Sessions { workspace_id: None },
+    };
+    let answer = MachineClient::new().execute(service, listing).await.ok()?;
+    let OperationResult::Sessions(sessions) = answer.result else {
+        return None;
+    };
+    let complete = sessions.completeness == Completeness::Complete;
+    let found = sessions
+        .sessions
+        .into_iter()
+        .find(|row| row.target.session_id == intent.session_id);
+    (found.is_some() || complete).then_some(found)
+}
+
 /// Closes of one host are sent one at a time; hosts do not wait for each other.
 #[derive(Default)]
 pub(super) struct CloseGate {
@@ -133,10 +160,10 @@ pub(super) fn restore_hidden(sent: &mut Vec<SharedTab>, current: &[SharedTab], i
         let mut lost = Vec::new();
         collect_hidden(tree, &hidden, &mut lost);
         let Some(index) = sent.iter().position(|other| other.id == tab.id) else {
-            // The view dropped a tab it saw as empty; a tab with visible panes it closed itself.
-            if visible.is_none() {
-                sent.insert(position.min(sent.len()), tab.clone());
-            }
+            // The view dropped the tab. Its hidden leaves stay, as a tab of their own.
+            let mut own = tab.clone();
+            own.pane_tree = lost.into_iter().reduce(split_beside);
+            sent.insert(position.min(sent.len()), own);
             continue;
         };
         if sent[index].pane_tree == visible {
@@ -145,15 +172,19 @@ pub(super) fn restore_hidden(sent: &mut Vec<SharedTab>, current: &[SharedTab], i
         }
         for leaf in lost {
             sent[index].pane_tree = Some(match sent[index].pane_tree.take() {
-                Some(first) => SharedPane::Split {
-                    direction: SharedPaneDirection::Horizontal,
-                    ratio: 0.5,
-                    first: Box::new(first),
-                    second: Box::new(leaf),
-                },
+                Some(first) => split_beside(first, leaf),
                 None => leaf,
             });
         }
+    }
+}
+
+fn split_beside(first: SharedPane, second: SharedPane) -> SharedPane {
+    SharedPane::Split {
+        direction: SharedPaneDirection::Horizontal,
+        ratio: 0.5,
+        first: Box::new(first),
+        second: Box::new(second),
     }
 }
 
@@ -279,60 +310,65 @@ impl DaemonSessionService {
         let listed = hosts.iter().any(|host| host.host_id == intent.host_id);
         let target = match (&intent.target, listed) {
             (Some(target), true) => Some(target.clone()),
-            (None, true) => {
-                let listing = OperationRequest {
-                    host_id: intent.host_id.clone(),
-                    generation: intent.generation,
-                    operation: Operation::Sessions { workspace_id: None },
-                };
-                let Ok(answer) = MachineClient::new().execute(&service, listing).await else {
-                    return Ok(());
-                };
-                let OperationResult::Sessions(sessions) = answer.result else {
-                    return Ok(());
-                };
-                let found = sessions
-                    .sessions
-                    .into_iter()
-                    .find(|row| row.target.session_id == intent.session_id)
-                    .map(|row| row.target);
-                if found.is_none() && sessions.completeness != Completeness::Complete {
-                    return Ok(());
-                }
-                found
-            }
+            (None, true) => match owner_session(&service, intent).await {
+                Some(found) => found.map(|row| row.target),
+                None => return self.close_stays_pending(),
+            },
             (_, false) => None,
         };
-        let refused = if let Some(target) = &target {
-            match crate::ssh::daemon_route::close_session_as(
-                &service,
-                &intent.host_id,
-                intent.generation,
-                target,
-                true,
-                &intent.request_id,
-            )
-            .await
-            {
-                Ok(()) => None,
-                Err(error)
-                    if error.ambiguous
-                        || matches!(
-                            error.code.as_str(),
-                            "HOST_UNAVAILABLE"
-                                | "TIMEOUT"
-                                | "OPERATION_OUTCOME_UNKNOWN"
-                                | "MACHINE_SERVICE_UNAVAILABLE"
-                        ) =>
-                {
-                    return Ok(());
+        let mut request_id = intent.request_id.clone();
+        let refused = if let Some(mut target) = target {
+            let mut resent = false;
+            loop {
+                let sent = crate::ssh::daemon_route::close_session_as(
+                    &service,
+                    &intent.host_id,
+                    intent.generation,
+                    &target,
+                    true,
+                    &request_id,
+                )
+                .await;
+                let Err(error) = sent else {
+                    break None;
+                };
+                // The owner journaled this id without an outcome and will never run it again.
+                if error.code == "OPERATION_OUTCOME_UNKNOWN" && !resent {
+                    match owner_session(&service, intent).await {
+                        Some(Some(row)) => target = row.target,
+                        Some(None) => break None,
+                        None => return self.close_stays_pending(),
+                    }
+                    resent = true;
+                    let old = std::mem::replace(&mut request_id, uuid::Uuid::new_v4().to_string());
+                    let fresh = request_id.clone();
+                    // On disk before it is sent, so that a restart resends the same id.
+                    self.change_intents(move |intents| {
+                        for other in intents.iter_mut().filter(|other| other.request_id == old) {
+                            other.request_id = fresh.clone();
+                        }
+                    })
+                    .await?;
+                    continue;
                 }
-                Err(error) => Some(error.code),
+                let unanswered = matches!(
+                    error.code.as_str(),
+                    "HOST_UNAVAILABLE"
+                        | "TIMEOUT"
+                        | "MACHINE_SERVICE_UNAVAILABLE"
+                        | "RATE_LIMITED"
+                        | "HANDOVER_BUSY"
+                );
+                // A second unknown outcome is a failed close, not a lost answer.
+                if unanswered || (error.ambiguous && error.code != "OPERATION_OUTCOME_UNKNOWN") {
+                    return self.close_stays_pending();
+                }
+                break Some(error.code);
             }
         } else {
             None
         };
-        let done = intent.request_id.clone();
+        let done = request_id;
         self.change_intents(move |intents| intents.retain(|other| other.request_id != done))
             .await?;
         match refused {
@@ -346,10 +382,25 @@ impl DaemonSessionService {
                 Ok(())
             }
             Some(code) => {
-                self.show_again(intent).await;
+                self.show_again_later(intent.clone());
                 Err(code)
             }
         }
+    }
+
+    /// The intent is kept; wakes the retry timer.
+    fn close_stays_pending(&self) -> Result<(), String> {
+        self.close_pending.notify_one();
+        Ok(())
+    }
+
+    /// Runs `show_again` in its own task. A sender may hold the pane's lock, and showing a pane
+    /// reads layouts, which may rebind it. The boxed type ends the recursion of the futures.
+    fn show_again_later(&self, intent: CloseIntent) {
+        let this = self.owned();
+        let shown: futures_util::future::BoxFuture<'static, ()> =
+            Box::pin(async move { this.show_again(&intent).await });
+        ferryx_foundation::task::spawn(shown);
     }
 
     /// Raises the revision of every document that shows a refused pane, so that parked polls
@@ -385,6 +436,7 @@ impl DaemonSessionService {
             return;
         };
         if !crate::ssh::projects::is_remote(workspace) {
+            self.show_again_on_owner(intent).await;
             return;
         }
         let mut keys: Vec<Option<String>> = self
@@ -418,6 +470,45 @@ impl DaemonSessionService {
                     tracing::warn!(workspace, "Could not raise a target layout revision");
                 }
             }
+        }
+    }
+
+    /// A paired workspace's documents are the owner's: saving one unchanged raises the revision
+    /// its parked polls wait on.
+    async fn show_again_on_owner(&self, intent: &CloseIntent) {
+        let Some(service) = self.paired_hosts.lock().clone() else {
+            return;
+        };
+        let Some(Some(row)) = owner_session(&service, intent).await else {
+            return;
+        };
+        let run = |operation| {
+            let request = OperationRequest {
+                host_id: intent.host_id.clone(),
+                generation: intent.generation,
+                operation,
+            };
+            let service = service.clone();
+            async move { MachineClient::new().execute(&service, request).await }
+        };
+        let read = run(Operation::LayoutGet {
+            workspace_id: row.workspace_id.clone(),
+            worktree_key: None,
+            after_revision: None,
+        })
+        .await;
+        let Ok(OperationResult::Layout(layout)) = read.map(|answer| answer.result) else {
+            return;
+        };
+        let saved = run(Operation::LayoutPut {
+            workspace_id: row.workspace_id,
+            worktree_key: None,
+            base_revision: layout.revision,
+            tabs: layout.tabs,
+        })
+        .await;
+        if let Err(error) = saved {
+            tracing::warn!(code = %error.code, "Could not raise an owner layout revision");
         }
     }
 
@@ -478,22 +569,32 @@ impl DaemonSessionService {
             return;
         };
         ferryx_foundation::task::spawn(async move {
+            let mut delay = RETRY_MIN;
             loop {
                 let Some(service) = owner.upgrade() else {
                     return;
                 };
                 // Not awaited: a host that does not answer must not delay the next signal.
+                let waiting = !service.close_intents().await.is_empty();
+                let pending = Arc::clone(&service.close_pending);
                 ferryx_foundation::task::spawn(async move { service.flush_close_intents().await });
                 tokio::select! {
                     contact = contacts.changed() => {
                         if contact.is_err() {
                             return;
                         }
+                        delay = RETRY_MIN;
                     }
                     changed = hosts.changed() => {
                         if changed.is_err() {
                             return;
                         }
+                        delay = RETRY_MIN;
+                    }
+                    // Nothing waited and no timer runs: a send has just left an intent behind.
+                    () = pending.notified(), if !waiting => delay = RETRY_MIN,
+                    () = tokio::time::sleep(delay), if waiting => {
+                        delay = (delay * 2).min(RETRY_MAX);
                     }
                 }
             }
