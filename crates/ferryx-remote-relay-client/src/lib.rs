@@ -115,18 +115,39 @@ impl LocalRouteLink {
     }
 }
 
-fn control_ping_interval() -> tokio::time::Interval {
-    let mut interval = tokio::time::interval(CONTROL_PING_INTERVAL);
+#[derive(Clone, Copy, Debug)]
+struct ControlTimeouts {
+    connect: Duration,
+    ping: Duration,
+    idle: Duration,
+}
+
+impl Default for ControlTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: CONTROL_CONNECT_TIMEOUT,
+            ping: CONTROL_PING_INTERVAL,
+            idle: CONTROL_IDLE_TIMEOUT,
+        }
+    }
+}
+
+fn control_ping_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
 }
 
-/// Pings the relay, or fails a channel that was silent for [`CONTROL_IDLE_TIMEOUT`].
-async fn ping_control<S>(write: &mut S, last_inbound: tokio::time::Instant) -> anyhow::Result<()>
+/// Pings the relay, or fails a channel that was silent for `idle_timeout`.
+async fn ping_control<S>(
+    write: &mut S,
+    last_inbound: tokio::time::Instant,
+    idle_timeout: Duration,
+) -> anyhow::Result<()>
 where
     S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    if last_inbound.elapsed() >= CONTROL_IDLE_TIMEOUT {
+    if last_inbound.elapsed() >= idle_timeout {
         return Err(anyhow::anyhow!(
             "relay control channel silent for {}s; treating it as dead",
             last_inbound.elapsed().as_secs()
@@ -416,6 +437,7 @@ pub struct RelayClient {
     lease: LeaseCalls,
     /// Set by [`Self::with_home_relay`]; without it the client never offers `homeRelayV1`.
     home: Option<HomeLink>,
+    control_timeouts: ControlTimeouts,
     /// Why the last control session ended or was refused (the relay's close reason, or the
     /// authentication rejection text). Cleared once a session is accepted again.
     last_close_reason: Arc<parking_lot::Mutex<Option<String>>>,
@@ -491,6 +513,7 @@ impl RelayClient {
             control_accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lease: LeaseCalls::new(),
             home: None,
+            control_timeouts: ControlTimeouts::default(),
             last_close_reason: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
@@ -551,6 +574,21 @@ impl RelayClient {
             home.file = Some(dir.join(home_route_file::FILE_NAME));
         }
         client
+    }
+
+    /// Overrides the control channel connect, ping, and silence-detection timeouts.
+    pub fn with_control_timeouts(
+        mut self,
+        connect: Duration,
+        ping: Duration,
+        idle: Duration,
+    ) -> Self {
+        self.control_timeouts = ControlTimeouts {
+            connect,
+            ping,
+            idle,
+        };
+        self
     }
 
     /// Takes a route from the canonical relay if it is valid and newer than the current one.
@@ -782,7 +820,11 @@ impl RelayClient {
     async fn connect_control_with_capabilities(
         &self,
     ) -> anyhow::Result<(ControlSocket, Option<std::net::IpAddr>, Vec<String>)> {
-        within_connect_timeout(self.connect_control_unbounded()).await
+        within_connect_timeout(
+            self.control_timeouts.connect,
+            self.connect_control_unbounded(),
+        )
+        .await
     }
 
     /// Computes the per-install device key when this client is connecting to the relay for an
@@ -1162,7 +1204,7 @@ impl RelayClient {
         let mut pending_lease: Option<SupervisorLeaseCall> = None;
         tracing::info!("relay control channel connected");
         let (mut write, mut read) = socket.split();
-        let mut ping_interval = control_ping_interval();
+        let mut ping_interval = control_ping_interval(self.control_timeouts.ping);
         let mut last_inbound = tokio::time::Instant::now();
         let home = self.home.as_ref().filter(|_| {
             capabilities
@@ -1186,7 +1228,7 @@ impl RelayClient {
                     continue;
                 }
                 _ = ping_interval.tick() => {
-                    ping_control(&mut write, last_inbound).await?;
+                    ping_control(&mut write, last_inbound, self.control_timeouts.idle).await?;
                     continue;
                 }
                 request = attachments.recv(), if pending_attach.is_none() => {
@@ -1584,13 +1626,14 @@ fn log_failed_session(ended: Result<(), tokio::task::JoinError>) {
 }
 
 async fn within_connect_timeout<T>(
+    limit: Duration,
     connect: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-    match tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect).await {
+    match tokio::time::timeout(limit, connect).await {
         Ok(result) => result,
         Err(_) => Err(anyhow::anyhow!(
             "relay control connect timed out after {}s",
-            CONTROL_CONNECT_TIMEOUT.as_secs()
+            limit.as_secs()
         )),
     }
 }

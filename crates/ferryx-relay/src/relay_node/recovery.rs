@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::control::NODE_SILENCE_LIMIT;
+use super::control::node_silence_limit;
 use crate::relay_server::RelayState;
 use ferryx_account::relay_routes::{
     assign_machine, failover_node_in, list_nodes, list_routes, NodeDrain, NodeState, RouteError,
@@ -17,6 +17,13 @@ use ferryx_foundation::util::now_secs;
 use ferryx_remote_core::relay_routes::CONTROL_NODE_ID;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+fn check_interval() -> Duration {
+    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        super::node::env_duration_secs("FERRYX_RELAY_NODE_RECOVERY_CHECK_SECS", CHECK_INTERVAL)
+    })
+}
 const DRAIN_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// A check this late means control itself stood still, so nobody could reach it either.
 const LATE_CHECK: Duration = Duration::from_secs(15);
@@ -33,7 +40,7 @@ pub fn spawn_node_recovery(relay: RelayState, data_dir: PathBuf) -> tokio::task:
         loop {
             recovery.check().await;
             let pause = match recovery.drains.is_empty() {
-                true => CHECK_INTERVAL,
+                true => check_interval(),
                 false => DRAIN_CHECK_INTERVAL,
             };
             tokio::time::sleep(pause).await;
@@ -155,7 +162,7 @@ impl Recovery {
             .entry(node_id.to_string())
             .or_insert(now);
         let (heard, limit) = match self.relay.nodes().last_heartbeat(node_id) {
-            Some(heartbeat) => (heartbeat.max(reachable_since), NODE_SILENCE_LIMIT),
+            Some(heartbeat) => (heartbeat.max(reachable_since), node_silence_limit()),
             None => (reachable_since, FIRST_CONTACT_LIMIT),
         };
         now.saturating_duration_since(heard) >= limit

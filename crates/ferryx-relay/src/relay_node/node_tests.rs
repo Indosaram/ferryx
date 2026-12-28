@@ -1103,3 +1103,16 @@ async fn a_node_that_control_knows_under_another_host_stops() {
         .iter()
         .any(|n| n.node_id == "node-1" && n.last_heartbeat > 0));
 }
+
+#[test]
+fn env_duration_secs_accepts_positive_overrides_and_falls_back_on_invalid_input() {
+    let default = Duration::from_secs(60);
+    assert_eq!(parse_positive_secs(None, default), default);
+    assert_eq!(parse_positive_secs(Some(""), default), default);
+    assert_eq!(parse_positive_secs(Some("0"), default), default);
+    assert_eq!(parse_positive_secs(Some("abc"), default), default);
+    assert_eq!(
+        parse_positive_secs(Some(" 8 "), default),
+        Duration::from_secs(8)
+    );
+}

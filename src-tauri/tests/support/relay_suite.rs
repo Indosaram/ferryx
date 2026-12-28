@@ -176,6 +176,10 @@ pub struct Control {
 
 impl Control {
     pub async fn start(relay: &Path, dir: &Path) -> Self {
+        Self::start_with_env(relay, dir, &[]).await
+    }
+
+    pub async fn start_with_env(relay: &Path, dir: &Path, env: &[(&str, &str)]) -> Self {
         ferryx_lib::install_crypto_provider();
         std::fs::create_dir_all(dir.join("account")).unwrap();
         let port = free_port();
@@ -186,7 +190,7 @@ impl Control {
             origin: format!("http://127.0.0.1:{port}"),
             process: None,
         };
-        control.restart(&[]).await;
+        control.restart(env).await;
         control
     }
 
@@ -232,6 +236,17 @@ impl Control {
 
     /// Registers `id` at `origin` and starts that node on `port`. It reaches control at `uplink`.
     pub async fn node(&self, id: &str, origin: &str, port: u16, uplink: &str) -> Process {
+        self.node_with_env(id, origin, port, uplink, &[]).await
+    }
+
+    pub async fn node_with_env(
+        &self,
+        id: &str,
+        origin: &str,
+        port: u16,
+        uplink: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Process {
         let added = self.admin(&["node", "add", id, origin]).await.unwrap();
         let home = self.dir.join(id);
         std::fs::create_dir_all(&home).unwrap();
@@ -240,7 +255,7 @@ impl Control {
         // Only signed account tokens need the right key, and no client here has one.
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
         let (key, port) = (STANDARD.encode(key.to_bytes()), port.to_string());
-        let env = [
+        let mut env = vec![
             ("FERRYX_RELAY_ROLE", "node"),
             ("FERRYX_RELAY_PORT", port.as_str()),
             ("FERRYX_RELAY_CONTROL_ORIGIN", uplink),
@@ -249,6 +264,7 @@ impl Control {
             ("FERRYX_RELAY_AUDIENCE", "127.0.0.1"),
             ("FERRYX_RELAY_ACCOUNT_PUBLIC_KEY", key.as_str()),
         ];
+        env.extend_from_slice(extra_env);
         Process::start_stdin_guarded(id, command(&self.relay, &home, &env), "listening on").await
     }
 

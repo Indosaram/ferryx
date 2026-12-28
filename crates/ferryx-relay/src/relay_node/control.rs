@@ -46,6 +46,13 @@ use ferryx_foundation::util::now_secs;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// A node that made no request for this long holds nothing any more.
 pub(super) const NODE_SILENCE_LIMIT: Duration = Duration::from_secs(45);
+
+pub(super) fn node_silence_limit() -> Duration {
+    static LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        super::node::env_duration_secs("FERRYX_RELAY_NODE_SILENCE_SECS", NODE_SILENCE_LIMIT)
+    })
+}
 /// How long a node may serve an account session's answer without asking again. A session stays
 /// watched for that long even when a snapshot sent meanwhile does not list it yet.
 const SESSION_ANSWER_TTL: Duration = Duration::from_secs(60);
@@ -148,10 +155,11 @@ impl NodeHub {
 
     /// Every machine a node that still talks to control holds a channel or a session of.
     pub(crate) fn held_machines(&self) -> Vec<String> {
+        let silence_limit = node_silence_limit();
         let mut machines = Vec::new();
         for link in self.links() {
             let view = link.view.lock();
-            if view.last_request.elapsed() < NODE_SILENCE_LIMIT {
+            if view.last_request.elapsed() < silence_limit {
                 machines.extend(view.machines.keys().cloned());
             }
         }
@@ -161,6 +169,7 @@ impl NodeHub {
     /// The node that holds `machine_id`'s control channel and still talks to control, with the
     /// route epoch it admitted the machine under. The newest when a move left two.
     pub(crate) fn admitted(&self, machine_id: &str) -> Option<(String, u64)> {
+        let silence_limit = node_silence_limit();
         self.nodes
             .lock()
             .iter()
@@ -168,7 +177,7 @@ impl NodeHub {
                 let view = link.view.lock();
                 let held = view.machines.get(machine_id)?;
                 let live = held.channel_generation.is_some()
-                    && view.last_request.elapsed() < NODE_SILENCE_LIMIT;
+                    && view.last_request.elapsed() < silence_limit;
                 live.then(|| (node_id.clone(), held.route_epoch))
             })
             .max_by_key(|(_, route_epoch)| *route_epoch)
@@ -182,6 +191,7 @@ impl NodeHub {
 
     /// The load of every node that talks to control. Control's own is not in it.
     pub(crate) fn loads(&self) -> HashMap<String, NodeLoad> {
+        let silence_limit = node_silence_limit();
         self.nodes
             .lock()
             .iter()
@@ -197,7 +207,7 @@ impl NodeHub {
                     machines,
                     sessions: view.open_sessions,
                 };
-                (view.last_request.elapsed() < NODE_SILENCE_LIMIT).then(|| (node_id.clone(), load))
+                (view.last_request.elapsed() < silence_limit).then(|| (node_id.clone(), load))
             })
             .collect()
     }

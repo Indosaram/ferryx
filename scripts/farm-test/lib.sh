@@ -34,11 +34,15 @@ apt_install() {
     [ "$status" = "install ok installed" ] || missing+=("$pkg")
   done
   [ "${#missing[@]}" -gt 0 ] || return 0
+  local apt_net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
   if [ "$_BF_APT_UPDATED" = 0 ]; then
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get "${apt_net[@]}" update -qq
     _BF_APT_UPDATED=1
   fi
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+  as_root env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l \
+    apt-get "${apt_net[@]}" install -y -qq --no-install-recommends \
+    -o Dpkg::Use-Pty=0 -o DPkg::Options::=--force-unsafe-io \
+    "${missing[@]}" >/dev/null
 }
 
 need_tools() {
@@ -314,7 +318,7 @@ ensure_all_linux_deps() {
   fi
   apt_install libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev \
     libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev pkg-config cmake \
-    libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang mold fonts-noto-cjk openssh-server \
+    libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang mold meson ninja-build openssh-server \
     pipewire pipewire-bin wireplumber pipewire-pulse \
     libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
     libswscale-dev libswresample-dev libavdevice-dev
@@ -339,7 +343,7 @@ ensure_tauri_linux_deps() {
 # (the hosted image has none). Symlink multiarch headers into /usr/include.
 ensure_ferryx_linux_deps() {
   [ "$(os)" = linux ] || return 0
-  apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang fonts-noto-cjk openssh-server \
+  apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang openssh-server \
     pipewire pipewire-bin wireplumber pipewire-pulse \
     libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
     libswscale-dev libswresample-dev libavdevice-dev
@@ -360,7 +364,11 @@ ensure_ferryx_linux_deps() {
 # needs the MSVC environment, and cl.exe needs a short cargo target directory: the bundled abseil
 # sources sit 220 characters below it (ferryx-rd-render/build.rs refuses a longer one).
 ensure_voice_build_tools() {
-  rustup component add llvm-tools >/dev/null
+  local sysroot
+  sysroot=$(rustc --print sysroot 2>/dev/null || true)
+  if [ -z "$sysroot" ] || ! compgen -G "$sysroot/lib/rustlib/*/bin/llvm-objcopy*" >/dev/null; then
+    rustup component add llvm-tools >/dev/null
+  fi
   if [ "$(os)" = windows ]; then
     ensure_msvc_env
     # Hosted runners keep the workspace on D:, which has room for a debug target; C: does not.

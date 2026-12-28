@@ -224,7 +224,7 @@ impl RelayClient {
         route: &HomeRoute,
         identity: &MachineIdentity,
     ) -> anyhow::Result<(ControlSocket, Option<std::net::IpAddr>)> {
-        within_connect_timeout(async {
+        within_connect_timeout(self.control_timeouts.connect, async {
             let ws_bridge = ws_bridge_enabled(std::env::var_os(WS_BRIDGE_KILL_SWITCH_ENV));
             let mut request =
                 self.upgrade_request(control_url_at(&route.origin)?, ws_bridge, false)?;
@@ -261,7 +261,7 @@ impl RelayClient {
         sessions: &mut JoinSet<()>,
     ) -> anyhow::Result<String> {
         let (mut write, mut read) = socket.split();
-        let mut ping_interval = control_ping_interval();
+        let mut ping_interval = control_ping_interval(self.control_timeouts.ping);
         let mut last_inbound = tokio::time::Instant::now();
         let mut retiring = false;
         let local_ip = active_local_ip.borrow().1;
@@ -276,7 +276,7 @@ impl RelayClient {
                     continue;
                 }
                 _ = ping_interval.tick() => {
-                    ping_control(&mut write, last_inbound).await?;
+                    ping_control(&mut write, last_inbound, self.control_timeouts.idle).await?;
                     continue;
                 }
                 () = local_route.address_gone(local_ip) => {

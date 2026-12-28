@@ -115,7 +115,12 @@ jobs:
         run: |
           pin=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
           if ! rustc --version 2>/dev/null | grep -qF "rustc $pin "; then
-            rustup toolchain install "$pin" --profile minimal -c rustfmt -c clippy
+            rustup toolchain install "$pin" --profile minimal -c rustfmt -c clippy -c llvm-tools
+          else
+            sysroot=$(rustc --print sysroot 2>/dev/null || true)
+            if [ -z "$sysroot" ] || ! compgen -G "$sysroot/lib/rustlib/*/bin/llvm-objcopy*" >/dev/null; then
+              rustup component add llvm-tools >/dev/null
+            fi
           fi
           rustc --version
 
@@ -184,7 +189,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
-          shared-key: linux-src-tauri-v1
+          shared-key: ${{ startsWith(inputs.job, 'itest-') && 'linux-itest-v1' || 'linux-src-tauri-v1' }}
           save-if: ${{ inputs.job == 'lib-build' || inputs.job == 'itest-0' || inputs.job == '' }}
 
       - name: Run farm-test

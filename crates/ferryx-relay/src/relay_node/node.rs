@@ -45,6 +45,18 @@ const STREAM_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 const REGISTRATION_LIMIT: Duration = Duration::from_secs(30);
 const MAX_RECONNECT_PAUSE: Duration = Duration::from_secs(15);
 
+pub(super) fn parse_positive_secs(raw: Option<&str>, default: Duration) -> Duration {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
+pub(super) fn env_duration_secs(name: &str, default: Duration) -> Duration {
+    let raw = std::env::var(name).ok();
+    parse_positive_secs(raw.as_deref(), default)
+}
+
 #[derive(Clone, PartialEq)]
 pub struct NodeSettings {
     /// `https`, or `http` when it and this node are on loopback; without a trailing slash.
@@ -196,6 +208,9 @@ pub struct RemoteAccountGateway {
     memory: Mutex<Memory>,
     /// Asks for a snapshot now.
     resync: Notify,
+    fresh: Duration,
+    stream_silence_limit: Duration,
+    heartbeat_interval: Duration,
 }
 
 fn no_answer(message: impl Into<String>) -> AccountGatewayError {
@@ -226,6 +241,15 @@ impl RemoteAccountGateway {
                 ..Memory::default()
             }),
             resync: Notify::new(),
+            fresh: env_duration_secs("FERRYX_RELAY_NODE_FRESH_SECS", FRESH),
+            stream_silence_limit: env_duration_secs(
+                "FERRYX_RELAY_NODE_STREAM_SILENCE_SECS",
+                STREAM_SILENCE_LIMIT,
+            ),
+            heartbeat_interval: env_duration_secs(
+                "FERRYX_RELAY_NODE_HEARTBEAT_SECS",
+                HEARTBEAT_INTERVAL,
+            ),
         })
     }
 
@@ -298,7 +322,7 @@ impl RemoteAccountGateway {
             let asked_at = Instant::now();
             let evictions = {
                 let memory = self.memory.lock();
-                if let Some(grant) = memory.grant(&key, asked_at, FRESH).filter(|_| reuse) {
+                if let Some(grant) = memory.grant(&key, asked_at, self.fresh).filter(|_| reuse) {
                     return Ok(Ok(grant));
                 }
                 if memory.is_outage() {
@@ -652,7 +676,7 @@ impl RemoteAccountGateway {
         snapshots.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut pings = interval(PING_INTERVAL);
         pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut silent_at = Instant::now() + STREAM_SILENCE_LIMIT;
+        let mut silent_at = Instant::now() + self.stream_silence_limit;
         loop {
             let message = tokio::select! {
                 _ = snapshots.tick() => None,
@@ -674,7 +698,7 @@ impl RemoteAccountGateway {
                 }
                 continue;
             };
-            silent_at = Instant::now() + STREAM_SILENCE_LIMIT;
+            silent_at = Instant::now() + self.stream_silence_limit;
             let text = match message {
                 Some(Ok(Message::Text(text))) => text,
                 Some(Ok(Message::Close(frame))) => {
@@ -715,7 +739,7 @@ impl RemoteAccountGateway {
             }
             // Live connections still hear of revocations when only the stream is blocked.
             let _ = self.snapshot(relay).await;
-            pause = match opened.elapsed() > STREAM_SILENCE_LIMIT {
+            pause = match opened.elapsed() > self.stream_silence_limit {
                 true => Duration::from_secs(1),
                 false => (pause * 2).min(MAX_RECONNECT_PAUSE),
             };
@@ -735,7 +759,7 @@ impl RemoteAccountGateway {
             }
             match self.heartbeat(lost, relay.open_sessions()).await {
                 Ok(answer) => {
-                    next_beat = Instant::now() + HEARTBEAT_INTERVAL;
+                    next_beat = Instant::now() + self.heartbeat_interval;
                     let host = answer.origin.as_deref().and_then(origin_host);
                     if host.is_some_and(|host| host != self.settings.audience) {
                         return format!(
