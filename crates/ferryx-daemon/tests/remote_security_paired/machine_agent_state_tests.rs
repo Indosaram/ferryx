@@ -1177,6 +1177,7 @@ async fn a_refused_close_drops_its_intent_and_keeps_the_owner_session() {
                 agent_type: None,
                 provider_session: None,
             }),
+            content: None,
         }];
         sessions.hide_closing(&mut tabs).await;
         anyhow::ensure!(tabs.len() == 1, "the pane is served again");

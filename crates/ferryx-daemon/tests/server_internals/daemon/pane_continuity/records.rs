@@ -1072,9 +1072,13 @@ mod spawned {
     #[tokio::test]
     async fn shared_session_close_ends_a_pane_that_is_only_a_record_or_a_leaf() {
         let daemon = Daemon::new();
-        for (id, state) in [("restoring", PaneState::Restoring), ("failed", PaneState::Failed)] {
+        for (id, state, continuity) in [
+            ("restoring", PaneState::Restoring, PaneContinuityState::Restoring),
+            ("failed", PaneState::NotRunning, PaneContinuityState::Failed),
+        ] {
             let mut record = pane(id);
             record.state = state;
+            record.continuity.state = continuity;
             daemon.seed(record).await;
         }
         let tabs = ["restoring", "failed", "leaf-only"]
