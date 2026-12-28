@@ -648,6 +648,45 @@ async fn a_workspace_that_appears_after_the_plan_is_restored() {
 }
 
 #[tokio::test]
+async fn a_missing_workspace_is_judged_while_an_agent_waits_for_a_listing() {
+    let (host, _away) = unmounted().await;
+    let daemon = host.start_registered();
+    let mut agent = host.pane("agent");
+    agent.kind = PaneKind::Agent;
+    agent.agent_type = Some("claude".into());
+    agent.provider_session = Some(conversation("waiting"));
+    agent.processes = vec![PaneProcess {
+        pid: i32::MAX as u32,
+        start_time: Some(1),
+    }];
+    daemon.seed(vec![agent]).await;
+    let failures = &daemon.service.recovery.listing_failures;
+    failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    assert!(daemon.plan().await.is_empty());
+    let planned = daemon.replacement("a");
+
+    let mut changed = daemon.service.pane_records.subscribe();
+    let settling = daemon.service.settle_pending_restores();
+    tokio::pin!(settling);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while daemon.record(&planned).state == PaneState::Restoring {
+            tokio::select! {
+                () = &mut settling => panic!("settled without a listing"),
+                change = changed.changed() => change.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("judged in time");
+
+    assert_eq!(
+        continuity(&daemon.record(&planned)).2,
+        Some(REASON_WORKSPACE_MISSING)
+    );
+    assert_eq!(daemon.record("agent").state, PaneState::Running);
+}
+
+#[tokio::test]
 async fn a_close_from_another_machine_cancels_a_restore_and_no_process_starts() {
     let (host, away) = unmounted().await;
     let daemon = host.start_registered();

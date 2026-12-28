@@ -5,7 +5,7 @@ use ferryx_agent_control_proto::AgentControlOp;
 use ferryx_daemon::daemon::pane_continuity::generation::OLDER_VERSION_RAN;
 use ferryx_daemon::daemon::pane_continuity::recovery::REASON_PROCESS_SURVIVED;
 use ferryx_daemon::daemon::session_service::MachineClose;
-use ferryx_daemon::daemon::pane_continuity::store::{PaneProcess, PaneRecord, PaneState};
+use ferryx_daemon::daemon::pane_continuity::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
 use ferryx_daemon::daemon::protocol::{
     AgentStateOrigin, ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
 };
@@ -463,6 +463,71 @@ fn a_pane_waits_while_the_processes_cannot_be_listed() {
             let restored = daemon.current("lost");
             assert_ne!(restored.session_id, "lost");
             assert_eq!(restored.state, PaneState::Running);
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn agents_waiting_for_a_listing_hold_up_neither_a_shell_nor_a_handover() {
+    isolated(
+        "single_resumer::agents_waiting_for_a_listing_hold_up_neither_a_shell_nor_a_handover",
+        |daemon| async move {
+            // One more than are restored at a time, all queued before the shell.
+            let agents = ["agent-1", "agent-2", "agent-3", "agent-4"];
+            let gone = vec![PaneProcess {
+                pid: i32::MAX as u32,
+                start_time: Some(1),
+            }];
+            let mut panes = Vec::new();
+            for name in agents {
+                let id = uuid();
+                daemon.store(&id, &daemon.repo);
+                let mut pane = daemon.agent(name, &id);
+                pane.processes = gone.clone();
+                panes.push(pane);
+            }
+            let mut shell = daemon.agent("shell", "none");
+            shell.kind = PaneKind::Shell;
+            shell.agent_type = None;
+            shell.provider_session = None;
+            shell.processes = gone;
+            panes.push(shell);
+            daemon.seed(panes).await;
+            daemon.plan().await;
+
+            let recovery = &daemon.service.recovery;
+            recovery.listing_failures.store(usize::MAX, Ordering::SeqCst);
+            let mut changed = daemon.service.pane_records.subscribe();
+            let restoring = tokio::spawn(Arc::clone(&daemon.service).run_pane_restores());
+            while daemon.current("shell").state != PaneState::Running {
+                changed.changed().await.unwrap();
+            }
+            let manager = &daemon.server.handover_manager;
+            // The legacy socket is bound there.
+            std::fs::create_dir_all(std::env::var_os("FERRYX_RUNTIME_DIR").unwrap()).unwrap();
+            let _prepared = loop {
+                match manager.prepare_handover(&daemon.service.terminal_service) {
+                    Ok(prepared) => break prepared,
+                    // An attempt may be ending; none is left at a later failed listing.
+                    Err(refusal) => {
+                        assert!(refusal.starts_with("HANDOVER_BUSY"), "{refusal}");
+                        recovery.listing_failed.notified().await;
+                    }
+                }
+            };
+            for name in agents {
+                let waiting = daemon.current(name);
+                assert_eq!((waiting.state, waiting.attempts), (PaneState::Restoring, 0));
+            }
+
+            manager.abort_handover().unwrap();
+            recovery.listing_failures.store(0, Ordering::SeqCst);
+            restoring.await.unwrap();
+            for name in agents {
+                let restored = daemon.current(name);
+                assert_eq!((restored.state, restored.attempts), (PaneState::Running, 1));
+            }
             daemon.close_all().await;
         },
     );

@@ -43,8 +43,8 @@ const BOOT_TIME_JITTER_MS: u64 = 10_000;
 pub(super) const SURVIVAL_MS: u64 = 10 * 60 * 1000;
 /// Restores without surviving [`SURVIVAL_MS`] after which only the user starts one.
 pub const MAX_RESTORE_ATTEMPTS: u32 = 2;
-pub(super) const FIRST_WRITE_RETRY: Duration = Duration::from_millis(200);
-pub(super) const MAX_WRITE_RETRY: Duration = Duration::from_secs(30);
+const FIRST_WRITE_RETRY: Duration = Duration::from_millis(200);
+const MAX_WRITE_RETRY: Duration = Duration::from_secs(30);
 
 pub const REASON_WORKSPACE_MISSING: &str = "workspaceMissing";
 pub const REASON_WORKTREE_MISSING: &str = "worktreeMissing";
@@ -70,6 +70,10 @@ pub struct QueuedRestore {
 #[derive(Default)]
 pub struct RecoveryPlan {
     queue: Mutex<VecDeque<QueuedRestore>>,
+    /// Told when a restore is queued.
+    pub(super) queued: tokio::sync::Notify,
+    /// Restores that could not see whether their agent still runs, until a listing works.
+    unlisted: Mutex<Vec<QueuedRestore>>,
     orphans: Mutex<HashSet<String>>,
     /// Restores whose workspace or worktree was not there; judged again after the boot scan.
     pending: Mutex<Vec<QueuedRestore>>,
@@ -87,6 +91,9 @@ pub struct RecoveryPlan {
     /// How many of the next process listings fail.
     #[cfg(feature = "test-support")]
     pub listing_failures: Arc<AtomicUsize>,
+    /// Told each time the wait for a listing finds that it still fails.
+    #[cfg(feature = "test-support")]
+    pub listing_failed: tokio::sync::Notify,
     /// Holds the next planning until the test releases it.
     #[cfg(feature = "test-support")]
     pub planning_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -109,6 +116,20 @@ impl RecoveryPlan {
     /// The next pane to restore, in replaced-id order.
     pub fn take_next(&self) -> Option<QueuedRestore> {
         self.queue.lock().pop_front()
+    }
+
+    fn enqueue(&self, restores: Vec<QueuedRestore>) {
+        self.queue.lock().extend(restores);
+        self.queued.notify_one();
+    }
+
+    /// Holds a restore back until the processes can be listed.
+    pub(super) fn await_listing(&self, restore: QueuedRestore) {
+        self.unlisted.lock().push(restore);
+    }
+
+    pub(super) fn awaits_listing(&self) -> bool {
+        !self.unlisted.lock().is_empty()
     }
 
     pub(super) fn orphan_ids(&self) -> Vec<String> {
@@ -1085,7 +1106,7 @@ impl DaemonSessionService {
                 "Planned pane recovery"
             );
         }
-        self.recovery.queue.lock().extend(queue);
+        self.recovery.enqueue(queue);
         self.recovery.pending.lock().extend(pending);
         self.recovery.absent_hibernated.lock().extend(absent);
         *self.recovery.orphans.lock() = orphans;
@@ -1121,17 +1142,27 @@ impl DaemonSessionService {
                 written
             } else {
                 let dying = self.recovery.dying.lock().take();
-                let Some((input, processes)) = dying else {
-                    break;
+                let input = match dying {
+                    Some((input, processes)) if !processes.is_empty() => {
+                        wait_for_exits(processes).await;
+                        Some(input)
+                    }
+                    // Only a listing is missing, if anything: the other panes do not wait for it.
+                    dying => {
+                        self.workspace_service.boot_scan_finished().await;
+                        self.judge_absent_panes().await;
+                        if dying.is_none() && !self.recovery.awaits_listing() {
+                            return;
+                        }
+                        self.wait_for_listing().await;
+                        let restores = std::mem::take(&mut *self.recovery.unlisted.lock());
+                        self.recovery.enqueue(restores);
+                        dying.map(|(input, _)| input)
+                    }
                 };
-                if processes.is_empty() {
-                    // Only a listing is missing; nothing tells when one can be taken again.
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(MAX_WRITE_RETRY);
-                } else {
-                    wait_for_exits(processes).await;
+                if input.is_some() {
+                    *self.recovery.unwritten_records.lock() = input;
                 }
-                *self.recovery.unwritten_records.lock() = Some(input);
                 continue;
             };
             match written {
@@ -1155,8 +1186,24 @@ impl DaemonSessionService {
                 }
             }
         }
-        self.workspace_service.boot_scan_finished().await;
-        self.judge_absent_panes().await;
+    }
+
+    /// Returns once the processes can be listed, or the daemon is stopping. Nothing tells when, so
+    /// it asks with a growing delay.
+    async fn wait_for_listing(&self) {
+        let mut delay = FIRST_WRITE_RETRY;
+        while !self.pane_records.is_stopping() {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(MAX_WRITE_RETRY);
+            let listing = self.recovery.listing();
+            let listed =
+                ferryx_foundation::task::spawn_blocking(move || listing.get().is_ok()).await;
+            if matches!(listed, Ok(true)) {
+                return;
+            }
+            #[cfg(feature = "test-support")]
+            self.recovery.listing_failed.notify_one();
+        }
     }
 
     /// Queues the waiting restores whose directory is there now and parks the others.
@@ -1243,7 +1290,7 @@ impl DaemonSessionService {
                 return;
             }
         };
-        self.recovery.queue.lock().extend(present);
+        self.recovery.enqueue(present);
         if missing.is_empty() {
             return;
         }
