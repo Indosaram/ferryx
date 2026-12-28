@@ -2,6 +2,7 @@
 //! rows of panes being restored, interrupted or failed, including layout leaves without a record.
 
 use super::generation::OLDER_VERSION_RAN;
+use super::records::{awaits_exit, client_view, endable};
 use super::recovery::{living_agent, process_alive, REASON_PROCESS_SURVIVED};
 use super::shell::unrecorded_pane;
 use super::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
@@ -115,7 +116,7 @@ fn continues_latest(agent: &str, args: &[String]) -> bool {
 impl DaemonSessionService {
     /// The workspace of a pane kept without a process: restoring, or ended and retryable.
     pub fn held_pane_workspace(&self, session_id: &str) -> Option<String> {
-        let record = self.pane_records.get(session_id)?;
+        let record = client_view(self.pane_records.get(session_id)?);
         matches!(record.state, PaneState::Restoring | PaneState::NotRunning)
             .then_some(record.workspace_id)
     }
@@ -289,18 +290,27 @@ impl DaemonSessionService {
     /// What still runs of an interrupted pane whose processes this daemon does not hold.
     pub(crate) async fn survivors(&self, session_id: &str) -> Result<Vec<PaneProcess>, String> {
         let Some(mut record) = self.pane_records.get(session_id).filter(|record| {
-            record.state == PaneState::NotRunning
-                && matches!(
-                    record.continuity.reason.as_deref(),
-                    Some(REASON_PROCESS_SURVIVED | OLDER_VERSION_RAN)
-                )
+            (awaits_exit(record)
+                || record.state == PaneState::NotRunning
+                    && matches!(
+                        record.continuity.reason.as_deref(),
+                        Some(REASON_PROCESS_SURVIVED | OLDER_VERSION_RAN)
+                    ))
                 && !self.session_is_live(&record.session_id)
         }) else {
             return Ok(Vec::new());
         };
+        let live: Vec<PaneProcess> = self
+            .pane_records
+            .view()
+            .into_iter()
+            .filter(|(id, _)| self.session_is_live(id))
+            .flat_map(|(_, record)| record.processes)
+            .collect();
         let processes = ferryx_foundation::task::spawn_blocking(move || {
             if let Some((found, _)) = living_agent(&record, &Default::default()) {
-                if !record.processes.contains(&found) {
+                // A Windows match by command line may belong to anyone: never ended.
+                if cfg!(unix) && !record.processes.contains(&found) {
                     record.processes.push(found);
                 }
             }
@@ -308,7 +318,7 @@ impl DaemonSessionService {
         })
         .await
         .map_err(|error| error.to_string())?;
-        Ok(processes
+        Ok(endable(processes, &live)
             .into_iter()
             .filter(|process| process.start_time.is_some() && process_alive(process))
             .collect())
@@ -340,7 +350,7 @@ impl DaemonSessionService {
         {
             return None;
         }
-        match self.pane_records.get(session_id) {
+        match self.pane_records.get(session_id).map(client_view) {
             Some(record) => (record.replacement_id.is_none()
                 && matches!(record.state, PaneState::Restoring | PaneState::NotRunning)
                 && matches!(

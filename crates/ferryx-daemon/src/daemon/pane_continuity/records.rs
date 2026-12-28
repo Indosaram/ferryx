@@ -322,8 +322,61 @@ struct Retry {
     waiting: Vec<(String, Box<dyn FnOnce() + Send>)>,
 }
 
+/// How long apart two bare-shell listings must be, so that an agent restarting itself or still
+/// starting is not taken for one that quit.
+pub const QUIT_CONFIRM: Duration = Duration::from_secs(10);
+
+/// Panes whose agent was seen live while a listing showed their shell alone, and since when.
+#[derive(Default)]
+pub struct BareShells(BTreeMap<String, std::time::Instant>);
+
+impl BareShells {
+    /// Takes one listing of a pane; true once it has been bare for [`QUIT_CONFIRM`].
+    pub fn observe(&mut self, session_id: &str, bare: bool, now: std::time::Instant) -> bool {
+        if !bare {
+            self.0.remove(session_id);
+            return false;
+        }
+        let since = *self.0.entry(session_id.to_string()).or_insert(now);
+        now.duration_since(since) >= QUIT_CONFIRM
+    }
+}
+
+const AWAITING_EXIT: &str = "awaitingExit";
+
+/// Marks a running pane whose restore waits for its processes to exit. The state stays
+/// `Running`, so any daemon that reads the record judges it as a running one.
+pub fn mark_awaiting_exit(record: &mut PaneRecord) {
+    record.continuity = PaneContinuity {
+        state: PaneContinuityState::Restoring,
+        reason: Some(AWAITING_EXIT.into()),
+    };
+}
+
+pub fn awaits_exit(record: &PaneRecord) -> bool {
+    record.state == PaneState::Running && record.continuity.reason.as_deref() == Some(AWAITING_EXIT)
+}
+
+/// What clients see of `record`: a pane awaiting an exit is restoring.
+pub fn client_view(mut record: PaneRecord) -> PaneRecord {
+    if awaits_exit(&record) {
+        record.state = PaneState::Restoring;
+        record.continuity.reason = None;
+    }
+    record
+}
+
+/// The `processes` a close may end: none that a live pane holds.
+pub fn endable(processes: Vec<PaneProcess>, live: &[PaneProcess]) -> Vec<PaneProcess> {
+    processes
+        .into_iter()
+        .filter(|process| !live.contains(process))
+        .collect()
+}
+
 /// Applies the pane transitions to the store.
 pub struct PaneRecorder {
+    bare_shells: Mutex<BareShells>,
     store: Arc<PaneContinuityStore>,
     /// Records, or newer versions of records, that are not on disk yet. Never held across I/O.
     unsaved: Mutex<BTreeMap<String, PaneRecord>>,
@@ -340,6 +393,7 @@ pub struct PaneRecorder {
 impl PaneRecorder {
     pub fn new(store: Arc<PaneContinuityStore>) -> Self {
         Self {
+            bare_shells: Mutex::default(),
             store,
             unsaved: Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
@@ -914,7 +968,7 @@ impl DaemonSessionService {
             #[cfg(windows)]
             let listed = (matches!(agent, AgentSighting::Live(_))
                 && !record.processes.get(1).is_some_and(process_alive))
-            .then(|| (pty.clone(), record.processes.len() > 1));
+            .then(|| pty.clone());
             let agent_pid = group.filter(|group| Some(*group) != pty.pid());
             // The return-shell wrapper runs its agent in the wrapper's own process group, so the
             // group does not name it. Listed only until the record holds it.
@@ -979,28 +1033,32 @@ impl DaemonSessionService {
                             .as_ref()?
                             .agent_in_session(leader, agent)
                     });
+                    // Whether the pane's shell was listed with nothing under it, when listed.
                     #[cfg(windows)]
-                    let agent_pid = agent_pid.or_else(|| {
-                        use crate::terminal::foreground;
-                        let (session, had_agent) = listed.as_ref()?;
-                        let listed = listing.get_or_init(snapshot).as_ref()?;
-                        match foreground::observe_with_snapshot(session, listed)
-                            .ok()??
-                            .foreground
-                        {
-                            foreground::Foreground::Agent { pid, .. } => Some(pid),
-                            // The recorded agent is gone and nothing runs under its shell: it
-                            // quit. The observer releases only an agent it listed itself, and
-                            // ConPTY has no foreground change to make it list a short-lived one.
-                            foreground::Foreground::Shell if *had_agent => {
-                                seen.agent = AgentSighting::Left;
-                                None
-                            }
-                            _ => None,
+                    let (agent_pid, bare) = match (agent_pid, listed.as_ref()) {
+                        (None, Some(session)) => {
+                            use crate::terminal::foreground;
+                            let observed = listing.get_or_init(snapshot).as_ref().and_then(|all| {
+                                foreground::observe_with_snapshot(session, all).ok().flatten()
+                            });
+                            // The observer releases only an agent it listed itself, and ConPTY
+                            // has no foreground change to make it list a short-lived one.
+                            let bare = observed.map(|seen| {
+                                seen.shell_alone && seen.foreground == foreground::Foreground::Shell
+                            });
+                            let pid = observed.and_then(|seen| match seen.foreground {
+                                foreground::Foreground::Agent { pid, .. } => Some(pid),
+                                _ => None,
+                            });
+                            (pid, bare)
                         }
-                    });
+                        (agent_pid, _) => (agent_pid, None),
+                    };
                     #[cfg(not(windows))]
-                    let () = listed;
+                    let bare: Option<bool> = {
+                        let () = listed;
+                        None
+                    };
                     #[cfg(not(unix))]
                     drop(wrapped_agent);
                     #[cfg(not(any(unix, windows)))]
@@ -1009,14 +1067,24 @@ impl DaemonSessionService {
                     seen.cwd = pid
                         .and_then(ferryx_foundation::util::process_cwd)
                         .and_then(|cwd| cwd.to_str().map(str::to_owned));
-                    seen
+                    (seen, bare)
                 })
                 .collect::<Vec<_>>()
         })
         .await;
         match with_cwd {
             // A failed write is logged and retried by the recorder.
-            Ok(observations) => {
+            Ok(mut listed) => {
+                {
+                    let mut shells = self.pane_records.bare_shells.lock();
+                    let now = std::time::Instant::now();
+                    for (seen, bare) in &mut listed {
+                        if bare.is_some_and(|bare| shells.observe(&seen.session_id, bare, now)) {
+                            seen.agent = AgentSighting::Left;
+                        }
+                    }
+                }
+                let observations: Vec<_> = listed.into_iter().map(|(seen, _)| seen).collect();
                 for seen in &observations {
                     if matches!(seen.agent, AgentSighting::Left)
                         && !self.session_agent_released(&seen.session_id)

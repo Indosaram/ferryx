@@ -1,6 +1,7 @@
 //! The life of pane records. Every wait is on the recorder's change signal, never on timing.
 use ferryx_daemon::daemon::protocol::PaneContinuityState;
 use ferryx_daemon::daemon::pane_continuity::records::{
+    awaits_exit, client_view, endable, mark_awaiting_exit, BareShells, QUIT_CONFIRM,
     AgentSighting, PaneObservation, SpawnedPane, ENDED_RECORD_RETENTION_MS, MAX_ENDED_RECORDS,
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
@@ -1280,4 +1281,38 @@ async fn an_agent_started_again_forgets_the_previous_conversation() {
     records.observe(vec![observation]).await.unwrap();
 
     assert_eq!(daemon.on_disk("p").unwrap().provider_session, None);
+}
+
+#[test]
+fn one_bare_listing_does_not_end_an_agent_and_two_apart_do() {
+    let mut shells = BareShells::default();
+    let start = std::time::Instant::now();
+    assert!(!shells.observe("a", true, start));
+    assert!(!shells.observe("a", false, start + QUIT_CONFIRM));
+    assert!(!shells.observe("a", true, start + QUIT_CONFIRM));
+    assert!(shells.observe("a", true, start + QUIT_CONFIRM * 2));
+}
+
+#[test]
+fn a_close_never_ends_a_process_of_a_live_pane() {
+    let own = PaneProcess { pid: 1, start_time: Some(10) };
+    let other = PaneProcess { pid: 2, start_time: Some(20) };
+    assert_eq!(endable(vec![own.clone(), other.clone()], &[other]), vec![own]);
+}
+
+#[test]
+fn a_pane_waiting_for_its_processes_is_stored_running_and_read_as_restoring() {
+    let mut record: PaneRecord = serde_json::from_value(serde_json::json!({
+        "sessionId": "a", "workspaceId": "w", "cwd": "/", "cols": 80, "rows": 24,
+        "kind": "agent", "removePanes": false, "clientRequestId": "r", "state": "running",
+        "continuity": {"state": "none"}, "attempts": 0, "updatedAtMs": 1
+    }))
+    .expect("record");
+    mark_awaiting_exit(&mut record);
+    assert_eq!(record.state, PaneState::Running);
+    assert!(awaits_exit(&record));
+    let seen = client_view(record);
+    assert_eq!(seen.state, PaneState::Restoring);
+    assert_eq!(seen.continuity.state, PaneContinuityState::Restoring);
+    assert_eq!(seen.continuity.reason, None);
 }
