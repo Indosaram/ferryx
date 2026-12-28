@@ -90,6 +90,7 @@ impl Fixture {
 
 fn tab(id: &str, session: &str) -> crate::remote::machine_protocol::SharedTab {
     crate::remote::machine_protocol::SharedTab {
+        content: None,
         id: id.into(),
         kind: "terminal".into(),
         label: id.into(),

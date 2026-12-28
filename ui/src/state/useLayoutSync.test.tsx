@@ -224,6 +224,33 @@ function hostSessionRow(backendSessionId: string) {
   };
 }
 
+describe("useLayoutSync standalone tabs", () => {
+  it("publishes a tab it cannot show back unchanged after a local split", async () => {
+    const unknown: SharedTab = {
+      id: "board", kind: "whiteboard", label: "Board", pinned: false, paneTree: null,
+      content: { paneKind: "whiteboard" },
+    };
+    parkedRead(doc(1, [unknown, terminalTab("tab", "backend-1")]));
+    mocks.layoutPut.mockImplementation(async (_workspaceId: string, baseRevision: number, tabs: SharedTab[]) => ({
+      layout: doc(baseRevision + 1, tabs),
+      conflict: false,
+    }));
+    const { calls, handle, unmount } = renderSync({ project: localProject(), state: stateWith([], null) });
+    await waitFor(() => expect(calls.some((action) => action.type === "RESTORE_WORKSPACE")).toBe(true));
+
+    act(() => handle.setState((state) => ({
+      ...state,
+      layout: layoutReducer(state.layout, { type: "SPLIT_PANE", tabId: "tab", direction: "horizontal", sessionId: "s2" }),
+    })));
+
+    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
+    const tabs = mocks.layoutPut.mock.calls.at(-1)?.[2] as SharedTab[];
+    expect(tabs.map((tab) => tab.id)).toEqual(["board", "tab"]);
+    expect(tabs[0]).toEqual(unknown);
+    unmount();
+  });
+});
+
 describe("useLayoutSync transport scoping", () => {
   it("sends the managed worktree slug, never a path, for both desktop and paired clients", async () => {
     parkedRead(doc(1));

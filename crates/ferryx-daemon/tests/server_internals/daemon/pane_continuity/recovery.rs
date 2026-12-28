@@ -14,7 +14,7 @@ use ferryx_daemon::daemon::protocol::{
 use ferryx_daemon::daemon::server::DaemonServer;
 use ferryx_daemon::daemon::session_service::DaemonSessionService;
 use ferryx_daemon::remote::machine_protocol::{
-    SharedLayout, SharedPane, SharedPaneDirection, SharedTab,
+    SharedLayout, SharedPane, SharedPaneDirection, SharedTab, SharedTabContent,
 };
 use ferryx_worktree::WorktreeIdentity;
 use std::{convert::Infallible, path::Path, sync::Arc};
@@ -105,6 +105,7 @@ fn split(leaves: Vec<SharedPane>) -> SharedPane {
 
 fn tabs(sessions: &[&str]) -> Vec<SharedTab> {
     vec![SharedTab {
+        content: None,
         id: "tab".into(),
         kind: "terminal".into(),
         label: "tab".into(),
@@ -214,6 +215,35 @@ async fn two_lost_panes_and_one_closed_pane_give_two_replacements() {
     );
     assert_eq!(daemon.layout().revision, 2);
     assert_eq!(sessions(&daemon.layout()), [a, b]);
+}
+
+#[tokio::test]
+async fn a_standalone_tab_survives_the_recovery_layout_rewrite() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.seed(vec![host.pane("a")]).await;
+    let file = SharedTab {
+        content: Some(SharedTabContent {
+            pane_kind: "file".into(),
+            url: None,
+            file_rel_path: Some("src/main.rs".into()),
+            dag_run_id: None,
+            host_id: None,
+        }),
+        id: "file".into(),
+        kind: "file".into(),
+        label: "main.rs".into(),
+        pinned: false,
+        pane_tree: None,
+    };
+    let mut published = tabs(&["a"]);
+    published.push(file.clone());
+    daemon.publish(published).await;
+
+    daemon.plan().await;
+
+    assert_eq!(daemon.layout().revision, 2);
+    assert_eq!(daemon.layout().tabs.get(1), Some(&file));
 }
 
 #[tokio::test]

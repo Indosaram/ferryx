@@ -3,7 +3,9 @@
 //! only ordering the test relies on is that its own write happens after it subscribed.
 use super::{LayoutPutError, SpawnRequestFingerprint, StoredSessionMeta, MAX_LAYOUT_BUCKETS};
 use crate::daemon::server::DaemonServer;
-use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedPaneDirection, SharedTab};
+use crate::remote::machine_protocol::{
+    SharedLayout, SharedPane, SharedPaneDirection, SharedTab, SharedTabContent,
+};
 use ferryx_daemon::daemon::handover::CommitFault;
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneContinuity, PaneKind, PaneRecord, PaneState, PANE_LAYOUTS_FILE_NAME,
@@ -16,6 +18,7 @@ fn service() -> crate::daemon::server::DaemonServer {
 
 fn tab(id: &str, session: &str) -> SharedTab {
     SharedTab {
+        content: None,
         id: id.into(),
         kind: "terminal".into(),
         label: id.into(),
@@ -26,6 +29,7 @@ fn tab(id: &str, session: &str) -> SharedTab {
 
 fn split_tab(id: &str) -> SharedTab {
     SharedTab {
+        content: None,
         id: id.into(),
         kind: "terminal".into(),
         label: id.into(),
@@ -80,10 +84,12 @@ async fn layout_store_drops_retired_changes_panes_instead_of_rejecting_them() {
         **second = changes_leaf("leaf-changes");
     }
     let only_changes = SharedTab {
+        content: None,
         pane_tree: Some(changes_leaf("leaf-only")),
         ..tab("t2", "")
     };
     let changes_tab = SharedTab {
+        content: None,
         kind: "changes".into(),
         pane_tree: None,
         ..tab("t3", "")
@@ -591,6 +597,65 @@ fn layout_leaf_metadata_is_validated_only_when_present() {
     }
 }
 
+fn standalone_tab(id: &str, kind: &str, url: Option<&str>, file: Option<&str>) -> SharedTab {
+    SharedTab {
+        content: Some(SharedTabContent {
+            pane_kind: kind.into(),
+            url: url.map(str::to_owned),
+            file_rel_path: file.map(str::to_owned),
+            dag_run_id: None,
+            host_id: None,
+        }),
+        id: id.into(),
+        kind: kind.into(),
+        label: id.into(),
+        pinned: false,
+        pane_tree: None,
+    }
+}
+
+// DaemonServer starts background tasks, so it needs a Tokio runtime.
+#[tokio::test]
+async fn layout_store_keeps_standalone_tab_content_including_an_unknown_kind() {
+    use super::validate_layout_tabs;
+    let tabs = vec![
+        standalone_tab("file", "file", None, Some("src/main.rs")),
+        standalone_tab("web", "browser", Some("https://example.com/docs"), None),
+        standalone_tab("board", "whiteboard", None, None),
+    ];
+    assert!(validate_layout_tabs(&tabs));
+    let service = service().session_service;
+    service
+        .put_layout("ws-standalone", 0, tabs.clone())
+        .await
+        .expect("publish");
+
+    assert_eq!(service.layout("ws-standalone").tabs, tabs);
+    let wire = serde_json::to_value(&tabs[2]).expect("serialize");
+    assert_eq!(wire["content"], serde_json::json!({"paneKind": "whiteboard"}));
+    assert_eq!(
+        serde_json::from_value::<SharedTab>(wire).expect("deserialize"),
+        tabs[2]
+    );
+}
+
+#[test]
+fn layout_standalone_tab_content_refuses_absolute_paths_and_file_urls() {
+    use super::validate_layout_tabs;
+    for path in ["/etc/passwd", "../secret", "C:\\repo"] {
+        assert!(
+            !validate_layout_tabs(&[standalone_tab("f", "file", None, Some(path))]),
+            "{path:?}"
+        );
+    }
+    for url in ["file:///etc/passwd", "data:text/plain,secret"] {
+        assert!(
+            !validate_layout_tabs(&[standalone_tab("b", "browser", Some(url), None)]),
+            "{url:?}"
+        );
+    }
+}
+
 #[test]
 fn layout_workspace_ids_are_strict_without_requiring_registration() {
     use super::validate_layout_workspace_id;
@@ -688,6 +753,7 @@ fn layout_tabs_validate_ids_and_exact_size_boundaries() {
 #[test]
 fn layout_store_wire_shape_matches_the_contract() {
     let tabs = vec![SharedTab {
+        content: None,
         id: "t1".into(),
         kind: "terminal".into(),
         label: "shell".into(),
