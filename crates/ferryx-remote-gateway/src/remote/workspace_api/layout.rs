@@ -117,6 +117,6 @@ pub async fn put(
     }
 }
 
-async fn wait_for_revocation(mut revoked: tokio::sync::watch::Receiver<bool>) {
+pub(super) async fn wait_for_revocation(mut revoked: tokio::sync::watch::Receiver<bool>) {
     let _ = revoked.wait_for(|revoked| *revoked).await;
 }

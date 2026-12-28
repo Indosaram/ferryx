@@ -55,6 +55,7 @@ pub use ferryx_remote_gateway::machine_backend::{
     acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
     validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
     LayoutPutError, MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
+    ViewPutError,
     LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH,
     MAX_SHARED_PANE_LEAVES,
 };
@@ -1086,6 +1087,8 @@ pub struct DaemonSessionService {
     /// Ticked by every saved layout write (including eviction); layout long-polls park on this
     /// shared channel, so no per-bucket notifier survives an evicted/forgotten document.
     pub layout_generation: tokio::sync::watch::Sender<u64>,
+    /// Worktree order and pane marks per workspace, also kept in `pane_continuity`.
+    pub workspace_views: Arc<crate::daemon::pane_continuity::view::WorkspaceViewService>,
     /// Ticked whenever a child session with spawn lineage is recorded; `parent_notice` parks on
     /// it while no watched children exist instead of waking every 2s.
     pub(super) lineage_generation: tokio::sync::watch::Sender<u64>,
@@ -1575,6 +1578,43 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         )
     }
 
+    fn view_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::WorkspaceView> {
+        Box::pin(self.0.workspace_views.view(workspace_id))
+    }
+
+    fn put_view<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        base_revision: u64,
+        worktree_order: Option<Vec<String>>,
+        read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::remote::machine_protocol::WorkspaceView, ViewPutError>,
+    > {
+        Box::pin(
+            self.0
+                .workspace_views
+                .put(workspace_id, base_revision, worktree_order, read),
+        )
+    }
+
+    fn wait_view_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        after_revision: u64,
+        timeout: Duration,
+    ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::WorkspaceView> {
+        Box::pin(
+            self.0
+                .workspace_views
+                .wait_view(workspace_id, after_revision, timeout),
+        )
+    }
+
     fn has_legacy_peer_for_session(&self, session_id: &str) -> bool {
         self.0
             .session_router
@@ -1802,24 +1842,14 @@ impl DaemonSessionService {
         after_revision: u64,
         timeout: Duration,
     ) -> SharedLayout {
-        // Subscribing before the first read is what keeps a write that lands between the read
-        // and the park from being missed.
-        let mut generation = self.layout_generation.subscribe();
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let current = self.layout_for(workspace_id, worktree_key);
-            // Any other revision answers at once, a lower one included: a forgotten, evicted or
-            // quarantined document starts again at 0 and a poll waiting for "newer than N" would
-            // otherwise park forever.
-            if current.revision != after_revision {
-                return current;
-            }
-            match tokio::time::timeout_at(deadline, generation.changed()).await {
-                Ok(Ok(())) => continue,
-                // The sender lives as long as the service, so a closed channel reads as a timeout.
-                Ok(Err(_)) | Err(_) => return current,
-            }
-        }
+        crate::daemon::pane_continuity::store::wait_for_other_revision(
+            self.layout_generation.subscribe(),
+            after_revision,
+            timeout,
+            || self.layout_for(workspace_id, worktree_key),
+            |layout| layout.revision,
+        )
+        .await
     }
 
     /// Forgets every document of a workspace, all worktree buckets included, when that workspace

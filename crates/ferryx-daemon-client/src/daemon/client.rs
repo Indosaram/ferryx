@@ -694,6 +694,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             }
             // A read either answered the stored revision or parked; either answer is repeatable.
             | DaemonRequest::LayoutGet { .. }
+            | DaemonRequest::WorkspaceViewGet { .. }
             | DaemonRequest::ListCatalogProjects
             | DaemonRequest::ReferenceChatIdentity
             // Readiness never mutates and answers the same either side of a handover gap.
@@ -800,6 +801,8 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RegisterWorkspace { .. } => "registerWorkspace",
         DaemonRequest::LayoutGet { .. } => "layoutGet",
         DaemonRequest::LayoutPut { .. } => "layoutPut",
+        DaemonRequest::WorkspaceViewGet { .. } => "workspaceViewGet",
+        DaemonRequest::WorkspaceViewPut { .. } => "workspaceViewPut",
         DaemonRequest::SyncDesktopLocalProjects { .. } => "syncDesktopLocalProjects",
         DaemonRequest::ListCatalogProjects => "listCatalogProjects",
         DaemonRequest::SyncDesktopSidebar { .. } => "syncDesktopSidebar",
@@ -1571,6 +1574,10 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
             VAULT_OWNER_REQUEST_TIMEOUT
         }
         DaemonRequest::LayoutGet {
+            after_revision: Some(_),
+            ..
+        }
+        | DaemonRequest::WorkspaceViewGet {
             after_revision: Some(_),
             ..
         } => LAYOUT_LONG_POLL_REQUEST_TIMEOUT,
@@ -4801,6 +4808,66 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             DaemonResponse::LayoutConflict { layout } => {
                 Ok(crate::remote::machine_protocol::LayoutPutOutcome {
                     layout,
+                    conflict: true,
+                })
+            }
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    /// Reads one workspace's view document; with `after_revision` the daemon parks while the
+    /// stored revision is that one (long-poll).
+    pub async fn workspace_view_get(
+        &self,
+        workspace_id: &str,
+        after_revision: Option<u64>,
+    ) -> Result<crate::remote::machine_protocol::WorkspaceView, IpcError> {
+        // One shot, as a layout long-poll: it must not hold the shared connection.
+        match self
+            .send_request_one_shot(DaemonRequest::WorkspaceViewGet {
+                workspace_id: workspace_id.to_owned(),
+                after_revision,
+            })
+            .await?
+        {
+            DaemonResponse::WorkspaceViewOk { view } => Ok(view),
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    /// Writes worktree order and reads. A stale base is a domain answer: the caller receives the
+    /// stored document with `conflict` set.
+    pub async fn workspace_view_put(
+        &self,
+        workspace_id: &str,
+        base_revision: u64,
+        worktree_order: Option<Vec<String>>,
+        read: Vec<crate::remote::machine_protocol::PaneMarkRead>,
+    ) -> Result<crate::remote::machine_protocol::WorkspaceViewPutOutcome, IpcError> {
+        match self
+            .send_request(DaemonRequest::WorkspaceViewPut {
+                workspace_id: workspace_id.to_owned(),
+                base_revision,
+                worktree_order,
+                read,
+            })
+            .await?
+        {
+            DaemonResponse::WorkspaceViewOk { view } => {
+                Ok(crate::remote::machine_protocol::WorkspaceViewPutOutcome {
+                    view,
+                    conflict: false,
+                })
+            }
+            DaemonResponse::WorkspaceViewConflict { view } => {
+                Ok(crate::remote::machine_protocol::WorkspaceViewPutOutcome {
+                    view,
                     conflict: true,
                 })
             }

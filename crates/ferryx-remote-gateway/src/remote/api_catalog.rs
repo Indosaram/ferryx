@@ -88,6 +88,8 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/workspace/sidebar", Device, "Desktop sidebar model with lifecycle state."),
     route("GET", "/api/v1/workspace/layout", Device, "Read the shared layout (long-poll)."),
     route("PUT", "/api/v1/workspace/layout", Device, "Write the shared layout."),
+    route("GET", "/api/v1/workspace/view", Device, "Read worktree order and pane marks (long-poll)."),
+    route("PUT", "/api/v1/workspace/view", Device, "Write worktree order and mark panes read."),
     route("GET", "/api/v1/workspace/operations/{requestId}", Device, "Status of a workspace operation."),
     route("POST", "/api/v1/workspace/select", Device, "Request a desktop workspace selection."),
     route("POST", "/api/v1/workspace/selection", Device, "Request a desktop workspace selection (alias)."),

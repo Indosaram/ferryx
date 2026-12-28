@@ -1011,6 +1011,107 @@ pub struct LayoutPutOutcome {
     pub conflict: bool,
 }
 
+/// Most worktree keys, and most reads, one view write may carry.
+pub const MAX_WORKSPACE_VIEW_ENTRIES: usize = 1024;
+const MAX_PANE_MARK_ID_BYTES: usize = 512;
+
+/// What a pane mark says about its pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneMarkState {
+    Unread,
+    NeedsInput,
+}
+
+/// One pane's newest unread or needs-input episode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneMark {
+    pub leaf_id: String,
+    pub state: PaneMarkState,
+    pub episode_id: String,
+    /// Epoch ms when this episode was read; absent while it is unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
+}
+
+/// One workspace's view document: worktree order and pane marks, never paths or titles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceView {
+    pub workspace_id: String,
+    pub revision: u64,
+    /// Worktree keys in sidebar order; absent while a supervisor hub owns the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub marks: Vec<PaneMark>,
+}
+
+impl WorkspaceView {
+    /// The document a workspace that was never written reads as.
+    pub fn empty(workspace_id: &str) -> Self {
+        Self {
+            workspace_id: workspace_id.to_owned(),
+            revision: 0,
+            worktree_order: Some(Vec::new()),
+            marks: Vec::new(),
+        }
+    }
+}
+
+/// A client's statement that it saw one episode of one pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneMarkRead {
+    pub leaf_id: String,
+    pub episode_id: String,
+}
+
+/// `PUT /api/v1/workspace/view` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViewPutRequest {
+    #[serde(deserialize_with = "required")]
+    pub workspace_id: String,
+    pub base_revision: u64,
+    /// Absent leaves the stored order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub read: Vec<PaneMarkRead>,
+}
+
+/// One completed view write: the stored document, and whether the caller's base lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViewPutOutcome {
+    pub view: WorkspaceView,
+    pub conflict: bool,
+}
+
+/// Whether a view write holds only well-formed, distinct worktree keys and bounded mark ids.
+pub fn validate_workspace_view_put(
+    worktree_order: Option<&[String]>,
+    read: &[PaneMarkRead],
+) -> bool {
+    let id = |value: &str| {
+        !value.is_empty()
+            && value.len() <= MAX_PANE_MARK_ID_BYTES
+            && !value.chars().any(char::is_control)
+    };
+    worktree_order.is_none_or(|keys| {
+        let mut seen = std::collections::HashSet::new();
+        keys.len() <= MAX_WORKSPACE_VIEW_ENTRIES
+            && keys
+                .iter()
+                .all(|key| validate_shared_worktree_key(key) && seen.insert(key))
+    }) && read.len() <= MAX_WORKSPACE_VIEW_ENTRIES
+        && read
+            .iter()
+            .all(|read| id(&read.leaf_id) && id(&read.episode_id))
+}
+
 /// Major version of the team-machine wire schema. Peers on different majors cannot talk.
 pub const SCHEMA_MAJOR: u32 = 1;
 

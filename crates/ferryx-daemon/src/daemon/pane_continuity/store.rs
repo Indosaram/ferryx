@@ -1,5 +1,5 @@
-//! The two continuity files kept beside `remote_sessions.json`: the shared pane layouts and one
-//! record per daemon-owned pane.
+//! The continuity files kept beside `remote_sessions.json`: the shared pane layouts, one record
+//! per daemon-owned pane and one view document (worktree order, pane marks) per workspace.
 //!
 //! Each file has one writer at a time. An update changes a copy of the last committed state,
 //! replaces the file atomically and only then publishes the copy, so memory never gets ahead of
@@ -14,7 +14,7 @@
 //! `<name>.corrupt-<ms>` and read as empty.
 
 use crate::daemon::protocol::PaneContinuityState;
-use crate::remote::machine_protocol::SharedLayout;
+use crate::remote::machine_protocol::{SharedLayout, WorkspaceView};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
 use ferryx_foundation::remote_paths::write_private_json;
@@ -24,11 +24,13 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
 
 pub const PANE_LAYOUTS_FILE_NAME: &str = "pane-layouts.v1.json";
 pub const PANE_RECORDS_FILE_NAME: &str = "pane-records.v1.json";
+pub const WORKSPACE_VIEWS_FILE_NAME: &str = "workspace-views.v1.json";
 pub const PANE_CONTINUITY_SCHEMA_VERSION: u32 = 1;
 
 /// Content of `pane-layouts.v1.json`.
@@ -45,6 +47,50 @@ impl Default for PaneLayouts {
         Self {
             schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
             layouts: Vec::new(),
+        }
+    }
+}
+
+/// Content of `workspace-views.v1.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViews {
+    pub schema_version: u32,
+    /// Keyed by workspace id.
+    #[serde(default)]
+    pub views: BTreeMap<String, WorkspaceView>,
+}
+
+impl Default for WorkspaceViews {
+    fn default() -> Self {
+        Self {
+            schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
+            views: BTreeMap::new(),
+        }
+    }
+}
+
+/// The long-poll of a revisioned document: answers as soon as the revision read is not
+/// `after_revision`, else after `timeout` with whatever is stored. `changes` must be subscribed
+/// before the call, so a write between a read and the park is not missed. A lower revision
+/// answers too: a forgotten or quarantined document starts again at 0.
+pub async fn wait_for_other_revision<T>(
+    mut changes: watch::Receiver<u64>,
+    after_revision: u64,
+    timeout: Duration,
+    read: impl Fn() -> T,
+    revision: impl Fn(&T) -> u64,
+) -> T {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let current = read();
+        if revision(&current) != after_revision {
+            return current;
+        }
+        match tokio::time::timeout_at(deadline, changes.changed()).await {
+            Ok(Ok(())) => continue,
+            // The sender lives as long as the service, so a closed channel reads as a timeout.
+            Ok(Err(_)) | Err(_) => return current,
         }
     }
 }
@@ -207,6 +253,12 @@ impl ContinuityFile for PaneLayouts {
     }
 }
 
+impl ContinuityFile for WorkspaceViews {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
 impl ContinuityFile for PaneRecords {
     fn schema_version(&self) -> u32 {
         self.header.schema_version
@@ -312,11 +364,12 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
 pub struct PaneContinuityStore {
     layouts: Arc<Document<PaneLayouts>>,
     records: Arc<Document<PaneRecords>>,
+    views: Arc<Document<WorkspaceViews>>,
     writes_closed: Arc<RwLock<bool>>,
 }
 
 impl PaneContinuityStore {
-    /// Blocking: reads both files from `directory`. A missing file starts empty.
+    /// Blocking: reads every file from `directory`. A missing file starts empty.
     pub fn load(directory: &Path) -> Self {
         let writes_closed = Arc::new(RwLock::new(false));
         Self {
@@ -328,12 +381,16 @@ impl PaneContinuityStore {
                 directory.join(PANE_RECORDS_FILE_NAME),
                 Arc::clone(&writes_closed),
             )),
+            views: Arc::new(Document::load(
+                directory.join(WORKSPACE_VIEWS_FILE_NAME),
+                Arc::clone(&writes_closed),
+            )),
             writes_closed,
         }
     }
 
     /// Blocking: waits for the writes in progress. While closed, every update is refused with
-    /// [`PaneStoreError::HandedOver`] and both files stay as they are.
+    /// [`PaneStoreError::HandedOver`] and every file stays as it is.
     pub fn set_writes_closed(&self, closed: bool) {
         *self.writes_closed.write() = closed;
     }
@@ -356,6 +413,19 @@ impl PaneContinuityStore {
     /// The last committed records.
     pub fn records(&self) -> Arc<PaneRecords> {
         self.records.snapshot()
+    }
+
+    /// The last committed view documents.
+    pub fn views(&self) -> Arc<WorkspaceViews> {
+        self.views.snapshot()
+    }
+
+    /// Blocking compare-and-set on the view documents; never call it on an async runtime thread.
+    pub fn update_views_blocking<R, E>(
+        &self,
+        change: impl FnOnce(&mut WorkspaceViews) -> Result<R, E>,
+    ) -> Result<Result<R, E>, PaneStoreError> {
+        self.views.update(change)
     }
 
     /// Changes the layouts off the async runtime. The write completes even if the returned future
@@ -402,13 +472,15 @@ impl PaneContinuityStore {
         self.records.update(change)
     }
 
-    /// Reads both files again, for a successor whose predecessor wrote after this store loaded.
+    /// Reads every file again, for a successor whose predecessor wrote after this store loaded.
     pub async fn reload(&self) -> Result<(), PaneStoreError> {
         let layouts = Arc::clone(&self.layouts);
         let records = Arc::clone(&self.records);
+        let views = Arc::clone(&self.views);
         ferryx_foundation::task::spawn_blocking(move || {
             layouts.reload();
             records.reload();
+            views.reload();
         })
         .await?;
         Ok(())

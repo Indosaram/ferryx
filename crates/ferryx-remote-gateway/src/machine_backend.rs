@@ -19,8 +19,8 @@ use ferryx_daemon_client::daemon::agent_state::{AgentStateHub, AgentStateSubscri
 use ferryx_daemon_client::daemon::protocol::{AgentProviderSession, TerminalStartup};
 use ferryx_daemon_client::remote::machine_protocol::{
     validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
-    validate_shared_provider_session, CreateSessionRequest, RemoteTerminalTarget, Session,
-    SessionDetail, Sessions, SharedLayout, SharedPane, SharedTab,
+    validate_shared_provider_session, CreateSessionRequest, PaneMarkRead, RemoteTerminalTarget,
+    Session, SessionDetail, Sessions, SharedLayout, SharedPane, SharedTab, WorkspaceView,
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::{Epoch, ScopeErrorCode};
@@ -47,6 +47,19 @@ pub const MAX_LAYOUT_BUCKETS: usize = 256;
 pub enum LayoutPutError {
     /// The base revision is stale; carries the stored document.
     Conflict(SharedLayout),
+    /// The write could not be saved, so the stored document is unchanged. Retryable.
+    Unavailable,
+}
+
+/// Why a workspace view write was not accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewPutError {
+    /// A worktree key, mark id or workspace id is not usable.
+    Invalid,
+    /// The base revision is stale; carries the stored document.
+    Conflict(WorkspaceView),
+    /// The write names an order the supervisor hub owns; carries the stored document.
+    HubOwnsOrder(WorkspaceView),
     /// The write could not be saved, so the stored document is unchanged. Retryable.
     Unavailable,
 }
@@ -497,6 +510,23 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         after_revision: u64,
         timeout: Duration,
     ) -> BoxFuture<'a, SharedLayout>;
+
+    fn view_for<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, WorkspaceView>;
+
+    fn put_view<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        base_revision: u64,
+        worktree_order: Option<Vec<String>>,
+        read: Vec<PaneMarkRead>,
+    ) -> BoxFuture<'a, Result<WorkspaceView, ViewPutError>>;
+
+    fn wait_view_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        after_revision: u64,
+        timeout: Duration,
+    ) -> BoxFuture<'a, WorkspaceView>;
 
     fn has_legacy_peer_for_session(&self, session_id: &str) -> bool;
 
