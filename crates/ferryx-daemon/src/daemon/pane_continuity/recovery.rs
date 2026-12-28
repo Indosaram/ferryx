@@ -282,19 +282,21 @@ pub(super) fn living_agent(
         if !process_alive(process) {
             continue;
         }
-        // Command lines are not read back on Windows: the listing says whether an agent is this
-        // process or still runs under it.
+        // On Windows the listing says whether an agent is this process or still runs under it.
         #[cfg(windows)]
         if let Some(snapshot) = listing.get() {
             let Some(pid) = snapshot.living(process.pid, agent) else {
                 continue;
             };
             let start_time = ferryx_foundation::util::process_start_time(pid);
-            return Some((PaneProcess { pid, start_time }, None));
+            let command = crate::terminal::foreground::process_command(pid);
+            return Some((PaneProcess { pid, start_time }, command));
         }
         let command = crate::terminal::foreground::process_command(process.pid);
-        // Entries after the pane's child were recorded as its agent.
+        // Entries after the pane's child were recorded as its agent. On Windows this is reached
+        // only without a listing, and a shell may still have the agent under it.
         let blocks = index > 0
+            || cfg!(windows)
             || command.as_deref().is_none_or(|command| {
                 crate::terminal::foreground::runs_agent(command, agent)
                     || !crate::terminal::foreground::is_shell_command(command)

@@ -483,6 +483,8 @@ async fn a_surviving_process_and_an_older_version_gap_are_never_restored() {
     daemon.seed(vec![survivor, rolled_back]).await;
 
     assert!(daemon.plan().await.is_empty());
+    // Windows first waits, bounded, for the process to end; elsewhere this has nothing to do.
+    assert!(daemon.settle().await.is_empty());
 
     assert_eq!(
         continuity(&daemon.record("survivor")),

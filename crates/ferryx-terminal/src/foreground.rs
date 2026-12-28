@@ -896,10 +896,11 @@ impl ProcessSnapshot {
             .iter()
             .map(|process| (process.pid, process.parent, process.created, process.name.as_str()))
             .collect();
-        living_in(&rows, pid, agent, |pid| {
+        let command = |pid: u32| {
             let process = self.processes.iter().find(|process| process.pid == pid)?;
             process.command().map(str::to_owned)
-        })
+        };
+        living_in(&rows, pid, agent, command, listing::has_exited)
     }
 
     /// The living agent of a command line that resumes `conversation`.
@@ -933,15 +934,18 @@ fn is_agent_process(name: &str, command: Option<&str>, agent: &str) -> bool {
 #[cfg(any(windows, test))]
 type Listed<'a> = (u32, u32, Option<i64>, &'a str);
 
+/// `exited` is asked only about a process that would be the answer: one that ended after it was
+/// listed runs nothing, but what it started may.
 #[cfg(any(windows, test))]
 fn living_in(
     rows: &[Listed<'_>],
     pid: u32,
     agent: &str,
     command: impl Fn(u32) -> Option<String>,
+    exited: impl Fn(u32) -> bool,
 ) -> Option<u32> {
     let root = rows.iter().find(|row| row.0 == pid)?;
-    if !is_shell(root.3) {
+    if !is_shell(root.3) && !exited(pid) {
         return Some(pid);
     }
     let mut tree = vec![(pid, root.2)];
@@ -960,7 +964,8 @@ fn living_in(
             }
             // A child whose command line cannot be read may be the agent.
             let line = command(child);
-            if line.is_none() || is_agent_process(name, line.as_deref(), agent) {
+            let blocks = line.is_none() || is_agent_process(name, line.as_deref(), agent);
+            if blocks && !exited(child) {
                 return Some(child);
             }
         }
@@ -981,7 +986,11 @@ pub fn process_command(pid: u32) -> Option<String> {
     {
         listing::command_line(pid)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        listing::command_line(pid, None)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         None
@@ -2188,15 +2197,23 @@ mod conversation_tests {
         let agent = (11, 10, Some(101), "claude.exe");
         let helper = (12, 10, Some(102), "conhost.exe");
         let none = |_: u32| Some(String::from("helper"));
+        let runs = |_: u32| false;
         let unreadable = (14, 10, Some(103), "node.exe");
-        assert_eq!(living_in(&[shell, unreadable], 10, "claude", |_| None), Some(14));
-        assert_eq!(living_in(&[shell, agent, helper], 10, "claude", none), Some(11));
-        assert_eq!(living_in(&[shell, helper], 10, "claude", none), None);
-        assert_eq!(living_in(&[agent], 11, "claude", none), Some(11));
-        assert_eq!(living_in(&[shell], 11, "claude", none), None);
+        assert_eq!(living_in(&[shell, unreadable], 10, "claude", |_| None, runs), Some(14));
+        // It ended after the listing was taken; an agent it started still counts.
+        let ended = |pid: u32| pid == 14;
+        assert_eq!(living_in(&[shell, unreadable], 10, "claude", |_| None, ended), None);
+        let orphan = (15, 14, Some(104), "claude.exe");
+        let rows = [shell, unreadable, orphan];
+        assert_eq!(living_in(&rows, 10, "claude", |_| None, ended), Some(15));
+        assert_eq!(living_in(&rows, 14, "claude", |_| None, ended), Some(15));
+        assert_eq!(living_in(&[shell, agent, helper], 10, "claude", none, runs), Some(11));
+        assert_eq!(living_in(&[shell, helper], 10, "claude", none, runs), None);
+        assert_eq!(living_in(&[agent], 11, "claude", none, runs), Some(11));
+        assert_eq!(living_in(&[shell], 11, "claude", none, runs), None);
         // Older than the shell: the parent pid was reused.
         let stranger = (13, 10, Some(99), "claude.exe");
-        assert_eq!(living_in(&[shell, stranger], 10, "claude", none), None);
+        assert_eq!(living_in(&[shell, stranger], 10, "claude", none, runs), None);
     }
 
     #[test]

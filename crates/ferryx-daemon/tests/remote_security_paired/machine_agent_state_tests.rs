@@ -2071,7 +2071,7 @@ async fn a_close_its_owner_has_not_answered_holds_no_spawn_lock() {
         let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service().clone();
         let mut held = fixture.host.session_service().hold_machine_closes_for_test();
-        let closing = tokio::spawn({
+        let mut closing = tokio::spawn({
             let (sessions, local) = (sessions.clone(), local.clone());
             async move {
                 let request = uuid::Uuid::new_v4().to_string();
@@ -2088,15 +2088,23 @@ async fn a_close_its_owner_has_not_answered_holds_no_spawn_lock() {
                     .await
             }
         });
-        let (_, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                asked = held.recv() => asked.ok_or_else(|| anyhow::anyhow!("hook closed")),
+                ended = &mut closing => {
+                    Err(anyhow::anyhow!("the close ended without asking its owner: {ended:?}"))
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the close never reached its owner"))??;
 
         // The other host is still silent here.
         let free = sessions.spawn_lock.try_lock().is_ok();
         let _ = reply.send(Ok(()));
         tokio::time::timeout(Duration::from_secs(30), closing)
-            .await??
+            .await
+            .map_err(|_| anyhow::anyhow!("the answered close never ended"))??
             .map_err(anyhow::Error::msg)?;
         anyhow::ensure!(free, "a spawn waits for the other host's answer");
         Ok::<_, anyhow::Error>(())

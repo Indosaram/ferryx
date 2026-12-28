@@ -25,10 +25,6 @@ struct Pane {
     pid: u64,
 }
 
-fn conversation(index: u32) -> String {
-    format!("c0ffee00-0000-4000-8000-{index:012}")
-}
-
 /// A transcript the daemon can prove the conversation from.
 fn write_transcript(pair: &Pair, id: &str) {
     let cwd = pair.owner.project().canonicalize().unwrap();
@@ -62,7 +58,7 @@ fn spawn_request(pair: &Pair, startup: Value) -> Value {
 }
 
 async fn spawn(pair: &Pair, leaf: &str, agent: Option<u32>) -> Pane {
-    let conversation = agent.map(conversation);
+    let conversation = agent.map(|index| pair.conversation(index));
     let request = match &conversation {
         Some(id) => {
             write_transcript(pair, id);
@@ -655,7 +651,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     // A shell: an agent's pane goes on to a return shell when the agent exits.
     let exited = spawn(&pair, "exited", None).await;
     // An agent that quit while its shell stays open.
-    let quit_conversation = conversation(3);
+    let quit_conversation = pair.conversation(3);
     write_transcript(&pair, &quit_conversation);
     let quit = spawn(&pair, "quit", Some(3)).await;
     let kept = spawn(&pair, "kept", None).await;
@@ -719,7 +715,7 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
     for gone in ["closed", "exited"] {
         assert!(leaves(&tabs).iter().all(|row| row.1 != gone), "{gone}: {tabs}");
     }
-    assert_eq!(pair.stubs.starts(&conversation(1)), 1);
+    assert_eq!(pair.stubs.starts(&pair.conversation(1)), 1);
     let session = session_of(&tabs, "quit");
     let row = session_row_until(&pair, &session, |row| {
         row["continuity"]["state"] == "interrupted"
@@ -774,7 +770,7 @@ async fn scenario_f_network_cut_keeps_the_process() {
     let (after, again) = viewer_layout(&pair, None).await;
     assert_eq!((after, leaves(&again)), (revision, leaves(&seen)));
     assert_eq!(process(&pair, &pane).pid, pid);
-    assert_eq!(pair.stubs.starts(&conversation(1)), 1);
+    assert_eq!(pair.stubs.starts(&pair.conversation(1)), 1);
 }
 
 type Messages = tokio::sync::mpsc::Receiver<DaemonStreamMessage<'static>>;
@@ -1168,7 +1164,7 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
                 .rev()
                 .map(|index| (format!("agent-{index}"), index))
                 .find(|(name, index)| {
-                    let id = conversation(*index);
+                    let id = pair.conversation(*index);
                     closed.iter().all(|(gone, ..)| gone != name)
                         && leaves(&tabs).iter().any(|row| row.1 == *name)
                         && !new.iter().any(|stub| stub.args.contains(&id))
@@ -1179,7 +1175,7 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
                 row["continuity"]["state"] == "restoring"
             })
             .await;
-            let starts = pair.stubs.starts(&conversation(index));
+            let starts = pair.stubs.starts(&pair.conversation(index));
             let response = pair
                 .owner
                 .request(json!({"type": "close", "sessionId": session, "removePanes": true}))
@@ -1195,7 +1191,7 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
     }
     assert_eq!(closed.len(), 3, "seed {seed}");
     for (name, index, starts) in closed {
-        let now = pair.stubs.starts(&conversation(index));
+        let now = pair.stubs.starts(&pair.conversation(index));
         assert_eq!(now, starts, "seed {seed}: closed pane {name} was started again");
     }
 }
@@ -1310,7 +1306,7 @@ async fn scenario_j_without_the_resume_claim_the_duplicate_is_detected() {
     pair.owner.kill();
     panes_hung_up(&pair).await;
     pair.restart_owner().await;
-    let id = conversation(1);
+    let id = pair.conversation(1);
     pair.stubs
         .until("restored agent", |_| pair.stubs.live(&id).len() == 1)
         .await;
@@ -1343,7 +1339,7 @@ async fn close_everywhere(origin: Origin, from_viewer: bool) {
                 session_of(tabs, "shared") != pane.session
             })
             .await;
-            let id = conversation(1);
+            let id = pair.conversation(1);
             pair.stubs
                 .until("resumed", |_| pair.stubs.live(&id).len() == 1)
                 .await;

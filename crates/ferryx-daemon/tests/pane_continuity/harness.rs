@@ -718,10 +718,18 @@ pub struct Pair {
     _relay: MockE2eRelay,
     host_id: String,
     generation: Value,
+    /// Random part of this pair's conversation ids.
+    conversations: String,
     _root: tempfile::TempDir,
 }
 
 impl Pair {
+    /// Conversation `index` of this pair. Windows looks for a surviving agent machine-wide by its
+    /// conversation, so scenarios running side by side must not share ids.
+    pub fn conversation(&self, index: u32) -> String {
+        format!("c0ffee00-{}-8000-{index:012}", self.conversations)
+    }
+
     pub async fn start() -> Self {
         // Short, so the daemon socket fits in a Unix socket address.
         let mut builder = tempfile::Builder::new();
@@ -764,6 +772,7 @@ impl Pair {
             account_session_token: Secret("session".into()),
         });
         let host = bounded("the pairing", redeem).await.expect("pairing");
+        let (_, middle, version, _) = uuid::Uuid::new_v4().as_fields();
         Self {
             owner,
             viewer,
@@ -772,6 +781,7 @@ impl Pair {
             _relay: relay,
             host_id: host.host_id.clone(),
             generation: serde_json::to_value(host.generation).unwrap(),
+            conversations: format!("{middle:04x}-{version:04x}"),
             _root: root,
         }
     }

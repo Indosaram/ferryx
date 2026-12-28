@@ -171,7 +171,8 @@ impl DaemonSessionService {
 
     /// Agent panes, not running here, whose recorded process is still alive and on the
     /// conversation `startup` would run. A launch that continues without naming one is matched
-    /// by agent and directory.
+    /// by agent and directory. A pane whose live replacement runs the same conversation is not one:
+    /// the replacement's claim guards it, and Windows would take that agent for the old pane's.
     fn surviving_agents(
         &self,
         startup: Option<&TerminalStartup>,
@@ -227,9 +228,25 @@ impl DaemonSessionService {
                         }
                     }
                     && !self.session_is_live(&record.session_id)
+                    && !self.runs_as_its_replacement(record)
             })
             .cloned()
             .collect()
+    }
+
+    fn runs_as_its_replacement(&self, record: &PaneRecord) -> bool {
+        let current = self.pane_records.current_id(&record.session_id);
+        let Some(conversation) = record.provider_session.as_ref() else {
+            return false;
+        };
+        current != record.session_id
+            && self.session_is_live(&current)
+            && self
+                .pane_records
+                .get(&current)
+                .filter(|now| now.kind == PaneKind::Agent)
+                .and_then(|now| now.provider_session)
+                .is_some_and(|now| now.id.trim() == conversation.id.trim())
     }
 
     /// Waits, briefly, for the agents of panes this daemon is closing or has closed to exit, so
