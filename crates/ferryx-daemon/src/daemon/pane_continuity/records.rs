@@ -49,6 +49,8 @@ pub struct RestoreSpawn {
     pub recovered_from: String,
     pub attempts: u32,
     pub continuity: PaneContinuity,
+    /// What the pane's history says before the new program writes anything.
+    pub notice: Option<String>,
 }
 
 /// What a successful local PTY spawn knows about its pane.
@@ -406,7 +408,7 @@ impl PaneRecorder {
         self.apply_blocking(|_| ())
     }
 
-    async fn apply<R: Send + 'static>(
+    pub(super) async fn apply<R: Send + 'static>(
         self: &Arc<Self>,
         change: impl FnOnce(&mut PaneRecords) -> R + Send + 'static,
     ) -> Result<R, PaneStoreError> {
@@ -430,7 +432,7 @@ impl PaneRecorder {
     }
 
     /// Writes a change that must not be lost: a failed write is kept and retried.
-    async fn record(
+    pub(super) async fn record(
         self: &Arc<Self>,
         change: impl Fn(&mut PaneRecords) + Clone + Send + 'static,
     ) {
@@ -512,6 +514,10 @@ impl PaneRecorder {
             Ok(()) | Err(PaneStoreError::HandedOver) => {}
             Err(error) => tracing::warn!(%error, "Could not write the shutdown marker"),
         }
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 
     /// The pane's PTY output ended. A relinquished PTY still runs under a successor daemon.

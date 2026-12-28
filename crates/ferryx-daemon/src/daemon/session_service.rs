@@ -3837,11 +3837,6 @@ impl DaemonSessionService {
         })
     }
 
-    /// `RetryPaneRestore`. The daemon does not restore panes yet, so every id is refused.
-    pub async fn retry_pane_restore(&self, _session_id: &str) -> Result<(), String> {
-        Err(crate::daemon::protocol::PANE_NOT_RESTORABLE.into())
-    }
-
     pub async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
         let this = self.owned();
         let (device, request) = (close.device.to_owned(), close.request.to_owned());
@@ -5903,15 +5898,21 @@ impl DaemonSessionService {
                     let canonical = fs::canonicalize(&custom_path).map_err(|e| {
                         SpawnError::Other(format!("Cannot canonicalize CWD {custom_cwd_str}: {e}"))
                     })?;
-                    resolve_spawn_cwd(
-                        custom_cwd_str,
-                        &canonical,
-                        &default_cwd,
-                        &mgr,
-                        from_session_store,
-                        external_worktree_verified,
-                    )
-                    .map_err(SpawnError::Other)?
+                    // A restored shell returns to the directory the daemon saw it in, which
+                    // the user may have reached outside the workspace.
+                    if restore.is_some() && spawn_startup.is_none() {
+                        canonical
+                    } else {
+                        resolve_spawn_cwd(
+                            custom_cwd_str,
+                            &canonical,
+                            &default_cwd,
+                            &mgr,
+                            from_session_store,
+                            external_worktree_verified,
+                        )
+                        .map_err(SpawnError::Other)?
+                    }
                 } else {
                     default_cwd.clone()
                 };
@@ -6108,6 +6109,7 @@ impl DaemonSessionService {
                             attribution_bin: pane_options.attribution_bin,
                             ..Default::default()
                         },
+                        restore.as_ref().and_then(|restore| restore.notice.as_deref()),
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
                 // A pane opened in a managed checkout (by identity, or by a cwd inside one) holds it.

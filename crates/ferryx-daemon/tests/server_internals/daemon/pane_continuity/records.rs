@@ -832,6 +832,7 @@ mod spawned {
                 state: PaneContinuityState::Restored,
                 reason: None,
             },
+            notice: None,
         }
     }
 

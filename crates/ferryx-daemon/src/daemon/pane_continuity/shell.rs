@@ -1,0 +1,319 @@
+//! Bringing planned panes back once clients are served, and the user's `RetryPaneRestore`. An
+//! interrupted shell reopens as a new shell whose history starts with a notice: nothing is typed
+//! into it and no earlier command is run.
+
+use super::records::RestoreSpawn;
+use super::recovery::{self, QueuedRestore};
+use super::store::{
+    PaneContinuity, PaneContinuityStore, PaneKind, PaneRecord, PaneState, PaneStoreError,
+};
+use crate::daemon::protocol::{PaneContinuityState, PANE_NOT_RESTORABLE};
+use crate::daemon::session_service::{DaemonSessionService, SpawnOptions};
+use crate::remote::machine_protocol::SharedPane;
+use crate::worktree::WorktreeIdentity;
+use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MAX_CONCURRENT_RESTORES: usize = 3;
+
+pub const REASON_CWD_MISSING: &str = "cwdMissing";
+pub const REASON_SPAWN_FAILED: &str = "spawnFailed";
+
+const HANDOVER_BUSY: &str = "HANDOVER_BUSY";
+const UNAVAILABLE: &str = "MACHINE_SERVICE_UNAVAILABLE";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn mark_attempt(record: &mut PaneRecord) {
+    record.attempts = record.attempts.saturating_add(1);
+    record.last_attempt_at_ms = Some(now_ms());
+}
+
+/// The one line a reopened shell's history starts with.
+fn notice(record: &PaneRecord, cwd_found: bool) -> String {
+    let now = time::OffsetDateTime::now_utc();
+    let mut text = format!(
+        "\x1b[0m\x1b[33m[Ferryx: the previous program here was interrupted and its command was \
+         not run again ({} {:02}:{:02} UTC).",
+        now.date(),
+        now.hour(),
+        now.minute()
+    );
+    if !cwd_found {
+        let root = if record.worktree.is_some() {
+            "worktree"
+        } else {
+            "workspace"
+        };
+        // A directory name must not smuggle control sequences into the terminal.
+        let gone: String = record.cwd.chars().filter(|ch| !ch.is_control()).collect();
+        if !gone.is_empty() {
+            text.push_str(&format!(" {gone} is gone."));
+        }
+        text.push_str(&format!(" This shell started in the {root} root."));
+    }
+    text.push_str("]\x1b[0m\r\n");
+    text
+}
+
+/// Where a restoring shell opens and what it carries into its new record.
+async fn shell_spawn(record: &PaneRecord) -> (SpawnOptions, RestoreSpawn) {
+    let cwd = record.cwd.clone();
+    let cwd_found = !cwd.is_empty()
+        && ferryx_foundation::task::spawn_blocking(move || Path::new(&cwd).is_dir())
+            .await
+            .unwrap_or(false);
+    let options = SpawnOptions {
+        worktree: record.worktree.clone(),
+        cwd: cwd_found.then(|| record.cwd.clone()),
+        cols: record.cols,
+        rows: record.rows,
+        shell: None,
+    };
+    let restore = RestoreSpawn {
+        session_id: record.session_id.clone(),
+        recovered_from: record
+            .recovered_from
+            .clone()
+            .unwrap_or_else(|| record.session_id.clone()),
+        attempts: record.attempts,
+        continuity: PaneContinuity {
+            state: PaneContinuityState::Interrupted,
+            // A record without any directory never had one to lose.
+            reason: (!cwd_found && !record.cwd.is_empty()).then(|| REASON_CWD_MISSING.into()),
+        },
+        notice: Some(notice(record, cwd_found)),
+    };
+    (options, restore)
+}
+
+/// A record for a layout leaf that has none, at the root of the worktree its layout names. An
+/// external worktree is published only as a digest of its path, so its pane opens at the
+/// workspace root.
+fn unrecorded_pane(store: &PaneContinuityStore, session_id: &str) -> Option<PaneRecord> {
+    let layouts = store.layouts();
+    let mut found: Option<(&str, Option<&str>)> = None;
+    for layout in &layouts.layouts {
+        let mut named = false;
+        for tree in layout.tabs.iter().filter_map(|tab| tab.pane_tree.as_ref()) {
+            recovery::for_each_leaf(&mut tree.clone(), &mut |leaf| {
+                named |= matches!(leaf, SharedPane::Leaf { backend_session_id, .. }
+                    if backend_session_id.as_str() == session_id);
+            });
+        }
+        let slug = layout
+            .worktree_key
+            .as_deref()
+            .and_then(|key| key.strip_prefix("wt:"));
+        // A worktree document is more precise than the workspace-level one.
+        if named && (found.is_none() || slug.is_some()) {
+            found = Some((layout.workspace_id.as_str(), slug));
+        }
+    }
+    let (workspace_id, slug) = found?;
+    let mut record = super::records::SpawnedPane {
+        session_id,
+        workspace_id,
+        worktree: slug.map(|slug| WorktreeIdentity {
+            ws_id: workspace_id.to_string(),
+            slug: slug.to_string(),
+        }),
+        cwd: String::new(),
+        size: (80, 24),
+        client_request_id: session_id,
+        account_id: None,
+        startup: None,
+        pid: None,
+        restore: None,
+    }
+    .into_record();
+    record.state = PaneState::NotRunning;
+    Some(record)
+}
+
+impl DaemonSessionService {
+    /// Restores the queued shells, a few at a time. Run it once clients are served.
+    pub async fn run_pane_restores(self: Arc<Self>) {
+        let mut running = FuturesUnordered::new();
+        loop {
+            while running.len() < MAX_CONCURRENT_RESTORES {
+                let Some(queued) = self.recovery.take_next_shell() else {
+                    break;
+                };
+                let service = Arc::clone(&self);
+                running.push(async move { service.restore_queued_shell(queued).await }.boxed());
+            }
+            if running.next().await.is_none() {
+                return;
+            }
+        }
+    }
+
+    async fn restore_queued_shell(&self, mut queued: QueuedRestore) {
+        let Some(manager) = self.handover_manager.upgrade() else {
+            return;
+        };
+        let mut reopened = manager.subscribe_spawn_gate();
+        // Held over the attempt count and the spawn, so no handover can refuse a counted attempt.
+        let _gate = loop {
+            match manager.retain_spawn_owner() {
+                Ok(gate) => break gate,
+                Err(_) => {
+                    if reopened.changed().await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        if self.pane_records.is_stopping() {
+            return;
+        }
+        let session_id = queued.restore.session_id.clone();
+        let id = session_id.clone();
+        let counted = self
+            .pane_records
+            .apply(move |file| {
+                let record = file.records.get_mut(&id)?;
+                // A close that arrived while the pane was queued wins.
+                (record.state == PaneState::Restoring).then(|| {
+                    mark_attempt(record);
+                    record.clone()
+                })
+            })
+            .await;
+        let record = match counted {
+            Ok(Some(record)) => record,
+            Ok(None) | Err(PaneStoreError::HandedOver) => return,
+            Err(error) => {
+                tracing::warn!(%error, %session_id, "Could not count a pane restore");
+                self.fail_restore(session_id).await;
+                return;
+            }
+        };
+        let (options, restore) = shell_spawn(&record).await;
+        queued.restore = restore;
+        if let Err(error) = Box::pin(self.spawn_queued_restore(queued, options)).await {
+            tracing::warn!(%error, %session_id, "Could not reopen an interrupted shell");
+            self.fail_restore(session_id).await;
+        }
+    }
+
+    /// Keeps the pane in its layout, waiting for the user's retry.
+    async fn fail_restore(&self, session_id: String) {
+        self.pane_records
+            .record(move |file| {
+                if let Some(record) = file.records.get_mut(&session_id) {
+                    if record.state == PaneState::Restoring {
+                        recovery::park(record, PaneContinuityState::Failed, REASON_SPAWN_FAILED);
+                        record.updated_at_ms = now_ms();
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// `RetryPaneRestore`: reopens a failed or interrupted pane that has no process. Succeeds
+    /// without doing anything while the pane runs or is being restored. The error is a wire code.
+    pub async fn retry_pane_restore(&self, session_id: &str) -> Result<(), String> {
+        let Some(service) = self.this.upgrade() else {
+            return Err(UNAVAILABLE.into());
+        };
+        let session_id = session_id.to_string();
+        // A restore that has started is not cancelled with its caller.
+        ferryx_foundation::task::spawn(async move { service.retry_restore(&session_id).await })
+            .await
+            .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".to_string())?
+    }
+
+    async fn retry_restore(&self, session_id: &str) -> Result<(), String> {
+        let _one = self.recovery.retry.lock().await;
+        let id = self.pane_records.current_id(session_id);
+        let unrecorded = match self.pane_records.get(&id) {
+            Some(record) => match record.state {
+                PaneState::Running | PaneState::Restoring => return Ok(()),
+                // An agent pane is resumed, never replaced by a shell.
+                PaneState::NotRunning if record.kind == PaneKind::Shell => None,
+                _ => return Err(PANE_NOT_RESTORABLE.into()),
+            },
+            None if self.recovery.orphan_continuity(&id).is_some() => Some(
+                unrecorded_pane(&self.pane_continuity, &id)
+                    .ok_or_else(|| PANE_NOT_RESTORABLE.to_string())?,
+            ),
+            None => return Err(PANE_NOT_RESTORABLE.into()),
+        };
+        let manager = self
+            .handover_manager
+            .upgrade()
+            .ok_or_else(|| UNAVAILABLE.to_string())?;
+        let _gate = manager
+            .retain_spawn_owner()
+            .map_err(|_| HANDOVER_BUSY.to_string())?;
+        if self.pane_records.is_stopping() {
+            return Err(UNAVAILABLE.into());
+        }
+        let old_id = id.clone();
+        let record = self
+            .pane_records
+            .apply(move |file| {
+                if let Some(record) = unrecorded {
+                    file.records.entry(old_id.clone()).or_insert(record);
+                }
+                let record = file.records.get_mut(&old_id)?;
+                if record.state != PaneState::NotRunning {
+                    return None;
+                }
+                record.attempts = 0;
+                // Only an id that no process was ever started for is used again.
+                let reuse_id = record.recovered_from.is_some()
+                    && record.processes.is_empty()
+                    && record.last_attempt_at_ms.is_none();
+                let next = recovery::file_restore(file, &old_id, reuse_id, now_ms())?;
+                let record = file.records.get_mut(&next)?;
+                mark_attempt(record);
+                Some(record.clone())
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Could not record a pane retry");
+                UNAVAILABLE.to_string()
+            })?
+            .ok_or_else(|| PANE_NOT_RESTORABLE.to_string())?;
+        self.recovery.forget_orphan(&id);
+        let store = Arc::clone(&self.pane_continuity);
+        match ferryx_foundation::task::spawn_blocking(move || recovery::rewrite_layouts(&store))
+            .await
+        {
+            Ok(Ok(())) => self
+                .layout_generation
+                .send_modify(|value| *value = value.wrapping_add(1)),
+            // The records hold the mapping; the next start applies it.
+            Ok(Err(error)) => tracing::warn!(%error, "Could not rename a retried pane"),
+            Err(error) => tracing::warn!(%error, "Renaming a retried pane failed"),
+        }
+        let (options, restore) = shell_spawn(&record).await;
+        match Box::pin(self.handle_restore_spawn(
+            restore,
+            &record.client_request_id,
+            &record.workspace_id,
+            options,
+            None,
+        ))
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, session_id = %record.session_id, "A pane retry failed");
+                self.fail_restore(record.session_id).await;
+                Err(PANE_NOT_RESTORABLE.into())
+            }
+        }
+    }
+}

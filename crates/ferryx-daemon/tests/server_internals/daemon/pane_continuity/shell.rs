@@ -1,0 +1,335 @@
+//! Reopening interrupted shells and `RetryPaneRestore`. Every wait is on the restore itself or on
+//! the pane's output, never on timing.
+use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
+use ferryx_daemon::daemon::pane_continuity::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
+use ferryx_daemon::daemon::pane_continuity::store::{
+    PaneKind, PaneProcess, PaneRecord, PaneRecordsHeader, PaneState,
+};
+use ferryx_daemon::daemon::protocol::PaneContinuityState;
+use ferryx_daemon::daemon::server::DaemonServer;
+use ferryx_daemon::daemon::session_service::DaemonSessionService;
+use ferryx_daemon::remote::machine_protocol::{SharedPane, SharedTab};
+use std::{convert::Infallible, path::Path, sync::Arc, time::Duration};
+
+const BOUND: Duration = Duration::from_secs(30);
+const NOTICE: &str = "[Ferryx:";
+
+struct Daemon {
+    service: Arc<DaemonSessionService>,
+    server: DaemonServer,
+    root: tempfile::TempDir,
+    repo: tempfile::TempDir,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let server = DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        server
+            .handle_register_workspace("ws", repo.path().to_str().unwrap())
+            .unwrap();
+        let service = server.session_service.clone();
+        // A shell that says when it is up and echoes whatever it is sent.
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "echo shell-started; exec cat"]);
+        service.set_test_shell_command(command);
+        Self {
+            service,
+            server,
+            root,
+            repo,
+        }
+    }
+
+    async fn seed(&self, record: PaneRecord) {
+        let Ok(()) = self
+            .service
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.insert(record.session_id.clone(), record);
+                Ok::<_, Infallible>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn publish(&self, session_id: &str) {
+        let tab = SharedTab {
+            id: "tab".into(),
+            kind: "terminal".into(),
+            label: "tab".into(),
+            pinned: false,
+            pane_tree: Some(SharedPane::leaf("leaf", session_id)),
+        };
+        self.service.put_layout("ws", 0, vec![tab]).await.unwrap();
+    }
+
+    fn published(&self) -> String {
+        match &self.service.layout("ws").tabs[0].pane_tree {
+            Some(SharedPane::Leaf {
+                backend_session_id, ..
+            }) => backend_session_id.clone(),
+            other => panic!("unexpected tree: {other:?}"),
+        }
+    }
+
+    async fn plan(&self) {
+        self.service
+            .plan_pane_recovery(false, Some(PaneRecordsHeader::default()))
+            .await;
+    }
+
+    async fn restore(&self) {
+        tokio::time::timeout(BOUND, Arc::clone(&self.service).run_pane_restores())
+            .await
+            .expect("restored in time");
+    }
+
+    fn record(&self, session_id: &str) -> PaneRecord {
+        self.service.pane_continuity.records().records[session_id].clone()
+    }
+
+    fn current(&self, session_id: &str) -> PaneRecord {
+        self.record(&self.service.pane_records.current_id(session_id))
+    }
+
+    /// The pane's history from its first byte, read on until `done`.
+    async fn output(&self, session_id: &str, done: impl Fn(&str) -> bool) -> String {
+        let mut attachment = self
+            .service
+            .terminal_service
+            .attach_with_sequence(session_id, None)
+            .unwrap();
+        let mut bytes = attachment.snapshot.history.clone();
+        tokio::time::timeout(BOUND, async {
+            while !done(&String::from_utf8_lossy(&bytes)) {
+                let chunk = attachment.receiver.recv().await.expect("output");
+                bytes.extend_from_slice(&chunk.bytes);
+            }
+        })
+        .await
+        .expect("the output arrived");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    async fn close_all(&self) {
+        for session_id in self.service.terminal_service.list_sessions() {
+            self.service.handle_close(&session_id).await.unwrap();
+        }
+    }
+}
+
+fn shell(session_id: &str, cwd: &Path) -> PaneRecord {
+    SpawnedPane {
+        session_id,
+        workspace_id: "ws",
+        worktree: None,
+        cwd: cwd.to_string_lossy().into_owned(),
+        size: (200, 24),
+        client_request_id: session_id,
+        account_id: None,
+        startup: None,
+        pid: None,
+        restore: None,
+    }
+    .into_record()
+}
+
+/// A pane parked after its process was lost.
+fn failed(session_id: &str, cwd: &Path) -> PaneRecord {
+    let mut record = shell(session_id, cwd);
+    record.state = PaneState::NotRunning;
+    record.continuity.state = PaneContinuityState::Failed;
+    record.processes = vec![PaneProcess {
+        pid: u32::MAX,
+        start_time: Some(1),
+    }];
+    record.attempts = 2;
+    record
+}
+
+#[tokio::test]
+async fn a_lost_shell_reopens_in_its_directory_with_a_notice_and_no_input() {
+    let daemon = Daemon::new();
+    let outside = tempfile::tempdir().unwrap();
+    let cwd = outside.path().canonicalize().unwrap();
+    daemon.seed(shell("lost", &cwd)).await;
+    daemon.plan().await;
+    daemon.restore().await;
+
+    let record = daemon.current("lost");
+    assert_eq!(record.state, PaneState::Running);
+    assert_eq!(record.continuity.state, PaneContinuityState::Interrupted);
+    assert_eq!(Path::new(&record.cwd), cwd);
+    assert_eq!(record.attempts, 1);
+
+    let id = record.session_id;
+    daemon
+        .output(&id, |text| text.contains("shell-started"))
+        .await;
+    daemon
+        .service
+        .terminal_service
+        .write_input(&id, b"sentinel\n")
+        .unwrap();
+    // The terminal's own echo, then cat's.
+    let text = daemon
+        .output(&id, |text| text.matches("sentinel").count() == 2)
+        .await;
+    let (notice, shell_output) = text.split_once("\r\n").expect("a notice line");
+    assert!(notice.contains(NOTICE), "{text:?}");
+    // Anything sent to the shell earlier would show up before the sentinel.
+    assert!(
+        shell_output.starts_with("shell-started\r\nsentinel"),
+        "{text:?}"
+    );
+
+    let (replayed, _receiver) = daemon.service.terminal_service.attach(&id).unwrap();
+    assert!(String::from_utf8_lossy(&replayed).contains(NOTICE));
+    daemon.close_all().await;
+}
+
+#[tokio::test]
+async fn a_deleted_directory_falls_back_to_the_root_and_says_so() {
+    let daemon = Daemon::new();
+    let gone = daemon.root.path().join("deleted-directory");
+    daemon.seed(shell("lost", &gone)).await;
+    daemon.plan().await;
+    daemon.restore().await;
+
+    let record = daemon.current("lost");
+    assert_eq!(record.state, PaneState::Running);
+    assert_eq!(
+        record.continuity.reason.as_deref(),
+        Some(REASON_CWD_MISSING)
+    );
+    assert_eq!(
+        Path::new(&record.cwd).canonicalize().unwrap(),
+        daemon.repo.path().canonicalize().unwrap()
+    );
+    let text = daemon
+        .output(&record.session_id, |text| text.contains("shell-started"))
+        .await;
+    assert!(text.contains("deleted-directory"), "{text:?}");
+    daemon.close_all().await;
+}
+
+#[tokio::test]
+async fn retrying_a_failed_pane_twice_gives_one_session() {
+    let daemon = Daemon::new();
+    daemon.seed(failed("lost", daemon.repo.path())).await;
+    daemon.publish("lost").await;
+
+    let (first, second) = tokio::time::timeout(BOUND, async {
+        tokio::join!(
+            daemon.service.retry_pane_restore("lost"),
+            daemon.service.retry_pane_restore("lost")
+        )
+    })
+    .await
+    .expect("retried in time");
+
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    let record = daemon.current("lost");
+    assert_ne!(record.session_id, "lost");
+    assert_eq!(
+        daemon.service.terminal_service.list_sessions(),
+        [record.session_id.clone()]
+    );
+    assert_eq!(record.state, PaneState::Running);
+    assert_eq!(record.attempts, 1);
+    assert_eq!(daemon.published(), record.session_id);
+    daemon.close_all().await;
+}
+
+#[tokio::test]
+async fn retry_refuses_closed_exited_agent_and_unknown_panes() {
+    let daemon = Daemon::new();
+    for (id, state) in [("closed", PaneState::Closed), ("exited", PaneState::Exited)] {
+        let mut record = shell(id, daemon.repo.path());
+        record.state = state;
+        daemon.seed(record).await;
+    }
+    let mut agent = failed("agent", daemon.repo.path());
+    agent.kind = PaneKind::Agent;
+    daemon.seed(agent).await;
+
+    for id in ["closed", "exited", "agent", "unknown"] {
+        assert!(daemon.service.retry_pane_restore(id).await.is_err(), "{id}");
+    }
+    assert!(daemon.service.terminal_service.list_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn retrying_a_leaf_without_a_record_opens_a_shell_and_records_it() {
+    let daemon = Daemon::new();
+    daemon.publish("orphan").await;
+    daemon.plan().await;
+
+    tokio::time::timeout(BOUND, daemon.service.retry_pane_restore("orphan"))
+        .await
+        .expect("retried in time")
+        .unwrap();
+
+    let record = daemon.current("orphan");
+    assert_eq!(record.state, PaneState::Running);
+    assert_eq!(record.workspace_id, "ws");
+    assert_eq!(daemon.published(), record.session_id);
+    assert!(daemon.service.recovery.orphan_continuity("orphan").is_none());
+    daemon.close_all().await;
+}
+
+#[tokio::test]
+async fn a_shell_that_cannot_open_stays_in_the_layout_as_failed() {
+    let daemon = Daemon::new();
+    *daemon.service.local_spawn_hook.lock() = Some(Arc::new(|_: &str| Err("no pty".to_string())));
+    daemon.seed(shell("lost", daemon.repo.path())).await;
+    daemon.publish("lost").await;
+    daemon.plan().await;
+    daemon.restore().await;
+
+    let record = daemon.current("lost");
+    assert_eq!(record.state, PaneState::NotRunning);
+    assert_eq!(record.continuity.state, PaneContinuityState::Failed);
+    assert_eq!(
+        record.continuity.reason.as_deref(),
+        Some(REASON_SPAWN_FAILED)
+    );
+    assert_eq!(daemon.published(), record.session_id);
+}
+
+#[tokio::test]
+async fn a_restore_refused_by_a_handover_uses_no_attempt() {
+    let daemon = Daemon::new();
+    daemon.seed(shell("lost", daemon.repo.path())).await;
+    daemon.plan().await;
+    daemon
+        .server
+        .handover_manager
+        .force_prepared_for_test(daemon.root.path().join("legacy.sock"));
+
+    let restoring = Arc::clone(&daemon.service).run_pane_restores();
+    tokio::pin!(restoring);
+    assert!(futures_util::poll!(&mut restoring).is_pending());
+    assert_eq!(daemon.current("lost").attempts, 0);
+    assert!(daemon.service.terminal_service.list_sessions().is_empty());
+
+    daemon.server.handover_manager.abort_handover().unwrap();
+    tokio::time::timeout(BOUND, restoring)
+        .await
+        .expect("restored once the gate reopened");
+    let record = daemon.current("lost");
+    assert_eq!(record.state, PaneState::Running);
+    assert_eq!(record.attempts, 1);
+    daemon.close_all().await;
+}

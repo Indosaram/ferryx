@@ -1588,6 +1588,8 @@ impl DaemonServer {
                 let _ = tx.send(());
             }
         });
+        // Planned panes come back once clients can watch them.
+        ferryx_foundation::task::spawn(Arc::clone(&self.session_service).run_pane_restores());
 
         ferryx_foundation::task::spawn(async {
             let mut ticks = tokio::time::interval(Duration::from_secs(30));

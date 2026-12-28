@@ -362,6 +362,8 @@ pub struct HandoverManager {
     /// listeners. Closed while a commit is decided (Committing) and permanently once the
     /// decision is Retired, so a retired predecessor never accepts on a socket it handed over.
     accept_gate: tokio::sync::watch::Sender<bool>,
+    /// Ticked when a refusing spawn gate admits spawns again.
+    spawn_gate_reopened: tokio::sync::watch::Sender<u64>,
     /// Set once the commit decision is written and the public listeners belong to the
     /// successor. Every accept loop then closes its own listener copy: a draining predecessor
     /// that kept it open left the path connectable with nobody accepting, so after the owner
@@ -703,6 +705,16 @@ impl HandoverManager {
         })
     }
 
+    /// Subscribe before [`Self::retain_spawn_owner`] to learn when a refusal is worth retrying.
+    pub fn subscribe_spawn_gate(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.spawn_gate_reopened.subscribe()
+    }
+
+    fn reopen_spawn_gate(&self) {
+        self.spawn_gate_reopened
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
     pub fn retain_spawn_owner(self: &Arc<Self>) -> Result<SpawnOwnerGuard, String> {
         let status = self.status.write();
         if *status == HandoverStatus::Retiring {
@@ -732,6 +744,7 @@ impl HandoverManager {
             #[cfg(unix)]
             inherited_listeners: Mutex::new(InheritedListeners::default()),
             accept_gate: tokio::sync::watch::channel(true).0,
+            spawn_gate_reopened: tokio::sync::watch::channel(0).0,
             listeners_handed_over: tokio::sync::watch::channel(false).0,
             accept_counts: Default::default(),
             spawn_owners: std::sync::atomic::AtomicUsize::new(0),
@@ -1150,6 +1163,7 @@ impl HandoverManager {
         );
         if let ShutdownDecision::CountChanged { .. } = decision {
             *status = prior;
+            self.reopen_spawn_gate();
         }
         decision
     }
@@ -1503,6 +1517,7 @@ impl HandoverManager {
 
         *status_guard = HandoverStatus::Active;
         self.set_pane_writes_closed(false);
+        self.reopen_spawn_gate();
         Ok(())
     }
 

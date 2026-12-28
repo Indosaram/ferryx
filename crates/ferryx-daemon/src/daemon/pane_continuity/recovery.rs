@@ -10,7 +10,7 @@
 use super::records::{current_id_in, RestoreSpawn};
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords,
-    PaneRecordsHeader, PaneState,
+    PaneRecordsHeader, PaneState, PaneStoreError,
 };
 use crate::daemon::protocol::{PaneContinuityState, TerminalStartup};
 use crate::daemon::session_service::{DaemonSessionService, SpawnClaim, SpawnClaimKeys, SpawnClaims};
@@ -57,12 +57,25 @@ pub struct QueuedRestore {
 pub struct RecoveryPlan {
     queue: Mutex<VecDeque<QueuedRestore>>,
     orphans: Mutex<HashSet<String>>,
+    /// Held over one user retry, so two retries of a pane give one session.
+    pub(super) retry: tokio::sync::Mutex<()>,
 }
 
 impl RecoveryPlan {
     /// The next pane to restore, in replaced-id order.
     pub fn take_next(&self) -> Option<QueuedRestore> {
         self.queue.lock().pop_front()
+    }
+
+    /// The next queued shell. Agent panes stay queued with their conversation claims.
+    pub(super) fn take_next_shell(&self) -> Option<QueuedRestore> {
+        let mut queue = self.queue.lock();
+        let next = queue.iter().position(|queued| queued.startup.is_none())?;
+        queue.remove(next)
+    }
+
+    pub(super) fn forget_orphan(&self, session_id: &str) {
+        self.orphans.lock().remove(session_id);
     }
 
     /// What a session row says about a layout leaf that has no record: interrupted, and left to
@@ -128,7 +141,7 @@ fn resumable(record: &PaneRecord) -> bool {
 }
 
 /// Leaves the pane without a process until the user retries it.
-fn park(record: &mut PaneRecord, state: PaneContinuityState, reason: &str) {
+pub(super) fn park(record: &mut PaneRecord, state: PaneContinuityState, reason: &str) {
     record.state = PaneState::NotRunning;
     record.continuity = PaneContinuity {
         state,
@@ -232,6 +245,47 @@ fn classify(
     }
 }
 
+/// Marks the pane of `id` as restoring, under a new id unless `reuse_id`, and returns that id.
+pub(super) fn file_restore(
+    file: &mut PaneRecords,
+    id: &str,
+    reuse_id: bool,
+    now_ms: u64,
+) -> Option<String> {
+    let mut next = file.records.get(id)?.clone();
+    let next_id = if reuse_id {
+        id.to_string()
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
+    next.session_id.clone_from(&next_id);
+    next.client_request_id = format!("pane-restore-{next_id}");
+    next.state = PaneState::Restoring;
+    next.continuity = PaneContinuity {
+        state: PaneContinuityState::Restoring,
+        reason: None,
+    };
+    next.updated_at_ms = now_ms;
+    if !reuse_id {
+        next.processes.clear();
+        next.last_attempt_at_ms = None;
+        next.recovered_from = Some(id.to_string());
+        // Earlier ids of this pane point straight at the new one.
+        for earlier in file.records.values_mut() {
+            if earlier.replacement_id.as_deref() == Some(id) {
+                earlier.replacement_id = Some(next_id.clone());
+            }
+        }
+        if let Some(replaced) = file.records.get_mut(id) {
+            replaced.state = PaneState::Restoring;
+            replaced.updated_at_ms = now_ms;
+            replaced.replacement_id = Some(next_id.clone());
+        }
+    }
+    file.records.insert(next_id.clone(), next);
+    Some(next_id)
+}
+
 /// Classifies every record and allocates the replacements. Returns the ids to restore.
 fn plan_records(
     file: &mut PaneRecords,
@@ -257,38 +311,7 @@ fn plan_records(
         let Verdict::Restore { reuse_id } = verdict else {
             continue;
         };
-        let next_id = if reuse_id {
-            id.clone()
-        } else {
-            uuid::Uuid::new_v4().to_string()
-        };
-        let mut next = record.clone();
-        next.session_id.clone_from(&next_id);
-        next.client_request_id = format!("pane-restore-{next_id}");
-        next.state = PaneState::Restoring;
-        next.continuity = PaneContinuity {
-            state: PaneContinuityState::Restoring,
-            reason: None,
-        };
-        next.updated_at_ms = evidence.now_ms;
-        if !reuse_id {
-            next.processes.clear();
-            next.last_attempt_at_ms = None;
-            next.recovered_from = Some(id.clone());
-            record.state = PaneState::Restoring;
-            record.updated_at_ms = evidence.now_ms;
-            // Earlier ids of this pane point straight at the new one.
-            for earlier in file.records.values_mut() {
-                if earlier.replacement_id.as_ref() == Some(&id) {
-                    earlier.replacement_id = Some(next_id.clone());
-                }
-            }
-            if let Some(replaced) = file.records.get_mut(&id) {
-                replaced.replacement_id = Some(next_id.clone());
-            }
-        }
-        file.records.insert(next_id.clone(), next);
-        queued.push(next_id);
+        queued.extend(file_restore(file, &id, reuse_id, evidence.now_ms));
     }
     // The ids of a pane that ended are settled with it, so they age out together.
     let settled: Vec<String> = file
@@ -315,7 +338,7 @@ fn plan_records(
     queued
 }
 
-fn for_each_leaf(pane: &mut SharedPane, visit: &mut impl FnMut(&mut SharedPane)) {
+pub(super) fn for_each_leaf(pane: &mut SharedPane, visit: &mut impl FnMut(&mut SharedPane)) {
     match pane {
         SharedPane::Leaf { .. } => visit(pane),
         SharedPane::Split { first, second, .. } => {
@@ -392,6 +415,23 @@ fn plan_tabs(tabs: &[SharedTab], records: &BTreeMap<String, PaneRecord>) -> Vec<
         .collect()
 }
 
+/// Blocking. Makes every layout name the current ids and drop ended panes, raising the revision
+/// of each one that changes.
+pub(super) fn rewrite_layouts(store: &PaneContinuityStore) -> Result<(), PaneStoreError> {
+    let records = store.records();
+    let Ok(()) = store.update_layouts_blocking(|file| {
+        for layout in &mut file.layouts {
+            let tabs = plan_tabs(&layout.tabs, &records.records);
+            if tabs != layout.tabs {
+                layout.tabs = tabs;
+                layout.revision = layout.revision.saturating_add(1);
+            }
+        }
+        Ok::<_, Infallible>(())
+    })?;
+    Ok(())
+}
+
 /// The terminal leaves of this daemon's own panes that no record explains.
 fn unrecorded_leaves(
     store: &PaneContinuityStore,
@@ -454,6 +494,7 @@ fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> Option<Queued
                 .unwrap_or_else(|| record.session_id.clone()),
             attempts: record.attempts,
             continuity: record.continuity.clone(),
+            notice: None,
         },
         record,
         startup,
@@ -570,17 +611,7 @@ impl DaemonSessionService {
                 }
             };
             let records = store.records();
-            let written = store.update_layouts_blocking(|file| {
-                for layout in &mut file.layouts {
-                    let tabs = plan_tabs(&layout.tabs, &records.records);
-                    if tabs != layout.tabs {
-                        layout.tabs = tabs;
-                        layout.revision = layout.revision.saturating_add(1);
-                    }
-                }
-                Ok::<_, Infallible>(())
-            });
-            if let Err(error) = written {
+            if let Err(error) = rewrite_layouts(&store) {
                 // The records hold the mapping; the next start applies it.
                 tracing::warn!(%error, "Could not write the recovered pane layouts");
             }

@@ -1214,6 +1214,7 @@ impl TerminalService {
         workspace_id: Option<String>,
         vault_env: Option<ferryx_terminal::pty::VaultSessionEnv>,
         pane_env: super::spawn_env::PaneEnvInputs,
+        preamble: Option<&str>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved_with_pane_env(
             session_id,
@@ -1225,7 +1226,7 @@ impl TerminalService {
             vault_env,
             pane_env,
         )?;
-        Ok(self.register_output(session_id, pty_rx, cols, rows))
+        Ok(self.register_output_after(session_id, pty_rx, cols, rows, preamble))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1318,9 +1319,22 @@ impl TerminalService {
     fn register_output(
         &self,
         session_id: String,
+        pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        cols: u16,
+        rows: u16,
+    ) -> (String, watch::Receiver<()>) {
+        self.register_output_after(session_id, pty_rx, cols, rows, None)
+    }
+
+    /// [`Self::register_output`] for a session whose history starts with `preamble`, a text of
+    /// the daemon's own that the program never receives.
+    fn register_output_after(
+        &self,
+        session_id: String,
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         cols: u16,
         rows: u16,
+        preamble: Option<&str>,
     ) -> (String, watch::Receiver<()>) {
         self.lifecycle.lock().mark_running(session_id.clone());
         drop(self.output_hub.register_session(&session_id));
@@ -1328,6 +1342,11 @@ impl TerminalService {
         // A local PTY: this daemon owns OSC 7501 and unattached VT query replies.
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
+        // Published before the pump starts, so it precedes everything the program writes.
+        if let Some(preamble) = preamble {
+            self.output_hub
+                .publish(&session_id, preamble.as_bytes().to_vec());
+        }
 
         let (lifecycle_tx, lifecycle_rx) = watch::channel(());
         // Spawn output pump task from PTY reader to OutputHub

@@ -40,7 +40,7 @@ pub fn failure(code: &str, request: &str) -> Response {
         | "AGENT_NOT_INSTALLED"
         | "MACHINE_OWNER_UNSUPPORTED" => 422,
         "CAPACITY_EXCEEDED" => 429,
-        "MACHINE_SERVICE_UNAVAILABLE" | "HOST_UNAVAILABLE" => 503,
+        "MACHINE_SERVICE_UNAVAILABLE" | "HOST_UNAVAILABLE" | "HANDOVER_BUSY" => 503,
         "TIMEOUT" => 504,
         "PAYLOAD_TOO_LARGE" => 413,
         _ => 400,
