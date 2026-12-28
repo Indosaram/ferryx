@@ -7,6 +7,7 @@ use super::recovery::{self, QueuedRestore};
 use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneRecord, PaneState, PaneStoreError,
 };
+use crate::daemon::handover::SpawnOwnerGuard;
 use crate::daemon::protocol::{PaneContinuityState, PANE_NOT_RESTORABLE};
 use crate::daemon::session_service::{DaemonSessionService, SpawnOptions};
 use crate::remote::machine_protocol::SharedPane;
@@ -167,20 +168,9 @@ impl DaemonSessionService {
     }
 
     async fn restore_queued(&self, mut queued: QueuedRestore) {
-        let Some(manager) = self.handover_manager.upgrade() else {
-            return;
-        };
-        let mut reopened = manager.subscribe_spawn_gate();
         // Held over the attempt count and the spawn, so no handover can refuse a counted attempt.
-        let _gate = loop {
-            match manager.retain_spawn_owner() {
-                Ok(gate) => break gate,
-                Err(_) => {
-                    if reopened.changed().await.is_err() {
-                        return;
-                    }
-                }
-            }
+        let Some(_gate) = self.spawn_owner_when_open().await else {
+            return;
         };
         if self.pane_records.is_stopping() {
             return;
@@ -217,6 +207,19 @@ impl DaemonSessionService {
         if let Err(error) = Box::pin(self.spawn_queued_restore(queued, options)).await {
             tracing::warn!(%error, %session_id, "Could not reopen an interrupted shell");
             self.fail_restore(session_id).await;
+        }
+    }
+
+    /// Waits while a handover holds this daemon back, until it is aborted. `None` when the
+    /// daemon is going away.
+    pub(super) async fn spawn_owner_when_open(&self) -> Option<SpawnOwnerGuard> {
+        let manager = self.handover_manager.upgrade()?;
+        let mut reopened = manager.subscribe_spawn_gate();
+        loop {
+            match manager.retain_spawn_owner() {
+                Ok(gate) => return Some(gate),
+                Err(_) => reopened.changed().await.ok()?,
+            }
         }
     }
 

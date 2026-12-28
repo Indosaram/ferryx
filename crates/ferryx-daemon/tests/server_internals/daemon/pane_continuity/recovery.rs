@@ -588,6 +588,39 @@ async fn a_failed_records_or_layout_write_is_made_again_in_the_same_run() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_aborted_handover_finishes_the_plan_it_interrupted() {
+    let bound = std::time::Duration::from_secs(30);
+    let host = Host::new();
+    let daemon = host.start();
+    daemon.seed(vec![host.pane("a")]).await;
+    daemon.publish(tabs(&["a"])).await;
+    let manager = &daemon._server.handover_manager;
+    manager.force_prepared_for_test(host.root.path().join("legacy.sock"));
+    daemon.service.pane_continuity.set_writes_closed(true);
+    assert!(daemon.plan().await.is_empty());
+
+    let settling = daemon.service.settle_pending_restores();
+    tokio::pin!(settling);
+    tokio::time::timeout(bound, async {
+        tokio::select! {
+            () = &mut settling => panic!("settling gave up during the handover"),
+            () = daemon.service.recovery.awaiting_reopen.notified() => {}
+        }
+    })
+    .await
+    .expect("waiting for the abort in time");
+    manager.abort_handover().unwrap();
+    tokio::time::timeout(bound, settling)
+        .await
+        .expect("settled once the handover was aborted");
+
+    let queued = daemon.service.recovery.take_next().expect("planned");
+    assert_eq!(queued.restore.session_id, daemon.replacement("a"));
+    assert_eq!(daemon.layout().revision, 2);
+}
+
 #[tokio::test]
 async fn an_agent_that_ended_at_shutdown_is_interrupted_and_not_resumed() {
     let host = Host::new();

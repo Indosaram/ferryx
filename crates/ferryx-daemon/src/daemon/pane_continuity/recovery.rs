@@ -75,6 +75,9 @@ pub struct RecoveryPlan {
     /// Holds the next planning until the test releases it.
     #[cfg(feature = "test-support")]
     pub planning_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Told when settling starts to wait for a handover to be aborted.
+    #[cfg(feature = "test-support")]
+    pub awaiting_reopen: tokio::sync::Notify,
     /// Held over one user retry, so two retries of a pane give one session.
     pub(super) retry: tokio::sync::Mutex<()>,
 }
@@ -769,7 +772,14 @@ impl DaemonSessionService {
             };
             match written {
                 Ok(()) => {}
-                Err(PaneStoreError::HandedOver) => return,
+                // A handover closed the files. If it is aborted they reopen here.
+                Err(PaneStoreError::HandedOver) => {
+                    #[cfg(feature = "test-support")]
+                    self.recovery.awaiting_reopen.notify_one();
+                    if self.spawn_owner_when_open().await.is_none() {
+                        return;
+                    }
+                }
                 Err(error) => {
                     tracing::debug!(%error, "Pane recovery is still not written");
                     tokio::time::sleep(delay).await;
