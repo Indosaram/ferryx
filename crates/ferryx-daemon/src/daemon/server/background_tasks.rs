@@ -419,7 +419,7 @@ impl DaemonServer {
                     }));
                     self.remote_state.set_paired_fleet(watcher.clone());
                     self.session_service
-                        .spawn_close_intent_sender(watcher.subscribe());
+                        .spawn_close_intent_sender(watcher.subscribe_contacts());
                 }
                 self.spawn_paired_fleet_forwarder();
             }

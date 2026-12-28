@@ -1681,7 +1681,8 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::ListSessions) => {
-                    let sessions = self.session_router.list_sessions().await;
+                    let mut sessions = self.session_router.list_sessions().await;
+                    self.session_service.hide_closing_sessions(&mut sessions).await;
                     DaemonResponse::ListSessionsOk {
                         epoch: self.epoch,
                         sessions,
@@ -1689,7 +1690,9 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::ListSessionSummaries) => {
                     use futures_util::stream::{self, StreamExt};
-                    let mut sessions: Vec<_> = stream::iter(self.session_router.list_sessions().await)
+                    let mut listed = self.session_router.list_sessions().await;
+                    self.session_service.hide_closing_sessions(&mut listed).await;
+                    let mut sessions: Vec<_> = stream::iter(listed)
                         .map(|session_id| async move {
                             if self.handover_manager.session_not_owned(&session_id) {
                                 return None;

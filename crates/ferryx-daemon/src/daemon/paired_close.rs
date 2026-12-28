@@ -6,8 +6,10 @@ use super::session_service::{DaemonSessionService, RemoteSnapshotFileLock};
 use crate::paired_host::client::{
     ClientError, MachineClient, Operation, OperationRequest, OperationResponse, OperationResult,
 };
-use crate::paired_host::fleet_watcher::FleetChange;
-use crate::remote::machine_protocol::{RemoteTerminalTarget, SharedTab};
+use super::pane_continuity::recovery::remove_leaves;
+use crate::remote::machine_protocol::{
+    Completeness, RemoteTerminalTarget, SharedPane, SharedPaneDirection, SharedTab,
+};
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::Epoch;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,11 @@ const FILE_NAME: &str = "paired-close-intents.v1.json";
 pub struct CloseIntent {
     pub host_id: String,
     pub generation: Epoch,
-    pub target: RemoteTerminalTarget,
+    pub session_id: String,
+    /// Absent for a pane whose target never named its terminal; looked up when it is sent.
+    pub target: Option<RemoteTerminalTarget>,
+    /// The workspace whose documents show the pane.
+    pub workspace_id: Option<String>,
     pub request_id: String,
     /// This daemon's ids for the session: the proxy and the ids it replaced.
     pub local_ids: Vec<String>,
@@ -30,13 +36,13 @@ pub struct CloseIntent {
 impl CloseIntent {
     /// Whether a layout leaf named `id` shows the session being closed.
     fn names(&self, id: &str) -> bool {
-        id == self.target.session_id
+        id == self.session_id
             || self.local_ids.iter().any(|local| local == id)
-            || id == format!("ssh-pending:{}:{}", self.host_id, self.target.session_id)
+            || id == format!("ssh-pending:{}:{}", self.host_id, self.session_id)
     }
 }
 
-fn load(path: &Path) -> Result<Vec<CloseIntent>, String> {
+pub(super) fn load(path: &Path) -> Result<Vec<CloseIntent>, String> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|error| format!("PAIRED_CLOSE_PARSE: {error}")),
@@ -58,8 +64,72 @@ fn update(path: &Path, change: impl FnOnce(&mut Vec<CloseIntent>)) -> Result<(),
         .map_err(|error| format!("PAIRED_CLOSE_WRITE: {error}"))
 }
 
+fn shows(tree: &SharedPane, intent: &CloseIntent) -> bool {
+    match tree {
+        SharedPane::Leaf {
+            backend_session_id, ..
+        } => intent.names(backend_session_id),
+        SharedPane::Split { first, second, .. } => shows(first, intent) || shows(second, intent),
+    }
+}
+
+/// A view that does not see a hidden leaf saves a tree without it. Puts the tabs of `current`
+/// that show one back into `sent`, keeping their shape when that is the only difference.
+pub(super) fn restore_hidden(sent: &mut Vec<SharedTab>, current: &[SharedTab], intents: &[CloseIntent]) {
+    let hidden = |id: &str| intents.iter().any(|intent| intent.names(id));
+    for (position, tab) in current.iter().enumerate() {
+        let Some(tree) = &tab.pane_tree else { continue };
+        if !intents.iter().any(|intent| shows(tree, intent)) {
+            continue;
+        }
+        let mut visible = vec![tab.clone()];
+        remove_leaves(&mut visible, &hidden);
+        let visible = visible.pop().and_then(|tab| tab.pane_tree);
+        let mut lost = Vec::new();
+        collect_hidden(tree, &hidden, &mut lost);
+        let Some(index) = sent.iter().position(|other| other.id == tab.id) else {
+            // The view dropped a tab it saw as empty; a tab with visible panes it closed itself.
+            if visible.is_none() {
+                sent.insert(position.min(sent.len()), tab.clone());
+            }
+            continue;
+        };
+        if sent[index].pane_tree == visible {
+            sent[index].pane_tree = Some(tree.clone());
+            continue;
+        }
+        for leaf in lost {
+            sent[index].pane_tree = Some(match sent[index].pane_tree.take() {
+                Some(first) => SharedPane::Split {
+                    direction: SharedPaneDirection::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(first),
+                    second: Box::new(leaf),
+                },
+                None => leaf,
+            });
+        }
+    }
+}
+
+fn collect_hidden(tree: &SharedPane, hidden: &dyn Fn(&str) -> bool, found: &mut Vec<SharedPane>) {
+    match tree {
+        SharedPane::Leaf {
+            backend_session_id, ..
+        } => {
+            if hidden(backend_session_id) {
+                found.push(tree.clone());
+            }
+        }
+        SharedPane::Split { first, second, .. } => {
+            collect_hidden(first, hidden, found);
+            collect_hidden(second, hidden, found);
+        }
+    }
+}
+
 impl DaemonSessionService {
-    fn close_intents_path(&self) -> std::path::PathBuf {
+    pub(super) fn close_intents_path(&self) -> std::path::PathBuf {
         self.paired_ssh_aliases_path().with_file_name(FILE_NAME)
     }
 
@@ -90,23 +160,38 @@ impl DaemonSessionService {
     /// A user close of a paired proxy. Succeeds once the intent is on disk and the owner has not
     /// refused; an owner that cannot be reached is told later.
     pub(super) async fn close_with_intent(&self, session_id: &str) -> Result<(), String> {
+        let known = self.close_intents().await;
+        if let Some(intent) = known.iter().find(|intent| intent.names(session_id)) {
+            return self.send_close_intent(intent).await;
+        }
         let Some(descriptor) = self.terminal_service.paired().descriptor(session_id) else {
-            let known = self.close_intents().await;
-            return if known.iter().any(|intent| intent.names(session_id)) {
-                Ok(())
-            } else {
-                Err("PAIRED_DESCRIPTOR_MISSING".into())
-            };
+            return Err("PAIRED_DESCRIPTOR_MISSING".into());
         };
+        let workspace_id = self
+            .session_metadata
+            .read()
+            .get(session_id)
+            .map(|meta| meta.workspace_id.clone());
         let intent = CloseIntent {
             host_id: descriptor.host_id,
             generation: descriptor.generation,
-            target: descriptor.target,
+            session_id: descriptor.target.session_id.clone(),
+            target: Some(descriptor.target),
+            workspace_id,
             request_id: uuid::Uuid::new_v4().to_string(),
             local_ids: vec![session_id.to_owned()],
         };
         let saved = intent.clone();
         self.change_intents(move |intents| intents.push(saved)).await?;
+        self.send_close_intent(&intent).await
+    }
+
+    /// Ends the local proxy of a pane whose close is settled. Until then it is only hidden, so a
+    /// refusal has nothing to rebuild.
+    async fn drop_closed_proxy(&self, session_id: &str) {
+        if self.terminal_service.paired().descriptor(session_id).is_none() {
+            return;
+        }
         if let Err(error) = self.terminal_service.close_session(session_id).await {
             tracing::warn!(session_id, %error, "Could not detach a closed paired proxy");
         }
@@ -115,11 +200,29 @@ impl DaemonSessionService {
         self.release_session_ownership(session_id);
         self.session_removed(session_id);
         self.agent_states.remove(session_id);
+    }
+
+    /// Takes the sessions that are being closed out of a session list.
+    pub(crate) async fn hide_closing_sessions(&self, sessions: &mut Vec<String>) {
+        let intents = self.close_intents().await;
+        sessions.retain(|id| !intents.iter().any(|intent| intent.names(id)));
+    }
+
+    /// Saves a close of a pane that has no proxy here and sends it.
+    pub(super) async fn defer_close(&self, intent: CloseIntent) -> Result<(), String> {
+        let saved = intent.clone();
+        self.change_intents(move |intents| intents.push(saved)).await?;
         self.send_close_intent(&intent).await
     }
 
     /// An error is the owner's refusal, or the daemon failing to reach its own host list.
     async fn send_close_intent(&self, intent: &CloseIntent) -> Result<(), String> {
+        // One sender at a time: a close that was answered is never sent again.
+        let _sending = self.close_sending.lock().await;
+        let pending = self.close_intents().await;
+        if !pending.iter().any(|other| other.request_id == intent.request_id) {
+            return Ok(());
+        }
         let Some(service) = self.paired_hosts.lock().clone() else {
             return Ok(());
         };
@@ -128,12 +231,38 @@ impl DaemonSessionService {
         };
         // A removed host can never be told.
         let listed = hosts.iter().any(|host| host.host_id == intent.host_id);
-        let refused = if listed {
+        let target = match (&intent.target, listed) {
+            (Some(target), true) => Some(target.clone()),
+            (None, true) => {
+                let listing = OperationRequest {
+                    host_id: intent.host_id.clone(),
+                    generation: intent.generation,
+                    operation: Operation::Sessions { workspace_id: None },
+                };
+                let Ok(answer) = MachineClient::new().execute(&service, listing).await else {
+                    return Ok(());
+                };
+                let OperationResult::Sessions(sessions) = answer.result else {
+                    return Ok(());
+                };
+                let found = sessions
+                    .sessions
+                    .into_iter()
+                    .find(|row| row.target.session_id == intent.session_id)
+                    .map(|row| row.target);
+                if found.is_none() && sessions.completeness != Completeness::Complete {
+                    return Ok(());
+                }
+                found
+            }
+            (_, false) => None,
+        };
+        let refused = if let Some(target) = &target {
             match crate::ssh::daemon_route::close_session_as(
                 &service,
                 &intent.host_id,
                 intent.generation,
-                &intent.target,
+                target,
                 true,
                 &intent.request_id,
             )
@@ -162,10 +291,87 @@ impl DaemonSessionService {
             .await?;
         match refused {
             None => {
-                self.remove_panes_of(intent.local_ids.clone()).await;
+                let mut ids = intent.local_ids.clone();
+                for id in &intent.local_ids {
+                    self.drop_closed_proxy(id).await;
+                }
+                ids.push(intent.session_id.clone());
+                self.remove_panes_of(ids).await;
                 Ok(())
             }
-            Some(code) => Err(code),
+            Some(code) => {
+                self.show_again(intent).await;
+                Err(code)
+            }
+        }
+    }
+
+    /// Raises the revision of every document that shows a refused pane, so that parked polls
+    /// wake and views apply it although nothing stored changed.
+    async fn show_again(&self, intent: &CloseIntent) {
+        let store = Arc::clone(&self.pane_continuity);
+        let wanted = intent.clone();
+        let raised = ferryx_foundation::blocking::run_blocking(move || {
+            store
+                .update_layouts_blocking(|file| {
+                    for layout in &mut file.layouts {
+                        let shown = layout.tabs.iter().any(|tab| {
+                            tab.pane_tree
+                                .as_ref()
+                                .is_some_and(|tree| shows(tree, &wanted))
+                        });
+                        if shown {
+                            layout.revision = layout.revision.saturating_add(1);
+                        }
+                    }
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .map_err(|error| IpcError::internal(error.to_string()))
+        })
+        .await;
+        if let Err(error) = raised {
+            tracing::warn!(%error, "Could not show a refused pane again");
+        }
+        self.layout_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        // A target owns the documents of its project: saving one unchanged raises its revision.
+        let Some(workspace) = intent.workspace_id.as_deref() else {
+            return;
+        };
+        if !crate::ssh::projects::is_remote(workspace) {
+            return;
+        }
+        let mut keys: Vec<Option<String>> = self
+            .pane_continuity
+            .layouts()
+            .layouts
+            .iter()
+            .filter(|layout| layout.workspace_id == workspace)
+            .map(|layout| layout.worktree_key.clone())
+            .collect();
+        if !keys.contains(&None) {
+            keys.push(None);
+        }
+        for key in keys {
+            let layout = self.read_layout(workspace, key.as_deref()).await;
+            let shown = layout.tabs.iter().any(|tab| {
+                tab.pane_tree
+                    .as_ref()
+                    .is_some_and(|tree| shows(tree, intent))
+            });
+            if shown {
+                // Boxed: saving a layout may itself send closes.
+                let saved = Box::pin(self.write_layout(
+                    workspace,
+                    key.as_deref(),
+                    layout.revision,
+                    layout.tabs,
+                ))
+                .await;
+                if saved.is_err() {
+                    tracing::warn!(workspace, "Could not raise a target layout revision");
+                }
+            }
         }
     }
 
@@ -178,7 +384,7 @@ impl DaemonSessionService {
                     event: "paired-close-refused".into(),
                     payload: serde_json::json!({
                         "hostId": intent.host_id,
-                        "sessionId": intent.target.session_id,
+                        "sessionId": intent.session_id,
                         "reason": reason,
                     }),
                 });
@@ -186,10 +392,10 @@ impl DaemonSessionService {
         }
     }
 
-    /// Retries on every inventory change and every change of the paired hosts.
+    /// Retries whenever a host answers and whenever the paired hosts change.
     pub(super) fn spawn_close_intent_sender(
         self: &Arc<Self>,
-        mut changes: tokio::sync::broadcast::Receiver<FleetChange>,
+        mut contacts: tokio::sync::watch::Receiver<u64>,
     ) {
         let owner = Arc::downgrade(self);
         let hosts = self.paired_hosts.lock().clone();
@@ -197,7 +403,6 @@ impl DaemonSessionService {
             return;
         };
         ferryx_foundation::task::spawn(async move {
-            use tokio::sync::broadcast::error::RecvError;
             loop {
                 let Some(service) = owner.upgrade() else {
                     return;
@@ -205,8 +410,8 @@ impl DaemonSessionService {
                 service.flush_close_intents().await;
                 drop(service);
                 tokio::select! {
-                    change = changes.recv() => {
-                        if matches!(change, Err(RecvError::Closed)) {
+                    contact = contacts.changed() => {
+                        if contact.is_err() {
                             return;
                         }
                     }
@@ -220,17 +425,51 @@ impl DaemonSessionService {
         });
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_close_intent_sender_for_test(
+        self: &Arc<Self>,
+        contacts: tokio::sync::watch::Receiver<u64>,
+    ) {
+        self.spawn_close_intent_sender(contacts);
+    }
+
     /// A desktop's operation on a paired host, with the same rules for its layout documents.
     pub(crate) async fn paired_operation(
         &self,
         hosts: &crate::paired_host::service::PairedHostService,
         request: OperationRequest,
     ) -> Result<OperationResponse, ClientError> {
-        if matches!(request.operation, Operation::LayoutPut { .. }) {
-            self.flush_close_intents().await;
-            let waiting = self.close_intents().await;
-            if waiting.iter().any(|intent| intent.host_id == request.host_id) {
-                return Err(ClientError::local("HOST_UNAVAILABLE"));
+        let mut request = request;
+        let intents = self.close_intents().await;
+        let waiting: Vec<CloseIntent> = intents
+            .into_iter()
+            .filter(|intent| intent.host_id == request.host_id)
+            .collect();
+        if let Operation::LayoutPut {
+            workspace_id,
+            worktree_key,
+            tabs,
+            ..
+        } = &mut request.operation
+        {
+            if !waiting.is_empty() {
+                let current = MachineClient::new()
+                    .execute(
+                        hosts,
+                        OperationRequest {
+                            host_id: request.host_id.clone(),
+                            generation: request.generation,
+                            operation: Operation::LayoutGet {
+                                workspace_id: workspace_id.clone(),
+                                worktree_key: worktree_key.clone(),
+                                after_revision: None,
+                            },
+                        },
+                    )
+                    .await?;
+                if let OperationResult::Layout(current) = current.result {
+                    restore_hidden(tabs, &current.tabs, &waiting);
+                }
             }
         }
         let mut response = MachineClient::new().execute(hosts, request).await?;
@@ -246,7 +485,7 @@ impl DaemonSessionService {
     pub async fn hide_closing(&self, tabs: &mut Vec<SharedTab>) {
         let intents = self.close_intents().await;
         if !intents.is_empty() {
-            super::pane_continuity::recovery::remove_leaves(tabs, &|id| {
+            remove_leaves(tabs, &|id| {
                 intents.iter().any(|intent| intent.names(id))
             });
         }

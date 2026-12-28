@@ -1214,6 +1214,7 @@ pub struct DaemonSessionService {
     /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
     pub(super) layout_recency: LayoutRecency,
     /// Sessions closed with `removePanes`, including those that have no pane record.
+    pub(super) close_sending: tokio::sync::Mutex<()>,
     pub(super) removed_panes: Arc<Mutex<VecDeque<String>>>,
     /// Ticked by every saved layout write (including eviction); layout long-polls park on this
     /// shared channel, so no per-bucket notifier survives an evicted/forgotten document.
@@ -1965,6 +1966,7 @@ impl DaemonSessionService {
         let store = Arc::clone(&self.pane_continuity);
         let recency = Arc::clone(&self.layout_recency);
         let removed = Arc::clone(&self.removed_panes);
+        let intents_path = self.close_intents_path();
         let metadata = Arc::clone(&self.session_metadata);
         let terminals = Arc::clone(&self.terminal_service);
         let generation = self.layout_generation.clone();
@@ -1990,6 +1992,14 @@ impl DaemonSessionService {
                 // A client that has not seen a recovery still names the replaced ids.
                 let records = store.records();
                 recovery::name_current_ids(&mut tabs, &records.records);
+                match super::paired_close::load(&intents_path) {
+                    Ok(intents) => super::paired_close::restore_hidden(
+                        &mut tabs,
+                        &current.tabs,
+                        &intents,
+                    ),
+                    Err(error) => tracing::warn!(%error, "Could not read the pending closes"),
+                }
                 let removed = removed.lock();
                 recovery::remove_leaves(&mut tabs, &|session_id| {
                     removed.iter().any(|id| id == session_id)

@@ -6349,7 +6349,16 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     ) -> Result<(), IpcError> {
         // The daemon carries out a user close of a paired session: it keeps the intent while the
         // owner is unreachable.
-        if !remove_panes && session_id.starts_with("daemon-session:") {
+        let deferred = remove_panes
+            && session_id.starts_with("daemon-session:")
+            && matches!(
+                self.send_request(DaemonRequest::GetCapabilities).await,
+                Ok(DaemonResponse::CapabilitiesOk { capabilities })
+                    if capabilities.iter().any(|name| {
+                        name == crate::daemon::protocol::PAIRED_CLOSE_INTENT_CAPABILITY
+                    })
+            );
+        if !deferred && session_id.starts_with("daemon-session:") {
             // P12 (round 2): a failed descriptor lookup must not silently skip
             // the remote close — local close is then not proof that the remote
             // PTY terminated, so surface uncertainty instead of masking it.

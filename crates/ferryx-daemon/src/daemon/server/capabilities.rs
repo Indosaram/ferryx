@@ -167,6 +167,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
         capabilities.push(crate::daemon::control::CONTROL_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::PAIRED_CLOSE_INTENT_CAPABILITY.into());
         capabilities
     }
 
