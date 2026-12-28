@@ -882,6 +882,44 @@ async fn the_restore_drain_spawns_a_pane_the_plan_held_back() {
     daemon.service.handle_close(&planned).await.unwrap();
 }
 
+/// A crash after the catalog dropped the project and before its panes were closed.
+#[tokio::test]
+async fn a_removed_project_added_again_does_not_get_its_panes_back() {
+    let host = Host::new();
+    {
+        let daemon = host.start();
+        let mut parked = host.pane("parked");
+        parked.state = PaneState::NotRunning;
+        let mut exited = host.pane("exited");
+        exited.state = PaneState::Exited;
+        exited.exit_code = Some(143);
+        // Its project is unknown too, but nobody removed it.
+        let mut other = host.pane("other");
+        other.workspace_id = "unlisted".into();
+        daemon
+            .seed(vec![host.pane("a"), parked, exited, other])
+            .await;
+        daemon.publish(tabs(&["a", "parked"])).await;
+        daemon.service.record_removal("ws").await.unwrap();
+        daemon.service.workspace_service.unregister("ws").unwrap();
+    }
+
+    let restarted = host.start_registered();
+    assert!(restarted.plan().await.is_empty());
+    for id in ["a", "parked", "exited"] {
+        assert_eq!(restarted.record(id).state, PaneState::Closed, "{id}");
+    }
+    assert_ne!(restarted.record("other").state, PaneState::Closed);
+    let layouts = restarted.service.pane_continuity.layouts();
+    assert!(layouts.removals.is_empty());
+
+    restarted.register(&host);
+    let next = host.start_registered();
+    assert!(next.plan().await.is_empty());
+    assert!(next.settle().await.is_empty());
+    assert_eq!(next.record("a").state, PaneState::Closed);
+}
+
 #[tokio::test]
 async fn a_failed_records_or_layout_write_is_made_again_in_the_same_run() {
     for file in [PANE_RECORDS_FILE_NAME, PANE_LAYOUTS_FILE_NAME] {

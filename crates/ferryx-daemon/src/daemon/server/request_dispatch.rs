@@ -1032,13 +1032,20 @@ impl DaemonServer {
                     workspace_id,
                     repo_root,
                 }) => {
-                    self.session_service.finish_recorded_removals().await;
-                    let service = Arc::clone(&self.session_service.workspace_service);
-                    let registered = ferryx_foundation::blocking::run_blocking(move || service.register(&workspace_id, &repo_root)
-                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)).await;
-                    match registered {
-                        Ok(()) => DaemonResponse::RegisterWorkspaceOk,
-                        Err(e) => daemon_error(e.to_string()),
+                    if Box::pin(self.session_service.removal_pending(&workspace_id)).await {
+                        DaemonResponse::Error {
+                            message: "MACHINE_SERVICE_UNAVAILABLE: the earlier removal of this project is not finished".into(),
+                            code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
+                            details: Some(serde_json::json!({ "retryable": true })),
+                        }
+                    } else {
+                        let service = Arc::clone(&self.session_service.workspace_service);
+                        let registered = ferryx_foundation::blocking::run_blocking(move || service.register(&workspace_id, &repo_root)
+                            .map_err(ferryx_foundation::ipc_error::IpcError::internal)).await;
+                        match registered {
+                            Ok(()) => DaemonResponse::RegisterWorkspaceOk,
+                            Err(e) => daemon_error(e.to_string()),
+                        }
                     }
                 },
                 Ok(DaemonRequest::UnregisterWorkspace { workspace_id }) => {
@@ -1737,6 +1744,9 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::ListSessionSummaries) => {
                     use futures_util::stream::{self, StreamExt};
+                    // Until the earlier panes have been looked at, an absent one proves nothing. Read
+                    // before the rows: a plan that ends meanwhile adds panes these rows lack.
+                    let unplanned = self.session_service.recovery_unplanned();
                     let mut listed = self.session_router.list_sessions().await;
                     self.session_service.hide_closing_sessions(&mut listed).await;
                     // A session that cannot be described is named, not dropped.
@@ -1801,8 +1811,7 @@ impl DaemonServer {
                         }
                     }
                     skipped.retain(|id| !sessions.iter().any(|entry| &entry.session_id == id));
-                    // Until the earlier panes have been looked at, an absent one proves nothing.
-                    let completeness = if skipped.is_empty() && !self.session_service.recovery_unplanned() {
+                    let completeness = if skipped.is_empty() && !unplanned {
                         crate::remote::machine_protocol::Completeness::Complete
                     } else {
                         crate::remote::machine_protocol::Completeness::Partial

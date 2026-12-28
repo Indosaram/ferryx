@@ -1020,7 +1020,9 @@ impl DaemonSessionService {
                 let _ = release.await;
             }
         }
-        self.finish_recorded_removals().await;
+        // Before planning, so no pane of a removed project is restored or parked. What cannot be
+        // finished keeps its record, and the project cannot be added again until it is.
+        Box::pin(self.finish_recorded_removals()).await;
         let store = Arc::clone(&self.pane_continuity);
         let input = ferryx_foundation::task::spawn_blocking(move || {
             let records = store.records();
