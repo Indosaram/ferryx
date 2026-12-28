@@ -509,6 +509,18 @@ mod spawned {
         assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Closed);
     }
 
+    /// Ends a child that ignores the gentle signals when its test fails before closing it.
+    struct KillOnDrop(i32);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: signals only the child the test spawned.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_kill_failure_on_close_returns_the_record_to_running() {
         use crate::daemon::session_service::machine_tests::{fixture, target};
@@ -543,6 +555,8 @@ mod spawned {
         })
         .await
         .expect("the trap is installed");
+        let pid = service.terminal_service.get_session(&id).unwrap().pid().unwrap() as i32;
+        let leftover = KillOnDrop(pid);
         // Calls: entry, journal intent, before the close, the PTY manager's entry, then the one
         // right before the kill, reached only because the child ignores the gentle signals.
         let calls = AtomicUsize::new(0);
@@ -560,12 +574,23 @@ mod spawned {
             })
             .await;
         assert_eq!(closed.unwrap_err(), "OPERATION_OUTCOME_UNKNOWN");
+        // SAFETY: signal 0 only asks whether the child this test spawned exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the child survived");
         assert!(service.session_is_live(&id));
         assert_eq!(
             service.pane_records.get(&id).unwrap().state,
             PaneState::Running
         );
+        // The retry ends the child and records the close.
         service.handle_close(&id).await.unwrap();
+        // SAFETY: as above.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child is gone");
+        std::mem::forget(leftover);
+        assert!(!service.session_is_live(&id));
+        assert_eq!(
+            service.pane_records.get(&id).unwrap().state,
+            PaneState::Closed
+        );
     }
 
     #[tokio::test]

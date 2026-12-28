@@ -1296,6 +1296,15 @@ impl PtySession {
         }
     }
 
+    /// Takes back [`Self::begin_closing`] for a close refused before the child was killed, so the
+    /// surviving session can be used and closed again.
+    pub(crate) fn abort_closing(&self) {
+        let mut state = self.state.lock();
+        if matches!(*state, PtySessionState::Closing) {
+            *state = PtySessionState::Running;
+        }
+    }
+
     /// Marks the session closing. Deliberately does NOT stop the reader: closing is entered before
     /// the child is signalled, so stopping here would truncate output the process has not written
     /// yet. The stop is requested by the close paths once the process that produced the output is
