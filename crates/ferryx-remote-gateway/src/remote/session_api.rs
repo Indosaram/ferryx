@@ -351,7 +351,8 @@ async fn mutation(
             None
         };
         let close = if close_id.is_some() {
-            keys(&value, &["requestId", "daemonEpoch"]).map_err(|e| failure(&e, &id))?;
+            keys(&value, &["requestId", "daemonEpoch", "removePanes"])
+                .map_err(|e| failure(&e, &id))?;
             Some(
                 serde_json::from_value::<CloseSessionRequest>(value)
                     .map_err(|_| failure("INVALID_REQUEST", &id))?,
@@ -411,6 +412,7 @@ async fn mutation(
                     digest: &digest,
                     id: &session_id,
                     expected_epoch: close.daemon_epoch,
+                    remove_panes: close.remove_panes,
                     check: check.clone(),
                 })
                 .await

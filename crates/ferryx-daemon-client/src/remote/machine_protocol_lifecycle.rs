@@ -270,6 +270,10 @@ pub struct CloseSessionRequest {
     #[serde(deserialize_with = "request_id")]
     pub request_id: String,
     pub daemon_epoch: Epoch,
+    /// The user closed the session: remove every layout leaf that shows it. Sent only to a host
+    /// advertising `paneContinuityV1`; older hosts refuse the unknown key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_panes: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

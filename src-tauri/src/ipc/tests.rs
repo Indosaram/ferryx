@@ -204,10 +204,10 @@ async fn tauri_mock_terminal_events_use_registered_workspace() {
         .iter()
         .any(|session| session.session_id == spawned.session_id && session.running));
 
-    cmd_terminal_close(client_state.clone(), spawned.session_id.clone())
+    cmd_terminal_close(client_state.clone(), spawned.session_id.clone(), None)
         .await
         .expect("close");
-    cmd_terminal_close(client_state.clone(), spawned.session_id.clone())
+    cmd_terminal_close(client_state.clone(), spawned.session_id.clone(), None)
         .await
         .expect("idempotent close");
     let sessions = cmd_terminal_list(client_state).await.expect("list after");
@@ -274,7 +274,7 @@ async fn poisoned_requested_cwd_falls_back_to_the_worktree_root() {
         std::fs::canonicalize(repo.path()).expect("canonical repo root"),
     );
 
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
     server_task.abort();
@@ -374,7 +374,7 @@ async fn tauri_mock_terminal_attach_returns_base64_history_and_decimal_sequences
         );
     }
 
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
 
@@ -517,7 +517,7 @@ async fn terminal_global_events_preserve_raw_bytes_and_lifecycle() {
     .await
     .expect("raw output timeout");
 
-    cmd_terminal_close(client_state, spawned.session_id.clone())
+    cmd_terminal_close(client_state, spawned.session_id.clone(), None)
         .await
         .expect("close");
 
@@ -581,7 +581,7 @@ async fn terminal_cwd_cache_and_resolution_contract() {
     let cached = get_cached_cwd(&spawned.session_id);
     assert_eq!(cached, Some(cwd_res.cwd.clone()));
 
-    cmd_terminal_close(client_state.clone(), spawned.session_id.clone())
+    cmd_terminal_close(client_state.clone(), spawned.session_id.clone(), None)
         .await
         .expect("close");
     assert_eq!(get_cached_cwd(&spawned.session_id), None);
@@ -635,7 +635,7 @@ async fn terminal_output_batching_coalesces_rapid_bursts() {
         "expected batched events < 15, got {event_count}"
     );
 
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
 
@@ -816,7 +816,7 @@ async fn test_project_registration_then_daemon_spawn() {
     .await
     .expect("terminal spawn on daemon must succeed after GUI project registration");
 
-    cmd_terminal_close(app.state::<Arc<DaemonClient>>(), spawned.session_id)
+    cmd_terminal_close(app.state::<Arc<DaemonClient>>(), spawned.session_id, None)
         .await
         .expect("close");
 
@@ -4284,7 +4284,7 @@ async fn native_session_has_one_output_attach_and_one_control_attach() {
     );
 
     surface.stream_task.abort();
-    cmd_terminal_close(client_state, spawned.session_id)
+    cmd_terminal_close(client_state, spawned.session_id, None)
         .await
         .expect("close");
     server_task.abort();

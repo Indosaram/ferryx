@@ -671,6 +671,7 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
             digest: request,
             id: &id,
             expected_epoch,
+            remove_panes: false,
             check: Arc::new(|| Ok(())),
         }
     };
@@ -1011,6 +1012,7 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
             digest: "close-keeper",
             id: &id,
             expected_epoch: issued.daemon_epoch,
+            remove_panes: false,
             check: Arc::new(|| Ok(())),
         }),
     )
@@ -1094,6 +1096,7 @@ async fn a_keeper_held_session_details_as_running_and_admits_attach() {
             digest: "close-keeper-detail",
             id: &id,
             expected_epoch: issued.daemon_epoch,
+            remove_panes: false,
             check: Arc::new(|| Ok(())),
         }),
     )
@@ -1366,7 +1369,7 @@ async fn dropped_http_reply_replays_original_process_and_controller_fences_close
         assert_eq!(service.terminal_service.get_session(&session.target.session_id).unwrap().pid(), original_pid);
         service.machine_controllers.lock().await.insert(session.target.session_id.clone(), "another-controller".into());
         let close_id = uuid::Uuid::new_v4().to_string();
-        assert_eq!(service.close_machine(crate::daemon::session_service::MachineClose { device: &device.id, request: &close_id, digest: "close", id: &session.target.session_id, expected_epoch: session.target.daemon_epoch, check: Arc::new(|| Ok(())) }).await.unwrap_err(), "CONTROL_CONFLICT");
+        assert_eq!(service.close_machine(crate::daemon::session_service::MachineClose { device: &device.id, request: &close_id, digest: "close", id: &session.target.session_id, expected_epoch: session.target.daemon_epoch, remove_panes: false, check: Arc::new(|| Ok(())) }).await.unwrap_err(), "CONTROL_CONFLICT");
         assert!(service.workspace_service.journal.reconcile(&device.id, &close_id).unwrap().is_none());
         service.machine_controllers.lock().await.clear();
         eprintln!("A09 dropped actual HTTP reply: target={} original_pid={original_pid:?} same-PID-replay=true controller-conflict-before-intent=true", session.target.session_id);

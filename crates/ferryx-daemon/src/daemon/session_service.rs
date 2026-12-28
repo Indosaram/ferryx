@@ -7,9 +7,11 @@ pub mod predecessor_retire;
 #[path = "retained_recovery.rs"]
 mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
-use crate::daemon::pane_continuity::records::{PaneRecorder, RestoreSpawn, SpawnedPane};
+use crate::daemon::pane_continuity::records::{
+    PaneRecorder, RestoreSpawn, SpawnedPane, MAX_ENDED_RECORDS,
+};
 use crate::daemon::pane_continuity::recovery::{self, RecoveryPlan};
-use crate::daemon::pane_continuity::store::{PaneLayouts, PaneState, PaneStoreError};
+use crate::daemon::pane_continuity::store::{PaneContinuityStore, PaneLayouts, PaneState, PaneStoreError};
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
     TerminalStartup,
@@ -20,7 +22,7 @@ use crate::worktree::WorktreeIdentity;
 use parking_lot::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -88,6 +90,51 @@ fn bump_layout_generation(sender: &tokio::sync::watch::Sender<u64>) {
 
 fn is_layout_of(layout: &SharedLayout, key: &LayoutKey) -> bool {
     layout.workspace_id == key.0 && layout.worktree_key == key.1
+}
+
+/// Blocking work off the runtime; false when the layouts could not be written.
+async fn write_pane_removal(
+    store: &Arc<PaneContinuityStore>,
+    generation: &tokio::sync::watch::Sender<u64>,
+    session_ids: &[String],
+) -> bool {
+    let (store, generation) = (Arc::clone(store), generation.clone());
+    let session_ids = session_ids.to_vec();
+    let written = ferryx_foundation::task::spawn_blocking(move || {
+        let records = store.records();
+        let written = store.update_layouts_blocking(|file| {
+            let mut changed = false;
+            for layout in &mut file.layouts {
+                let mut tabs = layout.tabs.clone();
+                recovery::name_current_ids(&mut tabs, &records.records);
+                recovery::remove_leaves(&mut tabs, &|id| {
+                    session_ids.iter().any(|closed| closed == id)
+                });
+                if tabs != layout.tabs {
+                    layout.tabs = tabs;
+                    layout.revision = layout.revision.saturating_add(1);
+                    changed = true;
+                }
+            }
+            Ok::<_, std::convert::Infallible>(changed)
+        });
+        if matches!(written, Ok(Ok(true))) {
+            bump_layout_generation(&generation);
+        }
+        written.map(drop)
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Could not remove a closed pane from the shared layouts");
+            false
+        }
+        Err(error) => {
+            tracing::error!(%error, "The pane removal task failed");
+            false
+        }
+    }
 }
 
 fn layout_holds_session(pane: &SharedPane, sessions: &HashSet<String>) -> bool {
@@ -1166,6 +1213,8 @@ pub struct DaemonSessionService {
     /// `pane_continuity`, so they survive a restart and a handover; eviction keeps at most
     /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
     pub(super) layout_recency: LayoutRecency,
+    /// Sessions closed with `removePanes`, including those that have no pane record.
+    pub(super) removed_panes: Arc<Mutex<VecDeque<String>>>,
     /// Ticked by every saved layout write (including eviction); layout long-polls park on this
     /// shared channel, so no per-bucket notifier survives an evicted/forgotten document.
     pub layout_generation: tokio::sync::watch::Sender<u64>,
@@ -1731,15 +1780,41 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
                 .session_router
                 .find_legacy_peer_for_session(session_id)?;
             let (id, token, body) = (session_id.to_string(), token.to_string(), body.to_vec());
+            let remove_panes = serde_json::from_slice::<serde_json::Value>(&body)
+                .is_ok_and(|value| value["removePanes"] == true);
+            let close = async move {
+                let answer = peer.close_machine_http(&id, &token, &body).await?;
+                if !remove_panes {
+                    return Ok::<_, String>(answer);
+                }
+                // A predecessor with the closed key list of an older release refuses the flag.
+                let answer = if answer.0 == 400 {
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&body).map_err(|_| "INVALID_REQUEST")?;
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.remove("removePanes");
+                    }
+                    let bare = serde_json::to_vec(&value).map_err(|_| "INVALID_REQUEST")?;
+                    peer.close_machine_http(&id, &token, &bare).await?
+                } else {
+                    answer
+                };
+                let gone = serde_json::from_slice::<serde_json::Value>(&answer.1)
+                    .is_ok_and(|value| value["error"]["code"] == "SESSION_NOT_FOUND");
+                Ok::<_, String>(if gone { (204, Vec::new()) } else { answer })
+            };
             let closed = self
                 .0
                 .pane_records
-                .closing(
-                    session_id,
-                    async move { peer.close_machine_http(&id, &token, &body).await },
-                    |closed| !matches!(closed, Ok((status, _)) if (200..300).contains(status)),
-                )
+                .closing(session_id, close, |closed| {
+                    !matches!(closed, Ok((status, _)) if (200..300).contains(status))
+                })
                 .await;
+            if remove_panes
+                && matches!(&closed, Ok(Ok((status, _))) if (200..300).contains(status))
+            {
+                self.0.remove_panes_of(vec![session_id.to_string()]).await;
+            }
             Some(match closed {
                 Ok(closed) => closed,
                 Err(error) => Err(format!("PANE_CLOSE_NOT_SAVED: {error}")),
@@ -1877,6 +1952,7 @@ impl DaemonSessionService {
         let key = layout_key(workspace_id, worktree_key);
         let store = Arc::clone(&self.pane_continuity);
         let recency = Arc::clone(&self.layout_recency);
+        let removed = Arc::clone(&self.removed_panes);
         let metadata = Arc::clone(&self.session_metadata);
         let terminals = Arc::clone(&self.terminal_service);
         let generation = self.layout_generation.clone();
@@ -1900,7 +1976,17 @@ impl DaemonSessionService {
                     return Err(current);
                 }
                 // A client that has not seen a recovery still names the replaced ids.
-                recovery::name_current_ids(&mut tabs, &store.records().records);
+                let records = store.records();
+                recovery::name_current_ids(&mut tabs, &records.records);
+                let removed = removed.lock();
+                recovery::remove_leaves(&mut tabs, &|session_id| {
+                    removed.iter().any(|id| id == session_id)
+                        || records
+                            .records
+                            .get(session_id)
+                            .is_some_and(|record| record.remove_panes)
+                });
+                drop(removed);
                 let next = SharedLayout {
                     workspace_id: key.0.clone(),
                     worktree_key: key.1.clone(),
@@ -1929,6 +2015,37 @@ impl DaemonSessionService {
                 Err(LayoutPutError::Unavailable)
             }
         }
+    }
+
+    /// Removes every leaf naming one of `session_ids` from every layout document, raising each
+    /// changed revision. Call it only after the close of those sessions succeeded.
+    pub async fn remove_panes_of(&self, session_ids: Vec<String>) {
+        {
+            let mut removed = self.removed_panes.lock();
+            removed.extend(session_ids.iter().cloned());
+            // Only panes without a record depend on this list; the oldest ones are forgotten.
+            let excess = removed.len().saturating_sub(MAX_ENDED_RECORDS);
+            removed.drain(..excess);
+        }
+        self.pane_records
+            .mark_remove_panes(session_ids.clone())
+            .await;
+        let store = Arc::clone(&self.pane_continuity);
+        let generation = self.layout_generation.clone();
+        if write_pane_removal(&store, &generation, &session_ids).await {
+            return;
+        }
+        // The session has ended: its leaves must still go once the layouts can be written.
+        ferryx_foundation::task::spawn(async move {
+            let mut delay = Duration::from_millis(100);
+            loop {
+                tokio::time::sleep(delay).await;
+                if write_pane_removal(&store, &generation, &session_ids).await {
+                    break;
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        });
     }
 
     /// Answers at once when the stored revision is already past `after_revision`, else parks
@@ -3945,19 +4062,104 @@ impl DaemonSessionService {
         let (device, request) = (close.device.to_owned(), close.request.to_owned());
         let (digest, id) = (close.digest.to_owned(), close.id.to_owned());
         let (expected_epoch, check) = (close.expected_epoch, close.check);
+        let remove_panes = close.remove_panes;
         ferryx_foundation::task::spawn(async move {
+            // A replaced id closes the pane that stands for it now.
+            let current = if remove_panes {
+                this.current_pane_id(&id).await
+            } else {
+                id.clone()
+            };
             this.close_machine_pane(MachineClose {
                 device: &device,
                 request: &request,
                 digest: &digest,
-                id: &id,
+                id: &current,
                 expected_epoch,
+                remove_panes,
                 check,
             })
-            .await
+            .await?;
+            if remove_panes {
+                this.remove_panes_of(vec![id, current]).await;
+            }
+            Ok(())
         })
         .await
         .map_err(|_| "OPERATION_OUTCOME_UNKNOWN")?
+    }
+
+    /// Whether `session_id` runs no process here but has an unended record or a layout leaf.
+    fn has_only_a_trace(&self, session_id: &str) -> bool {
+        let current = self.pane_records.current_id(session_id);
+        if self.machine_process(&current).is_some() {
+            return false;
+        }
+        if let Some(record) = self.pane_records.get(&current) {
+            return !matches!(record.state, PaneState::Closed | PaneState::Exited);
+        }
+        let ids = HashSet::from([session_id.to_owned()]);
+        self.pane_continuity.layouts().layouts.iter().any(|layout| {
+            layout
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.pane_tree.as_ref())
+                .any(|tree| layout_holds_session(tree, &ids))
+        })
+    }
+
+    async fn close_unjournaled(
+        &self,
+        device: &str,
+        request: &str,
+        digest: &str,
+        id: &str,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Result<(), String> {
+        use crate::remote::{machine_operation_journal::Begin, machine_protocol::OperationOutcome};
+        let services = self.workspace_service.clone();
+        let (device, request) = (device.to_owned(), request.to_owned());
+        let digest = digest.to_owned();
+        let resource = serde_json::json!({ "sessionId": id }).to_string();
+        let (begin_device, begin_request) = (device.clone(), request.clone());
+        let begin = ferryx_foundation::blocking::run_blocking(move || {
+            check().map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+            services
+                .journal
+                .begin(
+                    &begin_device,
+                    &begin_request,
+                    "closeSession",
+                    &digest,
+                    &resource,
+                )
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
+        if let Begin::Existing(_) = begin {
+            return Ok(());
+        }
+        match self.close_with(id, true).await {
+            Ok(()) => {}
+            // No process: the close still has to be recorded.
+            Err(crate::terminal::PtyError::SessionNotFound(_)) => self
+                .pane_records
+                .close_absent(id)
+                .await
+                .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?,
+            Err(_) => return Err("OPERATION_OUTCOME_UNKNOWN".into()),
+        }
+        let services = self.workspace_service.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            services
+                .journal
+                .complete(&device, &request, 204, OperationOutcome::NoContent)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".to_string())?;
+        Ok(())
     }
 
     async fn close_machine_pane(&self, close: MachineClose<'_>) -> Result<(), String> {
@@ -3968,20 +4170,44 @@ impl DaemonSessionService {
             digest,
             id,
             expected_epoch,
+            remove_panes,
             check,
         } = close;
         let _retirement = self.retain_machine_request()?;
         let _spawn = self.spawn_lock.lock().await;
         let controllers = self.machine_controllers.lock().await;
         check()?;
-        let mut record = self
-            .workspace_service
-            .journal
-            .session(id)?
-            .ok_or("SESSION_NOT_FOUND")?;
+        let journal_record = self.workspace_service.journal.session(id)?;
+        // A replaced id was issued under an older epoch than the record that stands for it now.
+        let replaced = journal_record
+            .as_ref()
+            .is_some_and(|_| self.pane_records.was_replacement(id));
+        let plausible = expected_epoch.0 != 0 && expected_epoch.0 <= self.epoch;
+        let mut record = match journal_record {
+            Some(record) => record,
+            // A pane that is only a record or a layout leaf has nothing but this close to stop it
+            // coming back at the next start, so even a bare close ends it.
+            None if plausible && self.has_only_a_trace(id) => {
+                self.close_unjournaled(device, request, digest, id, check)
+                    .await?;
+                let current = self.pane_records.current_id(id);
+                self.remove_panes_of(vec![id.to_owned(), current]).await;
+                return Ok(());
+            }
+            // Opened on this desktop or restored: no machine journal record names it.
+            None if remove_panes && plausible => {
+                return self
+                    .close_unjournaled(device, request, digest, id, check)
+                    .await;
+            }
+            None if remove_panes => return Err("STALE_EPOCH".into()),
+            None => return Err("SESSION_NOT_FOUND".into()),
+        };
         // The target keeps the epoch it was issued under across rolling handovers; that is the only
         // epoch that names it.
-        if record.session.target.daemon_epoch != expected_epoch {
+        if record.session.target.daemon_epoch != expected_epoch
+            && !(remove_panes && replaced && plausible)
+        {
             return Err("STALE_EPOCH".into());
         }
         let controller = controllers
@@ -3989,7 +4215,7 @@ impl DaemonSessionService {
             .filter(|c| c.reserved())
             .map(|c| &c.device)
             .unwrap_or(&record.creator_device);
-        if controller != device {
+        if !remove_panes && controller != device {
             return Err("CONTROL_CONFLICT".into());
         }
         // Expiry is the same process fact detail and attach admission read, so a session adopted
@@ -4000,7 +4226,7 @@ impl DaemonSessionService {
             .pane_records
             .get(id)
             .is_some_and(|pane| !matches!(pane.state, PaneState::Closed | PaneState::Exited));
-        if record.exit.is_none() && process.is_none() && !open_pane {
+        if !remove_panes && record.exit.is_none() && process.is_none() && !open_pane {
             return Err("SESSION_EXPIRED".into());
         }
         let current = self.pane_records.current_id(id);
@@ -5042,6 +5268,7 @@ impl DaemonSessionService {
                     &view.host_id,
                     view.generation,
                     &session.target,
+                    false,
                 )
                 .await
                 {
@@ -6964,14 +7191,30 @@ impl DaemonSessionService {
     }
 
     pub async fn handle_close(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
+        self.close_with(session_id, false).await
+    }
+
+    /// A user close: also ends a pane on an SSH target's daemon with `removePanes`. The layouts
+    /// of this daemon are the caller's to update, with [`Self::remove_panes_of`].
+    pub(crate) async fn close_with(
+        &self,
+        session_id: &str,
+        remove_panes: bool,
+    ) -> Result<(), crate::terminal::PtyError> {
         let this = self.owned();
         let session_id = session_id.to_string();
-        ferryx_foundation::task::spawn(async move { this.close_pane(&session_id).await })
+        ferryx_foundation::task::spawn(
+            async move { this.close_pane(&session_id, remove_panes).await },
+        )
             .await
             .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
     }
 
-    async fn close_pane(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
+    async fn close_pane(
+        &self,
+        session_id: &str,
+        remove_panes: bool,
+    ) -> Result<(), crate::terminal::PtyError> {
         let _moving = if crate::terminal::paired_runtime::Runtime::owns(session_id) {
             Some(self.lock_ssh_pane(session_id).await)
         } else {
@@ -6995,7 +7238,10 @@ impl DaemonSessionService {
         let paired_ssh = descriptor.is_some();
         let closed = self.terminal_service.close_session(session_id).await;
         let target_closed = match descriptor {
-            Some(descriptor) => self.close_paired_ssh_target(session_id, descriptor).await,
+            Some(descriptor) => {
+                self.close_paired_ssh_target(session_id, descriptor, remove_panes)
+                    .await
+            }
             // No descriptor: nothing on a target to stop, so a durable record has nothing to keep.
             None => {
                 self.forget_paired_ssh_pane(session_id).await;
@@ -7068,6 +7314,7 @@ impl DaemonSessionService {
         &self,
         session_id: &str,
         descriptor: crate::terminal::paired_daemon::Descriptor,
+        remove_panes: bool,
     ) -> Result<(), crate::terminal::PtyError> {
         let service = self.paired_hosts.lock().clone().ok_or_else(|| {
             crate::terminal::PtyError::Other("MACHINE_SERVICE_UNAVAILABLE".into())
@@ -7077,6 +7324,7 @@ impl DaemonSessionService {
             &descriptor.host_id,
             descriptor.generation,
             &descriptor.target,
+            remove_panes,
         )
         .await
         .map_err(|error| {

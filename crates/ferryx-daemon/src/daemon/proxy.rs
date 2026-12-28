@@ -425,11 +425,17 @@ impl LegacyPeer {
         let resp = self
             .send_request(&DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                // This daemon owns the layouts; a predecessor only ends its PTY.
+                remove_panes: false,
             })
             .await?;
         self.remove_session(session_id);
         match resp {
             DaemonResponse::CloseOk => Ok(()),
+            // A draining predecessor that already dropped the session has nothing left to end.
+            DaemonResponse::Error { code, .. } if code.as_deref() == Some("SESSION_NOT_FOUND") => {
+                Ok(())
+            }
             DaemonResponse::Error { message, .. } => Err(message),
             other => Err(format!("Unexpected response for Close: {other:?}")),
         }

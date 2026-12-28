@@ -501,6 +501,7 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
         let close_req = m::CloseSessionRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
             daemon_epoch: target.daemon_epoch,
+            remove_panes: false,
         };
         let close_res = machine_client
             .execute(

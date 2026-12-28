@@ -361,6 +361,13 @@ impl PaneRecorder {
         current_id_in(&self.view(), session_id)
     }
 
+    /// Whether `session_id` is the pane that stands for an earlier, lost one.
+    pub(crate) fn was_replacement(&self, session_id: &str) -> bool {
+        self.view()
+            .values()
+            .any(|record| record.replacement_id.as_deref() == Some(session_id))
+    }
+
     /// The ids of a workspace's panes that have not ended.
     pub fn open_ids_of(&self, workspace_id: &str) -> Vec<String> {
         self.view()
@@ -709,6 +716,18 @@ impl PaneRecorder {
     /// Closes a pane that has no process here.
     pub async fn close_absent(self: &Arc<Self>, session_id: &str) -> Result<(), PaneStoreError> {
         self.closing(session_id, async {}, |_| false).await
+    }
+
+    /// Marks panes closed with `removePanes`, so a late layout put cannot bring a leaf back.
+    pub(crate) async fn mark_remove_panes(self: &Arc<Self>, session_ids: Vec<String>) {
+        self.record(move |file| {
+            for session_id in &session_ids {
+                if let Some(record) = file.records.get_mut(session_id) {
+                    record.remove_panes = true;
+                }
+            }
+        })
+        .await;
     }
 
     /// An error means the observations are not on disk yet; they are kept and retried.

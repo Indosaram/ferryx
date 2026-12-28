@@ -857,6 +857,14 @@ export function startSshRecovery(options: {
   return {
     subscribed,
     ready,
+    /** Ignores the session's events while its close is pending; call the result if it is refused. */
+    suspendSession: (backendId: string): (() => void) => {
+      if (terminalFences.has(backendId)) return () => {};
+      terminalFences.add(backendId);
+      return () => {
+        terminalFences.delete(backendId);
+      };
+    },
     closeSession: (backendId: string) => {
       ids.delete(backendId);
       clearSlowProbe(backendId);

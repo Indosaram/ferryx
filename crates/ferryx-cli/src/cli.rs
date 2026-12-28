@@ -5909,7 +5909,7 @@ async fn execute_session_cli(
         }
         SessionCliCommand::Close { id, json } => {
             client
-                .close_terminal(id)
+                .close_terminal_everywhere(id)
                 .await
                 .map_err(session_error_from_ipc)?;
             if *json {
