@@ -122,10 +122,13 @@ export function shardOf(tests, shards, index) {
 }
 
 // Suites too slow for one machine, and the number of parts their tests are dealt into.
-const SUITE_PARTS = { relay_two_node: 6 };
+const SUITE_PARTS = { relay_two_node: 13 };
 // Measured seconds of the integration units on a hosted Linux runner; one that is not here takes a few.
 export const UNIT_SECONDS = {
-  "relay_two_node/0": 143, "relay_two_node/1": 92, "relay_two_node/2": 96, "relay_two_node/3": 91, "relay_two_node/4": 124, "relay_two_node/5": 85,
+  "relay_two_node/0": 89, "relay_two_node/1": 92, "relay_two_node/2": 22, "relay_two_node/3": 49,
+  "relay_two_node/4": 94, "relay_two_node/5": 71, "relay_two_node/6": 26, "relay_two_node/7": 3,
+  "relay_two_node/8": 74, "relay_two_node/9": 42, "relay_two_node/10": 30, "relay_two_node/11": 14,
+  "relay_two_node/12": 27,
   daemon_crash_supervisor_real_keeper_acceptance: 51, native_terminal_renderer_contract: 45, daemon_crash_supervisor_acceptance: 45,
   daemon_handover_transfer_contract: 30, ssh_tunnel_daemon: 22, daemon_handover_contract: 12, daemon_persistence_contract: 8, native_terminal_placeholder_images: 7,
 };
@@ -396,7 +399,7 @@ async function integration({ index, of, from, concurrency }) {
       .sort();
     const units = unitsOf(allSuites);
     const mine = balance(units, of, index);
-    const jobs = totalmem() < 24 * 2 ** 30 ? ["--jobs", "2"] : [];
+    const jobs = totalmem() < 12 * 2 ** 30 ? ["--jobs", "2"] : [];
     const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(units), total: units.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine, ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], slow: [], unitSeconds: {}, complete: true };
     const started = Date.now();
     const mineStandalone = mine.map(n => standaloneByName.get(n)).filter(Boolean);
@@ -422,7 +425,7 @@ async function integration({ index, of, from, concurrency }) {
 
   const all = cargoTargets.filter(t => osOnly(readFileSync(t.source, "utf8"), process.platform));
   const mine = shardOf(all, of, index);
-  const jobs = totalmem() < 24 * 2 ** 30 ? ["--jobs", "2"] : [];
+  const jobs = totalmem() < 12 * 2 ** 30 ? ["--jobs", "2"] : [];
   const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
   const started = Date.now();
   // A build overwrites the programs of the one before it, so each feature set runs before the next.

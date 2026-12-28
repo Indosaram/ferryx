@@ -82,12 +82,14 @@ case "${BF_CMD:-}" in
   *"src-tauri"*|*test-fleet/shard.mjs*|*gridFrameSeam*|*"--workspace"*) needs_heavy_swap=1 ;;
 esac
 if [ "$bf_mode" = full ] && [ "$needs_heavy_swap" = 1 ] && [ ! -f /.dockerenv ] && [ -n "${GITHUB_ACTIONS:-}" ] && [ "$(os)" = linux ] && ! swapon --show 2>/dev/null | grep -q /bf-swap; then
-  # Hosted runners leave ~14 GB free on / and the ferryx test target outgrows it, and the
-  # 7 GB of RAM is tight while linking the lib test binary: drop unused preinstalled SDKs,
-  # then add swap. The ferryx lib test rustc alone peaks above 15 GB (OOM-killed at 7 GB RAM
-  # + 9 GB swap, 2026-12-10).
-  as_root rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-    /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/share/swift /usr/local/julia* || true
+  # Older hosted runners left ~14 GB free on / and 7 GB RAM; current ubuntu-24.04 runners have
+  # ~65+ GB free and 16 GB RAM. Only delete preinstalled SDKs (~100s) when / is below 45 GB
+  # (enough for the 18 GB swapfile + ~14 GB target + headroom), and always add swap (<1s).
+  _avail_gb=$(df -BG --output=avail / 2>/dev/null | awk 'NR==2 { gsub(/[^0-9]/, "", $1); print $1 + 0 }')
+  if [ "${_avail_gb:-0}" -lt 45 ]; then
+    as_root rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/share/swift /usr/local/julia* || true
+  fi
   as_root fallocate -l 18G /bf-swap && as_root chmod 600 /bf-swap \
     && as_root mkswap /bf-swap >/dev/null && as_root swapon /bf-swap || echo "swap: setup failed" >&2
 fi
@@ -258,28 +260,52 @@ else
   fi
   # tauri::generate_context! needs ui/dist (frontendDist) to exist at compile time.
   # Pure crate jobs under crates/, rustfmt, and policy scripts do not embed ui/dist.
-  needs_ui=1
-  case "$BF_CMD" in
-    *test-fleet/shard.mjs*|*"--cwd ui"*|*gridFrameSeam*|*"src-tauri/Cargo.toml"*)
-      case "$BF_CMD" in
-        *"cargo fmt"*)
-          case "$BF_CMD" in
-            *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*|*cargo-test-run.sh*) needs_ui=1 ;;
-            *) needs_ui=0 ;;
-          esac ;;
-      esac ;;
-    *"--manifest-path crates/"*|*crate-policy.mjs*|*release-workflow-policy.mjs*)
-      needs_ui=0 ;;
-  esac
-  if [ "$needs_ui" = 1 ]; then
-    bun install --frozen-lockfile || bun install
-    bun install --cwd ui --frozen-lockfile || bun install --cwd ui
-    bun run --cwd ui build
-  else
+  # Dev/test Cargo jobs (shard.mjs, clippy, check, cargo test) only need an existing ui/dist
+  # directory (plus ui/node_modules for relay_two_node's bun check script), not tsc + vite build (~68s).
+  ui_mode=build
+  if [ "$BUILD_PROFILE" != release ]; then
     case "$BF_CMD" in
-      *policy*|*ast-grep*) bun install --frozen-lockfile || bun install ;;
+      *"--cwd ui"*|*gridFrameSeam*|*"ui/dist"*|*"tauri build"*)
+        ui_mode=build ;;
+      *test-fleet/shard.mjs*integration*|*relay_two_node*)
+        ui_mode=deps ;;
+      *test-fleet/shard.mjs*)
+        ui_mode=stub ;;
+      *"src-tauri/Cargo.toml"*)
+        case "$BF_CMD" in
+          *"cargo fmt"*)
+            case "$BF_CMD" in
+              *"cargo check"*|*"cargo test"*|*"cargo clippy"*|*"cargo build"*|*"cargo nextest"*|*cargo-test-run.sh*) ui_mode=stub ;;
+              *) ui_mode=none ;;
+            esac ;;
+          *"cargo test"*|*"cargo nextest"*|*cargo-test-run.sh*)
+            case "$BF_CMD" in
+              *"--bins"*|*"--lib"*) ui_mode=stub ;;
+              *) ui_mode=deps ;;
+            esac ;;
+          *) ui_mode=stub ;;
+        esac ;;
+      *"--manifest-path crates/"*|*crate-policy.mjs*|*release-workflow-policy.mjs*)
+        ui_mode=none ;;
     esac
   fi
+  case "$ui_mode" in
+    build)
+      bun install --frozen-lockfile || bun install
+      bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+      bun run --cwd ui build ;;
+    deps)
+      bun install --cwd ui --frozen-lockfile || bun install --cwd ui
+      mkdir -p ui/dist
+      [ -f ui/dist/index.html ] || printf '<!doctype html>\n' > ui/dist/index.html ;;
+    stub)
+      mkdir -p ui/dist
+      [ -f ui/dist/index.html ] || printf '<!doctype html>\n' > ui/dist/index.html ;;
+    none)
+      case "$BF_CMD" in
+        *policy*|*ast-grep*) bun install --frozen-lockfile || bun install ;;
+      esac ;;
+  esac
   if [ "$(os)" != linux ]; then
     bun scripts/fetch-ffmpeg.mjs
     ensure_windows_toolchain_env
