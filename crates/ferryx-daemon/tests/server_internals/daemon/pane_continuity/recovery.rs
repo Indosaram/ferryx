@@ -309,6 +309,8 @@ async fn a_leftover_shell_does_not_keep_a_lost_agent_pane_from_resuming() {
     daemon.seed(vec![agent, plain]).await;
 
     let queued = daemon.plan().await;
+    // The plain shell first gets time to end.
+    assert!(daemon.settle().await.is_empty());
 
     assert_eq!(queued.len(), 1);
     assert!(matches!(
@@ -368,7 +370,7 @@ async fn a_lost_agent_pane_is_queued_with_its_resume_startup() {
         ..Default::default()
     };
     let queued = daemon.plan_after(false, previous).await;
-    // Windows first waits, bounded, for the surviving process to end.
+    // The surviving process first gets time to end.
     assert!(daemon.settle().await.is_empty());
 
     assert_eq!(queued.len(), 1);
@@ -530,7 +532,7 @@ async fn a_surviving_process_and_an_older_version_gap_are_never_restored() {
     daemon.seed(vec![survivor, rolled_back]).await;
 
     assert!(daemon.plan().await.is_empty());
-    // Windows first waits, bounded, for the process to end; elsewhere this has nothing to do.
+    // The process first gets time to end.
     assert!(daemon.settle().await.is_empty());
 
     assert_eq!(
@@ -705,7 +707,7 @@ async fn a_workspace_that_appears_after_the_plan_is_restored() {
 async fn a_missing_workspace_is_judged_while_an_agent_waits_for_a_listing() {
     let (host, _away) = unmounted().await;
     let daemon = host.start_registered();
-    let mut agent = host.pane("agent");
+    let mut agent = host.pane("waiting");
     agent.kind = PaneKind::Agent;
     agent.agent_type = Some("claude".into());
     agent.provider_session = Some(conversation("waiting"));
@@ -713,9 +715,26 @@ async fn a_missing_workspace_is_judged_while_an_agent_waits_for_a_listing() {
         pid: i32::MAX as u32,
         start_time: Some(1),
     }];
-    daemon.seed(vec![agent]).await;
     let failures = &daemon.service.recovery.listing_failures;
     failures.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    judged_beside(&daemon, agent).await;
+}
+
+#[tokio::test]
+async fn a_missing_workspace_is_judged_while_a_pane_waits_for_an_exit() {
+    let (host, _away) = unmounted().await;
+    let daemon = host.start_registered();
+    let mut shell = host.pane("waiting");
+    shell.processes = vec![PaneProcess {
+        pid: std::process::id(),
+        start_time: ferryx_foundation::util::process_start_time(std::process::id()),
+    }];
+    judged_beside(&daemon, shell).await;
+}
+
+/// The pane whose workspace is away is judged while `waiting` still is not.
+async fn judged_beside(daemon: &Daemon, waiting: PaneRecord) {
+    daemon.seed(vec![waiting]).await;
     assert!(daemon.plan().await.is_empty());
     let planned = daemon.replacement("a");
 
@@ -725,7 +744,7 @@ async fn a_missing_workspace_is_judged_while_an_agent_waits_for_a_listing() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while daemon.record(&planned).state == PaneState::Restoring {
             tokio::select! {
-                () = &mut settling => panic!("settled without a listing"),
+                () = &mut settling => panic!("settled before the waiting pane was judged"),
                 change = changed.changed() => change.unwrap(),
             }
         }
@@ -737,7 +756,7 @@ async fn a_missing_workspace_is_judged_while_an_agent_waits_for_a_listing() {
         continuity(&daemon.record(&planned)).2,
         Some(REASON_WORKSPACE_MISSING)
     );
-    assert_eq!(daemon.record("agent").state, PaneState::Running);
+    assert_eq!(daemon.record("waiting").state, PaneState::Running);
 }
 
 #[tokio::test]
@@ -1780,6 +1799,73 @@ pub(super) fn lost_leader(
     (recorded, program.map(|_| input))
 }
 
+/// Right after a crash the panes' processes are ending, and none has a readable command then.
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_processes_get_time_to_end_and_hold_up_no_other_pane() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut children = Vec::new();
+    let mut panes = vec![host.pane("plain")];
+    for name in ["ending", "stuck"] {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pane = host.pane(name);
+        pane.kind = PaneKind::Agent;
+        pane.agent_type = Some("claude".into());
+        pane.provider_session = Some(conversation(name));
+        pane.processes = vec![PaneProcess {
+            pid: child.id(),
+            start_time: ferryx_foundation::util::process_start_time(child.id()),
+        }];
+        let unreadable = &daemon.service.recovery.unreadable_processes;
+        unreadable.lock().insert(child.id());
+        panes.push(pane);
+        children.push(child);
+    }
+    daemon.seed(panes).await;
+    let mut events = daemon.service.workspace_service.machine_events.subscribe();
+
+    let queued = daemon.plan().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].restore.recovered_from, "plain");
+    // Not reaped until the end of the test, like a child of a daemon that is gone.
+    drop(children[0].stdin.take());
+    let settling = daemon.service.settle_pending_restores();
+    tokio::pin!(settling);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while daemon.record("ending").replacement_id.is_none() {
+            tokio::select! {
+                () = &mut settling => panic!("the ended pane waited for the other one"),
+                event = events.recv() => drop(event.unwrap()),
+            }
+        }
+        assert_eq!(daemon.record("stuck").state, PaneState::Running);
+        (&mut settling).await;
+    })
+    .await
+    .expect("settled in time");
+
+    let restored = daemon.service.recovery.take_next().expect("queued");
+    assert_eq!(restored.restore.recovered_from, "ending");
+    assert!(daemon.service.recovery.take_next().is_none());
+    assert_eq!(
+        continuity(&daemon.record("stuck")),
+        (
+            PaneState::NotRunning,
+            PaneContinuityState::Interrupted,
+            Some(REASON_PROCESS_SURVIVED)
+        )
+    );
+    for mut child in children {
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn only_an_agent_left_in_the_panes_session_counts_as_a_survivor() {
@@ -1809,6 +1895,7 @@ async fn only_an_agent_left_in_the_panes_session_counts_as_a_survivor() {
         daemon.seed(vec![lost]).await;
 
         let queued = daemon.plan().await;
+        assert!(daemon.settle().await.is_empty());
 
         assert_eq!(queued.is_empty(), survives, "{program:?} {reused}");
         if survives {

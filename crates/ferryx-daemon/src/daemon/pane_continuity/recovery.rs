@@ -21,6 +21,8 @@ use crate::daemon::session_service::{
 use crate::remote::machine_protocol::{SharedPane, SharedTab};
 use crate::terminal::foreground::ProcessSnapshot;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
 #[cfg(feature = "test-support")]
 use std::sync::atomic::AtomicUsize;
@@ -85,7 +87,9 @@ pub struct RecoveryPlan {
     unwritten_records: Mutex<Option<Arc<PlanInput>>>,
     /// The part of the plan waiting for processes that are still ending, or, without any, for a
     /// process listing.
-    dying: Mutex<Option<(Arc<PlanInput>, Vec<PaneProcess>)>>,
+    dying: Mutex<Option<Dying>>,
+    /// Recorded processes this daemon saw exit. One nobody has reaped yet still looks alive.
+    exited: Arc<Mutex<Vec<PaneProcess>>>,
     /// The records header this daemon could not stamp yet. While set, nothing is planned or
     /// restored.
     pub(super) unopened: Mutex<Option<Arc<PendingGeneration>>>,
@@ -93,6 +97,9 @@ pub struct RecoveryPlan {
     /// How many of the next process listings fail.
     #[cfg(feature = "test-support")]
     pub listing_failures: Arc<AtomicUsize>,
+    /// Processes whose command cannot be read, as while one exits or execs.
+    #[cfg(feature = "test-support")]
+    pub unreadable_processes: Arc<Mutex<HashSet<u32>>>,
     /// Told each time the wait for a listing finds that it still fails.
     #[cfg(feature = "test-support")]
     pub listing_failed: tokio::sync::Notify,
@@ -109,9 +116,12 @@ pub struct RecoveryPlan {
 impl RecoveryPlan {
     pub(super) fn listing(&self) -> Listing {
         Listing {
+            taken: Default::default(),
+            exited: Arc::clone(&self.exited),
             #[cfg(feature = "test-support")]
             failures: Arc::clone(&self.listing_failures),
-            ..Default::default()
+            #[cfg(feature = "test-support")]
+            unreadable: Arc::clone(&self.unreadable_processes),
         }
     }
 
@@ -128,6 +138,10 @@ impl RecoveryPlan {
     /// Holds a restore back until the processes can be listed.
     pub(super) fn await_listing(&self, restore: QueuedRestore) {
         self.unlisted.lock().push(restore);
+    }
+
+    fn awaits_directories(&self) -> bool {
+        !self.pending.lock().is_empty() || !self.absent_hibernated.lock().is_empty()
     }
 
     pub(super) fn awaits_listing(&self) -> bool {
@@ -172,6 +186,15 @@ struct PlanInput {
     ids: HashSet<String>,
 }
 
+/// The part of a plan that is not judged yet.
+struct Dying {
+    input: Arc<PlanInput>,
+    /// What each pane still waits for. A pane without an entry waits for a process listing.
+    processes: HashMap<String, Vec<PaneProcess>>,
+    /// Set when the waiting starts, once clients are served.
+    until: Option<tokio::time::Instant>,
+}
+
 /// What the planner knows about this start besides the record itself.
 #[derive(Clone, Copy)]
 struct Evidence {
@@ -209,8 +232,11 @@ enum Verdict {
 #[derive(Default)]
 pub(super) struct Listing {
     taken: std::cell::OnceCell<Option<ProcessSnapshot>>,
+    exited: Arc<Mutex<Vec<PaneProcess>>>,
     #[cfg(feature = "test-support")]
     failures: Arc<AtomicUsize>,
+    #[cfg(feature = "test-support")]
+    unreadable: Arc<Mutex<HashSet<u32>>>,
 }
 
 /// The processes could not be listed, so an agent nobody recorded may still run.
@@ -241,7 +267,18 @@ impl Listing {
             .ok_or(Unlisted)
     }
 
+    fn command(&self, pid: u32) -> Option<String> {
+        #[cfg(feature = "test-support")]
+        if self.unreadable.lock().contains(&pid) {
+            return None;
+        }
+        crate::terminal::foreground::process_command(pid)
+    }
+
     fn shows_alive(&self, process: &PaneProcess) -> bool {
+        if self.exited.lock().contains(process) {
+            return false;
+        }
         let is_it = |started: u64| {
             process
                 .start_time
@@ -384,10 +421,9 @@ pub(super) fn living_agent(
                 continue;
             };
             let start_time = ferryx_foundation::util::process_start_time(pid);
-            let command = crate::terminal::foreground::process_command(pid);
-            return Ok(Some((PaneProcess { pid, start_time }, command)));
+            return Ok(Some((PaneProcess { pid, start_time }, listing.command(pid))));
         }
-        let command = crate::terminal::foreground::process_command(process.pid);
+        let command = listing.command(process.pid);
         // Entries after the pane's child were recorded as its agent. On Windows this is reached
         // only without a listing, and a shell may still have the agent under it.
         let blocks = index > 0
@@ -401,7 +437,7 @@ pub(super) fn living_agent(
         }
     }
     Ok(session_agent(record, listing)?.map(|found| {
-        let command = crate::terminal::foreground::process_command(found.pid);
+        let command = listing.command(found.pid);
         (found, command)
     }))
 }
@@ -549,19 +585,76 @@ fn classify(
     }
 }
 
-/// Waits for all of `processes` to exit, together and within one bound.
-async fn wait_for_exits(processes: Vec<PaneProcess>) {
-    let bound = tokio::time::Instant::now() + DYING_PROCESS_BOUND;
-    let mut waits = tokio::task::JoinSet::new();
-    for process in processes {
-        if let Ok(ExitObservation::Watch(watch)) = ExitWatch::observe(process.pid) {
-            waits.spawn(async move {
-                // One still running at the bound is a survivor, which `classify` sees.
-                let _ = tokio::time::timeout_at(bound, watch.exited()).await;
-            });
+/// Whether `process` was seen to exit by `until`.
+async fn seen_to_exit(process: &PaneProcess, until: tokio::time::Instant) -> bool {
+    match ExitWatch::observe(process.pid) {
+        Ok(ExitObservation::Exited) => true,
+        // Read again once watching, in case the pid was reused before.
+        Ok(ExitObservation::Watch(watch)) => {
+            !process_alive(process)
+                || matches!(
+                    tokio::time::timeout_at(until, watch.exited()).await,
+                    Ok(Ok(()))
+                )
+        }
+        // Nothing tells of its exit, so it is looked at again at the bound.
+        Ok(ExitObservation::Unsupported) | Err(_) => {
+            if process_alive(process) {
+                tokio::time::sleep_until(until).await;
+            }
+            false
         }
     }
-    while waits.join_next().await.is_some() {}
+}
+
+/// Waits until some of `panes` have nothing left to wait for, or `until`. Returns them with those
+/// of their processes that were seen to exit.
+async fn panes_done_waiting(
+    panes: &HashMap<String, Vec<PaneProcess>>,
+    until: tokio::time::Instant,
+) -> Vec<(String, Vec<PaneProcess>)> {
+    let mut waits = FuturesUnordered::new();
+    for (id, processes) in panes {
+        waits.push(async move {
+            let mut exited = Vec::new();
+            for process in processes {
+                if seen_to_exit(process, until).await {
+                    exited.push(process.clone());
+                }
+            }
+            (id.clone(), exited)
+        });
+    }
+    let mut done = Vec::new();
+    done.extend(waits.next().await);
+    // Those that ended together are judged together.
+    while let Some(Some(pane)) = waits.next().now_or_never() {
+        done.push(pane);
+    }
+    done
+}
+
+/// The sessions alive here, in an older daemon or in a retired keeper. Blocking.
+fn held_sessions(
+    store: &PaneContinuityStore,
+    terminals: &crate::terminal::TerminalService,
+    router: &crate::daemon::proxy::SessionRouter,
+    metadata: &parking_lot::RwLock<crate::daemon::session_service::SessionMetaTable>,
+) -> HashSet<String> {
+    let mut held: HashSet<String> = terminals.list_sessions().into_iter().collect();
+    for peer in router.legacy_peers() {
+        held.extend(peer.session_ids());
+    }
+    held.extend(metadata.read().keys().cloned());
+    held.extend(
+        store
+            .records()
+            .records
+            .keys()
+            .filter(|id| terminals.keeper_holds(id))
+            .cloned(),
+    );
+    held
 }
 
 /// Marks the pane of `id` as restoring, under a new id unless `reuse_id`, and returns that id.
@@ -938,13 +1031,9 @@ impl DaemonSessionService {
                 return;
             }
         };
-        // Windows ends a closed pseudoconsole's processes moments after the daemon. Panes that
-        // still have one are judged once it had time to exit, after readiness.
-        let input = if cfg!(windows) {
-            self.defer_dying_panes(input).await
-        } else {
-            input
-        };
+        // The processes of a closed terminal end moments after the daemon. Panes that still have
+        // one are judged once it had time to exit, after readiness.
+        let input = self.defer_dying_panes(input, None).await;
         // Planned only over a stamped header; the settling loop opens it and then writes this.
         if self.recovery.unopened.lock().is_some() {
             *self.recovery.unwritten_records.lock() = Some(input);
@@ -956,13 +1045,25 @@ impl DaemonSessionService {
         }
     }
 
-    /// Takes the panes with a process that would block their restore out of `input`.
-    async fn defer_dying_panes(&self, input: Arc<PlanInput>) -> Arc<PlanInput> {
+    /// Takes the panes with a process that would block their restore out of `input`, unless the
+    /// time they may wait is over. `until` is `None` before the waiting has started.
+    async fn defer_dying_panes(
+        &self,
+        input: Arc<PlanInput>,
+        until: Option<tokio::time::Instant>,
+    ) -> Arc<PlanInput> {
+        if until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            return input;
+        }
         let store = Arc::clone(&self.pane_continuity);
+        let terminals = Arc::clone(&self.terminal_service);
+        let router = Arc::clone(&self.session_router);
+        let metadata = Arc::clone(&self.session_metadata);
         let candidates = Arc::clone(&input);
         let listing = self.recovery.listing();
         let found = ferryx_foundation::task::spawn_blocking(move || {
-            let mut dying = Vec::new();
+            let held = held_sessions(&store, &terminals, &router, &metadata);
+            let mut dying = HashMap::new();
             let mut deferred = HashSet::new();
             for (id, record) in &store.records().records {
                 // A successor takes over only what its predecessor had left restoring.
@@ -970,6 +1071,7 @@ impl DaemonSessionService {
                     && record.state != PaneState::Restoring
                     && !awaits_exit(record))
                     || !candidates.ids.contains(id)
+                    || held.contains(id)
                     || record.replacement_id.is_some()
                     || !matches!(record.state, PaneState::Running | PaneState::Restoring)
                     // Never restored; marking would erase the reason.
@@ -995,7 +1097,7 @@ impl DaemonSessionService {
                             .collect()
                     };
                 if !blocking.is_empty() {
-                    dying.extend(blocking);
+                    dying.insert(id.clone(), blocking);
                     deferred.insert(id.clone());
                 }
             }
@@ -1039,8 +1141,60 @@ impl DaemonSessionService {
             );
         }
         let now = part(input.ids.difference(&deferred).cloned().collect());
-        *self.recovery.dying.lock() = Some((part(deferred), dying));
+        self.add_dying(input.evidence, deferred, dying, until);
         now
+    }
+
+    fn add_dying(
+        &self,
+        evidence: Evidence,
+        mut ids: HashSet<String>,
+        mut processes: HashMap<String, Vec<PaneProcess>>,
+        until: Option<tokio::time::Instant>,
+    ) {
+        let mut dying = self.recovery.dying.lock();
+        let mut bound = until;
+        if let Some(waiting) = dying.take() {
+            ids.extend(waiting.input.ids.iter().cloned());
+            processes.extend(waiting.processes);
+            bound = waiting.until.or(until);
+        }
+        *dying = Some(Dying {
+            input: Arc::new(PlanInput { evidence, ids }),
+            processes,
+            until: bound,
+        });
+    }
+
+    /// Takes the panes `done` waiting out of `dying` and returns what is to be judged now. A pane
+    /// that another process blocks waits on for the rest of the bound.
+    async fn end_waiting(
+        &self,
+        mut dying: Dying,
+        until: tokio::time::Instant,
+        done: Vec<(String, Vec<PaneProcess>)>,
+    ) -> Option<Arc<PlanInput>> {
+        let mut ids = HashSet::new();
+        let mut exited = Vec::new();
+        for (id, processes) in done {
+            dying.processes.remove(&id);
+            ids.insert(id);
+            exited.extend(processes);
+        }
+        // Without a start time a later process could not be told from the one that exited.
+        let dated = exited.iter().all(|process| process.start_time.is_some());
+        exited.retain(|process| process.start_time.is_some());
+        self.recovery.exited.lock().extend(exited);
+        let evidence = dying.input.evidence;
+        let rest: HashSet<String> = dying.input.ids.difference(&ids).cloned().collect();
+        if !rest.is_empty() {
+            self.add_dying(evidence, rest, dying.processes, Some(until));
+        }
+        let mut judged = Arc::new(PlanInput { evidence, ids });
+        if dated {
+            judged = self.defer_dying_panes(judged, Some(until)).await;
+        }
+        (!judged.ids.is_empty()).then_some(judged)
     }
 
     /// Writes the records and then the layouts, and queues what they describe. An error means
@@ -1059,19 +1213,7 @@ impl DaemonSessionService {
         let evidence = input.evidence;
         let planned = ferryx_foundation::task::spawn_blocking(move || {
             let evidence = &input.evidence;
-            let mut held: HashSet<String> = terminals.list_sessions().into_iter().collect();
-            for peer in router.legacy_peers() {
-                held.extend(peer.session_ids());
-            }
-            held.extend(metadata.read().keys().cloned());
-            held.extend(
-                store
-                    .records()
-                    .records
-                    .keys()
-                    .filter(|id| terminals.keeper_holds(id))
-                    .cloned(),
-            );
+            let held = held_sessions(&store, &terminals, &router, &metadata);
             let workspace = |record: &PaneRecord| Self::pane_workspace(&workspaces, record);
             let Ok((restores, absent, waiting)) = store.update_records_blocking(|file| {
                 file.header.host_boot_time_ms =
@@ -1133,13 +1275,7 @@ impl DaemonSessionService {
         .await??;
         let (queue, pending, absent, orphans, layouts, waiting) = planned;
         if !waiting.is_empty() {
-            let mut dying = self.recovery.dying.lock();
-            let (mut ids, processes) = dying
-                .take()
-                .map(|(input, processes)| (input.ids.clone(), processes))
-                .unwrap_or_default();
-            ids.extend(waiting);
-            *dying = Some((Arc::new(PlanInput { evidence, ids }), processes));
+            self.add_dying(evidence, waiting, HashMap::new(), None);
         }
         match layouts {
             Ok(()) => self
@@ -1203,9 +1339,22 @@ impl DaemonSessionService {
             } else {
                 let dying = self.recovery.dying.lock().take();
                 let input = match dying {
-                    Some((input, processes)) if !processes.is_empty() => {
-                        wait_for_exits(processes).await;
-                        Some(input)
+                    Some(mut dying) if !dying.processes.is_empty() => {
+                        let bound = tokio::time::Instant::now() + DYING_PROCESS_BOUND;
+                        let until = *dying.until.get_or_insert(bound);
+                        let done = tokio::select! {
+                            done = panes_done_waiting(&dying.processes, until) => Some(done),
+                            // A pane whose directory was away does not wait for these.
+                            () = self.workspace_service.boot_scan_finished(),
+                                if self.recovery.awaits_directories() => None,
+                        };
+                        if let Some(done) = done {
+                            self.end_waiting(dying, until, done).await
+                        } else {
+                            *self.recovery.dying.lock() = Some(dying);
+                            self.judge_absent_panes().await;
+                            None
+                        }
                     }
                     // Only a listing is missing, if anything: the other panes do not wait for it.
                     dying => {
@@ -1217,7 +1366,7 @@ impl DaemonSessionService {
                         self.wait_for_listing().await;
                         let restores = std::mem::take(&mut *self.recovery.unlisted.lock());
                         self.recovery.enqueue(restores);
-                        dying.map(|(input, _)| input)
+                        dying.map(|dying| dying.input)
                     }
                 };
                 if input.is_some() {

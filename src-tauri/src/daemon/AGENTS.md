@@ -67,8 +67,11 @@ Standalone background daemon managing persistent terminal PTY processes, session
   `PANE_NOT_RESTORABLE`. Closing the pane ends its recorded processes after the close has
   passed its checks, and on Unix also an agent found in the pane's session; on Windows an agent
   found only by its command line is left running.
-- **Windows**: a pane whose processes are still ending is judged up to 5 s after readiness, and
-  agents are also found by their resume command line. A recorded agent that is gone with nothing
+- **Processes still ending** (any OS): a pane whose restore a recorded process or its agent blocks
+  shows as restoring and is judged once that ends, at the latest 5 s after readiness; one still
+  running then, or without a readable command, is a survivor. Each pane waits on its own, holding
+  no spawn guard or restore slot.
+- **Windows**: agents are also found by their resume command line. A recorded agent that is gone with nothing
   left under its shell counts as ended. A child is never older than its parent (pids are reused),
   and only an orphan of the same logon session, born after the pane's shell, may count for the pane.
 - **Process listing failed** (any OS): "could not look" is never "gone". An agent pane waits, holding

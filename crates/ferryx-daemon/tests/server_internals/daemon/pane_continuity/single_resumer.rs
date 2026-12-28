@@ -863,6 +863,37 @@ fn a_leftover_shell_does_not_block_a_resume() {
 }
 
 #[test]
+fn an_agent_that_ends_after_the_start_is_resumed_without_a_retry() {
+    isolated(
+        "single_resumer::an_agent_that_ends_after_the_start_is_resumed_without_a_retry",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let (mut lost, mut agent) = survivor(&daemon, &id, &["/bin/cat"]);
+            lost.state = PaneState::Running;
+            lost.continuity = Default::default();
+            daemon.seed(vec![lost]).await;
+            daemon.plan().await;
+            assert_eq!(daemon.current("survivor").session_id, "survivor");
+
+            // Reaped only after the restore, so it still looks alive to a mere lookup.
+            drop(agent.stdin.take());
+            tokio::time::timeout(BOUND, daemon.restore())
+                .await
+                .expect("restored in time");
+
+            let restored = daemon.current("survivor");
+            assert_ne!(restored.session_id, "survivor");
+            assert_eq!(restored.state, PaneState::Running);
+            daemon.ready(&restored.session_id).await;
+            assert_eq!(daemon.launches().len(), 1);
+            agent.wait().unwrap();
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
 fn closing_an_interrupted_pane_ends_its_survivor_and_lifts_the_refusal() {
     isolated(
         "single_resumer::closing_an_interrupted_pane_ends_its_survivor_and_lifts_the_refusal",
