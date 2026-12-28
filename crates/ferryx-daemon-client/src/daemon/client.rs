@@ -7688,12 +7688,14 @@ mod daemon_restart_tolerance_tests {
             session_id: "s1".into(),
             text: "hello".into(),
             request_id: Some("req-1".into()),
+            expected_conversation_id: None,
         })));
         assert!(!request_is_retry_safe(&wrap(AgentControlOp::Deliver {
             session_id: "s1".into(),
             text: "hello".into(),
             request_id: "req-2".into(),
             observe_ms: 0,
+            expected_conversation_id: None,
         })));
         assert!(!request_is_retry_safe(&wrap(AgentControlOp::Spawn {
             agent: "codex".into(),
@@ -7894,6 +7896,7 @@ mod daemon_restart_tolerance_tests {
                     session_id: "s1".into(),
                     text: "rm -rf /tmp/never-replay".into(),
                     request_id: Some("send-once-1".into()),
+                    expected_conversation_id: None,
                 },
                 host_id: None,
                 supervisor_fence: None,
