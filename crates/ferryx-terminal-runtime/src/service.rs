@@ -868,6 +868,10 @@ impl TerminalService {
     }
 
     /// Generation-aware admission. The returned future must be awaited for delivery status.
+    ///
+    /// Input to a local pane may start or end a program without printing, so this and the other
+    /// input methods touch the pane's activity for whoever follows it, whichever route the
+    /// input took.
     pub fn write_input_operation(
         &self,
         id: &str,
@@ -899,6 +903,7 @@ impl TerminalService {
         // still fails at call time with `SessionNotFound` exactly like the direct arm below.
         #[cfg(unix)]
         if let Some(keeper) = self.keeper_bridge().filter(|_| self.keeper_owns(id)) {
+            self.output_hub.touch_activity(id);
             let id = id.to_string();
             return Ok(Box::pin(async move {
                 ferryx_foundation::blocking::run_blocking(move || {
@@ -915,6 +920,7 @@ impl TerminalService {
             .pty_manager
             .get_session(id)
             .ok_or_else(|| PtyError::SessionNotFound(id.to_string()))?;
+        self.output_hub.touch_activity(id);
 
         // Perform the write asynchronously off the Tokio worker thread to avoid blocking
         // the reactor when the PTY input queue is full.
@@ -995,6 +1001,7 @@ impl TerminalService {
                         PasteChunkError::Failed(PtyError::SessionNotFound(id.to_string()))
                     }
                 })?;
+                self.output_hub.touch_activity(id);
                 return self
                     .write_local_paste_chunk(&session, id, paste_id, &data, final_chunk)
                     .await;
@@ -1584,6 +1591,7 @@ impl TerminalService {
                 "Remote input requires write_input_operation and a generation".into(),
             ));
         }
+        self.output_hub.touch_activity(session_id);
         #[cfg(unix)]
         if let Some(keeper) = self
             .keeper_bridge()
