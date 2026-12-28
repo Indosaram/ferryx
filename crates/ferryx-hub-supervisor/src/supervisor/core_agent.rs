@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -19,7 +20,8 @@ use tokio::sync::mpsc;
 
 use super::core_tools::{self, Grants, IssuedTools};
 use super::fap_host::{
-    load_bins, save_bins, CoreHost, FapHost, FapHostConfig, McpServer, BUNDLED_BIN, MCP_UNSUPPORTED,
+    load_bins, save_bins, CoreHost, FapHost, FapHostConfig, ListedModel, McpServer, BUNDLED_BIN,
+    MCP_UNSUPPORTED,
 };
 use super::orchestration::{AgentAccounts, AgentHost, RunEnd, RunEvent, RunRequest};
 use super::panel_contract::WorkSource;
@@ -41,6 +43,9 @@ const SCOPE_KEY_PREFIX: &str = "supervisor_core_scope:";
 const HISTORY_TURNS: usize = 6;
 const HISTORY_CHARS: usize = 4_000;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long a harness's model list is reused.
+const CATALOG_KEPT: Duration = Duration::from_secs(5 * 60);
+const CATALOGS_AT_ONCE: usize = 4;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub const CORE_STOPPED: &str = "CORE_STOPPED";
 /// What a harness says when it has no default model and none was named.
@@ -169,6 +174,8 @@ pub struct TurnRequest {
     pub request_id: Option<String>,
     pub message: String,
     pub image_paths: Vec<String>,
+    /// Runs this turn on another harness than the configured core, with the same tools and memory.
+    pub harness: Option<String>,
     /// Used instead of the configured core model.
     pub model: Option<String>,
     /// The work folder; the hub data folder when absent.
@@ -191,6 +198,7 @@ impl TurnRequest {
             request_id: None,
             message: message.into(),
             image_paths: Vec::new(),
+            harness: None,
             model: None,
             cwd: None,
             permission: None,
@@ -395,6 +403,8 @@ pub struct AgentCore {
     fleet: OnceLock<Arc<dyn FleetSource>>,
     /// Set once an owner turn has been handed the last restart's recovery summary.
     recovery_given: AtomicBool,
+    /// What each harness listed and when: a listing starts a process.
+    catalogs: tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, Vec<ListedModel>)>>,
 }
 
 impl AgentCore {
@@ -413,7 +423,38 @@ impl AgentCore {
             live: Mutex::default(),
             fleet: OnceLock::new(),
             recovery_given: AtomicBool::new(false),
+            catalogs: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// The models each of `harnesses` lists. A listing is kept for [`CATALOG_KEPT`]; an empty one
+    /// is asked for again, since a harness that could not answer looks the same.
+    pub async fn catalogs(&self, harnesses: &[String]) -> HashMap<String, Vec<ListedModel>> {
+        let mut kept = self.catalogs.lock().await;
+        kept.retain(|_, (read, _)| read.elapsed() < CATALOG_KEPT);
+        let missing: Vec<String> = harnesses
+            .iter()
+            .filter(|harness| !kept.contains_key(*harness))
+            .cloned()
+            .collect();
+        let read: Vec<(String, Vec<ListedModel>)> = futures_util::stream::iter(missing)
+            .map(|harness| async move {
+                let models = self.host.catalog(&harness).await;
+                (harness, models)
+            })
+            .buffer_unordered(CATALOGS_AT_ONCE)
+            .collect()
+            .await;
+        let now = tokio::time::Instant::now();
+        kept.extend(
+            read.into_iter()
+                .filter(|(_, models)| !models.is_empty())
+                .map(|(harness, models)| (harness, (now, models))),
+        );
+        harnesses
+            .iter()
+            .filter_map(|harness| Some((harness.clone(), kept.get(harness)?.1.clone())))
+            .collect()
     }
 
     /// Installs the fleet an owner message's Project picture reads its live sessions from.
@@ -1170,13 +1211,23 @@ impl AgentCore {
             context: &context,
         };
         // The named model, then the harness's default, then the owner's fallback core.
+        let harness = request
+            .harness
+            .clone()
+            .unwrap_or_else(|| settings.core.harness.clone());
+        // The configured model belongs to the configured harness only.
+        let configured = settings
+            .core
+            .model
+            .clone()
+            .filter(|_| harness == settings.core.harness);
         let mut choices = vec![CoreChoice {
-            harness: settings.core.harness.clone(),
-            model: request.model.clone().or(settings.core.model.clone()),
+            harness: harness.clone(),
+            model: request.model.clone().or(configured),
         }];
         if choices[0].model.is_some() {
             choices.push(CoreChoice {
-                harness: settings.core.harness.clone(),
+                harness,
                 model: None,
             });
         }
@@ -1797,6 +1848,49 @@ mod tests {
         assert_eq!(sent.model.as_deref(), Some("m"));
         assert_eq!(sent.cwd, "work");
         assert!(matches!(seen.try_recv(), Ok(RunEvent::Started { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_turn_on_a_picked_harness_keeps_the_tools_and_the_conversation() {
+        let settings = CoreSettings {
+            core: CoreChoice {
+                harness: "up".into(),
+                model: Some("up-model".into()),
+            },
+            fallback: None,
+        };
+        let (core, host, _data) = agent(settings).await;
+        let scope = scope();
+        core.turn(&scope, 1, TurnRequest::new("first"))
+            .await
+            .expect("turn");
+        let picked = || TurnRequest {
+            harness: Some("other".into()),
+            ..TurnRequest::new("second")
+        };
+        core.turn(&scope, 2, picked()).await.expect("turn");
+        core.turn(&scope, 3, picked()).await.expect("turn");
+        let sent = host.requests.lock().expect("lock").clone();
+        let ran: Vec<&str> = sent.iter().map(|run| run.harness_id.as_str()).collect();
+        assert_eq!(ran, ["up", "other", "other"]);
+        // The configured model is the configured harness's own.
+        assert_eq!(sent[0].model.as_deref(), Some("up-model"));
+        assert_eq!(sent[1].model, None);
+        // A new thread is handed the exchange so far; the next turn continues it.
+        assert!(sent[1].thread.is_none() && sent[1].prompt.contains("Owner: first"));
+        assert!(sent[2].thread.is_some());
+        assert_eq!(host.credentials.lock().expect("lock").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_picked_harness_that_cannot_run_says_why() {
+        let (core, _, _data) = agent(only("up")).await;
+        let request = TurnRequest {
+            harness: Some("down".into()),
+            ..TurnRequest::new("go")
+        };
+        let refused = core.turn(&scope(), 1, request).await.expect_err("down");
+        assert!(refused.to_string().contains("signed out"), "{refused}");
     }
 
     #[tokio::test]

@@ -84,10 +84,30 @@ pub struct HarnessView {
     pub permission_modes: Vec<PermissionMode>,
     /// The supervisor itself, on whatever harness its core runs: what an app chat talks to.
     pub core: bool,
+    /// The harnesses a chat can put the supervisor on, the configured one first and those that
+    /// cannot run last; empty for any other profile.
+    #[serde(default)]
+    pub core_harnesses: Vec<CoreHarness>,
     pub enabled: bool,
     pub available: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// One harness the supervisor can run on (`coreHarness` of a send), as the composer shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreHarness {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    /// The model a turn that names none runs on; `None` leaves it to the harness.
+    pub default_model: Option<String>,
+    pub models: Vec<HarnessModel>,
+    pub permission_modes: Vec<PermissionMode>,
+    /// Accepts image input.
+    pub images: bool,
 }
 
 /// One model a harness can run, as the composer's model picker shows it.
@@ -145,21 +165,8 @@ impl HarnessProfile {
             (_, Some(info)) => info.label.clone(),
             (kind, None) => kind.as_str().to_owned(),
         };
-        let permission_modes = info.map_or_else(Vec::new, |info| {
-            [
-                PermissionMode::Supervised,
-                PermissionMode::Auto,
-                PermissionMode::Plan,
-                PermissionMode::FullAccess,
-            ]
-            .into_iter()
-            .filter(|mode| {
-                self.kind
-                    .preset(*mode)
-                    .is_some_and(|preset| info.permissions.contains(&preset))
-            })
-            .collect()
-        });
+        let permission_modes =
+            info.map_or_else(Vec::new, |info| permission_modes(&self.kind, info));
         HarnessView {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -172,6 +179,7 @@ impl HarnessProfile {
             permission_mode: self.permission_mode,
             permission_modes,
             core: self.kind.is_core(),
+            core_harnesses: Vec::new(),
             label,
             enabled: self.enabled,
             available,
@@ -179,6 +187,67 @@ impl HarnessProfile {
             updated_at: self.updated_at.clone(),
         }
     }
+}
+
+/// The modes of `kind` that the harness offers for a new thread.
+fn permission_modes(kind: &HarnessKind, info: &HarnessInfo) -> Vec<PermissionMode> {
+    [
+        PermissionMode::Supervised,
+        PermissionMode::Auto,
+        PermissionMode::Plan,
+        PermissionMode::FullAccess,
+    ]
+    .into_iter()
+    .filter(|mode| {
+        kind.preset(*mode)
+            .is_some_and(|preset| info.permissions.contains(&preset))
+    })
+    .collect()
+}
+
+/// The harnesses the supervisor can be put on, each with its models.
+async fn core_harnesses(
+    core: &core_agent::AgentCore,
+    listed: &[HarnessInfo],
+) -> Result<Vec<CoreHarness>> {
+    let configured = core.settings().await?.core;
+    let ids: Vec<String> = listed
+        .iter()
+        .filter(|info| info.available)
+        .map(|info| info.id.clone())
+        .collect();
+    let mut catalogs = core.catalogs(&ids).await;
+    let host = core.host();
+    let mut offered = Vec::with_capacity(listed.len());
+    for info in listed {
+        let own = configured
+            .model
+            .clone()
+            .filter(|_| info.id == configured.harness);
+        let default_model = match own {
+            Some(model) => Some(model),
+            None => host.default_model(&info.id).await,
+        };
+        offered.push(CoreHarness {
+            id: info.id.clone(),
+            label: info.label.clone(),
+            available: info.available,
+            unavailable_reason: info.unavailable_reason.clone(),
+            default_model,
+            models: catalogs
+                .remove(&info.id)
+                .into_iter()
+                .flatten()
+                .map(|model| HarnessModel::listed(model, info.images))
+                .collect(),
+            permission_modes: HarnessKind::parse(&info.id)
+                .map(|kind| permission_modes(&kind, info))
+                .unwrap_or_default(),
+            images: info.images,
+        });
+    }
+    offered.sort_by_key(|harness| (!harness.available, harness.id != configured.harness));
+    Ok(offered)
 }
 
 /// The views of `profiles`, each with what its harness reports now.
@@ -221,7 +290,10 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
             }
             (_, None) | (HarnessKind::Custom, _) => (false, Vec::new()),
             (kind, Some(core)) if kind.is_core() => match &core_harness {
-                Some(status) => (status.available, core_models(core.as_ref()).await),
+                Some(status) => (
+                    status.available,
+                    core_models(core, status.harness.as_deref()).await,
+                ),
                 None => (false, Vec::new()),
             },
             (HarnessKind::Registered(id), Some(core)) => match info {
@@ -239,7 +311,14 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
                 _ => (false, Vec::new()),
             },
         };
-        views.push(profile.view(available, models, info));
+        let mut view = profile.view(available, models, info);
+        if let (true, Some(core)) = (view.core, &core) {
+            match core_harnesses(core, &listed).await {
+                Ok(harnesses) => view.core_harnesses = harnesses,
+                Err(error) => tracing::warn!(%error, "the core's harnesses were not listed"),
+            }
+        }
+        views.push(view);
     }
     Ok(views)
 }
@@ -252,27 +331,19 @@ pub async fn view(profile: HarnessProfile) -> Result<HarnessView> {
         .ok_or_else(|| HubError::message("the harness has no view"))
 }
 
-/// The models the core's harness lists, for the composer's picker; none when they cannot be read.
-async fn core_models(core: &core_agent::AgentCore) -> Vec<HarnessModel> {
-    match core.models().await {
-        Ok(ids) => ids
-            .into_iter()
-            .map(|id| {
-                let label = id.clone();
-                let model = ListedModel {
-                    id,
-                    label,
-                    efforts: Vec::new(),
-                };
-                // The core answers for what its harness takes, so images are not ruled out here.
-                HarnessModel::listed(model, true)
-            })
-            .collect(),
-        Err(error) => {
-            tracing::warn!(%error, "the core's models were not listed");
-            Vec::new()
-        }
-    }
+/// The models the core's harness lists, for an app that does not know `coreHarnesses`.
+async fn core_models(core: &core_agent::AgentCore, harness: Option<&str>) -> Vec<HarnessModel> {
+    let Some(harness) = harness else {
+        return Vec::new();
+    };
+    let mut catalogs = core.catalogs(&[harness.to_owned()]).await;
+    catalogs
+        .remove(harness)
+        .into_iter()
+        .flatten()
+        // The core answers for what its harness takes, so images are not ruled out here.
+        .map(|model| HarnessModel::listed(model, true))
+        .collect()
 }
 
 /// The harnesses the host runs on this machine, to register as profiles.
@@ -387,6 +458,8 @@ pub struct HarnessTurnRequest {
     pub request_id: Option<String>,
     pub prompt: String,
     pub system_context: Option<String>,
+    /// The harness the supervisor core runs this turn on; its configured one when absent.
+    pub core_harness: Option<String>,
     pub model_override: Option<String>,
     /// Reasoning effort for this turn, as the model's catalog entry spells it.
     pub effort_override: Option<String>,
@@ -1043,7 +1116,11 @@ pub async fn execute_turn(
 }
 
 /// Whether a turn from an untrusted trigger is certain to be held to read-only access.
-async fn untrusted_turn_held(profile: &HarnessProfile, permission: PermissionMode) -> Result<bool> {
+async fn untrusted_turn_held(
+    profile: &HarnessProfile,
+    permission: PermissionMode,
+    core_harness: Option<&str>,
+) -> Result<bool> {
     let held = |harness: &str| unattended_preset(harness, Unattendee::Guest).is_ok();
     if permission != PermissionMode::Supervised || profile.kind.one_shot().is_some() {
         return Ok(false);
@@ -1053,9 +1130,9 @@ async fn untrusted_turn_held(profile: &HarnessProfile, permission: PermissionMod
     }
     let core = core_agent::installed().ok_or_else(core_stopped)?;
     let settings = core.settings().await?;
-    Ok(std::iter::once(&settings.core)
-        .chain(settings.fallback.as_ref())
-        .all(|choice| held(&choice.harness)))
+    let harness = core_harness.unwrap_or(&settings.core.harness);
+    let fallback = settings.fallback.as_ref();
+    Ok(held(harness) && fallback.is_none_or(|choice| held(&choice.harness)))
 }
 
 /// What goes between `text` and a new block of it, so the two read as paragraphs.
@@ -1113,7 +1190,9 @@ pub async fn execute_turn_with_control(
         let host = core_agent::installed().map(|core| core.host());
         host_turn::check_images(host, &profile.kind).await?;
     }
-    if req.tainted && !untrusted_turn_held(&profile, effective_permission).await? {
+    if req.tainted
+        && !untrusted_turn_held(&profile, effective_permission, req.core_harness.as_deref()).await?
+    {
         return Err(HubError::PermissionUnenforced(profile.id));
     }
     let byok = profile.byok();
@@ -1502,7 +1581,9 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                untrusted_turn_held(&profile, permission).await.unwrap(),
+                untrusted_turn_held(&profile, permission, None)
+                    .await
+                    .unwrap(),
                 held,
                 "{kind} {permission:?}"
             );
@@ -1614,6 +1695,7 @@ mod tests {
                 request_id: None,
                 prompt: "hello supervisor".into(),
                 system_context: Some("ctx".into()),
+                core_harness: None,
                 model_override: None,
                 effort_override: None,
                 permission_override: Some(PermissionMode::Auto),
@@ -1690,6 +1772,7 @@ mod tests {
             request_id: None,
             prompt: "hello".into(),
             system_context: None,
+            core_harness: None,
             model_override: None,
             effort_override: None,
             permission_override: None,
@@ -1740,6 +1823,7 @@ mod tests {
             // Larger than a pipe buffer: written outside the timeout, it would block forever.
             prompt: "x".repeat(1024 * 1024),
             system_context: None,
+            core_harness: None,
             model_override: None,
             effort_override: None,
             permission_override: None,
@@ -1887,6 +1971,7 @@ mod tests {
                         request_id: Some("req-del".into()),
                         prompt: "hi".into(),
                         system_context: None,
+                        core_harness: None,
                         model_override: None,
                         effort_override: None,
                         permission_override: None,

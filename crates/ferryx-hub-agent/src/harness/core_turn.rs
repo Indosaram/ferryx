@@ -127,10 +127,14 @@ pub(super) async fn execute(
     let (events, mut received) = mpsc::channel(EVENT_BUFFER);
     let mut request = TurnRequest::new(message);
     request.request_id = req.request_id.clone();
+    request.harness = req.core_harness.clone();
     request.model = model;
     request.vault_access = !req.tainted;
+    let harness = match &req.core_harness {
+        Some(harness) => harness.clone(),
+        None => core.settings().await?.core.harness,
+    };
     if req.tainted {
-        let harness = core.settings().await?.core.harness;
         let preset = unattended_preset(&harness, Unattendee::Guest).map_err(HubError::message)?;
         request.permission = Some(preset.to_owned());
     } else if let Some(mode) = req
@@ -138,7 +142,7 @@ pub(super) async fn execute(
         .filter(|mode| *mode != PermissionMode::Supervised)
     {
         // The core's own limits are the supervised mode; the owner chose another for this chat.
-        let harness = HarnessKind::parse(&core.settings().await?.core.harness)?;
+        let harness = HarnessKind::parse(&harness)?;
         request.permission = harness.preset(mode);
     }
     request.cwd = req.workspace_path.clone();

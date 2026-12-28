@@ -209,6 +209,8 @@ export function adoptDraft(storage: Storage, target: SupervisorDraftTarget): Sto
 export type UnconfirmedSend = {
   readonly requestId: string;
   readonly prompt: string;
+  /** Absent from a send an earlier version kept. */
+  readonly coreHarness?: string | null;
   readonly modelOverride: string | null;
   readonly effortOverride: string | null;
   readonly permissionOverride: PermissionMode | null;

@@ -105,6 +105,9 @@ export type SupervisorThread = {
   readonly hostId: string;
   readonly harnessId: string;
   readonly modelOverride: string | null;
+  /** The harness the owner put the supervisor on for this chat, and the effort; absent when none was picked. */
+  readonly coreHarness?: string | null;
+  readonly effortOverride?: string | null;
   readonly permissionMode: PermissionMode;
   readonly status: string;
   readonly childCount: number;
@@ -183,6 +186,19 @@ export type HarnessModelView = {
   readonly defaultEffort?: string | null;
 };
 
+/** One harness the supervisor can run on (hub `CoreHarness`), sent as `coreHarness`. */
+export type CoreHarnessView = {
+  readonly id: string;
+  readonly label: string;
+  readonly available: boolean;
+  readonly unavailableReason: string | null;
+  readonly defaultModel: string | null;
+  /** Empty when the harness lists none: it then runs its own default. */
+  readonly models: readonly HarnessModelView[];
+  readonly permissionModes: readonly PermissionMode[];
+  readonly images: boolean;
+};
+
 export type HarnessView = {
   readonly id: string;
   readonly name: string;
@@ -192,6 +208,8 @@ export type HarnessView = {
   readonly permissionModes?: readonly PermissionMode[];
   /** The supervisor itself, which the app's chats run on; absent from an older hub. */
   readonly core?: boolean;
+  /** The harnesses a chat can put the supervisor on, best first; absent from an older hub. */
+  readonly coreHarnesses?: readonly CoreHarnessView[];
   readonly kind: HarnessKind;
   readonly command: string;
   readonly args: readonly string[];
@@ -265,6 +283,8 @@ export type SendTurnInput = {
   /** Idempotency key: the holder runs one requestId at most once; a retry must reuse it. */
   readonly requestId?: string;
   readonly harnessId?: string;
+  /** Keeps this harness, `modelOverride` and `effortOverride` as the chat's choice. */
+  readonly coreHarness?: string;
   readonly modelOverride?: string;
   /** One of the model's `efforts`. */
   readonly effortOverride?: string;

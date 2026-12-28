@@ -2,11 +2,11 @@
 // (questions, live handling, automatic actions) by time, runtime stamp pills, folded children, the
 // synced memory drawer, and the shared chat workspace/composer (`MobileChatWorkspace` +
 // `ChatDensityProvider`) with requestId-idempotent sends. New threads run on the harness chosen in
-// Settings > Agents > Supervisor; the composer picks the access mode, the next reply's model and
+// Settings > Agents > Supervisor; the composer picks the access mode, the chat's harness, model and
 // effort, and images for models that read them.
 // Desktop draws the threads as a fixed left column beside the chat; the phone shows the list, then
 // one thread. The desktop workspace and the phone panel both render it.
-import { Brain, ChevronDown, CornerLeftUp, Gauge, Infinity as InfinityIcon, Plus, Shield, ShieldAlert, X } from "lucide-react";
+import { Brain, ChevronDown, CornerLeftUp, Gauge, Plus, Shield, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
@@ -85,7 +85,16 @@ import {
 } from "./composerKeep";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
 import { RuntimeStampPill } from "./RuntimeStampPill";
-import { effortLabel, harnessModels, resolveEffort, SupervisorModelPicker, type StagedImage } from "./SupervisorModelPicker";
+import {
+  effortLabel,
+  HarnessLogo,
+  modelLabel,
+  pickerHarnesses,
+  resolveEffort,
+  SupervisorEffortPicker,
+  SupervisorModelPicker,
+  type StagedImage,
+} from "./SupervisorModelPicker";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
 
 export type SupervisorChatSurfaceProps = {
@@ -157,10 +166,15 @@ export type ChatFeedEntry = {
   readonly open?: boolean;
 };
 
+/** A harness of the composer's selector and one of its models; null is the harness's own default. */
+type ModelPick = { readonly harnessId: string; readonly modelId: string | null };
+
 type PendingSend = {
   readonly requestId: string;
   readonly prompt: string;
   readonly threadId: string;
+  /** Set with `modelOverride`: the pair becomes the thread's choice. */
+  readonly coreHarness: string | null;
   readonly modelOverride: string | null;
   readonly effortOverride: string | null;
   readonly permissionOverride: PermissionMode | null;
@@ -178,9 +192,10 @@ type SendError = {
 
 /** Where a desktop composer menu is drawn inside the chat panel, in px. */
 type PopoverPosition = { readonly bottom: number; readonly width: number; readonly left?: number; readonly right?: number };
-const POPOVER_FALLBACK: Record<"access" | "model", PopoverPosition> = {
+const POPOVER_FALLBACK: Record<"access" | "model" | "effort", PopoverPosition> = {
   access: { bottom: 64, left: 16, width: 256 },
-  model: { bottom: 64, right: 16, width: 360 },
+  model: { bottom: 64, right: 16, width: 406 },
+  effort: { bottom: 64, right: 16, width: 256 },
 };
 const POPOVER_MARGIN = 8;
 
@@ -374,7 +389,7 @@ export function SupervisorChatSurface({
   const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
   const [harnessError, setHarnessError] = useState<string | null>(null);
   const [accessByThread, setAccessByThread] = useState<Readonly<Record<string, PermissionMode>>>({});
-  const [modelByThread, setModelByThread] = useState<Readonly<Record<string, string>>>({});
+  const [pickByThread, setPickByThread] = useState<Readonly<Record<string, ModelPick>>>({});
   const [effortByThread, setEffortByThread] = useState<Readonly<Record<string, string>>>({});
   const [outbox, setOutbox] = useState<OutboxList | null>(null);
   const [outboxError, setOutboxError] = useState<string | null>(null);
@@ -396,7 +411,7 @@ export function SupervisorChatSurface({
   const [sendError, setSendError] = useState<SendError | null>(null);
   const [deferredQueued, setDeferredQueued] = useState<DeferredQueuedRow | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
-  const [composerMenu, setComposerMenu] = useState<"access" | "model" | null>(null);
+  const [composerMenu, setComposerMenu] = useState<"access" | "model" | "effort" | null>(null);
   const [sheetHost, setSheetHost] = useState<Element | null>(null);
   const [popoverStyle, setPopoverStyle] = useState<PopoverPosition | null>(null);
   const [threadPickerOpen, setThreadPickerOpen] = useState(false);
@@ -427,7 +442,7 @@ export function SupervisorChatSurface({
     }
     const updatePosition = () => {
       const container = mainPanelRef.current;
-      const trigger = composerMenu === "access" ? accessTriggerRef.current : modelTriggerRef.current;
+      const trigger = { access: accessTriggerRef, model: modelTriggerRef, effort: effortTriggerRef }[composerMenu].current;
       if (!container || !trigger) return;
       const containerRect = container.getBoundingClientRect();
       const triggerRect = trigger.getBoundingClientRect();
@@ -462,7 +477,11 @@ export function SupervisorChatSurface({
       setComposerMenu(null);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setComposerMenu(null);
+      if (event.key !== "Escape") return;
+      setComposerMenu(null);
+      if (popoverRef.current?.contains(document.activeElement)) {
+        (composerMenu === "effort" ? effortTriggerRef : composerMenu === "model" ? modelTriggerRef : accessTriggerRef).current?.focus();
+      }
     };
     document.addEventListener("pointerdown", onPointer);
     document.addEventListener("keydown", onKey);
@@ -871,21 +890,38 @@ export function SupervisorChatSurface({
     selectedId === null ? defaultHarness : detail ? (harnesses.find((harness) => harness.id === detail.thread.harnessId) ?? null) : null;
   const threadAccess = selectedId === null ? defaultHarness?.permissionMode : detail?.thread.permissionMode;
   const accessMode: PermissionMode = accessByThread[threadKey] ?? threadAccess ?? "supervised";
-  // Only the choices the thread's harness takes, when the hub says which.
-  const takenModes = threadHarness?.permissionModes ?? [];
+  const offered = useMemo(() => pickerHarnesses(threadHarness), [threadHarness]);
+  const picksCore = Boolean(threadHarness?.core && threadHarness.coreHarnesses?.length);
+  const pick = pickByThread[threadKey];
+  const storedHarnessId = selectedId === null ? null : (detail?.thread.coreHarness ?? null);
+  const composerHarness = offered.find((item) => item.id === (pick?.harnessId ?? storedHarnessId)) ?? offered[0] ?? null;
+  // Only the choices the harness takes, when the hub says which.
+  const takenModes = composerHarness?.permissionModes ?? [];
   const accessModes = takenModes.length > 0 ? OFFERED_ACCESS_MODES.filter((mode) => takenModes.includes(mode)) : OFFERED_ACCESS_MODES;
   // The thread keeps its stored mode (no op changes it); a different choice rides on every send.
   const accessKnown = threadAccess !== undefined || accessByThread[threadKey] !== undefined;
   const permissionOverride = selectedId !== null && accessKnown && accessMode !== threadAccess ? accessMode : null;
   // The model the hub runs a reply on when the send names none; without one the composer shows the
   // harness's first listed model, and sends it so the reply runs on what is shown.
-  const hubModel = (selectedId === null ? null : detail?.thread.modelOverride) ?? threadHarness?.defaultModel ?? null;
-  const threadModel = hubModel ?? harnessModels(threadHarness)[0]?.id ?? null;
-  const modelId = modelByThread[threadKey] ?? threadModel;
-  const composerModel = harnessModels(threadHarness).find((model) => model.id === modelId) ?? null;
-  // The supervisor answers for its own model when the hub has not listed it yet.
-  const imagesAccepted = composerModel?.images ?? threadHarness?.kind === "mhc";
-  const nextModelOverride = (key: string) => modelByThread[key] ?? (hubModel === null ? modelId : null);
+  const storedModel = selectedId === null ? null : (detail?.thread.modelOverride ?? null);
+  // A thread's model belongs to the harness it was picked on.
+  const hubModel =
+    (storedHarnessId === null || storedHarnessId === composerHarness?.id ? storedModel : null) ?? composerHarness?.defaultModel ?? null;
+  const modelId = (pick ? pick.modelId : hubModel) ?? composerHarness?.defaultModel ?? composerHarness?.models[0]?.id ?? null;
+  const composerModel = composerHarness?.models.find((model) => model.id === modelId) ?? null;
+  const imagesAccepted = composerModel?.images ?? composerHarness?.images ?? false;
+  const pickedEffort = effortByThread[threadKey] ?? null;
+  const composerEffort = resolveEffort(composerModel, pickedEffort ?? (selectedId === null ? null : (detail?.thread.effortOverride ?? null)));
+  // A choice the hub does not hold yet goes whole: harness, model and effort replace the thread's.
+  const chosen =
+    pick !== undefined ||
+    hubModel === null ||
+    (picksCore && (pickedEffort !== null || (storedHarnessId !== null && storedHarnessId !== composerHarness?.id)));
+  const nextRun = {
+    coreHarness: chosen && picksCore ? (composerHarness?.id ?? null) : null,
+    modelOverride: chosen ? modelId : null,
+    effortOverride: composerEffort,
+  };
 
   // Sent-turn preview URLs live while viewing the thread they were sent in, and are revoked on thread switch or unmount.
   useEffect(() => {
@@ -981,6 +1017,7 @@ export function SupervisorChatSurface({
       const kept: UnconfirmedSend = {
         requestId: send.requestId,
         prompt: send.prompt,
+        coreHarness: send.coreHarness,
         modelOverride: send.modelOverride,
         effortOverride: send.effortOverride,
         permissionOverride: send.permissionOverride,
@@ -1001,6 +1038,7 @@ export function SupervisorChatSurface({
     const result = await client.sendTurn(send.threadId, {
       prompt: send.prompt,
       requestId: send.requestId,
+      ...(send.coreHarness ? { coreHarness: send.coreHarness } : {}),
       ...(send.modelOverride ? { modelOverride: send.modelOverride } : {}),
       ...(send.effortOverride ? { effortOverride: send.effortOverride } : {}),
       ...(send.permissionOverride ? { permissionOverride: send.permissionOverride } : {}),
@@ -1057,8 +1095,6 @@ export function SupervisorChatSurface({
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
     releaseComposer();
-    // The model choice was for this reply only: the next one runs on the thread's model again.
-    if (send.modelOverride) setModelByThread(({ [send.threadId]: _spent, ...rest }) => rest);
     if (!settled && answer.status === "queued") {
       setDeferredQueued({
         requestId: answer.requestId,
@@ -1100,7 +1136,6 @@ export function SupervisorChatSurface({
     }
     if (staged.length > 0 && !imagesAccepted) return;
     const imageIds = staged.map((image) => image.id);
-    const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
     const sentFrom = threadKey;
     remember(sentFrom);
     clearStoredDraft(sentFrom);
@@ -1116,17 +1151,16 @@ export function SupervisorChatSurface({
     const requestId = newRequestId();
     if (!selectedId) {
       // Sending with no thread open starts one named after the message.
-      const modelOverride = nextModelOverride(NEW_THREAD_KEY);
       const created = await createThread(threadTitleFrom(prompt));
       if (!created) {
         restoreDraft(sentFrom, prompt);
         return;
       }
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
-      setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
+      setPickByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       recordSentImages(created, requestId, prompt, staged);
-      void runSend({ requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments, imageIds });
+      void runSend({ requestId, prompt, threadId: created, ...nextRun, permissionOverride: null, attachments, imageIds });
       return;
     }
     recordSentImages(selectedId, requestId, prompt, staged);
@@ -1134,8 +1168,7 @@ export function SupervisorChatSurface({
       requestId,
       prompt,
       threadId: selectedId,
-      modelOverride: nextModelOverride(selectedId),
-      effortOverride,
+      ...nextRun,
       permissionOverride,
       attachments,
       imageIds,
@@ -1152,26 +1185,23 @@ export function SupervisorChatSurface({
       return "";
     }
     remember(currentThreadId ?? NEW_THREAD_KEY);
-    const effortOverride = resolveEffort(composerModel, effortByThread[currentThreadId ?? NEW_THREAD_KEY] ?? null);
     const requestId = newRequestId();
     if (!currentThreadId) {
-      const modelOverride = nextModelOverride(NEW_THREAD_KEY);
       const created = await createThread(threadTitleFrom(prompt));
       if (!created) {
         restoreDraft(NEW_THREAD_KEY, prompt);
         return "";
       }
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
-      setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
+      setPickByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
-      return runSend({ requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments: [], imageIds: [] });
+      return runSend({ requestId, prompt, threadId: created, ...nextRun, permissionOverride: null, attachments: [], imageIds: [] });
     }
     return runSend({
       requestId,
       prompt,
       threadId: currentThreadId,
-      modelOverride: nextModelOverride(currentThreadId),
-      effortOverride,
+      ...nextRun,
       permissionOverride,
       attachments: [],
       imageIds: [],
@@ -1307,7 +1337,7 @@ export function SupervisorChatSurface({
   const retry = (send: UnconfirmedSend, threadId: string) => {
     const images = ownSends.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
     remember(threadId);
-    void runSend({ ...send, ...images, threadId }, { retry: true });
+    void runSend({ ...send, ...images, coreHarness: send.coreHarness ?? null, threadId }, { retry: true });
   };
 
   const localQueued =
@@ -1498,11 +1528,10 @@ export function SupervisorChatSurface({
     />
   );
 
-  const models = useMemo(() => harnessModels(threadHarness), [threadHarness]);
   const efforts = composerModel?.efforts ?? [];
-  const shownEffort = efforts.length > 1 ? resolveEffort(composerModel, effortByThread[threadKey] ?? null) : null;
   const hasImages = images.length > 0;
-  const modelName = composerModel?.name ?? modelId ?? "This model";
+  const modelText = composerModel ? modelLabel(composerModel) : modelId;
+  const modelName = modelText ?? "This model";
   const access = ACCESS_MODES[accessMode];
   const AccessIcon = accessMode === "full_access" ? ShieldAlert : Shield;
   const controlClass = mobile ? "h-11 min-w-11" : "h-7 min-w-7";
@@ -1984,14 +2013,14 @@ export function SupervisorChatSurface({
   );
 
   const composerModelTrigger =
-    threadHarness && models.length > 0 ? (
+    composerHarness && (picksCore || composerHarness.models.length > 0) ? (
       <div className="flex min-w-0 shrink items-center">
         <button
           ref={modelTriggerRef}
           type="button"
           data-testid="chat-model-chip"
-          aria-label={`Model for the next reply: ${composerModel?.name ?? modelId ?? "default"}`}
-          title={composerModel?.name ?? modelId ?? undefined}
+          aria-label={`${composerHarness.label}: ${modelText ?? "Default model"}`}
+          title={`${composerHarness.label} · ${modelText ?? "Default model"}`}
           aria-haspopup="dialog"
           aria-expanded={composerMenu === "model"}
           disabled={readOnly}
@@ -2004,27 +2033,29 @@ export function SupervisorChatSurface({
             controlClass,
             mobile ? "justify-center px-0" : "px-2",
             composerMenu === "model" && "bg-chat-surface-hover",
+            !composerHarness.available && "text-chat-foreground-tertiary",
           )}
         >
-          <InfinityIcon aria-hidden className="size-4 shrink-0" />
+          <HarnessLogo logo={composerHarness.logo} className="size-4 shrink-0" />
           {mobile ? null : (
             <span data-testid="chat-model-label" className="min-w-0 truncate text-xs font-medium">
-              {composerModel?.name ?? modelId}
+              {modelText ?? composerHarness.label}
             </span>
           )}
         </button>
-        {shownEffort ? (
+        {efforts.length > 1 ? (
           <button
             ref={effortTriggerRef}
             type="button"
             data-testid="chat-effort"
-            aria-label={`Effort: ${effortLabel(shownEffort)}`}
-            title={`Effort: ${effortLabel(shownEffort)}`}
+            aria-label={`Effort: ${effortLabel(composerEffort)}`}
+            title={`Effort: ${effortLabel(composerEffort)}`}
             aria-haspopup="dialog"
+            aria-expanded={composerMenu === "effort"}
             disabled={readOnly}
             onClick={(event) => {
               if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
-              setComposerMenu((open) => (open === "model" ? null : "model"));
+              setComposerMenu((open) => (open === "effort" ? null : "effort"));
             }}
             className={cn(
               "flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
@@ -2032,7 +2063,7 @@ export function SupervisorChatSurface({
               mobile ? "px-0" : "px-1.5",
             )}
           >
-            {mobile ? <Gauge aria-hidden className="size-4" /> : effortLabel(shownEffort)}
+            {mobile ? <Gauge aria-hidden className="size-4" /> : composerEffort === null ? "Effort" : effortLabel(composerEffort)}
           </button>
         ) : null}
       </div>
@@ -2083,22 +2114,28 @@ export function SupervisorChatSurface({
     </div>
   );
 
-  const modelPickerElement = threadHarness ? (
+  const changeEffort = (effort: string) => setEffortByThread((current) => ({ ...current, [threadKey]: effort }));
+  const ranOn = storedHarnessId ?? offered[0]?.id;
+  const modelPickerElement = composerHarness ? (
     <SupervisorModelPicker
-      harness={threadHarness}
-      models={models}
+      harnesses={offered}
+      selectedHarnessId={composerHarness.id}
       selectedModelId={modelId}
-      onSelectModel={(id) => {
-        setModelByThread(({ [threadKey]: _previous, ...rest }) => (id === threadModel ? rest : { ...rest, [threadKey]: id }));
-        if (!(models.find((candidate) => candidate.id === id)?.efforts?.length)) setComposerMenu(null);
-      }}
-      effort={shownEffort}
-      onEffortChange={(effort) => setEffortByThread((current) => ({ ...current, [threadKey]: effort }))}
+      onSelect={(harnessId, id) => setPickByThread((current) => ({ ...current, [threadKey]: { harnessId, modelId: id } }))}
+      effort={composerEffort}
+      onEffortChange={changeEffort}
+      notice={
+        turns.length > 0 && composerHarness.id !== ranOn
+          ? `Next message starts a new ${composerHarness.label} session with the recent messages.`
+          : null
+      }
       favorites={favorites}
       onToggleFavorite={toggleFavorite}
       mobile={mobile}
     />
   ) : null;
+
+  const effortPickerElement = <SupervisorEffortPicker efforts={efforts} effort={composerEffort} onEffortChange={changeEffort} mobile={mobile} />;
 
   const mobileComposerSheets = mobile ? (
     <>
@@ -2114,16 +2151,28 @@ export function SupervisorChatSurface({
         {composerMenu === "access" ? accessMenuOptions : null}
       </MobileSheet>
       <MobileSheet
-        open={composerMenu === "model" && Boolean(threadHarness)}
+        open={composerMenu === "model" && composerHarness !== null}
         onOpenChange={(open) => {
           if (!open) setComposerMenu(null);
         }}
-        title="Model"
-        ariaLabel="Choose a model for the next reply"
+        title="Harness and model"
+        ariaLabel="Choose a harness and model"
         testId="chat-model-sheet"
         bodyPadding={false}
       >
         {composerMenu === "model" ? modelPickerElement : null}
+      </MobileSheet>
+      <MobileSheet
+        open={composerMenu === "effort" && efforts.length > 1}
+        onOpenChange={(open) => {
+          if (!open) setComposerMenu(null);
+        }}
+        title="Effort"
+        ariaLabel="Choose the effort"
+        testId="chat-effort-sheet"
+        bodyPadding={false}
+      >
+        {composerMenu === "effort" ? effortPickerElement : null}
       </MobileSheet>
     </>
   ) : null;
@@ -2316,6 +2365,17 @@ export function SupervisorChatSurface({
           {modelPickerElement}
         </div>
       ) : null}
+      {!mobile && composerMenu === "effort" && efforts.length > 1 ? (
+        <div
+          ref={popoverRef}
+          data-slot="popover-popup"
+          data-native-terminal-yield="off"
+          style={popoverStyle ?? POPOVER_FALLBACK.effort}
+          className="absolute z-40"
+        >
+          {effortPickerElement}
+        </div>
+      ) : null}
     </div>
   );
 
@@ -2357,7 +2417,7 @@ export function SupervisorChatSurface({
         data-testid="supervisor-chat-surface"
         data-variant={variant}
         aria-label="Supervisor chat"
-        className={cn("flex h-full min-h-0 flex-col text-phone-body text-chat-foreground", className)}
+        className={cn("flex h-full min-h-0 min-w-0 flex-col text-phone-body text-chat-foreground", className)}
       >
         {showList ? (
           <div data-testid="chat-thread-list-panel" className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pb-4 pt-2">

@@ -2,7 +2,7 @@
 // around the panel fixture so turns and supervisor events interleave in the feed.
 import { createSupervisorChatClient, type SupervisorChatClient } from "../lib/supervisorChat";
 import { createFakeChatTransport } from "../lib/supervisorChatFake";
-import type { HarnessModelView, HarnessView, RuntimeStamp, SupervisorThread, SupervisorTurn } from "../lib/supervisorChatTypes";
+import type { CoreHarnessView, HarnessModelView, HarnessView, RuntimeStamp, SupervisorThread, SupervisorTurn } from "../lib/supervisorChatTypes";
 
 const MIN = 60_000;
 
@@ -36,25 +36,46 @@ export function seededSupervisorChat(nowMs: number, options: { readonly empty?: 
   });
   const claudeEfforts = ["low", "medium", "high", "xhigh", "max"];
   const codexEfforts = ["low", "medium", "high", "xhigh", "max"];
+  const claudeModels = [
+    { id: "claude-opus-5-5", name: "Opus 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "medium" },
+    { id: "claude-fable-5-2", name: "Fable 5.2", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "high" },
+    { id: "claude-sonnet-5-5", name: "Sonnet 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "high" },
+    { id: "claude-haiku-5-5", name: "Haiku 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "medium" },
+  ];
+  const codexModels = [
+    { id: "gpt-6-luna", name: "GPT-6-Luna", contextTokens: 272_000, images: true, efforts: codexEfforts, defaultEffort: "medium" },
+    { id: "gpt-5.6-terra", name: "GPT-5.6-Terra", contextTokens: 272_000, images: true, efforts: [...codexEfforts, "ultra"], defaultEffort: "medium" },
+    { id: "gpt-5.6-luna", name: "GPT-5.6-Luna", contextTokens: 272_000, images: true, efforts: codexEfforts, defaultEffort: "medium" },
+  ];
+  // As the harness host lists a harness that serves several providers: no context size, no default effort.
+  const routed = ["anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-6-luna", "openai/gpt-5.6-terra", "google/gemini-4-pro", "google/gemini-4-flash"].map(
+    (id) => ({ id, name: id, images: true, efforts: ["low", "medium", "high"] }),
+  );
+  const core = (id: string, label: string, models: readonly HarnessModelView[], unavailableReason: string | null = null): CoreHarnessView => ({
+    id,
+    label,
+    available: unavailableReason === null,
+    unavailableReason,
+    defaultModel: models[0]?.id ?? null,
+    models,
+    permissionModes: ["supervised", "full_access"],
+    images: true,
+  });
   fake.state.harnesses = [
-    harness("claude", "Claude Code", "claude_code", "claude-opus-5-5", [
-      { id: "claude-opus-5-5", name: "Opus 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "medium" },
-      { id: "claude-fable-5-2", name: "Fable 5.2", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "high" },
-      { id: "claude-sonnet-5-5", name: "Sonnet 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "high" },
-      { id: "claude-haiku-5-5", name: "Haiku 5.5", contextTokens: 1_000_000, images: true, efforts: claudeEfforts, defaultEffort: "medium" },
-    ]),
-    harness("codex", "Codex", "codex", "gpt-6-luna", [
-      { id: "gpt-6-luna", name: "GPT-6-Luna", contextTokens: 272_000, images: true, efforts: codexEfforts, defaultEffort: "medium" },
-      {
-        id: "gpt-5.6-terra",
-        name: "GPT-5.6-Terra",
-        contextTokens: 272_000,
-        images: true,
-        efforts: [...codexEfforts, "ultra"],
-        defaultEffort: "medium",
-      },
-      { id: "gpt-5.6-luna", name: "GPT-5.6-Luna", contextTokens: 272_000, images: true, efforts: codexEfforts, defaultEffort: "medium" },
-    ]),
+    {
+      ...harness("mhc", "Supervisor core", "mhc", null),
+      core: true,
+      coreHarnesses: [
+        core("claude", "Claude Code", claudeModels),
+        core("codex", "Codex", codexModels),
+        core("opencode", "OpenCode", routed),
+        core("mhc", "maho code", routed.slice(0, 3)),
+        core("grok", "Grok", []),
+        core("cursor", "Cursor", [], "Not signed in: run cursor-agent login."),
+      ],
+    },
+    harness("claude", "Claude Code", "claude_code", "claude-opus-5-5", claudeModels),
+    harness("codex", "Codex", "codex", "gpt-6-luna", codexModels),
     harness("cursor", "Cursor", "cursor", null, [], false),
   ];
   if (options.empty) return createSupervisorChatClient(fake);
@@ -66,7 +87,7 @@ export function seededSupervisorChat(nowMs: number, options: { readonly empty?: 
     projectBinding: null,
     workspacePath: null,
     hostId: "mac-pro",
-    harnessId: "claude",
+    harnessId: "mhc",
     modelOverride: null,
     permissionMode: "supervised",
     status: "idle",
