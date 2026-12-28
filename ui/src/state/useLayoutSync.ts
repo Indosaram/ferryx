@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "r
 
 import {
   createPairedDaemonProjectAdapter,
-  PairedOperationError,
   type PairedDaemonProjectAdapter,
 } from "../lib/pairedDaemonProject";
 import { paneContinuitySupport } from "../lib/paneContinuity";
@@ -16,7 +15,6 @@ import {
   createLayoutSyncLoop,
   createLeafSessionResolver,
   leafAgentIdentity,
-  toRevision,
   toSharedLayout,
   wireWorktreeKey,
   worktreeLayoutKey,
@@ -99,24 +97,12 @@ function pairedTransport(
   remoteWorkspaceId: string,
   worktreeKey?: string,
 ): LayoutSyncTransport {
-  const withNumberRevision = (layout: SharedLayout): SharedLayout => {
-    const revision = toRevision(layout.revision);
-    if (revision === null) throw new PairedOperationError("INVALID_RESPONSE");
-    return { ...layout, revision };
-  };
   return {
     get: async (afterRevision) => {
-      const { layout } = await adapter.layoutGet(
-        remoteWorkspaceId,
-        afterRevision === null ? undefined : String(afterRevision),
-        worktreeKey,
-      );
-      return withNumberRevision(layout);
+      const { layout } = await adapter.layoutGet(remoteWorkspaceId, afterRevision ?? undefined, worktreeKey);
+      return layout;
     },
-    put: async (baseRevision, tabs) => {
-      const result = await adapter.layoutPut(remoteWorkspaceId, String(baseRevision), tabs, worktreeKey);
-      return { layout: withNumberRevision(result.layout), conflict: result.conflict };
-    },
+    put: (baseRevision, tabs) => adapter.layoutPut(remoteWorkspaceId, baseRevision, tabs, worktreeKey),
   };
 }
 

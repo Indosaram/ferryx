@@ -43,6 +43,8 @@ pub struct DaemonWorkspaceService {
     pub project_mutations: std::sync::Arc<tokio::sync::Semaphore>,
     /// Set by [`Self::load`] while catalog rows still carry their persisted availability.
     boot_scan_pending: std::sync::atomic::AtomicBool,
+    /// Becomes true once no row is waiting for the boot scan.
+    boot_scanned: tokio::sync::watch::Sender<bool>,
     #[cfg(any(test, feature = "test-support"))]
     pub transaction_probe: TransactionProbe,
 }
@@ -112,6 +114,7 @@ impl DaemonWorkspaceService {
         }
         Self {
             boot_scan_pending: std::sync::atomic::AtomicBool::new(boot_scan_pending),
+            boot_scanned: tokio::sync::watch::channel(!boot_scan_pending).0,
             machine_events: std::sync::Arc::new(Default::default()),
             journal,
             sidebar: super::sidebar_snapshot::SidebarSnapshotStore::load(
@@ -196,6 +199,12 @@ impl DaemonWorkspaceService {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Returns once the boot scan has resolved every row it was going to.
+    pub async fn boot_scan_finished(&self) {
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = self.boot_scanned.subscribe().wait_for(|done| *done).await;
+    }
+
     /// Probes every catalog row loaded by [`Self::load`] once and applies each result as it
     /// lands. Probes hold no lock; a result is applied under the mutation gate only while the
     /// row is still the one probed, so a registration or removal that raced the scan wins, and
@@ -209,6 +218,14 @@ impl DaemonWorkspaceService {
         {
             return;
         }
+        // Sent on every way out, so a waiter is not left behind by a scan that gave up.
+        struct Finished<'a>(&'a tokio::sync::watch::Sender<bool>);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                self.0.send_replace(true);
+            }
+        }
+        let _finished = Finished(&self.boot_scanned);
         let rows: Vec<(String, CatalogRow)> = match &*self.catalog_state() {
             Ok(catalog) => catalog
                 .workspaces

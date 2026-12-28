@@ -141,9 +141,13 @@ pub(super) fn unrecorded_pane(store: &PaneContinuityStore, session_id: &str) -> 
 }
 
 impl DaemonSessionService {
-    /// Restores the queued panes, a few at a time. Run it once clients are served.
+    /// Restores the queued panes, a few at a time, and then those the plan had to hold back.
+    /// Run it once clients are served.
     pub async fn run_pane_restores(self: Arc<Self>) {
         let mut running = FuturesUnordered::new();
+        let held_back = self.settle_pending_restores();
+        tokio::pin!(held_back);
+        let mut settled = false;
         loop {
             while running.len() < MAX_CONCURRENT_RESTORES {
                 let Some(queued) = self.recovery.take_next() else {
@@ -152,8 +156,12 @@ impl DaemonSessionService {
                 let service = Arc::clone(&self);
                 running.push(async move { service.restore_queued(queued).await }.boxed());
             }
-            if running.next().await.is_none() {
+            if settled && running.is_empty() {
                 return;
+            }
+            tokio::select! {
+                Some(()) = running.next() => {}
+                () = &mut held_back, if !settled => settled = true,
             }
         }
     }
@@ -254,6 +262,18 @@ impl DaemonSessionService {
             .map_err(|_| "OPERATION_OUTCOME_UNKNOWN".to_string())?
     }
 
+    async fn workspace_is_gone(&self, record: PaneRecord) -> Result<bool, String> {
+        let workspaces = Arc::clone(&self.workspace_service);
+        ferryx_foundation::task::spawn_blocking(move || {
+            matches!(
+                Self::pane_workspace(&workspaces, &record),
+                recovery::Workspace::Missing(_)
+            )
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_string())
+    }
+
     async fn retry_restore(&self, session_id: &str) -> Result<(), String> {
         let _one = self.recovery.retry.lock().await;
         let id = self.pane_records.current_id(session_id);
@@ -266,6 +286,10 @@ impl DaemonSessionService {
                         || (recovery::resumable(&record)
                             && !record.processes.iter().any(recovery::process_alive)) =>
                 {
+                    // Refused with the record unchanged, so a later start can still restore it.
+                    if self.workspace_is_gone(record).await? {
+                        return Err(PANE_NOT_RESTORABLE.into());
+                    }
                     None
                 }
                 _ => return Err(PANE_NOT_RESTORABLE.into()),

@@ -34,8 +34,8 @@ export type PairedHostOperation =
   | { kind: "createSession"; request: CreateSessionRequest }
   | { kind: "closeSession"; sessionId: string; request: CloseSessionRequest }
   | { kind: "operation"; requestId: string }
-  | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: string }
-  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: string; tabs: unknown }
+  | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: number }
+  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: number; tabs: unknown }
   | { kind: "viewGet"; workspaceId: string; afterRevision?: number }
   | { kind: "viewPut"; workspaceId: string; baseRevision: number; worktreeOrder?: string[]; read: { leafId: string; episodeId: string }[] }
   | { kind: "browserSessions" } | { kind: "browserOpen"; url: string } | { kind: "browserClose"; browserId: string };
@@ -166,8 +166,9 @@ export function createPairedDaemonProjectAdapter(
     if (operation.kind === "createSession" && operation.request.startup.kind === "agentContinue" && !(negotiated && negotiated.capabilities.includes("terminalContinueV1"))) return invalid("UNSUPPORTED_CAPABILITY");
     if (operation.kind === "operation") json("operation", { state: "pending", requestId: operation.requestId });
     if ("workspaceId" in operation && operation.workspaceId !== undefined) remoteId(operation.workspaceId);
-    if (operation.kind === "layoutGet" && operation.afterRevision !== undefined) decodeU64(operation.afterRevision);
-    if (operation.kind === "layoutPut") decodeU64(operation.baseRevision);
+    // The host reads revisions as JSON numbers; a decimal string is refused before it leaves the desktop.
+    const revision = "baseRevision" in operation ? operation.baseRevision : "afterRevision" in operation ? operation.afterRevision : undefined;
+    if (revision !== undefined && !(Number.isSafeInteger(revision) && revision >= 0)) return invalid("INVALID_REQUEST");
     // The host accepts `main`, `wt:<slug>` or `ext:<hex>`; a raw path must never be sent as a key.
     if ((operation.kind === "layoutGet" || operation.kind === "layoutPut") && operation.worktreeKey !== undefined
       && !isValidSharedWorktreeKey(operation.worktreeKey)) return invalid("INVALID_REQUEST");
@@ -238,11 +239,11 @@ export function createPairedDaemonProjectAdapter(
       return parsed;
     }),
     /** One workspace's shared layout document; `afterRevision` parks until it is newer. */
-    layoutGet: (workspaceId: string, afterRevision?: string, worktreeKey?: string) =>
+    layoutGet: (workspaceId: string, afterRevision?: number, worktreeKey?: string) =>
       execute({ kind: "layoutGet", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), ...(afterRevision === undefined ? {} : { afterRevision }) },
         (value, kind) => layoutDocument(value, kind)),
     /** Publishes against `baseRevision`; a stale base answers the current document as a conflict. */
-    layoutPut: (workspaceId: string, baseRevision: string, tabs: unknown, worktreeKey?: string) =>
+    layoutPut: (workspaceId: string, baseRevision: number, tabs: unknown, worktreeKey?: string) =>
       execute({ kind: "layoutPut", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), baseRevision, tabs },
         (value, kind) => layoutDocument(value, kind)),
     /** One workspace's worktree order and pane marks; `afterRevision` parks until it changes. */

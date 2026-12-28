@@ -7,6 +7,7 @@ use ferryx_daemon::daemon::pane_continuity::recovery::{
 };
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneContinuity, PaneKind, PaneProcess, PaneRecord, PaneRecordsHeader, PaneState,
+    PANE_LAYOUTS_FILE_NAME, PANE_RECORDS_FILE_NAME,
 };
 use ferryx_daemon::daemon::protocol::{
     AgentProviderSession, AgentProviderSessionKey, PaneContinuityState, TerminalStartup,
@@ -46,13 +47,17 @@ impl Host {
     }
 
     fn start(&self) -> Daemon {
+        let daemon = self.start_registered();
+        daemon.register(self);
+        daemon
+    }
+
+    /// A daemon that only knows the workspaces an earlier one saved.
+    fn start_registered(&self) -> Daemon {
         let server = DaemonServer::new_with_paths(
             Some(self.root.path().join("config")),
             Some(self.root.path().join("auth")),
         );
-        server
-            .handle_register_workspace("ws", self.repo.path().to_str().unwrap())
-            .unwrap();
         Daemon {
             service: server.session_service.clone(),
             _server: server,
@@ -138,6 +143,22 @@ fn sessions(layout: &SharedLayout) -> Vec<String> {
 }
 
 impl Daemon {
+    fn register(&self, host: &Host) {
+        self._server
+            .handle_register_workspace("ws", host.repo.path().to_str().unwrap())
+            .unwrap();
+    }
+
+    async fn settle(&self) -> Vec<QueuedRestore> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.service.settle_pending_restores(),
+        )
+        .await
+        .expect("settled in time");
+        std::iter::from_fn(|| self.service.recovery.take_next()).collect()
+    }
+
     async fn seed(&self, records: Vec<PaneRecord>) {
         self.service
             .pane_continuity
@@ -432,17 +453,194 @@ async fn a_missing_worktree_or_workspace_fails_the_pane() {
     daemon.publish(tabs(&["tree", "workspace"])).await;
 
     assert!(daemon.plan().await.is_empty());
+    assert!(daemon.settle().await.is_empty());
 
-    for (id, reason) in [
-        ("tree", REASON_WORKTREE_MISSING),
-        ("workspace", REASON_WORKSPACE_MISSING),
-    ] {
+    let parked = [daemon.replacement("tree"), daemon.replacement("workspace")];
+    for (id, reason) in parked
+        .iter()
+        .zip([REASON_WORKTREE_MISSING, REASON_WORKSPACE_MISSING])
+    {
         assert_eq!(
             continuity(&daemon.record(id)),
             (PaneState::NotRunning, PaneContinuityState::Failed, Some(reason))
         );
     }
-    assert_eq!(sessions(&daemon.layout()), ["tree", "workspace"]);
+    assert_eq!(sessions(&daemon.layout()), parked);
+}
+
+/// A first daemon's two panes, then the repository goes away as an unmounted volume would.
+async fn unmounted() -> (Host, std::path::PathBuf) {
+    let host = Host::new();
+    let first = host.start();
+    let mut sleeping = host.pane("sleeping");
+    sleeping.state = PaneState::Hibernated;
+    first.seed(vec![host.pane("a"), sleeping]).await;
+    first.publish(tabs(&["a", "sleeping"])).await;
+    drop(first);
+    let away = host.repo.path().with_extension("away");
+    std::fs::rename(host.repo.path(), &away).unwrap();
+    (host, away)
+}
+
+#[tokio::test]
+async fn a_workspace_that_appears_after_the_plan_is_restored() {
+    let (host, away) = unmounted().await;
+    let daemon = host.start_registered();
+
+    assert!(daemon.plan().await.is_empty());
+    let planned = daemon.replacement("a");
+    assert_eq!(daemon.record(&planned).state, PaneState::Restoring);
+    assert_eq!(sessions(&daemon.layout()), [planned.as_str(), "sleeping"]);
+    std::fs::rename(&away, host.repo.path()).unwrap();
+
+    let queued = daemon.settle().await;
+
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].restore.session_id, planned);
+    assert_eq!(continuity(&daemon.record("sleeping")).1, PaneContinuityState::None);
+}
+
+#[tokio::test]
+async fn a_workspace_still_missing_parks_the_pane_until_a_later_start_finds_it() {
+    let (host, away) = unmounted().await;
+    let absent = host.start_registered();
+    absent.plan().await;
+    assert!(absent.settle().await.is_empty());
+    let planned = absent.replacement("a");
+    let parked = (
+        PaneState::NotRunning,
+        PaneContinuityState::Failed,
+        Some(REASON_WORKSPACE_MISSING),
+    );
+    assert_eq!(continuity(&absent.record(&planned)), parked);
+    assert_eq!(
+        continuity(&absent.record("sleeping")),
+        (
+            PaneState::Hibernated,
+            PaneContinuityState::Failed,
+            Some(REASON_WORKSPACE_MISSING)
+        )
+    );
+    absent
+        .service
+        .retry_pane_restore(&planned)
+        .await
+        .expect_err("nothing to open yet");
+    assert_eq!(continuity(&absent.record(&planned)), parked);
+    drop(absent);
+    std::fs::rename(&away, host.repo.path()).unwrap();
+
+    let back = host.start();
+    let queued = back.plan().await;
+
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].restore.session_id, planned, "no process ever had it");
+    assert_eq!(
+        continuity(&back.record("sleeping")),
+        (PaneState::Hibernated, PaneContinuityState::None, None)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_restore_drain_spawns_a_pane_the_plan_held_back() {
+    let (host, away) = unmounted().await;
+    let daemon = host.start_registered();
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    daemon.service.set_test_shell_command(command);
+    daemon.service.plan_pane_recovery(false, None).await;
+    let planned = daemon.replacement("a");
+    std::fs::rename(&away, host.repo.path()).unwrap();
+    daemon.register(&host);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        Arc::clone(&daemon.service).run_pane_restores(),
+    )
+    .await
+    .expect("the drain ends");
+
+    assert_eq!(daemon.record(&planned).state, PaneState::Running);
+    daemon.service.handle_close(&planned).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_records_or_layout_write_is_made_again_in_the_same_run() {
+    for file in [PANE_RECORDS_FILE_NAME, PANE_LAYOUTS_FILE_NAME] {
+        let host = Host::new();
+        let daemon = host.start();
+        daemon.seed(vec![host.pane("a")]).await;
+        daemon.publish(tabs(&["a"])).await;
+        // A file cannot be renamed over a directory.
+        let path = host.root.path().join(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let early = daemon.plan().await;
+        assert_eq!(daemon.layout().revision, 1, "{file}");
+        std::fs::remove_dir(&path).unwrap();
+        let late = daemon.settle().await;
+
+        assert_eq!(early.len() + late.len(), 1, "{file}");
+        assert_eq!(daemon.layout().revision, 2, "{file}");
+        assert_eq!(sessions(&daemon.layout()), [daemon.replacement("a")], "{file}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_ended_at_shutdown_is_interrupted_and_not_resumed() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut ended = host.pane("ended");
+    ended.agent_type = Some("claude".into());
+    ended.provider_session = Some(conversation("conversation-1"));
+    ended.agent_ended_at_ms = Some(100_000);
+    daemon.seed(vec![ended]).await;
+
+    let previous = PaneRecordsHeader {
+        stopping_at_ms: Some(101_000),
+        ..Default::default()
+    };
+    assert!(daemon.plan_after(false, previous).await.is_empty());
+
+    let record = daemon.record("ended");
+    assert_eq!(record.kind, PaneKind::Agent);
+    assert_eq!(
+        continuity(&record),
+        (
+            PaneState::NotRunning,
+            PaneContinuityState::Interrupted,
+            Some(REASON_ENDED_AT_SHUTDOWN)
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_signal_exit_just_before_a_reboot_is_interrupted() {
+    let boot = ferryx_foundation::host_boot::host_boot_time_ms().expect("boot time");
+    let host = Host::new();
+    let daemon = host.start();
+    let mut signalled = host.pane("signalled");
+    signalled.state = PaneState::Exited;
+    signalled.updated_at_ms = boot - 5_000;
+    daemon.seed(vec![signalled]).await;
+
+    // The previous daemon ran under an earlier boot and never wrote a shutdown marker.
+    let previous = PaneRecordsHeader {
+        host_boot_time_ms: Some(boot - 3_600_000),
+        ..Default::default()
+    };
+    daemon.plan_after(false, previous).await;
+
+    assert_eq!(
+        continuity(&daemon.record("signalled")),
+        (
+            PaneState::NotRunning,
+            PaneContinuityState::Interrupted,
+            Some(REASON_ENDED_AT_SHUTDOWN)
+        )
+    );
 }
 
 #[tokio::test]
@@ -580,11 +778,9 @@ mod boot {
     const CHILD_ROOT: &str = "FERRYX_PANE_RECOVERY_BOOT_ROOT";
     const BOUND: Duration = Duration::from_secs(60);
 
-    async fn first_layout(socket: &Path) -> SharedLayout {
-        let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
-        let mut reply = None;
+    /// A connection that has sent its handshake and layout read; the daemon may answer later.
+    async fn ask_layout(socket: &Path) -> BufReader<tokio::net::UnixStream> {
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
         for request in [
             DaemonRequest::Handshake {
                 version: DAEMON_PROTOCOL_VERSION,
@@ -598,9 +794,19 @@ mod boot {
         ] {
             let mut line = serde_json::to_string(&request).unwrap();
             line.push('\n');
-            write.write_all(line.as_bytes()).await.unwrap();
+            stream.write_all(line.as_bytes()).await.unwrap();
+        }
+        BufReader::new(stream)
+    }
+
+    async fn layout_answer(mut stream: BufReader<tokio::net::UnixStream>) -> SharedLayout {
+        let mut reply = None;
+        for _ in 0..2 {
             let mut answer = String::new();
-            read.read_line(&mut answer).await.unwrap();
+            tokio::time::timeout(BOUND, stream.read_line(&mut answer))
+                .await
+                .expect("answered in time")
+                .unwrap();
             reply = Some(serde_json::from_str::<DaemonResponse>(answer.trim()).unwrap());
         }
         match reply {
@@ -632,27 +838,38 @@ mod boot {
             .unwrap();
         daemon.put_layout("ws", 0, tabs(&["lost"])).await.unwrap();
 
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *daemon.recovery.planning_gate.lock() = Some((reached_tx, release_rx));
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
         let running = tokio::spawn(
             Arc::clone(&server).run_server_with_handover_and_readiness(None, Some(ready_tx)),
         );
+        tokio::time::timeout(BOUND, reached_rx)
+            .await
+            .expect("planning in time")
+            .expect("planning");
+
+        // Held before the plan: the main socket is bound and takes a request it must not have
+        // answered from the old layout, and the pre-rename socket is not there yet.
+        let main = ask_layout(&root.join("run/daemon.sock")).await;
+        assert!(!root.join("legacy/daemon.sock").exists());
+        assert!(ready_rx.try_recv().is_err());
+        release_tx.send(()).unwrap();
         tokio::time::timeout(BOUND, ready_rx)
             .await
             .expect("ready in time")
             .expect("ready");
-        for directory in ["run", "legacy"] {
-            let layout = tokio::time::timeout(
-                BOUND,
-                first_layout(&root.join(directory).join("daemon.sock")),
-            )
-            .await
-            .expect("answered in time");
+
+        let legacy = ask_layout(&root.join("legacy/daemon.sock")).await;
+        for (socket, stream) in [("main", main), ("legacy", legacy)] {
+            let layout = layout_answer(stream).await;
             let replacement = daemon.pane_continuity.records().records["lost"]
                 .replacement_id
                 .clone()
                 .expect("replaced");
-            assert_eq!(layout.revision, 2, "{directory}");
-            assert_eq!(sessions(&layout), [replacement], "{directory}");
+            assert_eq!(layout.revision, 2, "{socket}");
+            assert_eq!(sessions(&layout), [replacement], "{socket}");
         }
         running.abort();
     }

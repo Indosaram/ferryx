@@ -174,6 +174,39 @@ async fn workspace_view_stale_episode_does_not_clear_a_newer_mark() {
     assert!(mark(&after_read, "leaf-1").unwrap().read_at.is_some());
 }
 
+/// A layout or record tick reads the newest state while older observations are still queued;
+/// those must not take the newer mark away and bring it back unread.
+#[tokio::test]
+async fn workspace_view_queued_observations_never_undo_a_newer_reading() {
+    let root = tempfile::tempdir().unwrap();
+    let server = daemon_in(root.path());
+    publish_layout(&server, 0, vec![tab("leaf-1", "s1"), tab("leaf-2", "s2")]).await;
+    observe(&server, "s1", AgentControlState::Blocked, Some("p1"));
+    let first = view_where(&server, |view| has_episode(view, "leaf-1", "prompt:p1")).await;
+
+    // No await until the tick: on this current-thread runtime the follower finds all of it at
+    // once, and takes the tick before the queued observations.
+    observe(&server, "s1", AgentControlState::Working, None);
+    observe(&server, "s1", AgentControlState::Blocked, Some("p2"));
+    server
+        .session_service()
+        .layout_generation
+        .send_modify(|generation| *generation = generation.wrapping_add(1));
+    let second = view_where(&server, |view| has_episode(view, "leaf-1", "prompt:p2")).await;
+    assert_eq!(second.revision, first.revision + 1);
+    let views = &server.session_service().workspace_views;
+    let read = views
+        .put("ws", second.revision, None, read_of("leaf-1", "prompt:p2"))
+        .await
+        .expect("queued observations change nothing, so the base revision holds");
+
+    // Queued behind the stale ones, so its mark proves they have been handled.
+    finish_a_turn(&server, "s2");
+    let last = view_where(&server, |view| mark(view, "leaf-2").is_some()).await;
+    assert_eq!(last.revision, read.revision + 1);
+    assert_eq!(mark(&last, "leaf-1"), mark(&read, "leaf-1"));
+}
+
 #[tokio::test]
 async fn workspace_view_answered_prompt_clears_needs_input() {
     let root = tempfile::tempdir().unwrap();
