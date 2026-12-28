@@ -1118,9 +1118,21 @@ fn records_of(root: &std::path::Path, conversation: &str) -> String {
     text
 }
 
+/// A broken rule of scenario J, and what helps to find out why.
+struct Violation {
+    rule: String,
+    detail: String,
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}{}", self.rule, self.detail)
+    }
+}
+
 /// The first rule of scenario J that does not hold: a conversation that ever had two live
 /// processes, or a closed pane in the layout again.
-fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Option<String> {
+fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Option<Violation> {
     let all = pair.stubs.all();
     for stub in &all {
         let Some(id) = conversation_of(stub) else { continue };
@@ -1129,9 +1141,9 @@ fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Opti
         });
         if let Some(other) = overlapped {
             let index: u64 = id[24..].parse().unwrap();
-            let mut text = format!("two live processes of conversation {index}");
+            let mut detail = String::new();
             for one in [other, stub] {
-                text += &format!(
+                detail += &format!(
                     "\n  pid {} round {} alive {}: {}",
                     one.pid,
                     one.round,
@@ -1139,13 +1151,20 @@ fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Opti
                     one.detail.lock().unwrap()
                 );
             }
-            return Some(text + &records_of(&pair.owner.root, id));
+            detail += &records_of(&pair.owner.root, id);
+            return Some(Violation {
+                rule: format!("two live processes of conversation {index}"),
+                detail,
+            });
         }
     }
     closed
         .iter()
         .find(|(name, ..)| leaves(tabs).iter().any(|row| row.1 == *name))
-        .map(|(name, ..)| format!("closed pane {name} returned"))
+        .map(|(name, ..)| Violation {
+            rule: format!("closed pane {name} returned"),
+            detail: String::new(),
+        })
 }
 
 /// Shows that J's checker catches what the resume claim prevents.
@@ -1167,7 +1186,7 @@ async fn scenario_j_without_the_resume_claim_the_duplicate_is_detected() {
     spawn(&pair, "again", Some(1)).await;
     let tabs = owner_layout(&pair, None).await.1;
     assert_eq!(
-        violation(&pair, &[], &tabs).as_deref(),
+        violation(&pair, &[], &tabs).map(|broken| broken.rule).as_deref(),
         Some("two live processes of conversation 1")
     );
 }

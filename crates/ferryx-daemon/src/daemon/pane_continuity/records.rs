@@ -1039,14 +1039,12 @@ impl DaemonSessionService {
                         (None, Some(session)) => {
                             use crate::terminal::foreground;
                             let observed = listing.get_or_init(snapshot).as_ref().and_then(|all| {
-                                foreground::observe_with_snapshot(session, all).ok().flatten()
+                                foreground::observe_for_quit(session, all).ok().flatten()
                             });
                             // The observer releases only an agent it listed itself, and ConPTY
                             // has no foreground change to make it list a short-lived one.
-                            let bare = observed.map(|seen| {
-                                seen.shell_alone && seen.foreground == foreground::Foreground::Shell
-                            });
-                            let pid = observed.and_then(|seen| match seen.foreground {
+                            let bare = observed.map(|(_, no_agent)| no_agent);
+                            let pid = observed.and_then(|(seen, _)| match seen.foreground {
                                 foreground::Foreground::Agent { pid, .. } => Some(pid),
                                 _ => None,
                             });
