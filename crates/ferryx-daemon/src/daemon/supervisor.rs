@@ -182,7 +182,7 @@ impl BootStart {
     }
 
     /// macOS and Windows start the daemon when its user logs in.
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    #[cfg(any(target_os = "macos", windows))]
     fn at_login(registered: bool) -> Self {
         if registered {
             Self::after_login()
