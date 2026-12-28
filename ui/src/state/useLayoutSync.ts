@@ -15,9 +15,13 @@ import type { AgentProviderSession, RegisteredProject, TerminalSession } from ".
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayout,
+  canonicalJson,
   createLayoutSyncLoop,
   createLeafSessionResolver,
+  firstSharedTabs,
   forEachSharedLeaf,
+  mergeSharedTabs,
+  ownerLayoutSessions,
   leafAgentIdentity,
   toSharedLayout,
   unshownSharedTabs,
@@ -27,7 +31,6 @@ import {
   type LayoutSyncTransport,
   type SharedLayout,
   type SharedLeaf,
-  type SharedPane,
   type SharedTab,
   type UnshownSharedTab,
 } from "./layoutSync";
@@ -452,36 +455,29 @@ export function useLayoutSync({
         return renamed;
       });
     };
-    /** What a user can open, close or rearrange; session ids are left out, restore renames them. */
-    const arrangement = (tabs: SharedTab[]) => {
-      const items: string[] = [];
-      const pane = (node: SharedPane): unknown => {
-        if (node.type === "split") return [node.direction, node.ratio, pane(node.first), pane(node.second)];
-        items.push(node.leafId);
-        return node.leafId;
-      };
-      const shape = JSON.stringify(tabs.map(({ id, label, pinned, content, paneTree }) => {
-        if (!paneTree) items.push(id);
-        return [id, label, pinned, content, paneTree && pane(paneTree)];
-      }));
-      return { shape, items };
-    };
-    const localArrangement = () => arrangement(readShared(stateRef.current.layout, stateRef.current.sessions));
+    const localTabs = () => readShared(stateRef.current.layout, stateRef.current.sessions);
     /**
-     * Whether publishing this window's edit, made while the document waited, beats applying the
-     * document. Keeping it drops whatever else the document changed; only when the document adds
-     * a pane and the edit adds none does applying it win, so no new pane is dropped needlessly.
+     * The first document of this worktree for an owner whose own window never wrote one. Only an
+     * owner that restores panes takes it, and only from a complete session list.
      */
-    const keepsLocalEdit = (before: ReturnType<typeof arrangement>, doc: SharedLayout): boolean => {
-      const now = localArrangement();
-      if (now.shape === before.shape) return false;
-      const added = (items: string[]) => items.some((item) => !before.items.includes(item));
-      const documentAdds = arrangement(doc.tabs).items.some((item) => !before.items.includes(item) && !now.items.includes(item));
-      return added(now.items) || !documentAdds;
+    const firstDocument = async (local: SharedTab[]): Promise<SharedTab[] | null> => {
+      const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
+      if (!adapter || !remoteWorkspaceId || !wireKey || !hostId || paneContinuitySupport(hostId) !== true) return null;
+      const listed = await adapter.sessions(remoteWorkspaceId);
+      if (listed.completeness !== "complete") return null;
+      return firstSharedTabs(local, ownerLayoutSessions(listed.sessions, wireKey, project.repoRoot));
+    };
+    const liveSessions = async (): Promise<ReadonlySet<string> | null> => {
+      if (!adapter || !remoteWorkspaceId) return null;
+      const listed = await adapter.sessions(remoteWorkspaceId);
+      if (listed.completeness !== "complete") return null;
+      return new Set(listed.sessions
+        .filter((row) => row.running || (row.continuity && !isPaneEnded(row.continuity)))
+        .flatMap((row) => [row.target.sessionId, ...(row.continuity?.recoveredFrom ? [row.continuity.recoveredFrom] : [])]));
     };
     let received = 0;
-    // The arrangement when the oldest still-waiting document arrived.
-    let waitingSince: ReturnType<typeof arrangement> | null = null;
+    // The local tabs when the oldest still-waiting document arrived.
+    let waitingSince: SharedTab[] | null = null;
     const followLocalPanesBounded = () => new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, LOCAL_PANE_FOLLOW_TIMEOUT_MS);
       void followLocalPanes()
@@ -497,16 +493,19 @@ export function useLayoutSync({
         waitingSince = null;
         return applyDocument(doc);
       }
-      const before = waitingSince ??= localArrangement();
+      const before = waitingSince ??= localTabs();
       // The daemon's document can arrive before this window followed a restore: move the panes
       // first, or the new id would replace each with a fresh detached session.
       return followLocalPanesBounded().then(() => {
         if (turn !== received || !stillCurrent()) return;
         waitingSince = null;
-        if (!keepsLocalEdit(before, doc)) return applyDocument(doc);
-        // The loop already holds this document's revision, so the edit publishes on top of it.
-        snapshotRef.current = JSON.stringify(readShared(stateRef.current.layout, stateRef.current.sessions));
-        loopRef.current?.localChanged();
+        // Edits made while the document waited go on top of it.
+        const now = localTabs();
+        const tabs = mergeSharedTabs(before, now, doc.tabs);
+        if (canonicalJson(tabs) === canonicalJson(now)) snapshotRef.current = JSON.stringify(now);
+        else applyDocument({ ...doc, tabs });
+        // The loop already holds this document's revision, so the edits publish on top of it.
+        if (canonicalJson(tabs) !== canonicalJson(doc.tabs)) loopRef.current?.localChanged();
       });
     };
 
@@ -595,7 +594,8 @@ export function useLayoutSync({
     const loop = createLayoutSyncLoop({
       transport,
       isPaired,
-      readLocal: () => readShared(stateRef.current.layout, stateRef.current.sessions),
+      ...(isPaired ? { firstDocument, liveSessions } : {}),
+      readLocal: localTabs,
       applyRemote,
       onPublished: (doc) => followRef.current.published(doc),
       onError: (error) => {
