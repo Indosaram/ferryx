@@ -1,4 +1,4 @@
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   layoutGet: vi.fn(),
   layoutPut: vi.fn(),
   pairedTerminalReattach: vi.fn(),
+  listTerminalSessions: vi.fn(),
 }));
 
 const syncMocks = vi.hoisted(() => ({
@@ -22,6 +23,7 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   layoutGet: mocks.layoutGet,
   layoutPut: mocks.layoutPut,
   pairedTerminalReattach: mocks.pairedTerminalReattach,
+  listTerminalSessions: mocks.listTerminalSessions,
 }));
 
 vi.mock("./layoutSync", async (importOriginal) => {
@@ -53,6 +55,7 @@ import { createLayoutState, layoutReducer } from "./layout";
 import { applySharedLayoutToState, type SharedLayout, type SharedTab } from "./layoutSync";
 import { useLayoutSync } from "./useLayoutSync";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 
 const REPO_ROOT = "/Users/alice/repo";
 
@@ -347,6 +350,89 @@ describe("useLayoutSync external worktree files", () => {
     await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
     const tabs = mocks.layoutPut.mock.calls.at(-1)?.[2] as SharedTab[];
     expect(tabs[0].content).toEqual({ paneKind: "file", fileRelPath: "src/a.ts" });
+    unmount();
+  });
+});
+
+describe("useLayoutSync local daemon restore", () => {
+  const restored = doc(2, [terminalTab("tab", "new")]);
+
+  /** One pane on `old`, read the way App reads it: the live snapshot of its workspace. */
+  function renderRestoring() {
+    syncMocks.stubLoop = true;
+    const initial: WorkspaceState = {
+      ...stateWith([], null),
+      workspaceId: "ws",
+      sessions: {
+        shell: { id: "shell", cwd: REPO_ROOT, workspaceId: "ws", worktree: null, backendSessionId: "old", lifecycle: "working" },
+      },
+      layout: {
+        ...createLayoutState([{ id: "tab", label: "tab", sessionId: "shell" }], "tab"),
+        layoutsByTabId: {
+          tab: { root: { type: "leaf", leafId: "tab-leaf" }, activeLeafId: "tab-leaf", expandedLeafId: null, sessionIdsByLeafId: { "tab-leaf": "shell" } },
+        },
+      },
+    };
+    setWorkspaceSnapshot("ws", initial);
+    let switched: WorkspaceState | null = null;
+    const dispatch = vi.fn<(action: WorkspaceAction) => void>();
+    const view = renderHook(() => useLayoutSync({
+      project: localProject(),
+      state: initial,
+      getState: () => switched ?? getWorkspaceSnapshot("ws") ?? initial,
+      dispatch,
+      enabled: true,
+    }));
+    const apply = () => (syncMocks.lastApplyRemote as (next: SharedLayout) => void | Promise<void>)(restored);
+    return { apply, dispatch, unmount: view.unmount, switchAway: () => { switched = { ...initial, workspaceId: "other" }; } };
+  }
+
+  const appliedSessions = (dispatch: ReturnType<typeof renderRestoring>["dispatch"]) =>
+    dispatch.mock.calls.flatMap(([action]) => (action.type === "RESTORE_WORKSPACE" ? [Object.keys(action.state.sessions)] : []));
+
+  afterEach(() => {
+    syncMocks.stubLoop = false;
+    mocks.listTerminalSessions.mockReset();
+    clearWorkspaceSnapshot("ws");
+  });
+
+  it("moves a pane to its restored session before applying the document that names it", async () => {
+    mocks.listTerminalSessions.mockResolvedValue([
+      { sessionId: "new", running: true, continuity: { state: "restoring", owned: true, recoveredFrom: "old" } },
+    ]);
+    const { apply, dispatch, unmount } = renderRestoring();
+
+    await act(async () => { await apply(); });
+
+    expect(getWorkspaceSnapshot("ws")?.sessions.shell.backendSessionId).toBe("new");
+    expect(appliedSessions(dispatch).filter((ids) => ids.length > 1)).toEqual([]);
+    unmount();
+  });
+
+  it("applies the document after a failed listing", async () => {
+    mocks.listTerminalSessions.mockRejectedValue(new Error("daemon list unavailable"));
+    const { apply, dispatch, unmount } = renderRestoring();
+
+    await act(async () => { await apply(); });
+
+    expect(mocks.listTerminalSessions).toHaveBeenCalledTimes(1);
+    expect(appliedSessions(dispatch)).toHaveLength(1);
+    unmount();
+  });
+
+  it("drops the document when the workspace switches during the listing", async () => {
+    let answer!: (rows: unknown[]) => void;
+    mocks.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    const { apply, dispatch, switchAway, unmount } = renderRestoring();
+
+    await act(async () => {
+      const applying = apply();
+      switchAway();
+      answer([]);
+      await applying;
+    });
+
+    expect(dispatch).not.toHaveBeenCalled();
     unmount();
   });
 });
