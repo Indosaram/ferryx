@@ -417,7 +417,7 @@ impl DaemonServer {
                             payload: serde_json::json!({ "hostId": host_id }),
                         });
                     }));
-                    self.remote_state.set_paired_fleet(watcher.clone());
+                    self.remote_state.set_paired_fleet(watcher);
                     self.session_service
                         .spawn_close_intent_sender(watcher.subscribe_contacts());
                 }
