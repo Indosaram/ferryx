@@ -358,8 +358,8 @@ describe("useLayoutSync local daemon restore", () => {
   const restored = doc(2, [terminalTab("tab", "new")]);
 
   /** One pane on `old`, read the way App reads it: the live snapshot of its workspace. */
-  function renderRestoring() {
-    syncMocks.stubLoop = true;
+  function renderRestoring(stubLoop = true) {
+    syncMocks.stubLoop = stubLoop;
     const initial: WorkspaceState = {
       ...stateWith([], null),
       workspaceId: "ws",
@@ -376,21 +376,47 @@ describe("useLayoutSync local daemon restore", () => {
     setWorkspaceSnapshot("ws", initial);
     let switched: WorkspaceState | null = null;
     const dispatch = vi.fn<(action: WorkspaceAction) => void>();
-    const view = renderHook(() => useLayoutSync({
+    const view = renderHook((state: WorkspaceState) => useLayoutSync({
       project: localProject(),
-      state: initial,
+      state,
       getState: () => switched ?? getWorkspaceSnapshot("ws") ?? initial,
       dispatch,
       enabled: true,
-    }));
-    const apply = () => (syncMocks.lastApplyRemote as (next: SharedLayout) => void | Promise<void>)(restored);
-    return { apply, dispatch, unmount: view.unmount, switchAway: () => { switched = { ...initial, workspaceId: "other" }; } };
+      debounceMs: 0,
+    }), { initialProps: initial });
+    /** A user edit: the window commits it and renders it, as App does. */
+    const edit = (tabs: WorkspaceTab[], sessionIdsByTab: Record<string, string>) => {
+      const current = getWorkspaceSnapshot("ws") ?? initial;
+      const next: WorkspaceState = {
+        ...current,
+        sessions: {
+          ...current.sessions,
+          ...Object.fromEntries(Object.values(sessionIdsByTab).filter((id) => !current.sessions[id]).map((id) => [
+            id,
+            { id, cwd: REPO_ROOT, workspaceId: "ws", worktree: null, backendSessionId: `${id}-backend`, lifecycle: "working" } as TerminalSession,
+          ])),
+        },
+        layout: {
+          ...createLayoutState(tabs, tabs[0]?.id),
+          layoutsByTabId: Object.fromEntries(Object.entries(sessionIdsByTab).map(([tabId, sessionId]) => [
+            tabId,
+            { root: { type: "leaf" as const, leafId: `${tabId}-leaf` }, activeLeafId: `${tabId}-leaf`, expandedLeafId: null, sessionIdsByLeafId: { [`${tabId}-leaf`]: sessionId } },
+          ])),
+        },
+      };
+      setWorkspaceSnapshot("ws", next);
+      act(() => view.rerender(next));
+    };
+    const apply = (next: SharedLayout = restored) =>
+      (syncMocks.lastApplyRemote as (next: SharedLayout) => void | Promise<void>)(next);
+    return { apply, dispatch, edit, unmount: view.unmount, switchAway: () => { switched = { ...initial, workspaceId: "other" }; } };
   }
 
   const appliedSessions = (dispatch: ReturnType<typeof renderRestoring>["dispatch"]) =>
     dispatch.mock.calls.flatMap(([action]) => (action.type === "RESTORE_WORKSPACE" ? [Object.keys(action.state.sessions)] : []));
 
   afterEach(() => {
+    vi.useRealTimers();
     syncMocks.stubLoop = false;
     mocks.listTerminalSessions.mockReset();
     clearWorkspaceSnapshot("ws");
@@ -416,6 +442,74 @@ describe("useLayoutSync local daemon restore", () => {
     await act(async () => { await apply(); });
 
     expect(mocks.listTerminalSessions).toHaveBeenCalledTimes(1);
+    expect(appliedSessions(dispatch)).toHaveLength(1);
+    unmount();
+  });
+
+  it("applies the document when the listing never answers, and only once", async () => {
+    vi.useFakeTimers();
+    let answer!: (rows: unknown[]) => void;
+    mocks.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    const { apply, dispatch, unmount } = renderRestoring();
+    const applying = apply();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+      await applying;
+    });
+    expect(appliedSessions(dispatch)).toHaveLength(1);
+
+    await act(async () => {
+      answer([]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(appliedSessions(dispatch)).toHaveLength(1);
+    unmount();
+  });
+
+  it("keeps a tab opened during the listing and sends it to the host", async () => {
+    vi.useFakeTimers();
+    let answer!: (rows: unknown[]) => void;
+    mocks.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    parkedRead(restored);
+    mocks.layoutPut.mockImplementation(async (_workspaceId: string, base: number, tabs: SharedTab[]) => ({
+      layout: doc(base + 1, tabs), conflict: false,
+    }));
+    const { dispatch, edit, unmount } = renderRestoring(false);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(mocks.listTerminalSessions).toHaveBeenCalledTimes(1);
+
+    edit(
+      [{ id: "tab", label: "tab", sessionId: "shell" }, { id: "added", label: "added", sessionId: "second" }],
+      { tab: "shell", added: "second" },
+    );
+    await act(async () => {
+      answer([{ sessionId: "new", running: true, continuity: { state: "restoring", owned: true, recoveredFrom: "old" } }]);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    const [, base, tabs] = mocks.layoutPut.mock.calls.at(-1) as [string, number, SharedTab[]];
+    expect(base).toBe(2);
+    expect(tabs.map((tab) => [tab.id, tab.paneTree?.type === "leaf" && tab.paneTree.backendSessionId]))
+      .toEqual([["tab", "new"], ["added", "second-backend"]]);
+    expect(getWorkspaceSnapshot("ws")?.layout.tabs.map((tab) => tab.id)).toEqual(["tab", "added"]);
+    expect(dispatch).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("applies a document that adds a pane over a rename made during the listing", async () => {
+    let answer!: (rows: unknown[]) => void;
+    mocks.listTerminalSessions.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    const { apply, dispatch, edit, unmount } = renderRestoring();
+
+    await act(async () => {
+      const applying = apply(doc(2, [terminalTab("tab", "new"), terminalTab("remote", "other")]));
+      edit([{ id: "tab", label: "renamed", sessionId: "shell" }], { tab: "shell" });
+      answer([]);
+      await applying;
+    });
+
     expect(appliedSessions(dispatch)).toHaveLength(1);
     unmount();
   });
