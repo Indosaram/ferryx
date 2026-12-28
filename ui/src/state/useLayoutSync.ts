@@ -27,6 +27,7 @@ import {
   type LayoutSyncTransport,
   type SharedLayout,
   type SharedLeaf,
+  type SharedPane,
   type SharedTab,
   type UnshownSharedTab,
 } from "./layoutSync";
@@ -155,6 +156,9 @@ export function usePairedLayoutAdapter(project: RegisteredProject): PairedDaemon
     [hostId, generation],
   );
 }
+
+/** How long a document waits for the daemon's pane rows before it is applied without them. */
+const LOCAL_PANE_FOLLOW_TIMEOUT_MS = 5_000;
 
 export type UseLayoutSyncOptions = {
   project: RegisteredProject;
@@ -448,17 +452,62 @@ export function useLayoutSync({
         return renamed;
       });
     };
+    /** What a user can open, close or rearrange; session ids are left out, restore renames them. */
+    const arrangement = (tabs: SharedTab[]) => {
+      const items: string[] = [];
+      const pane = (node: SharedPane): unknown => {
+        if (node.type === "split") return [node.direction, node.ratio, pane(node.first), pane(node.second)];
+        items.push(node.leafId);
+        return node.leafId;
+      };
+      const shape = JSON.stringify(tabs.map(({ id, label, pinned, content, paneTree }) => {
+        if (!paneTree) items.push(id);
+        return [id, label, pinned, content, paneTree && pane(paneTree)];
+      }));
+      return { shape, items };
+    };
+    const localArrangement = () => arrangement(readShared(stateRef.current.layout, stateRef.current.sessions));
+    /**
+     * Whether publishing this window's edit, made while the document waited, beats applying the
+     * document. Keeping it drops whatever else the document changed; only when the document adds
+     * a pane and the edit adds none does applying it win, so no new pane is dropped needlessly.
+     */
+    const keepsLocalEdit = (before: ReturnType<typeof arrangement>, doc: SharedLayout): boolean => {
+      const now = localArrangement();
+      if (now.shape === before.shape) return false;
+      const added = (items: string[]) => items.some((item) => !before.items.includes(item));
+      const documentAdds = arrangement(doc.tabs).items.some((item) => !before.items.includes(item) && !now.items.includes(item));
+      return added(now.items) || !documentAdds;
+    };
     let received = 0;
+    // The arrangement when the oldest still-waiting document arrived.
+    let waitingSince: ReturnType<typeof arrangement> | null = null;
+    const followLocalPanesBounded = () => new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, LOCAL_PANE_FOLLOW_TIMEOUT_MS);
+      void followLocalPanes()
+        .catch((error: unknown) => errorRef.current?.(error))
+        .finally(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+    });
     const applyRemote = (doc: SharedLayout): void | Promise<void> => {
       const turn = ++received;
-      if (cancelled || !isLocal || !renamesLocalLeaf(doc)) return applyDocument(doc);
+      if (cancelled || !isLocal || !renamesLocalLeaf(doc)) {
+        waitingSince = null;
+        return applyDocument(doc);
+      }
+      const before = waitingSince ??= localArrangement();
       // The daemon's document can arrive before this window followed a restore: move the panes
       // first, or the new id would replace each with a fresh detached session.
-      return followLocalPanes()
-        .catch((error: unknown) => errorRef.current?.(error))
-        .then(() => {
-          if (turn === received) applyDocument(doc);
-        });
+      return followLocalPanesBounded().then(() => {
+        if (turn !== received || !stillCurrent()) return;
+        waitingSince = null;
+        if (!keepsLocalEdit(before, doc)) return applyDocument(doc);
+        // The loop already holds this document's revision, so the edit publishes on top of it.
+        snapshotRef.current = JSON.stringify(readShared(stateRef.current.layout, stateRef.current.sessions));
+        loopRef.current?.localChanged();
+      });
     };
 
     const applyDocument = (doc: SharedLayout) => {
