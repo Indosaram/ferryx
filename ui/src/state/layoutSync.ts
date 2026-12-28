@@ -1313,19 +1313,29 @@ export function isHeldPane(continuity: PaneContinuity | null | undefined): boole
   return continuity?.owned === true && continuity.state !== "restored" && continuity.state !== "none";
 }
 
+/** The slug of the managed checkout holding `path`; mirrors the layouts of `worktree_naming.rs`. */
+function managedWorktreeSlug(path: string): string | null {
+  const match = /\/(?:\.orca-worktrees\/wt-([^/]+)|\.(?:ferryx|orca)-worktrees\/[^/]+\/([^/]+))(?:\/|$)/.exec(path);
+  return match ? match[1] ?? match[2] : null;
+}
+
 /** The owner's session list as the documents of the worktree `wireKey` see it. */
 export function ownerLayoutSessions(rows: readonly MachineSession[], wireKey: string, repoRoot: string): OwnerLayoutSession[] {
   const root = repoRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+  const placed = (cwd: string): boolean => {
+    // Sessions the owner started itself can name a directory relative to the repository.
+    const path = cwd.replace(/\\/g, "/");
+    const full = /^(\/|[A-Za-z]:)/.test(path) ? path : `${root}/${path.replace(/^\.(\/|$)/, "")}`.replace(/\/+$/, "");
+    const slug = managedWorktreeSlug(full);
+    if (slug) return wireKey === `wt:${slug}`;
+    return wireKey === "main" ? `${full}/`.startsWith(`${root}/`) : wireWorktreeKey({ path: full }) === wireKey;
+  };
   return rows.map((row) => ({
     sessionId: row.target.sessionId,
     running: row.running,
     held: isHeldPane(row.continuity),
     recoveredFrom: row.continuity?.recoveredFrom,
-    inWorktree: row.worktree
-      ? wireKey === `wt:${row.worktree.slug}`
-      : wireKey === "main"
-        ? `${row.cwd.replace(/\\/g, "/")}/`.startsWith(`${root}/`)
-        : wireWorktreeKey({ path: row.cwd }) === wireKey,
+    inWorktree: row.worktree ? wireKey === `wt:${row.worktree.slug}` : placed(row.cwd),
     label: row.title,
     agentType: row.agentType,
     providerSession: row.providerSession ?? row.launchProviderSession,
@@ -1337,12 +1347,17 @@ export function ownerLayoutSessions(rows: readonly MachineSession[], wireKey: st
  * the panes the owner no longer runs, plus every live pane of the worktree it did not name.
  * `null` while a pane here is not yet known to the owner; empty when there is nothing to say.
  */
-export function firstSharedTabs(local: SharedTab[], rows: readonly OwnerLayoutSession[]): SharedTab[] | null {
+export function firstSharedTabs(
+  local: SharedTab[],
+  rows: readonly OwnerLayoutSession[],
+  /** Leaves whose pane exited or failed before the owner's id was known: nothing to wait for. */
+  dead: ReadonlySet<string> = new Set(),
+): SharedTab[] | null {
   const live = rows.filter((row) => row.running || row.held);
   const current = new Map(live.map((row) => [row.sessionId, row.sessionId]));
   for (const row of live) if (row.recoveredFrom) current.set(row.recoveredFrom, row.sessionId);
   const unstarted = local.some((tab) => paneLeaves(tab.paneTree).some((leaf) =>
-    !leaf.paneKind && (!leaf.backendSessionId || isStandbyBackendSessionId(leaf.backendSessionId)
+    !leaf.paneKind && !dead.has(leaf.leafId) && (!leaf.backendSessionId || isStandbyBackendSessionId(leaf.backendSessionId)
       // The owner's id of a proxy pane is not known yet.
       || isPairedProxySessionId(leaf.backendSessionId))));
   if (unstarted) return null;
@@ -1715,6 +1730,8 @@ export function createLayoutSyncLoop({
     if (!doc) return null;
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
+    // An empty owner is a known base: what this window adds is merged onto whatever comes next.
+    if (doc.revision === 0) knownTabs ??= "[]";
     // An owner with no document gets this window's without waiting for an edit.
     if (!discovered && doc.revision === 0 && isPaired && firstDocument) schedulePublish(0);
     discovered = true;
