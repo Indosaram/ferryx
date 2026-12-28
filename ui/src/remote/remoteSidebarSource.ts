@@ -1,7 +1,7 @@
 // One machine's sidebar as its desktop draws it: the model the desktop published, or, when the
 // desktop has not published one (or predates the route), the same model rebuilt with the shared
 // builder from the machine's project inventory.
-import { buildSidebarModel, worktreeActivityKey, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { buildSidebarModel, worktreeActivityKey, type SidebarModel, type SidebarProjectNode } from "../components/sidebar/sidebarModel";
 import { applyOwnerOrder } from "../components/sidebar/ownerOrder";
 import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
@@ -207,9 +207,18 @@ function sshProjectsOf(state: unknown, known: ReadonlySet<string>): RegisteredPr
 const sidebarAutoScopeUnsupportedFetch = new WeakSet<object>();
 
 /** What the owner daemon itself holds: its projects, their worktrees, and its order and unread marks. */
-async function readOwner(fetchLike: SidebarFetch) {
+async function readOwner(fetchLike: SidebarFetch, registry = false) {
   let catalog: UnknownRecord;
-  if (sidebarAutoScopeUnsupportedFetch.has(fetchLike)) {
+  // Projects the last window listed but the registry lacks (an unreadable folder) still exist.
+  let windowOnly: unknown[] = [];
+  if (registry) {
+    // `scope=auto` answers the last window's saved list; the registry is what the daemon has now.
+    catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
+    if (catalog.desktopLocalSnapshotExists === true) {
+      const listedByWindow = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
+      windowOnly = Array.isArray(listedByWindow.projects) ? listedByWindow.projects : [];
+    }
+  } else if (sidebarAutoScopeUnsupportedFetch.has(fetchLike)) {
     catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
     if (catalog.desktopLocalSnapshotExists === true) {
       catalog = await requireOk(fetchLike, "/api/v1/workspace/projects?scope=desktopLocal");
@@ -232,11 +241,19 @@ async function readOwner(fetchLike: SidebarFetch) {
       throw new SidebarRequestError("HTTP_ERROR", `Sidebar inventory request failed (${auto.status})`);
     }
   }
-  const parsed = (Array.isArray(catalog.projects) ? catalog.projects : []).flatMap((raw) => projectOf(raw) ?? []);
+  const parsed = (Array.isArray(catalog.projects) ? catalog.projects : []).flatMap((raw) => projectOf(raw) ?? [])
+    // The daemon's own placeholder workspace is never a sidebar project.
+    .filter((entry) => !registry || entry.project.workspaceId !== "default");
+  const known = new Set([
+    ...parsed.map((entry) => entry.project.workspaceId),
+    ...windowOnly.flatMap((raw) => projectOf(raw)?.project.workspaceId ?? []),
+  ]);
   const listingFailures: Record<string, string> = {};
   for (const { project, ready } of parsed) if (!ready) listingFailures[project.workspaceId] = "Project unavailable";
   const ready = parsed.filter((entry) => entry.ready).map((entry) => entry.project);
   const rows: Record<string, Worktree[]> = {};
+  // Workspaces whose whole listing was read; only these may drop a saved row.
+  const listed = new Set<string>();
   const ownerOrders: Record<string, readonly string[]> = {};
   const unreadKeys: Record<string, boolean> = {};
   const stateRequest = request(fetchLike, "/api/v1/workspace/state").catch(() => null);
@@ -247,7 +264,9 @@ async function readOwner(fetchLike: SidebarFetch) {
       const { workspaceId } = ready[next++];
       try {
         const data = await requireOk(fetchLike, `/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(workspaceId)}`);
-        rows[workspaceId] = (Array.isArray(data.worktrees) ? data.worktrees : []).flatMap((raw) => worktreeOf(raw) ?? []);
+        const answered = Array.isArray(data.worktrees) ? data.worktrees : [];
+        rows[workspaceId] = answered.flatMap((raw) => worktreeOf(raw) ?? []);
+        if (Array.isArray(data.worktrees) && rows[workspaceId].length === answered.length) listed.add(workspaceId);
         // Optional: a machine without `workspaceViewV1` keeps its own listing order, as does one
         // whose view read fails.
         const view = await request(fetchLike, `/api/v1/workspace/view?workspaceId=${encodeURIComponent(workspaceId)}`).catch(() => null);
@@ -270,14 +289,15 @@ async function readOwner(fetchLike: SidebarFetch) {
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, ready.length) }, worker));
-  return { parsed, rows, ownerOrders, unreadKeys, listingFailures, stateAnswer: await stateRequest };
+  return { parsed, known, rows, listed, ownerOrders, unreadKeys, listingFailures, stateAnswer: await stateRequest };
 }
 
-async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
-  const { parsed, rows, ownerOrders, unreadKeys, listingFailures, stateAnswer } = await readOwner(fetchLike);
+/** The sidebar as the owner daemon alone would draw it, grouped by the desktop's own rules. */
+function ownerModel(owner: Awaited<ReturnType<typeof readOwner>>): SidebarModel {
+  const { parsed, rows, ownerOrders, listingFailures, stateAnswer } = owner;
   const projects = parsed.map((entry) => entry.project);
   const ssh = stateAnswer && ok(stateAnswer) ? sshProjectsOf(stateAnswer.data, new Set(projects.map((p) => p.workspaceId))) : [];
-  const model = buildSidebarModel({
+  return buildSidebarModel({
     source: "inventory",
     generatedAt: new Date().toISOString(),
     projects: [...projects, ...ssh],
@@ -295,9 +315,69 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
     advancedFeatures: true,
     listingFailures,
   });
-  return Object.keys(unreadKeys).length === 0
+}
+
+async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
+  const owner = await readOwner(fetchLike);
+  const model = ownerModel(owner);
+  return Object.keys(owner.unreadKeys).length === 0
     ? model
-    : { ...model, signals: sidebarSessionSignals(model, { unreadWorktreeKeys: unreadKeys }) };
+    : { ...model, signals: sidebarSessionSignals(model, { unreadWorktreeKeys: owner.unreadKeys }) };
+}
+
+/**
+ * The saved projects with the worktrees the owner has now. A row both know keeps the saved node;
+ * a workspace the owner did not list completely (a paired host's included) keeps its saved rows.
+ */
+function currentProjects(
+  savedProjects: readonly SidebarProjectNode[],
+  fresh: SidebarModel,
+  listed: ReadonlySet<string>,
+  exists: ReadonlySet<string>,
+): SidebarProjectNode[] {
+  // Only this machine's own projects can be told deleted; SSH and paired ones live elsewhere.
+  const saved = savedProjects.flatMap((project) => {
+    const deleted = new Set(project.members
+      .filter((member) => member.kind === "local" && !exists.has(member.workspaceId))
+      .map((member) => member.workspaceId));
+    if (deleted.size === 0) return [project];
+    const members = project.members.filter((member) => !deleted.has(member.workspaceId));
+    if (members.length === 0) return [];
+    return [{
+      ...project,
+      members,
+      primaryWorkspaceId: deleted.has(project.primaryWorkspaceId) ? members[0].workspaceId : project.primaryWorkspaceId,
+      worktrees: project.worktrees.filter((node) => !deleted.has(node.workspaceId)),
+    }];
+  });
+  const membersOf = (project: SidebarProjectNode) => [
+    project.primaryWorkspaceId,
+    ...project.members.map((member) => member.workspaceId),
+  ];
+  const known = new Set(saved.flatMap(membersOf));
+  const freshRows = fresh.projects.flatMap((project) => project.worktrees).filter((node) => listed.has(node.workspaceId));
+  const updated = saved.map((project) => {
+    const savedMembers = new Set(membersOf(project));
+    // A project created since may group with this one (the same repository): it joins here.
+    const joined = fresh.projects
+      .filter((candidate) => membersOf(candidate).some((id) => savedMembers.has(id)))
+      .flatMap((candidate) => candidate.members)
+      .filter((member) => !known.has(member.workspaceId));
+    const members = new Set([...savedMembers, ...joined.map((member) => member.workspaceId)]);
+    const current = freshRows.filter((node) => members.has(node.workspaceId));
+    const savedKeys = new Set(project.worktrees.map((node) => worktreeActivityKey(node.workspaceId, node.path)));
+    const currentKeys = new Set(current.map((node) => worktreeActivityKey(node.workspaceId, node.path)));
+    return {
+      ...project,
+      members: [...project.members, ...joined],
+      worktrees: [
+        ...project.worktrees.filter((node) =>
+          !listed.has(node.workspaceId) || currentKeys.has(worktreeActivityKey(node.workspaceId, node.path))),
+        ...current.filter((node) => !savedKeys.has(worktreeActivityKey(node.workspaceId, node.path))),
+      ],
+    };
+  });
+  return [...updated, ...fresh.projects.filter((project) => !membersOf(project).some((id) => known.has(id)))];
 }
 
 /** Whether a worktree's shared layout shows one of `leafIds`; an unreadable layout shows none. */
@@ -330,17 +410,19 @@ async function savedModel(fetchLike: SidebarFetch, saved: SidebarModel): Promise
   const model: SidebarModel = { ...saved, live: false };
   let owner: Awaited<ReturnType<typeof readOwner>>;
   try {
-    owner = await readOwner(fetchLike);
+    owner = await readOwner(fetchLike, true);
   } catch (error) {
     // The saved rows stay on screen; the next change event reads the owner again.
     if (error instanceof SidebarRequestError) return model;
     throw error;
   }
-  const { parsed, rows, ownerOrders, unreadKeys } = owner;
+  const { parsed, known, rows, listed, ownerOrders, unreadKeys } = owner;
   const projects = parsed.map((entry) => entry.project);
+  const current = currentProjects(model.projects, ownerModel(owner), listed, known);
   const ordered: SidebarModel = {
     ...model,
-    projects: model.projects.map((project) => {
+    emptyState: current.length === 0 ? model.emptyState : null,
+    projects: current.map((project) => {
       const nodes = new Map(project.worktrees.map((node) => {
         const listed = rows[node.workspaceId]?.find((row) => row.path === node.path);
         const row: Worktree = {
