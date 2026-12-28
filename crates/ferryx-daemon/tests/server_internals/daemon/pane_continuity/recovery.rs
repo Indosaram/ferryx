@@ -1272,12 +1272,13 @@ mod boot {
             .env("HOME", root.path())
             .output()
             .expect("run the child daemon");
-        assert!(
-            output.status.success(),
+        let log = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        // An exit status alone also passes when the filter matched no test.
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
     }
 }
 
