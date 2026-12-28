@@ -385,14 +385,28 @@ impl DaemonSessionService {
             return Ok(());
         };
         // A removed host can never be told.
-        let listed = hosts.iter().any(|host| host.host_id == intent.host_id);
-        let target = match (&intent.target, listed) {
-            (Some(target), true) => Some(target.clone()),
-            (None, true) => match owner_session(&service, intent).await {
-                Some(found) => found.map(|row| row.target),
+        let host = hosts.iter().find(|host| host.host_id == intent.host_id);
+        // Set for a close that names an id the owner does not list.
+        let mut unlisted_request = None;
+        let target = match (&intent.target, host) {
+            (Some(target), Some(_)) => Some(target.clone()),
+            (None, Some(host)) => match owner_session(&service, intent).await {
+                Some(Some(row)) => Some(row.target),
+                // Not proof that it closed: the owner may run the pane under a later id, which
+                // only its close resolves from this one. The epoch is one every owner has
+                // reached, and the request id is new because an earlier send of the intent's
+                // may have named another epoch.
+                Some(None) => {
+                    unlisted_request = Some(uuid::Uuid::new_v4().to_string());
+                    Some(RemoteTerminalTarget {
+                        machine_id: host.machine_id.clone(),
+                        daemon_epoch: Epoch(1),
+                        session_id: intent.session_id.clone(),
+                    })
+                }
                 None => return self.close_stays_pending(),
             },
-            (_, false) => None,
+            (_, None) => None,
         };
         let mut request_id = intent.request_id.clone();
         let refused = if let Some(mut target) = target {
@@ -406,7 +420,7 @@ impl DaemonSessionService {
                     intent.generation,
                     &target,
                     true,
-                    &request_id,
+                    unlisted_request.as_deref().unwrap_or(&request_id),
                 );
                 let sent = tokio::select! {
                     sent = sending => sent,
@@ -426,10 +440,12 @@ impl DaemonSessionService {
                 if error.code == "OPERATION_OUTCOME_UNKNOWN" && !resent {
                     match owner_session(&service, intent).await {
                         Some(Some(row)) => target = row.target,
-                        Some(None) => break None,
+                        // The owner may run the pane under a later id: see above.
+                        Some(None) => {}
                         None => return self.close_stays_pending(),
                     }
                     resent = true;
+                    unlisted_request = None;
                     let old = std::mem::replace(&mut request_id, uuid::Uuid::new_v4().to_string());
                     let fresh = request_id.clone();
                     // On disk before it is sent, so that a restart resends the same id.
@@ -453,6 +469,10 @@ impl DaemonSessionService {
                 if unanswered || (error.ambiguous && error.code != "OPERATION_OUTCOME_UNKNOWN") {
                     *gate.unanswered.lock() = Some(error.code);
                     return self.close_stays_pending();
+                }
+                // The owner knows the unlisted id under another epoch and no later id for it.
+                if unlisted_request.is_some() && error.code == "STALE_EPOCH" {
+                    break None;
                 }
                 break Some(error.code);
             }
