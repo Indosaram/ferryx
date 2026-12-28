@@ -27,6 +27,9 @@ use tokio::sync::{broadcast, watch};
 /// Most workspaces a daemon keeps a view document for.
 pub const MAX_WORKSPACE_VIEWS: usize = 256;
 
+/// How long after a refused or failed write the marks are read and written again.
+const MARKS_RETRY: Duration = Duration::from_secs(1);
+
 /// Whether a supervisor hub holds the worktree order of a workspace.
 pub type LaneOrderHolder = Arc<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
 
@@ -447,11 +450,12 @@ impl WorkspaceViewService {
         .await?
     }
 
+    /// Returns whether the marks are saved.
     async fn refresh(
         &self,
         recorder: &Arc<PaneRecorder>,
         reading_of: impl Fn(&str) -> Option<PaneReading> + Send + 'static,
-    ) {
+    ) -> bool {
         let store = Arc::clone(&self.store);
         let recorder = Arc::clone(recorder);
         let written = self
@@ -461,9 +465,14 @@ impl WorkspaceViewService {
             })
             .await;
         match written {
-            // A successor owns the files now; it follows its own observations.
-            Ok(_) | Err(PaneStoreError::HandedOver) => {}
-            Err(error) => tracing::warn!(%error, "Could not save pane marks"),
+            Ok(_) => true,
+            // A successor owns the files now and follows its own observations, unless the handover
+            // is aborted.
+            Err(PaneStoreError::HandedOver) => false,
+            Err(error) => {
+                tracing::warn!(%error, "Could not save pane marks");
+                false
+            }
         }
     }
 
@@ -480,7 +489,16 @@ impl WorkspaceViewService {
         async move {
             // Repaints arrive constantly; only a changed reading is worth a write.
             let mut seen: HashMap<String, PaneReading> = HashMap::new();
+            // When marks that were not saved are due again.
+            let mut retry_at: Option<tokio::time::Instant> = None;
             loop {
+                let retry = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                    self.store.writes_open().await;
+                };
                 // Ticks first: they read every pane's current state, which covers what is queued.
                 let observation = tokio::select! {
                     biased;
@@ -492,6 +510,7 @@ impl WorkspaceViewService {
                         Ok(()) => None,
                         Err(_) => break,
                     },
+                    () = retry => None,
                     observation = observations.recv() => match observation {
                         Ok(observation) => Some(observation),
                         Err(broadcast::error::RecvError::Lagged(_)) => None,
@@ -508,16 +527,23 @@ impl WorkspaceViewService {
                             continue;
                         }
                         seen.insert(session_id.clone(), reading.clone());
-                        self.refresh(&recorder, move |id| {
-                            (id == session_id).then(|| reading.clone())
-                        })
-                        .await;
+                        let saved = self
+                            .refresh(&recorder, move |id| {
+                                (id == session_id).then(|| reading.clone())
+                            })
+                            .await;
+                        if !saved {
+                            retry_at
+                                .get_or_insert_with(|| tokio::time::Instant::now() + MARKS_RETRY);
+                        }
                     }
                     None => {
                         seen.clear();
                         let bus = Arc::clone(&bus);
-                        self.refresh(&recorder, move |id| PaneReading::current(&bus, id))
+                        let saved = self
+                            .refresh(&recorder, move |id| PaneReading::current(&bus, id))
                             .await;
+                        retry_at = (!saved).then(|| tokio::time::Instant::now() + MARKS_RETRY);
                     }
                 }
             }
