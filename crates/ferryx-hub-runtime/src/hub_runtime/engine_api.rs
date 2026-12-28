@@ -586,6 +586,31 @@ pub async fn lane_lifecycle_local(
             "the supervisor hub is not open in this daemon",
         ));
     };
+    lane_lifecycle_on(&hub, operation, body).await
+}
+
+/// The lane lifecycle model for a background read, which never opens a hub: the holder's on a
+/// standby, else the open hub's. `None` when this machine's hub is parked or was never opened.
+/// A boot or surface open in progress is waited for, so callers bound this with a timeout.
+pub async fn lane_model_without_opening(
+) -> Result<Option<(u16, Value)>, ferryx_hub::supervisor::request::RequestFailure> {
+    if current_holder().is_some() {
+        return lane_lifecycle("read", Value::Null).await.map(Some);
+    }
+    drop(HUB_TRANSITION.lock().await);
+    let Some((hub, _)) = supervisor_view() else {
+        return Ok(None);
+    };
+    lane_lifecycle_on(&hub, "read", Value::Null)
+        .await
+        .map(Some)
+}
+
+async fn lane_lifecycle_on(
+    hub: &ferryx_hub::Hub,
+    operation: &str,
+    body: Value,
+) -> Result<(u16, Value), ferryx_hub::supervisor::request::RequestFailure> {
     let answer =
         ferryx_hub::lanes::lifecycle_api::desktop_request(hub.pool.clone(), operation, body).await;
     let written = answer.0 == 200 && lifecycle_writes(operation);

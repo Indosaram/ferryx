@@ -79,15 +79,15 @@ pub fn model_holds_order(model: &serde_json::Value, workspace_id: &str) -> bool 
 }
 
 /// The supervisor hub's answer, forwarded to the lease holder on a standby. A holder that cannot
-/// be asked still owns the order.
+/// be asked still owns the order. A parked or never-opened hub holds none and stays closed.
 #[cfg(feature = "hub")]
 pub(crate) fn hub_lane_order_holder() -> LaneOrderHolder {
     const HUB_ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
     Arc::new(|workspace_id| {
         Box::pin(async move {
-            let read = crate::hub_runtime::lane_lifecycle("read", serde_json::Value::Null);
+            let read = crate::hub_runtime::lane_model_without_opening();
             match tokio::time::timeout(HUB_ANSWER_TIMEOUT, read).await {
-                Ok(Ok((200, model))) => model_holds_order(&model, &workspace_id),
+                Ok(Ok(Some((200, model)))) => model_holds_order(&model, &workspace_id),
                 Ok(Ok(_)) => false,
                 Ok(Err(failure)) => failure.code == "SUPERVISOR_STANDBY",
                 Err(_) => true,
