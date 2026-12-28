@@ -817,15 +817,16 @@ describe("always-follow desktop focus", () => {
   });
 
   it("remembers the pane of a worktree whose machine lists its sessions only in part", async () => {
-    let sawRefusal!: () => void;
-    const refused = new Promise<void>((resolve) => { sawRefusal = resolve; });
-    vi.spyOn(console, "warn").mockImplementation((message) => { if (message === "Selection failed") sawRefusal(); });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     sessionsPayload = [];
     sessionsCompleteness = "partial";
     await mountAccountApp();
     accountSessionModule.setAccountPreferredSessionId(window.location.origin, MACHINE_ID, "ws-ferryx", "main", SID_SECOND);
     await selectWorktreeRow();
-    await act(async () => { await refused; });
+    // Not inside act: the selection is issued by a render, which act holds back until it ends.
+    await waitFor(() => {
+      expect(warn).toHaveBeenCalledWith("Selection failed", expect.objectContaining({ code: "INVENTORY_INCOMPLETE" }));
+    });
     expect(accountSessionModule.getAccountPreferredSessionId(window.location.origin, MACHINE_ID, "ws-ferryx", "main")).toBe(SID_SECOND);
   });
 

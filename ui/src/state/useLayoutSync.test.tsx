@@ -24,6 +24,8 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   layoutGet: mocks.layoutGet,
   layoutPut: mocks.layoutPut,
   pairedTerminalReattach: mocks.pairedTerminalReattach,
+  // Panes follow their restored sessions from the list; the loop judges absence from the inventory.
+  listTerminalSessions: mocks.listTerminalSessions,
   listTerminalInventory: mocks.listTerminalSessions,
 }));
 

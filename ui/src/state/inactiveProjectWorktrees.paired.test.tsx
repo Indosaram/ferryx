@@ -37,7 +37,7 @@ it("loads paired owners without local registration and preserves rows on partial
   expect(services.listWorktrees).not.toHaveBeenCalled();
 });
 
-it("retains cached rows with stale/offline freshness metadata on disconnect, invalidates on TTL, and clears staleness on authoritative reconnect at generation N+1", async () => {
+it("retains cached rows with stale/offline freshness metadata on disconnect however long it lasts, and clears staleness on authoritative reconnect at generation N+1", async () => {
   vi.useFakeTimers();
   remoteHostStore.setState(s => ({
     ...s,
@@ -224,7 +224,7 @@ it("replaces stale rows immediately on reconnect at generation N+1 before TTL ex
   expect((reconnectedRows[0] as any).freshness).toBeUndefined();
 });
 
-it("transitions cached rows to stale on event-driven relist failure (null/error) and evicts on TTL", async () => {
+it("transitions cached rows to stale on event-driven relist failure (null/error) and keeps them, not offline while the host is online", async () => {
   vi.useFakeTimers();
   remoteHostStore.setState(s => ({
     ...s,
@@ -278,5 +278,5 @@ it("transitions cached rows to stale on event-driven relist failure (null/error)
   await act(async () => {
     vi.advanceTimersByTime(3_600_000);
   });
-  expect(hook.result.current[project.workspaceId]).toEqual([expect.objectContaining({ stale: true, offline: true })]);
+  expect(hook.result.current[project.workspaceId]).toEqual([{ ...staleRows[0], path: row.path, stale: true, offline: false }]);
 });
