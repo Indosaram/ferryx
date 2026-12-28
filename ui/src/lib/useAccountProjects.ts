@@ -466,13 +466,18 @@ export function useAccountProjects(
     // decided is not shown: its host is not listed, and it may have been removed elsewhere.
     const waiting = new Set(unkeyed);
     const duplicateOf = pairedDuplicateMatcher(projects, sshHosts, remoteState);
+    // SSH rows kept beside their twin: they have no key of their own, so removing one is local.
+    const heldOver = new Set<string>();
     for (const project of localProjects) {
       if (keyByWorkspaceId.has(project.workspaceId)) continue;
       // An SSH row of a paired machine whose project is listed above folds into it
       // (`useSshProjectPromotion`); only a live PTY keeps it shown until that session ends.
-      if (!liveSshWorkspaceIds?.has(project.workspaceId) && duplicateOf(project) !== undefined) continue;
+      const folding = duplicateOf(project) !== undefined;
+      if (folding && !liveSshWorkspaceIds?.has(project.workspaceId)) continue;
+      if (folding) heldOver.add(project.workspaceId);
       const key = localKeyOf(project);
-      const shown = key === null || waiting.has(project.workspaceId) ||
+      // The twin's key may be recorded as synced; that must not hide a row with running programs.
+      const shown = folding || key === null || waiting.has(project.workspaceId) ||
         (key === undefined && project.target?.kind !== "pairedDaemon") ||
         (typeof key === "string" && project.target?.kind === "ssh" && !syncedKeys.has(key));
       if (!shown) continue;
@@ -483,6 +488,7 @@ export function useAccountProjects(
       projects: keepStable(stableProjects, projects),
       ownProjects: keepStable(stableOwn, rows && resolved?.ownResolved ? own : null),
       keyByWorkspaceId,
+      heldOver,
       failures,
     };
     // identityVersion and remoteState change what localKeyOf answers for SSH and paired rows.
@@ -509,7 +515,8 @@ export function useAccountProjects(
   }, []);
 
   const keyOf = useCallback(
-    (project: RegisteredProject) => source?.keyByWorkspaceId.get(project.workspaceId) ?? localKeyOf(project) ?? null,
+    (project: RegisteredProject) => source?.heldOver.has(project.workspaceId) ? null
+      : source?.keyByWorkspaceId.get(project.workspaceId) ?? localKeyOf(project) ?? null,
     [localKeyOf, source],
   );
   const entryOf = useCallback((project: RegisteredProject) => {
