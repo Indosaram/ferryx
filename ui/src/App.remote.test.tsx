@@ -10,6 +10,7 @@ const native = vi.hoisted(() => ({
   loadSession: vi.fn(), saveSession: vi.fn(), isTauriRuntime: vi.fn(),
   getTerminalRemoteStatus: vi.fn<typeof import("./lib/tauri").getTerminalRemoteStatus>(),
   retryTerminalRemoteSession: vi.fn(),
+  retryPairedSession: vi.fn<typeof import("./lib/tauri").retryPairedSession>(),
   onTerminalRemoteStatus: vi.fn(),
   remoteStatusHandler: null as null | ((status: import("./lib/types").TerminalRemoteStatus) => void),
   reconnect: null as null | ((sessionId: string) => Promise<void>),
@@ -124,6 +125,9 @@ vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: ({ initialSectio
   <button onClick={onClose}>Close settings</button>
   <button onClick={() => onOpenMachineProject?.({ kind: "pairedDaemon", hostId: "h", generation: "1" }, { page: "machines", filter: "all" })}>Open paired project</button>
 </div> }));
+vi.mock("./components/NativeTerminalPane", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./components/NativeTerminalPane")>(), NativeTerminalPane: () => null,
+}));
 vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTab, onCloseTab, onSplitPane, onSplitWithBrowser, layout, sessions, onReconnectSshSession, onOpenNewShell, onRefreshSessionIdentity }: {
   onAddTab: () => void;
   onCloseTab: (tabId: string) => void;
@@ -152,6 +156,7 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
 </div>; } }));
 
 import { App } from "./App";
+import { TerminalPane } from "./components/TerminalPane";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
 import { getWorkspaceRestoreStatus, resetWorkspaceRestore, setWorkspaceRestoreStatus } from "./state/workspaceRestore";
 import { saveGeneralSettings } from "./lib/generalSettings";
@@ -193,6 +198,7 @@ beforeEach(() => {
   native.listPairedProjectWorktrees.mockResolvedValue([]);
   // clearAllMocks keeps implementations; a connected status from one test must not settle the next.
   native.getTerminalRemoteStatus.mockReset();
+  native.retryPairedSession.mockReset();
   native.isTauriRuntime.mockReturnValue(false);
   const remoteStatusListeners = new Set<(status: import("./lib/types").TerminalRemoteStatus) => void>();
   native.onTerminalRemoteStatus.mockImplementation(async (handler: (status: import("./lib/types").TerminalRemoteStatus) => void) => {
@@ -374,6 +380,47 @@ describe("App SSH project lifecycle", () => {
     cancel();
     await act(async () => { status.resolve(connectedDetails(retained.backendSessionId!, 9)); await status.promise; });
     expect(results).toEqual([{ kind: "pending" }]);
+  });
+  it("takes an SSH pane over from the device that holds it with one press, and never takes it back by itself", async () => {
+    const sessionId = "daemon-session:shared";
+    const heldBy = (holder: string) => ({ state: "disconnected" as const, generation: 0,
+      failure: { kind: "disconnected" as const, message: "CONTROL_CONFLICT", holder, takeover: true } });
+    let paired: import("./lib/types").PairedSessionStatus = heldBy("Studio");
+    native.getTerminalRemoteStatus.mockImplementation(async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired }));
+    native.retryPairedSession.mockImplementation(async () => {
+      paired = { state: "connected", generation: 3, failure: null };
+      return { admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false, actorIdentity: null };
+    });
+    native.spawnTerminalDetailed.mockResolvedValueOnce({ sessionId, daemonEpoch: "7",
+      session: { sessionId, incarnation: "life", cwd: remote.repoRoot, cols: 80, rows: 24, running: true } });
+    seed([remote]);
+    await mount();
+    native.isTauriRuntime.mockReturnValue(true);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /New Terminal/ })); });
+    const pane = () => Object.values(native.sessions)[0]!;
+    await waitFor(() => expect(pane().remoteFailure).toMatchObject({ holder: "Studio", takeover: true }));
+
+    const shown = () => <TerminalPane session={pane()} active onReconnect={native.reconnect!} onOpenNewShell={native.openNewShell!}
+      onRefreshSessionIdentity={native.refresh!} />;
+    const view = render(shown());
+    const notice = within(view.container);
+    expect(notice.getByRole("heading")).toHaveTextContent("Open on Studio");
+    expect(notice.getAllByRole("button")).toEqual([notice.getByRole("button", { name: "Use here" })]);
+    expect(native.retryPairedSession).not.toHaveBeenCalled();
+
+    await act(async () => { fireEvent.click(notice.getByRole("button", { name: "Use here" })); });
+    await waitFor(() => expect(pane().remoteConnectionState).toBe("connected"));
+    expect(native.retryPairedSession.mock.calls).toEqual([[
+      { backendSessionId: sessionId, daemonEpoch: "7", incarnation: "life", takeover: true },
+    ]]);
+
+    paired = heldBy("Laptop");
+    await act(async () => { native.remoteStatusHandler!({ sessionId, replayGap: null, ...heldBy("Laptop") }); });
+    await waitFor(() => expect(pane().remoteFailure).toMatchObject({ holder: "Laptop" }));
+    view.rerender(shown());
+    expect(notice.getByRole("heading")).toHaveTextContent("Open on Laptop");
+    expect(native.retryPairedSession).toHaveBeenCalledTimes(1);
+    expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
   });
   it("suppresses a cancelled SSH Retry callback and cancels when its owner tuple changes", async () => {
     seed([remote]);

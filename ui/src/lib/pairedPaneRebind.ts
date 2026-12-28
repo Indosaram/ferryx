@@ -15,12 +15,14 @@ import {
 } from "./paneContinuity";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { isPairedProxySessionId, resolvePairedStartup } from "./remoteProject";
+import { coalesceListCalls } from "./sshRecovery";
 import { describeTerminal, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
 import type { PaneContinuity, TerminalSession } from "./types";
 
 export type PairedOwnerAdapter = Pick<PairedDaemonProjectAdapter, "context" | "capabilities" | "sessions" | "session">;
 
-type OwnerSessionRow = Awaited<ReturnType<PairedDaemonProjectAdapter["sessions"]>>["sessions"][number];
+type OwnerSessionList = Awaited<ReturnType<PairedDaemonProjectAdapter["sessions"]>>;
+type OwnerSessionRow = OwnerSessionList["sessions"][number];
 
 export type PairedPaneContext = {
   getState: (workspaceId: string) => WorkspaceState | null;
@@ -195,56 +197,26 @@ function resumeUnrecordedPane(
   return true;
 }
 
-const follows = new Map<string, { again: boolean; done: Promise<void> }>();
-
-/**
- * Reads the owner's rows for a pane that is awaiting it: attaches the pane once its process runs,
- * and ends it with the owner's reason when the restore gave up. A change announced while a read is
- * in flight causes one more read.
- */
-export function followRestoringPane(
-  context: PairedPaneContext,
-  project: PairedPaneProject,
-  pane: PairedPaneBinding & { backendSessionId: string },
-): Promise<void> {
-  const key = `${project.workspaceId}\u0000${pane.sessionId}\u0000${pane.backendSessionId}`;
-  const running = follows.get(key);
-  if (running) {
-    running.again = true;
-    return running.done;
-  }
-  const follow = { again: false, done: Promise.resolve() };
-  follows.set(key, follow);
-  follow.done = (async () => {
-    do {
-      follow.again = false;
-      await readRestoringPane(context, project, pane);
-    } while (follow.again);
-  })().finally(() => follows.delete(key));
-  return follow.done;
-}
-
+/** Attaches the pane once its process runs, or ends it with the owner's reason when the restore gave up. */
 async function readRestoringPane(
   context: PairedPaneContext,
+  owner: PairedOwnerAdapter,
   project: PairedPaneProject,
   pane: PairedPaneBinding & { backendSessionId: string },
+  { sessions: rows, completeness }: OwnerSessionList,
 ): Promise<void> {
-  const { workspaceId, remoteWorkspaceId } = project;
+  const { workspaceId } = project;
   const { sessionId, backendSessionId } = pane;
-  const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
-  const ownerId = ownerSessionIdOf(context.getState(workspaceId)?.sessions[sessionId]);
-  if (!hostId || !remoteWorkspaceId || !ownerId) return;
-  const owner = (context.ownerFor ?? pairedOwner)(hostId);
-  if (!owner) return;
-  await owner.capabilities();
-  const { sessions: rows, completeness } = await owner.sessions(remoteWorkspaceId);
   const bound = context.getState(workspaceId)?.sessions[sessionId];
-  if (bound?.backendSessionId !== backendSessionId) return;
+  const ownerId = ownerSessionIdOf(bound);
+  if (!project.remoteWorkspaceId || !ownerId || bound?.backendSessionId !== backendSessionId) return;
   const ownerEnded = bound.continuity?.reason === OWNER_ENDED_REASON;
   if (ownerEnded && completeness !== "complete") return;
   const row = findReplacementRow(rows, ownerId) ?? rows.find((candidate) => candidate.target.sessionId === ownerId);
   if (!row) {
-    if (!ownerEnded || bound.lifecycle !== "exited") await settleLostPairedPane(context, project, pane);
+    if (!ownerEnded || bound.lifecycle !== "exited") {
+      await settleLostPairedPane({ ...context, ownerFor: () => owner }, project, pane);
+    }
   } else {
     await showOwnerRow(context, owner, workspaceId, pane, row);
   }
@@ -278,50 +250,71 @@ export function isHeldElsewhere(session: TerminalSession): boolean {
     session.recoveryState?.phase === "blocked" && session.recoveryState.reason === "CONTROL_CONFLICT";
 }
 
-const heldReads = new Map<string, { again: boolean; done: Promise<void> }>();
+const ownerReads = new Map<string, { again: boolean; done: Promise<void> }>();
 
 /**
- * Reads the owner's rows once for every pane of `hostId` that another device controls. A pane that
- * ended there is shown as ended and a replaced one follows its replacement. One still running keeps
- * waiting for "Use here", held or not: the rows do not say who controls it.
+ * Reads the owner's rows once for every pane of `hostId` that hears nothing by itself: one awaiting
+ * its owner, and one another device controls. A change announced while a read is in flight causes
+ * one more read.
  */
-export function followHeldPanes(
+export function followUnattachedPanes(
   context: PairedPaneContext,
   hostId: string,
   listProjects: () => readonly PairedPaneProject[],
 ): Promise<void> {
-  const running = heldReads.get(hostId);
+  const running = ownerReads.get(hostId);
   if (running) {
     running.again = true;
     return running.done;
   }
   const read = { again: false, done: Promise.resolve() };
-  heldReads.set(hostId, read);
+  ownerReads.set(hostId, read);
   read.done = (async () => {
     do {
       read.again = false;
-      await readHeldPanes(context, hostId, listProjects());
+      await readUnattachedPanes(context, hostId, listProjects());
     } while (read.again);
-  })().finally(() => heldReads.delete(hostId));
+  })().finally(() => ownerReads.delete(hostId));
   return read.done;
 }
 
-async function readHeldPanes(
+async function readUnattachedPanes(
   context: PairedPaneContext,
   hostId: string,
   projects: readonly PairedPaneProject[],
 ): Promise<void> {
-  const held = projects
+  const panes = projects
     .filter((project) => project.target?.kind === "pairedDaemon" && project.target.hostId === hostId)
-    .flatMap(({ workspaceId }) => Object.values(context.getState(workspaceId)?.sessions ?? {})
-      .filter(isHeldElsewhere)
-      .map((session) => ({ workspaceId, sessionId: session.id, backendSessionId: session.backendSessionId! })));
-  if (held.length === 0) return;
+    .flatMap((project) => Object.values(context.getState(project.workspaceId)?.sessions ?? {})
+      .filter((session) => session.backendSessionId && (isHeldElsewhere(session) || isAwaitingOwner(session)))
+      .map((session) => ({ project, held: isHeldElsewhere(session),
+        pane: { sessionId: session.id, backendSessionId: session.backendSessionId! } })));
+  if (panes.length === 0) return;
   const owner = (context.ownerFor ?? pairedOwner)(hostId);
   if (!owner) return;
   await owner.capabilities();
-  const { sessions: rows } = await owner.sessions();
-  for (const { workspaceId, ...pane } of held) {
+  const list = await owner.sessions();
+  // A pane the list does not name asks again before it is lost; those lists are shared as well.
+  const shared = { ...owner, sessions: coalesceListCalls(() => owner.sessions()) };
+  await Promise.all([
+    readHeldPanes(context, owner, panes.filter(({ held }) => held), list.sessions),
+    ...panes.filter(({ held }) => !held).map(({ project, pane }) =>
+      readRestoringPane(context, shared, project, pane, list)
+        .catch((error: unknown) => console.warn("Restoring paired pane is not readable yet:", error))),
+  ]);
+}
+
+/**
+ * A pane that ended on its owner is shown as ended and a replaced one follows its replacement. One
+ * still running keeps waiting for "Use here", held or not: the rows do not say who controls it.
+ */
+async function readHeldPanes(
+  context: PairedPaneContext,
+  owner: PairedOwnerAdapter,
+  held: readonly { project: PairedPaneProject; pane: PairedPaneBinding & { backendSessionId: string } }[],
+  rows: readonly OwnerSessionRow[],
+): Promise<void> {
+  for (const { project: { workspaceId }, pane } of held) {
     // Read again before every change: the user may have pressed "Use here" meanwhile.
     const current = () => {
       const session = context.getState(workspaceId)?.sessions[pane.sessionId];

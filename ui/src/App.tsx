@@ -153,7 +153,7 @@ import {
 } from "./lib/whatsNew";
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
-import { spawnFailureReason } from "./lib/recoveryReasonCopy";
+import { recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -2890,7 +2890,7 @@ function WorkspaceApp({
     voidPromise?: Promise<void>;
     acquire: () => () => void;
   }>>(new Map());
-  const getOrCreateSshOwnerRetryOperation = useCallback((sessionId: string): {
+  const getOrCreateSshOwnerRetryOperation = useCallback((sessionId: string, takeover = false): {
     promise: Promise<import("./lib/types").TerminalRemoteStatus>;
     voidPromise?: Promise<void>;
     acquire: () => () => void;
@@ -2907,7 +2907,7 @@ function WorkspaceApp({
       recoveryToken: session.recoveryToken,
     };
     const key = JSON.stringify([captured.workspaceId, sessionId, captured.backendSessionId, captured.daemonEpoch,
-      captured.incarnation, captured.recoveryKey, captured.recoveryToken]);
+      captured.incarnation, captured.recoveryKey, captured.recoveryToken, takeover]);
     const existing = reconnectingSshRef.current.get(key);
     if (existing) return existing;
     let unsubscribe: (() => void) | undefined;
@@ -2945,8 +2945,19 @@ function WorkspaceApp({
       unsubscribe?.();
       resolveConnected(connectedStatus);
     };
+    const refuse = (code: string) => {
+      if (cancelled || settled) return;
+      settled = true;
+      unsubscribe?.();
+      rejectConnected({ code, message: recoveryReasonCopy(code) ?? "The machine refused this session." });
+    };
     const subscriptionReady = onTerminalRemoteStatus((status) => {
-      if (status.sessionId !== captured.backendSessionId || status.state !== "connected") return;
+      if (status.sessionId !== captured.backendSessionId) return;
+      if (retryAdmitted && status.state === "disconnected" && status.failure?.message === "CONTROL_CONFLICT") {
+        refuse("CONTROL_CONFLICT");
+        return;
+      }
+      if (status.state !== "connected") return;
       connectedStatus = status;
       settleIfConnected();
     }).then((stop) => {
@@ -2955,9 +2966,23 @@ function WorkspaceApp({
     });
     void subscriptionReady.then(async () => {
       if (cancelled || settled) return;
-      const res = await retryTerminalRemoteSession(captured.backendSessionId);
+      if (takeover) {
+        const outcome = await retryPairedSession({
+          backendSessionId: captured.backendSessionId,
+          daemonEpoch: captured.daemonEpoch ?? "",
+          incarnation: captured.incarnation ?? "",
+          takeover,
+        });
+        if (!outcome.admitted) {
+          refuse(outcome.blocked ? localRecoveryBlockReason(outcome.blockedCode) : "OWNER_UNAVAILABLE");
+          return;
+        }
+      } else {
+        const res = await retryTerminalRemoteSession(captured.backendSessionId);
+        if (cancelled || settled) return;
+        if (res.type !== "retryRemoteSessionOk") throw { code: "INVALID_RESPONSE", message: "SSH retry was not admitted" };
+      }
       if (cancelled || settled) return;
-      if (res.type !== "retryRemoteSessionOk") throw { code: "INVALID_RESPONSE", message: "SSH retry was not admitted" };
       retryAdmitted = true;
       settleIfConnected();
       if (cancelled || settled || connectedStatus) return;
@@ -2971,6 +2996,7 @@ function WorkspaceApp({
         console.warn("SSH status read after retry failed; waiting for status event", error);
       }
       const observed = current?.details ?? current?.paired;
+      if (observed?.state === "disconnected" && observed.failure?.message === "CONTROL_CONFLICT") refuse("CONTROL_CONFLICT");
       if (cancelled || settled || connectedStatus || observed?.state !== "connected") return;
       connectedStatus = {
         sessionId: captured.backendSessionId,
@@ -3357,21 +3383,28 @@ function WorkspaceApp({
 
       if (project.target?.kind === "ssh" || isRemoteWorkspaceId(project.workspaceId)) {
         if (!session?.backendSessionId) { onResult({ kind: "cancelled" }); return () => {}; }
-        const captured = {
+        let captured = {
           backendSessionId: session.backendSessionId,
           daemonEpoch: session.daemonEpoch,
           incarnation: session.incarnation,
           recoveryKey: session.recoveryKey,
           recoveryToken: session.recoveryToken,
         };
-        const operation = getOrCreateSshOwnerRetryOperation(sessionId);
-        if (!operation) { onResult({ kind: "cancelled" }); return () => {}; }
+        const takesOver = takeover && isPairedProxySessionId(captured.backendSessionId);
+        let release: (() => void) | undefined;
+        const startRetry = () => {
+          const started = getOrCreateSshOwnerRetryOperation(sessionId, takesOver);
+          release = started?.acquire();
+          return started;
+        };
+        // A takeover is one attach, so it waits until the pane's binding is known to be current.
+        let operation = takesOver ? null : startRetry();
+        if (!takesOver && !operation) { onResult({ kind: "cancelled" }); return () => {}; }
         let live = true;
-        const release = operation.acquire();
         onResult({ kind: "pending" });
         const stopListening = () => {
           live = false;
-          release();
+          release?.();
         };
         const currentOwner = () => {
           const current = stateRef.current.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
@@ -3385,7 +3418,21 @@ function WorkspaceApp({
         const moved = isPairedProxySessionId(captured.backendSessionId)
           ? movedProxyBinding(captured) : Promise.resolve(null);
         void moved.then(async (binding) => {
-          const status = binding ? null : await operation.promise;
+          if (takesOver) {
+            if (!live) return;
+            if (binding && currentOwner()) {
+              dispatchToWorkspace(session.workspaceId, {
+                type: "REBIND_SESSION_BACKEND",
+                sessionId,
+                backendSessionId: captured.backendSessionId,
+                ...binding,
+              });
+              const rebound = stateRef.current.sessions[sessionId];
+              captured = { ...captured, ...binding, recoveryKey: rebound?.recoveryKey, recoveryToken: rebound?.recoveryToken };
+            }
+            operation = currentOwner() ? startRetry() : null;
+          }
+          const status = (binding && !takesOver) || !operation ? null : await operation.promise;
           if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
           const current = currentOwner();
           if (!current) {
@@ -3393,6 +3440,10 @@ function WorkspaceApp({
             return;
           }
           if (!status) {
+            if (takesOver) {
+              onResult({ kind: "cancelled" });
+              return;
+            }
             dispatchToWorkspace(session.workspaceId, {
               type: "REBIND_SESSION_BACKEND",
               sessionId,
@@ -3417,8 +3468,12 @@ function WorkspaceApp({
               reconnectError: null,
             },
           });
-        }).catch(() => { if (live) onResult({ kind: "cancelled" }); });
-        return () => { live = false; stopListening(); };
+        }).catch((error: unknown) => {
+          if (!live) return;
+          const reason = "CONTROL_CONFLICT";
+          onResult(toIpcError(error).code === reason ? { kind: "blocked", reason } : { kind: "cancelled" });
+        });
+        return stopListening;
       }
 
       return requestLocalRecoveryAdmission(project.workspaceId, sessionId, true, onResult);

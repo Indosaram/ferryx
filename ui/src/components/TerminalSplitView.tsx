@@ -43,7 +43,7 @@ import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalize
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
-import { paneHolder } from "../lib/recoveryReasonCopy";
+import { isOpenElsewhere, paneHolder } from "../lib/recoveryReasonCopy";
 import { toast } from "./ui/sonner";
 import { accountProviderOf, useAgentAccountProfiles, type AgentAccountProfile } from "../lib/agentAccounts";
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
@@ -1152,7 +1152,7 @@ function TabGroupView({
         // The machine answers; another device controls the pane.
         continue;
       }
-      if (session.recoveryState?.phase === "blocked") {
+      if (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session)) {
         state = "blocked";
       } else if (
         session.recoveryState?.phase === "recovering" ||

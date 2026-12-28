@@ -106,7 +106,14 @@ describe("shell replacement", () => {
       recoveryState: { phase: "blocked", reason: "identity conflict" },
     };
     const spawnNoop = vi.fn();
-    for (const target of [connected, blocked]) {
+    // Replacing it would close a session another device is using.
+    const openElsewhere: TerminalSession = {
+      ...connected,
+      remoteConnectionState: "disconnected",
+      remoteAutoRetryPaused: true,
+      remoteFailure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true },
+    };
+    for (const target of [connected, blocked, openElsewhere]) {
       await expect(
         replaceExitedShellSession("pane", { getSessions: () => ({ pane: target }), spawn: spawnNoop, dispatch: vi.fn() }, { allowSshEscape: true }),
       ).rejects.toMatchObject({ code: "AGENT_RESUME_INVALID" });

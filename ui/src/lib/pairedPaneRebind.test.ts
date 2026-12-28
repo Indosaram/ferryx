@@ -3,7 +3,7 @@ import { remoteHostStore } from "../state/remoteHostStore";
 import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "../state/workspaceStore";
 import { clearPendingAutoResumes, collectAutoResumeCandidates, startAgentAutoResumeWatcher } from "./agentAutoResume";
 import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./paneContinuity";
-import { followOwnerSession, followRestoringPane, isAwaitingOwner, settleLostPairedPane, type PairedOwnerAdapter } from "./pairedPaneRebind";
+import { followOwnerSession, followUnattachedPanes, isAwaitingOwner, settleLostPairedPane, type PairedOwnerAdapter, type PairedPaneContext } from "./pairedPaneRebind";
 import type { PaneContinuity, TerminalSession } from "./types";
 
 vi.mock("./tauri", async (importOriginal) => ({
@@ -33,6 +33,8 @@ function workspace(session: TerminalSession) {
 }
 
 const binding = { sessionId: "pane", backendSessionId: "proxy-old" };
+const readPanes = (context: PairedPaneContext, owned: typeof project, _pane: typeof binding) =>
+  followUnattachedPanes(context, HOST, () => [owned]);
 
 function oldOwnerState() {
   notePaneContinuitySupport(HOST, []);
@@ -156,11 +158,11 @@ describe("paired pane loss and rebind", () => {
     expect(isAwaitingOwner(context.session())).toBe(true);
 
     sessions.mockResolvedValue({ sessions: [row], completeness: "partial" });
-    await followRestoringPane(context, project, binding);
+    await readPanes(context, project, binding);
     expect(context.session().continuity?.reason).toBe("endedByOwner");
 
     sessions.mockResolvedValue({ sessions: [row], completeness: "complete" });
-    await followRestoringPane(context, project, binding);
+    await readPanes(context, project, binding);
     expect(context.session()).toMatchObject({ backendSessionId: "proxy-new", ownerSessionId: "remote-2",
       continuity: { state: "restored", owned: true } });
     expect(context.session().lifecycle).not.toBe("exited");
@@ -173,8 +175,8 @@ describe("paired pane loss and rebind", () => {
 
   it.each([
     ["settling its loss", lost(), settleLostPairedPane],
-    ["following its restore", { ...lost(), lifecycle: "starting" as const, continuity: { state: "restoring" as const, owned: true } }, followRestoringPane],
-    ["reading a pane already shown as ended", { ...lost(), lifecycle: "exited" as const, continuity: unrecorded }, followRestoringPane],
+    ["following its restore", { ...lost(), lifecycle: "starting" as const, continuity: { state: "restoring" as const, owned: true } }, readPanes],
+    ["reading a pane already shown as ended", { ...lost(), lifecycle: "exited" as const, continuity: unrecorded }, readPanes],
   ])("resumes an agent the owner has no record of exactly once, when %s", async (_how, session, read) => {
     vi.useFakeTimers();
     notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
@@ -216,7 +218,7 @@ describe("paired pane loss and rebind", () => {
     const context = { ...workspace({ ...lost(), ...overrides }), ownerFor: () => endedOwner(continuity as PaneContinuity) };
 
     await settleLostPairedPane(context, project, binding);
-    await followRestoringPane(context, project, binding);
+    await readPanes(context, project, binding);
 
     expect(context.session()).toMatchObject({ lifecycle: "exited", backendSessionId: "proxy-old", continuity });
     expect(collectAutoResumeCandidates(context.getState())).toEqual([]);
