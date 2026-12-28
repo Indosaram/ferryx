@@ -882,7 +882,7 @@ export type WorkspaceServices = {
   /** Optional daemon inventory; lets a click re-attach a session that already runs in a worktree
    *  and lets a worktree refresh keep sessions whose worktree is gone. Absent means "unknown". */
   listTerminalSessions?: () => Promise<TerminalSessionSummary[]>;
-  closeTerminal: (sessionId: string) => Promise<void>;
+  closeTerminal: (sessionId: string, options?: { removePanes?: boolean }) => Promise<void>;
   waitForTerminalExit: (sessionId: string, timeoutMs: number) => Promise<void>;
   writeTerminal?: (request: { sessionId: string; data: string }) => Promise<void>;
   splitOperation?: (request: import("../lib/types").SplitOperationRequest) => Promise<import("../lib/types").SplitOperationResponse>;
@@ -973,6 +973,8 @@ export type WorkspaceAction =
       tabId: string;
       replacement?: { tab: WorkspaceTab; session?: TerminalSession };
     }
+  /** The user closed a session: every pane showing it goes, in every parked layout. */
+  | { type: "SESSION_CLOSED"; sessionId: string; backendSessionId: string | null }
   | { type: "UPDATE_BROWSER_TAB"; tabId: string; browserId?: string; updates: Partial<BrowserTab> }
   | { type: "ACTIVATE_TAB"; tabId: string }
   | { type: "UPDATE_FILE_TAB"; tabId: string; line: number | null; col: number | null; path?: string; remote?: FilePreviewOpenRequest["remote"] }
@@ -3083,6 +3085,24 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
+  /** Removes every pane of a closed session, parked worktrees and workspaces included. */
+  const removeSessionPanes = useCallback(
+    (session: TerminalSession) => {
+      // A local split still being cancelled owns its pane until the cancellation settles.
+      if (localSplitIntent(session)) return;
+      const action: WorkspaceAction = {
+        type: "SESSION_CLOSED",
+        sessionId: session.id,
+        backendSessionId: session.backendSessionId,
+      };
+      dispatch(action);
+      for (const [owner] of listWorkspaceSnapshots()) {
+        if (owner !== mountedWorkspaceIdRef.current) dispatchToOwner(action, owner);
+      }
+    },
+    [dispatch, dispatchToOwner],
+  );
+
   const closeTab = useCallback(
     async (tabId: string) => {
       const snapshot = stateRef.current;
@@ -3098,35 +3118,49 @@ function useWorkspaceStoreCore({
       const disposableSessions = getDisposableSessionsForTab(snapshot, tabId);
       // Fence SSH recovery synchronously before issuing any backend close so the daemon's
       // closing Disconnected status event cannot trigger an automatic SSH reconnect.
+      const resumeRecovery = new Map<TerminalSession, () => void>();
       for (const session of disposableSessions) {
-        if (session.backendSessionId) sshRecoveryRef.current?.closeSession(session.backendSessionId);
+        if (!session.backendSessionId) continue;
+        if (closeCanBeRefused(session)) {
+          const resume = sshRecoveryRef.current?.suspendSession(session.backendSessionId);
+          if (resume) resumeRecovery.set(session, resume);
+        } else {
+          sshRecoveryRef.current?.closeSession(session.backendSessionId);
+        }
       }
-      const healthy = snapshot.layout.tabs.length === 1 && !disposableSessions.some((session) => localSplitIntent(session))
-        ? disposableSessions.filter(isHealthyLocalPty)
-        : [];
-      if (healthy.length > 0) {
-        // Only a healthy local PTY holds a writer the next tab must wait for. A connecting,
-        // reconnecting, lost, exited, or remote session has none, and its close may reject or
-        // never settle, so it must not hold the tab open; even the healthy wait is bounded.
-        const results = await Promise.allSettled(healthy.map((session) => withTimeout(
-          closeBackendSessionAndWait(session, services),
-          LAST_TAB_EXIT_TIMEOUT_MS,
-          "closeTab.lastTabExit",
-        )));
-        warnRejectedCloses(results, healthy);
-        dispatch({ type: "CLOSE_TAB", tabId });
-        const rest = disposableSessions.filter((session) => !healthy.includes(session));
-        warnRejectedCloses(
-          await Promise.allSettled(rest.map((session) => closeBackendSession(session, services))),
-          rest,
-        );
-      } else {
-        dispatch({ type: "CLOSE_TAB", tabId });
-        warnRejectedCloses(
-          await Promise.allSettled(disposableSessions.map((session) => closeBackendSession(session, services))),
-          disposableSessions,
-        );
+      const lastTab = snapshot.layout.tabs.length === 1 && !disposableSessions.some((session) => localSplitIntent(session));
+      const awaited = disposableSessions.filter(closeCanBeRefused);
+      // The last tab also waits for a healthy local PTY to exit: the next tab needs its writer.
+      const errors = await Promise.all(awaited.map((session) => refusedClose(
+        lastTab && isHealthyLocalPty(session)
+          ? closeBackendSessionAndWait(session, services)
+          : closeBackendSession(session, services, { removePanes: true }),
+        (error) => showCloseError(error),
+      )));
+      awaited.forEach((session, index) => {
+        if (errors[index] != null) resumeRecovery.get(session)?.();
+        else if (session.backendSessionId) sshRecoveryRef.current?.closeSession(session.backendSessionId);
+      });
+      const refused = awaited.filter((_, index) => errors[index] != null);
+      if (refused.length > 0) {
+        showCloseError(errors.find((error) => error != null), () => {
+          for (const session of refused) {
+            if (session.backendSessionId) sshRecoveryRef.current?.closeSession(session.backendSessionId);
+            removeSessionPanes(session);
+          }
+        });
+        for (const session of awaited) {
+          if (!refused.includes(session)) removeSessionPanes(session);
+        }
+        return;
       }
+      dispatch({ type: "CLOSE_TAB", tabId });
+      for (const session of disposableSessions) removeSessionPanes(session);
+      const rest = disposableSessions.filter((session) => !awaited.includes(session));
+      warnRejectedCloses(
+        await Promise.allSettled(rest.map((session) => closeBackendSession(session, services, { removePanes: true }))),
+        rest,
+      );
 
       // Only after CLOSE_TAB removes the layout references, tear down any collected
       // browser whose id is no longer referenced anywhere.
@@ -3142,7 +3176,7 @@ function useWorkspaceStoreCore({
       );
       releaseOrphanPreviews(stateRef.current);
     },
-    [dispatch, services],
+    [dispatch, removeSessionPanes, services],
   );
 
   const closePane = useCallback(
@@ -3163,12 +3197,28 @@ function useWorkspaceStoreCore({
         : "";
       // Closing one pane of a split works for every tab kind; the reducer re-types the tab when
       // the closed leaf was its last terminal pane, so `tab.sessionId` never dangles.
-      dispatch({ type: "CLOSE_PANE", tabId, leafId });
-      releaseOrphanPreviews(stateRef.current);
-      if (closingSessionId && !isSessionReferenced(stateRef.current, closingSessionId)) {
-        if (closingSession?.backendSessionId) sshRecoveryRef.current?.closeSession(closingSession.backendSessionId);
-        await closeBackendSession(closingSession, services);
+      const backendId = closingSession?.backendSessionId;
+      const awaited = closingSession != null && closeCanBeRefused(closingSession);
+      const resume = awaited && backendId ? sshRecoveryRef.current?.suspendSession(backendId) : undefined;
+      if (awaited) {
+        const error = await refusedClose(
+          closeBackendSession(closingSession, services, { removePanes: true }),
+          (late) => showCloseError(late),
+        );
+        if (error != null) {
+          resume?.();
+          showCloseError(error, () => {
+            if (backendId) sshRecoveryRef.current?.closeSession(backendId);
+            removeSessionPanes(closingSession);
+          });
+          return;
+        }
       }
+      if (backendId) sshRecoveryRef.current?.closeSession(backendId);
+      dispatch({ type: "CLOSE_PANE", tabId, leafId });
+      if (closingSession) removeSessionPanes(closingSession);
+      releaseOrphanPreviews(stateRef.current);
+      if (!awaited) await closeBackendSession(closingSession, services, { removePanes: true });
       // Browser pane leaves carry no session; their native child webview must be torn
       // down here once the last layout reference to the browser id is gone.
       if (closingBrowserId && !isBrowserIdReferenced(stateRef.current, closingBrowserId)) {
@@ -3176,7 +3226,7 @@ function useWorkspaceStoreCore({
         await closeBrowser(closingBrowserId);
       }
     },
-    [closeTab, dispatch, services],
+    [closeTab, dispatch, removeSessionPanes, services],
   );
 
   const closeTabs = useCallback(
@@ -5284,6 +5334,42 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       delete activityBySessionId[closingSessionId];
       return { ...candidateState, sessions, activityBySessionId };
     }
+    case "SESSION_CLOSED": {
+      const closed = new Set([action.sessionId]);
+      for (const session of Object.values(state.sessions)) {
+        if (action.backendSessionId && session.backendSessionId === action.backendSessionId) closed.add(session.id);
+      }
+      let next = state;
+      for (const layout of [state.layout, ...Object.values(state.worktreeLayouts ?? {})]) {
+        for (const tab of layout.tabs) {
+          const tabLayout = layout.layoutsByTabId[tab.id];
+          const all = tabLayout ? collectLeafIds(tabLayout.root) : [];
+          const leafIds = all.filter((leafId) => closed.has(tabLayout?.sessionIdsByLeafId[leafId] ?? ""));
+          const ownsSession = tab.sessionId != null && closed.has(tab.sessionId);
+          if (leafIds.length === 0 && !(ownsSession && all.length === 0)) continue;
+          // A pinned tab left with no pane would only be blank, so it closes too.
+          if (leafIds.length === all.length) {
+            next = workspaceReducer(next, { type: "CLOSE_TAB", tabId: tab.id });
+            continue;
+          }
+          next = updateLayoutHoldingTab(next, tab.id, (current) => {
+            let updated = current;
+            for (const leafId of leafIds) updated = layoutReducer(updated, { type: "CLOSE_PANE", tabId: tab.id, leafId });
+            return updated;
+          });
+        }
+      }
+      const sessions = { ...next.sessions };
+      const activityBySessionId = { ...(next.activityBySessionId ?? {}) };
+      let changed = next !== state;
+      for (const sessionId of closed) {
+        if (!sessions[sessionId] || localSplitIntent(sessions[sessionId])) continue;
+        delete sessions[sessionId];
+        delete activityBySessionId[sessionId];
+        changed = true;
+      }
+      return changed ? { ...next, sessions, activityBySessionId } : state;
+    }
     case "BROWSER_SESSION_GONE": {
       // Only browser leaves showing this session go. A terminal pane in the same tab keeps its
       // session (no PTY is closed here), and a tab left with no pane at all is closed outright,
@@ -6770,7 +6856,6 @@ function getDisposableSessionsForTab(state: WorkspaceState, tabId: string): Term
   const result: TerminalSession[] = [];
   const seenBackends = new Set<string>();
   for (const sessionId of getTabSessionIds(state, tabId)) {
-    if (isSessionReferencedOutsideTab(state, sessionId, tabId)) continue;
     const session = state.sessions[sessionId];
     if (!session) continue;
     const key = session.backendSessionId ?? session.id;
@@ -6803,21 +6888,15 @@ export function getLiveSessionsForTab(state: WorkspaceState, tabId: string): Ter
   return getDisposableSessionsForTab(state, tabId).filter(isLiveBackendSession);
 }
 
-/** Every session the given tabs own that closing all of them would dispose of. */
+/** Every session the given tabs show: closing them ends each one, wherever else it is shown. */
 export function getSessionsForTabs(state: WorkspaceState, tabIds: readonly string[]): TerminalSession[] {
   const closing = new Set(tabIds);
   const closingSessions = new Set<string>();
   for (const tabId of closing) {
     for (const sessionId of getTabSessionIds(state, tabId)) closingSessions.add(sessionId);
   }
-  const survivors = new Set<string>();
-  for (const tab of getAllTabs(state)) {
-    if (closing.has(tab.id)) continue;
-    for (const sessionId of getTabSessionIds(state, tab.id)) survivors.add(sessionId);
-  }
   const result: TerminalSession[] = [];
   for (const sessionId of closingSessions) {
-    if (survivors.has(sessionId)) continue;
     const session = state.sessions[sessionId];
     if (session) result.push(session);
   }
@@ -6834,9 +6913,6 @@ export function getLiveSessionsForPane(state: WorkspaceState, tabId: string, lea
   if (tabLayout.root.type === "leaf") return getLiveSessionsForTab(state, tabId);
   const sessionId = tabLayout.sessionIdsByLeafId?.[leafId];
   if (!sessionId) return [];
-  const sharingLeaves = Object.values(tabLayout.sessionIdsByLeafId ?? {}).filter((id) => id === sessionId);
-  if (sharingLeaves.length > 1) return [];
-  if (isSessionReferencedOutsideTab(state, sessionId, tabId)) return [];
   const session = state.sessions[sessionId];
   if (!session || !isLiveBackendSession(session)) return [];
   return [session];
@@ -7097,14 +7173,63 @@ function isAmbiguousRendererTransportError(error: unknown): boolean {
   return code === undefined || code === "UNKNOWN";
 }
 
-async function closeBackendSession(session: TerminalSession | undefined, services: WorkspaceServices) {
+/**
+ * Whether a refused close of `session` must keep its panes. A session with no reachable backend
+ * cannot answer, so its panes go at once.
+ */
+function closeCanBeRefused(session: TerminalSession): boolean {
+  if (!session.backendSessionId || localSplitIntent(session)) return false;
+  if (session.lifecycle === "exited" || session.lifecycle === "failed" || session.lifecycle === "starting") return false;
+  if (session.remoteConnectionState != null && session.remoteConnectionState !== "connected") return false;
+  return session.reconnectLifecycle == null || session.reconnectLifecycle === "idle";
+}
+
+/**
+ * Returns the error of a refused close. A close that has not answered in time counts as accepted
+ * for now; a refusal that arrives later goes to `onLateRefusal`.
+ */
+async function refusedClose(close: Promise<void>, onLateRefusal: (error: unknown) => void): Promise<unknown> {
+  let timedOut = false;
+  void close.catch((error: unknown) => {
+    if (timedOut && toIpcError(error).code !== "SESSION_NOT_FOUND") onLateRefusal(error);
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve(null);
+    }, LAST_TAB_EXIT_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([close.then(() => null), timeout]);
+  } catch (error) {
+    return toIpcError(error).code === "SESSION_NOT_FOUND" ? null : error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** `removeHere` drops the panes from this view only, for a host that cannot be reached to close. */
+function showCloseError(error: unknown, removeHere?: () => void) {
+  const message = `Could not close the session, it may still be running: ${toIpcError(error).message}`;
+  if (removeHere) toast.error(message, { action: { label: "Remove from this view", onClick: removeHere } });
+  else toast.error(message);
+}
+
+async function closeBackendSession(
+  session: TerminalSession | undefined,
+  services: WorkspaceServices,
+  options?: { removePanes?: boolean },
+) {
   if (session && localSplitIntent(session)) {
     await cancelLocalSplit(session.id);
     return;
   }
   if (!session?.backendSessionId) return;
   try {
-    await services.closeTerminal(session.backendSessionId);
+    await (options
+      ? services.closeTerminal(session.backendSessionId, options)
+      : services.closeTerminal(session.backendSessionId));
   } finally {
     terminalEventBus.clearSession(session.backendSessionId);
   }
@@ -7144,9 +7269,10 @@ async function closeBackendSessionAndWait(session: TerminalSession | undefined, 
   }
   if (!session?.backendSessionId) return;
   const backendSessionId = session.backendSessionId;
-  const exitPromise = services.waitForTerminalExit(backendSessionId, LAST_TAB_EXIT_TIMEOUT_MS);
+  // An exit that is not seen in time does not make an accepted close a refused one.
+  const exitPromise = services.waitForTerminalExit(backendSessionId, LAST_TAB_EXIT_TIMEOUT_MS).catch(() => undefined);
   try {
-    await services.closeTerminal(backendSessionId);
+    await services.closeTerminal(backendSessionId, { removePanes: true });
     await exitPromise;
   } finally {
     terminalEventBus.clearSession(backendSessionId);

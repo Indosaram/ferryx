@@ -6325,7 +6325,21 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
+    /// Ends a session and leaves every layout alone: restarts and cleanup.
     pub async fn close_terminal(&self, session_id: &str) -> Result<(), IpcError> {
+        self.close_terminal_with(session_id, false).await
+    }
+
+    /// A user close: the session ends and its panes leave every layout that shows it.
+    pub async fn close_terminal_everywhere(&self, session_id: &str) -> Result<(), IpcError> {
+        self.close_terminal_with(session_id, true).await
+    }
+
+    async fn close_terminal_with(
+        &self,
+        session_id: &str,
+        remove_panes: bool,
+    ) -> Result<(), IpcError> {
         if session_id.starts_with("daemon-session:") {
             // P12 (round 2): a failed descriptor lookup must not silently skip
             // the remote close — local close is then not proof that the remote
@@ -6336,6 +6350,24 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             {
                 Ok(Some(descriptor)) => {
                     let cleanup_req_id = uuid::Uuid::new_v4().to_string();
+                    // An older host refuses the unknown key, so it gets a bare close.
+                    let flagged = remove_panes
+                        && self
+                            .paired_host_operation(crate::paired_host::client::OperationRequest {
+                                host_id: descriptor.host_id.clone(),
+                                generation: descriptor.generation,
+                                operation: crate::paired_host::client::Operation::Capabilities,
+                            })
+                            .await
+                            .is_ok_and(|answer| {
+                                matches!(
+                                    answer.result,
+                                    crate::paired_host::client::OperationResult::Capabilities(capabilities)
+                                        if capabilities.capabilities.iter().any(|name| {
+                                            name == crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY
+                                        })
+                                )
+                            });
                     let close_op = crate::paired_host::client::OperationRequest {
                         host_id: descriptor.host_id.clone(),
                         generation: descriptor.generation,
@@ -6344,6 +6376,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                             request: crate::remote::machine_protocol::CloseSessionRequest {
                                 request_id: cleanup_req_id.clone(),
                                 daemon_epoch: descriptor.target.daemon_epoch,
+                                remove_panes: flagged,
                             },
                         },
                     };
@@ -6453,6 +6486,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         let resp = self
             .send_request(DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                remove_panes,
             })
             .await?;
 

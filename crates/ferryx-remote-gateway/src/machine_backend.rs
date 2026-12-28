@@ -198,6 +198,8 @@ pub struct MachineClose<'a> {
     pub digest: &'a str,
     pub id: &'a str,
     pub expected_epoch: Epoch,
+    /// A user close: any machine device may end the session, and its layout leaves go with it.
+    pub remove_panes: bool,
     pub check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 

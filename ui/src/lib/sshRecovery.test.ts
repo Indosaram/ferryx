@@ -1329,6 +1329,7 @@ describe("SSH recovery", () => {
     expect(status).toHaveBeenCalledTimes(2);
 
     // 2. Session is closed via closeSession:
+    recovery.suspendSession("stable")();
     recovery.closeSession("stable");
 
     // 3. Now held probe resolves; await completion:

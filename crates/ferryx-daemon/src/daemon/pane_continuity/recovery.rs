@@ -363,32 +363,19 @@ pub(crate) fn name_current_ids(tabs: &mut [SharedTab], records: &BTreeMap<String
     }
 }
 
-/// `pane` without the leaves of closed and exited panes; the sibling takes a removed leaf's place.
-fn without_ended(pane: SharedPane, records: &BTreeMap<String, PaneRecord>) -> Option<SharedPane> {
+/// `pane` without the leaves `gone` names; the sibling takes a removed leaf's place.
+fn without(pane: SharedPane, gone: &dyn Fn(&str) -> bool) -> Option<SharedPane> {
     match pane {
         SharedPane::Leaf {
             ref backend_session_id,
             ..
-        } => match records.get(backend_session_id).map(|record| record.state) {
-            Some(state @ (PaneState::Closed | PaneState::Exited)) => {
-                tracing::info!(
-                    session_id = %backend_session_id,
-                    ?state,
-                    "Removed an ended pane from the shared layout"
-                );
-                None
-            }
-            _ => Some(pane),
-        },
+        } => (!gone(backend_session_id)).then_some(pane),
         SharedPane::Split {
             direction,
             ratio,
             first,
             second,
-        } => match (
-            without_ended(*first, records),
-            without_ended(*second, records),
-        ) {
+        } => match (without(*first, gone), without(*second, gone)) {
             (Some(first), Some(second)) => Some(SharedPane::Split {
                 direction,
                 ratio,
@@ -403,15 +390,29 @@ fn without_ended(pane: SharedPane, records: &BTreeMap<String, PaneRecord>) -> Op
 fn plan_tabs(tabs: &[SharedTab], records: &BTreeMap<String, PaneRecord>) -> Vec<SharedTab> {
     let mut tabs = tabs.to_vec();
     name_current_ids(&mut tabs, records);
-    tabs.into_iter()
+    remove_leaves(&mut tabs, &|session_id| {
+        let state = records.get(session_id).map(|record| record.state);
+        let ended = matches!(state, Some(PaneState::Closed | PaneState::Exited));
+        if ended {
+            tracing::info!(session_id, ?state, "Removed an ended pane from the shared layout");
+        }
+        ended
+    });
+    tabs
+}
+
+/// Drops the leaves `gone` names, and every tab that this leaves without a pane.
+pub(crate) fn remove_leaves(tabs: &mut Vec<SharedTab>, gone: &dyn Fn(&str) -> bool) {
+    *tabs = std::mem::take(tabs)
+        .into_iter()
         .filter_map(|mut tab| match tab.pane_tree.take() {
             None => Some(tab),
             Some(tree) => {
-                tab.pane_tree = Some(without_ended(tree, records)?);
+                tab.pane_tree = Some(without(tree, gone)?);
                 Some(tab)
             }
         })
-        .collect()
+        .collect();
 }
 
 /// Blocking. Makes every layout name the current ids and drop ended panes, raising the revision

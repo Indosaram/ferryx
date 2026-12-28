@@ -1134,6 +1134,7 @@ async fn resolve_pending_create_terminal<L: DaemonLifecycle>(
                 let close_req = machine_protocol::CloseSessionRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     daemon_epoch: session.target.daemon_epoch,
+                    remove_panes: false,
                 };
                 let close_res = client
                     .paired_host_operation(OperationRequest {
@@ -1304,6 +1305,7 @@ pub async fn reconcile_ambiguous_create<L: DaemonLifecycle>(
                             let close_req = machine_protocol::CloseSessionRequest {
                                 request_id: uuid::Uuid::new_v4().to_string(),
                                 daemon_epoch: session.target.daemon_epoch,
+                                remove_panes: false,
                             };
                             let _ = daemon_client
                                 .paired_host_operation(OperationRequest {
@@ -1568,6 +1570,7 @@ pub async fn execute_cleanup_close<L: DaemonLifecycle>(
     let close_req = machine_protocol::CloseSessionRequest {
         request_id: cleanup_request_id.clone(),
         daemon_epoch,
+        remove_panes: false,
     };
     let op_req = OperationRequest {
         host_id: host_id.to_string(),
@@ -1708,6 +1711,7 @@ pub async fn reap_cleanup_unknowns<L: DaemonLifecycle>(daemon_client: &DaemonCli
                     let close_req = machine_protocol::CloseSessionRequest {
                         request_id: retry_req_id,
                         daemon_epoch: item.daemon_epoch,
+                        remove_panes: false,
                     };
                     let retry_op = OperationRequest {
                         host_id: item.host_id.clone(),

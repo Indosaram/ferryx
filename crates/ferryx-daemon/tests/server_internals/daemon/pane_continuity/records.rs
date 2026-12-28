@@ -460,6 +460,7 @@ mod spawned {
         AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
     };
     use ferryx_daemon::daemon::session_service::SpawnOptions;
+    use ferryx_daemon_client::remote::machine_protocol::SharedTab;
 
     fn options() -> SpawnOptions {
         SpawnOptions {
@@ -680,6 +681,7 @@ mod spawned {
                 digest: "close",
                 id: &id,
                 expected_epoch: issued.daemon_epoch,
+                remove_panes: false,
                 check: Arc::new(move || match calls.fetch_add(1, Ordering::SeqCst) {
                     0..=3 => Ok(()),
                     _ => Err("kill refused".into()),
@@ -867,6 +869,7 @@ mod spawned {
                 digest: "abandoned",
                 id: &id,
                 expected_epoch: issued.daemon_epoch,
+                remove_panes: false,
                 check: Arc::new(|| Ok(())),
             },
         ))
@@ -957,6 +960,157 @@ mod spawned {
             .process_ended(&id, Some(0), false)
             .await;
         assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Running);
+    }
+
+    fn leaf(session_id: &str) -> serde_json::Value {
+        serde_json::json!({ "type": "leaf", "leafId": session_id, "backendSessionId": session_id })
+    }
+
+    fn split(first: &str, second: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "split", "direction": "horizontal", "ratio": 0.5,
+            "first": leaf(first), "second": leaf(second),
+        })
+    }
+
+    fn tab(id: &str, pinned: bool, tree: serde_json::Value) -> SharedTab {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "kind": "terminal", "label": id, "pinned": pinned, "paneTree": tree,
+        }))
+        .unwrap()
+    }
+
+    async fn close_from_phone(
+        daemon: &Daemon,
+        id: &str,
+        epoch: u64,
+        remove_panes: bool,
+    ) -> Result<(), String> {
+        daemon
+            .service
+            .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
+                device: "phone",
+                request: &uuid::Uuid::new_v4().to_string(),
+                digest: "close",
+                id,
+                expected_epoch: ferryx_foundation::scoped_contracts::Epoch(epoch),
+                remove_panes,
+                check: Arc::new(|| Ok(())),
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn shared_session_close_ends_a_desktop_pane_and_every_leaf() {
+        let daemon = daemon_running("exec sleep 60");
+        let shared = spawn(&daemon).await;
+        let other = spawn(&daemon).await;
+        let tabs = vec![
+            tab("split", false, split(&shared, &other)),
+            tab("alone", false, leaf(&shared)),
+            tab("pinned", true, split(&shared, &other)),
+        ];
+        let service = &daemon.service;
+        service
+            .put_layout_for("ws", None, 0, tabs.clone())
+            .await
+            .unwrap();
+        service
+            .put_layout_for("ws", Some("wt:feature"), 0, vec![tab("parked", false, leaf(&shared))])
+            .await
+            .unwrap();
+
+        close_from_phone(&daemon, &shared, service.epoch, true)
+            .await
+            .unwrap();
+
+        assert!(!service.terminal_service.list_sessions().contains(&shared));
+        let survivors = vec![
+            tab("split", false, leaf(&other)),
+            tab("pinned", true, leaf(&other)),
+        ];
+        let main = service.layout_for("ws", None);
+        assert_eq!((main.revision, main.tabs), (2, survivors.clone()));
+        assert!(service.layout_for("ws", Some("wt:feature")).tabs.is_empty());
+        // A client that had not seen the close publishes its old tree.
+        let late = service.put_layout_for("ws", None, 2, tabs).await.unwrap();
+        assert_eq!(late.tabs, survivors);
+        service.handle_close(&other).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_session_close_bare_or_with_a_bad_epoch_is_refused() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let epoch = daemon.service.epoch;
+        for bad in [0, epoch + 1] {
+            let refused = close_from_phone(&daemon, &id, bad, true).await;
+            assert_eq!(refused.unwrap_err(), "STALE_EPOCH");
+        }
+        let bare = close_from_phone(&daemon, &id, epoch, false).await;
+        assert_eq!(bare.unwrap_err(), "SESSION_NOT_FOUND");
+        assert!(daemon.service.terminal_service.list_sessions().contains(&id));
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_session_close_removes_a_pane_with_no_process() {
+        let daemon = Daemon::new();
+        daemon.seed(pane("gone")).await;
+        daemon
+            .service
+            .put_layout_for("ws", None, 0, vec![tab("t", false, leaf("gone"))])
+            .await
+            .unwrap();
+        close_from_phone(&daemon, "gone", daemon.service.epoch, true)
+            .await
+            .unwrap();
+        assert_eq!(daemon.on_disk("gone").unwrap().state, PaneState::Closed);
+        assert!(daemon.service.layout_for("ws", None).tabs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_session_close_ends_a_pane_that_is_only_a_record_or_a_leaf() {
+        let daemon = Daemon::new();
+        for (id, state) in [("restoring", PaneState::Restoring), ("failed", PaneState::Failed)] {
+            let mut record = pane(id);
+            record.state = state;
+            daemon.seed(record).await;
+        }
+        let tabs = ["restoring", "failed", "leaf-only"]
+            .map(|id| tab(id, false, leaf(id)))
+            .to_vec();
+        daemon.service.put_layout_for("ws", None, 0, tabs).await.unwrap();
+        for id in ["restoring", "failed", "leaf-only"] {
+            close_from_phone(&daemon, id, daemon.service.epoch, false)
+                .await
+                .unwrap();
+        }
+        for id in ["restoring", "failed"] {
+            assert_eq!(daemon.on_disk(id).unwrap().state, PaneState::Closed);
+        }
+        assert!(daemon.service.layout_for("ws", None).tabs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_session_close_retries_a_layout_write_that_failed() {
+        let daemon = Daemon::new();
+        let put = daemon
+            .service
+            .put_layout_for("ws", None, 0, vec![tab("t", false, leaf("gone"))])
+            .await
+            .unwrap();
+        let layouts = daemon.root.path().join("pane-layouts.v1.json");
+        std::fs::remove_file(&layouts).unwrap();
+        std::fs::create_dir(&layouts).unwrap();
+        daemon.service.remove_panes_of(vec!["gone".into()]).await;
+        assert_eq!(daemon.service.layout_for("ws", None).revision, put.revision);
+        std::fs::remove_dir(&layouts).unwrap();
+        let layout = daemon
+            .service
+            .wait_layout_for("ws", None, put.revision, BOUND)
+            .await;
+        assert!(layout.tabs.is_empty());
     }
 
     #[tokio::test]

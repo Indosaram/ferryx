@@ -913,7 +913,7 @@ async fn control_close_parked_after_session_removal_defers_exit_until_its_guard_
     let serving = tokio::spawn(async move { handler.handle_client(server_side).await });
     let (read_half, mut write_half) = tokio::io::split(client);
     let mut reader = BufReader::new(read_half);
-    let mut json = serde_json::to_string(&DaemonRequest::Close { session_id }).unwrap();
+    let mut json = serde_json::to_string(&DaemonRequest::Close { session_id, remove_panes: false }).unwrap();
     json.push('\n');
     write_half.write_all(json.as_bytes()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), park.0.notified())
@@ -1009,7 +1009,7 @@ async fn control_retire_when_idle_with_live_session_exits_after_it_closes() {
         "no exit while a session is live"
     );
     assert!(!fixture.marker().exists());
-    let response = data_exchange(&fixture.server, DaemonRequest::Close { session_id }).await;
+    let response = data_exchange(&fixture.server, DaemonRequest::Close { session_id, remove_panes: false }).await;
     assert!(matches!(response, DaemonResponse::CloseOk), "{response:?}");
     assert_eq!(fixture.await_exit().await, 0);
     assert!(fixture.marker().exists());
@@ -1035,7 +1035,7 @@ async fn control_retire_when_idle_parked_spawn_session_keeps_daemon_alive_until_
         "the released spawn's session is live"
     );
     assert!(fixture.exited.try_recv().is_err());
-    let response = data_exchange(&fixture.server, DaemonRequest::Close { session_id }).await;
+    let response = data_exchange(&fixture.server, DaemonRequest::Close { session_id, remove_panes: false }).await;
     assert!(matches!(response, DaemonResponse::CloseOk), "{response:?}");
     assert_eq!(fixture.await_exit().await, 0);
 }

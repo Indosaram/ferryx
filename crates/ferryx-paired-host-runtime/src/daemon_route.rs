@@ -442,8 +442,9 @@ pub async fn close_session(
     host_id: &str,
     generation: ferryx_foundation::scoped_contracts::Epoch,
     target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    remove_panes: bool,
 ) -> Result<(), crate::client::ClientError> {
-    let error = match close_once(service, host_id, generation, target).await {
+    let error = match close_once(service, host_id, generation, target, remove_panes).await {
         Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => error,
         other => return other,
     };
@@ -457,7 +458,7 @@ pub async fn close_session(
     match current {
         None => Ok(()),
         Some(current) if current != generation => {
-            close_once(service, host_id, current, target).await
+            close_once(service, host_id, current, target, remove_panes).await
         }
         Some(_) => Err(error),
     }
@@ -468,8 +469,26 @@ async fn close_once(
     host_id: &str,
     generation: ferryx_foundation::scoped_contracts::Epoch,
     target: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+    remove_panes: bool,
 ) -> Result<(), crate::client::ClientError> {
-    use crate::client::{MachineClient, Operation, OperationRequest};
+    use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    use ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
+    // A host without the capability refuses the unknown key, so it gets a bare close.
+    let remove_panes = remove_panes
+        && MachineClient::new()
+            .execute(
+                service,
+                OperationRequest {
+                    host_id: host_id.to_string(),
+                    generation,
+                    operation: Operation::Capabilities,
+                },
+            )
+            .await
+            .is_ok_and(|answer| {
+                matches!(answer.result, OperationResult::Capabilities(capabilities)
+                    if capabilities.capabilities.iter().any(|name| name == PANE_CONTINUITY_CAPABILITY))
+            });
     let result = MachineClient::new()
         .execute(
             service,
@@ -481,6 +500,7 @@ async fn close_once(
                     request: ferryx_daemon_client::remote::machine_protocol::CloseSessionRequest {
                         request_id: uuid::Uuid::new_v4().to_string(),
                         daemon_epoch: target.daemon_epoch,
+                        remove_panes,
                     },
                 },
             },

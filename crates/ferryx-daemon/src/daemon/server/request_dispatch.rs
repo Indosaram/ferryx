@@ -42,7 +42,7 @@ pub(super) fn request_session_id(request: &DaemonRequest) -> Option<&str> {
         | DaemonRequest::CancelPaste { session_id, .. }
         | DaemonRequest::Resize { session_id, .. }
         | DaemonRequest::Signal { session_id, .. }
-        | DaemonRequest::Close { session_id }
+        | DaemonRequest::Close { session_id, .. }
         | DaemonRequest::Hibernate { session_id }
         | DaemonRequest::Suspend { session_id, .. }
         | DaemonRequest::Resume { session_id, .. }
@@ -68,7 +68,7 @@ pub(super) fn legacy_routed_request_session_id(request: &DaemonRequest) -> Optio
         | DaemonRequest::PasteWrite { session_id, .. }
         | DaemonRequest::Resize { session_id, .. }
         | DaemonRequest::Signal { session_id, .. }
-        | DaemonRequest::Close { session_id }
+        | DaemonRequest::Close { session_id, .. }
         | DaemonRequest::DescribeSession { session_id }
         | DaemonRequest::DetectManualSsh { session_id }
         | DaemonRequest::DiscoverAgentSession { session_id, .. }
@@ -1565,18 +1565,30 @@ impl DaemonServer {
                         daemon_session_not_found(&session_id, "daemon_signal")
                     }
                 }
-                Ok(DaemonRequest::Close { session_id }) => {
+                Ok(DaemonRequest::Close {
+                    session_id,
+                    remove_panes,
+                }) => {
                     // A replaced id closes the pane that stands for it now.
-                    let session_id = self.session_service.current_pane_id(&session_id).await;
+                    let requested = session_id;
+                    let session_id = self.session_service.current_pane_id(&requested).await;
                     self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
-                    if self.session_router.is_local_session(&session_id) {
-                        match self.handle_close(&session_id).await {
+                    let response = if self.session_router.is_local_session(&session_id) {
+                        match self.session_service.close_with(&session_id, remove_panes).await {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);
                                 DaemonResponse::CloseOk
+                            }
+                            // A user close of a pane with no process is still recorded, so
+                            // its leaves can go.
+                            Err(crate::terminal::PtyError::SessionNotFound(_)) if remove_panes => {
+                                match self.session_service.pane_records.close_absent(&session_id).await {
+                                    Ok(()) => DaemonResponse::CloseOk,
+                                    Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
+                                }
                             }
                             Err(crate::terminal::PtyError::SessionNotFound(_)) => daemon_session_not_found(&session_id, "daemon_close"),
                             Err(e) => daemon_error(e),
@@ -1613,7 +1625,13 @@ impl DaemonServer {
                             }
                             Err(error) => daemon_error(format!("PANE_CLOSE_NOT_SAVED: {error}")),
                         }
+                    };
+                    if remove_panes && matches!(response, DaemonResponse::CloseOk) {
+                        self.session_service
+                            .remove_panes_of(vec![requested, session_id])
+                            .await;
                     }
+                    response
                 }
                 Ok(DaemonRequest::Hibernate { session_id }) => {
                     if self.session_router.is_local_session(&session_id) {

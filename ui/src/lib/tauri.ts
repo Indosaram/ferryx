@@ -1237,7 +1237,8 @@ export async function signalTerminal(request: { sessionId: string; signal: Termi
   await invokeCommand<void>("cmd_terminal_signal", request);
 }
 
-export async function closeTerminal(sessionId: string) {
+/** `removePanes` marks a user close: the daemon removes the session from every layout. */
+export async function closeTerminal(sessionId: string, options?: { removePanes?: boolean }) {
   if (!isTauri()) return;
   const attachTuple = getDurableNativeBinding(sessionId);
   if (attachTuple) {
@@ -1248,7 +1249,7 @@ export async function closeTerminal(sessionId: string) {
       if (toIpcError(error).code !== "SESSION_NOT_FOUND") throw error;
     }
   }
-  await invokeCommand<void>("cmd_terminal_close", { sessionId });
+  await invokeCommand<void>("cmd_terminal_close", { sessionId, ...options });
 }
 
 export async function hibernateTerminal(sessionId: string) {

@@ -1627,9 +1627,14 @@ pub async fn cmd_terminal_detach(
 pub async fn cmd_terminal_close(
     daemon_client: State<'_, Arc<DaemonClient>>,
     session_id: String,
+    remove_panes: Option<bool>,
 ) -> Result<(), IpcError> {
     invalidate_cached_cwd(&session_id);
-    daemon_client.close_terminal(&session_id).await
+    if remove_panes == Some(true) {
+        daemon_client.close_terminal_everywhere(&session_id).await
+    } else {
+        daemon_client.close_terminal(&session_id).await
+    }
 }
 
 #[cfg(feature = "desktop")]

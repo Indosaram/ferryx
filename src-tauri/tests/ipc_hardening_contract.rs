@@ -150,7 +150,7 @@ async fn identity_based_ipc_resolves_registered_worktree_and_emits_mutation_even
         "interactive terminals must not consume the exclusive writer lease"
     );
 
-    cmd_terminal_close(app.state::<Arc<DaemonClient>>(), spawned.session_id)
+    cmd_terminal_close(app.state::<Arc<DaemonClient>>(), spawned.session_id, None)
         .await
         .expect("close terminal");
 

@@ -981,6 +981,10 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     Close {
         session_id: String,
+        /// The user closed the session: once it is closed, remove every layout leaf that shows
+        /// it. A close without it ends the session and leaves the layouts to the client.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_panes: bool,
     },
     #[serde(rename_all = "camelCase")]
     Hibernate {
