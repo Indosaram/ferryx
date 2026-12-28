@@ -309,6 +309,48 @@ async fn a_shell_that_cannot_open_stays_in_the_layout_as_failed() {
     assert_eq!(daemon.published(), record.session_id);
 }
 
+/// Whether an event already published asks clients to read the rows of `session_id` again.
+fn invalidated(
+    events: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+    session_id: &str,
+) -> bool {
+    std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        event["type"] == "inventoryInvalidated" && event["sessionId"] == session_id
+    })
+}
+
+#[tokio::test]
+async fn a_restore_that_succeeds_tells_clients_to_read_the_rows_again() {
+    let daemon = Daemon::new();
+    daemon.seed(shell("lost", daemon.repo.path())).await;
+    daemon.publish("lost").await;
+    daemon.plan().await;
+    let mut events = daemon.service.workspace_service.machine_events.subscribe();
+
+    daemon.restore().await;
+
+    let record = daemon.current("lost");
+    assert_eq!(record.state, PaneState::Running);
+    assert!(invalidated(&mut events, &record.session_id));
+    daemon.close_all().await;
+}
+
+#[tokio::test]
+async fn a_restore_that_fails_tells_clients_to_read_the_rows_again() {
+    let daemon = Daemon::new();
+    *daemon.service.local_spawn_hook.lock() = Some(Arc::new(|_: &str| Err("no pty".to_string())));
+    daemon.seed(shell("lost", daemon.repo.path())).await;
+    daemon.publish("lost").await;
+    daemon.plan().await;
+    let mut events = daemon.service.workspace_service.machine_events.subscribe();
+
+    daemon.restore().await;
+
+    let record = daemon.current("lost");
+    assert_eq!(record.continuity.state, PaneContinuityState::Failed);
+    assert!(invalidated(&mut events, &record.session_id));
+}
+
 #[tokio::test]
 async fn a_restore_refused_by_a_handover_uses_no_attempt() {
     let daemon = Daemon::new();
