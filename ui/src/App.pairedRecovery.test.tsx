@@ -20,6 +20,7 @@ const native = vi.hoisted(() => ({
   spawnTerminal: vi.fn(),
   watchDagProject: vi.fn(),
   loadSession: vi.fn(),
+  pairedTerminalReattach: vi.fn(),
   saveSession: vi.fn(),
   isTauriRuntime: vi.fn(),
   retryPairedSession: vi.fn(),
@@ -36,6 +37,14 @@ const native = vi.hoisted(() => ({
 const storeObservation = vi.hoisted(() => ({ ensure: vi.fn(), state: null as import("./state/workspaceStore").WorkspaceState | null,
   persist: undefined as Parameters<typeof import("./state/workspaceStore").setLocalRecoveryPersistence>[0] }));
 const fixtureEvents = vi.hoisted(() => new EventTarget());
+const ownerOverride = vi.hoisted(() => ({ current: null as null | Record<string, unknown> }));
+vi.mock("./lib/pairedDaemonProject", async (original) => {
+  const actual = await original<typeof import("./lib/pairedDaemonProject")>();
+  return { ...actual,
+    createPairedDaemonProjectAdapter: (...args: Parameters<typeof actual.createPairedDaemonProjectAdapter>) =>
+      ownerOverride.current ?? actual.createPairedDaemonProjectAdapter(...args),
+  };
+});
 vi.mock("./state/workspaceStore", async (original) => {
   const actual = await original<typeof import("./state/workspaceStore")>();
   return { ...actual,
@@ -257,6 +266,7 @@ import { resetWorkspaceRestore } from "./state/workspaceRestore";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { setLocalRecoveryPersistence } from "./state/workspaceStore";
+import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./lib/paneContinuity";
 
 // Real paired host keys are `<relay origin>/host/<machineId>`; descriptor targets carry the bare id.
 const PAIRED_HOST_ID = "https://relay.example.com/host/host-a";
@@ -334,6 +344,8 @@ describe("App paired recovery boundary", () => {
     admissionCancellations.clear();
     cleanup();
     resetWorkspaceRestore();
+    ownerOverride.current = null;
+    resetPaneContinuitySupport();
     remoteHostStore.reset();
     clearWorkspaceSnapshot(); setLocalRecoveryPersistence(undefined); clearHmrWorkspaceState();
   });
@@ -1499,6 +1511,79 @@ describe("App paired recovery boundary", () => {
       backendUnavailableReason: "remote_session_gone",
       lifecycle: "exited",
     });
+  });
+
+  it("moves the pane to the session its owner restored it as, without spawning", async () => {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+    const persisted: PersistedWorkspaceSession = {
+      version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
+      workspaces: {
+        [pairedProject.workspaceId]: {
+          activeWorktreePath: pairedProject.repoRoot, workspaceId: pairedProject.workspaceId,
+          repoRoot: pairedProject.repoRoot, target: pairedProject.target, remoteWorkspaceId: "remote-project",
+          worktrees: [{ path: pairedProject.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+          terminalSessions: {
+            "paired-session": {
+              localSessionId: "paired-session", backendSessionId: "paired-proxy-123",
+              worktreePath: pairedProject.repoRoot, cwd: pairedProject.repoRoot, createdAt: Date.now(),
+              daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            },
+          },
+          layout: {
+            splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+            tabs: [{ id: "tab-1", label: "paired terminal", sessionId: "paired-session", kind: "terminal" }],
+          },
+        },
+      },
+    };
+    native.loadSession.mockResolvedValue(persisted);
+    native.retryPairedSession.mockResolvedValue({
+      admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false,
+      actorIdentity: { backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired", generation: 1 },
+    });
+    native.pairedTerminalReattach.mockResolvedValue("paired-proxy-456");
+    await renderRestoredApp();
+    notePaneContinuitySupport(PAIRED_HOST_ID, ["paneContinuityV1"]);
+    ownerOverride.current = {
+      context: { hostId: PAIRED_HOST_ID, generation: "1" },
+      capabilities: async () => ({}),
+      sessions: async () => ({ sessions: [{
+        target: { machineId: "host-a", daemonEpoch: "epoch-next", sessionId: "host-session-2" },
+        cwd: pairedProject.repoRoot, running: true,
+        continuity: { state: "restored", owned: true, recoveredFrom: "host-session-1" },
+      }] }),
+      session: async () => ({ status: "expired" }),
+    };
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    await requestPairedAdmission((result) => {
+      outcomes.push(result);
+      if (result.kind !== "pending") fixtureEvents.dispatchEvent(new Event("rebound-settled"));
+    });
+    const settled = nextFixtureEvent("rebound-settled");
+    try {
+      await act(async () => {
+        native.terminalRemoteStatusHandler?.({
+          sessionId: "paired-proxy-123",
+          descriptor: {
+            backendSessionId: "paired-proxy-123", hostId: PAIRED_HOST_ID,
+            daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" },
+          },
+          generation: 0, state: "expired",
+          failure: { kind: "expired", message: "SESSION_NOT_FOUND" }, replayGap: null,
+        });
+        await settled.promise;
+      });
+    } finally {
+      settled.dispose();
+    }
+    expect(outcomes.at(-1)).toEqual({ kind: "rebound" });
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+      backendSessionId: "paired-proxy-456", ownerSessionId: "host-session-2", daemonEpoch: "epoch-next",
+    });
+    expect(native.spawnTerminal).not.toHaveBeenCalled();
+    expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
 
   it("keeps clean user exit (expired with failure: null) exited without dispatching REMOTE_SESSION_GONE", async () => {

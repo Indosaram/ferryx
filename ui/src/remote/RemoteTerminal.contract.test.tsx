@@ -4412,3 +4412,64 @@ describe("sequenced input, multi-route attach and redaction", () => {
     expect(document.body.textContent).not.toContain("SECRET123");
   });
 });
+
+describe("remote terminal on a host that restores its panes", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const gone = () => new TunnelError("SESSION_EXPIRED", "gone", 410);
+
+  function renderDial(restoring: boolean, ownerRestoresPanes = true) {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const dial = deferredDials();
+    const onOwnerLost = vi.fn();
+    render(
+      <RemoteTerminal sessionId="lost" token="token" daemonEpoch="7" isAccountSession createWebSocket={dial.createWebSocket}
+        ownerRestoresPanes={ownerRestoresPanes} restoring={restoring} onOwnerLost={onOwnerLost} />,
+    );
+    const refuse = () => act(async () => {
+      dial.fail(gone());
+      // Past every early backoff step, short of the handshake timeout of the next dial.
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    return { dial, onOwnerLost, refuse };
+  }
+
+  it("asks again after the first gone answer and reports the loss on the second", async () => {
+    const { dial, onOwnerLost, refuse } = renderDial(false);
+
+    await refuse();
+    expect(onOwnerLost).toHaveBeenCalledWith("lost");
+    expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
+    expect(dial.dialed).toBe(2);
+
+    await refuse();
+    expect(screen.getByTestId("remote-terminal-outcome")).toBeInTheDocument();
+    expect(dial.dialed).toBe(2);
+  });
+
+  it("keeps redialling while the host is restoring the session", async () => {
+    const { dial, refuse } = renderDial(true);
+
+    await refuse();
+    await refuse();
+    await refuse();
+
+    expect(screen.queryByTestId("remote-terminal-outcome")).toBeNull();
+    expect(dial.dialed).toBe(4);
+  });
+
+  it("reports the loss at once on a host without the capability", async () => {
+    const { dial, onOwnerLost, refuse } = renderDial(false, false);
+
+    await refuse();
+
+    expect(screen.getByTestId("remote-terminal-outcome")).toBeInTheDocument();
+    expect(onOwnerLost).not.toHaveBeenCalled();
+    expect(dial.dialed).toBe(1);
+  });
+});

@@ -105,6 +105,8 @@ export type LayoutSyncSession = {
   readonly lastBackendSessionId?: string | null;
   readonly agentType?: string | null;
   readonly providerSession?: AgentProviderSession | null;
+  /** The owner's session id behind a paired proxy. */
+  readonly ownerSessionId?: string | null;
 };
 
 /**
@@ -129,7 +131,8 @@ export function findFrontendSessionId(
   for (const session of Object.values(sessions)) {
     if (!session) continue;
     // A pane minted for this host session keeps answering for it after it adopted a local proxy.
-    if (session.backendSessionId === backendSessionId || session.id === layoutSyncSessionId(backendSessionId)) return session.id;
+    if (session.backendSessionId === backendSessionId || session.ownerSessionId === backendSessionId
+      || session.id === layoutSyncSessionId(backendSessionId)) return session.id;
     if (!retained && !session.backendSessionId && session.lastBackendSessionId === backendSessionId) retained = session.id;
   }
   return retained;

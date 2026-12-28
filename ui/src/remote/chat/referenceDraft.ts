@@ -113,6 +113,14 @@ export class ReferenceDraftStore {
     this.setKey(referenceDraftKey(target), value);
   }
 
+  /** The pane moved to the session that replaced its own: unsent text goes with it. */
+  move(from: ReferenceTargetRef, to: ReferenceTargetRef): void {
+    const { text } = this.read(from);
+    if (!text || this.read(to).text) return;
+    this.set(to, text);
+    this.set(from, "");
+  }
+
   /**
    * Begin one send. False means another send is already in flight, or this draft is held because
    * an earlier send's outcome is unknown: the caller must not allocate a request id or POST.

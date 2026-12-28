@@ -406,6 +406,10 @@ export type TerminalSession = {
   recoveryToken?: number | null;
   /** Transient: the worktree setup command this new pane was started with. Never persisted. */
   setupCommand?: string;
+  /** Transient: the owning daemon's continuity record of this pane, from its session row. Never persisted. */
+  continuity?: PaneContinuity | null;
+  /** Transient: the owner's session id behind a paired proxy. Never persisted. */
+  ownerSessionId?: string | null;
 };
 
 export type TerminalTab = {

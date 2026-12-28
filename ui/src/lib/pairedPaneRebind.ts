@@ -1,0 +1,185 @@
+/**
+ * Follows a paired pane to the session its owning daemon restored it as. Several watchers can see
+ * one loss, so they all come through here and share one answer. Nothing is ever spawned.
+ */
+import { remoteHostStore } from "../state/remoteHostStore";
+import type { WorkspaceAction, WorkspaceState } from "../state/workspaceStore";
+import {
+  findReplacementRow,
+  isRemoteSessionGoneCode,
+  paneContinuitySupport,
+} from "./paneContinuity";
+import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
+import { describeTerminal, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
+import type { PaneContinuity } from "./types";
+
+export type PairedOwnerAdapter = Pick<PairedDaemonProjectAdapter, "context" | "capabilities" | "sessions" | "session">;
+
+type OwnerSessionRow = Awaited<ReturnType<PairedDaemonProjectAdapter["sessions"]>>["sessions"][number];
+
+export type PairedPaneContext = {
+  getState: (workspaceId: string) => WorkspaceState | null;
+  dispatch: (workspaceId: string, action: WorkspaceAction) => void;
+  ownerFor?: (hostId: string) => PairedOwnerAdapter | null;
+};
+
+export type PairedPaneProject = {
+  workspaceId: string;
+  target?: { kind: string; hostId?: string } | null;
+  remoteWorkspaceId?: string;
+};
+
+export type PairedPaneBinding = {
+  sessionId: string;
+  /** The binding the loss was observed on; the pane is left alone once it moved on. */
+  backendSessionId: string | null;
+  /** The owner's id of the lost session, when the report carried it. */
+  ownerSessionId?: string | null;
+  daemonEpoch?: string | null;
+};
+
+/** `lost` is today's outcome; every other one keeps the pane as not lost. */
+export type LostPaneOutcome = "lost" | "rebound" | "waiting";
+
+const LAYOUT_SYNC_PREFIX = "layout-sync:";
+
+/** The owner's session id a pane shows, when this window knows it. */
+export function ownerSessionIdOf(
+  session: { id: string; ownerSessionId?: string | null } | undefined,
+): string | null {
+  if (!session) return null;
+  if (session.ownerSessionId) return session.ownerSessionId;
+  return session.id.startsWith(LAYOUT_SYNC_PREFIX) ? session.id.slice(LAYOUT_SYNC_PREFIX.length) : null;
+}
+
+function pairedOwner(hostId: string): PairedOwnerAdapter | null {
+  const state = remoteHostStore.getState();
+  const host = state.hosts[hostId];
+  if (state.nativeStatus !== "ready" || !host?.generation || host.authStatus !== "paired" || host.grantScope !== "machine") {
+    return null;
+  }
+  return createPairedDaemonProjectAdapter({ hostId, generation: host.generation });
+}
+
+/**
+ * Binds the existing frontend session to the owner's session in `row`. The pane stays mounted and
+ * its output sequence starts over; a pane that moved on meanwhile is left alone.
+ */
+export async function followOwnerSession(
+  context: PairedPaneContext,
+  owner: Pick<PairedOwnerAdapter, "context">,
+  workspaceId: string,
+  pane: PairedPaneBinding,
+  row: OwnerSessionRow,
+): Promise<boolean> {
+  const backendSessionId = await pairedTerminalReattach({ ...owner.context, target: row.target });
+  const details = await describeTerminal(backendSessionId).catch(() => null);
+  const current = context.getState(workspaceId)?.sessions[pane.sessionId];
+  if (!current || current.backendSessionId !== pane.backendSessionId) return false;
+  const providerSession = row.providerSession ?? row.launchProviderSession;
+  context.dispatch(workspaceId, {
+    type: "REBIND_SESSION_BACKEND",
+    sessionId: pane.sessionId,
+    backendSessionId,
+    cwd: row.cwd,
+    daemonEpoch: row.target.daemonEpoch,
+    incarnation: details?.incarnation ?? null,
+    clearAgent: false,
+    ownerSessionId: row.target.sessionId,
+    continuity: row.continuity ?? null,
+    ...(row.agentType ? { agentType: row.agentType } : {}),
+    ...(providerSession ? { providerSession } : {}),
+  });
+  return true;
+}
+
+async function ownerReplacementId(
+  owner: PairedOwnerAdapter,
+  lostSessionId: string,
+  daemonEpoch: string | null | undefined,
+): Promise<string | null> {
+  if (!daemonEpoch) return null;
+  try {
+    await owner.session(lostSessionId, daemonEpoch);
+    return null;
+  } catch (error) {
+    const replacement = replacementSessionId(error);
+    if (replacement || isRemoteSessionGoneCode(toIpcError(error).code)) return replacement;
+    throw error;
+  }
+}
+
+const inFlight = new Map<string, Promise<LostPaneOutcome>>();
+
+/**
+ * Called when a paired pane is reported gone. For an owner that restores its panes, the pane is
+ * only lost after two answers from the reachable owner name no replacement. Any other owner gets
+ * today's outcome, synchronously.
+ */
+export function settleLostPairedPane(
+  context: PairedPaneContext,
+  project: PairedPaneProject,
+  pane: PairedPaneBinding & { backendSessionId: string },
+): "lost" | Promise<LostPaneOutcome> {
+  const { workspaceId, remoteWorkspaceId } = project;
+  const { sessionId, backendSessionId } = pane;
+  const lose = (): "lost" => {
+    context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId });
+    return "lost";
+  };
+  const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
+  const session = context.getState(workspaceId)?.sessions[sessionId];
+  const lostId = pane.ownerSessionId ?? ownerSessionIdOf(session);
+  if (!hostId || !remoteWorkspaceId || !lostId || paneContinuitySupport(hostId) !== true) return lose();
+  const owner = (context.ownerFor ?? pairedOwner)(hostId);
+  if (!owner) return lose();
+
+  const key = `${workspaceId}\u0000${sessionId}\u0000${backendSessionId}`;
+  const running = inFlight.get(key);
+  if (running) return running;
+
+  const stillBound = () => context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId === backendSessionId;
+  const note = (continuity: PaneContinuity | null, ownerSessionId: string, reconnecting: boolean) => {
+    context.dispatch(workspaceId, {
+      type: "PANE_CONTINUITY", sessionId, backendSessionId, continuity, ownerSessionId, reconnecting,
+    });
+  };
+  const wait = (continuity: PaneContinuity | null, ownerSessionId = lostId): LostPaneOutcome => {
+    note(continuity, ownerSessionId, true);
+    return "waiting";
+  };
+  const epoch = pane.daemonEpoch ?? session?.daemonEpoch ?? null;
+
+  const ask = async (): Promise<LostPaneOutcome> => {
+    await owner.capabilities();
+    if (paneContinuitySupport(hostId) !== true) return stillBound() ? lose() : "waiting";
+    // Two consecutive answers without the pane, so one stale listing cannot lose it.
+    for (let answer = 0; answer < 2; answer += 1) {
+      const rows = (await owner.sessions(remoteWorkspaceId)).sessions;
+      if (!stillBound()) return "waiting";
+      let row = findReplacementRow(rows, lostId) ?? rows.find((candidate) => candidate.target.sessionId === lostId);
+      if (!row) {
+        const replacement = await ownerReplacementId(owner, lostId, epoch);
+        if (!replacement) continue;
+        row = rows.find((candidate) => candidate.target.sessionId === replacement);
+        // Replaced but not listed yet: the owner is still starting it.
+        if (!row) return wait({ state: "restoring", owned: true });
+      }
+      if (row.running) {
+        // The same process under the same epoch is still there; try again later.
+        if (row.target.sessionId === lostId && row.target.daemonEpoch === epoch) return wait(row.continuity ?? null);
+        return await followOwnerSession(context, owner, workspaceId, pane, row) ? "rebound" : "waiting";
+      }
+      if (row.continuity?.state === "restoring") return wait(row.continuity);
+      // The owner keeps the pane but has no process for it: show why.
+      if (row.continuity) note(row.continuity, row.target.sessionId, false);
+    }
+    return stillBound() ? lose() : "waiting";
+  };
+
+  const answer = ask()
+    .catch((): LostPaneOutcome => (stillBound() ? wait(session?.continuity ?? null) : "waiting"))
+    .finally(() => inFlight.delete(key));
+  inFlight.set(key, answer);
+  return answer;
+}

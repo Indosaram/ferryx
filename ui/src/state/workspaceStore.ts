@@ -1089,6 +1089,15 @@ export type WorkspaceAction =
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
   /** The owning daemon confirmed this exact remote backend gone (paired affirmative exit/expiry). */
   | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string }
+  | {
+      /** What the owner reported about a pane that is not lost, or why it has no process. */
+      type: "PANE_CONTINUITY";
+      sessionId: string;
+      backendSessionId: string;
+      continuity: import("../lib/types").PaneContinuity | null;
+      ownerSessionId: string;
+      reconnecting: boolean;
+    }
   | { type: "REMOTE_SESSION_EXITED"; sessionId: string; backendSessionId: string }
   | {
       type: "SET_RECONNECT_LIFECYCLE";
@@ -1100,6 +1109,11 @@ export type WorkspaceAction =
   | { type: "APPLY_PROVIDER_SESSION"; sessionId: string; providerSession: AgentProviderSession; agentType?: string }
   | {
       type: "REBIND_SESSION_BACKEND";
+      /** Set when a paired pane follows its owner to another session. */
+      ownerSessionId?: string;
+      continuity?: import("../lib/types").PaneContinuity | null;
+      agentType?: string;
+      providerSession?: import("../lib/types").AgentProviderSession;
       sessionId: string;
       backendSessionId: string;
       cwd?: string;
@@ -5534,6 +5548,19 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       }
       return sessions ? { ...state, sessions } : state;
     }
+    case "PANE_CONTINUITY": {
+      const session = state.sessions[action.sessionId];
+      if (!session || session.backendSessionId !== action.backendSessionId) return state;
+      // The owner's own id is recorded, so the next answer is about the session it holds now.
+      return { ...state, sessions: { ...state.sessions, [session.id]: {
+        ...session,
+        continuity: action.continuity,
+        ownerSessionId: action.ownerSessionId,
+        ...(action.reconnecting
+          ? { remoteConnectionState: "reconnecting" as const, recoveryState: null, backendUnavailableReason: null }
+          : {}),
+      } } };
+    }
     case "REMOTE_SESSION_GONE": {
       const session = state.sessions[action.sessionId];
       if (!session || session.backendSessionId !== action.backendSessionId ||
@@ -6034,6 +6061,18 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             }),
       };
       if (isSshBackendReplaced || isPairedBackendReplaced) delete nextRebind.remoteAutoRetryPaused;
+      // A record of the replaced binding says nothing about the new one.
+      if (session.backendSessionId !== action.backendSessionId || action.ownerSessionId) {
+        delete nextRebind.ownerSessionId;
+        delete nextRebind.continuity;
+      }
+      if (action.ownerSessionId) {
+        nextRebind.ownerSessionId = action.ownerSessionId;
+        nextRebind.continuity = action.continuity ?? null;
+        nextRebind.incarnation = action.incarnation ?? null;
+        if (action.agentType) nextRebind.agentType = action.agentType;
+        if (action.providerSession) nextRebind.providerSession = action.providerSession;
+      }
       if (!isStandbyBackendSessionId(action.backendSessionId)) delete nextRebind.lastBackendSessionId;
       return {
         ...state,

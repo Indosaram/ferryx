@@ -13,6 +13,7 @@ import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
+import { isOwnerManagedPane, isPaneRestoring, paneContinuityNotice } from "../lib/paneContinuity";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -503,6 +504,8 @@ export function TerminalPane({
       session.backendUnavailableReason === "absent";
     const restartable = confirmedAgentExit || confirmedShellAbsent;
     if (!active || splitIntent || !isExited || isPending || isRecoveryBlocked || (isRecoveryExited && !restartable) || isSshSession || !(isSessionSleeping(session.id) || isRemoteGone || restartable) || isSessionAutoResumeHeld(session.id)) return;
+    // The owner restores this pane; only waking a sleeping one stays with the client.
+    if (isOwnerManagedPane(session) && !isSessionSleeping(session.id)) return;
     const key = `${session.id}:${session.backendSessionId ?? "none"}`;
     if (autoResumeKeyRef.current === key) return;
 
@@ -575,7 +578,7 @@ export function TerminalPane({
       .finally(() => {
         if (mountedRef.current) setPendingLocal(false);
       });
-  }, [active, affordance.canReconnect, autoResumeRetryTick, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle]);
+  }, [active, affordance.canReconnect, autoResumeRetryTick, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle, session.continuity]);
 
   const splitStatusShown = Boolean(splitIntent && session.reconnectLifecycle !== "idle");
   const [graceElapsed, setGraceElapsed] = useState(false);
@@ -689,6 +692,8 @@ export function TerminalPane({
     );
   }
 
+  const continuityNotice = paneContinuityNotice(session);
+
   // If the native paired proxy session has not been established or expired,
   // do not mount local path/PTY tooling or offer SSH/agent respawn.
   if (isPairedWorkspaceId(session.workspaceId) && (!session.backendSessionId || session.remoteConnectionState === "expired")) {
@@ -717,6 +722,7 @@ export function TerminalPane({
               ? "The machine reported that this session ended."
               : "Ferryx can't open terminals on this machine right now. It may be offline, or need an update or a fresh pairing."}
           </p>
+          {continuityNotice && <p data-testid="pane-continuity-notice">{continuityNotice}</p>}
           <p>Your pane is kept. Nothing has been started in its place.</p>
           <div className="mt-2 flex flex-wrap justify-center gap-2">
             <Button type="button" size="sm" variant="secondary" disabled={pairedRechecking} aria-busy={pairedRechecking} onClick={recheck} className="h-7 text-[11px]">
@@ -761,6 +767,11 @@ export function TerminalPane({
           agentPresent={activity?.isAgent === true}
           agentWorking={activity?.isAgent === true && activity.state === "working"}
         />
+      ) : null}
+      {isPaneRestoring(session) ? (
+        <div role="status" data-testid="pane-restoring" className="pointer-events-none absolute inset-x-0 top-0 z-20 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
+          {continuityNotice}
+        </div>
       ) : null}
       <div
         data-testid="terminal-native-viewport"

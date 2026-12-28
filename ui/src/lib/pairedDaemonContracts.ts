@@ -92,7 +92,7 @@ function provider(value: unknown) {
     ...(v.transcriptPath === undefined ? {} : { transcriptPath: text(v.transcriptPath) }) };
 }
 // A malformed value, or a state added by a newer host, reads as absent so the session row survives.
-function continuity(value: unknown): { continuity?: PaneContinuity } {
+export function decodePaneContinuity(value: unknown): { continuity?: PaneContinuity } {
   if (value === undefined || value === null) return {};
   try {
     const v = object(value);
@@ -112,7 +112,7 @@ function session(value: unknown) {
     ...(v.launchProviderSession === undefined || v.launchProviderSession === null ? {} : { launchProviderSession: provider(v.launchProviderSession) }),
     ...(v.title === undefined || v.title === null ? {} : { title: typeof v.title === "string" ? v.title : invalid() }),
     ...(v.agentType === undefined || v.agentType === null ? {} : { agentType: typeof v.agentType === "string" ? v.agentType : invalid() }),
-    ...continuity(v.continuity),
+    ...decodePaneContinuity(v.continuity),
     startSequence: decodeU64(v.startSequence), endSequence: decodeU64(v.endSequence) };
 }
 export function decodePairedProject(value: unknown) {

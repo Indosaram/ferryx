@@ -1,3 +1,5 @@
+import { isRemoteSessionGoneCode } from "./paneContinuity";
+import { settleLostPairedPane, type PairedPaneContext } from "./pairedPaneRebind";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -14,12 +16,6 @@ import type {
 } from "../state/workspaceStore";
 
 export const PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS = 30_000;
-
-const REMOTE_SESSION_GONE_CODES = new Set([
-  "SESSION_EXPIRED",
-  "SESSION_NOT_FOUND",
-  "STALE_EPOCH",
-]);
 
 const PAIRED_PERMANENT_BLOCK_CODES = new Set([
   "CONTROL_CONFLICT",
@@ -85,14 +81,7 @@ const PERMANENT_DETAIL_KINDS = new Set(["authentication", "protocol", "staleGene
 const TRANSIENT_MESSAGE_RE =
   /\b(timed?\s*out|timeout|(host|daemon|remote|service|temporarily)\s+unavailable|unreachable|connection\s+(refused|reset|closed|lost|aborted)|network|offline|econnrefused|econnreset|broken pipe|eof|socket hang up|reboot|restarting)\b/i;
 
-/**
- * Codes proving the remote daemon no longer holds this PTY (for example after a host reboot or
- * session expiry). The pane must transition to `REMOTE_SESSION_GONE` so its agent resumes or its
- * shell respawns instead of blocking or retrying the vanished backend forever.
- */
-export function isRemoteSessionGoneCode(code: string | null | undefined): boolean {
-  return typeof code === "string" && REMOTE_SESSION_GONE_CODES.has(code.trim());
-}
+export { isRemoteSessionGoneCode };
 
 /**
  * True when an error from reconnecting/respawning a remote session indicates a temporary outage
@@ -162,9 +151,12 @@ export function pairedHostMachineId(hostId: string): string {
 export type PairedRemoteWatcherProject = {
   workspaceId: string;
   target?: { kind: string; hostId?: string } | null;
+  remoteWorkspaceId?: string;
 };
 
 export type PairedRemoteWatcherOptions = {
+  /** The owner a lost pane asks for its replacement; defaults to the paired host's daemon. */
+  ownerFor?: PairedPaneContext["ownerFor"];
   listProjects: () => readonly PairedRemoteWatcherProject[];
   getState: (workspaceId: string) => WorkspaceState | null;
   dispatch: (workspaceId: string, action: WorkspaceAction) => void;
@@ -362,13 +354,17 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       isGone || isCleanExit || status.state === "connected" || isPermanentBlock;
     if (!descriptorMatchesSession(status, project, session, requirePairedDescriptor)) return;
 
+    const ownerTarget = asPairedDescriptor(status.descriptor)?.target;
+    const ownerSessionId = ownerTarget && "machineId" in ownerTarget ? ownerTarget.sessionId : null;
+
     if (isGone) {
       disposeInFlight(project.workspaceId, session.id);
       maxObservedGeneration.delete(backendSessionId);
-      options.dispatch(project.workspaceId, {
-        type: "REMOTE_SESSION_GONE",
+      void settleLostPairedPane(options, project, {
         sessionId: session.id,
         backendSessionId,
+        ownerSessionId,
+        daemonEpoch: ownerTarget && "machineId" in ownerTarget ? ownerTarget.daemonEpoch : null,
       });
       return;
     }
@@ -404,12 +400,14 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           current.lifecycle === "running" &&
           current.recoveryState == null &&
           current.backendUnavailableReason == null &&
-          current.remoteFailure == null
+          current.remoteFailure == null &&
+          (!ownerSessionId || current.ownerSessionId === ownerSessionId)
         ) {
           return null;
         }
         return {
           ...current,
+          ...(ownerSessionId ? { ownerSessionId } : {}),
           lifecycle: "running",
           remoteConnectionState: "connected",
           remoteGeneration: status.generation,
@@ -492,8 +490,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
         if (session.lifecycle === "exited") continue;
         if (session.recoveryState?.phase === "blocked") {
           if (isRemoteSessionGoneCode(session.recoveryState.reason)) {
-            options.dispatch(project.workspaceId, {
-              type: "REMOTE_SESSION_GONE",
+            void settleLostPairedPane(options, project, {
               sessionId: session.id,
               backendSessionId: session.backendSessionId,
             });
