@@ -28,6 +28,7 @@ pub mod device_logs;
 pub mod direct_api;
 pub mod endpoint_hints;
 pub mod exec_api;
+pub mod exec_jobs;
 pub mod filesystem;
 pub mod host_guard;
 pub mod input_ack;
