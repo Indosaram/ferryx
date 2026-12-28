@@ -346,7 +346,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
 import { publishPersistedLayouts } from "./state/layoutSync";
-import { listPairedProjectWorktrees } from "./state/pairedProjectWorktrees";
+import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
 import {
@@ -2059,6 +2059,7 @@ function WorkspaceApp({
     [activeProject],
   );
 
+  const pairedInventory = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const { runtimeError, refreshWorktrees, reportRuntimeError } = useWorkspaceRuntime({
     workspaceId: activeProject.workspaceId,
     activeWorktreePath: state.activeWorktreePath,
@@ -2069,11 +2070,14 @@ function WorkspaceApp({
     plainRootWorktree,
     rootOnly: activeProject.target?.kind === "ssh" && activeProject.gitRoot === null,
     registeredWorkspaceId: registeredProjectId,
+    ownerReadyKey: activeProject.target?.kind === "pairedDaemon"
+      ? readyPairedHost(pairedInventory, activeProject.target.hostId)?.generation ?? null
+      : null,
     services: activeProject.target?.kind === "pairedDaemon"
       ? {
           ensureTerminalEvents,
           listWorktrees: async () => {
-            const listed = await listPairedProjectWorktrees(activeProject).catch((error: unknown) => {
+            return listPairedProjectWorktrees(activeProject).catch((error: unknown) => {
               // Runtime refresh reports errors without rejecting registration; retain the paired
               // failure here so its Retry and settings actions remain available.
               if (activeProjectRef.current.workspaceId === activeProject.workspaceId) {
@@ -2088,7 +2092,6 @@ function WorkspaceApp({
               }
               throw error;
             });
-            return listed ?? [];
           },
           onWorktreeChanged,
           isTauriRuntime,
@@ -2096,7 +2099,11 @@ function WorkspaceApp({
       : activeProject.target?.kind === "ssh"
       ? {
           ensureTerminalEvents,
-          listWorktrees: async (workspaceId: string) => sshProjectWorktrees(activeProject, await listWorktrees(workspaceId)),
+          // An answer without worktrees must not become a listing that names only the root.
+          listWorktrees: async (workspaceId: string) => {
+            const listed = await listWorktrees(workspaceId);
+            return listed.length > 0 ? sshProjectWorktrees(activeProject, listed) : listed;
+          },
           onWorktreeChanged,
           isTauriRuntime,
         }
@@ -2279,7 +2286,6 @@ function WorkspaceApp({
   // successful registration enriches hostLabel/branch fields via setLocalProjects).
   // Key the effect on stable target identity so equivalent projects do not
   // re-register behind the user's back.
-  const pairedInventory = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const pairedMachineFeaturesEnabled = pairedInventory.machineFeaturesEnabled === true;
   const pairedInventoryFailed = pairedInventory.nativeStatus === "unavailable";
   const pairedTerminalsUnavailable = activeProject.target?.kind === "pairedDaemon" && !pairedMachineFeaturesEnabled;

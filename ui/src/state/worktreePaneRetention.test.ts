@@ -1,7 +1,15 @@
-import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { Worktree } from "../lib/types";
+const pairedOwner = vi.hoisted(() => ({ capabilities: vi.fn(async () => ({})), sessions: vi.fn() }));
+vi.mock("../lib/pairedDaemonProject", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/pairedDaemonProject")>(),
+  createPairedDaemonProjectAdapter: () => pairedOwner,
+}));
+
+import type { RegisteredProject, TerminalSessionSummary, Worktree } from "../lib/types";
+import { remoteHostStore } from "./remoteHostStore";
+import { useWorkspaceRuntime, type WorkspaceRuntimeServices } from "./workspaceRuntime";
 import { localRecoveryBlockReason, useWorkspaceStore, workspaceReducer, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
 
 const alpha: Worktree = {
@@ -183,6 +191,133 @@ describe("worktree sync edge cases", () => {
     expect(result.current.state.sessions["session-live"]).toBeDefined();
     expect(result.current.state.worktrees.map((w) => w.path)).toEqual([alpha.path, beta.path]);
     unmount();
+  });
+});
+
+describe("what a worktree listing may take away", () => {
+  const pairedId = `daemon:${"a".repeat(64)}`;
+  const pairedProject: RegisteredProject = { workspaceId: pairedId, repoRoot: beta.path, gitRoot: beta.path,
+    target: { kind: "pairedDaemon", hostId: "host-a" }, remoteWorkspaceId: "remote" };
+  afterEach(() => { remoteHostStore.reset(); });
+
+  /** A store that shows beta, with one pane parked in alpha. */
+  function open(workspaceId: string, rows?: () => Promise<TerminalSessionSummary[]>) {
+    remoteHostStore.setState((state) => ({ ...state, nativeStatus: "ready", machineFeaturesEnabled: true,
+      hosts: { "host-a": { hostId: "host-a", machineId: "machine-a", generation: "1", name: "Alpha", address: "", transport: "relay",
+        authStatus: "paired", grantScope: "machine", online: true } } }));
+    const closeTerminal = vi.fn(async () => undefined);
+    const services: WorkspaceServices = {
+      ensureTerminalEvents: vi.fn(async () => undefined), spawnTerminal: vi.fn(async () => "unused"),
+      getTerminalCwd: vi.fn(async () => null), closeTerminal, waitForTerminalExit: vi.fn(async () => undefined),
+      listTerminalSessions: rows ?? vi.fn(async () => []),
+    };
+    const listWorktrees = vi.fn<WorkspaceRuntimeServices["listWorktrees"]>(async () => [alpha, beta]);
+    const runtimeServices: WorkspaceRuntimeServices = {
+      ensureTerminalEvents: vi.fn(async () => undefined), listWorktrees,
+      onWorktreeChanged: vi.fn(async () => () => undefined), isTauriRuntime: () => true,
+    };
+    const registeredProjects = [pairedProject];
+    const view = renderHook(({ ownerReadyKey }: { ownerReadyKey: string | null }) => {
+      const store = useWorkspaceStore({ workspaceId, initialWorktrees: [alpha, beta], services, registeredProjects });
+      const runtime = useWorkspaceRuntime({
+        workspaceId, registeredWorkspaceId: null, activeWorktreePath: store.state.activeWorktreePath, ownerReadyKey,
+        syncWorktrees: store.syncWorktrees, ensureTabForWorktree: store.ensureTabForWorktree,
+        plainRootWorktree: beta, services: runtimeServices,
+      });
+      return { store, runtime };
+    }, { initialProps: { ownerReadyKey: null as string | null } });
+    const visible = stateWithVisibleTab(alpha.path, { activeWorktreePath: beta.path });
+    const session = { ...visible.sessions["session-live"], workspaceId, ownerSessionId: "owner-live" };
+    act(() => view.result.current.store.restoreWorkspace({ ...visible, workspaceId, sessions: { "session-live": session },
+      layout: { ...visible.layout, tabs: [], activeTabId: null, layoutsByTabId: {} },
+      worktreeLayouts: { [alpha.path]: visible.layout } } as WorkspaceState));
+    const state = () => view.result.current.store.state;
+    return { ...view, closeTerminal, listWorktrees, state,
+      refresh: () => act(async () => { await view.result.current.runtime.refreshWorktrees({ allowCreate: false }); }),
+      sync: (rows: Worktree[]) => act(async () => { await view.result.current.store.syncWorktrees(rows); }) };
+  }
+
+  const ownerRow = (running: boolean) => ({ target: { sessionId: "owner-live" }, running });
+  const localRow = (running: boolean) => ({ sessionId: "backend-live", worktreePath: alpha.path, running });
+
+  it.each([
+    ["local", "default", "names none", async () => []],
+    ["local", "default", "is unknown", async () => null],
+    ["local", "default", "fails", async () => { throw new Error("listing failed"); }],
+    ["SSH", "ssh:build", "names none", async () => []],
+    ["SSH", "ssh:build", "fails", async () => { throw new Error("SSH_CONNECT_FAILED"); }],
+    ["paired", pairedId, "is unknown", async () => null],
+  ] as Array<[string, string, string, WorkspaceRuntimeServices["listWorktrees"]]>)(
+    "keeps every pane of a %s project (%s) when its listing %s", async (_kind, workspaceId, _case, listing) => {
+      const { closeTerminal, listWorktrees, refresh, state } = open(workspaceId);
+      listWorktrees.mockImplementation(listing);
+      await refresh();
+      expect(listWorktrees).toHaveBeenCalledTimes(1);
+      expect(state().worktrees.map((row) => row.path)).toEqual([alpha.path, beta.path]);
+      expect(state().activeWorktreePath).toBe(beta.path);
+      expect(parkedTabIds(state(), alpha.path)).toEqual(["tab-live"]);
+      expect(state().sessions["session-live"]).toBeDefined();
+      expect(closeTerminal).not.toHaveBeenCalled();
+    });
+
+  it("removes a worktree its paired owner deleted, and closes only what the owner no longer runs", async () => {
+    for (const running of [true, false]) {
+      pairedOwner.sessions.mockResolvedValue({ completeness: "complete", sessions: [ownerRow(running)] });
+      const { closeTerminal, state, sync, unmount } = open(pairedId);
+      await sync([beta]);
+      expect(state().worktrees.map((row) => row.path)).toEqual([beta.path]);
+      expect(Object.keys(state().sessions)).toEqual(running ? ["session-live"] : []);
+      expect(closeTerminal.mock.calls).toEqual(running ? [] : [["backend-live"]]);
+      unmount();
+    }
+  });
+
+  it("takes nothing away while a paired owner lists its sessions only in part", async () => {
+    pairedOwner.sessions.mockResolvedValue({ completeness: "partial", sessions: [] });
+    const { closeTerminal, state, sync } = open(pairedId);
+    await sync([beta]);
+    expect(state().worktrees.map((row) => row.path)).toEqual([alpha.path, beta.path]);
+    expect(state().sessions["session-live"]).toBeDefined();
+    expect(closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("asks before it closes an SSH pane of a worktree that left the listing (running: %s)", async (running) => {
+    const { closeTerminal, state, sync } = open("ssh:build", async () => [localRow(running)]);
+    await sync([beta]);
+    expect(state().worktrees.map((row) => row.path)).toEqual([beta.path]);
+    expect(Object.keys(state().sessions)).toEqual(running ? ["session-live"] : []);
+    expect(closeTerminal).toHaveBeenCalledTimes(running ? 0 : 1);
+  });
+
+  it("closes the panes of a paired worktree the user deleted here", async () => {
+    pairedOwner.sessions.mockResolvedValue({ completeness: "complete", sessions: [ownerRow(true)] });
+    const { closeTerminal, result, state, sync } = open(pairedId);
+    act(() => result.current.store.markWorktreeDeleted(alpha.path));
+    await sync([beta]);
+    expect(state().sessions).toEqual({});
+    expect(closeTerminal).toHaveBeenCalledExactlyOnceWith("backend-live", { removePanes: true });
+  });
+
+  it("lists again when the owner comes back, also while an older listing is still open", async () => {
+    let answer!: (rows: Worktree[] | null) => void;
+    const { listWorktrees, rerender, result, state } = open(pairedId);
+    listWorktrees.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const gamma = { ...beta, path: "/repo/gamma" };
+    listWorktrees.mockResolvedValue([alpha, beta, gamma]);
+    act(() => { void result.current.runtime.refreshWorktrees({ allowCreate: false }); });
+    rerender({ ownerReadyKey: "1" });
+    expect(listWorktrees).toHaveBeenCalledTimes(1);
+    await act(async () => { answer(null); });
+    await waitFor(() => expect(state().worktrees.map((row) => row.path)).toEqual([alpha.path, beta.path, gamma.path]));
+    expect(listWorktrees).toHaveBeenCalledTimes(2);
+  });
+
+  it("adds a row without pruning the panes of a worktree that is not listed", () => {
+    const state = { ...stateWithVisibleTab(alpha.path, { activeWorktreePath: alpha.path }), worktrees: [] };
+    const next = workspaceReducer(state, { type: "ADD_WORKTREES", worktrees: [beta] });
+    expect(next.worktrees).toEqual([beta]);
+    expect(next.sessions).toBe(state.sessions);
+    expect(tabIds(next)).toEqual(["tab-live"]);
   });
 });
 
