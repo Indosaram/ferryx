@@ -60,6 +60,7 @@ import {
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
 import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
 import { openExternal } from "./lib/externalLinks";
+import { pairedDuplicateMatcher } from "./lib/projectPromotion";
 import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
 import { Button } from "./components/ui/button";
 import { copyTextToClipboard } from "./lib/clipboard";
@@ -5878,12 +5879,12 @@ function WorkspaceApp({
         saved,
         async () => cachedLoadedSessionRef.current ?? await loadSession(),
         dispatchToWorkspace,
-        { projects: registered, listTerminalSessions: closedNow ? undefined : listTerminalInventory },
+        { projects: registered, duplicateOf: pairedDuplicateMatcher(registered, sshHostsRef.current, remoteHostStore.getState()), listTerminalSessions: closedNow ? undefined : listTerminalInventory },
       );
       if (moved.unknown) return wait(label);
       moved.named.forEach((sessionId) => named.add(sessionId));
       for (const workspaceId of moved.changed) {
-        const owner = project(workspaceId)!;
+        const owner = project(workspaceId) ?? moved.folded.find((candidate) => candidate.workspaceId === workspaceId)!;
         if (!projectsRef.current.some((candidate) => candidate.workspaceId === workspaceId)) {
           // Added in another window; the save below reads the list before the next render.
           projectsRef.current = [...projectsRef.current, owner];

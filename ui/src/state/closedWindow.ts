@@ -1,4 +1,5 @@
 import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
+import { hasLiveWorkspaceSessions } from "../lib/projectPromotion";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
 import { createLayoutState } from "./layout";
@@ -28,6 +29,8 @@ function withFreeId(session: TerminalSession, taken: WorkspaceState["sessions"])
 export type MoveOptions = {
   /** The list as it is now; a project removed from it keeps none of its panes. */
   projects: readonly RegisteredProject[];
+  /** The paired twin an SSH project was folded into: folding took it off the list, nobody removed it. */
+  duplicateOf?: (project: RegisteredProject) => string | undefined;
   /** Set for a file left by an earlier close: asks which of its sessions are still there. */
   listTerminalSessions?: () => Promise<TerminalSessionList>;
 };
@@ -47,8 +50,10 @@ export async function moveClosedWindowPanes(
   /** This window's own saved session, for a project it has not read yet. */
   loadOwn: () => Promise<PersistedWorkspaceSession | null>,
   dispatch: (workspaceId: string, action: WorkspaceAction) => void,
-  { projects, listTerminalSessions }: MoveOptions,
-): Promise<{ changed: string[]; named: Set<string>; unknown: boolean }> {
+  { projects, duplicateOf, listTerminalSessions }: MoveOptions,
+): Promise<{ changed: string[]; named: Set<string>; unknown: boolean; folded: RegisteredProject[] }> {
+  /** Folded projects whose panes move here; the caller lists them again. */
+  const folded: RegisteredProject[] = [];
   const project = (workspaceId: string) => projects.find((candidate) => candidate.workspaceId === workspaceId);
   /**
    * An account entry this desktop cannot open now is listed under its key (`<machine>/<id there>`)
@@ -69,16 +74,29 @@ export async function moveClosedWindowPanes(
     const all = shownPanes(saved);
     for (const { session } of all) if (session.backendSessionId) named.add(session.backendSessionId);
     let open = all.filter(({ session }) => !isRecordedEnded(session, workspaceId));
-    if (!project(workspaceId)) {
-      if (open.length > 0 && mayBeUnavailable(workspaceId)) return { changed, named, unknown: true };
-      continue;
+    let owner = project(workspaceId);
+    if (!owner) {
+      const { repoRoot, gitRoot, target } = closed.workspaces[workspaceId]!;
+      const ssh = target?.kind === "ssh" && repoRoot ? { workspaceId, repoRoot, gitRoot, target } : undefined;
+      if (open.length === 0) continue;
+      if (ssh && duplicateOf?.(ssh) !== undefined) {
+        // Without a live pane it would fold again at once and take the moved tabs with it.
+        if (!hasLiveWorkspaceSessions(Object.fromEntries(open.map(({ session }) => [session.id, session])))) {
+          return { changed, named, unknown: true, folded };
+        }
+        folded.push(owner = ssh);
+      } else if (mayBeUnavailable(workspaceId)) {
+        return { changed, named, unknown: true, folded };
+      } else {
+        continue;
+      }
     }
     if (listTerminalSessions && open.length > 0) {
       let unlookable = false;
-      const held = await ownerHeldSessions(workspaceId, project(workspaceId), listTerminalSessions,
+      const held = await ownerHeldSessions(workspaceId, owner, listTerminalSessions,
         () => { unlookable = true; });
       open = held ? open.filter(({ session }) => held(session, false)) : [];
-      if (!held || unlookable) return { changed, named, unknown: true };
+      if (!held || unlookable) return { changed, named, unknown: true, folded };
     }
     if (open.length > 0) found.push({ workspaceId, saved, open });
   }
@@ -124,5 +142,5 @@ export async function moveClosedWindowPanes(
     wakeLocalSessionRecovery(workspaceId);
     changed.push(workspaceId);
   }
-  return { changed, named, unknown: false };
+  return { changed, named, unknown: false, folded };
 }
