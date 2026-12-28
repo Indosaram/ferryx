@@ -438,6 +438,9 @@ impl DaemonSessionService {
     ) -> Option<Result<(), String>> {
         let (host, generation, session, terminal) = match self.pending_close_target(id).await? {
             Ok(target) => target,
+            Err(error) if error == "HOST_UNAVAILABLE" => {
+                return Some(self.defer_pending_close(id).await)
+            }
             Err(error) => return Some(Err(error)),
         };
         let Some(service) = self.paired_hosts.lock().clone() else {
@@ -457,7 +460,7 @@ impl DaemonSessionService {
                     )
                     .await;
                 let Ok(answer) = listed else {
-                    return Some(Err("HOST_UNAVAILABLE".into()));
+                    return Some(self.defer_pending_close(id).await);
                 };
                 let OperationResult::Sessions(sessions) = answer.result else {
                     return Some(Err("HOST_UNAVAILABLE".into()));
@@ -484,11 +487,47 @@ impl DaemonSessionService {
             )
             .await
             {
+                if error.code == "HOST_UNAVAILABLE" || error.ambiguous {
+                    return Some(self.defer_pending_close(id).await);
+                }
                 return Some(Err(error.code));
             }
         }
         self.ssh_documents.lock().pending.remove(id);
         Some(Ok(()))
+    }
+
+    /// Saves the close of a pending leaf whose target cannot be asked now.
+    async fn defer_pending_close(&self, id: &str) -> Result<(), String> {
+        let (host, session) = pending_parts(id).ok_or("SESSION_NOT_FOUND")?;
+        let (workspace, target) = self
+            .ssh_documents
+            .lock()
+            .pending
+            .get(id)
+            .map(|pane| (pane.workspace_id.clone(), pane.target.clone()))
+            .ok_or("SESSION_NOT_FOUND")?;
+        let service = self.paired_hosts.lock().clone().ok_or("HOST_UNAVAILABLE")?;
+        let generation = service
+            .list()
+            .await
+            .map_err(|_| "HOST_UNAVAILABLE")?
+            .into_iter()
+            .find(|row| row.host_id == host)
+            .map(|row| row.generation)
+            .ok_or("HOST_UNAVAILABLE")?;
+        self.defer_close(super::paired_close::CloseIntent {
+            host_id: host.to_owned(),
+            generation,
+            session_id: session.to_owned(),
+            target,
+            workspace_id: Some(workspace),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            local_ids: vec![id.to_owned()],
+        })
+        .await?;
+        self.ssh_documents.lock().pending.remove(id);
+        Ok(())
     }
 
     /// Asks the target to restore the session of a pending leaf again.
@@ -811,6 +850,29 @@ impl DaemonSessionService {
         base_revision: u64,
         tabs: Vec<m::SharedTab>,
     ) -> Result<m::SharedLayout, LayoutPutError> {
+        match self
+            .write_stored_layout(workspace_id, worktree_key, base_revision, tabs)
+            .await
+        {
+            Ok(mut layout) => {
+                self.hide_closing(&mut layout.tabs).await;
+                Ok(layout)
+            }
+            Err(LayoutPutError::Conflict(mut layout)) => {
+                self.hide_closing(&mut layout.tabs).await;
+                Err(LayoutPutError::Conflict(layout))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn write_stored_layout(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+        base_revision: u64,
+        tabs: Vec<m::SharedTab>,
+    ) -> Result<m::SharedLayout, LayoutPutError> {
         let Some(target) = self.ssh_target(workspace_id).await else {
             return self
                 .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
@@ -825,17 +887,27 @@ impl DaemonSessionService {
             }
             Forwarded::Unreachable => return Err(LayoutPutError::Unavailable),
         };
-        // A tree without a leaf that is still being closed must not reach the target as an edit.
-        self.flush_close_intents().await;
-        let waiting = self.close_intents().await;
-        if waiting
-            .iter()
-            .any(|intent| intent.host_id == target.view.host_id)
-        {
-            return Err(LayoutPutError::Unavailable);
-        }
         let mut sent = tabs.clone();
         self.to_target_ids(&target, &mut sent).await;
+        let waiting: Vec<_> = self
+            .close_intents()
+            .await
+            .into_iter()
+            .filter(|intent| intent.host_id == target.view.host_id)
+            .collect();
+        if !waiting.is_empty() {
+            let current = target
+                .execute(Operation::LayoutGet {
+                    workspace_id: remote.clone(),
+                    worktree_key: worktree_key.map(str::to_owned),
+                    after_revision: None,
+                })
+                .await;
+            let Ok(OperationResult::Layout(current)) = current else {
+                return Err(LayoutPutError::Unavailable);
+            };
+            super::paired_close::restore_hidden(&mut sent, &current.tabs, &waiting);
+        }
         let written = target
             .execute(Operation::LayoutPut {
                 workspace_id: remote.clone(),

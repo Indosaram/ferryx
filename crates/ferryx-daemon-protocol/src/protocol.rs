@@ -77,6 +77,9 @@ pub struct SessionSummaryEntry {
 
 /// Capability name of a host that restores its own panes after an abnormal loss.
 pub const PANE_CONTINUITY_CAPABILITY: &str = "paneContinuityV1";
+/// The daemon keeps a user close of a paired session until its owner answers. An older daemon
+/// only detaches the proxy and reports the close as done.
+pub const PAIRED_CLOSE_INTENT_CAPABILITY: &str = "pairedCloseIntentV1";
 
 /// Capability name of a host that holds each workspace's worktree order and unread marks.
 pub const WORKSPACE_VIEW_CAPABILITY: &str = "workspaceViewV1";

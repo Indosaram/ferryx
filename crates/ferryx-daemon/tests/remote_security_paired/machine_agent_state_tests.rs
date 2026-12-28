@@ -1147,6 +1147,19 @@ async fn a_refused_close_drops_its_intent_and_keeps_the_owner_session() {
     let fixture = Fixture::new(root.path()).await.unwrap();
     let outcome = async {
         let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let stored = sessions
+            .put_layout_for("ws", None, 0, vec![leaf_tab("t", &local)])
+            .await
+            .map_err(|_| anyhow::anyhow!("seed"))?;
+        let parked = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                sessions
+                    .wait_layout_for("ws", None, stored.revision, Duration::from_secs(60))
+                    .await
+            }
+        });
         for device in fixture.host_state.auth_manager.list_devices() {
             fixture
                 .host_state
@@ -1158,29 +1171,144 @@ async fn a_refused_close_drops_its_intent_and_keeps_the_owner_session() {
         let closed = desktop.session_service().close_with(&local, true).await;
 
         anyhow::ensure!(closed.is_err(), "the owner refused: {closed:?}");
-        let sessions = desktop.session_service();
         anyhow::ensure!(sessions.close_intents().await.is_empty());
-        let mut tabs = vec![m::SharedTab {
-            id: "t".into(),
-            kind: "terminal".into(),
-            label: "t".into(),
-            pinned: false,
-            pane_tree: Some(m::SharedPane::Leaf {
-                leaf_id: "l".into(),
-                backend_session_id: remote.clone(),
-                pane_kind: None,
-                browser_id: None,
-                url: None,
-                file_rel_path: None,
-                dag_run_id: None,
-                host_id: None,
-                agent_type: None,
-                provider_session: None,
-            }),
-        }];
-        sessions.hide_closing(&mut tabs).await;
-        anyhow::ensure!(tabs.len() == 1, "the pane is served again");
+        let woken = tokio::time::timeout(Duration::from_secs(30), parked).await??;
+        anyhow::ensure!(woken.revision > stored.revision);
+        anyhow::ensure!(woken.tabs.len() == 1, "the pane is served again");
         anyhow::ensure!(fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+fn leaf_tab(id: &str, session: &str) -> m::SharedTab {
+    m::SharedTab {
+        id: id.into(),
+        kind: "terminal".into(),
+        label: id.into(),
+        pinned: false,
+        pane_tree: Some(m::SharedPane::Leaf {
+            leaf_id: format!("leaf-{id}"),
+            backend_session_id: session.into(),
+            pane_kind: None,
+            browser_id: None,
+            url: None,
+            file_rel_path: None,
+            dag_run_id: None,
+            host_id: None,
+            agent_type: None,
+            provider_session: None,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_reconnects_without_an_inventory_event_gets_the_close() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        set_host_online(&fixture, false)?;
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+        let (contacts, heard) = tokio::sync::watch::channel(0_u64);
+        sessions.spawn_close_intent_sender_for_test(heard);
+
+        set_host_online(&fixture, true)?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            // Only contact with the host is announced; no inventory event is.
+            while !sessions.close_intents().await.is_empty() {
+                contacts.send_modify(|count| *count += 1);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_made_while_a_close_is_pending_keeps_the_hidden_leaf() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let other = uuid::Uuid::new_v4().to_string();
+        let stored = sessions
+            .put_layout_for(
+                "ws",
+                None,
+                0,
+                vec![leaf_tab("closing", &local), leaf_tab("kept", &other)],
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("seed"))?;
+        set_host_online(&fixture, false)?;
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+
+        // The view no longer sees the closed pane, so its save omits it.
+        let mut edited = leaf_tab("kept", &other);
+        edited.label = "renamed".into();
+        sessions
+            .put_layout_for("ws", None, stored.revision, vec![edited])
+            .await
+            .map_err(|_| anyhow::anyhow!("edit"))?;
+
+        let on_disk = sessions.layout_for("ws", None);
+        let ids: Vec<&str> = on_disk.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        anyhow::ensure!(ids == ["closing", "kept"], "{ids:?}");
+        anyhow::ensure!(on_disk.tabs[1].label == "renamed");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn removing_the_host_drops_its_pending_close() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        set_host_online(&fixture, false)?;
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+        let host = fixture
+            .paired_service
+            .list()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?
+            .remove(0);
+
+        fixture
+            .paired_service
+            .forget(host.host_id, host.generation)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        sessions.flush_close_intents().await;
+
+        anyhow::ensure!(sessions.close_intents().await.is_empty());
+        anyhow::ensure!(desktop.terminal_service().paired().descriptor(&local).is_none());
         Ok::<_, anyhow::Error>(())
     }
     .await;

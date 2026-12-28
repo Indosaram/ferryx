@@ -160,6 +160,7 @@ pub struct PairedFleetWatcher {
     changes: broadcast::Sender<FleetChange>,
     dirty: tokio::sync::Notify,
     writes: watch::Sender<u64>,
+    contacts: watch::Sender<u64>,
     task: parking_lot::Mutex<Option<tokio::task::AbortHandle>>,
     /// A value in `0.0..=1.0` picking how much of [`BACKOFF_JITTER`] one wait gets.
     backoff_jitter: fn() -> f64,
@@ -199,6 +200,7 @@ impl PairedFleetWatcher {
             changes: broadcast::channel(CHANGE_CAPACITY).0,
             dirty: tokio::sync::Notify::new(),
             writes: watch::channel(0).0,
+            contacts: watch::channel(0).0,
             task: parking_lot::Mutex::new(None),
             backoff_jitter,
             remote_approval_sink: parking_lot::Mutex::new(None),
@@ -430,6 +432,12 @@ impl PairedFleetWatcher {
         if let Some(stale) = self.followed.lock().get_mut(host_id) {
             *stale = false;
         }
+        self.contacts.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Changes each time a host answers, by listing or on its event socket.
+    pub fn subscribe_contacts(&self) -> watch::Receiver<u64> {
+        self.contacts.subscribe()
     }
 
     /// The host was heard again on a socket that missed nothing meanwhile: its rows are current.

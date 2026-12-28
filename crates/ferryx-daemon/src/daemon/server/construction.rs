@@ -226,6 +226,7 @@ impl DaemonServer {
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
             layout_recency: Arc::new(Mutex::new(HashMap::new())),
             removed_panes: Default::default(),
+            close_sending: Default::default(),
             layout_generation: tokio::sync::watch::channel(0).0,
             workspace_views,
             lineage_generation: tokio::sync::watch::channel(0).0,
