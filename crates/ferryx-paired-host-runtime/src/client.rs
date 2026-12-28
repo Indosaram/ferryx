@@ -176,11 +176,17 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             ferryx_agent_control_proto::policy::AGENT_CONTROL_REFUSAL.into(),
         );
     }
-    // The id that replaced a lost session, kept only when it has a session id's shape.
-    if code == "SESSION_NOT_FOUND" {
-        let replacement = error
+    // The id that replaced a lost session, or the live one that already runs a conversation,
+    // kept only when it has a session id's shape.
+    let session_key = match code {
+        "SESSION_NOT_FOUND" => Some("replacementSessionId"),
+        "AGENT_SESSION_CONFLICT" => Some("existingSessionId"),
+        _ => None,
+    };
+    if let Some(key) = session_key {
+        let session = error
             .details
-            .get("replacementSessionId")
+            .get(key)
             .and_then(serde_json::Value::as_str)
             .filter(|id| {
                 !id.is_empty()
@@ -189,8 +195,8 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
             });
-        if let Some(id) = replacement {
-            details.insert("replacementSessionId".into(), id.into());
+        if let Some(id) = session {
+            details.insert(key.into(), id.into());
         }
     }
     if matches!(

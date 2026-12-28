@@ -167,6 +167,29 @@ pub struct SpawnPaneFailure {
     pub message: String,
 }
 
+/// A refused [`MachineDaemonBackend::spawn_machine`]: the wire code, and for an
+/// `AGENT_SESSION_CONFLICT` the live session that already runs the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineSpawnFailure {
+    pub code: String,
+    pub existing_session_id: Option<String>,
+}
+
+impl From<String> for MachineSpawnFailure {
+    fn from(code: String) -> Self {
+        Self {
+            code,
+            existing_session_id: None,
+        }
+    }
+}
+
+impl From<&str> for MachineSpawnFailure {
+    fn from(code: &str) -> Self {
+        code.to_string().into()
+    }
+}
+
 /// One agent-control pane spawn: the request that makes a retry idempotent, the agent and the
 /// workspace it belongs to, the pane's cwd/startup, and the lineage it inherits.
 pub struct AgentPaneRequest<'a> {
@@ -414,7 +437,7 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
         target: RemoteTerminalTarget,
         deadline: Instant,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    ) -> BoxFuture<'a, Result<String, String>>;
+    ) -> BoxFuture<'a, Result<String, MachineSpawnFailure>>;
 
     fn close_machine<'a>(&'a self, close: MachineClose<'a>) -> BoxFuture<'a, Result<(), String>>;
 

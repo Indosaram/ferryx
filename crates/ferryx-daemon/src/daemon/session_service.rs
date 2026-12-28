@@ -55,10 +55,9 @@ const LOCAL_SPAWN_GATE_BUDGET: Duration = Duration::from_secs(10);
 pub use ferryx_remote_gateway::machine_backend::{
     acquire_machine_controller_with, is_terminal_report, machine_controller_holder,
     validate_layout_tabs, validate_layout_workspace_id, AgentPaneRequest, AgentSpawnRecord,
-    LayoutPutError, MachineClose, MachineController, MachineSocketLease, SpawnPaneFailure,
-    ViewPutError,
-    LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS, MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH,
-    MAX_SHARED_PANE_LEAVES,
+    LayoutPutError, MachineClose, MachineController, MachineSocketLease, MachineSpawnFailure,
+    SpawnPaneFailure, ViewPutError, LAYOUT_LONG_POLL_TIMEOUT, MAX_LAYOUT_BUCKETS,
+    MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH, MAX_SHARED_PANE_LEAVES,
 };
 
 /// One document's identity: the workspace, scoped to a worktree when the publisher named one.
@@ -1482,10 +1481,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         target: crate::remote::machine_protocol::RemoteTerminalTarget,
         deadline: Instant,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<String, MachineSpawnFailure>> {
         Box::pin(
             self.0
-                .spawn_machine(request, device, digest, target, deadline, check),
+                .spawn_machine_reporting(request, device, digest, target, deadline, check),
         )
     }
 
@@ -3666,6 +3665,21 @@ impl DaemonSessionService {
         deadline: Instant,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<String, String> {
+        self.spawn_machine_reporting(request, device, digest, target, deadline, check)
+            .await
+            .map_err(|failure| failure.code)
+    }
+
+    /// [`Self::spawn_machine`] with the refusal details the gateway puts on the wire.
+    async fn spawn_machine_reporting(
+        &self,
+        request: crate::remote::machine_protocol::CreateSessionRequest,
+        device: String,
+        digest: String,
+        target: crate::remote::machine_protocol::RemoteTerminalTarget,
+        deadline: Instant,
+        check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Result<String, MachineSpawnFailure> {
         use crate::remote::machine_protocol::Startup;
         let startup = match &request.startup {
             Startup::Shell => None,
@@ -3789,36 +3803,47 @@ impl DaemonSessionService {
                 return Err("OPERATION_OUTCOME_UNKNOWN".into());
             }
         }
-        result.map_err(|e| match e {
-            SpawnError::AgentSessionConflict { .. } => "AGENT_SESSION_CONFLICT".into(),
-            SpawnError::ContinueUnsupported => {
-                crate::terminal::continue_startup::AGENT_CONTINUE_UNSUPPORTED.into()
-            }
-            SpawnError::ContinueConflict { .. } => {
-                crate::terminal::continue_startup::AGENT_CONTINUE_CONFLICT.into()
-            }
-            SpawnError::InvalidAgentResume(_) => "AGENT_RESUME_INVALID".into(),
-            SpawnError::Structured(error) => error.code.to_string(),
-            SpawnError::Other(code) => match code.as_str() {
-                "UNAUTHORIZED"
-                | "TIMEOUT"
-                | "PROJECT_NOT_FOUND"
-                | "WORKTREE_NOT_FOUND"
-                | "SESSION_NOT_FOUND"
-                | "SESSION_EXPIRED"
-                | "PARENT_SESSION_MISMATCH"
-                | "CAPACITY_EXCEEDED"
-                | "MACHINE_SERVICE_UNAVAILABLE"
-                | "OPERATION_OUTCOME_UNKNOWN"
-                | "REQUEST_CONFLICT"
-                | "AGENT_RESUME_UNSUPPORTED"
-                | "AGENT_LAUNCH_UNSUPPORTED"
-                | "AGENT_NOT_INSTALLED"
-                | "AGENT_TRANSCRIPT_UNVERIFIED"
-                | "AGENT_CWD_MISMATCH"
-                | "DAEMON_RETIRING" => code,
-                _ => "INVALID_PATH".into(),
-            },
+        result.map_err(|e| {
+            let code: String = match e {
+                SpawnError::AgentSessionConflict {
+                    existing_session_id,
+                    ..
+                } => {
+                    return MachineSpawnFailure {
+                        code: "AGENT_SESSION_CONFLICT".into(),
+                        existing_session_id: Some(existing_session_id),
+                    };
+                }
+                SpawnError::ContinueUnsupported => {
+                    crate::terminal::continue_startup::AGENT_CONTINUE_UNSUPPORTED.into()
+                }
+                SpawnError::ContinueConflict { .. } => {
+                    crate::terminal::continue_startup::AGENT_CONTINUE_CONFLICT.into()
+                }
+                SpawnError::InvalidAgentResume(_) => "AGENT_RESUME_INVALID".into(),
+                SpawnError::Structured(error) => error.code.to_string(),
+                SpawnError::Other(code) => match code.as_str() {
+                    "UNAUTHORIZED"
+                    | "TIMEOUT"
+                    | "PROJECT_NOT_FOUND"
+                    | "WORKTREE_NOT_FOUND"
+                    | "SESSION_NOT_FOUND"
+                    | "SESSION_EXPIRED"
+                    | "PARENT_SESSION_MISMATCH"
+                    | "CAPACITY_EXCEEDED"
+                    | "MACHINE_SERVICE_UNAVAILABLE"
+                    | "OPERATION_OUTCOME_UNKNOWN"
+                    | "REQUEST_CONFLICT"
+                    | "AGENT_RESUME_UNSUPPORTED"
+                    | "AGENT_LAUNCH_UNSUPPORTED"
+                    | "AGENT_NOT_INSTALLED"
+                    | "AGENT_TRANSCRIPT_UNVERIFIED"
+                    | "AGENT_CWD_MISMATCH"
+                    | "DAEMON_RETIRING" => code,
+                    _ => "INVALID_PATH".into(),
+                },
+            };
+            code.into()
         })
     }
 
