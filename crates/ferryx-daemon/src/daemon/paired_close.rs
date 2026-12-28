@@ -102,8 +102,9 @@ fn update(path: &Path, change: impl FnOnce(&mut Vec<CloseIntent>)) -> Result<(),
         .map_err(|error| format!("PAIRED_CLOSE_WRITE: {error}"))
 }
 
-const RETRY_MIN: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(60);
+const CLOSE_ANSWER_BUDGET: Duration = Duration::from_secs(5);
+pub const RETRY_MIN: Duration = Duration::from_secs(1);
+pub const RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The owner's row of the intent's session: `Some(None)` when a complete list lacks it, `None`
 /// when the owner cannot say.
@@ -126,6 +127,36 @@ async fn owner_session(
         .into_iter()
         .find(|row| row.target.session_id == intent.session_id);
     (found.is_some() || complete).then_some(found)
+}
+
+/// Waits for the next reason to send pending closes: a host contact, a host-list change, or,
+/// while intents remain, a timer that backs off. `false` once a signal source is gone.
+pub async fn next_attempt<H>(
+    delay: &mut Duration,
+    waiting: bool,
+    contacts: &mut tokio::sync::watch::Receiver<u64>,
+    hosts: &mut tokio::sync::watch::Receiver<H>,
+    pending: &tokio::sync::Notify,
+) -> bool {
+    tokio::select! {
+        contact = contacts.changed() => {
+            *delay = RETRY_MIN;
+            contact.is_ok()
+        }
+        changed = hosts.changed() => {
+            *delay = RETRY_MIN;
+            changed.is_ok()
+        }
+        // Nothing waited and no timer runs: a send has just left an intent behind.
+        () = pending.notified(), if !waiting => {
+            *delay = RETRY_MIN;
+            true
+        }
+        () = tokio::time::sleep(*delay), if waiting => {
+            *delay = (*delay * 2).min(RETRY_MAX);
+            true
+        }
+    }
 }
 
 /// Closes of one host are sent one at a time; hosts do not wait for each other.
@@ -238,9 +269,13 @@ impl DaemonSessionService {
     pub(super) async fn close_with_intent(&self, session_id: &str) -> Result<(), String> {
         let known = self.close_intents().await;
         if let Some(intent) = known.iter().find(|intent| intent.names(session_id)) {
-            return self.send_close_intent(intent).await;
+            return self.answer_close(intent.clone()).await;
         }
         let Some(descriptor) = self.terminal_service.paired().descriptor(session_id) else {
+            // A repeat of a close that the owner has answered in the meantime.
+            if self.removed_panes.lock().iter().any(|id| id == session_id) {
+                return Ok(());
+            }
             return Err("PAIRED_DESCRIPTOR_MISSING".into());
         };
         let workspace_id = self
@@ -259,7 +294,36 @@ impl DaemonSessionService {
         };
         let saved = intent.clone();
         self.change_intents(move |intents| intents.push(saved)).await?;
-        self.send_close_intent(&intent).await
+        self.answer_close(intent).await
+    }
+
+    /// Sends a saved close and answers the user within `CLOSE_ANSWER_BUDGET`. An owner that is
+    /// slower is still being told; a refusal that comes later is reported like a resent one.
+    async fn answer_close(&self, intent: CloseIntent) -> Result<(), String> {
+        let this = self.owned();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        ferryx_foundation::task::spawn(async move {
+            let sent = this.send_close_intent(&intent).await;
+            if let Err(Err(reason)) = answer.send(sent) {
+                this.report_refusal(&intent, reason);
+            }
+        });
+        match tokio::time::timeout(CLOSE_ANSWER_BUDGET, answered).await {
+            Ok(Ok(sent)) => sent,
+            Ok(Err(_)) | Err(_) => Ok(()),
+        }
+    }
+
+    fn report_refusal(&self, intent: &CloseIntent, reason: String) {
+        tracing::warn!(host_id = %intent.host_id, %reason, "The owner refused a close");
+        let _ = self.remote_event_tx.send(super::protocol::DaemonRemoteEvent {
+            event: "paired-close-refused".into(),
+            payload: serde_json::json!({
+                "hostId": intent.host_id,
+                "sessionId": intent.session_id,
+                "reason": reason,
+            }),
+        });
     }
 
     /// Ends the local proxy of a pane whose close is settled. Until then it is only hidden, so a
@@ -288,7 +352,7 @@ impl DaemonSessionService {
     pub(super) async fn defer_close(&self, intent: CloseIntent) -> Result<(), String> {
         let saved = intent.clone();
         self.change_intents(move |intents| intents.push(saved)).await?;
-        self.send_close_intent(&intent).await
+        self.answer_close(intent).await
     }
 
     /// An error is the owner's refusal, or the daemon failing to reach its own host list.
@@ -489,26 +553,53 @@ impl DaemonSessionService {
                 operation,
             };
             let service = service.clone();
-            async move { MachineClient::new().execute(&service, request).await }
+            async move {
+                let answer = MachineClient::new().execute(&service, request).await;
+                answer.map(|answer| answer.result)
+            }
         };
-        let read = run(Operation::LayoutGet {
+        let mut keys = vec![None, Some("main".to_owned())];
+        let listed = run(Operation::Worktrees {
             workspace_id: row.workspace_id.clone(),
-            worktree_key: None,
-            after_revision: None,
         })
         .await;
-        let Ok(OperationResult::Layout(layout)) = read.map(|answer| answer.result) else {
-            return;
-        };
-        let saved = run(Operation::LayoutPut {
-            workspace_id: row.workspace_id,
-            worktree_key: None,
-            base_revision: layout.revision,
-            tabs: layout.tabs,
-        })
-        .await;
-        if let Err(error) = saved {
-            tracing::warn!(code = %error.code, "Could not raise an owner layout revision");
+        if let Ok(OperationResult::Worktrees(listed)) = listed {
+            keys.extend(
+                listed
+                    .worktrees
+                    .into_iter()
+                    .filter_map(|worktree| worktree.identity)
+                    .map(|identity| Some(format!("wt:{}", identity.slug))),
+            );
+        }
+        for worktree_key in keys {
+            let read = run(Operation::LayoutGet {
+                workspace_id: row.workspace_id.clone(),
+                worktree_key: worktree_key.clone(),
+                after_revision: None,
+            })
+            .await;
+            let Ok(OperationResult::Layout(layout)) = read else {
+                continue;
+            };
+            let shown = layout.tabs.iter().any(|tab| {
+                tab.pane_tree
+                    .as_ref()
+                    .is_some_and(|tree| shows(tree, intent))
+            });
+            if !shown {
+                continue;
+            }
+            let saved = run(Operation::LayoutPut {
+                workspace_id: row.workspace_id.clone(),
+                worktree_key,
+                base_revision: layout.revision,
+                tabs: layout.tabs,
+            })
+            .await;
+            if let Err(error) = saved {
+                tracing::warn!(code = %error.code, "Could not raise an owner layout revision");
+            }
         }
     }
 
@@ -545,15 +636,7 @@ impl DaemonSessionService {
                 continue;
             }
             if let Err(reason) = self.send_close_intent(&intent).await {
-                tracing::warn!(host_id = %intent.host_id, %reason, "The owner refused a close");
-                let _ = self.remote_event_tx.send(super::protocol::DaemonRemoteEvent {
-                    event: "paired-close-refused".into(),
-                    payload: serde_json::json!({
-                        "hostId": intent.host_id,
-                        "sessionId": intent.session_id,
-                        "reason": reason,
-                    }),
-                });
+                self.report_refusal(&intent, reason);
             }
         }
     }
@@ -578,24 +661,8 @@ impl DaemonSessionService {
                 let waiting = !service.close_intents().await.is_empty();
                 let pending = Arc::clone(&service.close_pending);
                 ferryx_foundation::task::spawn(async move { service.flush_close_intents().await });
-                tokio::select! {
-                    contact = contacts.changed() => {
-                        if contact.is_err() {
-                            return;
-                        }
-                        delay = RETRY_MIN;
-                    }
-                    changed = hosts.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        delay = RETRY_MIN;
-                    }
-                    // Nothing waited and no timer runs: a send has just left an intent behind.
-                    () = pending.notified(), if !waiting => delay = RETRY_MIN,
-                    () = tokio::time::sleep(delay), if waiting => {
-                        delay = (delay * 2).min(RETRY_MAX);
-                    }
+                if !next_attempt(&mut delay, waiting, &mut contacts, &mut hosts, &pending).await {
+                    return;
                 }
             }
         });
