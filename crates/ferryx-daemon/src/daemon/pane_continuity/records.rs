@@ -145,6 +145,8 @@ pub struct PaneObservation {
     pub size: Option<(u16, u16)>,
     pub agent: AgentSighting,
     pub provider_session: Option<AgentProviderSession>,
+    /// The live agent's own process, which can outlive the pane's shell.
+    pub agent_process: Option<PaneProcess>,
 }
 
 fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObservation) {
@@ -184,6 +186,13 @@ fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObse
     if seen.agent != AgentSighting::Left {
         if let Some(provider) = &seen.provider_session {
             record.provider_session = Some(provider.clone());
+        }
+    }
+    if let Some(process) = &seen.agent_process {
+        if !record.processes.contains(process) {
+            // The first entry is the pane's own child; one agent follows it.
+            record.processes.truncate(1);
+            record.processes.push(process.clone());
         }
     }
     if *record != before {
@@ -419,38 +428,53 @@ impl PaneRecorder {
         ferryx_foundation::task::spawn_blocking(move || recorder.apply_blocking(change)).await?
     }
 
-    /// Keeps the outcome of a change that could not be written, for the next write.
+    /// Blocking: keeps the outcome of a change that could not be written, for the next write.
     fn keep_unsaved(&self, change: impl FnOnce(&mut PaneRecords)) {
-        let committed = self.store.records();
-        let mut unsaved = self.unsaved.lock();
-        let mut next = PaneRecords::clone(&committed);
-        next.records.extend(unsaved.clone());
-        let before = next.records.clone();
-        change(&mut next);
-        for (id, record) in next.records {
-            if unsaved.contains_key(&id) || before.get(&id) != Some(&record) {
-                unsaved.insert(id, record);
+        // No write may commit between reading the records and keeping the result: a stale copy
+        // would later overwrite it.
+        self.store.with_records_held(|committed| {
+            let mut unsaved = self.unsaved.lock();
+            let mut next = committed.clone();
+            next.records.extend(unsaved.clone());
+            let before = next.records.clone();
+            change(&mut next);
+            for (id, record) in next.records {
+                if unsaved.contains_key(&id) || before.get(&id) != Some(&record) {
+                    unsaved.insert(id, record);
+                }
             }
-        }
+        });
     }
 
-    /// Writes a change that must not be lost: a failed write is kept and retried.
+    /// [`Self::try_record`] for callers with nothing to report a failure to.
     pub(super) async fn record(
         self: &Arc<Self>,
         change: impl Fn(&mut PaneRecords) + Clone + Send + 'static,
     ) {
-        match self.apply(change.clone()).await {
-            Ok(()) | Err(PaneStoreError::HandedOver) => {}
-            Err(error) => {
-                tracing::warn!(%error, "Could not write a pane record; retrying");
-                self.keep_unsaved(change);
-                self.tick();
-                let waiting = self.unsaved.lock().keys().next().cloned();
-                if let Some(session_id) = waiting {
-                    self.retry_until_saved(session_id, || {});
-                }
-            }
-        }
+        // The failure is logged there and the change retried.
+        drop(self.try_record(change).await);
+    }
+
+    /// Writes a change that must not be lost: a refused or failed write is kept and retried. A
+    /// handover that commits leaves the writes closed for good, so this daemon never writes it.
+    async fn try_record(
+        self: &Arc<Self>,
+        change: impl Fn(&mut PaneRecords) + Clone + Send + 'static,
+    ) -> Result<(), PaneStoreError> {
+        let Err(error) = self.apply(change.clone()).await else {
+            return Ok(());
+        };
+        tracing::warn!(%error, "Could not write a pane record; keeping it");
+        let recorder = Arc::clone(self);
+        ferryx_foundation::task::spawn_blocking(move || recorder.keep_unsaved(change)).await?;
+        self.tick();
+        self.start_retry(&mut self.retry.lock());
+        Err(error)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn retry_waiters(&self) -> usize {
+        self.retry.lock().waiting.len()
     }
 
     /// Runs `saved` once the pane's record is on disk. One task retries for every waiting pane.
@@ -461,6 +485,11 @@ impl PaneRecorder {
     ) {
         let mut retry = self.retry.lock();
         retry.waiting.push((session_id, Box::new(saved)));
+        self.start_retry(&mut retry);
+    }
+
+    /// Starts the one retry task unless it runs already.
+    fn start_retry(self: &Arc<Self>, retry: &mut Retry) {
         if std::mem::replace(&mut retry.running, true) {
             return;
         }
@@ -491,13 +520,9 @@ impl PaneRecorder {
                 }
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(MAX_RETRY);
-                match recorder.apply(|_| ()).await {
-                    Ok(()) => {}
-                    Err(PaneStoreError::HandedOver) => {
-                        recorder.retry.lock().running = false;
-                        return;
-                    }
-                    Err(error) => tracing::debug!(%error, "Pane records still not saved"),
+                // Writes closed by a handover reopen when it fails.
+                if let Err(error) = recorder.apply(|_| ()).await {
+                    tracing::debug!(%error, "Pane records still not saved");
                 }
             }
         });
@@ -686,16 +711,20 @@ impl PaneRecorder {
         self.closing(session_id, async {}, |_| false).await
     }
 
-    pub async fn observe(self: &Arc<Self>, observations: Vec<PaneObservation>) {
+    /// An error means the observations are not on disk yet; they are kept and retried.
+    pub async fn observe(
+        self: &Arc<Self>,
+        observations: Vec<PaneObservation>,
+    ) -> Result<(), PaneStoreError> {
         if observations.is_empty() {
-            return;
+            return Ok(());
         }
-        self.record(move |file| {
+        self.try_record(move |file| {
             for seen in &observations {
                 apply_observation(&mut file.records, seen);
             }
         })
-        .await;
+        .await
     }
 
     /// Records panes this daemon took over from its predecessor. An existing record keeps its
@@ -815,9 +844,17 @@ impl DaemonSessionService {
             let provider_session = self
                 .session_provider_session(&session_id)
                 .filter(|provider| from_argv.as_ref() != Some(provider));
+            #[cfg(unix)]
+            let agent_pid = matches!(agent, AgentSighting::Live(_))
+                .then(|| pty.foreground_process_group().ok().flatten())
+                .flatten()
+                .filter(|group| Some(*group) != pty.pid());
+            #[cfg(not(unix))]
+            let agent_pid: Option<u32> = None;
             observations.push((
-                pty.pid(),
+                (pty.pid(), agent_pid),
                 PaneObservation {
+                    agent_process: None,
                     session_id,
                     cwd: None,
                     size: Some(pty.get_size()),
@@ -832,7 +869,8 @@ impl DaemonSessionService {
         let with_cwd = ferryx_foundation::task::spawn_blocking(move || {
             observations
                 .into_iter()
-                .map(|(pid, mut seen)| {
+                .map(|((pid, agent_pid), mut seen)| {
+                    seen.agent_process = agent_pid.map(process_of);
                     seen.cwd = pid
                         .and_then(ferryx_foundation::util::process_cwd)
                         .and_then(|cwd| cwd.to_str().map(str::to_owned));
@@ -842,7 +880,8 @@ impl DaemonSessionService {
         })
         .await;
         match with_cwd {
-            Ok(observations) => self.pane_records.observe(observations).await,
+            // A failed write is logged and retried by the recorder.
+            Ok(observations) => drop(self.pane_records.observe(observations).await),
             Err(error) => tracing::warn!(%error, "Reading pane directories failed"),
         }
     }

@@ -1,8 +1,10 @@
 //! The life of pane records. Every wait is on the recorder's change signal, never on timing.
 use ferryx_daemon::daemon::protocol::PaneContinuityState;
-use ferryx_daemon::daemon::pane_continuity::records::{SpawnedPane, ENDED_RECORD_RETENTION_MS};
+use ferryx_daemon::daemon::pane_continuity::records::{
+    AgentSighting, PaneObservation, SpawnedPane, ENDED_RECORD_RETENTION_MS, MAX_ENDED_RECORDS,
+};
 use ferryx_daemon::daemon::pane_continuity::store::{
-    PaneContinuity, PaneContinuityStore, PaneRecord, PaneState,
+    PaneContinuity, PaneContinuityStore, PaneProcess, PaneRecord, PaneState,
     PANE_RECORDS_FILE_NAME,
 };
 use ferryx_daemon::daemon::server::DaemonServer;
@@ -335,6 +337,117 @@ async fn wm_endsession_writes_the_stopping_marker() {
     tokio::time::timeout(BOUND, sent).await.unwrap().unwrap();
     let store = PaneContinuityStore::load(root.path());
     assert!(store.records().header.stopping);
+}
+
+fn seen(session_id: &str, cwd: &str) -> PaneObservation {
+    PaneObservation {
+        session_id: session_id.into(),
+        cwd: Some(cwd.into()),
+        size: None,
+        agent: AgentSighting::Unknown,
+        provider_session: None,
+        agent_process: None,
+    }
+}
+
+#[tokio::test]
+async fn an_exit_during_a_handover_that_fails_is_written_when_writes_reopen() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    daemon.service.pane_continuity.set_writes_closed(true);
+    daemon
+        .service
+        .pane_records
+        .process_ended("p", Some(3), false)
+        .await;
+    // While closed, and so for good after a committed handover, nothing is written.
+    assert_eq!(daemon.on_disk("p").unwrap().state, PaneState::Running);
+    daemon.service.pane_continuity.set_writes_closed(false);
+    let record = daemon
+        .committed("p", |record| record.state == PaneState::Exited)
+        .await;
+    assert_eq!(record.exit_code, Some(3));
+}
+
+#[tokio::test]
+async fn failed_writes_report_the_error_and_queue_no_waiter() {
+    let daemon = Daemon::new();
+    daemon.seed(pane("p")).await;
+    daemon.block_writes();
+    for cwd in ["/one", "/two", "/three"] {
+        let written = daemon.service.pane_records.observe(vec![seen("p", cwd)]).await;
+        assert!(written.is_err());
+    }
+    assert_eq!(daemon.service.pane_records.retry_waiters(), 0);
+    daemon.unblock_writes();
+    daemon
+        .committed("p", |record| record.cwd == "/three")
+        .await;
+}
+
+#[tokio::test]
+async fn an_agent_process_is_recorded_once_beside_the_shell() {
+    let daemon = Daemon::new();
+    let shell = PaneProcess {
+        pid: 10,
+        start_time: Some(1),
+    };
+    let mut record = pane("p");
+    record.processes = vec![shell.clone()];
+    daemon.seed(record).await;
+    let mut observation = seen("p", "/work");
+    for pid in [20, 30] {
+        let agent = PaneProcess {
+            pid,
+            start_time: Some(2),
+        };
+        observation.agent_process = Some(agent.clone());
+        daemon
+            .service
+            .pane_records
+            .observe(vec![observation.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            daemon.on_disk("p").unwrap().processes,
+            vec![shell.clone(), agent]
+        );
+    }
+    let before = daemon.on_disk("p").unwrap().updated_at_ms;
+    daemon
+        .service
+        .pane_records
+        .observe(vec![observation])
+        .await
+        .unwrap();
+    assert_eq!(daemon.on_disk("p").unwrap().updated_at_ms, before);
+}
+
+#[tokio::test]
+async fn ended_records_are_capped_oldest_first() {
+    let daemon = Daemon::new();
+    let template = pane("ended");
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_records(move |file| {
+            for index in 0..MAX_ENDED_RECORDS + 5 {
+                let mut record = template.clone();
+                record.session_id = format!("ended-{index:05}");
+                record.state = PaneState::Closed;
+                record.updated_at_ms -= (MAX_ENDED_RECORDS + 5 - index) as u64;
+                file.records.insert(record.session_id.clone(), record);
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .await
+        .unwrap();
+    daemon.service.pane_records.stage(pane("p"));
+    daemon.service.pane_records.flush_blocking().unwrap();
+    let records = daemon.service.pane_continuity.records();
+    assert_eq!(records.records.len(), MAX_ENDED_RECORDS + 1);
+    assert!(!records.records.contains_key("ended-00004"));
+    assert!(records.records.contains_key("ended-00005"));
 }
 
 #[cfg(unix)]
@@ -765,6 +878,85 @@ mod spawned {
         })
         .await
         .expect("the close finished");
+    }
+
+    #[tokio::test]
+    async fn a_resize_and_a_cd_are_written_by_the_next_sync_only() {
+        let daemon = daemon_running("cd /; exec sleep 60");
+        let id = spawn(&daemon).await;
+        daemon.service.resize_session(&id, 100, 30).await.unwrap();
+        // Coalesced: nothing is written until the once-a-second pass runs.
+        let record = daemon.on_disk(&id).unwrap();
+        assert_eq!((record.cols, record.rows), (80, 24));
+        daemon.service.sync_pane_records().await;
+        let record = daemon.on_disk(&id).unwrap();
+        assert_eq!((record.cols, record.rows), (100, 30));
+        let pid = daemon
+            .service
+            .terminal_service
+            .get_session(&id)
+            .unwrap()
+            .pid()
+            .unwrap();
+        let cwd = ferryx_foundation::util::process_cwd(pid).unwrap();
+        assert_eq!(record.cwd, cwd.to_str().unwrap());
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_adopted_ssh_pane_is_not_recorded() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        daemon
+            .service
+            .session_metadata
+            .write()
+            .get_mut(&id)
+            .unwrap()
+            .workspace_id = "ssh:host:project".into();
+        let key = id.clone();
+        let Ok(()) = daemon
+            .service
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.remove(&key);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await
+            .unwrap();
+        let (_output, ended) = tokio::sync::watch::channel(());
+        daemon
+            .service
+            .record_adopted_panes(vec![(id.clone(), ended)])
+            .await;
+        assert_eq!(daemon.on_disk(&id), None);
+        daemon
+            .service
+            .terminal_service
+            .close_session(&id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_marks_stopping_before_a_pty_ends() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        daemon._server.shutdown_gracefully("test").await;
+        let store = PaneContinuityStore::load(daemon.root.path());
+        assert!(store.records().header.stopping);
+        daemon
+            .service
+            .terminal_service
+            .close_session(&id)
+            .await
+            .unwrap();
+        daemon
+            .service
+            .pane_records
+            .process_ended(&id, Some(0), false)
+            .await;
+        assert_eq!(daemon.on_disk(&id).unwrap().state, PaneState::Running);
     }
 
     #[tokio::test]
