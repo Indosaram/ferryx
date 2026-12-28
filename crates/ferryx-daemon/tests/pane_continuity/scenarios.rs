@@ -31,8 +31,10 @@ fn conversation(index: u32) -> String {
 /// A transcript the daemon can prove the conversation from.
 fn write_transcript(pair: &Pair, id: &str) {
     let cwd = pair.owner.project().canonicalize().unwrap();
+    // Windows canonical paths are verbatim (`\\?\C:\...`); the agent's store names the plain one.
+    let cwd_text = cwd.to_string_lossy();
+    let cwd = cwd_text.strip_prefix(r"\\?\").unwrap_or(&cwd_text);
     let encoded: String = cwd
-        .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
@@ -72,7 +74,7 @@ async fn spawn(pair: &Pair, leaf: &str, agent: Option<u32>) -> Pane {
     let DaemonResponse::SpawnOk { session_id, .. } = response else {
         panic!("spawn {leaf}: {response:?}");
     };
-    let pid = started(pair, leaf, before, conversation.as_deref()).await;
+    let pid = started(pair, leaf, before, conversation.as_deref(), &session_id).await;
     Pane {
         leaf: leaf.to_string(),
         session: session_id,
@@ -83,7 +85,19 @@ async fn spawn(pair: &Pair, leaf: &str, agent: Option<u32>) -> Pane {
 
 /// Waits for the stub of one new pane: the process running `conversation`, or a shell in the
 /// project. Other processes a spawn may start are not it.
-async fn started(pair: &Pair, what: &str, before: usize, conversation: Option<&str>) -> u64 {
+async fn started(
+    pair: &Pair,
+    what: &str,
+    before: usize,
+    conversation: Option<&str>,
+    session: &str,
+) -> u64 {
+    #[cfg(windows)]
+    if conversation.is_none() {
+        return real_shell(pair, what, session).await;
+    }
+    #[cfg(not(windows))]
+    let _ = session;
     let project = pair.owner.project().canonicalize().ok();
     let pane_stub = |stub: &Stub| {
         stub.alive
@@ -131,9 +145,31 @@ async fn panes_hung_up(pair: &Pair) {
         .await;
 }
 
+/// The shell process of a Windows pane, taken from the owner's record and watched from then on.
+#[cfg(windows)]
+async fn real_shell(pair: &Pair, what: &str, session: &str) -> u64 {
+    let project = pair.owner.project().canonicalize().ok();
+    let record = record_until(pair, what, session, |record| {
+        record["processes"][0]["pid"].is_u64()
+            && record["cwd"]
+                .as_str()
+                .is_some_and(|cwd| std::path::Path::new(cwd).canonicalize().ok() == project)
+    })
+    .await;
+    let pid = record["processes"][0]["pid"].as_u64().unwrap();
+    pair.stubs
+        .watch(pid, record["cwd"].as_str().unwrap().to_string());
+    pid
+}
+
 /// The owner's pane record of `session` once `done` holds for it. The records file has no change
 /// feed, so it is re-read.
-async fn record_until(pair: &Pair, what: &str, session: &str, done: impl Fn(&Value) -> bool) {
+async fn record_until(
+    pair: &Pair,
+    what: &str,
+    session: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
     fn find(dir: &std::path::Path) -> Option<std::path::PathBuf> {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -166,6 +202,7 @@ async fn record_until(pair: &Pair, what: &str, session: &str, done: impl Fn(&Val
     })
     .await;
     found.unwrap_or_else(|_| panic!("timed out waiting for {what}: {last}"));
+    last
 }
 
 fn leaf(pane: &Pane) -> Value {
@@ -378,6 +415,8 @@ async fn assert_restored(pair: &Pair, panes: &[Pane], before: &Value) -> Value {
                     row["continuity"]["recoveredFrom"],
                     session_of(before, &pane.leaf).as_str()
                 );
+                #[cfg(windows)]
+                real_shell(pair, "the reopened shell", &session).await;
                 pair.stubs
                     .until("reopened shell in its directory", |stubs| {
                         stubs.iter().any(|stub| {
@@ -595,7 +634,18 @@ async fn scenario_d_closed_and_exited_panes_stay_gone() {
         .await;
     assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
     let exit_pid = exited.pid;
+    #[cfg(not(windows))]
     pair.stubs.tell(exit_pid, "exit 0");
+    // A real shell takes it on its terminal: base64 of "exit 0\r".
+    #[cfg(windows)]
+    {
+        let response = pair
+            .owner
+            .request(json!({"type": "write", "sessionId": exited.session,
+                "data": "ZXhpdCAwDQ=="}))
+            .await;
+        assert!(!matches!(response, DaemonResponse::Error { .. }), "{response:?}");
+    }
     pair.stubs
         .until("exit 0", |stubs| {
             stubs.iter().all(|stub| stub.pid != exit_pid || !stub.alive)
@@ -720,20 +770,25 @@ async fn scenario_g_handover_keeps_ids_layout_and_marks() {
     let mut pair = Pair::start().await;
     let (panes, before) = standard_layout(&pair).await;
     let view = order_and_mark(&pair, &panes[0]).await;
-    let pids: Vec<u64> = pair.stubs.all().iter().map(|stub| stub.pid).collect();
+    let own: Vec<(&str, u64)> = panes
+        .iter()
+        .map(|pane| (pane.leaf.as_str(), process(&pair, pane).pid))
+        .collect();
+    let seen = pair.stubs.all().len();
     pair.handover_owner().await;
     assert_eq!(leaves(&owner_layout(&pair, None).await.1), leaves(&before));
     let after = worktree_order(&pair).await;
     assert_eq!(after["worktreeOrder"], view["worktreeOrder"]);
     assert_eq!(after["marks"], view["marks"]);
-    let alive: Vec<u64> = pair
-        .stubs
-        .all()
-        .iter()
-        .filter(|stub| stub.alive)
-        .map(|stub| stub.pid)
-        .collect();
-    assert_eq!(alive, pids, "handover restarted a process");
+    let all = pair.stubs.all();
+    for (leaf, pid) in own {
+        let stub = all.iter().find(|stub| stub.pid == pid);
+        assert!(
+            stub.is_some_and(|stub| stub.alive),
+            "handover lost the process of {leaf}: {stub:?}"
+        );
+    }
+    assert_eq!(all.len(), seen, "handover started a process: {:?}", &all[seen..]);
 }
 
 #[cfg(unix)]
@@ -871,10 +926,11 @@ async fn device_pane(pair: &Pair) -> Pane {
         .await
         .expect("device-created pane");
     let target = find_object(&created, "sessionId").expect("a session id");
-    let pid = started(pair, "device pane", before, None).await;
+    let session = target["sessionId"].as_str().unwrap().to_string();
+    let pid = started(pair, "device pane", before, None, &session).await;
     Pane {
         leaf: "shared".into(),
-        session: target["sessionId"].as_str().unwrap().to_string(),
+        session,
         conversation: None,
         pid,
     }
