@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import { afterEach, expect, it, vi } from "vitest";
 
 import { RemoteApp } from "./RemoteApp";
+import { findSidebarRow } from "./remoteSidebarTestUtils";
 import { referenceDrafts } from "./chat/referenceDraft";
 
 vi.mock("./RemoteTerminal", () => ({
@@ -377,9 +378,18 @@ async function openWithoutDesktop(restoreRefused = true) {
     cwd: "/repo", cols: 80, rows: 24, startSequence: "0", endSequence: "0", ...extra,
   });
   const live = row("s-live", { running: true, continuity: { state: "restoring", owned: true } });
-  let rows = [live, row("s-failed", { running: false, continuity: { state: "failed", owned: true } })];
+  // A second project, whose only pane sits in a managed worktree.
+  const elsewhere = { workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "fix" }, cwd: "/other/.ferryx-worktrees/ws-other/fix" };
+  let rows = [live, row("s-failed", { running: false, continuity: { state: "failed", owned: true } }),
+    row("s-away", { ...elsewhere, running: false, continuity: { state: "failed", owned: true } })];
+  const project = (workspaceId: string, repoRoot: string) => ({ workspaceId, repoRoot, gitRoot: repoRoot,
+    gitCommonDir: null, gitRemote: null, gitBranch: "main", gitHead: "111", availability: "ready", revision: "1" });
+  const worktree = (workspaceId: string, path: string, slug: string | null) => ({ workspaceId,
+    identity: slug ? { wsId: workspaceId, slug } : null, path, head: "111", branch: slug ?? "main", bare: false,
+    detached: false, locked: null, prunable: null, managed: slug !== null, root: slug === null });
   vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    const url = new URL(String(input instanceof Request ? input.url : input), window.location.origin);
+    const path = url.pathname;
     if (path.endsWith("/restore") && restoreRefused) return json({ error: { code: "PANE_NOT_RESTORABLE",
       message: "This pane cannot be restored.", retryable: false, requestId: "req-1",
       details: { survivorPid: 4242, survivorCommand: "codex" } } }, 409);
@@ -393,14 +403,13 @@ async function openWithoutDesktop(restoreRefused = true) {
     if (path === "/api/v1/workspace/sidebar") return json({ model: null });
     if (path === "/api/v1/workspace/projects") return json({
       revision: "1", completeness: "complete", unavailableWorkspaceIds: [],
-      projects: [{ workspaceId: "ws-direct", repoRoot: "/repo", gitRoot: "/repo", gitCommonDir: null, gitRemote: null,
-        gitBranch: "main", gitHead: "111", availability: "ready", revision: "1" }],
+      projects: [project("ws-direct", "/repo"), project("ws-other", "/other")],
     });
-    if (path === "/api/v1/workspace/worktrees") return json({ revision: "1", worktrees: [
-      { workspaceId: "ws-direct", identity: null, path: "/repo", head: "111", branch: "main", bare: false,
-        detached: false, locked: null, prunable: null, managed: false, root: true },
-    ] });
-    // get_workspace_state with no published selection: the first project, and its first live session.
+    if (path === "/api/v1/workspace/worktrees") return json({ revision: "1",
+      worktrees: url.searchParams.get("workspaceId") === "ws-other"
+        ? [worktree("ws-other", "/other", null), worktree("ws-other", elsewhere.cwd, "fix")]
+        : [worktree("ws-direct", "/repo", null)],
+    });
     if (path === "/api/v1/workspace/state") return json({
       projects: [{ workspaceId: "ws-direct", worktrees: [{ worktreeSlug: null, worktreeLabel: "main" }] }],
       activeContext: { workspaceId: "ws-direct", sessionId: "s-live", attentionInventory: [],
@@ -413,10 +422,14 @@ async function openWithoutDesktop(restoreRefused = true) {
   await act(async () => {});
   act(() => { openRemoteTerminalView(); });
   await screen.findByTestId("remote-pane-continuity");
-  act(() => { openRemoteSessionSwitcher(); });
-  const failed = await within(await screen.findByRole("dialog", { name: "Sessions" }))
-    .findByTestId("session-switcher-tab-session:s-failed");
-  await act(async () => { failed.click(); });
+  const pickFromSheet = async (sessionId: string) => {
+    act(() => { openRemoteSessionSwitcher(); });
+    const found = await within(await screen.findByRole("dialog", { name: "Sessions" }))
+      .findByTestId(`session-switcher-tab-session:${sessionId}`);
+    const text = found.textContent ?? "";
+    await act(async () => { found.click(); });
+    return text;
+  };
   const report = async (nextRows: typeof rows) => {
     rows = nextRows;
     const events = EventSocket.instances[EventSocket.instances.length - 1]!;
@@ -424,11 +437,12 @@ async function openWithoutDesktop(restoreRefused = true) {
       events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
     });
   };
-  return { row, live, report };
+  return { row, live, elsewhere, pickFromSheet, report };
 }
 
 it("lists a failed pane with no desktop window and keeps a refused Retry in plain words", async () => {
-  await openWithoutDesktop();
+  const { pickFromSheet } = await openWithoutDesktop();
+  await pickFromSheet("s-failed");
 
   const retry = await screen.findByRole("button", { name: "Retry" });
   await act(async () => { retry.click(); });
@@ -439,7 +453,8 @@ it("lists a failed pane with no desktop window and keeps a refused Retry in plai
 });
 
 it("retries a failed pane with no desktop window and keeps the restored pane open", async () => {
-  const { row, live, report } = await openWithoutDesktop(false);
+  const { row, live, report, pickFromSheet } = await openWithoutDesktop(false);
+  await pickFromSheet("s-failed");
   const retry = await screen.findByRole("button", { name: "Retry" });
   await act(async () => { retry.click(); });
 
@@ -447,4 +462,26 @@ it("retries a failed pane with no desktop window and keeps the restored pane ope
     continuity: { state: "restored", owned: true, recoveredFrom: "s-failed" } })]);
 
   await screen.findByText("s-new", { selector: "[data-testid=session]" });
+});
+
+it("opens, retries and keeps a failed pane of another project's worktree with no desktop", async () => {
+  const { row, live, elsewhere, pickFromSheet, report } = await openWithoutDesktop(false);
+
+  expect(await pickFromSheet("s-away")).toContain("fix");
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  await act(async () => { retry.click(); });
+  await report([live, row("s-back", { ...elsewhere, running: true,
+    continuity: { state: "restored", owned: true, recoveredFrom: "s-away" } })]);
+
+  await screen.findByText("s-back", { selector: "[data-testid=session]" });
+});
+
+it("opens a tapped worktree's held pane with no desktop", async () => {
+  await openWithoutDesktop();
+
+  await act(async () => { screen.getByRole("button", { name: "Change workspace context" }).click(); });
+  const row = await findSidebarRow("ws-other", "fix");
+  await act(async () => { row.click(); });
+
+  await screen.findByRole("button", { name: "Retry" });
 });

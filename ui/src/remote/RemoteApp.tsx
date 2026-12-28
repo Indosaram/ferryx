@@ -2729,6 +2729,7 @@ export const RemoteHostConnection: React.FC<{
   /** The pane being retried, under its current id. */
   const paneRetryInFlightRef = useRef<string | null>(null);
   const heldPickRef = useRef(heldPick);
+  const sidebarSectionsRef = useRef<ReturnType<typeof useRemoteSidebarModel>>([]);
   heldPickRef.current = heldPick;
   const directConnectionRef = useRef<string | null>(null);
   const directReadRef = useRef(0);
@@ -4149,6 +4150,8 @@ export const RemoteHostConnection: React.FC<{
       } else if (initialAccountTargetRef.current && initialAccountTargetRef.current.continuitySource !== "restore") {
         // An automatic restore that the computer never confirms is not the person's failed pick.
         setCreationError("Your computer didn't confirm this worktree. It may be asleep. Try again or go back.");
+      } else if (!accountSessionTokenRef.current && !modelRef.current.context.activeTabId) {
+        setCreationError("No terminal is open there, and your computer has no window to start one.");
       }
       clearPendingSelection();
       // The picker is released, but the attempt's own bounded request may still answer.
@@ -4787,7 +4790,13 @@ export const RemoteHostConnection: React.FC<{
      strip or Sessions sheet) is this checkout, not the repository root. */
   const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     setHeldPick(null);
-    const picked = requestedOption.sessionId;
+    let picked = requestedOption.sessionId;
+    // No desktop will answer for a tapped worktree row: open one of its panes here, a running one first.
+    if (!picked && source === "explicit" && !createTerminal && !activeTunnelConnection &&
+        !desktopSidebar && !model.context.activeTabId) {
+      const panes = listedWorktreeSessions(sidebarSectionsRef.current[0], requestedOption)?.sessions ?? [];
+      picked = (panes.find((pane) => pane.running) ?? panes[0])?.sessionId;
+    }
     const held = activeTunnelConnection || createTerminal || !picked ? undefined
       : directHostRowsRef.current?.inventory.entries.find((entry) => entry.sessionId === picked);
     // With no desktop window nothing confirms a selection, so a running pane is held here too.
@@ -4836,7 +4845,7 @@ export const RemoteHostConnection: React.FC<{
     });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
-  }, [activeTunnelConnection, model.context, selectContextOnce, setViewMode, token, transportBaseUrl]);
+  }, [activeTunnelConnection, desktopSidebar, model.context, selectContextOnce, setViewMode, token, transportBaseUrl]);
 
   // Account picker choices only record the target; the selection is issued here once the
   // committed token/connection for the chosen machine are visible to selectContext.
@@ -5736,6 +5745,7 @@ export const RemoteHostConnection: React.FC<{
   );
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
   const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, accountMode: isAccountMode, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
+  sidebarSectionsRef.current = sidebarSections;
 
   /* Pane rows render from the model's tab strip, which is a snapshot taken when the model
      was built. Observations arrive afterwards, so the live inventory wins over the snapshot
@@ -9228,7 +9238,9 @@ export const RemoteHostConnection: React.FC<{
   const listedSessions = phoneHome
     ? listedWorktreeSessions(sidebarSections.find((section) => section.machineId === activeMachineId), model.context)
     // A direct connection has one computer, and with no desktop window no worktree either.
-    : directPhone ? listedWorktreeSessions(sidebarSections[0], model.context) : null;
+    // Without a desktop tab the gateway only names its first project as open, so list every session.
+    : directPhone ? listedWorktreeSessions(sidebarSections[0],
+      model.context.activeTabId ? model.context : { workspaceId: null, worktreeSlug: null }) : null;
   // A direct connection's rows can miss sessions the strip knows (SSH), so they only add to it.
   const sheetStripTabs = listedSessions && phoneHome
     ? sessionStripTabs.filter((tab) =>
@@ -9239,13 +9251,17 @@ export const RemoteHostConnection: React.FC<{
   const sheetOnlySessions = listedSessions
     ? listedSessions.sessions.filter((session) => !sheetStripTabs.some((tab) => tab.sessionId === session.sessionId))
     : [];
-  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => tab.pane ?? {
+  const placedTab = (tab: RemoteTerminalTabInfo): RemoteTerminalTabInfo => {
+    const place = tab.sessionId ? listedSessions?.placeOf(tab.sessionId) : null;
+    return place ? { ...tab, worktreeLabel: place } : tab;
+  };
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => placedTab(tab.pane ?? {
     id: tab.key,
     label: tab.label,
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
-  }), ...sheetOnlySessions.map((session) => ({
+  })), ...sheetOnlySessions.map((session) => placedTab({
     id: `session:${session.sessionId}`,
     label: sessionLabel(session, model.context.worktreeLabel),
     sessionId: session.sessionId,

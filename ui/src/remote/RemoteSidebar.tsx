@@ -273,6 +273,8 @@ export function listedWorktreeSessions(
   readonly targetOf: (session: RemoteSessionInventoryEntry) => RemoteSidebarTarget;
   readonly sessions: readonly RemoteSessionInventoryEntry[];
   readonly elsewhere: ReadonlySet<string>;
+  /** Where a session sits, for a list that spans worktrees; null when one worktree is open. */
+  readonly placeOf: (sessionId: string) => string | null;
 } | null {
   if (!section?.model || !section.sessions) return null;
   const targets = section.model.projects.flatMap((project) => project.worktrees.map((node) => ({ machineId: section.machineId, project, node })));
@@ -289,13 +291,18 @@ export function listedWorktreeSessions(
       targetOf: (session) => places.get(session.sessionId)!,
       sessions: [...owned.values()].flat(),
       elsewhere: new Set(),
+      placeOf: (sessionId) => {
+        const place = places.get(sessionId);
+        if (!place) return null;
+        return place.node.worktreeSlug ? `${place.project.label} / ${phoneWorktreeLabel(place.node)}` : place.project.label;
+      },
     };
   }
   const elsewhere = new Set<string>();
   for (const [key, sessions] of owned) {
     if (key !== target.node.key) for (const session of sessions) elsewhere.add(session.sessionId);
   }
-  return { targetOf: () => target, sessions: owned.get(target.node.key) ?? [], elsewhere };
+  return { targetOf: () => target, sessions: owned.get(target.node.key) ?? [], elsewhere, placeOf: () => null };
 }
 
 type PhoneStatus = { readonly dot: string; readonly text: string; readonly tone: string };
