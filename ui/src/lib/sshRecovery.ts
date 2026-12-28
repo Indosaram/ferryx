@@ -98,6 +98,14 @@ export function startSshRecovery(options: {
     if (replacement && !stopped && ids.has(sessionId) && !terminalFences.has(sessionId)) {
       followReplacement(sessionId, replacement);
     }
+    const session = sessionMap.get(sessionId);
+    if (result.paired?.endedOnTarget && session && !stopped && ids.has(sessionId) && !terminalFences.has(sessionId)) {
+      // Fenced first: the expired state that carries this must not reach the resume path.
+      terminalFences.add(sessionId);
+      clearSlowProbe(sessionId);
+      paused.delete(sessionId);
+      options.dispatch({ type: "REMOTE_SESSION_GONE", sessionId: session.id, backendSessionId: sessionId, ownerRestores: true });
+    }
     return result;
   };
   // The target daemon restored the pane under a new session. The old id is finished; the rebound

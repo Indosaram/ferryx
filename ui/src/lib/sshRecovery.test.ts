@@ -309,6 +309,57 @@ describe("SSH recovery", () => {
     recovery.stop();
   });
 
+  const expired = { state: "expired" as const, generation: 0, failure: { kind: "disconnected" as const, message: "SESSION_NOT_FOUND" } };
+  const answer = (paired: object) => ({ type: "remoteSessionDetailsOk" as const, details: null, legacyDirectSsh: false, paired: paired as never });
+  const gone = { type: "REMOTE_SESSION_GONE", sessionId: "pane", backendSessionId: "stable", ownerRestores: true };
+
+  it.each(["ended", "unrecorded"])("settles a pane its target no longer has as ended (%s)", async endedOnTarget => {
+    const dispatch = vi.fn();
+    const retry = vi.fn(async () => undefined);
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async () => () => {}, status: async () => answer({ ...expired, endedOnTarget }), retry, list: async () => [],
+    });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledWith(gone));
+    const next = workspaceReducer({ worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } },
+      dispatch.mock.calls[0][0]);
+    expect(next.sessions.pane).toMatchObject({ backendSessionId: "stable", continuity: { owned: true } });
+    expect(dispatch.mock.calls.map(call => call[0].type)).toEqual(["REMOTE_SESSION_GONE"]);
+    expect(retry).not.toHaveBeenCalled();
+    recovery.stop();
+  });
+
+  it("waits while the target cannot yet say what it restores, then settles the pane", async () => {
+    let emit: (status: any) => void = () => {};
+    const dispatch = vi.fn();
+    const status = vi.fn()
+      .mockResolvedValueOnce(answer({ state: "reconnecting", generation: 0, failure: null }))
+      .mockResolvedValue(answer({ ...expired, endedOnTarget: "ended" }));
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async listener => { emit = listener; return () => {}; }, status, retry: async () => undefined, list: async () => [],
+    });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
+    expect(dispatch).not.toHaveBeenCalledWith(gone);
+    emit({ ...sshAuthority, sessionId: "stable", ...expired, replayGap: null });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledWith(gone));
+    recovery.stop();
+  });
+
+  it("leaves a pane of a target that does not restore panes to the client", async () => {
+    const dispatch = vi.fn();
+    let emit: (status: any) => void = () => {};
+    const lost = { state: "expired" as const, generation: 0, failure: { kind: "expired" as const, message: "SESSION_NOT_FOUND" } };
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async listener => { emit = listener; return () => {}; }, status: async () => answer(lost), list: async () => [],
+      retry: async () => undefined,
+    });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalled());
+    emit({ ...sshAuthority, sessionId: "stable", ...lost, replayGap: null });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "SESSION_REMOTE_STATUS",
+      status: expect.objectContaining({ state: "expired" }) })));
+    expect(dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "REMOTE_SESSION_GONE" }));
+    recovery.stop();
+  });
+
   it("keeps a pane reconnecting while its target is restoring or unreachable", async () => {
     const dispatch = vi.fn();
     const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },

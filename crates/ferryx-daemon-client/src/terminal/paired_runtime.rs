@@ -80,6 +80,20 @@ pub struct PairedSessionStatus {
     /// Set when the target restored the pane under a new session: the client moves it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<PairedReplacement>,
+    /// Set when the target owns this pane and runs nothing for it: the pane ended there, and no
+    /// client may resume it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_on_target: Option<TargetPaneEnd>,
+}
+
+/// What a target that restores its panes recorded about one it no longer has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetPaneEnd {
+    /// The session's exit is on record.
+    Ended,
+    /// No exit is on record, as after a close.
+    Unrecorded,
 }
 
 /// The paired proxy that now serves a pane whose target session was replaced.
@@ -105,6 +119,7 @@ impl PairedSessionStatus {
                 message: "OWNER_UNAVAILABLE".into(),
             }),
             replacement: None,
+            ended_on_target: None,
         }
     }
 }
@@ -131,6 +146,7 @@ impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
             generation: outcome.generation.unwrap_or(0),
             failure,
             replacement: None,
+            ended_on_target: None,
         }
     }
 }
