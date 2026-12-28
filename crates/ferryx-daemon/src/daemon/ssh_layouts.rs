@@ -245,9 +245,11 @@ impl DaemonSessionService {
         let Ok(OperationResult::Projects(listed)) = target.execute(Operation::Projects).await else {
             return false;
         };
+        // The listing names unavailable projects by the id this desktop would show.
+        let shown = crate::paired_host::projects::id(&target.view.host_id, remote);
         if listed.completeness != m::Completeness::Complete
-            || listed.projects.iter().any(|row| row.workspace_id == remote)
-            || listed.unavailable_workspace_ids.iter().any(|id| id == remote)
+            || listed.projects.iter().any(|row| row.remote_workspace_id == remote)
+            || listed.unavailable_workspace_ids.contains(&shown)
         {
             return false;
         }
