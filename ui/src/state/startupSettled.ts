@@ -4,6 +4,9 @@
 // first call records the reason and reveals the window once, on the next animation frame so the
 // content has painted (or after a bounded timeout when a hidden webview suspends rAF), retrying
 // one failed reveal; every later call is a no-op.
+// The bootstraps that would compete with the session restore wait for this gate. A project on a
+// paired machine cannot restore before the paired inventory is read, so it asks for that part
+// itself (`requirePairedHosts`); otherwise the gate and the inventory would wait for each other.
 
 import { isTauri } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
@@ -27,6 +30,9 @@ export interface StartupRevealDeps {
 
 /** A hidden WKWebView/WebView2 may never fire rAF, so the reveal falls back to a timer. */
 const REVEAL_FRAME_FALLBACK_MS = 250;
+
+/** No start may hold the gate longer than this: a hung command, or a project that cannot open. */
+export const STARTUP_SETTLE_DEADLINE_MS = 15_000;
 
 const UNSETTLED: StartupSettledState = Object.freeze({ settled: false, reason: null, settledAtMs: null });
 
@@ -53,6 +59,7 @@ function defaultDeps(): StartupRevealDeps {
 }
 
 let state: StartupSettledState = UNSETTLED;
+let pairedHostsRequired = false;
 let deps: StartupRevealDeps = defaultDeps();
 const listeners = new Set<() => void>();
 
@@ -87,6 +94,40 @@ export function markStartupSettled(reason: StartupSettledReason): boolean {
   return true;
 }
 
+/** The active project is on a paired machine: read the paired inventory before startup settles. */
+export function requirePairedHosts(): void {
+  if (pairedHostsRequired) return;
+  pairedHostsRequired = true;
+  notify();
+}
+
+/**
+ * Runs each bootstrap once: `secondary` when startup settles, `pairedHosts` then or as soon as the
+ * active project requires it. Startup settles at the deadline at the latest. Returns a stop.
+ */
+export function scheduleStartupBootstraps(run: { pairedHosts: () => void; secondary: () => void }): () => void {
+  let pairedHostsStarted = false;
+  let stopped = false;
+  const advance = () => {
+    if (!pairedHostsStarted && (pairedHostsRequired || state.settled)) {
+      pairedHostsStarted = true;
+      run.pairedHosts();
+    }
+    if (!state.settled || stopped) return;
+    stop();
+    run.secondary();
+  };
+  const timer = setTimeout(() => markStartupSettled("deadline"), STARTUP_SETTLE_DEADLINE_MS);
+  const unsubscribe = subscribeStartupSettled(advance);
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    unsubscribe();
+  };
+  advance();
+  return stop;
+}
+
 export function useStartupSettled(): StartupSettledState {
   return useSyncExternalStore(subscribeStartupSettled, getStartupSettledSnapshot, getStartupSettledSnapshot);
 }
@@ -94,6 +135,7 @@ export function useStartupSettled(): StartupSettledState {
 /** Restores the unsettled state; `overrides` replace the reveal/frame/clock dependencies. */
 export function resetStartupSettledForTests(overrides: Partial<StartupRevealDeps> = {}): void {
   deps = { ...defaultDeps(), ...overrides };
+  pairedHostsRequired = false;
   if (state === UNSETTLED) return;
   state = UNSETTLED;
   notify();

@@ -203,6 +203,24 @@ describe("listPairedProjectWorktrees transport retry", () => {
     expect(adapter.capabilities).toHaveBeenCalledTimes(1);
   });
 
+  it("rejects a project missing from a complete inventory and says which machine lacks it", async () => {
+    readyHost();
+    adapter.capabilities.mockResolvedValue({});
+    adapter.projects.mockResolvedValue({ ...readyProjects(), projects: [] });
+    await expect(listPairedProjectWorktrees(project)).rejects.toMatchObject({
+      code: "PROJECT_NOT_FOUND", message: expect.stringContaining('Alpha has no project "repo"'),
+    });
+    expect(adapter.projects).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ completeness: "partial" }, { unavailableWorkspaceIds: [project.workspaceId] }])(
+    "keeps the rows when the inventory does not prove the project is gone: %o", async (answer) => {
+      readyHost();
+      adapter.capabilities.mockResolvedValue({});
+      adapter.projects.mockResolvedValue({ ...readyProjects(), projects: [], ...answer });
+      await expect(listPairedProjectWorktrees(project)).resolves.toBeNull();
+    });
+
   it("caps retry attempts at 2 resubmits", async () => {
     readyHost();
     adapter.capabilities.mockRejectedValue(new PairedOperationError("PAIRED_HOST_INVALID_RESPONSE"));

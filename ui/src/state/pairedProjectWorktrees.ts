@@ -17,7 +17,7 @@ export function readyPairedHost(state: RemoteHostState, hostId: string): HostEnd
   return { ...host, generation: host.generation };
 }
 
-/** A missing/partial project inventory is not permission to erase cached rows. */
+/** A missing/partial project inventory is not permission to erase cached rows; a complete one without the project is an error. */
 export async function listPairedProjectWorktrees(project: RegisteredProject): Promise<Worktree[] | null> {
   if (project.target?.kind !== "pairedDaemon" || !project.remoteWorkspaceId) throw new Error("PAIRED_OWNER_REQUIRED");
   const host = readyPairedHost(remoteHostStore.getState(), project.target.hostId);
@@ -38,6 +38,10 @@ export async function listPairedProjectWorktrees(project: RegisteredProject): Pr
       await adapter.capabilities();
       const inventory = await adapter.projects();
       const metadata = inventory.projects.find(row => row.workspaceId === project.workspaceId);
+      if (!metadata && inventory.completeness === "complete" && !inventory.unavailableWorkspaceIds.includes(project.workspaceId)) {
+        throw Object.assign(new PairedOperationError("PROJECT_NOT_FOUND"),
+          { message: `${host.name} has no project "${project.remoteWorkspaceId}". It may have been removed there.` });
+      }
       if (inventory.unavailableWorkspaceIds.includes(project.workspaceId) || !metadata || metadata.availability !== "ready") return null;
       const result = await adapter.worktrees(project.remoteWorkspaceId);
       if (remoteHostStore.getState().hosts[host.hostId]?.generation !== host.generation) return null;

@@ -160,6 +160,8 @@ import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
 import { resetAttentionStoreForTests, setAttentionSnapshotForTests } from "./lib/attentionStore";
 import type { AttentionItem } from "./lib/attentionTypes";
+import { isMacShortcutPlatform } from "./lib/shortcuts";
+import { getStartupSettledSnapshot, resetStartupSettledForTests, scheduleStartupBootstraps } from "./state/startupSettled";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -728,6 +730,60 @@ describe("App SSH project lifecycle", () => {
     expect(JSON.parse(screen.getByTestId("settings-remote-context").textContent ?? "null")).toEqual({ page: "machines", filter: "ssh", machine: { kind: "ssh", hostId: "build" } });
   });
 
+  describe("startup with a project on a paired machine", () => {
+    const paired: RegisteredProject = { workspaceId: `daemon:${"a".repeat(64)}`, repoRoot: "/srv/paired", gitRoot: null,
+      target: { kind: "pairedDaemon", hostId: "host-a" }, remoteWorkspaceId: "paired-root" };
+    const run = { pairedHosts: vi.fn(), secondary: vi.fn() };
+    let stop: () => void;
+    /** Starts the bootstraps as main.tsx does; the inventory answers with `nativeStatus`. */
+    function start(nativeStatus: "ready" | "unavailable") {
+      resetStartupSettledForTests({ reveal: async () => undefined, scheduleFrame: () => undefined });
+      run.pairedHosts.mockImplementation(() =>
+        remoteHostStore.setState((state) => ({ ...state, nativeStatus, machineFeaturesEnabled: nativeStatus === "ready" })));
+      stop = scheduleStartupBootstraps(run);
+    }
+    afterEach(() => { stop(); cleanup(); resetStartupSettledForTests(); });
+
+    it.each([
+      ["lists its worktrees", async () => [{ workspaceId: paired.workspaceId, path: "/srv/paired", head: "", branch: "main", bare: false, detached: false, locked: null, prunable: null }], "first-meaningful-paint"],
+      ["cannot be reached", async () => null, "first-meaningful-paint"],
+      ["does not know the project", async () => { throw { code: "PROJECT_NOT_FOUND", message: "Alpha has no such project." }; }, "boot-error"],
+    ] as const)("settles when the machine %s", async (_case, listing, reason) => {
+      native.listPairedProjectWorktrees.mockImplementation(listing as typeof import("./state/pairedProjectWorktrees").listPairedProjectWorktrees);
+      seed([paired]);
+      start("ready");
+      await mount();
+      await waitFor(() => expect(getStartupSettledSnapshot().reason).toBe(reason));
+      expect(run.pairedHosts).toHaveBeenCalledTimes(1);
+      expect(run.secondary).toHaveBeenCalledTimes(1);
+      if (reason === "boot-error") {
+        expect(await screen.findByTestId("remote-registration-error")).toHaveTextContent("Alpha has no such project.");
+      }
+    });
+
+    it("settles when the paired inventory cannot be read", async () => {
+      seed([paired]);
+      start("unavailable");
+      await mount();
+      await waitFor(() => expect(getStartupSettledSnapshot().reason).toBe("boot-error"));
+      expect(run.secondary).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the paired bootstraps behind the restore of a local project", async () => {
+      const saved = deferred<null>();
+      native.loadSession.mockReturnValueOnce(saved.promise);
+      seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, paired], "local");
+      start("ready");
+      await mount();
+      await waitFor(() => expect(native.loadSession).toHaveBeenCalled());
+      expect(run.pairedHosts).not.toHaveBeenCalled();
+
+      await act(async () => { saved.resolve(null); await saved.promise; });
+      await waitFor(() => expect(run.pairedHosts).toHaveBeenCalledTimes(1));
+      expect(getStartupSettledSnapshot().reason).toBe("first-meaningful-paint");
+    });
+  });
+
   it("says so when a New Terminal is discarded because the workspace changed mid-spawn", async () => {
     // Given: two local projects, and a spawn for the first that is still in flight.
     seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, { workspaceId: "other", repoRoot: "/other", gitRoot: null }]);
@@ -826,6 +882,23 @@ describe("App SSH project lifecycle", () => {
       await waitFor(() => expect(screen.getByTestId("browser-pane-count")).not.toHaveTextContent(/^0$/));
 
       await setOtherLayout("restored");
+      expect(openedPaths()).toEqual([managed("bravo")]);
+    });
+
+    it("stays on a browser tab opened by the shortcut after a queued worktree", async () => {
+      await openBravo();
+      const terminal = screen.getByTestId("active-tab").textContent;
+      await setOtherLayout("loading");
+      await clickRow("charlie");
+      const mac = isMacShortcutPlatform();
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "b", code: "KeyB", shiftKey: true, metaKey: mac, ctrlKey: !mac });
+      });
+      await waitFor(() => expect(screen.getByTestId("active-tab").textContent).not.toBe(terminal));
+      const browser = screen.getByTestId("active-tab").textContent;
+
+      await setOtherLayout("restored");
+      expect(screen.getByTestId("active-tab").textContent).toBe(browser);
       expect(openedPaths()).toEqual([managed("bravo")]);
     });
 
