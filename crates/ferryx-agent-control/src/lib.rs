@@ -17,11 +17,13 @@ use serde_json::Value;
 pub use observer_timing::ObserverTiming;
 
 pub use ferryx_agent_control_proto::{
-    capability_advertised, required_capability, spawn_child_depth, AgentControlOp,
-    AgentControlState, AgentStateSource, AgentTier, AskHold, AskPayload, AskSecretRequest,
-    ClearUnknownDraftPayload, HostResourcesPayload, InboxAnswerPayload, InboxCancelPayload,
-    Lineage, ScheduledSendPayload, SendMode, TeamMachineOp, TriagePayload, TriageState,
-    AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY,
+    capability_advertised, classify_exit_without_report, required_capability, spawn_child_depth,
+    AgentControlOp, AgentControlState, AgentStateSource, AgentTier, AskHold, AskPayload,
+    AskSecretRequest, ChildExitContext, ChildResultReport, ChildResultStatus,
+    ClearUnknownDraftPayload, ExitWithoutReportReason, HostResourcesPayload, InboxAnswerPayload,
+    InboxCancelPayload, Lineage, ScheduledSendPayload, SendMode, TeamMachineOp, TriagePayload,
+    TriageState, AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_CAPABILITY,
+    AGENT_CONTROL_CHILD_RESULT_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY,
     AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY,
     AGENT_CONTROL_REMOTE_CAPABILITY, AGENT_CONTROL_SPAWN_CAPABILITY, AGENT_NOT_INSTALLED_CODE,
     SPAWN_LIMIT_CODE, SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH,

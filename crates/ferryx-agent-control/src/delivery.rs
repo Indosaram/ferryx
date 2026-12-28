@@ -24,8 +24,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use super::events::{self, AgentEventBus, AgentObservation, AgentReplay, WaitHit};
-use super::{AgentControlOp, AgentControlState};
+use super::{
+    classify_exit_without_report, AgentControlOp, AgentControlState, ChildExitContext,
+    ExitWithoutReportReason,
+};
 use ferryx_foundation::scoped_contracts::{ScopeError, ScopeErrorCode};
+
+/// Code for a delivery refused before typing because the pane was not ready.
+pub use ferryx_hub_proto::agent_control::PANE_NOT_READY;
 
 /// The daemon-side delivery backend used by [`send_confirmed`] and [`deliver`].
 #[async_trait::async_trait]
@@ -540,6 +546,76 @@ pub fn hub_delivery_from_reply(
     }
 }
 
+/// Build a [`ChildExitContext`] by unifying a [`DeliveryReport`] (`Started`, `TURN_NOT_OBSERVED`,
+/// `PANE_NOT_READY`, `FOREIGN_INPUT`) with the child's exit telemetry.
+///
+/// Any unconfirmed or refused delivery yields `instruction_confirmed = false` with the delivery
+/// code attached so [`classify_exit_without_report`] classifies a subsequent report-less exit as
+/// [`ExitWithoutReportReason::InstructionNotReceived`] (never `SilentExit`).
+pub fn child_exit_context_from_delivery(
+    report: &DeliveryReport,
+    exit_code: Option<i32>,
+    terminated_by_signal: bool,
+    exited_mid_turn: bool,
+) -> ChildExitContext {
+    match report {
+        DeliveryReport::Started { .. } => ChildExitContext {
+            instruction_confirmed: true,
+            delivery_code: None,
+            exit_code,
+            terminated_by_signal,
+            exited_mid_turn,
+        },
+        DeliveryReport::Accepted { code, .. } | DeliveryReport::NotReady { code, .. } => {
+            ChildExitContext {
+                instruction_confirmed: false,
+                delivery_code: Some(code.clone()),
+                exit_code,
+                terminated_by_signal,
+                exited_mid_turn,
+            }
+        }
+    }
+}
+
+/// Classify a report-less child exit given its [`DeliveryReport`] and exit telemetry.
+pub fn classify_delivery_exit(
+    report: &DeliveryReport,
+    exit_code: Option<i32>,
+    terminated_by_signal: bool,
+    exited_mid_turn: bool,
+) -> ExitWithoutReportReason {
+    let ctx =
+        child_exit_context_from_delivery(report, exit_code, terminated_by_signal, exited_mid_turn);
+    classify_exit_without_report(&ctx)
+}
+
+/// Build a [`ChildExitContext`] from a [`SendOutcome`] (`Started`, `Uncertain`, `Refused`) and
+/// the child's exit telemetry.
+pub fn child_exit_context_from_send_outcome(
+    outcome: &SendOutcome,
+    exit_code: Option<i32>,
+    terminated_by_signal: bool,
+    exited_mid_turn: bool,
+) -> ChildExitContext {
+    match outcome {
+        SendOutcome::Started => ChildExitContext {
+            instruction_confirmed: true,
+            delivery_code: None,
+            exit_code,
+            terminated_by_signal,
+            exited_mid_turn,
+        },
+        SendOutcome::Uncertain { code } | SendOutcome::Refused { code } => ChildExitContext {
+            instruction_confirmed: false,
+            delivery_code: Some(code.clone()),
+            exit_code,
+            terminated_by_signal,
+            exited_mid_turn,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +812,82 @@ mod tests {
         assert_eq!(
             not_ready_message(Some(&reading)),
             "the pane reads idle but newer input to it is not settled yet"
+        );
+    }
+
+    #[test]
+    fn delivery_outcomes_unify_with_exit_without_report_classifier() {
+        let turn_not_observed = DeliveryReport::Accepted {
+            request_id: "req-1".into(),
+            session_id: "child-1".into(),
+            code: TURN_NOT_OBSERVED.into(),
+        };
+        assert_eq!(
+            classify_delivery_exit(&turn_not_observed, Some(0), false, false),
+            ExitWithoutReportReason::InstructionNotReceived,
+            "TURN_NOT_OBSERVED + clean child exit must classify as instruction_not_received, never silent_exit"
+        );
+
+        let pane_not_ready = not_ready_report("child-1", "req-2", Some("pane still starting"));
+        assert_eq!(
+            classify_delivery_exit(&pane_not_ready, Some(0), false, false),
+            ExitWithoutReportReason::InstructionNotReceived,
+            "PANE_NOT_READY + child exit must classify as instruction_not_received"
+        );
+
+        let foreign = DeliveryReport::Accepted {
+            request_id: "req-3".into(),
+            session_id: "child-1".into(),
+            code: FOREIGN_INPUT.into(),
+        };
+        assert_eq!(
+            classify_delivery_exit(&foreign, Some(0), false, false),
+            ExitWithoutReportReason::InstructionNotReceived
+        );
+
+        let started = DeliveryReport::Started {
+            request_id: "req-4".into(),
+            session_id: "child-1".into(),
+            run_id: "pty:child-1:e1:5".into(),
+        };
+        assert_eq!(
+            classify_delivery_exit(&started, Some(1), false, false),
+            ExitWithoutReportReason::ProcessExit
+        );
+        assert_eq!(
+            classify_delivery_exit(&started, None, true, false),
+            ExitWithoutReportReason::ProcessExit
+        );
+        assert_eq!(
+            classify_delivery_exit(&started, Some(0), false, true),
+            ExitWithoutReportReason::ProcessExit
+        );
+        assert_eq!(
+            classify_delivery_exit(&started, Some(0), false, false),
+            ExitWithoutReportReason::SilentExit
+        );
+
+        // SendOutcome unification
+        let uncertain = SendOutcome::Uncertain {
+            code: TURN_NOT_OBSERVED.into(),
+        };
+        assert_eq!(
+            classify_exit_without_report(&child_exit_context_from_send_outcome(
+                &uncertain,
+                Some(0),
+                false,
+                false,
+            )),
+            ExitWithoutReportReason::InstructionNotReceived
+        );
+        assert_eq!(
+            classify_exit_without_report(&child_exit_context_from_send_outcome(
+                &SendOutcome::Started,
+                Some(0),
+                false,
+                false,
+            )),
+            ExitWithoutReportReason::SilentExit
         );
     }
 }
