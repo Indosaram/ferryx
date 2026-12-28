@@ -872,7 +872,7 @@ describe("restored local panes", () => {
       incarnation: null, daemonEpoch: null, lifecycle: "starting", continuity: restoring }]));
     listTerminalSessionsMock.mockResolvedValue([{ sessionId: "first-b", running: false, continuity: restoring }]);
     describeTerminalMock.mockReset();
-    describeTerminalMock.mockResolvedValue({ sessionId: "first-b", running: false, daemonEpoch: "epoch-new", ...settled });
+    describeTerminalMock.mockResolvedValue({ sessionId: "first-b", daemonEpoch: "epoch-new", ...settled });
     const retry = clock.waitForTimer(250);
     setLocalRecoveryPersistence(async () => {});
     await retry;

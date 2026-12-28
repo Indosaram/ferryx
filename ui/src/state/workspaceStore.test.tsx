@@ -747,15 +747,31 @@ describe("useWorkspaceStore terminal ownership", () => {
   it("closing one pane of a shared session closes the session and every pane showing it", async () => {
     const { services } = createServices();
     const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    // A split starts its own session, so two panes on one session come from the layout itself.
+    const shared = restoredSplitState();
+    shared.layout.layoutsByTabId["tab-primary"] = {
+      ...shared.layout.layoutsByTabId["tab-primary"],
+      root: {
+        type: "split",
+        direction: "horizontal",
+        first: { type: "leaf", leafId: "leaf-1" },
+        second: {
+          type: "split",
+          direction: "vertical",
+          first: { type: "leaf", leafId: "leaf-2" },
+          second: { type: "leaf", leafId: "leaf-3" },
+          ratio: 0.5,
+        },
+        ratio: 0.5,
+      },
+      sessionIdsByLeafId: { "leaf-1": "session-1", "leaf-2": "session-2", "leaf-3": "session-2" },
+    };
 
-    act(() => result.current.restoreWorkspace(restoredSplitState()));
-    await act(async () => {
-      await result.current.splitPane("tab-primary", "leaf-2", "vertical");
-    });
-    const duplicatedLeafId = result.current.state.layout.layoutsByTabId["tab-primary"].activeLeafId!;
+    act(() => result.current.restoreWorkspace(shared));
+    expect(result.current.state.layout.layoutsByTabId["tab-primary"].sessionIdsByLeafId["leaf-3"]).toBe("session-2");
 
     await act(async () => {
-      await result.current.closePane("tab-primary", duplicatedLeafId);
+      await result.current.closePane("tab-primary", "leaf-3");
     });
     expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-2", { removePanes: true }]]);
     expect(result.current.state.sessions["session-2"]).toBeUndefined();

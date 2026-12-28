@@ -31,7 +31,9 @@ describe("SSH recovery", () => {
     const dispatch = vi.fn();
     const recovery = startSshRecovery({ sessions: [session], dispatch,
       subscribe: async handler => { emit = handler; return () => {}; },
-      status: async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: true }) as any,
+      // A pane reported lost is finished for good, so the close has to start from a live one.
+      status: async () => ({ type: "remoteSessionDetailsOk", legacyDirectSsh: false,
+        details: { state: "connected", generation: 6, failure: null, replayGap: null } }) as any,
       list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
       onError: error => { throw error; },
     });
