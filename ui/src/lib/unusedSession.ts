@@ -5,7 +5,7 @@ import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
 import { findListedProject } from "./effectiveProjects";
 import { createPairedDaemonProjectAdapter, PairedOperationError } from "./pairedDaemonProject";
 import { switchDebug } from "./switchDebug";
-import { layoutGet } from "./tauri";
+import { layoutGetCurrent } from "./tauri";
 import type { TerminalSession } from "./types";
 import { withTimeout } from "./withTimeout";
 
@@ -66,8 +66,8 @@ async function readSharedLayouts(backendSessionId: string, place: SessionPlace):
   // An older client publishes the workspace-level document only.
   const keys = [...new Set([key ?? "main", undefined])];
   if (project?.target?.kind !== "pairedDaemon") {
-    const documents = await Promise.all(keys.map((worktreeKey) => layoutGet(place.workspaceId, null, worktreeKey)));
-    return documents.some((document) => namesSession(document, backendSessionId));
+    const documents = await Promise.all(keys.map((worktreeKey) => layoutGetCurrent(place.workspaceId, worktreeKey)));
+    return documents.some((document) => document !== null && namesSession(document, backendSessionId));
   }
   const { hostId } = project.target;
   const generation = remoteHostStore.getState().hosts[hostId]?.generation;

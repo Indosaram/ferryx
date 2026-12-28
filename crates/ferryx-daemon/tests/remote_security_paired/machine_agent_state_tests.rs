@@ -4164,7 +4164,11 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         assert_eq!(seeded.revision, 1);
         let held = target.layout_for(&remote_id, None);
         assert_eq!(leaf_session(&held), own.target.session_id);
-        let other = second.session_service().read_layout(&ssh_id, None).await;
+        let other = second
+            .session_service()
+            .read_current_layout(&ssh_id, None)
+            .await
+            .expect("the target answers");
         assert_eq!(other.revision, 1);
         assert_eq!(leaf_session(&other), proxy);
 
@@ -4245,6 +4249,12 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         let cached = second.session_service().read_layout(&ssh_id, None).await;
         assert_eq!(cached.revision, 6);
         assert_eq!(leaf_session(&cached), opened);
+        // The kept copy is not an answer to a read that must be current.
+        assert!(second
+            .session_service()
+            .read_current_layout(&ssh_id, None)
+            .await
+            .is_none());
         let held = target.layout_for(&remote_id, None);
         assert!(matches!(
             second

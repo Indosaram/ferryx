@@ -80,6 +80,9 @@ pub const PANE_CONTINUITY_CAPABILITY: &str = "paneContinuityV1";
 /// The daemon keeps a user close of a paired session until its owner answers. An older daemon
 /// only detaches the proxy and reports the close as done.
 pub const PAIRED_CLOSE_INTENT_CAPABILITY: &str = "pairedCloseIntentV1";
+/// The daemon refuses a `LayoutGet { mustBeCurrent: true }` it could only answer with the copy it
+/// keeps of an unreachable target's layout. An older daemon ignores the field.
+pub const LAYOUT_CURRENT_READ_CAPABILITY: &str = "layoutCurrentReadV1";
 
 /// Capability name of a host that holds each workspace's worktree order and unread marks.
 pub const WORKSPACE_VIEW_CAPABILITY: &str = "workspaceViewV1";

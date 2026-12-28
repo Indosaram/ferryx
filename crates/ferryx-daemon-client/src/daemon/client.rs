@@ -835,6 +835,35 @@ fn close_workspace_sessions_reply(
     }
 }
 
+/// The answer to a `LayoutGet` that must be current; `advertised` is whether the daemon advertises
+/// `layoutCurrentReadV1`. One that does not may answer an SSH project from the copy it keeps, and
+/// one that predates layouts answers a code-less "Malformed request".
+fn current_layout_reply(
+    response: DaemonResponse,
+    workspace_id: &str,
+    advertised: bool,
+) -> Result<Option<crate::remote::machine_protocol::SharedLayout>, IpcError> {
+    match response {
+        DaemonResponse::LayoutOk { .. }
+            if !advertised && ferryx_foundation::ssh_prefix::is_remote(workspace_id) =>
+        {
+            Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "The running daemon cannot tell whether this layout is current",
+            ))
+        }
+        DaemonResponse::LayoutOk { layout } => Ok(Some(layout)),
+        DaemonResponse::Error { code: None, .. } if !advertised => Ok(None),
+        DaemonResponse::Error { message, code, .. } => Err(IpcError::new(
+            code.map_or(IpcErrorCode::InternalError, |code| {
+                IpcErrorCode::from_code_str(&code)
+            }),
+            message,
+        )),
+        _ => Err(IpcError::internal("Unexpected daemon response")),
+    }
+}
+
 pub fn request_type_name(req: &DaemonRequest) -> &'static str {
     match req {
         DaemonRequest::SshPassword { .. } => "sshPassword",
@@ -5142,6 +5171,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 worktree_key: worktree_key.map(str::to_owned),
                 after_revision,
                 pending_leaves,
+                must_be_current: false,
             })
             .await?
         {
@@ -5151,6 +5181,28 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             }
             _ => Err(IpcError::internal("Unexpected daemon response")),
         }
+    }
+
+    /// Reads one layout document only if it is the current one: an SSH target that does not answer
+    /// is an error, never the copy kept of its document. `None` when the daemon predates layouts.
+    pub async fn layout_get_current(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) -> Result<Option<crate::remote::machine_protocol::SharedLayout>, IpcError> {
+        let advertised = self
+            .supports_capability(crate::daemon::protocol::LAYOUT_CURRENT_READ_CAPABILITY)
+            .await?;
+        let response = self
+            .send_request_one_shot(DaemonRequest::LayoutGet {
+                workspace_id: workspace_id.to_owned(),
+                worktree_key: worktree_key.map(str::to_owned),
+                after_revision: None,
+                pending_leaves: Vec::new(),
+                must_be_current: true,
+            })
+            .await?;
+        current_layout_reply(response, workspace_id, advertised)
     }
 
     /// Publishes a layout document. A stale base is a domain answer, not a failure: the caller
@@ -8154,6 +8206,54 @@ mod close_workspace_sessions_tests {
         assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
         let failed = close_workspace_sessions_capability_error("catalog unreadable".into(), true);
         assert_eq!(failed.code, IpcErrorCode::InternalError);
+    }
+}
+
+#[cfg(test)]
+mod current_layout_tests {
+    use super::*;
+    use crate::remote::machine_protocol::SharedLayout;
+
+    fn refusal(code: Option<&str>) -> DaemonResponse {
+        DaemonResponse::Error {
+            message: "refused".into(),
+            code: code.map(str::to_owned),
+            details: None,
+        }
+    }
+
+    fn document() -> DaemonResponse {
+        DaemonResponse::LayoutOk {
+            layout: SharedLayout::empty_for("ws", None),
+        }
+    }
+
+    #[test]
+    fn only_a_daemon_without_layouts_answers_that_there_is_none() {
+        let older = current_layout_reply(refusal(None), "ws", false).unwrap();
+        assert!(older.is_none());
+        let failed = current_layout_reply(refusal(None), "ws", true).unwrap_err();
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+        for advertised in [false, true] {
+            current_layout_reply(
+                refusal(Some("MACHINE_SERVICE_UNAVAILABLE")),
+                "ssh:host",
+                advertised,
+            )
+            .unwrap_err();
+        }
+    }
+
+    #[test]
+    fn an_older_daemon_cannot_vouch_for_the_layout_of_an_ssh_project() {
+        assert!(current_layout_reply(document(), "ws", false)
+            .unwrap()
+            .is_some());
+        assert!(current_layout_reply(document(), "ssh:host", true)
+            .unwrap()
+            .is_some());
+        let unknown = current_layout_reply(document(), "ssh:host", false).unwrap_err();
+        assert_eq!(unknown.code, IpcErrorCode::DaemonUpgradeRequired);
     }
 }
 

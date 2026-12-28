@@ -872,6 +872,10 @@ pub enum DaemonRequest {
         /// answered at once when the stored document no longer shows one of them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pending_leaves: Vec<String>,
+        /// Asks for an error instead of the copy kept for an unreachable SSH target. Only a read
+        /// without `after_revision` honours it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        must_be_current: bool,
     },
     #[serde(rename_all = "camelCase")]
     LayoutPut {

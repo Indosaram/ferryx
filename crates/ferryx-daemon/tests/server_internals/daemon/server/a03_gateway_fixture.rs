@@ -219,6 +219,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::control::CONTROL_CAPABILITY);
     capabilities.push(crate::daemon::protocol::PANE_CONTINUITY_CAPABILITY);
     capabilities.push(crate::daemon::protocol::PAIRED_CLOSE_INTENT_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::LAYOUT_CURRENT_READ_CAPABILITY);
     capabilities
 }
 

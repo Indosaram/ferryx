@@ -40,6 +40,7 @@ import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "../lib/sshRecove
 import { spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
+import { beginConversationAttempt } from "../lib/agentReconnect";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import {
   getAttentionSnapshot,
@@ -2148,8 +2149,10 @@ function useWorkspaceStoreCore({
       let typedAgentCommand: string | null = null;
       const requestedStartup = options?.startup ?? setup?.startup ?? undefined;
       const fallbackCommand = options?.fallbackCommand?.trim() ? options.fallbackCommand.trim() : "";
+      const attempt = beginConversationAttempt(requestedStartup);
 
       try {
+        if (attempt.closing) await attempt.closing;
         await services.ensureTerminalEvents();
         const grid = await measureFor(services, {
           kind: "newTab",
@@ -2206,7 +2209,7 @@ function useWorkspaceStoreCore({
           });
           dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
           if (backendSessionId) {
-            await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions);
+            await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
           }
           return null;
         }
@@ -2250,12 +2253,12 @@ function useWorkspaceStoreCore({
         }
 
         if (backendSessionId) {
-          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions);
+          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
         }
         return null;
       } catch (error) {
         if (backendSessionId) {
-          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions);
+          await closeOrphanBackend(backendSessionId, services, session, () => stateRef.current.sessions, attempt.giveUp);
         }
         if (!isRemote && !isPaired && mountedWorkspaceIdRef.current !== workspaceId) {
           dispatchToOwner({ type: "CLOSE_TAB", tabId }, owningWorkspaceId);
@@ -2275,6 +2278,7 @@ function useWorkspaceStoreCore({
         throw error;
       } finally {
         spawningSessionIdsRef.current.delete(sessionId);
+        void attempt.finish();
       }
     },
     [createSpawnedTab, dispatch, dispatchToOwner, services, workspaceId],
@@ -2542,7 +2546,7 @@ function useWorkspaceStoreCore({
               const sessionId = targets[entry.index];
               if (sessionId === undefined) {
                 if (entry.sessionId) {
-                  await closeOrphanBackend(entry.sessionId, services, { workspaceId, worktree: null }, () => stateRef.current.sessions);
+                  void closeOrphanBackend(entry.sessionId, services, { workspaceId, worktree: null }, () => stateRef.current.sessions);
                 }
                 continue;
               }
@@ -2560,7 +2564,8 @@ function useWorkspaceStoreCore({
               // Recovery spawns can outlive a project switch, a pane close, or a newer
               // binding; in each case this PTY has no owner and must not leak.
               if (mountedWorkspaceIdRef.current !== workspaceId || !session || session.backendSessionId != null) {
-                await closeOrphanBackend(entry.sessionId, services, places[entry.index], () => stateRef.current.sessions);
+                // In the background: its layout read must not hold up the panes that follow.
+                void closeOrphanBackend(entry.sessionId, services, places[entry.index], () => stateRef.current.sessions);
                 continue;
               }
               const isAgent = Boolean(session.agentType || session.providerSession || session.agentSessionId);
@@ -7471,8 +7476,9 @@ async function closeOrphanBackend(
   services: WorkspaceServices,
   place: SessionPlace,
   getSessions: () => WorkspaceState["sessions"],
+  closeUnused: typeof closeUnusedSession = closeUnusedSession,
 ) {
-  await closeUnusedSession(backendSessionId, {
+  await closeUnused(backendSessionId, {
     place,
     getSessions,
     close: async () => {

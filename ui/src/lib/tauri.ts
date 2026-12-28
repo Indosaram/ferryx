@@ -2232,6 +2232,18 @@ export async function layoutGet(
 }
 
 /**
+ * Reads one layout document only if it is the current one: an SSH target that does not answer is an
+ * error, never the copy kept of its document. `null` when the local daemon has no shared layouts.
+ */
+export async function layoutGetCurrent(workspaceId: string, worktreeKey?: string): Promise<SharedLayout | null> {
+  const raw = await invokeCommand<unknown>('cmd_layout_get_current', {
+    workspaceId,
+    ...(worktreeKey === undefined ? {} : { worktreeKey }),
+  });
+  return raw === null ? null : decodeSharedLayout(raw);
+}
+
+/**
  * Publishes a layout document against `baseRevision`. A stale base is not an error: the
  * daemon answers with the current document and `conflict: true` so the caller can adopt it.
  */

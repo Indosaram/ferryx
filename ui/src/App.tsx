@@ -266,7 +266,7 @@ import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { settleLostPairedPane } from "./lib/pairedPaneRebind";
 import { isOwnerManagedPane } from "./lib/paneContinuity";
-import { reconnectAgentSession } from "./lib/agentReconnect";
+import { beginConversationAttempt, reconnectAgentSession, type ConversationAttempt } from "./lib/agentReconnect";
 import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
 import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
 import { healMissingSshRegistrations } from "./lib/sshRegistrationHeal";
@@ -314,7 +314,6 @@ import { resolveWorktreeOwnerId } from "./lib/worktreeOwnership";
 import { sharedClosedTabStack } from "./lib/closedTabStack";
 import { assessClose, reassessConfirmedClose, type CloseTarget } from "./lib/closeGuard";
 import { switchDebug } from "./lib/switchDebug";
-import { closeUnusedSession } from "./lib/unusedSession";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
 import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
 import { useOwnerPaneMarks, useParkedSnapshots } from "./state/useOwnerPaneMarks";
@@ -8868,6 +8867,7 @@ function WorkspaceApp({
           onResume={async (entry: AgentHistoryEntry) => {
             dropQueuedSelection();
             const project = historyProject;
+            let attempt: ConversationAttempt | null = null;
             try {
               const targetWorktree =
                 (project.workspaceId === activeProjectRef.current.workspaceId ? activeWorktreeRef.current : null) ??
@@ -8903,6 +8903,8 @@ function WorkspaceApp({
                 kind: "newTab",
                 groupId: stateRef.current.layout.focusedGroupId ?? null,
               }).catch(() => null);
+              attempt = beginConversationAttempt(resumeStartup);
+              if (attempt.closing) await attempt.closing;
               const spawned = await spawnTerminalDetailed({
                 workspaceId: project.workspaceId,
                 worktree: targetWorktree ? worktreeIdentity(targetWorktree) : null,
@@ -8920,7 +8922,7 @@ function WorkspaceApp({
               // openTab does not own a pre-spawned backend, so a discarded tab would orphan the
               // PTY; a missing worktree would leave the resumed agent running with nothing on screen.
               if (tabId === null) {
-                await closeUnusedSession(spawned.sessionId, {
+                await attempt.giveUp(spawned.sessionId, {
                   place: {
                     workspaceId: project.workspaceId,
                     worktree: targetWorktree ? worktreeIdentity(targetWorktree) : null,
@@ -8935,6 +8937,8 @@ function WorkspaceApp({
               setHistoryProject(null);
             } catch (error) {
               reportRuntimeError(error);
+            } finally {
+              void attempt?.finish();
             }
           }}
         />
