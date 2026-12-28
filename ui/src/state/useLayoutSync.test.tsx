@@ -556,6 +556,9 @@ describe("useLayoutSync local daemon restore", () => {
     });
 
     expect(appliedSessions(dispatch)).toHaveLength(1);
+    const [layout] = dispatch.mock.calls.flatMap(([action]) => (action.type === "RESTORE_WORKSPACE" ? [action.state.layout] : []));
+    expect(layout.tabs.map((tab) => [tab.id, tab.label])).toEqual([["tab", "renamed"], ["remote", "remote"]]);
+    expect(layout.layoutsByTabId?.remote?.sessionIdsByLeafId).toEqual({ "remote-leaf": "layout-sync:other" });
     unmount();
   });
 
