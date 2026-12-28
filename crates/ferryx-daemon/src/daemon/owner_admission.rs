@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::client::DAEMON_READY_TIMEOUT;
+use super::pane_continuity::generation::PreviousOwner;
 
 /// Classification of the current daemon owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +69,17 @@ pub struct OwnerRecord {
     /// older one.
     #[serde(default)]
     pub continuity: bool,
+}
+
+/// owner.json as written: the record, and what a later start still needs from the one it replaced.
+/// Readers of [`OwnerRecord`] alone ignore the addition.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PublishedOwner {
+    #[serde(flatten)]
+    pub owner: OwnerRecord,
+    /// The record an older release left, until the pane records are stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmarked: Option<PreviousOwner>,
 }
 
 /// Current process's macOS Mach audit session ID (`au_asid_t`), or `None` on
@@ -494,6 +506,7 @@ pub fn publish_owner(
     paths: &AdmissionPaths,
     generation_key: &str,
     epoch: u64,
+    unmarked: Option<PreviousOwner>,
 ) -> Result<(), String> {
     let pid = std::process::id();
     let start_time = process_start_time(pid)
@@ -501,7 +514,9 @@ pub fn publish_owner(
     let supervisor = supervisor_identity_from(&|key| std::env::var(key).ok());
     write_record_atomic(
         &paths.owner,
-        &OwnerRecord {
+        &PublishedOwner {
+            unmarked,
+            owner: OwnerRecord {
             pid,
             start_time,
             generation_key: generation_key.to_string(),
@@ -510,6 +525,7 @@ pub fn publish_owner(
             supervisor_start_time: supervisor.map(|(_, start_time)| start_time),
             audit_session_id: current_audit_session_id(),
             continuity: true,
+            },
         },
     )?;
     withdraw_pending_start(paths)

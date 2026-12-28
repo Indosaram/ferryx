@@ -738,7 +738,8 @@ pub async fn locate_lost_session(
             };
         }
     }
-    if sessions.completeness != m::Completeness::Complete {
+    // A recorded end is proof by itself; any other absence needs a complete list.
+    if ended.is_none() && sessions.completeness != m::Completeness::Complete {
         return LostSession::Pending;
     }
     let Ok(answered) = execute(Operation::Capabilities).await else {

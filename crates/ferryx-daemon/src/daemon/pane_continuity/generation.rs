@@ -116,7 +116,8 @@ pub fn decide(evidence: &GenerationEvidence<'_>) -> GenerationGap {
 }
 
 /// The `owner.json` the previous daemon left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreviousOwner {
     pub epoch: u64,
     pub modified_ms: u64,
@@ -125,16 +126,22 @@ pub struct PreviousOwner {
 /// The record an older build left, if any. Blocking; call it before this daemon publishes its own.
 pub fn read_previous_owner(path: &Path) -> Option<PreviousOwner> {
     let modified_ms = epoch_ms(std::fs::metadata(path).ok()?.modified().ok()?);
-    match crate::daemon::owner_admission::read_record::<crate::daemon::owner_admission::OwnerRecord>(
-        path,
-    ) {
-        // A marked record may be newer than the records: its daemon can die before stamping them.
-        Ok(owner) => owner
-            .filter(|owner| !owner.continuity)
-            .map(|owner| PreviousOwner {
-                epoch: owner.epoch,
-                modified_ms,
-            }),
+    match crate::daemon::owner_admission::read_record::<
+        crate::daemon::owner_admission::PublishedOwner,
+    >(path)
+    {
+        // A marked record may be newer than the records: its daemon can die before stamping them,
+        // so it carries the older record it replaced.
+        Ok(published) => published.and_then(|published| {
+            if published.owner.continuity {
+                published.unmarked
+            } else {
+                Some(PreviousOwner {
+                    epoch: published.owner.epoch,
+                    modified_ms,
+                })
+            }
+        }),
         Err(error) => {
             tracing::warn!(%error, "Could not read the previous owner record");
             None
@@ -335,7 +342,7 @@ pub fn stamp_generation(
     let PendingGeneration {
         start,
         gap,
-        previous,
+        previous: _,
         remote_sessions,
         ids,
     } = pending;

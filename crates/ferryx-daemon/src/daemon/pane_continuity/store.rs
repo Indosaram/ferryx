@@ -405,6 +405,10 @@ impl PaneContinuityStore {
         *self.unstamped.lock() = Some(pending);
     }
 
+    pub(crate) fn holds_generation(&self) -> bool {
+        self.unstamped.lock().is_some()
+    }
+
     /// Blocking: stamps the held generation, if one is left.
     pub(super) fn stamp_held_generation(&self) -> Result<(), PaneStoreError> {
         let mut unstamped = self.unstamped.lock();

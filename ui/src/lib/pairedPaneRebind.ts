@@ -249,7 +249,7 @@ export function settleLostPairedPane(
     // A pane kept as ended is found again by the owner's id, which only a report may have named.
     if (endRecorded && lostId && stillBound()) {
       context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
-        continuity: session?.continuity ?? null, ownerSessionId: lostId });
+        continuity: session?.continuity ?? null, ownerSessionId: lostId, reconnecting: false });
     }
     context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId,
       ...(endRecorded ? { endRecorded } : {}) });

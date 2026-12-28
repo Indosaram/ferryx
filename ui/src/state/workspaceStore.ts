@@ -29,7 +29,7 @@ import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
-import { isPaneEnded, isPaneRestoring, OWNER_ENDED_REASON } from "../lib/paneContinuity";
+import { isPaneEnded, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
@@ -5710,9 +5710,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         // `disconnected`/`reconnecting` is only the control channel dropping: the remote agent
         // keeps working and its activity must survive.
         const failureKind = action.status.failure?.kind;
-        // A pane its owner is restoring, or ended with a notice, is still the owner's.
+        // A pane ended with a notice is still the owner's. A restore in progress is reported as
+        // `reconnecting`, so an expired target during one means the pane is gone; recovery has
+        // stopped asking by then, and ignoring it would leave the pane restoring for ever.
         const lost = action.status.state === "expired" && (failureKind === "expired" || failureKind === "missing") &&
-          !isPaneRestoring(session) && !isPaneEnded(session.continuity);
+          !isPaneEnded(session.continuity);
         if (lost) {
           // Process death is not pane death: like a local pane whose PTY is gone, the pane keeps
           // its identity and agent on a standby backend and is resumed on the same remote host.

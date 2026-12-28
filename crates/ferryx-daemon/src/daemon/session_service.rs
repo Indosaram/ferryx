@@ -1654,7 +1654,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     }
 
     fn replaced_session(&self, session_id: &str) -> Option<String> {
-        self.0.replaced_session(session_id)
+        self.0.known_replacement(session_id)
     }
 
     fn ended_pane(&self, session_id: &str) -> Option<&'static str> {

@@ -121,9 +121,11 @@ impl DaemonSessionService {
             .then_some(record.workspace_id)
     }
 
-    /// The end the pane records hold for `session_id`; `None` for a pane they do not know.
+    /// The end the pane records hold for the pane that now stands for `session_id`, restored
+    /// from it or pointed at; `None` for a pane they do not know.
     pub fn ended_pane(&self, session_id: &str) -> Option<&'static str> {
-        match self.pane_records.get(session_id)?.state {
+        let current = self.pane_records.current_id(session_id);
+        match self.pane_records.get(&current)?.state {
             PaneState::Closed => Some("closed"),
             PaneState::Exited => Some("exited"),
             _ => None,
@@ -137,6 +139,15 @@ impl DaemonSessionService {
         }
         let current = self.pane_records.current_id(session_id);
         (current != session_id).then_some(current)
+    }
+
+    /// [`Self::replaced_session`] for another machine: a replacement nothing here has heard of
+    /// is not named, or its asker would wait for it for ever.
+    pub(crate) fn known_replacement(&self, session_id: &str) -> Option<String> {
+        self.replaced_session(session_id).filter(|current| {
+            self.terminal_service.get_session(current).is_some()
+                || self.pane_records.get(current).is_some()
+        })
     }
 
     /// Agent panes, not running here, whose recorded process is still alive and on the
