@@ -313,7 +313,7 @@ describe("SSH recovery", () => {
   const answer = (paired: object) => ({ type: "remoteSessionDetailsOk" as const, details: null, legacyDirectSsh: false, paired: paired as never });
   const gone = { type: "REMOTE_SESSION_GONE", sessionId: "pane", backendSessionId: "stable", ownerRestores: true };
 
-  it.each(["ended", "unrecorded"])("settles a pane its target no longer has as ended (%s)", async endedOnTarget => {
+  it.each(["ended", "closed"])("settles a pane its target no longer has as ended (%s)", async endedOnTarget => {
     const dispatch = vi.fn();
     const retry = vi.fn(async () => undefined);
     const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },

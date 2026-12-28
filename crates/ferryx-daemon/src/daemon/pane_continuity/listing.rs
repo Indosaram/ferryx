@@ -121,6 +121,15 @@ impl DaemonSessionService {
             .then_some(record.workspace_id)
     }
 
+    /// The end the pane records hold for `session_id`; `None` for a pane they do not know.
+    pub fn ended_pane(&self, session_id: &str) -> Option<&'static str> {
+        match self.pane_records.get(session_id)?.state {
+            PaneState::Closed => Some("closed"),
+            PaneState::Exited => Some("exited"),
+            _ => None,
+        }
+    }
+
     /// The id that replaced a lost session. `None` while `session_id` itself has a PTY.
     pub fn replaced_session(&self, session_id: &str) -> Option<String> {
         if self.terminal_service.get_session(session_id).is_some() {

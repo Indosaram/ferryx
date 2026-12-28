@@ -1595,6 +1595,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.replaced_session(session_id)
     }
 
+    fn ended_pane(&self, session_id: &str) -> Option<&'static str> {
+        self.0.ended_pane(session_id)
+    }
+
     fn machine_detail_routed<'a>(
         &'a self,
         id: &'a str,

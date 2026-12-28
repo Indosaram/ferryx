@@ -109,15 +109,16 @@ async function ownerReplacementId(
   owner: PairedOwnerAdapter,
   lostSessionId: string,
   daemonEpoch: string | null | undefined,
-): Promise<{ replacement: string } | "present" | "exited" | "gone"> {
-  if (!daemonEpoch) return "gone";
+): Promise<{ replacement: string } | "present" | "exited" | "closed" | "gone"> {
   try {
     // `running` also covers a pane the owner keeps without a process, such as one being restored.
-    const { status } = await owner.session(lostSessionId, daemonEpoch);
+    const { status } = await owner.session(lostSessionId, daemonEpoch ?? "0"); // "0": the owner's current epoch
     return status === "exited" ? "exited" : status === "expired" ? "gone" : "present";
   } catch (error) {
     const replacement = replacementSessionId(error);
     if (replacement) return { replacement };
+    const ended = toIpcError(error).details?.paneEnded;
+    if (ended === "closed" || ended === "exited") return ended;
     if (isRemoteSessionGoneCode(toIpcError(error).code)) return "gone";
     throw error;
   }
@@ -155,7 +156,11 @@ export function pairedPaneRetry(
 
 /** A pane whose owner is still bringing it back, has not given it a process here yet, or gave up. */
 export function isAwaitingOwner(session: TerminalSession): boolean {
-  if (!session.continuity) return false;
+  // Set waiting without a reason: the owner's next pane change can answer as well as a reconnect.
+  if (!session.continuity) {
+    return session.remoteConnectionState === "reconnecting" && !!ownerSessionIdOf(session) &&
+      isPairedProxySessionId(session.backendSessionId);
+  }
   // An end can be corrected by a later list that names the pane.
   if (session.continuity.reason === OWNER_ENDED_REASON) return true;
   // Retry may be pressed on any machine, so an ended pane keeps listening.
@@ -239,8 +244,13 @@ export function settleLostPairedPane(
 ): "lost" | Promise<LostPaneOutcome> {
   const { workspaceId, remoteWorkspaceId } = project;
   const { sessionId, backendSessionId } = pane;
-  const lose = (): "lost" => {
-    const ownerRestores = hostId !== undefined && paneContinuitySupport(hostId) === true;
+  // Only an end the owner recorded stops a resume; a pane it merely does not know stays resumable.
+  const lose = (ownerRestores = false): "lost" => {
+    // A pane kept as ended is found again by the owner's id, which only a report may have named.
+    if (ownerRestores && lostId && stillBound()) {
+      context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
+        continuity: session?.continuity ?? null, ownerSessionId: lostId });
+    }
     context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId,
       ...(ownerRestores ? { ownerRestores } : {}) });
     return "lost";
@@ -279,7 +289,7 @@ export function settleLostPairedPane(
       if (!row) {
         const held = await ownerReplacementId(owner, lostId, epoch);
         // A recorded exit is proof by itself; any other absence needs a complete list.
-        if (held === "exited") return stillBound() ? lose() : "waiting";
+        if (held === "exited" || held === "closed") return stillBound() ? lose(true) : "waiting";
         if (held === "present" || (held === "gone" && completeness !== "complete")) {
           return wait(session?.continuity ?? null);
         }

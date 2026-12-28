@@ -92,8 +92,8 @@ pub struct PairedSessionStatus {
 pub enum TargetPaneEnd {
     /// The session's exit is on record.
     Ended,
-    /// No exit is on record, as after a close.
-    Unrecorded,
+    /// The target's records hold the pane as closed.
+    Closed,
 }
 
 /// The paired proxy that now serves a pane whose target session was replaced.

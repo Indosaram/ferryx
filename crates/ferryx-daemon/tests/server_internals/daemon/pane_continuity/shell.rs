@@ -308,6 +308,22 @@ fn a_record_written_without_a_shell_reads_as_the_default() {
     assert_eq!(new.shell.as_deref(), Some("cmd"));
 }
 
+/// What the session route adds to a not-found answer: only a recorded end stops a client's resume.
+#[tokio::test]
+async fn only_a_recorded_end_is_named_for_a_missing_pane() {
+    let daemon = Daemon::new();
+    for (id, state) in [("closed", PaneState::Closed), ("exited", PaneState::Exited)] {
+        let mut record = shell(id, daemon.repo.path());
+        record.state = state;
+        daemon.seed(record).await;
+    }
+    daemon.seed(failed("parked", daemon.repo.path())).await;
+
+    for (id, end) in [("closed", Some("closed")), ("exited", Some("exited")), ("parked", None), ("unknown", None)] {
+        assert_eq!(daemon.service.ended_pane(id), end, "{id}");
+    }
+}
+
 #[tokio::test]
 async fn retry_refuses_closed_exited_agent_and_unknown_panes() {
     let daemon = Daemon::new();
