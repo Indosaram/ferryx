@@ -1214,8 +1214,8 @@ pub struct TerminalOutputHub {
     /// or reconciled: the true reservation count is then unknown, so admitting would mean guessing
     /// it, and a guess is what the hard limit exists to prevent.
     admission_refusal: Arc<parking_lot::Mutex<Option<super::admission_store::StoreError>>>,
-    /// Sessions that produced output or received input since the foreground observer last
-    /// looked, so it can sleep while every pane is idle.
+    /// Sessions that produced output, received input or were resized since the foreground observer
+    /// last looked, so it can sleep while every pane is idle.
     activity: Arc<SessionActivity>,
     /// When a publish last ran [`Self::enforce_budget`]; see [`BUDGET_ENFORCE_INTERVAL`].
     budget_enforced_at: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
@@ -1338,8 +1338,8 @@ impl TerminalOutputHub {
         }
     }
 
-    /// Records that `session_id` produced output or received input. Only a session newly added
-    /// to the set raises the signal, so a burst of output costs one wake-up.
+    /// Records that `session_id` produced output, received input or was resized. Only a session
+    /// newly added to the set raises the signal, so a burst of output costs one wake-up.
     pub fn touch_activity(&self, session_id: &str) {
         if self.activity.signal.receiver_count() == 0 {
             return;
@@ -1361,6 +1361,12 @@ impl TerminalOutputHub {
     /// The sessions touched since the previous call.
     pub fn take_activity(&self) -> std::collections::HashSet<String> {
         std::mem::take(&mut *self.activity.touched.lock())
+    }
+
+    /// Whether a session was touched since the last [`Self::take_activity`]; its next touch does
+    /// not raise the signal.
+    pub fn activity_pending(&self) -> bool {
+        !self.activity.touched.lock().is_empty()
     }
 
     /// The retention budget that gives a session `ceiling` bytes of retained history.
@@ -2202,6 +2208,8 @@ impl TerminalOutputHub {
         if let Some(screen) = hub.screen.as_ref() {
             screen.lock().resize(cols, rows);
         }
+        drop(hub);
+        self.touch_activity(session_id);
         Some(sequence)
     }
 

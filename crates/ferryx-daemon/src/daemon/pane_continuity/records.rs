@@ -23,14 +23,18 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 /// How long a `closed` or `exited` record is kept.
 pub const ENDED_RECORD_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Most `closed` and `exited` records kept; the oldest go first.
 pub const MAX_ENDED_RECORDS: usize = 2_000;
-/// Size, cwd and agent changes are written at most once per this interval.
+/// Size, cwd and agent changes are written at most once per this interval, and that long after the
+/// activity that announced them.
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+/// Longest time without a pass. Only for a pane that changes its directory while it prints and
+/// reads nothing (a script between two quiet commands), and for a process listing that failed.
+const SYNC_FALLBACK: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_millis(200);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 
@@ -156,12 +160,13 @@ pub struct PaneObservation {
     pub agent_process: Option<PaneProcess>,
 }
 
-fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObservation) {
+/// Returns whether the record changed.
+fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObservation) -> bool {
     let Some(record) = records.get_mut(&seen.session_id) else {
-        return;
+        return false;
     };
     if !matches!(record.state, PaneState::Running | PaneState::Restoring) {
-        return;
+        return false;
     }
     let before = record.clone();
     if let Some(cwd) = &seen.cwd {
@@ -205,9 +210,11 @@ fn apply_observation(records: &mut BTreeMap<String, PaneRecord>, seen: &PaneObse
             record.processes.push(process.clone());
         }
     }
-    if *record != before {
+    let changed = *record != before;
+    if changed {
         record.updated_at_ms = now_ms();
     }
+    changed
 }
 
 /// The id that now stands for `id`, following replacements.
@@ -445,6 +452,9 @@ pub struct PaneRecorder {
     /// Process listings taken by the record sync.
     #[cfg(feature = "test-support")]
     listings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Passes of the record sync begun and ended.
+    #[cfg(feature = "test-support")]
+    passes: watch::Sender<(usize, usize)>,
     /// Lives as long as the tickets. Changed only under the store's writer or on ticket drop.
     transitions: Mutex<BTreeMap<String, Transition>>,
     changed: watch::Sender<u64>,
@@ -460,6 +470,8 @@ impl PaneRecorder {
             retry: Mutex::new(Retry::default()),
             #[cfg(feature = "test-support")]
             listings: Default::default(),
+            #[cfg(feature = "test-support")]
+            passes: watch::channel((0, 0)).0,
             transitions: Mutex::new(BTreeMap::new()),
             changed: watch::channel(0).0,
         }
@@ -618,6 +630,12 @@ impl PaneRecorder {
     #[cfg(feature = "test-support")]
     pub fn listings_taken(&self) -> usize {
         self.listings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The passes of [`DaemonSessionService::spawn_pane_record_sync`] begun and ended.
+    #[cfg(feature = "test-support")]
+    pub fn sync_passes(&self) -> watch::Receiver<(usize, usize)> {
+        self.passes.subscribe()
     }
 
     #[cfg(feature = "test-support")]
@@ -877,12 +895,17 @@ impl PaneRecorder {
         .await;
     }
 
-    /// An error means the observations are not on disk yet; they are kept and retried.
+    /// An error means the observations are not on disk yet; they are kept and retried. Observations
+    /// that say what the records already hold cost no write and wake nobody.
     pub async fn observe(
         self: &Arc<Self>,
         observations: Vec<PaneObservation>,
     ) -> Result<(), PaneStoreError> {
-        if observations.is_empty() {
+        let mut held = self.view();
+        if !observations
+            .iter()
+            .any(|seen| apply_observation(&mut held, seen))
+        {
             return Ok(());
         }
         self.try_record(move |file| {
@@ -893,24 +916,32 @@ impl PaneRecorder {
         .await
     }
 
-    /// Starts the attempt count again for restored panes that have lasted long enough.
-    pub async fn forgive_survivors(self: &Arc<Self>, now_ms: u64) {
-        let survived = move |record: &PaneRecord| {
-            record.state == PaneState::Running
-                && record.attempts > 0
-                && record.last_attempt_at_ms.is_some_and(|started| {
-                    now_ms.saturating_sub(started) >= super::recovery::SURVIVAL_MS
-                })
+    /// Starts the attempt count again for restored panes that have lasted long enough. Returns how
+    /// long until the next one has.
+    pub async fn forgive_survivors(self: &Arc<Self>, now_ms: u64) -> Option<Duration> {
+        // How much longer a restored pane has to last.
+        let remaining = move |record: &PaneRecord| {
+            let started = record
+                .last_attempt_at_ms
+                .filter(|_| record.state == PaneState::Running && record.attempts > 0)?;
+            Some(super::recovery::SURVIVAL_MS.saturating_sub(now_ms.saturating_sub(started)))
         };
-        if !self.store.records().records.values().any(survived) {
-            return;
+        let records = self.store.records();
+        let waits = || records.records.values().filter_map(remaining);
+        if waits().any(|left| left == 0) {
+            self.record(move |file| {
+                for record in file.records.values_mut() {
+                    if remaining(record) == Some(0) {
+                        record.attempts = 0;
+                    }
+                }
+            })
+            .await;
         }
-        self.record(move |file| {
-            for record in file.records.values_mut().filter(|record| survived(record)) {
-                record.attempts = 0;
-            }
-        })
-        .await;
+        waits()
+            .filter(|left| *left > 0)
+            .min()
+            .map(Duration::from_millis)
     }
 
     /// Records panes this daemon took over from its predecessor. An existing record keeps its
@@ -1006,8 +1037,9 @@ impl DaemonSessionService {
         })
     }
 
-    /// Records what changed in the live panes since the last pass.
-    pub async fn sync_pane_records(&self) {
+    /// Records what changed in the live panes since the last pass. Returns how long until a pane
+    /// has to be looked at again whatever it does.
+    pub async fn sync_pane_records(&self) -> Option<Duration> {
         let mut observations = Vec::new();
         for (session_id, record) in self.pane_records.view() {
             if !matches!(record.state, PaneState::Running | PaneState::Restoring) {
@@ -1067,7 +1099,7 @@ impl DaemonSessionService {
             ));
         }
         if observations.is_empty() {
-            return;
+            return None;
         }
         #[cfg(all(feature = "test-support", any(unix, windows)))]
         let listings = Arc::clone(&self.pane_records.listings);
@@ -1141,6 +1173,7 @@ impl DaemonSessionService {
                 .collect::<Vec<_>>()
         })
         .await;
+        let mut again = None;
         match with_cwd {
             // A failed write is logged and retried by the recorder.
             Ok(mut listed) => {
@@ -1148,8 +1181,14 @@ impl DaemonSessionService {
                     let mut shells = self.pane_records.bare_shells.lock();
                     let now = std::time::Instant::now();
                     for (seen, bare) in &mut listed {
-                        if bare.is_some_and(|bare| shells.observe(&seen.session_id, bare, now)) {
+                        let Some(bare) = *bare else {
+                            continue;
+                        };
+                        if shells.observe(&seen.session_id, bare, now) {
                             seen.agent = AgentSighting::Left;
+                        } else if bare {
+                            // A shell back at its prompt prints nothing more.
+                            again = Some(QUIT_CONFIRM);
                         }
                     }
                 }
@@ -1166,21 +1205,64 @@ impl DaemonSessionService {
             }
             Err(error) => tracing::warn!(%error, "Reading pane directories failed"),
         }
+        again
     }
 
-    /// Runs [`Self::sync_pane_records`] for as long as the service lives.
+    /// Runs [`Self::sync_pane_records`] for as long as the service lives: [`SYNC_INTERVAL`] after a
+    /// pane prints, reads input, is resized or its agent changes, and once more an interval later,
+    /// when the change that followed the activity (a `cd` after its echo) has settled. A daemon
+    /// whose panes do nothing makes no pass before [`SYNC_FALLBACK`].
     pub fn spawn_pane_record_sync(self: &Arc<Self>) {
         let service = Arc::downgrade(self);
+        let mut activity = self.terminal_service.output_hub().subscribe_activity();
+        let mut agents = self.agent_states.subscribe_updates();
         ferryx_foundation::task::spawn(async move {
-            let mut interval = tokio::time::interval(SYNC_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut due = tokio::time::Instant::now();
             loop {
-                interval.tick().await;
+                let active = tokio::select! {
+                    touched = activity.changed() => {
+                        if touched.is_err() {
+                            return;
+                        }
+                        true
+                    }
+                    update = agents.recv() => {
+                        if matches!(update, Err(broadcast::error::RecvError::Closed)) {
+                            return;
+                        }
+                        true
+                    }
+                    () = tokio::time::sleep_until(due) => false,
+                };
+                if active {
+                    tokio::time::sleep(SYNC_INTERVAL).await;
+                }
                 let Some(service) = service.upgrade() else {
                     return;
                 };
-                service.sync_pane_records().await;
-                service.pane_records.forgive_survivors(now_ms()).await;
+                // This pass reads what was announced so far; anything later asks for another.
+                activity.mark_unchanged();
+                agents = agents.resubscribe();
+                #[cfg(feature = "test-support")]
+                service
+                    .pane_records
+                    .passes
+                    .send_modify(|passes| passes.0 += 1);
+                let again = service.sync_pane_records().await;
+                let survival = service.pane_records.forgive_survivors(now_ms()).await;
+                #[cfg(feature = "test-support")]
+                service
+                    .pane_records
+                    .passes
+                    .send_modify(|passes| passes.1 += 1);
+                // A pane the foreground observer has not taken yet does not signal again.
+                let settling = active || service.terminal_service.output_hub().activity_pending();
+                let wait = [settling.then_some(SYNC_INTERVAL), again, survival]
+                    .into_iter()
+                    .flatten()
+                    .fold(SYNC_FALLBACK, Duration::min)
+                    .max(SYNC_INTERVAL);
+                due = tokio::time::Instant::now() + wait;
             }
         });
     }

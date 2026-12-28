@@ -51,6 +51,11 @@ Standalone background daemon managing persistent terminal PTY processes, session
   renamed to `<name>.corrupt-<ms>` and read as empty, except that a pane records file whose header
   parses keeps every readable record: it is copied aside under that name, then replaced atomically. They never hold terminal output,
   environment variables, tokens or command arguments.
+- **Record sync**: size, directory and agent of the live panes are read and written about 1 s after a
+  pane prints, reads input, is resized or its agent changes, at most once a second, and checked once
+  more 1 s later. Nothing changed means no write and no wake of the records' followers. A daemon whose panes
+  do nothing makes one pass per 60 s, for a script that changes directory without printing. Do not
+  add a shorter timer: an idle daemon must stay quiet (`scripts/perf/perf-gate.mjs idle`).
 - **Shell**: a record keeps the pane's shell and a restored pane opens in it. If that program is
   gone, the pane uses the default shell and prints a notice.
 - **Abnormal loss**: a `running` or `restoring` record found by a start without a handover, whose

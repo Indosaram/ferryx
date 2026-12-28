@@ -935,7 +935,7 @@ mod spawned {
         .await
         .expect("the shell changed directory");
         daemon.service.resize_session(&id, 100, 30).await.unwrap();
-        // Coalesced: nothing is written until the once-a-second pass runs.
+        // Coalesced: nothing is written until a sync pass runs.
         let record = daemon.on_disk(&id).unwrap();
         assert_eq!((record.cols, record.rows), (80, 24));
         daemon.service.sync_pane_records().await;
@@ -953,6 +953,75 @@ mod spawned {
             std::path::Path::new("/")
         );
         assert_eq!(record.cwd, "/");
+        // A pass that finds nothing new wakes nobody who follows the records.
+        let changed = daemon.service.pane_records.subscribe();
+        daemon.service.sync_pane_records().await;
+        assert!(!changed.has_changed().unwrap());
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    /// Starts the record sync and waits for the pass it begins with.
+    async fn start_sync(daemon: &Daemon) -> tokio::sync::watch::Receiver<(usize, usize)> {
+        let mut passes = daemon.service.pane_records.sync_passes();
+        daemon.service.spawn_pane_record_sync();
+        tokio::time::timeout(BOUND, passes.wait_for(|(_, ended)| *ended == 1))
+            .await
+            .expect("the first pass ended")
+            .unwrap();
+        passes
+    }
+
+    #[tokio::test]
+    async fn idle_panes_cost_no_sync_pass_and_a_resize_costs_one() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let passes = start_sync(&daemon).await;
+
+        tokio::time::pause();
+        for _ in 0..50 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(*passes.borrow(), (1, 1), "the panes did nothing");
+        daemon.service.resize_session(&id, 100, 30).await.unwrap();
+        tokio::time::resume();
+
+        daemon
+            .committed(&id, |record| (record.cols, record.rows) == (100, 30))
+            .await;
+        // Counted as a pass begins, so one that ran before the resize would show here.
+        assert_eq!(passes.borrow().0, 2);
+        let record = daemon.on_disk(&id).unwrap();
+        assert_eq!((record.cols, record.rows), (100, 30));
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    // The next two wait less than the fallback pass takes, so the signal alone must record them.
+    #[tokio::test]
+    async fn a_directory_change_is_recorded_after_output() {
+        let daemon = daemon_running("read _; cd /; printf moved; exec sleep 60");
+        let id = spawn(&daemon).await;
+        start_sync(&daemon).await;
+        assert_ne!(daemon.on_disk(&id).unwrap().cwd, "/");
+        daemon
+            .service
+            .terminal_service
+            .write_input(&id, b"go\n")
+            .unwrap();
+        daemon.committed(&id, |record| record.cwd == "/").await;
+        assert_eq!(daemon.on_disk(&id).unwrap().cwd, "/");
+        daemon.service.handle_close(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agent_report_is_recorded_without_any_output() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        start_sync(&daemon).await;
+        publish(&daemon, &id, "conversation-1");
+        let record = daemon
+            .committed(&id, |record| record.provider_session.is_some())
+            .await;
+        assert_eq!(record.kind, PaneKind::Agent);
         daemon.service.handle_close(&id).await.unwrap();
     }
 
@@ -1536,6 +1605,25 @@ async fn an_agent_started_again_forgets_the_previous_conversation() {
     records.observe(vec![observation]).await.unwrap();
 
     assert_eq!(daemon.on_disk("p").unwrap().provider_session, None);
+}
+
+#[tokio::test]
+async fn a_restored_pane_is_forgiven_when_it_has_lasted_and_not_before() {
+    let daemon = Daemon::new();
+    let survival = 10 * 60 * 1000;
+    let mut restored = pane("p");
+    restored.attempts = 1;
+    restored.last_attempt_at_ms = Some(1_000);
+    daemon.seed(restored).await;
+    let records = &daemon.service.pane_records;
+
+    let wait = records.forgive_survivors(1_000 + survival - 5).await;
+    assert_eq!(wait, Some(Duration::from_millis(5)));
+    assert_eq!(daemon.on_disk("p").unwrap().attempts, 1);
+
+    let wait = records.forgive_survivors(1_000 + survival).await;
+    assert_eq!(wait, None);
+    assert_eq!(daemon.on_disk("p").unwrap().attempts, 0);
 }
 
 #[test]
