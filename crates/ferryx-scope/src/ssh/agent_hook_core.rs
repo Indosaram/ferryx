@@ -66,7 +66,7 @@ pub fn state_for(agent: &str, event: &str) -> Option<HookState> {
     match (agent, event) {
         // Claude runs `StopFailure` instead of `Stop` when an API error ends the turn.
         ("claude", "SessionStart" | "Stop" | "StopFailure" | "SessionEnd")
-        | ("codex", "SessionStart" | "Stop") => Some(HookState::Idle),
+        | ("codex", "SessionStart" | "Stop" | "SessionEnd") => Some(HookState::Idle),
         ("claude" | "codex", "UserPromptSubmit" | "PreToolUse" | "PostToolUse") => {
             Some(HookState::Working)
         }

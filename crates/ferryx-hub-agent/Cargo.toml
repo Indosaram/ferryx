@@ -20,11 +20,13 @@ test-support = ["ferryx-hub-core/test-support", "ferryx-hub-sync/test-support", 
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub-core = { path = "../ferryx-hub-core" }
 ferryx-hub-engine = { path = "../ferryx-hub-engine" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-hub-sync = { path = "../ferryx-hub-sync" }
 libc = "0.2"
+regex = "1"
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,4 +42,5 @@ axum = { version = "0.8", features = ["json", "ws"] }
 ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
 ferryx-hub-engine = { path = "../ferryx-hub-engine", features = ["test-support"] }
 ferryx-hub-sync = { path = "../ferryx-hub-sync", features = ["test-support"] }
+tempfile = "3.17"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

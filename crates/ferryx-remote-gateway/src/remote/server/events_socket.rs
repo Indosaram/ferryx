@@ -50,6 +50,7 @@ pub async fn ws_events_handler(
     let agent_rx = state.agent_events.subscribe();
     let history_rx = state.agent_events.subscribe_history();
     let active_selection = state.active_selection();
+    let pending_handoffs = state.pending_browser_handoffs();
     Ok(ws.on_upgrade(move |socket| async move {
         let _awake = state.activity_lease.attach();
         let _ = while_device_authorized(
@@ -61,6 +62,7 @@ pub async fn ws_events_handler(
                 history_rx,
                 state.machine_services.clone(),
                 active_selection,
+                pending_handoffs,
             ),
         )
         .await;
@@ -130,11 +132,22 @@ pub async fn handle_events_socket(
     mut history_rx: broadcast::Receiver<String>,
     machine_services: Option<Arc<crate::daemon::MachineServices>>,
     active_selection: Option<RemoteActiveDesktopSelection>,
+    pending_handoffs: Vec<BrowserHandoffRecord>,
 ) {
     if let Some(selection) = active_selection {
         let snapshot = serde_json::to_string(&RemoteEventMessage {
             event: REMOTE_ACTIVE_SELECTION_CHANGED_EVENT.to_string(),
             payload: serde_json::to_value(selection).unwrap_or(serde_json::Value::Null),
+        })
+        .unwrap_or_default();
+        if socket.send(Message::Text(snapshot.into())).await.is_err() {
+            return;
+        }
+    }
+    for handoff in pending_handoffs {
+        let snapshot = serde_json::to_string(&RemoteEventMessage {
+            event: BROWSER_HANDOFF_CHANGED_EVENT.to_string(),
+            payload: serde_json::to_value(handoff).unwrap_or(serde_json::Value::Null),
         })
         .unwrap_or_default();
         if socket.send(Message::Text(snapshot.into())).await.is_err() {

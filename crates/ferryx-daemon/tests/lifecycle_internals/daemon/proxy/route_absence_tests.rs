@@ -48,6 +48,7 @@ fn only_explicit_query_absence_removes_legacy_route() {
         let write = DaemonRequest::Write {
             session_id: "gone".into(),
             data: vec![],
+            expected_conversation_id: None,
         };
         assert!(!peer.forget_explicitly_missing_session(&write, &absent));
         assert!(peer.contains_session("gone"));

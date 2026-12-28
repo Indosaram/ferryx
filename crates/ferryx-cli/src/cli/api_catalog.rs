@@ -6,22 +6,31 @@
 //! (`goal set`, `cron model`) are named with a single space between the words.
 use serde_json::{json, Value};
 
+/// Version of the `ferryx-cli` binary embedded at compile time.
+pub const CLI_VERSION: &str = env!("FERRYX_APP_VERSION");
+
+/// Schema version for `api list` and `api describe` JSON payloads.
+pub const CATALOG_SCHEMA_VERSION: u32 = 2;
+
 /// Every user-facing top-level group `ferryx-cli` dispatches on `args[1]`: the ones `ferryx` also
 /// offers in `cli/dispatch.rs`, the rest in `bin/cli.rs`.
 ///
 /// Deliberately excluded (not command groups): `--version`/`-V`/`version` (prints the
-/// version line), `--daemon` (headless daemon), the Windows `--daemon-supervisor` watchdog,
-/// and the internal ssh supervisor / askpass helper modes entered through environment.
+/// version line), `--help`/`-h`/`help` (prints usage), `--daemon` (headless daemon), the Windows
+/// `--daemon-supervisor` watchdog, `rd-host`/`rd-bridge` internal modes, and the internal ssh
+/// supervisor / askpass helper modes entered through environment.
 pub const CLI_GROUPS: &[&str] = &[
     "agents",
     "supervisor",
     "hub",
+    "core-tools",
     "mcp",
     "open",
     "up",
     "service",
     "daemon",
     "account",
+    "vault",
     "browser",
     "pair",
     "direct-trust",
@@ -46,6 +55,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "run",
     "cloud",
     "notify",
+    "agent-accounts",
 ];
 
 /// A positional argument.
@@ -60,6 +70,7 @@ pub struct Flag {
     pub name: &'static str,
     pub takes_value: bool,
     pub required: bool,
+    pub enum_values: &'static [&'static str],
 }
 
 pub struct Subcommand {
@@ -104,6 +115,19 @@ macro_rules! value {
             name: $name,
             takes_value: true,
             required: false,
+            enum_values: &[],
+        }
+    };
+}
+
+/// An optional flag whose value is constrained to a known set of enum strings.
+macro_rules! enum_value {
+    ($name:expr, $values:expr) => {
+        Flag {
+            name: $name,
+            takes_value: true,
+            required: false,
+            enum_values: $values,
         }
     };
 }
@@ -115,6 +139,19 @@ macro_rules! required {
             name: $name,
             takes_value: true,
             required: true,
+            enum_values: &[],
+        }
+    };
+}
+
+/// A required flag whose value is constrained to a known set of enum strings.
+macro_rules! req_enum_value {
+    ($name:expr, $values:expr) => {
+        Flag {
+            name: $name,
+            takes_value: true,
+            required: true,
+            enum_values: $values,
         }
     };
 }
@@ -126,6 +163,7 @@ macro_rules! switch {
             name: $name,
             takes_value: false,
             required: false,
+            enum_values: &[],
         }
     };
 }
@@ -180,7 +218,34 @@ pub const CATALOG: &[Command] = &[
         subcommands: &[
             sub!("list", &[], &[HOST, JSON]),
             sub!("read", &[SESSION], &[HOST, JSON]),
-            sub!("send", &[SESSION, arg!("text", "string")], &[REQUEST_ID, HOST, JSON]),
+            sub!(
+                "send",
+                &[SESSION, arg!("text", "string")],
+                &[REQUEST_ID, value!("--expect-conversation"), HOST, JSON]
+            ),
+            sub!(
+                "deliver",
+                &[SESSION, arg!("text", "string")],
+                &[
+                    value!("--observe-ms"),
+                    REQUEST_ID,
+                    value!("--expect-conversation"),
+                    HOST,
+                    JSON,
+                ]
+            ),
+            sub!(
+                "queue",
+                &[SESSION, arg!("text", "string")],
+                &[
+                    enum_value!("--mode", &["after-turn", "interrupt", "next-wake", "at-ms"]),
+                    value!("--at-ms"),
+                    REQUEST_ID,
+                    value!("--expect-conversation"),
+                    HOST,
+                    JSON,
+                ]
+            ),
             sub!(
                 "answer",
                 &[SESSION],
@@ -200,11 +265,44 @@ pub const CATALOG: &[Command] = &[
                 "wait",
                 &[SESSION],
                 &[
-                    required!("--until"),
+                    req_enum_value!("--until", &["working", "blocked", "idle", "prompt", "any"]),
                     value!("--instance"),
                     value!("--after"),
                     value!("--revision"),
                     value!("--timeout-ms"),
+                    HOST,
+                    JSON,
+                ],
+            ),
+            sub!(
+                "wait-any",
+                &[SESSION],
+                &[
+                    enum_value!("--until", &["working", "blocked", "idle", "prompt", "any"]),
+                    value!("--timeout-ms"),
+                    HOST,
+                    JSON,
+                ],
+            ),
+            sub!(
+                "wait-all",
+                &[SESSION],
+                &[
+                    enum_value!("--until", &["working", "blocked", "idle", "prompt", "any"]),
+                    value!("--timeout-ms"),
+                    HOST,
+                    JSON,
+                ],
+            ),
+            sub!(
+                "follow",
+                &[SESSION, opt_arg!("text", "string")],
+                &[
+                    enum_value!("--until", &["working", "blocked", "idle", "prompt", "any"]),
+                    value!("--observe-ms"),
+                    value!("--timeout-ms"),
+                    REQUEST_ID,
+                    value!("--expect-conversation"),
                     HOST,
                     JSON,
                 ],
@@ -239,7 +337,14 @@ pub const CATALOG: &[Command] = &[
             sub!(
                 "goal set",
                 &[LANE],
-                &[BOT, value!("--requirement"), value!("--requirements-json"), value!("--mode"), value!("--turn-limit"), JSON],
+                &[
+                    BOT,
+                    value!("--requirement"),
+                    value!("--requirements-json"),
+                    enum_value!("--mode", &["off", "supervised", "full"]),
+                    value!("--turn-limit"),
+                    JSON,
+                ],
             ),
             sub!("goal show", &[LANE], &[BOT, JSON]),
             sub!("goal mode", &[LANE, arg!("mode", "off|supervised|full")], &[BOT, JSON]),
@@ -297,6 +402,25 @@ pub const CATALOG: &[Command] = &[
             sub!("cron approve-rerun", &[arg!("problem-id", "integer")], &[BOT]),
         ],
         exit_codes: &[("0", "ok"), ("1", "failure or unhealthy status"), ("2", "usage error")],
+    },
+    Command {
+        name: "core-tools",
+        summary: "Expose the active supervisor core turn's tools over stdio MCP or plain subcommands",
+        output: "json or mcp-stdio",
+        subcommands: &[
+            sub!("list", &[], &[]),
+            sub!(
+                "call",
+                &[arg!("tool", "string"), arg!("args", "json|-")],
+                &[],
+            ),
+            sub!("mcp", &[], &[]),
+        ],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "missing credential or tool execution failure"),
+            ("2", "usage error or invalid JSON arguments"),
+        ],
     },
     Command {
         name: "mcp",
@@ -389,6 +513,82 @@ pub const CATALOG: &[Command] = &[
             sub!("plan", &[], &[JSON, value!("--origin")]),
         ],
         exit_codes: &[("0", "ok"), ("1", "failure, including usage errors"), ("3", "plan blocked")],
+    },
+    Command {
+        name: "vault",
+        summary: "Manage Ferryx Vault secrets, leases, policies, audits, and MCP server registration",
+        output: "text, json (--json), or mcp-stdio (vault mcp)",
+        subcommands: &[
+            sub!("mcp", &[], &[JSON]),
+            sub!("mcp list", &[], &[JSON]),
+            sub!("mcp install", &[arg!("agent", "claude|codex|opencode|mhc")], &[JSON]),
+            sub!(
+                "mcp uninstall",
+                &[opt_arg!("agent", "claude|codex|opencode|mhc")],
+                &[switch!("--all"), JSON],
+            ),
+            sub!("list", &[], &[switch!("--agent"), JSON]),
+            sub!("http", &[], &[required!("--item"), JSON]),
+            sub!("exec", &[], &[required!("--item"), JSON]),
+            sub!("fill", &[], &[required!("--item"), required!("--tab"), JSON]),
+            sub!("need", &[arg!("title", "string")], &[JSON]),
+            sub!("whoami", &[], &[JSON]),
+            sub!("status", &[], &[JSON]),
+            sub!("request", &[], &[JSON]),
+            sub!("leases", &[opt_arg!("lease_id", "string")], &[JSON]),
+            sub!("init", &[], &[JSON]),
+            sub!("add", &[arg!("kind", "string")], &[switch!("--stdin"), JSON]),
+            sub!("edit", &[arg!("id", "string")], &[JSON]),
+            sub!("rm", &[arg!("id", "string")], &[JSON]),
+            sub!("set", &[arg!("id", "string")], &[JSON]),
+            sub!(
+                "provider",
+                &[arg!("action", "list|connect|disconnect|unlock|lock")],
+                &[JSON],
+            ),
+            sub!("grant", &[arg!("action", "list|create|revoke")], &[JSON]),
+            sub!("reveal", &[arg!("id", "string")], &[JSON]),
+            sub!("approvals", &[], &[switch!("--watch"), JSON]),
+            sub!("approve", &[arg!("id", "string")], &[JSON]),
+            sub!("reject", &[arg!("id", "string")], &[JSON]),
+            sub!(
+                "revoke",
+                &[],
+                &[
+                    value!("--lease"),
+                    value!("--principal"),
+                    value!("--item"),
+                    switch!("--all"),
+                    JSON,
+                ],
+            ),
+            sub!("policy", &[arg!("action", "show|apply|check")], &[JSON]),
+            sub!("audit", &[arg!("action", "tail|verify|stats")], &[JSON]),
+            sub!("import", &[arg!("format", "kdbx|bitwarden")], &[JSON]),
+            sub!("import-env", &[opt_arg!("file", "path")], &[JSON]),
+            sub!("devices", &[], &[JSON]),
+            sub!(
+                "holder",
+                &[opt_arg!("action", "show|use|local"), opt_arg!("host", "host-id")],
+                &[JSON],
+            ),
+            sub!(
+                "approver",
+                &[
+                    opt_arg!("action", "list|requests|accept|dismiss|remove"),
+                    opt_arg!("id", "string"),
+                ],
+                &[JSON],
+            ),
+            sub!("join", &[arg!("action", "begin|confirm|status|cancel")], &[JSON]),
+            sub!("polkit-policy", &[], &[]),
+        ],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "vault operation failed"),
+            ("2", "usage error or invalid vault command"),
+            ("4", "vault runtime initialization failed or refused"),
+        ],
     },
     Command {
         name: "browser",
@@ -627,7 +827,11 @@ pub const CATALOG: &[Command] = &[
             sub!(
                 "probe",
                 &[],
-                &[required!("--machine"), required!("--route"), value!("--samples")],
+                &[
+                    required!("--machine"),
+                    req_enum_value!("--route", &["relay", "direct"]),
+                    value!("--samples"),
+                ],
             ),
             sub!("nat", &[], &[JSON]),
         ],
@@ -702,19 +906,50 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         name: "exec",
-        summary: "Run a non-interactive command on a paired host over the relay",
+        summary: "Run a non-interactive command or manage detached async jobs on a paired host over the relay",
         output: "streamed stdout/stderr or json (--json)",
-        subcommands: &[sub!(
-            "",
-            &[arg!("command", "string")],
-            &[value!("--host"), value!("--cwd"), value!("--workspace"), switch!("--no-stdin"), JSON]
-        )],
+        subcommands: &[
+            sub!(
+                "",
+                &[arg!("command", "string")],
+                &[value!("--host"), value!("--cwd"), value!("--workspace"), switch!("--no-stdin"), JSON]
+            ),
+            sub!(
+                "start",
+                &[arg!("command", "string")],
+                &[value!("--host"), value!("--cwd"), value!("--workspace"), value!("--env"), JSON]
+            ),
+            sub!(
+                "status",
+                &[arg!("job_id", "string")],
+                &[value!("--host"), JSON]
+            ),
+            sub!(
+                "logs",
+                &[arg!("job_id", "string")],
+                &[value!("--host"), value!("--offset"), value!("--limit"), switch!("--follow"), value!("--poll-ms"), JSON]
+            ),
+            sub!(
+                "signal",
+                &[arg!("job_id", "string"), arg!("signal", "INT|TERM|KILL|HUP|QUIT")],
+                &[
+                    value!("--host"),
+                    enum_value!("--signal", &["INT", "TERM", "KILL", "HUP", "QUIT"]),
+                    JSON,
+                ]
+            ),
+            sub!(
+                "delete",
+                &[arg!("job_id", "string")],
+                &[value!("--host"), JSON]
+            ),
+        ],
         exit_codes: &[
             ("0", "ok"),
             ("1", "a local or remote error before the command ran"),
             ("2", "usage error"),
-            ("3", "the daemon or host was not found"),
-            ("4", "the host refused, lacks execV1, or the host name is ambiguous"),
+            ("3", "the daemon, host, or job was not found"),
+            ("4", "the host refused, lacks execV1/execJobsV1, or the host name is ambiguous"),
             ("130", "interrupted by a second Ctrl-C before the command exited"),
             ("255", "the connection was lost before the command exited"),
         ],
@@ -923,7 +1158,7 @@ pub const CATALOG: &[Command] = &[
         subcommands: &[sub!(
             "",
             &[arg!("command", "argv after --")],
-            &[required!("--window"), value!("--timeout")]
+            &[req_enum_value!("--window", &["heavy", "quiet"]), value!("--timeout")]
         )],
         exit_codes: &[
             ("0", "the command exited 0; any other command exit code is passed through"),
@@ -1022,25 +1257,353 @@ pub const CATALOG: &[Command] = &[
             ("2", "usage error"),
         ],
     },
+    Command {
+        name: "agent-accounts",
+        summary: "Inspect remaining Claude and Codex account quotas on this host or a paired remote host",
+        output: "text or json (--json)",
+        subcommands: &[sub!(
+            "quota",
+            &[],
+            &[
+                value!("--host"),
+                enum_value!("--provider", &["claude", "codex"]),
+                JSON,
+            ],
+        )],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "failure reading local or remote account quotas"),
+            ("2", "usage error"),
+            ("3", "paired host not found"),
+            ("4", "refused or unauthorized"),
+        ],
+    },
 ];
 
 const API_USAGE: &str = "usage: ferryx-cli api list | ferryx-cli api describe <command>";
 
-/// `{"commands":[{"name","summary"}]}`.
+fn subcommand_description(group: &str, sub: &str, group_summary: &str) -> String {
+    let specific = match (group, sub) {
+        ("agents", "list") => "List live agent sessions on this host or a paired remote host",
+        ("agents", "read") => "Read the current status, metadata, and recent output of an agent session",
+        ("agents", "send") => "Send text immediately to an agent session with optional conversation guard",
+        ("agents", "deliver") => "Deliver text to an agent session and observe turn start confirmation",
+        ("agents", "queue") => "Schedule a message for delivery according to the selected mode",
+        ("agents", "answer") => "Answer an active prompt card on an agent session",
+        ("agents", "stop") => "Request interruption or stop of an active agent session",
+        ("agents", "wait") => "Wait until a single agent session reaches the target state",
+        ("agents", "wait-any") => "Wait until any listed agent session reaches the target state",
+        ("agents", "wait-all") => "Wait until all listed agent sessions reach the target state",
+        ("agents", "follow") => "Optionally send a message, wait for the target state, and return nextAction hints",
+        ("agents", "events") => "Stream or read agent lifecycle events from an optional sequence cursor",
+        ("agents", "ack") => "Acknowledge pending state updates for an agent session",
+        ("agents", "spawn") => "Spawn a new agent session in the specified working directory",
+        ("agent-accounts", "quota") => "Show remaining Claude and Codex account quotas without leaking credentials or paths",
+        ("exec", "") => "Run a one-shot non-interactive command over the relay with streamed output",
+        ("exec", "start") => "Start a detached async remote command job that survives disconnects",
+        ("exec", "status") => "Inspect status, exit code, elapsed time, and output cursor for a remote job",
+        ("exec", "logs") => "Read incremental stdout/stderr output for a remote job from a byte offset",
+        ("exec", "signal") => "Send INT, TERM, KILL, HUP, or QUIT to a running remote job",
+        ("exec", "delete") => "Terminate a running remote job (if active) and reclaim its resources",
+        ("ask", "") => "Ask the user a structured question with optional choices, or request a sealed secret",
+        ("vault", "mcp") => "Run the Ferryx Vault stdio JSON-RPC MCP server",
+        ("vault", "mcp list") => "List Ferryx Vault MCP registration state for supported agents",
+        ("vault", "mcp install") => "Register the Ferryx Vault MCP server for a supported agent",
+        ("vault", "mcp uninstall") => "Remove Ferryx-owned Vault MCP registrations for one or all agents",
+        ("vault", "list") => "List vault item names and IDs",
+        ("vault", "http") => "Send one HTTP request with an authorized vault header",
+        ("vault", "exec") => "Run a command with an authorized vault secret injected via env var",
+        ("vault", "fill") => "Fill a browser tab login form using an authorized vault item",
+        ("vault", "need") => "Ask the owner to register a missing secret and print its item ID",
+        ("vault", "whoami") => "Print the bound vault agent principal",
+        ("vault", "status") => "Show vault broker readiness and writer epoch",
+        ("vault", "request") => "Request a scoped vault lease",
+        ("vault", "leases") => "Inspect active vault leases for this principal",
+        ("vault", "init") => "Check daemon vault broker status and device ID",
+        ("vault", "add") => "Add an encrypted item to the vault",
+        ("vault", "edit") => "Update an existing vault item's metadata or secret",
+        ("vault", "rm") => "Delete a vault item",
+        ("vault", "set") => "Configure allowed hosts/header or external provider link for a vault item",
+        ("vault", "provider") => "Manage connected 1Password or Bitwarden vault providers",
+        ("vault", "grant") => "Manage pre-approved bounded-use vault grants",
+        ("vault", "reveal") => "Reveal a vault secret after OS user-presence confirmation",
+        ("vault", "approvals") => "List or watch pending vault approval requests",
+        ("vault", "approve") => "Approve a pending vault request after OS user presence",
+        ("vault", "reject") => "Reject a pending vault request",
+        ("vault", "revoke") => "Revoke active vault leases by lease, principal, item, or all",
+        ("vault", "policy") => "Inspect, check, or apply signed vault policy",
+        ("vault", "audit") => "Inspect or verify the signed vault audit chain",
+        ("vault", "import") => "Import an external KDBX or Bitwarden vault export",
+        ("vault", "import-env") => "Migrate cloud provider keys from a plaintext env file into the vault",
+        ("vault", "devices") => "List enrolled vault devices",
+        ("vault", "holder") => "Inspect or select which paired machine holds the active vault",
+        ("vault", "approver") => "Manage mobile devices authorized to approve vault requests",
+        ("vault", "join") => "Enroll this device with a vault host",
+        ("vault", "polkit-policy") => "Print the Linux polkit policy required for vault approval prompts",
+        ("core-tools", "list") => "List available supervisor core tools for the active turn",
+        ("core-tools", "call") => "Invoke one supervisor core tool with JSON arguments or stdin (`-`)",
+        ("core-tools", "mcp") => "Serve the active turn's supervisor core tools over stdio MCP",
+        ("api", "list") => "List all CLI command groups with binary and catalog schema versions",
+        ("api", "describe") => "Describe one CLI command group including flags, enums, examples, and outputSchema",
+        ("direct", "status") => "Show direct-path telemetry across paired routes",
+        ("direct", "probe") => "Probe request latency over one pinned relay or direct route",
+        ("direct", "nat") => "Classify this machine's NAT type",
+        ("run", "") => "Run a command inside a heavy or quiet workload window",
+        ("notify", "diag") => "Inspect desktop notification permissions, identity, settings, and events",
+        _ => "",
+    };
+    if !specific.is_empty() {
+        return specific.to_owned();
+    }
+    if sub.is_empty() {
+        group_summary.to_owned()
+    } else {
+        format!("Run `{group} {sub}`")
+    }
+}
+
+fn command_examples(group: &str) -> &'static [&'static str] {
+    match group {
+        "agents" => &[
+            "ferryx-cli agents list --json",
+            "ferryx-cli agents follow s-1 \"run tests\" --until idle --expect-conversation conv-1 --json",
+            "ferryx-cli agents wait-any s-1 s-2 --until idle --timeout-ms 60000 --json",
+        ],
+        "agent-accounts" => &[
+            "ferryx-cli agent-accounts quota --json",
+            "ferryx-cli agent-accounts quota --host air --provider claude --json",
+        ],
+        "exec" => &[
+            "ferryx-cli exec --host air -- uname -a",
+            "ferryx-cli exec start --host air --json -- cargo test --workspace",
+            "ferryx-cli exec logs job-123 --host air --offset 0 --follow --json",
+            "ferryx-cli exec signal job-123 TERM --host air --json",
+        ],
+        "ask" => &[
+            "ferryx-cli ask \"Deploy now?\" --option \"Yes\" --option \"Hold\" --json",
+            "ferryx-cli ask --secret OPENAI_API_KEY --reason \"run eval\" --raw",
+        ],
+        "vault" => &[
+            "ferryx-cli vault status --json",
+            "ferryx-cli vault list --agent --json",
+            "ferryx-cli vault mcp list --json",
+        ],
+        "core-tools" => &[
+            "ferryx-cli core-tools list",
+            "ferryx-cli core-tools call <tool> '{\"key\":\"value\"}'",
+        ],
+        "api" => &[
+            "ferryx-cli api list",
+            "ferryx-cli api describe agents",
+        ],
+        "supervisor" => &[
+            "ferryx-cli supervisor bots list --json",
+            "ferryx-cli supervisor goal show main --json",
+        ],
+        "direct" => &[
+            "ferryx-cli direct status --json",
+            "ferryx-cli direct probe --machine m-1 --route direct --samples 5",
+        ],
+        "run" => &["ferryx-cli run --window heavy --timeout 120 -- cargo check"],
+        "notify" => &["ferryx-cli notify diag --json"],
+        _ => &[],
+    }
+}
+
+fn command_output_schema(command: &Command) -> Value {
+    match command.name {
+        "api" => json!({
+            "type": "object",
+            "required": ["cliVersion", "catalogSchemaVersion"],
+            "properties": {
+                "cliVersion": { "type": "string" },
+                "catalogSchemaVersion": { "type": "integer", "const": CATALOG_SCHEMA_VERSION },
+                "commands": { "type": "array" },
+                "name": { "type": "string" },
+                "summary": { "type": "string" },
+                "output": { "type": "string" },
+                "subcommands": { "type": "array" },
+                "examples": { "type": "array", "items": { "type": "string" } },
+                "outputSchema": { "type": "object" },
+                "exitCodes": { "type": "object" }
+            }
+        }),
+        "agents" => json!({
+            "type": "object",
+            "required": ["ok"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "sessions": { "type": "array" },
+                "state": { "type": "string" },
+                "outcome": { "type": "object" },
+                "nextAction": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string" },
+                        "reason": { "type": "string" },
+                        "suggestedCommand": { "type": "string" }
+                    }
+                },
+                "code": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+        "agent-accounts" => json!({
+            "type": "object",
+            "required": ["host", "accounts"],
+            "properties": {
+                "host": { "type": "string" },
+                "accounts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "provider": { "type": "string", "enum": ["claude", "codex"] },
+                            "fiveHourRemainingPct": { "type": ["number", "null"] },
+                            "weeklyRemainingPct": { "type": ["number", "null"] },
+                            "status": {
+                                "type": "object",
+                                "required": ["state"],
+                                "properties": {
+                                    "state": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        "exec" => json!({
+            "type": "object",
+            "properties": {
+                "jobId": { "type": "string" },
+                "status": { "type": "string" },
+                "exitCode": { "type": ["integer", "null"] },
+                "elapsedMs": { "type": "integer" },
+                "nextOffset": { "type": "integer" },
+                "output": { "type": "string" },
+                "ok": { "type": "boolean" },
+                "code": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+        "ask" => json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "answer": { "type": "string" },
+                "selectedOptionId": { "type": "string" },
+                "label": { "type": "string" },
+                "code": { "type": "string" },
+                "message": { "type": "string" }
+            }
+        }),
+        _ => {
+            if command.output.contains("json") {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "code": { "type": "string" },
+                        "message": { "type": "string" }
+                    },
+                    "additionalProperties": true
+                })
+            } else {
+                json!({
+                    "type": "string",
+                    "description": command.output
+                })
+            }
+        }
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn suggest_groups(name: &str) -> Vec<&'static str> {
+    let query = name.trim().to_ascii_lowercase();
+    let mut scored: Vec<(usize, &'static str)> = CLI_GROUPS
+        .iter()
+        .copied()
+        .filter_map(|group| {
+            if !query.is_empty() && (group.contains(&query) || query.contains(group)) {
+                return Some((0, group));
+            }
+            let dist = edit_distance(&query, group);
+            if dist <= 3 {
+                Some((dist + 1, group))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by_key(|(score, group)| (*score, *group));
+    let mut suggestions: Vec<&'static str> = scored.into_iter().take(5).map(|(_, g)| g).collect();
+    if suggestions.is_empty() {
+        suggestions = ["agents", "agent-accounts", "exec", "vault", "api"]
+            .into_iter()
+            .filter(|g| CLI_GROUPS.contains(g))
+            .collect();
+    }
+    suggestions
+}
+
+/// Structured error JSON for an unknown command group passed to `api describe`.
+pub fn describe_error_json(name: &str) -> Value {
+    let suggestions = suggest_groups(name);
+    json!({
+        "ok": false,
+        "code": "UNKNOWN_COMMAND",
+        "message": format!("unknown command `{name}`; valid groups: {}", CLI_GROUPS.join(", ")),
+        "details": {
+            "requested": name,
+            "suggestions": suggestions,
+            "knownGroups": CLI_GROUPS,
+        }
+    })
+}
+
+/// `{"cliVersion", "catalogSchemaVersion": 2, "commands":[{"name","summary","subcommandCount"}]}`.
 pub fn list_json() -> Value {
     let commands: Vec<Value> = CATALOG
         .iter()
-        .map(|command| json!({ "name": command.name, "summary": command.summary }))
+        .map(|command| {
+            json!({
+                "name": command.name,
+                "summary": command.summary,
+                "subcommandCount": command.subcommands.len(),
+            })
+        })
         .collect();
-    json!({ "commands": commands })
+    json!({
+        "cliVersion": CLI_VERSION,
+        "catalogSchemaVersion": CATALOG_SCHEMA_VERSION,
+        "commands": commands,
+    })
 }
 
-/// The full entry for one group, or an error message naming the known groups.
+/// The full v2 entry for one group, or a structured error JSON string naming valid groups and suggestions.
 pub fn describe_json(name: &str) -> Result<Value, String> {
     let command = CATALOG
         .iter()
         .find(|command| command.name == name)
-        .ok_or_else(|| format!("unknown command `{name}`; known: {}", CLI_GROUPS.join(", ")))?;
+        .ok_or_else(|| describe_error_json(name).to_string())?;
     let subcommands: Vec<Value> = command
         .subcommands
         .iter()
@@ -1053,21 +1616,53 @@ pub fn describe_json(name: &str) -> Result<Value, String> {
             let flags: Vec<Value> = sub
                 .flags
                 .iter()
-                .map(|flag| json!({ "name": flag.name, "takesValue": flag.takes_value, "required": flag.required }))
+                .map(|flag| {
+                    let mut obj = json!({
+                        "name": flag.name,
+                        "takesValue": flag.takes_value,
+                        "required": flag.required,
+                    });
+                    if !flag.enum_values.is_empty() {
+                        obj["enumValues"] = json!(flag.enum_values);
+                    }
+                    obj
+                })
                 .collect();
-            json!({ "name": sub.name, "args": args, "flags": flags })
+            json!({
+                "name": sub.name,
+                "description": subcommand_description(command.name, sub.name, command.summary),
+                "args": args,
+                "flags": flags,
+            })
         })
         .collect();
+    let examples = command_examples(command.name);
+    let fallback_example;
+    let examples_json = if examples.is_empty() {
+        let first_sub = command.subcommands.first().map(|s| s.name).unwrap_or("");
+        fallback_example = if first_sub.is_empty() {
+            format!("ferryx-cli {}", command.name)
+        } else {
+            format!("ferryx-cli {} {}", command.name, first_sub)
+        };
+        json!([fallback_example])
+    } else {
+        json!(examples)
+    };
     let exit_codes: serde_json::Map<String, Value> = command
         .exit_codes
         .iter()
         .map(|(code, meaning)| ((*code).to_owned(), Value::from(*meaning)))
         .collect();
     Ok(json!({
+        "cliVersion": CLI_VERSION,
+        "catalogSchemaVersion": CATALOG_SCHEMA_VERSION,
         "name": command.name,
         "summary": command.summary,
         "output": command.output,
         "subcommands": subcommands,
+        "examples": examples_json,
+        "outputSchema": command_output_schema(command),
         "exitCodes": exit_codes,
     }))
 }
@@ -1085,13 +1680,20 @@ pub fn run_api_cli(args: &[String]) -> i32 {
                 println!("{entry}");
                 0
             }
-            Err(message) => {
-                eprintln!("{message}");
+            Err(error_json) => {
+                eprintln!("{error_json}");
                 2
             }
         },
         _ => {
-            eprintln!("{API_USAGE}");
+            eprintln!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "code": "INVALID_USAGE",
+                    "message": API_USAGE,
+                })
+            );
             2
         }
     }
@@ -1100,9 +1702,47 @@ pub fn run_api_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    fn extract_quoted_after(source: &str, needle: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = source;
+        while let Some(idx) = rest.find(needle) {
+            rest = &rest[idx + needle.len()..];
+            if let Some(end) = rest.find('"') {
+                out.push(rest[..end].to_owned());
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn extract_shared_dispatch_groups(dispatch_src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let marker = "match args.get(1)?.as_str() {";
+        let Some(start) = dispatch_src.find(marker) else {
+            return out;
+        };
+        let block = &dispatch_src[start + marker.len()..];
+        let end = block.find("};\n").unwrap_or(block.len());
+        for line in block[..end].lines() {
+            let trimmed = line.trim();
+            if let Some(after_quote) = trimmed.strip_prefix('"') {
+                if let Some(close) = after_quote.find('"') {
+                    let name = &after_quote[..close];
+                    if !name.is_empty() && trimmed.contains("=>") {
+                        out.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        out
     }
 
     #[test]
@@ -1110,11 +1750,28 @@ mod tests {
         for group in CLI_GROUPS {
             let entry = describe_json(group).unwrap_or_else(|error| panic!("{group}: {error}"));
             assert_eq!(entry["name"], *group);
+            assert_eq!(entry["cliVersion"], CLI_VERSION);
+            assert_eq!(entry["catalogSchemaVersion"], 2);
+            let subs = entry["subcommands"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{group} has no subcommands array"));
+            assert!(!subs.is_empty(), "{group} has no subcommands");
+            for sub in subs {
+                assert!(
+                    sub["description"].as_str().is_some_and(|d| !d.is_empty()),
+                    "{group} subcommand `{}` missing description",
+                    sub["name"]
+                );
+            }
             assert!(
-                entry["subcommands"]
+                entry["examples"]
                     .as_array()
-                    .is_some_and(|subs| !subs.is_empty()),
-                "{group} has no subcommands"
+                    .is_some_and(|ex| !ex.is_empty() && ex.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))),
+                "{group} missing workflow examples"
+            );
+            assert!(
+                entry["outputSchema"]["type"].as_str().is_some_and(|t| !t.is_empty()),
+                "{group} missing outputSchema.type"
             );
             assert!(
                 entry["exitCodes"]["0"].is_string(),
@@ -1128,11 +1785,35 @@ mod tests {
                 command.name
             );
         }
+
+        // Parity against actual dispatch sites in bin_entry.rs and cli/dispatch.rs.
+        let bin_entry_src = include_str!("../bin_entry.rs");
+        let dispatch_src = include_str!("dispatch.rs");
+        let mut dispatched = BTreeSet::new();
+        for name in extract_quoted_after(bin_entry_src, "group == Some(\"") {
+            dispatched.insert(name);
+        }
+        for name in extract_quoted_after(bin_entry_src, "args.get(1).map(String::as_str) == Some(\"") {
+            dispatched.insert(name);
+        }
+        for name in extract_shared_dispatch_groups(dispatch_src) {
+            dispatched.insert(name);
+        }
+        assert!(dispatched.contains("vault"), "parity scan must find vault");
+        assert!(dispatched.contains("core-tools"), "parity scan must find core-tools");
+        for group in dispatched {
+            assert!(
+                CLI_GROUPS.contains(&group.as_str()),
+                "top-level dispatched group `{group}` is missing from CLI_GROUPS"
+            );
+        }
     }
 
     #[test]
     fn api_list_has_one_parsable_entry_per_group() {
         let parsed: Value = serde_json::from_str(&list_json().to_string()).unwrap();
+        assert_eq!(parsed["cliVersion"], CLI_VERSION);
+        assert_eq!(parsed["catalogSchemaVersion"], 2);
         let commands = parsed["commands"].as_array().unwrap();
         assert_eq!(commands.len(), CLI_GROUPS.len());
         for (command, group) in commands.iter().zip(CLI_GROUPS) {
@@ -1141,11 +1822,17 @@ mod tests {
                 .as_str()
                 .is_some_and(|summary| !summary.is_empty()));
         }
+        assert!(CLI_GROUPS.contains(&"vault"));
+        assert!(CLI_GROUPS.contains(&"core-tools"));
+        assert!(CLI_GROUPS.contains(&"agent-accounts"));
+        assert!(CLI_GROUPS.contains(&"exec"));
     }
 
     #[test]
     fn describe_agents_carries_args_flags_and_exit_codes() {
         let entry = describe_json("agents").unwrap();
+        assert_eq!(entry["cliVersion"], CLI_VERSION);
+        assert_eq!(entry["catalogSchemaVersion"], 2);
         let subcommand = |name: &str| {
             entry["subcommands"]
                 .as_array()
@@ -1160,10 +1847,19 @@ mod tests {
             wait["args"][0],
             json!({ "name": "session", "type": "session-id", "required": true })
         );
-        assert!(wait["flags"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({ "name": "--until", "takesValue": true, "required": true })));
+        assert!(wait["flags"].as_array().unwrap().contains(&json!({
+            "name": "--until",
+            "takesValue": true,
+            "required": true,
+            "enumValues": ["working", "blocked", "idle", "prompt", "any"],
+        })));
+        let queue = subcommand("queue");
+        assert!(queue["flags"].as_array().unwrap().contains(&json!({
+            "name": "--mode",
+            "takesValue": true,
+            "required": false,
+            "enumValues": ["after-turn", "interrupt", "next-wake", "at-ms"],
+        })));
         let epoch = json!({ "name": "--instance", "takesValue": true, "required": false });
         assert!(
             wait["flags"].as_array().unwrap().contains(&epoch),
@@ -1261,10 +1957,12 @@ mod tests {
             );
         }
         let probe = &entry["subcommands"][1]["flags"];
-        assert!(probe
-            .as_array()
-            .unwrap()
-            .contains(&json!({ "name": "--route", "takesValue": true, "required": true })));
+        assert!(probe.as_array().unwrap().contains(&json!({
+            "name": "--route",
+            "takesValue": true,
+            "required": true,
+            "enumValues": ["relay", "direct"],
+        })));
     }
 
     #[cfg(feature = "cloud-host")]
@@ -1311,12 +2009,141 @@ mod tests {
 
     #[test]
     fn describe_unknown_is_an_error_with_exit_2() {
-        assert!(describe_json("nope").is_err());
+        let err = describe_json("nonexistent-group").expect_err("unknown group must error");
+        let parsed: Value = serde_json::from_str(&err).expect("error must be structured JSON");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["code"], "UNKNOWN_COMMAND");
+        assert!(parsed["details"]["suggestions"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(parsed["details"]["knownGroups"]
+            .as_array()
+            .is_some_and(|k| k.len() == CLI_GROUPS.len()));
         assert_eq!(
             run_api_cli(&argv(&["ferryx-cli", "api", "describe", "nope"])),
             2
         );
         assert_eq!(run_api_cli(&argv(&["ferryx-cli", "api"])), 2);
         assert_eq!(run_api_cli(&argv(&["ferryx-cli", "api", "list"])), 0);
+    }
+
+    #[test]
+    fn exec_and_agent_accounts_have_v2_enum_metadata() {
+        let exec = describe_json("exec").unwrap();
+        let signal_sub = exec["subcommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "signal")
+            .unwrap();
+        assert!(signal_sub["flags"].as_array().unwrap().contains(&json!({
+            "name": "--signal",
+            "takesValue": true,
+            "required": false,
+            "enumValues": ["INT", "TERM", "KILL", "HUP", "QUIT"],
+        })));
+
+        let accounts = describe_json("agent-accounts").unwrap();
+        let quota = accounts["subcommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "quota")
+            .unwrap();
+        assert!(quota["flags"].as_array().unwrap().contains(&json!({
+            "name": "--provider",
+            "takesValue": true,
+            "required": false,
+            "enumValues": ["claude", "codex"],
+        })));
+    }
+
+    #[test]
+    fn multi_wait_follow_cli_catalog_and_dispatch_parity() {
+        let agents = describe_json("agents").expect("agents group must exist in api catalog");
+        let subcommands: Vec<&str> = agents["subcommands"]
+            .as_array()
+            .expect("subcommands array")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        for expected in [
+            "wait",
+            "deliver",
+            "queue",
+            "wait-any",
+            "wait-all",
+            "follow",
+        ] {
+            assert!(
+                subcommands.contains(&expected),
+                "agents catalog missing subcommand `{expected}`: {subcommands:?}"
+            );
+        }
+
+        // Single-session wait syntax and new multi-session/follow CLI commands all parse cleanly.
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "wait",
+            "s-1",
+            "--until",
+            "idle",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "wait-any",
+            "s-1",
+            "s-2",
+            "--until",
+            "idle",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "wait-all",
+            "s-1",
+            "s-2",
+            "--until",
+            "idle",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "deliver",
+            "s-1",
+            "hello",
+            "--expect-conversation",
+            "conv-A",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_cli(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "queue",
+            "s-1",
+            "queued",
+            "--mode",
+            "after-turn",
+            "--expect-conversation",
+            "conv-A",
+        ]))
+        .is_ok());
+        assert!(ferryx_agent_control::parse_agents_command(&argv(&[
+            "ferryx-cli",
+            "agents",
+            "follow",
+            "s-1",
+            "do work",
+            "--until",
+            "idle",
+            "--expect-conversation",
+            "conv-A",
+        ]))
+        .is_ok());
     }
 }

@@ -140,7 +140,10 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_ACK_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
     #[cfg(feature = "hub")]
     {
         capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
@@ -336,6 +339,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             // requires, so every machine-control host advertises it.
             capabilities.push(crate::remote::cloud_socket::SOCKET_FORWARD_CAPABILITY);
             capabilities.push(crate::remote::exec_api::EXEC_CAPABILITY);
+            capabilities.push(crate::remote::exec_api::EXEC_JOBS_CAPABILITY);
             capabilities.push(crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY);
             capabilities.push(crate::remote::ssh_server::SSH_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CAPABILITY);
@@ -344,9 +348,12 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_ACK_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_FENCE_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
@@ -355,6 +362,8 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(crate::remote::server::BROWSER_AGENT_CAPABILITY);
             // One-shot single-site login handoff (`/api/v1/browser/login-handoff`).
             capabilities.push(crate::remote::server::BROWSER_LOGIN_HANDOFF_CAPABILITY);
+            // Dedicated browser handoff wire routes (`request-help`, `done-handoff`, `handoff-status`).
+            capabilities.push(crate::remote::server::BROWSER_HANDOFF_CAPABILITY);
             #[cfg(feature = "hub")]
             if crate::hub_runtime::supervisor_available() {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);
@@ -382,9 +391,10 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
                 crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY,
                 crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
                 crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
+                crate::remote::server::BROWSER_HANDOFF_CAPABILITY,
             ])
         } else {
-            serde_json::json!([])
+            serde_json::json!([crate::remote::server::BROWSER_HANDOFF_CAPABILITY])
         };
         ensure!(value["capabilities"] == expected_capabilities, "machine capability contract mismatch: expected {expected_capabilities}, got {}", value["capabilities"]);
         ensure!(!value.to_string().contains(&root.to_string_lossy().to_string()), "capability leaks private path");

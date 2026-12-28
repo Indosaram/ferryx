@@ -18,6 +18,13 @@ import {
   type ServerBrowserDriverRevoked,
 } from "./browserProtocol";
 import type { RemoteInput } from "./remoteInputQueue";
+import {
+  doneBrowserHandoff,
+  requestBrowserHelp,
+  type BrowserHandoffOutcome,
+  type BrowserHandoffRecord,
+} from "./browserHandoff";
+import { BrowserRouteError, type HostRequest } from "./headlessBrowserApi";
 
 export type RemoteDriverState =
   | "viewing"
@@ -36,6 +43,8 @@ export interface UseRemoteBrowserDriverOptions {
   viewportRevision?: string | null;
   snapshotId?: string | null;
   mapRevision?: string | null;
+  hostRequest?: HostRequest | null;
+  capabilities?: readonly string[];
 }
 
 export interface RemoteBrowserMutationGuards {
@@ -68,8 +77,12 @@ export interface UseRemoteBrowserDriverResult {
   error: Error | null;
   snapshotId: string | null;
   mapRevision: string | null;
+  handoffState: BrowserHandoffRecord | null;
+  agentControlled: boolean;
   claim: () => Promise<void>;
   release: () => Promise<void>;
+  requestHelp: (reason: string) => Promise<BrowserHandoffRecord>;
+  doneHandoff: (outcome?: BrowserHandoffOutcome) => Promise<BrowserHandoffRecord>;
   takeSnapshot: () => Promise<BrowserSnapshotServerMessage>;
   navigate: (url: string, guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
   back: (guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
@@ -112,6 +125,8 @@ export function useRemoteBrowserDriver({
   viewportRevision,
   snapshotId,
   mapRevision,
+  hostRequest,
+  capabilities,
 }: UseRemoteBrowserDriverOptions): UseRemoteBrowserDriverResult {
   // Explicit claim ONLY: initial state is always 'viewing'
   const [driverState, setDriverState] = useState<RemoteDriverState>("viewing");
@@ -122,6 +137,8 @@ export function useRemoteBrowserDriver({
   const [driverMapRevision, setDriverMapRevision] = useState<string | null>(
     reconcileMapRevision(mapRevision) ?? null
   );
+  const [handoffState, setHandoffState] = useState<BrowserHandoffRecord | null>(null);
+  const [agentControlled, setAgentControlled] = useState<boolean>(false);
 
   useEffect(() => {
     if (snapshotId !== undefined) {
@@ -194,6 +211,7 @@ export function useRemoteBrowserDriver({
       setDriverState("revoked");
       setLeaseEpoch(null);
       setExpiresAt(null);
+      setAgentControlled(false);
     };
     // Test doubles may expose only one of the two subscription entry points.
     const revokedSource: Partial<Pick<BrowserClient, "onDriverRevoked" | "on">> = client;
@@ -211,6 +229,7 @@ export function useRemoteBrowserDriver({
         setDriverState("revoked");
         setLeaseEpoch(null);
         setExpiresAt(null);
+        setAgentControlled(false);
       }
     });
 
@@ -646,6 +665,69 @@ export function useRemoteBrowserDriver({
     [dispatchCommand]
   );
 
+  const requestHelp = useCallback(
+    async (reason: string): Promise<BrowserHandoffRecord> => {
+      const activeBrowserId = guardsRef.current.browserId;
+      if (!activeBrowserId) {
+        throw new BrowserRouteError("INVALID_PARAMS", "No active browser tab selected", 400);
+      }
+      if (!hostRequest) {
+        throw new BrowserRouteError(
+          "GATEWAY_UNAVAILABLE",
+          "Remote gateway transport is not attached",
+          503
+        );
+      }
+      setError(null);
+      try {
+        const record = await requestBrowserHelp(hostRequest, activeBrowserId, reason, capabilities);
+        setHandoffState(record);
+        setAgentControlled(record.agentControlled);
+        return record;
+      } catch (err) {
+        const normalized = err instanceof Error ? err : new Error(String(err));
+        setError(normalized);
+        throw normalized;
+      }
+    },
+    [hostRequest, capabilities]
+  );
+
+  const doneHandoff = useCallback(
+    async (outcome: BrowserHandoffOutcome = "complete"): Promise<BrowserHandoffRecord> => {
+      const activeBrowserId = guardsRef.current.browserId;
+      if (!activeBrowserId) {
+        throw new BrowserRouteError("INVALID_PARAMS", "No active browser tab selected", 400);
+      }
+      if (!hostRequest) {
+        throw new BrowserRouteError(
+          "GATEWAY_UNAVAILABLE",
+          "Remote gateway transport is not attached",
+          503
+        );
+      }
+      setError(null);
+      try {
+        const record = await doneBrowserHandoff(hostRequest, activeBrowserId, outcome, capabilities);
+        setHandoffState(record);
+        if (outcome === "cancel") {
+          setAgentControlled(false);
+          setDriverState("revoked");
+          setLeaseEpoch(null);
+          setExpiresAt(null);
+        } else {
+          setAgentControlled(record.agentControlled);
+        }
+        return record;
+      } catch (err) {
+        const normalized = err instanceof Error ? err : new Error(String(err));
+        setError(normalized);
+        throw normalized;
+      }
+    },
+    [hostRequest, capabilities]
+  );
+
   return {
     driverState,
     leaseEpoch,
@@ -653,8 +735,12 @@ export function useRemoteBrowserDriver({
     error,
     snapshotId: driverSnapshotId,
     mapRevision: driverMapRevision,
+    handoffState,
+    agentControlled,
     claim,
     release,
+    requestHelp,
+    doneHandoff,
     takeSnapshot,
     navigate,
     back,

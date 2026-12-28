@@ -1450,6 +1450,8 @@ fn the_switch_governs_every_team_op_but_ask() {
         options: Vec::new(),
         expires_at_ms: None,
         hold: Default::default(),
+        deliver_to_session: false,
+        expected_conversation_id: None,
     });
     let send = AgentControlOp::ScheduledSend(ScheduledSendPayload {
         request_id: "send-1".into(),
@@ -2446,6 +2448,8 @@ async fn an_ask_opens_an_inbox_report_and_its_answer_is_mailed_not_typed_now() {
             options: vec!["yes".into(), "no".into()],
             expires_at_ms: None,
             hold: Default::default(),
+            deliver_to_session: false,
+            expected_conversation_id: None,
         }),
     )
     .await
@@ -2521,6 +2525,8 @@ fn ask_payload(
         options: options.iter().map(|option| option.to_string()).collect(),
         expires_at_ms: None,
         hold: Default::default(),
+        deliver_to_session: false,
+        expected_conversation_id: None,
     }
 }
 
@@ -5497,6 +5503,8 @@ async fn observe_entry_surfaces_triage_prompt_action_and_inbox_ask_secret() {
                 options: Vec::new(),
                 expires_at_ms: None,
                 hold: secret_hold,
+                deliver_to_session: false,
+                expected_conversation_id: None,
             },
             secret_hold_clone_for_test(&key),
         )

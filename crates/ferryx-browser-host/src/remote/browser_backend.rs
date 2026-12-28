@@ -331,6 +331,22 @@ pub trait RemoteBrowserBackend: Send + Sync {
         ctx: BrowserCommandContext,
     ) -> BoxFuture<'_, Result<BrowserCommandResult, RemoteBrowserError>>;
 
+    fn request_help<'a>(
+        &'a self,
+        _browser_id: &'a str,
+        _reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn done_handoff<'a>(
+        &'a self,
+        _browser_id: &'a str,
+        _cancel: bool,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn subscribe_frames<'a>(
         &'a self,
         browser_id: &'a str,
@@ -629,6 +645,9 @@ fn local_ipc_availability(
     (true, None)
 }
 
+type FrameSenderMap =
+    Arc<parking_lot::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Arc<[u8]>>>>>;
+
 /// Local IPC framed provider connecting daemon to GUI process (§1.1, §4.4)
 pub struct LocalIpcBrowserBackend {
     socket_path: String,
@@ -638,8 +657,7 @@ pub struct LocalIpcBrowserBackend {
     /// `Unavailable` stub, which never reads from the GUI.
     #[cfg(unix)]
     io_timeout: std::time::Duration,
-    frame_senders:
-        Arc<parking_lot::Mutex<HashMap<String, tokio::sync::broadcast::Sender<Arc<[u8]>>>>>,
+    frame_senders: FrameSenderMap,
     active_subscriptions: Arc<tokio::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
 }
 
@@ -1267,6 +1285,88 @@ impl RemoteBrowserBackend for LocalIpcBrowserBackend {
                 success: true,
                 value: result_val,
             })
+        })
+    }
+
+    fn request_help<'a>(
+        &'a self,
+        browser_id: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move {
+            let req = crate::browser_cli::RemoteBrowserOperation::RequestHelp {
+                browser_id: browser_id.to_string(),
+                reason: reason.to_string(),
+            };
+            let req_bytes = serde_json::to_vec(&req).map_err(|e| {
+                RemoteBrowserError::ExecutionFailed(format!(
+                    "Failed to serialize request_help request: {e}"
+                ))
+            })?;
+            let payload = self.send_framed_request(&req_bytes).await?;
+            let val: serde_json::Value = serde_json::from_slice(&payload).map_err(|e| {
+                RemoteBrowserError::ExecutionFailed(format!(
+                    "Failed to parse request_help response: {e}"
+                ))
+            })?;
+            if let Some(err_code) = val.get("code").and_then(|v| v.as_str()) {
+                let msg = val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("request_help failed");
+                return match err_code {
+                    "BROWSER_NOT_FOUND" => Err(RemoteBrowserError::NotFound(msg.to_string())),
+                    "BROWSER_CLI_UNAUTHORIZED" | "BROWSER_FORBIDDEN" => {
+                        Err(RemoteBrowserError::Forbidden(msg.to_string()))
+                    }
+                    "BROWSER_CLI_REQUEST_INVALID" | "BROWSER_INVALID_REQUEST" => {
+                        Err(RemoteBrowserError::InvalidRequest(msg.to_string()))
+                    }
+                    _ => Err(typed_ipc_error(err_code, msg, val.get("details"))),
+                };
+            }
+            Ok(())
+        })
+    }
+
+    fn done_handoff<'a>(
+        &'a self,
+        browser_id: &'a str,
+        cancel: bool,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move {
+            let req = crate::browser_cli::RemoteBrowserOperation::DoneHandoff {
+                browser_id: browser_id.to_string(),
+                cancel,
+            };
+            let req_bytes = serde_json::to_vec(&req).map_err(|e| {
+                RemoteBrowserError::ExecutionFailed(format!(
+                    "Failed to serialize done_handoff request: {e}"
+                ))
+            })?;
+            let payload = self.send_framed_request(&req_bytes).await?;
+            let val: serde_json::Value = serde_json::from_slice(&payload).map_err(|e| {
+                RemoteBrowserError::ExecutionFailed(format!(
+                    "Failed to parse done_handoff response: {e}"
+                ))
+            })?;
+            if let Some(err_code) = val.get("code").and_then(|v| v.as_str()) {
+                let msg = val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("done_handoff failed");
+                return match err_code {
+                    "BROWSER_NOT_FOUND" => Err(RemoteBrowserError::NotFound(msg.to_string())),
+                    "BROWSER_CLI_UNAUTHORIZED" | "BROWSER_FORBIDDEN" => {
+                        Err(RemoteBrowserError::Forbidden(msg.to_string()))
+                    }
+                    "BROWSER_CLI_REQUEST_INVALID" | "BROWSER_INVALID_REQUEST" => {
+                        Err(RemoteBrowserError::InvalidRequest(msg.to_string()))
+                    }
+                    _ => Err(typed_ipc_error(err_code, msg, val.get("details"))),
+                };
+            }
+            Ok(())
         })
     }
 

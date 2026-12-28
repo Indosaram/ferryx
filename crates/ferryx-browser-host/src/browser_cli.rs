@@ -709,6 +709,17 @@ pub enum RemoteBrowserOperation {
         #[serde(default, deserialize_with = "deserialize_u64_or_decimal_string")]
         lease_epoch: Option<u64>,
     },
+    #[serde(rename_all = "camelCase")]
+    RequestHelp {
+        browser_id: String,
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    DoneHandoff {
+        browser_id: String,
+        #[serde(default)]
+        cancel: bool,
+    },
 }
 
 impl RemoteBrowserOperation {
@@ -755,6 +766,30 @@ impl RemoteBrowserOperation {
             Self::ClaimDriver { .. }
             | Self::ReleaseDriver { .. }
             | Self::HeartbeatDriver { .. } => Ok(()),
+            Self::RequestHelp { browser_id, reason } => {
+                if browser_id.trim().is_empty() {
+                    return Err(IpcError::new(
+                        IpcErrorCode::InvalidArgument,
+                        "browserId required",
+                    ));
+                }
+                if reason.trim().is_empty() {
+                    return Err(IpcError::new(
+                        IpcErrorCode::InvalidArgument,
+                        "reason required",
+                    ));
+                }
+                Ok(())
+            }
+            Self::DoneHandoff { browser_id, .. } => {
+                if browser_id.trim().is_empty() {
+                    return Err(IpcError::new(
+                        IpcErrorCode::InvalidArgument,
+                        "browserId required",
+                    ));
+                }
+                Ok(())
+            }
             Self::Navigate { url, .. } => {
                 crate::browser::security::validate_url_remote(url)
                     .map_err(|e| remote_url_error_to_ipc(IpcError::from(e)))?;

@@ -82,16 +82,26 @@ const FOCUSABLE_OPTION =
  */
 export function DockedDecisionShelf({ items, className }: { items: readonly DecisionShelfItem[]; className?: string }) {
   const dc = chatDensityClasses(useChatDensity());
+  // Deduplicate by stable item id (first wins) so universal inbox asks and OMO/provider cards
+  // coexist without ever rendering duplicate cards for the same pending decision.
+  const uniqueItems: DecisionShelfItem[] = [];
+  const seenIds = new Set<string>();
+  for (const item of items) {
+    if (!seenIds.has(item.id)) {
+      seenIds.add(item.id);
+      uniqueItems.push(item);
+    }
+  }
   const [index, setIndex] = useState(0);
   const [folded, setFolded] = useState(false);
   const seen = useRef<Set<string>>(new Set());
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const showRef = useRef<HTMLButtonElement | null>(null);
 
-  const ids = items.map((item) => item.id).join("\u0000");
+  const ids = uniqueItems.map((item) => item.id).join("\u0000");
   useEffect(() => {
     let fresh: number | null = null;
-    items.forEach((item, at) => {
+    uniqueItems.forEach((item, at) => {
       if (!seen.current.has(item.id)) {
         seen.current.add(item.id);
         if (fresh === null) fresh = at;
@@ -114,11 +124,11 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
     else bodyRef.current?.querySelector<HTMLElement>(FOCUSABLE_OPTION)?.focus();
   }, [folded]);
 
-  const current = items.length > 0 ? items[Math.min(index, items.length - 1)]! : null;
+  const current = uniqueItems.length > 0 ? uniqueItems[Math.min(index, uniqueItems.length - 1)]! : null;
 
   if (!current) return null;
-  const at = Math.min(index, items.length - 1);
-  const count = items.length;
+  const at = Math.min(index, uniqueItems.length - 1);
+  const count = uniqueItems.length;
   const tray = cn(
     "mx-auto mb-2 w-full overflow-hidden rounded-2xl border border-chat-border bg-chat-surface-raised shadow-sm",
     dc.columnWidth,

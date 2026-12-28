@@ -9,11 +9,14 @@ vi.mock("../remote/haptics", () => ({
   haptic: mockHaptic,
 }));
 
+import { MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY } from "../lib/storageKeys";
 import {
+  AGENT_QA_PACK_ID,
   ARROW_SWIPE_SEQUENCES,
   ARROW_SWIPE_THRESHOLD_PX,
   HOLD_REPEAT_INITIAL_DELAY_MS,
   HOLD_REPEAT_INTERVAL_MS,
+  loadMobileKeyDockConfig,
   MobileKeyDock,
   MODIFIER_LONG_PRESS_MS,
   trackpadSteps,
@@ -50,6 +53,7 @@ describe("MobileKeyDock", () => {
   afterEach(() => {
     cleanup();
     mockHaptic.mockReset();
+    window.localStorage.clear();
   });
 
   it("keeps Enter, the arrows, More keys and the Line toggle in fixed grid rows instead of a hidden scroller", () => {
@@ -457,6 +461,121 @@ describe("MobileKeyDock", () => {
 
       expect(blurSpy).toHaveBeenCalledTimes(1);
       input.remove();
+    });
+  });
+
+  describe("customizable key bar packs, favorites, editor, and ferryx.* persistence", () => {
+    it("switches to the built-in Agent / Q&A pack and sends 질문=Alt+A, 다음=Alt+Down, /answer", () => {
+      const onSendKey = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKey} />);
+
+      fireEvent.click(button("More keys"));
+      const agentPackTab = screen.getByTestId(`mobile-key-pack-${AGENT_QA_PACK_ID}`);
+      expect(agentPackTab.className).toMatch(/min-h-11/);
+      fireEvent.click(agentPackTab);
+
+      expect(agentPackTab).toHaveAttribute("aria-selected", "true");
+      fireEvent.click(button("질문"));
+      fireEvent.click(button("다음"));
+      fireEvent.click(button("/answer"));
+
+      expect(onSendKey.mock.calls.map(([key]) => key)).toEqual(["\u001ba", "\u001b[1;3B", "/answer"]);
+      expect(window.localStorage.getItem(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY)).toContain(`"activePackId":"${AGENT_QA_PACK_ID}"`);
+      expect(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY.startsWith("ferryx.")).toBe(true);
+    });
+
+    it("adds custom favorite 질문=Alt+A in the editor, persists under ferryx.*, round-trips on reload, and sends exact Alt+A bytes", () => {
+      const onSendKey = vi.fn();
+      const view = render(<MobileKeyDock onSendKey={onSendKey} />);
+
+      fireEvent.click(button("More keys"));
+      fireEvent.click(screen.getByTestId("mobile-key-dock-customize"));
+
+      fireEvent.change(screen.getByTestId("mobile-key-editor-label"), { target: { value: "질문" } });
+      fireEvent.change(screen.getByTestId("mobile-key-editor-sequence"), { target: { value: "Alt+A" } });
+      fireEvent.click(screen.getByTestId("mobile-key-editor-add"));
+
+      // Persisted under canonical ferryx.* storage key (never legacy orca.*/rorca.*)
+      const raw = window.localStorage.getItem(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY);
+      expect(raw).not.toBeNull();
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i) ?? "";
+        expect(key).not.toMatch(/^(orca|rorca)\./);
+      }
+
+      const reloaded = loadMobileKeyDockConfig();
+      expect(reloaded.favorites).toHaveLength(1);
+      expect(reloaded.favorites[0]).toMatchObject({ label: "질문", sequence: "\u001ba", chordLabel: "Alt+A" });
+
+      // Unmount and remount to verify persistence round-trip in the dock UI
+      view.unmount();
+      const onSendKeyAfterReload = vi.fn();
+      render(<MobileKeyDock onSendKey={onSendKeyAfterReload} />);
+
+      const favRow = screen.getByTestId("mobile-key-dock-favorites");
+      const favButton = button("질문");
+      expect(favRow.contains(favButton)).toBe(true);
+      expect(favButton.className).toMatch(/min-h-11/);
+
+      fireEvent.click(favButton);
+      expect(onSendKeyAfterReload).toHaveBeenCalledWith("\u001ba");
+    });
+
+    it("reorders, deletes, and resets favorites in the key editor sheet", () => {
+      render(<MobileKeyDock onSendKey={vi.fn()} />);
+      fireEvent.click(button("More keys"));
+      fireEvent.click(screen.getByTestId("mobile-key-dock-customize"));
+
+      fireEvent.click(screen.getByTestId("mobile-key-editor-preset-builtin-agent-ask"));
+      fireEvent.click(screen.getByTestId("mobile-key-editor-preset-builtin-agent-next"));
+      expect(loadMobileKeyDockConfig().favorites.map((item) => item.label)).toEqual(["질문", "다음"]);
+
+      // Reorder: move 다음 up
+      fireEvent.click(button("Move 다음 up"));
+      expect(loadMobileKeyDockConfig().favorites.map((item) => item.label)).toEqual(["다음", "질문"]);
+
+      // Delete 다음
+      fireEvent.click(button("Delete 다음"));
+      expect(loadMobileKeyDockConfig().favorites.map((item) => item.label)).toEqual(["질문"]);
+
+      // Reset defaults clears favorites and removes persisted override
+      fireEvent.click(screen.getByTestId("mobile-key-editor-reset"));
+      expect(loadMobileKeyDockConfig().favorites).toEqual([]);
+      expect(window.localStorage.getItem(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY)).toBeNull();
+    });
+
+    it("rejects empty label or invalid control sequence inline without corrupting persisted state", () => {
+      render(<MobileKeyDock onSendKey={vi.fn()} />);
+      fireEvent.click(button("More keys"));
+      fireEvent.click(screen.getByTestId("mobile-key-dock-customize"));
+
+      // Seed one valid favorite first
+      fireEvent.change(screen.getByTestId("mobile-key-editor-label"), { target: { value: "질문" } });
+      fireEvent.change(screen.getByTestId("mobile-key-editor-sequence"), { target: { value: "\\u001ba" } });
+      fireEvent.click(screen.getByTestId("mobile-key-editor-add"));
+      const snapshotBeforeInvalid = window.localStorage.getItem(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY);
+      expect(snapshotBeforeInvalid).not.toBeNull();
+
+      // 1. Empty label rejected
+      fireEvent.change(screen.getByTestId("mobile-key-editor-label"), { target: { value: "   " } });
+      fireEvent.change(screen.getByTestId("mobile-key-editor-sequence"), { target: { value: "Alt+B" } });
+      fireEvent.click(screen.getByTestId("mobile-key-editor-add"));
+      expect(screen.getByTestId("mobile-key-editor-error")).toHaveTextContent(/label is required/i);
+      expect(window.localStorage.getItem(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY)).toBe(snapshotBeforeInvalid);
+
+      // 2. Invalid control sequence rejected
+      fireEvent.change(screen.getByTestId("mobile-key-editor-label"), { target: { value: "Bad" } });
+      fireEvent.change(screen.getByTestId("mobile-key-editor-sequence"), { target: { value: "Ctrl+NotAKey" } });
+      fireEvent.click(screen.getByTestId("mobile-key-editor-add"));
+      expect(screen.getByTestId("mobile-key-editor-error")).toHaveTextContent(/invalid/i);
+      expect(window.localStorage.getItem(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY)).toBe(snapshotBeforeInvalid);
+
+      // 3. Incomplete escape literal rejected
+      fireEvent.change(screen.getByTestId("mobile-key-editor-label"), { target: { value: "BrokenEsc" } });
+      fireEvent.change(screen.getByTestId("mobile-key-editor-sequence"), { target: { value: "\\xZZ" } });
+      fireEvent.click(screen.getByTestId("mobile-key-editor-add"));
+      expect(screen.getByTestId("mobile-key-editor-error")).toHaveTextContent(/invalid escape/i);
+      expect(window.localStorage.getItem(MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY)).toBe(snapshotBeforeInvalid);
     });
   });
 });

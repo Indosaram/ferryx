@@ -189,6 +189,10 @@ pub struct QueuedSend {
     /// only in the row's companion JSON, so the drain re-checks that device before it types.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitted_by_device_id: Option<String>,
+    /// Optional conversation-identity precondition enforced both at submit and before
+    /// interrupting/delivering from the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_conversation_id: Option<String>,
 }
 
 /// What one dispatch learned, already folded into what the row becomes.
@@ -372,6 +376,7 @@ impl SendQueueStore {
             session_id,
             text,
             mode,
+            expected_conversation_id,
         } = payload;
         if request_id.trim().is_empty()
             || request_id.len() > 200
@@ -382,6 +387,14 @@ impl SendQueueStore {
         {
             return Err(SendQueueError::InvalidRequest);
         }
+        let expected_conversation_id = match expected_conversation_id.as_deref() {
+            Some(raw) => Some(
+                super::validate_expected_conversation_id(raw)
+                    .map_err(|_| SendQueueError::InvalidRequest)?
+                    .to_string(),
+            ),
+            None => None,
+        };
         let row = QueuedSend {
             request_id: request_id.clone(),
             session_id: session_id.clone(),
@@ -401,6 +414,7 @@ impl SendQueueStore {
             last_reason: None,
             interrupt_dispatched_at_ms: None,
             submitted_by_device_id,
+            expected_conversation_id,
         };
         let row = self.store.update(now_ms, |state| {
             if let Some(slot) = state
@@ -411,7 +425,8 @@ impl SendQueueStore {
                 let same = held.session_id == row.session_id
                     && held.text == row.text
                     && held.mode == row.mode
-                    && held.submitted_by_device_id == row.submitted_by_device_id;
+                    && held.submitted_by_device_id == row.submitted_by_device_id
+                    && held.expected_conversation_id == row.expected_conversation_id;
                 return Ok(same.then_some(held));
             }
             save(state, &row, now_ms)?;
@@ -472,6 +487,7 @@ impl SendQueueStore {
             last_reason: None,
             interrupt_dispatched_at_ms: None,
             submitted_by_device_id: None,
+            expected_conversation_id: None,
         };
         let row = self.store.update(now_ms, |state| {
             let mailed = rows_of(state)?.into_iter().find(|held| {
@@ -746,6 +762,11 @@ pub trait SendDispatcher: Send + Sync {
     fn alive(&self, session_id: String) -> BoxFuture<'static, bool>;
     /// A queued send that the host accepted and then failed for good; clients roll it back.
     fn mutation_failed(&self, event: MutationFailedEvent);
+    /// Optional fallback lookup for the session's active `provider_session_id` when the
+    /// `AgentEventBus` has not yet recorded one.
+    fn provider_session_id(&self, _session_id: &str) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -1087,6 +1108,35 @@ impl SendQueueWorker {
                 .await?;
             return Ok(());
         }
+        if let Some(expected) = row.expected_conversation_id.as_deref() {
+            let fallback = self.dispatcher.provider_session_id(session_id);
+            if let Err(guard_err) =
+                self.bus
+                    .check_expected_conversation_id(session_id, expected, fallback.as_deref())
+            {
+                let id = row.request_id.clone();
+                if self
+                    .blocking(move |queue| queue.begin_dispatch(&id, now))
+                    .await?
+                    .is_some()
+                {
+                    let id = row.request_id.clone();
+                    let outcome = DispatchOutcome::Refused {
+                        code: guard_err.code().to_string(),
+                        message: guard_err.message(),
+                    };
+                    if let Some(finished) = self
+                        .blocking(move |queue| queue.finish(&id, outcome, now))
+                        .await?
+                    {
+                        if matches!(finished.status, SendStatus::Failed { .. }) {
+                            self.report_failed(&finished);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         if row.mode == SendMode::Interrupt && row.interrupt_dispatched_at_ms.is_none() {
             let id = row.request_id.clone();
             // Durable before the key goes out, so a restart never interrupts twice.
@@ -1352,6 +1402,7 @@ mod tests {
             session_id: SESSION.into(),
             text: "run the tests".into(),
             mode,
+            expected_conversation_id: None,
         }
     }
 
@@ -1898,6 +1949,52 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(
             matches!(&rows[0].kind, SendKind::InboxMail { mail_key, .. } if *mail_key == format!("inbox-answer:{}", item.item_id))
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_guard_blocks_queued_interrupt_and_after_turn_on_rotation() {
+        let mut fx = Fixture::at(&clock());
+        fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
+        fx.read(AgentControlState::Working);
+
+        let mut payload = send("req-rot-1", SendMode::AfterTurn);
+        payload.expected_conversation_id = Some("conv-A".into());
+        fx.worker.submit(payload, None).await.unwrap();
+
+        // Conversation rotates while queued before the pane reaches idle.
+        fx.bus.set_provider_session_id(SESSION, Some("conv-B"));
+        fx.read(AgentControlState::Idle);
+        fx.worker.drain().await;
+
+        // 0 bytes delivered; row failed with CONVERSATION_MISMATCH.
+        assert!(fx.deliveries().is_empty(), "must deliver 0 bytes on mismatch");
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
+        let row = fx.row("req-rot-1");
+        assert!(
+            matches!(&row.status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_MISMATCH_CODE),
+            "expected CONVERSATION_MISMATCH failure, got {:?}",
+            row.status
+        );
+
+        // Interrupt mode must ALSO refuse before sending Ctrl-C when rotated.
+        fx.read(AgentControlState::Working);
+        let mut int_payload = send("req-rot-2", SendMode::Interrupt);
+        int_payload.expected_conversation_id = Some("conv-A".into());
+        fx.worker.submit(int_payload, None).await.unwrap();
+        fx.worker.drain().await;
+
+        assert_eq!(
+            fx.fake.interrupts.load(SeqCst),
+            0,
+            "must not send Ctrl-C when conversation rotated"
+        );
+        assert!(fx.deliveries().is_empty());
+        let int_row = fx.row("req-rot-2");
+        assert!(
+            matches!(&int_row.status, SendStatus::Failed { code, .. } if code == crate::CONVERSATION_MISMATCH_CODE),
+            "expected CONVERSATION_MISMATCH failure on interrupt, got {:?}",
+            int_row.status
         );
     }
 }

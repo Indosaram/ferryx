@@ -26,7 +26,9 @@ use tokio::sync::broadcast;
 pub use ferryx_agent_control_proto::events::{until_is_known, PromptAction};
 
 use super::{
-    derive_status, AgentControlState, AgentStateSource, AgentTier, ProviderReport, TriageState,
+    derive_status, AgentControlState, AgentStateSource, AgentTier, ChildResultReport,
+    ChildResultStatus, ExitWithoutReportReason, NextActionHint, ProviderReport, TriageState,
+    WaitMode,
 };
 
 /// Machine-events type for one slim agent-control change.
@@ -665,11 +667,66 @@ pub trait MachineEventSink: Send + Sync {
     ) -> u64;
 }
 
+/// Structured failure from evaluating an `expected_conversation_id` precondition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationGuardError {
+    /// The supplied `expected_conversation_id` was malformed (empty, control chars, or too long).
+    Invalid(&'static str),
+    /// The session's active `provider_session_id` is not currently known.
+    IdentityUnknown { expected: String },
+    /// The session's active `provider_session_id` differs from the caller's precondition.
+    Mismatch { expected: String, actual: String },
+}
+
+impl ConversationGuardError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Invalid(_) => "INVALID_REQUEST",
+            Self::IdentityUnknown { .. } => super::CONVERSATION_IDENTITY_UNKNOWN_CODE,
+            Self::Mismatch { .. } => super::CONVERSATION_MISMATCH_CODE,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Invalid(reason) => (*reason).to_string(),
+            Self::IdentityUnknown { expected } => format!(
+                "active conversation identity is unknown; refused delivery expecting `{expected}`"
+            ),
+            Self::Mismatch { expected, actual } => format!(
+                "active conversation `{actual}` does not match expected `{expected}`"
+            ),
+        }
+    }
+
+    pub fn details_json(&self) -> serde_json::Value {
+        match self {
+            Self::Invalid(_) => serde_json::Value::Null,
+            Self::IdentityUnknown { expected } => serde_json::json!({
+                "expected": expected,
+                "actual": serde_json::Value::Null,
+            }),
+            Self::Mismatch { expected, actual } => serde_json::json!({
+                "expected": expected,
+                "actual": actual,
+            }),
+        }
+    }
+}
+
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
 /// machine stream is attached.
 pub struct AgentEventBus {
     /// Ephemeral, verified observer liveness; never restored from durable state.
     leases: Mutex<HashMap<String, i64>>,
+    /// Latest observed `provider_session_id` per PTY session, populated from agent hooks and
+    /// session discovery probes. Used to enforce `expected_conversation_id` preconditions.
+    provider_sessions: Mutex<HashMap<String, String>>,
+    /// Latest structured child result report per session (including 3-way exit classifications).
+    child_results: Mutex<HashMap<String, ChildResultReport>>,
+    /// Broadcast channel for structured child result reports so multi-session waiters wake
+    /// immediately when a delegated child finishes or exits without a report.
+    child_result_tx: broadcast::Sender<ChildResultReport>,
     log: Mutex<Log>,
     stamp_sink: Mutex<Option<StampSink>>,
     /// The durable journal's receiver of logged observations. Installed by the same writer that
@@ -882,6 +939,7 @@ impl AgentEventBus {
         let (tx, _) = broadcast::channel(capacity);
         let (history_tx, _) = broadcast::channel(64);
         let (removed_tx, _) = broadcast::channel(64);
+        let (child_result_tx, _) = broadcast::channel(64);
         Self {
             log: Mutex::new(Log {
                 revision: 0,
@@ -915,6 +973,76 @@ impl AgentEventBus {
             instance: OnceLock::new(),
             now_ms,
             leases: Mutex::new(HashMap::new()),
+            provider_sessions: Mutex::new(HashMap::new()),
+            child_results: Mutex::new(HashMap::new()),
+            child_result_tx,
+        }
+    }
+
+    /// Record a structured child result report (or 3-way report-less exit classification) for a
+    /// session and wake any multi-session waiters watching that session.
+    pub fn record_child_result(&self, report: ChildResultReport) {
+        self.child_results
+            .lock()
+            .insert(report.session_id.clone(), report.clone());
+        let _ = self.child_result_tx.send(report);
+    }
+
+    /// Return the latest recorded structured child result report for `session_id`, if any.
+    pub fn child_result(&self, session_id: &str) -> Option<ChildResultReport> {
+        self.child_results.lock().get(session_id).cloned()
+    }
+
+    /// Subscribe to structured child result reports published from now on.
+    pub fn subscribe_child_results(&self) -> broadcast::Receiver<ChildResultReport> {
+        self.child_result_tx.subscribe()
+    }
+
+    /// Records (or clears, when `None` or empty) the latest observed `provider_session_id` for a
+    /// PTY session. Populated from agent hooks and session discovery probes.
+    pub fn set_provider_session_id(&self, session_id: &str, provider_session_id: Option<&str>) {
+        let mut sessions = self.provider_sessions.lock();
+        match provider_session_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                sessions.insert(session_id.to_string(), id.to_string());
+            }
+            None => {
+                sessions.remove(session_id);
+            }
+        }
+    }
+
+    /// Returns the latest observed `provider_session_id` for `session_id`, if known.
+    pub fn provider_session_id(&self, session_id: &str) -> Option<String> {
+        self.provider_sessions.lock().get(session_id).cloned()
+    }
+
+    /// Enforces an `expected_conversation_id` precondition for `session_id`.
+    /// Uses the bus's latest observed `provider_session_id`, falling back to `fallback_actual`
+    /// (e.g., from `SessionService`) if the bus has not yet observed one.
+    pub fn check_expected_conversation_id(
+        &self,
+        session_id: &str,
+        expected: &str,
+        fallback_actual: Option<&str>,
+    ) -> Result<(), ConversationGuardError> {
+        let expected = super::validate_expected_conversation_id(expected)
+            .map_err(ConversationGuardError::Invalid)?;
+        let actual = self.provider_session_id(session_id).or_else(|| {
+            fallback_actual
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(ToString::to_string)
+        });
+        match actual {
+            None => Err(ConversationGuardError::IdentityUnknown {
+                expected: expected.to_string(),
+            }),
+            Some(actual) if actual != expected => Err(ConversationGuardError::Mismatch {
+                expected: expected.to_string(),
+                actual,
+            }),
+            Some(_) => Ok(()),
         }
     }
 
@@ -1217,6 +1345,7 @@ impl AgentEventBus {
         log.last_turn_duration_ms.remove(session_id);
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
+        self.provider_sessions.lock().remove(session_id);
         self.lines.lock().newest.remove(session_id);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
         let sink = self.removal_sink.lock().clone();
@@ -2054,6 +2183,473 @@ pub async fn wait_for(
                 }
             }
         }
+    }
+}
+
+/// Per-session outcome reported by [`wait_multi`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiWaitSessionOutcome {
+    pub session_id: String,
+    pub matched: bool,
+    pub exited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<AgentObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_result: Option<ChildResultReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_classification: Option<ExitWithoutReportReason>,
+    pub next_action: NextActionHint,
+}
+
+/// Aggregated result of [`wait_multi`] across one or more sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiWaitOutcome {
+    pub mode: WaitMode,
+    pub completed: bool,
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_session_id: Option<String>,
+    pub instance: String,
+    pub sessions: Vec<MultiWaitSessionOutcome>,
+    pub next_action: NextActionHint,
+}
+
+/// Derive a deterministic [`NextActionHint`] from a session's latest observation, optional
+/// structured [`ChildResultReport`], exit classification, and timeout flag.
+pub fn derive_next_action_hint(
+    session_id: &str,
+    observation: Option<&AgentObservation>,
+    child_result: Option<&ChildResultReport>,
+    exit_classification: Option<ExitWithoutReportReason>,
+    timed_out: bool,
+) -> NextActionHint {
+    if let Some(reason) =
+        exit_classification.or_else(|| child_result.and_then(|report| report.exit_classification))
+    {
+        return match reason {
+            ExitWithoutReportReason::ProcessExit => NextActionHint {
+                action: "inspect_or_respawn".into(),
+                reason: format!("session {session_id} exited without report (process_exit)"),
+                suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+            },
+            ExitWithoutReportReason::InstructionNotReceived => NextActionHint {
+                action: "redeliver_or_respawn".into(),
+                reason: format!(
+                    "session {session_id} exited before instruction was observed (instruction_not_received)"
+                ),
+                suggested_command: Some(format!(
+                    "ferryx-cli agents deliver {session_id} \"<prompt>\""
+                )),
+            },
+            ExitWithoutReportReason::SilentExit => NextActionHint {
+                action: "inspect_output".into(),
+                reason: format!(
+                    "session {session_id} exited cleanly without submitting a structured report (silent_exit)"
+                ),
+                suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+            },
+        };
+    }
+
+    if let Some(report) = child_result {
+        match report.status {
+            ChildResultStatus::Failed => {
+                return NextActionHint {
+                    action: "inspect_failure".into(),
+                    reason: if report.summary.is_empty() {
+                        format!("child session {session_id} reported failure")
+                    } else {
+                        format!("child session {session_id} failed: {}", report.summary)
+                    },
+                    suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+                };
+            }
+            ChildResultStatus::Blocked => {
+                return NextActionHint {
+                    action: "answer_or_unblock".into(),
+                    reason: if report.summary.is_empty() {
+                        format!("child session {session_id} reported blocked state")
+                    } else {
+                        format!("child session {session_id} blocked: {}", report.summary)
+                    },
+                    suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+                };
+            }
+            ChildResultStatus::Completed => {
+                return NextActionHint {
+                    action: "collect_result".into(),
+                    reason: if report.summary.is_empty() {
+                        format!("child session {session_id} completed with structured report")
+                    } else {
+                        format!("child session {session_id} completed: {}", report.summary)
+                    },
+                    suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+                };
+            }
+            ChildResultStatus::ExitedWithoutReport => {
+                return NextActionHint {
+                    action: "inspect_or_respawn".into(),
+                    reason: format!("child session {session_id} exited without report"),
+                    suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+                };
+            }
+        }
+    }
+
+    if timed_out {
+        return NextActionHint {
+            action: "retry_wait_or_inspect".into(),
+            reason: format!("wait timed out before session {session_id} reached requested state"),
+            suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+        };
+    }
+
+    if let Some(obs) = observation {
+        if let Some(prompt_id) = obs.prompt_id.as_deref() {
+            let revision = obs.screen_revision.as_deref().unwrap_or("<rev>");
+            return NextActionHint {
+                action: "answer_prompt".into(),
+                reason: format!("session {session_id} is blocked on prompt {prompt_id}"),
+                suggested_command: Some(format!(
+                    "ferryx-cli agents answer {session_id} --prompt {prompt_id} --revision {revision} --option 1"
+                )),
+            };
+        }
+        return match obs.state {
+            AgentControlState::Blocked => NextActionHint {
+                action: "inspect_blocked".into(),
+                reason: format!("session {session_id} is blocked and needs attention"),
+                suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+            },
+            AgentControlState::Idle => NextActionHint {
+                action: "send_or_read".into(),
+                reason: format!("session {session_id} is idle and ready for next instruction"),
+                suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+            },
+            AgentControlState::Working => NextActionHint {
+                action: "wait_or_queue".into(),
+                reason: format!("session {session_id} is still working"),
+                suggested_command: Some(format!("ferryx-cli agents wait {session_id} --until idle")),
+            },
+            AgentControlState::Unknown => NextActionHint {
+                action: "inspect_session".into(),
+                reason: format!("session {session_id} state is unknown"),
+                suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+            },
+        };
+    }
+
+    NextActionHint {
+        action: "inspect_session".into(),
+        reason: format!("no observation recorded yet for session {session_id}"),
+        suggested_command: Some(format!("ferryx-cli agents read {session_id}")),
+    }
+}
+
+fn child_report_is_terminal(report: &ChildResultReport) -> bool {
+    matches!(
+        report.status,
+        ChildResultStatus::Completed
+            | ChildResultStatus::Failed
+            | ChildResultStatus::ExitedWithoutReport
+    )
+}
+
+fn child_report_is_failure(report: &ChildResultReport) -> bool {
+    matches!(
+        report.status,
+        ChildResultStatus::Failed | ChildResultStatus::ExitedWithoutReport
+    )
+}
+
+/// Multi-session fan-in waiter supporting [`WaitMode::Any`] and [`WaitMode::All`].
+///
+/// Watches live observations, structured [`ChildResultReport`] arrivals, and session removals
+/// simultaneously so a crashed or report-less child (`process_exit`, `instruction_not_received`,
+/// `silent_exit`) wakes `wait-any` and resolves its slot in `wait-all` immediately instead of
+/// hanging until `timeout`.
+pub async fn wait_multi(
+    bus: &AgentEventBus,
+    session_ids: &[String],
+    mode: WaitMode,
+    until: &str,
+    timeout: Duration,
+) -> MultiWaitOutcome {
+    let mut unique_ids: Vec<String> = Vec::with_capacity(session_ids.len());
+    for sid in session_ids {
+        if !unique_ids.iter().any(|existing| existing == sid) {
+            unique_ids.push(sid.clone());
+        }
+    }
+
+    let mut obs_rx = bus.subscribe();
+    let mut child_rx = bus.subscribe_child_results();
+    let mut removed_rx = bus.subscribe_removals();
+
+    let mut observations: HashMap<String, AgentObservation> = HashMap::new();
+    let mut child_results: HashMap<String, ChildResultReport> = HashMap::new();
+    let mut exit_reasons: HashMap<String, ExitWithoutReportReason> = HashMap::new();
+    let mut resolved: HashMap<String, bool> = HashMap::new();
+    let mut exited_map: HashMap<String, bool> = HashMap::new();
+
+    // Seed from current latest bus state and recorded child results.
+    for sid in &unique_ids {
+        if let Some(obs) = bus.latest(sid) {
+            if matches_until(&obs, until) {
+                resolved.insert(sid.clone(), true);
+            }
+            observations.insert(sid.clone(), obs);
+        }
+        if let Some(report) = bus.child_result(sid) {
+            if let Some(reason) = report.exit_classification {
+                exit_reasons.insert(sid.clone(), reason);
+            }
+            if child_report_is_failure(&report) {
+                exited_map.insert(sid.clone(), true);
+                resolved.insert(sid.clone(), true);
+            } else if child_report_is_terminal(&report) {
+                resolved.insert(sid.clone(), true);
+            }
+            child_results.insert(sid.clone(), report);
+        }
+    }
+
+    let mut wake_session_id: Option<String> = unique_ids
+        .iter()
+        .find(|sid| resolved.get(*sid).copied().unwrap_or(false))
+        .cloned();
+
+    let is_done = |resolved: &HashMap<String, bool>, unique_ids: &[String]| -> bool {
+        if unique_ids.is_empty() {
+            return true;
+        }
+        match mode {
+            WaitMode::Any => unique_ids
+                .iter()
+                .any(|sid| resolved.get(sid).copied().unwrap_or(false)),
+            WaitMode::All => unique_ids
+                .iter()
+                .all(|sid| resolved.get(sid).copied().unwrap_or(false)),
+        }
+    };
+
+    let mut timed_out = false;
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    while !is_done(&resolved, &unique_ids) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => {
+                timed_out = true;
+                break;
+            }
+            res = obs_rx.recv() => {
+                match res {
+                    Ok(obs) => {
+                        if unique_ids.iter().any(|sid| sid == &obs.session_id) {
+                            let sid = obs.session_id.clone();
+                            let matched = matches_until(&obs, until);
+                            observations.insert(sid.clone(), obs);
+                            if matched {
+                                resolved.insert(sid.clone(), true);
+                                if wake_session_id.is_none() {
+                                    wake_session_id = Some(sid);
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for sid in &unique_ids {
+                            if let Some(obs) = bus.latest(sid) {
+                                let matched = matches_until(&obs, until);
+                                observations.insert(sid.clone(), obs);
+                                if matched {
+                                    resolved.insert(sid.clone(), true);
+                                    if wake_session_id.is_none() {
+                                        wake_session_id = Some(sid.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            res = child_rx.recv() => {
+                match res {
+                    Ok(report) => {
+                        if unique_ids.iter().any(|sid| sid == &report.session_id) {
+                            let sid = report.session_id.clone();
+                            if let Some(reason) = report.exit_classification {
+                                exit_reasons.insert(sid.clone(), reason);
+                            }
+                            if child_report_is_failure(&report) {
+                                exited_map.insert(sid.clone(), true);
+                                resolved.insert(sid.clone(), true);
+                                if wake_session_id.is_none() {
+                                    wake_session_id = Some(sid.clone());
+                                }
+                            } else if child_report_is_terminal(&report) {
+                                resolved.insert(sid.clone(), true);
+                                if wake_session_id.is_none() {
+                                    wake_session_id = Some(sid.clone());
+                                }
+                            }
+                            child_results.insert(sid, report);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        for sid in &unique_ids {
+                            if let Some(report) = bus.child_result(sid) {
+                                if let Some(reason) = report.exit_classification {
+                                    exit_reasons.insert(sid.clone(), reason);
+                                }
+                                if child_report_is_failure(&report) {
+                                    exited_map.insert(sid.clone(), true);
+                                    resolved.insert(sid.clone(), true);
+                                    if wake_session_id.is_none() {
+                                        wake_session_id = Some(sid.clone());
+                                    }
+                                } else if child_report_is_terminal(&report) {
+                                    resolved.insert(sid.clone(), true);
+                                    if wake_session_id.is_none() {
+                                        wake_session_id = Some(sid.clone());
+                                    }
+                                }
+                                child_results.insert(sid.clone(), report);
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+            res = removed_rx.recv() => {
+                if let Ok((removed_sid, _)) = res {
+                    if unique_ids.iter().any(|sid| sid == &removed_sid)
+                        && !resolved.get(&removed_sid).copied().unwrap_or(false)
+                    {
+                        exited_map.insert(removed_sid.clone(), true);
+                        exit_reasons
+                            .entry(removed_sid.clone())
+                            .or_insert(ExitWithoutReportReason::ProcessExit);
+                        resolved.insert(removed_sid.clone(), true);
+                        if wake_session_id.is_none() {
+                            wake_session_id = Some(removed_sid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sessions = Vec::with_capacity(unique_ids.len());
+    for sid in &unique_ids {
+        let obs = observations.get(sid).cloned();
+        let report = child_results.get(sid).cloned();
+        let exit_classification = exit_reasons
+            .get(sid)
+            .copied()
+            .or_else(|| report.as_ref().and_then(|r| r.exit_classification));
+        let exited = exited_map.get(sid).copied().unwrap_or(false)
+            || exit_classification.is_some()
+            || report.as_ref().is_some_and(child_report_is_failure);
+        let matched = !exited
+            && (obs.as_ref().is_some_and(|o| matches_until(o, until))
+                || report
+                    .as_ref()
+                    .is_some_and(|r| r.status == ChildResultStatus::Completed));
+        let session_timed_out = timed_out && !matched && !exited;
+        let next_action = derive_next_action_hint(
+            sid,
+            obs.as_ref(),
+            report.as_ref(),
+            exit_classification,
+            session_timed_out,
+        );
+        sessions.push(MultiWaitSessionOutcome {
+            session_id: sid.clone(),
+            matched,
+            exited,
+            observation: obs,
+            child_result: report,
+            exit_classification,
+            next_action,
+        });
+    }
+
+    let completed = !timed_out
+        && match mode {
+            WaitMode::Any => sessions.iter().any(|s| s.matched || s.exited),
+            WaitMode::All => sessions.iter().all(|s| s.matched || s.exited),
+        };
+
+    // Choose the top-level nextAction:
+    // 1. Any failed/exited session surfaces its failure reason & remediation first.
+    // 2. Timeout surfaces pending sessions.
+    // 3. In WaitMode::Any, surface the waking session's nextAction.
+    // 4. In WaitMode::All when all matched cleanly, summarize collection.
+    let next_action = if let Some(failed) = sessions.iter().find(|s| s.exited) {
+        failed.next_action.clone()
+    } else if timed_out {
+        let pending: Vec<&str> = sessions
+            .iter()
+            .filter(|s| !s.matched && !s.exited)
+            .map(|s| s.session_id.as_str())
+            .collect();
+        let pending_list = if pending.is_empty() {
+            unique_ids.join(" ")
+        } else {
+            pending.join(" ")
+        };
+        NextActionHint {
+            action: "retry_wait_or_inspect".into(),
+            reason: format!(
+                "timed out waiting ({}) for sessions to reach `{until}`: {}",
+                mode.as_str(),
+                pending_list
+            ),
+            suggested_command: Some(format!(
+                "ferryx-cli agents wait-{} {} --until {}",
+                mode.as_str(),
+                pending_list,
+                until
+            )),
+        }
+    } else if mode == WaitMode::Any {
+        wake_session_id
+            .as_deref()
+            .and_then(|sid| sessions.iter().find(|s| s.session_id == sid))
+            .map(|s| s.next_action.clone())
+            .unwrap_or_else(|| NextActionHint {
+                action: "inspect_sessions".into(),
+                reason: format!("wait-any woke for `{until}`"),
+                suggested_command: None,
+            })
+    } else {
+        NextActionHint {
+            action: "collect_results".into(),
+            reason: format!("all {} sessions reached `{until}`", sessions.len()),
+            suggested_command: sessions
+                .first()
+                .map(|s| format!("ferryx-cli agents read {}", s.session_id)),
+        }
+    };
+
+    MultiWaitOutcome {
+        mode,
+        completed,
+        timed_out,
+        wake_session_id,
+        instance: bus.instance().to_string(),
+        sessions,
+        next_action,
     }
 }
 
@@ -3841,5 +4437,66 @@ mod tests {
 
         assert!(bus.remove_session("s"));
         assert_eq!(bus.turn_duration_ms("s"), None);
+    }
+
+    #[test]
+    fn conversation_guard_bus_tracks_provider_session_id_and_enforces_precondition() {
+        let bus = AgentEventBus::new(16);
+
+        // Unknown identity fails closed with CONVERSATION_IDENTITY_UNKNOWN.
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", None),
+            Err(ConversationGuardError::IdentityUnknown {
+                expected: "conv-A".into()
+            })
+        );
+
+        // Fallback works when bus has not yet recorded an id.
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", Some("conv-A")),
+            Ok(())
+        );
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", Some("conv-B")),
+            Err(ConversationGuardError::Mismatch {
+                expected: "conv-A".into(),
+                actual: "conv-B".into(),
+            })
+        );
+
+        // Bus value takes precedence and tracks rotation conv-A -> conv-B.
+        bus.set_provider_session_id("s1", Some("conv-A"));
+        assert_eq!(bus.provider_session_id("s1").as_deref(), Some("conv-A"));
+        assert_eq!(
+            bus.check_expected_conversation_id("s1", "conv-A", None),
+            Ok(())
+        );
+
+        bus.set_provider_session_id("s1", Some("conv-B"));
+        let err = bus
+            .check_expected_conversation_id("s1", "conv-A", Some("conv-A"))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ConversationGuardError::Mismatch {
+                expected: "conv-A".into(),
+                actual: "conv-B".into(),
+            }
+        );
+        assert_eq!(err.code(), crate::CONVERSATION_MISMATCH_CODE);
+        assert_eq!(
+            err.details_json(),
+            serde_json::json!({ "expected": "conv-A", "actual": "conv-B" })
+        );
+
+        // Malformed expected id fails with INVALID_REQUEST.
+        assert!(matches!(
+            bus.check_expected_conversation_id("s1", "  ", None),
+            Err(ConversationGuardError::Invalid(_))
+        ));
+
+        // Removing the session clears its provider_session_id.
+        bus.remove_session("s1");
+        assert_eq!(bus.provider_session_id("s1"), None);
     }
 }

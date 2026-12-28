@@ -360,6 +360,7 @@ fn a_local_deliver_outlasts_the_ready_wait_the_submit_and_the_turn_start() {
             text: "notes".into(),
             request_id: "r".into(),
             observe_ms,
+            expected_conversation_id: None,
         },
         host_id: None,
         supervisor_fence: None,
@@ -412,9 +413,9 @@ async fn existing_only_reports_no_daemon_only_for_an_absent_or_refusing_socket()
     std::fs::remove_file(&socket).unwrap();
     let _listener = UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let unreachable = client.existing_only_absence().await;
-    assert_eq!(unreachable.code, IpcErrorCode::HostUnavailable);
-    assert_eq!(unreachable.message, EXISTING_ONLY_UNREACHABLE_MESSAGE);
+    let denied = client.existing_only_absence().await;
+    assert_eq!(denied.code, IpcErrorCode::DaemonAccessDenied);
+    assert_eq!(denied.message, EXISTING_ONLY_ACCESS_DENIED_MESSAGE);
 }
 
 /// `remote ssh-grant` on a target whose daemon is down must get the code it exits with
@@ -588,6 +589,7 @@ async fn local_input_socket_sessions_do_not_block_each_other() {
             .send_interactive_request(DaemonRequest::Write {
                 session_id: "local-first".into(),
                 data: b"hello".to_vec(),
+                expected_conversation_id: None,
             })
             .await
     });
@@ -602,6 +604,7 @@ async fn local_input_socket_sessions_do_not_block_each_other() {
         client.send_interactive_request(DaemonRequest::Write {
             session_id: "local-second".into(),
             data: b"world".to_vec(),
+            expected_conversation_id: None,
         }),
     )
     .await;
@@ -679,6 +682,7 @@ async fn local_resize_session_does_not_block_on_stalled_write_session() {
             .send_interactive_request(DaemonRequest::Write {
                 session_id: "local-first".into(),
                 data: b"hello".to_vec(),
+                expected_conversation_id: None,
             })
             .await
     });
@@ -1840,6 +1844,7 @@ async fn test_mutating_request_is_not_retried_after_ambiguous_delivery() {
         .send_request(DaemonRequest::Write {
             session_id: "ambiguous-session".into(),
             data: b"echo once\n".to_vec(),
+            expected_conversation_id: None,
         })
         .await;
     let resent = server_task.await.unwrap();

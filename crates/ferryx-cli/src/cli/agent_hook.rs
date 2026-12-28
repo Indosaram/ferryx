@@ -7,6 +7,7 @@ pub use crate::ssh::helper_runtime::agent_hook_core::*;
 
 /// How long a SessionStart hook waits for the daemon's owner-notes block before the agent
 /// starts without it.
+#[cfg(feature = "hub")]
 const MEMORY_BLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Runs the desktop reporter: the shared report and pre-exec guard ([`guard_decision`]), plus on a
@@ -218,7 +219,7 @@ mod tests {
         }
         assert_eq!(state_for("claude", "Notification"), None);
         assert_eq!(state_for("claude", "SubagentStop"), None);
-        assert_eq!(state_for("codex", "SessionEnd"), None);
+        assert_eq!(state_for("codex", "SessionEnd"), Some(HookState::Idle));
         // Events the facts name but that this bridge does not install for that agent.
         assert_eq!(state_for("grok", "SubagentStop"), None);
         assert_eq!(state_for("grok", "PreCompact"), None);
@@ -1291,5 +1292,42 @@ mod tests {
         let decision = decide_clean("claude", "PreToolUse", &payload, &socket_env).unwrap();
         assert!(!decision.summary.contains("pw123"));
         assert_eq!(decision.summary.chars().count(), MAX_DETAIL_CHARS);
+    }
+
+    #[test]
+    fn codex_session_end_maps_to_idle_and_reports_provider_session() {
+        assert_eq!(state_for("codex", "SessionEnd"), Some(HookState::Idle));
+        assert!(HOOK_AGENTS
+            .iter()
+            .find(|(agent, _)| *agent == "codex")
+            .expect("codex is installed")
+            .1
+            .contains(&"SessionEnd"));
+
+        let payload = serde_json::json!({
+            "session_id": CODEX_ID,
+            "transcript_path": CODEX_TRANSCRIPT,
+            "cwd": "/private/tmp/parity-codex.l1gL",
+            "hook_event_name": "SessionEnd",
+            "reason": "prompt_input_exit"
+        });
+        let (endpoint, line) = prepare(
+            "codex",
+            "SessionEnd",
+            payload.to_string().as_bytes(),
+            &socket_env,
+        )
+        .expect("codex SessionEnd must emit an agentState report");
+        assert_eq!(endpoint, Endpoint::Socket("/tmp/agent-state.sock".into()));
+        let report = parse_line(&line);
+        assert_eq!(report["type"], "agentState");
+        assert_eq!(report["sessionId"], "pane-1");
+        assert_eq!(report["agent"], "codex");
+        assert_eq!(report["state"], "idle");
+        assert_eq!(report["providerSession"]["id"], CODEX_ID);
+        assert_eq!(
+            report["providerSession"]["transcriptPath"],
+            CODEX_TRANSCRIPT
+        );
     }
 }

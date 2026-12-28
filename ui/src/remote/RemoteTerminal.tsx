@@ -144,6 +144,10 @@ type RemoteTerminalProps = {
    * alone when omitted. Read at each dial, so a refreshed list never tears down a live socket.
    */
   readonly attachRoutes?: readonly AttachRoute[];
+  /** Number of open PendingInput / DockedDecisionShelf questions waiting for an answer. */
+  readonly pendingQuestionCount?: number;
+  /** Jumps directly to the stacked agent question card without leaving mobile workflow context. */
+  readonly onJumpToPendingQuestions?: () => void;
 };
 
 export const MIN_TERMINAL_FONT_SIZE = 10;
@@ -924,7 +928,13 @@ export function RemoteTerminal({
   onOptionsClose,
   hostId,
   attachRoutes,
+  pendingQuestionCount = 0,
+  onJumpToPendingQuestions,
 }: RemoteTerminalProps) {
+  const pendingQuestionCountRef = useRef(pendingQuestionCount);
+  pendingQuestionCountRef.current = pendingQuestionCount;
+  const onJumpToPendingQuestionsRef = useRef(onJumpToPendingQuestions);
+  onJumpToPendingQuestionsRef.current = onJumpToPendingQuestions;
   const socketRef = useRef<WebSocket | WebSocketLike | null>(null);
   const dialEpochRef = useRef(0);
   const retryOwnerRef = useRef<() => void>(() => {});
@@ -954,6 +964,28 @@ export function RemoteTerminal({
   const inputSinkRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
   const pendingCompositionInputRef = useRef<string | null>(null);
+  const pendingCompositionFrameRef = useRef<number | null>(null);
+  const clearPendingCompositionInput = useCallback(() => {
+    pendingCompositionInputRef.current = null;
+    if (pendingCompositionFrameRef.current !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(pendingCompositionFrameRef.current);
+      }
+      pendingCompositionFrameRef.current = null;
+    }
+  }, []);
+  const armPendingCompositionInput = useCallback((committed: string) => {
+    clearPendingCompositionInput();
+    if (committed.length === 0) return;
+    pendingCompositionInputRef.current = committed;
+    if (typeof requestAnimationFrame === "function") {
+      pendingCompositionFrameRef.current = requestAnimationFrame(() => {
+        pendingCompositionFrameRef.current = null;
+        pendingCompositionInputRef.current = null;
+      });
+    }
+  }, [clearPendingCompositionInput]);
+  useEffect(() => clearPendingCompositionInput, [clearPendingCompositionInput]);
   // Text a cancelled composition withdrew, held for the insertion that may replay it. The replay
   // can arrive in a later task than the cancel, so the hold is released only by the replay itself
   // or by an action that takes the sink over (resetSinkState) - never by a timer or a turn.
@@ -1008,6 +1040,7 @@ export function RemoteTerminal({
   const [connected, setConnected] = useState(false);
   const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcomeFrame | null>(null);
   const [grid, setGrid] = useState<TerminalGridState | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(0);
   const [cellMetrics, setCellMetrics] = useState<CellMetrics>({ width: 0, height: 0 });
   const [preedit, setPreedit] = useState<string | null>(null);
   const outboundBufferRef = useRef<Array<{ readonly data: OutboundPayload; readonly byteLength: number }>>([]);
@@ -1412,6 +1445,9 @@ export function RemoteTerminal({
           }
         : { cols: 80, rows: 24 };
 
+      const nextViewportWidth = surfaceRect.width > 0 ? surfaceRect.width : 0;
+      setViewportWidth((current) => (current === nextViewportWidth ? current : nextViewportWidth));
+
       if (nextCellMetrics) {
         setCellMetrics((current) => (
           current.width === nextCellMetrics.width && current.height === nextCellMetrics.height
@@ -1505,6 +1541,18 @@ export function RemoteTerminal({
       if (requestResizeRef.current === measureAndResize) requestResizeRef.current = () => {};
     };
   }, [sessionId, settings.fontFamily, activeFontSize, token, followHostSize, showKeyDock]);
+
+  const renderedGridWidth = grid && cellMetrics.width > 0 ? grid.cols * cellMetrics.width : 0;
+  const isOverflowingX = viewportWidth > 0 && renderedGridWidth > viewportWidth + 0.5;
+  const allowHorizontalScroll = followHostSize || isOverflowingX;
+
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface || allowHorizontalScroll) return;
+    if (surface.scrollLeft !== 0) {
+      surface.scrollLeft = 0;
+    }
+  }, [allowHorizontalScroll]);
 
   useLayoutEffect(() => {
     // With the host size held under an open keyboard, keep the cursor row in view
@@ -1668,7 +1716,7 @@ export function RemoteTerminal({
     const discardPendingInput = () => {
       resetSinkState();
       isComposingRef.current = false;
-      pendingCompositionInputRef.current = null;
+      clearPendingCompositionInput();
       outboundBufferRef.current = [];
       outboundBytesRef.current = 0;
       setPendingInputBytes(0);
@@ -2625,6 +2673,11 @@ export function RemoteTerminal({
       return;
     }
     if (event.touches.length >= 2 && pinchStartRef.current) {
+      // Guard multi-touch pinch-zoom and two-finger scroll against browser horizontal pan when
+      // `touchAction: "pan-x"` is active for overflowing or host-sized grids.
+      if (event.cancelable) {
+        event.preventDefault();
+      }
       const t1 = event.touches[0];
       const t2 = event.touches[1];
       const currentPair: TwoFingerPair = [
@@ -2778,10 +2831,11 @@ export function RemoteTerminal({
         const deltaX = endX - touchStartRef.current.x;
         const deltaY = endY - touchStartRef.current.y;
 
-        // A wide host grid scrolls sideways, so horizontal swipes there belong to the scroller.
-        // Horizontal gestures starting inside the left-edge back-swipe zone belong to useEdgeSwipeBack.
+        // A wide host or transiently overflowing grid scrolls sideways, so horizontal swipes there
+        // belong to the scroller. Horizontal gestures starting inside the left-edge back-swipe zone
+        // belong to useEdgeSwipeBack.
         if (
-          !followHostSize &&
+          !allowHorizontalScroll &&
           touchStartRef.current.x > EDGE_SWIPE_START_MAX_X &&
           Math.abs(deltaX) >= SWIPE_THRESHOLD_PX &&
           Math.abs(deltaX) > Math.abs(deltaY)
@@ -2984,6 +3038,7 @@ export function RemoteTerminal({
 
   /// Commit a pending IME tail before anything that must not overtake it (keys, paste, blur).
   const flushSinkText = () => {
+    clearPendingCompositionInput();
     const sink = inputSinkRef.current;
     emitSettled(sink ? sink.value.slice(Math.min(sinkEmittedCharsRef.current, sink.value.length)) : "");
     resetSinkState();
@@ -2992,9 +3047,9 @@ export function RemoteTerminal({
   const commitComposition = (data: string) => {
     isComposingRef.current = false;
     clearDiscardedComposition();
+    clearPendingCompositionInput();
     const sink = inputSinkRef.current;
     // Empty compositionend is cancellation, never a request to send preedit.
-    pendingCompositionInputRef.current = data;
     const emitted = sink
       ? Math.min(sinkEmittedCharsRef.current, commonPrefixLength(sinkValueRef.current, sink.value))
       : 0;
@@ -3009,6 +3064,7 @@ export function RemoteTerminal({
     // The sink is authoritative while it still carries the committed text; browsers that clear it
     // themselves only report the commit through compositionend's payload.
     const committed = sink && remainder.includes(data) ? remainder : data;
+    armPendingCompositionInput(committed);
     if (isUncomposedJamoRun(committed)) {
       // Jamo-only commits are not composition at all: Android WebKit and Gboard hand over one jamo
       // per composition and the browser drops the previous keystroke from the field before the next
@@ -3087,7 +3143,7 @@ export function RemoteTerminal({
     // even when no replay ever comes.
     clearDiscardedComposition();
     const committed = pendingCompositionInputRef.current;
-    pendingCompositionInputRef.current = null;
+    clearPendingCompositionInput();
     // Only a composition's own insertion can be the withdrawn preedit coming back. Text the user
     // inserted themselves - even the very text just withdrawn - must reach the PTY.
     if (withdrawn !== null && text === withdrawn && COMPOSITION_INPUT_TYPES.has(inputType)) {
@@ -3096,12 +3152,21 @@ export function RemoteTerminal({
     }
     // A commit is matched by text alone, not by input type like the cancelled hold above: the commit
     // was already sent, so failing to absorb its mirror doubles the syllable, while the hold guards
-    // text that must never be sent at all. An engine's own replay of a commit is the likelier case
-    // on this path, and nothing else inserts exactly the text just committed.
-    if (committed !== null && committed.length > 0 && text === committed) {
-      // The mirror of a commit the client already holds; the held jamo run survives it.
-      resetSinkField();
-      return;
+    // text that must never be sent at all. Android virtual keyboards (Gboard / Samsung Keyboard)
+    // can also coalesce the committed mirror with the next keystroke (e.g. space + digit -> " 1"
+    // or "word " + "2" -> "word 2") in a single input event, so strip an already-committed prefix
+    // and let only the new suffix flow through.
+    if (committed !== null && committed.length > 0) {
+      const normalizedText = text.replace(/\u00a0/g, " ");
+      const normalizedCommitted = committed.replace(/\u00a0/g, " ");
+      if (normalizedText === normalizedCommitted) {
+        // The mirror of a commit the client already holds; the held jamo run survives it.
+        resetSinkField();
+        return;
+      }
+      if (normalizedText.startsWith(normalizedCommitted)) {
+        sink.value = text.slice(committed.length);
+      }
     }
     // Anything but the commit's mirror is a fresh insertion, even right after compositionend: a
     // browser that sends no mirror (Chrome on Android) must not let the next keystroke skip the
@@ -3113,6 +3178,15 @@ export function RemoteTerminal({
   const sendKey = (key: string) => {
     // A held IME tail was typed first and must reach the PTY before this key.
     flushSinkText();
+
+    if (
+      (key === "\u001ba" || key === "alt-a") &&
+      pendingQuestionCountRef.current > 0 &&
+      onJumpToPendingQuestionsRef.current
+    ) {
+      onJumpToPendingQuestionsRef.current();
+      return;
+    }
 
     if (key === "ctrl-c") {
       if (generationRef.current !== null) {
@@ -3300,13 +3374,14 @@ export function RemoteTerminal({
   );
   const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null);
   const canRetryNow = !connected && !outcomeVisible && retryInSeconds !== null;
+  const hasPendingQuestions = pendingQuestionCount > 0 && Boolean(onJumpToPendingQuestions);
   // With its options hosted elsewhere and nothing to report, the header takes no row at all.
-  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow;
+  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow || hasPendingQuestions;
 
   return (
     <div className={`flex min-h-0 flex-col overflow-hidden bg-terminal text-chat-foreground ${embedded ? "h-full flex-1" : "h-[100dvh]"}`}>
       <div className={headerRow
-        ? `flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${showKeyDock && !showTitleBar ? "[@media(pointer:coarse)]:min-h-11" : ""}`
+        ? `flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${(showKeyDock && !showTitleBar) || hasPendingQuestions ? "[@media(pointer:coarse)]:min-h-11" : ""}`
         : "contents"}>
         {showTitleBar ? (
           <div className="flex min-w-0 items-center gap-2">
@@ -3330,6 +3405,28 @@ export function RemoteTerminal({
           </div>
         ) : null}
         <span className="flex shrink-0 items-center gap-2">
+          {hasPendingQuestions ? (
+            <button
+              type="button"
+              data-testid="remote-terminal-pending-questions-pill"
+              aria-label={`${pendingQuestionCount} pending ${pendingQuestionCount === 1 ? "question" : "questions"} — jump to answer`}
+              title="Jump to pending agent questions (Alt+A)"
+              onClick={() => {
+                haptic("selection");
+                onJumpToPendingQuestions?.();
+              }}
+              className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full border border-status-warning/40 bg-chat-surface-raised px-3 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <span className="size-2 shrink-0 rounded-full bg-status-warning" aria-hidden="true" />
+              <span>Questions</span>
+              <span
+                data-testid="remote-terminal-pending-questions-count"
+                className="inline-flex min-w-5 items-center justify-center rounded-full bg-status-warning/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-chat-foreground"
+              >
+                {pendingQuestionCount}
+              </span>
+            </button>
+          ) : null}
           <span
             data-testid="remote-terminal-connection-status"
             role="status"
@@ -3595,7 +3692,6 @@ export function RemoteTerminal({
             inputSinkRef.current?.focus();
             return;
           }
-          pendingCompositionInputRef.current = null;
           const ctrlChordChar =
             event.ctrlKey && !event.metaKey && !event.altKey
               ? physicalChordChar(event.key, event.nativeEvent.code)
@@ -3605,20 +3701,25 @@ export function RemoteTerminal({
             // Ctrl+V (with or without Shift) lets the native paste event run.
             if (ctrlChordChar === "c" && event.shiftKey) return;
             if (ctrlChordChar === "v") return;
+            clearPendingCompositionInput();
             event.preventDefault();
             sendKey(`ctrl-${ctrlChordChar}`);
           } else if (!event.metaKey) {
             const modifiedSequence = modifiedNavigationSequence(event.key, event.ctrlKey, event.altKey);
             if (modifiedSequence) {
+              clearPendingCompositionInput();
               event.preventDefault();
               sendKey(modifiedSequence);
             } else if (event.key === "Enter") {
+              clearPendingCompositionInput();
               event.preventDefault();
               sendKey("\r");
             } else if (event.key === "Tab" && event.shiftKey) {
+              clearPendingCompositionInput();
               event.preventDefault();
               sendKey("\u001b[Z");
             } else if (BROWSER_KEY_NAMES[event.key]) {
+              clearPendingCompositionInput();
               // Backspace/Delete belongs to the editable while it still holds a pending IME tail;
               // deleting echoed terminal content instead would lose what the user just typed.
               if (event.key === "Backspace" && dropHeldJamo()) {
@@ -3639,14 +3740,19 @@ export function RemoteTerminal({
                   event.shiftKey && metaChar >= "a" && metaChar <= "z"
                     ? metaChar.toUpperCase()
                     : metaChar;
+                clearPendingCompositionInput();
                 event.preventDefault();
                 sendKey(`alt-${cased}`);
               }
             } else if (event.key.length === 1 && !event.altKey && !event.ctrlKey) {
               // Let the editable element own printable input, including the key
               // that starts composition before the browser reports isComposing.
+              // Preserve pendingCompositionInputRef across synthetic non-229
+              // digit/printable keydowns that Android keyboards emit before the
+              // mirrored input event after compositionend.
               if (event.target === inputSinkRef.current) return;
               if (event.key.charCodeAt(0) <= 0x7f) {
+                clearPendingCompositionInput();
                 event.preventDefault();
                 sendKey(event.key);
               } else {
@@ -3666,7 +3772,7 @@ export function RemoteTerminal({
             "",
           );
         }}
-        className={`relative min-h-0 flex-1 ${followHostSize ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
+        className={`relative min-h-0 flex-1 ${allowHorizontalScroll ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
         style={{
           backgroundColor: settings.theme.background,
           color: settings.theme.foreground,
@@ -3674,7 +3780,7 @@ export function RemoteTerminal({
           fontSize: `${activeFontSize}px`,
           lineHeight: 1,
           whiteSpace: "pre",
-          touchAction: followHostSize ? "pan-x" : "none",
+          touchAction: allowHorizontalScroll ? "pan-x" : "none",
         }}
       >
         {outcomeVisible ? (
@@ -3911,7 +4017,7 @@ export function RemoteTerminal({
             lineHeight: 1,
           }}
           onCompositionStart={() => {
-            pendingCompositionInputRef.current = null;
+            clearPendingCompositionInput();
             clearDiscardedComposition();
             isComposingRef.current = true;
           }}
@@ -3936,7 +4042,7 @@ export function RemoteTerminal({
               flushSinkText();
             }
             isComposingRef.current = false;
-            pendingCompositionInputRef.current = null;
+            clearPendingCompositionInput();
           }}
         />
         {grid?.lines.map((line) => (

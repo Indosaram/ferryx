@@ -1295,6 +1295,7 @@ async fn test_upgrade_invalidation_allows_subsequent_write_to_reconnect_freshly(
             .send_interactive_request(DaemonRequest::Write {
                 session_id: session_id.into(),
                 data: b"fresh write".to_vec(),
+                expected_conversation_id: None,
             })
             .await
             .unwrap();
@@ -1305,7 +1306,7 @@ async fn test_upgrade_invalidation_allows_subsequent_write_to_reconnect_freshly(
         let mut connection = fixture.accept(false).await;
         assert!(matches!(
             read_request(&mut connection).await,
-            DaemonRequest::Write { ref session_id, ref data }
+            DaemonRequest::Write { ref session_id, ref data, .. }
                 if session_id == "test-reconnect-session" && data == b"fresh write"
         ));
         reply(&mut connection, json!({ "type": "writeOk" })).await;

@@ -363,6 +363,133 @@ describe("mobile terminal input lifecycle", () => {
     expect(sink()).toHaveValue("");
   });
 
+  describe("Android virtual-keyboard space+digit and IME regression", () => {
+    const sent = () => Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array));
+
+    it("strips already-committed space prefix when synthetic digit keydown interleaves before mirrored input", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      // Android Gboard / Samsung Keyboard emits a synthetic non-229 digit keydown before the
+      // coalesced input event that still carries the committed space prefix (" 1").
+      expect(fireEvent.keyDown(input, { key: "1", code: "Digit1", keyCode: 49 })).toBe(true);
+      fireEvent.input(input, { target: { value: " 1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual([" ", "1"]);
+      expect(sent().join("")).toBe(" 1");
+      expect(input).toHaveValue("");
+    });
+
+    it("strips already-committed word+space prefix on Android word+digit input", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: "word " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: "word " });
+      expect(fireEvent.keyDown(input, { key: "2", code: "Digit2", keyCode: 50 })).toBe(true);
+      fireEvent.input(input, { target: { value: "word 2" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["word ", "2"]);
+      expect(sent().join("")).toBe("word 2");
+      expect(input).toHaveValue("");
+    });
+
+    it("handles Samsung Keyboard / Gboard synthetic keydown interleaving across spaces, NBSP, and Unidentified keys", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      fireEvent.keyDown(input, { key: "3", code: "Digit3", keyCode: 51 });
+      fireEvent.input(input, { target: { value: " 3" }, inputType: "insertText" });
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      fireEvent.keyDown(input, { key: "Unidentified", keyCode: 0 });
+      fireEvent.input(input, { target: { value: "\u00a04" }, inputType: "insertText" });
+
+      expect(sent().join("")).toBe(" 3 4");
+      expect(input).toHaveValue("");
+    });
+
+    it("clears pendingCompositionInputRef cleanly on Escape so subsequent input is not swallowed or stripped", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: "한" }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: "한" });
+      fireEvent.keyDown(input, { key: "Escape", code: "Escape", keyCode: 27 });
+      fireEvent.input(input, { target: { value: "1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["한", "\u001b", "1"]);
+
+      // Also verify prefix stripping does not trigger after Escape cleared the pending commit.
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      fireEvent.keyDown(input, { key: "Escape", code: "Escape", keyCode: 27 });
+      fireEvent.input(input, { target: { value: " 1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["한", "\u001b", "1", " ", "\u001b", " 1"]);
+    });
+
+    it("expires unmirrored pendingCompositionInputRef on the next animation frame so a later identical keystroke is emitted", () => {
+      let scheduled: FrameRequestCallback | null = null;
+      vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+        scheduled = cb;
+        return 1;
+      }));
+      vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+
+      fireEvent.compositionStart(input);
+      fireEvent.input(input, { target: { value: " " }, isComposing: true, inputType: "insertCompositionText" });
+      fireEvent.compositionEnd(input, { data: " " });
+      expect(scheduled).not.toBeNull();
+
+      act(() => { scheduled?.(16); });
+      fireEvent.input(input, { target: { value: " " }, inputType: "insertText" });
+
+      expect(sent()).toEqual([" ", " "]);
+    });
+
+    it("preserves Korean Hangul jamo reassembly when the final jamo mirror coalesces with space and digit", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const input = sink();
+      const commitJamo = (jamo: string, mirrorValue = jamo) => {
+        fireEvent.compositionStart(input);
+        fireEvent.input(input, { target: { value: jamo }, isComposing: true, inputType: "insertCompositionText" });
+        fireEvent.compositionEnd(input, { data: jamo });
+        fireEvent.input(input, { target: { value: mirrorValue }, inputType: "insertFromComposition" });
+      };
+
+      for (const jamo of "ㅇㅣㄹㅓㅎㄱ") commitJamo(jamo);
+      // Final jamo mirror arrives coalesced with the trailing space.
+      commitJamo("ㅔ", "ㅔ ");
+      fireEvent.keyDown(input, { key: "1", code: "Digit1", keyCode: 49 });
+      fireEvent.input(input, { target: { value: "1" }, inputType: "insertText" });
+
+      expect(sent()).toEqual(["이렇게 ", "1"]);
+      expect(sent().join("")).toBe("이렇게 1");
+      expect(screen.queryByTestId("remote-terminal-preedit")).toBeNull();
+    });
+  });
+
   describe("mobile key dock modifiers", () => {
     const sent = () => Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array));
     const type = (value: string) => fireEvent.input(sink(), { target: { value }, inputType: "insertText" });
@@ -876,6 +1003,56 @@ describe("mobile terminal input lifecycle", () => {
     expect(grid().style.touchAction).toBe("pan-x");
   });
 
+  it("enables overflow-x-auto and pan-x when rendered grid width exceeds viewport width even when followHostSize is false", () => {
+    render(<RemoteTerminal sessionId="a" token="token-a" followHostSize={false} />);
+    act(() => Socket.latest.onopen?.());
+
+    // Initially no wide grid: horizontal overflow disabled, touchAction is "none".
+    expect(grid().className).toContain("overflow-hidden");
+    expect(grid().className).not.toContain("overflow-x-auto");
+    expect(grid().style.touchAction).toBe("none");
+
+    // Wide grid frame arrives during transient resize lag (120 cols * 10px = 1200px > viewport 800px).
+    act(() => {
+      Socket.latest.onmessage?.({
+        data: JSON.stringify({
+          type: "grid",
+          cols: 120,
+          rows: 24,
+          cursor: { x: 0, y: 0, visible: true, blinking: false, wideTail: false, visualStyle: "block" },
+          lines: [{ index: 0, runs: [{ text: "┌" + "─".repeat(118) + "┐", fg: null, bg: null, attrs: 0, cells: 120 }] }],
+        }),
+      } as MessageEvent);
+    });
+
+    expect(grid().className).toContain("overflow-x-auto");
+    expect(grid().className).toContain("overflow-y-hidden");
+    expect(grid().style.touchAction).toBe("pan-x");
+
+    // Multi-touch pinch-zoom still works while overflowing horizontally.
+    fireEvent.touchStart(grid(), { touches: [{ clientX: 100, clientY: 100 }, { clientX: 200, clientY: 100 }] });
+    fireEvent.touchMove(grid(), { touches: [{ clientX: 50, clientY: 100 }, { clientX: 250, clientY: 100 }] });
+    expect(screen.getByTestId("remote-terminal-gesture-hud")).toBeInTheDocument();
+    fireEvent.touchEnd(grid(), { touches: [], changedTouches: [{ clientX: 50, clientY: 100 }, { clientX: 250, clientY: 100 }] });
+
+    // Once host catches up to viewport width (80 cols * 10px = 800px <= viewport 800px), overflow-x-auto turns off.
+    act(() => {
+      Socket.latest.onmessage?.({
+        data: JSON.stringify({
+          type: "grid",
+          cols: 80,
+          rows: 24,
+          cursor: { x: 0, y: 0, visible: true, blinking: false, wideTail: false, visualStyle: "block" },
+          lines: [{ index: 0, runs: [{ text: "narrow", fg: null, bg: null, attrs: 0, cells: 6 }] }],
+        }),
+      } as MessageEvent);
+    });
+
+    expect(grid().className).toContain("overflow-hidden");
+    expect(grid().className).not.toContain("overflow-x-auto");
+    expect(grid().style.touchAction).toBe("none");
+  });
+
   describe("enhanced key dock wiring", () => {
     const sent = () => Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array));
     const dockKey = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
@@ -920,6 +1097,50 @@ describe("mobile terminal input lifecycle", () => {
       establishReady();
       dockKey("Backspace");
       expect(sent()).toEqual(["\u007f"]);
+    });
+
+    it("renders the compact pending-questions pill with count=2 and jumps on tap or Alt+A Agent/Q&A shortcut", () => {
+      const onJump = vi.fn();
+      render(
+        <RemoteTerminal
+          sessionId="a"
+          token="token-a"
+          pendingQuestionCount={2}
+          onJumpToPendingQuestions={onJump}
+        />,
+      );
+      establishReady();
+
+      const pill = screen.getByTestId("remote-terminal-pending-questions-pill");
+      expect(screen.getByTestId("remote-terminal-pending-questions-count")).toHaveTextContent("2");
+      expect(pill.className).toMatch(/min-h-11/);
+
+      // Tapping the pill jumps straight to the stacked agent question card without sending PTY bytes
+      fireEvent.click(pill);
+      expect(onJump).toHaveBeenCalledTimes(1);
+      expect(sent()).toEqual([]);
+
+      // Triggering the bound 질문 (Alt+A) shortcut from the Agent / Q&A pack also jumps to pending questions
+      dockKey("More keys");
+      fireEvent.click(screen.getByTestId("mobile-key-pack-agent-qa"));
+      dockKey("질문");
+      expect(onJump).toHaveBeenCalledTimes(2);
+      expect(sent()).toEqual([]);
+
+      window.localStorage.clear();
+    });
+
+    it("sends raw Alt+A bytes to PTY when no pending questions are waiting", () => {
+      window.localStorage.clear();
+      render(<RemoteTerminal sessionId="a" token="token-a" pendingQuestionCount={0} />);
+      establishReady();
+
+      expect(screen.queryByTestId("remote-terminal-pending-questions-pill")).toBeNull();
+      dockKey("More keys");
+      fireEvent.click(screen.getByTestId("mobile-key-pack-agent-qa"));
+      dockKey("질문");
+      expect(sent()).toEqual(["\u001ba"]);
+      window.localStorage.clear();
     });
   });
 

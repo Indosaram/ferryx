@@ -329,6 +329,7 @@ async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_
             DaemonRequest::Write {
                 session_id: session_id.clone(),
                 data: b"printf 'BEFORE_%s\\n' 'DECISION'\n".to_vec(),
+                expected_conversation_id: None,
             }
         )
         .await,
@@ -462,6 +463,7 @@ async fn successor_dying_after_the_decision_leaves_the_predecessor_unable_to_res
         DaemonRequest::Write {
             session_id: session_id.clone(),
             data: b"x".to_vec(),
+            expected_conversation_id: None,
         },
     ] {
         match exchange(&server, request).await {

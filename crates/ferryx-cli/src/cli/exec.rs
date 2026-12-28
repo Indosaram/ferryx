@@ -107,6 +107,9 @@ pub fn parse_exec_cli(args: &[String]) -> Result<ExecCliCommand, String> {
 }
 
 pub fn run_exec_cli(args: &[String]) -> i32 {
+    if crate::cli::exec_jobs::is_exec_job_invocation(args) {
+        return crate::cli::exec_jobs::run_exec_jobs_cli(args);
+    }
     let command = match parse_exec_cli(args) {
         Ok(cmd) => cmd,
         Err(msg) => {

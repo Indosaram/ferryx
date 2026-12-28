@@ -894,7 +894,14 @@ impl DaemonServer {
                     )
                 })
                 .and_then(|observation| observation.last_action);
+            let session_id = state.session_id.clone();
             states.publish_canonical_with_action(state, last_action);
+            if let Some(current) = states.current(&session_id) {
+                self.remote_state.agent_events.set_provider_session_id(
+                    &session_id,
+                    current.provider_session.as_ref().map(|s| s.id.as_str()),
+                );
+            }
             if let Some(line) = line {
                 if line.turn_failed {
                     let observers = &self.remote_state.agent_observers;

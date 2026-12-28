@@ -291,6 +291,15 @@ pub fn refusal(code: ScopeErrorCode, message: impl Into<String>) -> ScopeError {
 /// the provider's declared capabilities (`agent_detect::adapter`), not from the fact that agent
 /// control can type into the pane: control of a pane is not control of a conversation.
 ///
+/// Conversation-identity precondition invariant: callers that supply `expected_conversation_id`
+/// on `AgentControlOp::{Send, Deliver, ScheduledSend}` or MCP `ferryx_terminal_write` are guarded
+/// against silent conversation/session rotation on the same PTY pane. The daemon checks the
+/// latest observed `provider_session_id` before typing a single byte and fails closed with
+/// `CONVERSATION_MISMATCH` (`{ expected, actual }`) or `CONVERSATION_IDENTITY_UNKNOWN` (and
+/// remote paired hosts without `AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY` fail closed with
+/// `CAPABILITY_UNSUPPORTED`), while callers omitting `expected_conversation_id` preserve existing
+/// behavior.
+///
 /// Refusals are typed and non-retryable: a provider that did not declare rollback will not
 /// declare it on the next attempt. An unknown provider is refused as well - a missing manifest is
 /// not evidence that a conversation can be rewound.
@@ -370,10 +379,12 @@ impl AgentControlAudit {
     }
 }
 
-/// Whether the machine's agent-control switch governs `op`. An ask types nothing and is how an
-/// agent reaches the person at all, so it stays allowed while the switch is off (A7).
+/// Whether the machine's agent-control switch governs `op`. A plain inbox ask types nothing and is
+/// how an agent reaches the person at all, so it stays allowed while the switch is off (A7). When
+/// `deliver_to_session` is `true`, the ask delivers the clicked answer into the pane via `Deliver`
+/// and MUST be governed by the exact same agent-control/pane-write switch as `Deliver`.
 pub fn governed_by_switch(op: &AgentControlOp) -> bool {
-    !matches!(op, AgentControlOp::Ask(_))
+    !matches!(op, AgentControlOp::Ask(payload) if !payload.deliver_to_session)
 }
 
 /// [`authorize_agent_control`] for one operation: the device's scope and permission always
@@ -592,6 +603,7 @@ mod tests {
             session_id: "s".into(),
             text: "run   the\ntests\n".into(),
             request_id: None,
+            expected_conversation_id: None,
         };
         let record = AuditRecord::for_op("hub", &send, "OK");
         assert_eq!(record.text.as_deref(), Some("run the tests"));
@@ -602,6 +614,7 @@ mod tests {
             session_id: "s".into(),
             text: "x".repeat(400),
             request_id: None,
+            expected_conversation_id: None,
         };
         let excerpt = audit_text(&long).unwrap();
         assert_eq!(excerpt.chars().count(), AUDIT_TEXT_MAX_CHARS);
@@ -640,5 +653,82 @@ mod tests {
         );
         assert_eq!(read.text, None);
         assert!(!read.is_input());
+    }
+
+    #[test]
+    fn ask_user_deliver_to_session_policy_parity() {
+        use ferryx_agent_control_proto::{AskHold, AskPayload};
+
+        let plain_ask = AgentControlOp::Ask(AskPayload {
+            request_id: "ask-plain".into(),
+            session_id: "s-1".into(),
+            question: "Which branch?".into(),
+            options: vec!["main".into(), "dev".into()],
+            expires_at_ms: None,
+            deliver_to_session: false,
+            expected_conversation_id: None,
+            hold: AskHold {
+                blocking: true,
+                replace_key: None,
+                secret_request: None,
+            },
+        });
+        let deliver_ask = AgentControlOp::Ask(AskPayload {
+            request_id: "ask-deliver".into(),
+            session_id: "s-1".into(),
+            question: "Deploy?".into(),
+            options: vec!["Yes".into(), "No".into()],
+            expires_at_ms: None,
+            deliver_to_session: true,
+            expected_conversation_id: Some("conv-A".into()),
+            hold: AskHold {
+                blocking: true,
+                replace_key: None,
+                secret_request: None,
+            },
+        });
+        let deliver_op = AgentControlOp::Deliver {
+            session_id: "s-1".into(),
+            text: "Yes".into(),
+            request_id: "del-1".into(),
+            observe_ms: 0,
+            expected_conversation_id: Some("conv-A".into()),
+        };
+
+        let control_machine = device(DevicePermission::Control, DeviceAccessScope::Machine);
+        let view_machine = device(DevicePermission::View, DeviceAccessScope::Machine);
+        let control_mirror = device(DevicePermission::Control, DeviceAccessScope::Mirror);
+
+        // Plain Ask is NOT governed by the switch: allowed even when PTY typing is disabled.
+        assert!(!governed_by_switch(&plain_ask));
+        assert!(authorize_agent_control_op(&control_machine, &plain_ask, false).is_ok());
+
+        // Ask with deliver_to_session: true MUST enforce the exact same policy as Deliver:
+        // governed by switch, forbidden when switch off, forbidden for View/Mirror, allowed for Machine+Control+switch on.
+        assert!(governed_by_switch(&deliver_ask));
+        assert_eq!(governed_by_switch(&deliver_ask), governed_by_switch(&deliver_op));
+
+        for (dev, allowed) in [
+            (&control_machine, false),
+            (&control_machine, true),
+            (&view_machine, true),
+            (&view_machine, false),
+            (&control_mirror, true),
+        ] {
+            let ask_res = authorize_agent_control_op(dev, &deliver_ask, allowed);
+            let del_res = authorize_agent_control_op(dev, &deliver_op, allowed);
+            assert_eq!(
+                ask_res.is_ok(),
+                del_res.is_ok(),
+                "deliver_to_session Ask must match Deliver policy for {dev:?} allowed={allowed}"
+            );
+            if let (Err(a_err), Err(d_err)) = (ask_res, del_res) {
+                assert_eq!(a_err.code, d_err.code);
+            }
+        }
+        assert!(authorize_agent_control_op(&control_machine, &deliver_ask, false).is_err());
+        assert!(authorize_agent_control_op(&view_machine, &deliver_ask, true).is_err());
+        assert!(authorize_agent_control_op(&control_mirror, &deliver_ask, true).is_err());
+        assert!(authorize_agent_control_op(&control_machine, &deliver_ask, true).is_ok());
     }
 }

@@ -350,11 +350,20 @@ async fn handle_mcp_post(
                         duration_ms,
                         Some(tool_err.error_code.clone()),
                     ));
+                    let mut data = serde_json::Map::new();
+                    data.insert("code".into(), json!(tool_err.error_code));
+                    if let Some(Value::Object(extra)) = tool_err.details {
+                        for (k, v) in extra {
+                            if k != "code" {
+                                data.insert(k, v);
+                            }
+                        }
+                    }
                     let resp = JsonRpcResponse::err(
                         req_id,
                         tool_err.rpc_code,
                         tool_err.message,
-                        Some(json!({ "code": tool_err.error_code })),
+                        Some(Value::Object(data)),
                     );
                     (StatusCode::OK, Json(resp)).into_response()
                 }

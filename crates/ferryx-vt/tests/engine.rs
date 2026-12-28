@@ -215,7 +215,8 @@ fn compress_step_drains_without_changing_replicated_state() {
 
 #[test]
 fn rewrites_are_reported() {
-    let cases: [(&str, &[u8], Option<(u16, u16)>); 4] = [
+    type RewriteCase<'a> = (&'a str, &'a [u8], Option<(u16, u16)>);
+    let cases: [RewriteCase<'_>; 4] = [
         ("ED3", b"\x1b[3J", None),
         ("RIS", b"\x1bc", None),
         ("alt screen", b"\x1b[?1049h", None),

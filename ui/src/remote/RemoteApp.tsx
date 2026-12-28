@@ -103,7 +103,7 @@ import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
 import { forgetPhoneAlerts, muteSessionPush, type PushRequest } from "../lib/pushSubscription";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
-import { DecisionFocusContext, useDecisionDeepLink, type DecisionFocus } from "./decisionDeepLink";
+import { backendSessionId, DecisionFocusContext, useDecisionDeepLink, type DecisionFocus } from "./decisionDeepLink";
 import { usePanelPresence } from "./panelPresence";
 import { SessionMuteContext, type SessionMute } from "./sessionMute";
 import { capRetainedMessages } from "./agentConversation";
@@ -341,6 +341,12 @@ import {
   type BrowserSessionSummary,
   type HostRequest,
 } from "./headlessBrowserApi";
+import {
+  doneBrowserHandoff,
+  parseBrowserHandoffFrame,
+  type BrowserHandoffRecord,
+} from "./browserHandoff";
+import { RemoteBrowserHandoffBanner } from "./RemoteBrowserHandoffBanner";
 import { directSidebarInventory } from "./directSidebarInventory";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
 import { AccountButton } from "./home/AccountButton";
@@ -2407,6 +2413,9 @@ export const RemoteHostConnection: React.FC<{
   const [browserSessions, setBrowserSessions] = useState<Array<{ browserId: string; title?: string; url?: string }>>([]);
   const [selectedBrowserId, setSelectedBrowserId] = useState<string | null>(null);
   const [browserListFailed, setBrowserListFailed] = useState(false);
+  const [browserHandoffs, setBrowserHandoffs] = useState<BrowserHandoffRecord[]>([]);
+  const [handoffBusyBrowserId, setHandoffBusyBrowserId] = useState<string | null>(null);
+  const [handoffErrorMessage, setHandoffErrorMessage] = useState<string | null>(null);
   // First render always speaks to the relay; a verified probe swaps this for a direct endpoint.
   const [transport, setTransport] = useState<CandidateEndpoint>(() => relayEndpoint(relayUrl));
   const remoteHostState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
@@ -3170,6 +3179,43 @@ export const RemoteHostConnection: React.FC<{
   const subscribeBrowserEvents = useCallback(
     (handler: (frame: unknown) => void) => supervisorBus.subscribe(browserEventsMachine, handler),
     [supervisorBus, browserEventsMachine],
+  );
+  useEffect(() => {
+    if (!token) {
+      setBrowserHandoffs([]);
+      return;
+    }
+    return subscribeBrowserEvents((frame) => {
+      const record = parseBrowserHandoffFrame(frame);
+      if (!record) return;
+      setBrowserHandoffs((current) => {
+        const filtered = current.filter((item) => item.browserId !== record.browserId);
+        return record.status === "pending" ? [record, ...filtered] : filtered;
+      });
+    });
+  }, [token, subscribeBrowserEvents]);
+  const handleBrowserHandoffTakeOver = useCallback((browserId: string) => {
+    setHandoffErrorMessage(null);
+    setSelectedBrowserId(browserId);
+    setViewMode("browser");
+  }, []);
+  const handleBrowserHandoffResolve = useCallback(
+    async (browserId: string, outcome: "complete" | "cancel") => {
+      setHandoffBusyBrowserId(browserId);
+      setHandoffErrorMessage(null);
+      try {
+        const updated = await doneBrowserHandoff(browserHostRequest, browserId, outcome);
+        setBrowserHandoffs((current) =>
+          current.filter((item) => item.browserId !== updated.browserId),
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Failed to update browser handoff";
+        setHandoffErrorMessage(message);
+      } finally {
+        setHandoffBusyBrowserId((current) => (current === browserId ? null : current));
+      }
+    },
+    [browserHostRequest],
   );
   const handleBrowserTabOpened = useCallback((session: BrowserSessionSummary) => {
     setBrowserSessions((current) =>
@@ -8337,6 +8383,26 @@ export const RemoteHostConnection: React.FC<{
     if (phoneHome) phoneNav.selectTab("supervisor");
     else if (desktopSidebar) setRequestedSidebarView((prev) => ({ view: "supervisor", nonce: (prev?.nonce ?? 0) + 1 }));
   }, [phoneHome, phoneNav.selectTab, desktopSidebar]);
+  const terminalPendingQuestionCount = useMemo(() => {
+    const decisions = panelState.kind === "ready" ? panelState.snapshot.decisions : [];
+    const currentInPanel = Boolean(
+      effectiveSessionId &&
+      decisions.some((decision) => backendSessionId(decision.sessionRef) === effectiveSessionId),
+    );
+    return decisions.length + (chatPrompt !== null && !currentInPanel ? 1 : 0);
+  }, [chatPrompt, effectiveSessionId, panelState]);
+  const handleJumpToPendingQuestions = useCallback(() => {
+    if (chatPrompt !== null) {
+      setViewMode("chat");
+      return;
+    }
+    const firstDecision = panelState.kind === "ready" ? panelState.snapshot.decisions[0] : undefined;
+    if (firstDecision) {
+      showPanelForDecision({ sessionRef: firstDecision.sessionRef, seq: Date.now(), panel: "decision" });
+      return;
+    }
+    setViewMode("chat");
+  }, [chatPrompt, panelState, showPanelForDecision]);
   const decisionFocus = useDecisionDeepLink(showPanelForDecision, (expired) => {
     if (!expired.sessionRef) return;
     // The phone's Supervisor screen is only the chat: the supervisor says it there.
@@ -10044,6 +10110,14 @@ export const RemoteHostConnection: React.FC<{
           ) : null}
         </div>
       ) : null}
+      <RemoteBrowserHandoffBanner
+        handoffs={browserHandoffs}
+        busyBrowserId={handoffBusyBrowserId}
+        errorMessage={handoffErrorMessage}
+        onTakeOver={handleBrowserHandoffTakeOver}
+        onDone={(id) => handleBrowserHandoffResolve(id, "complete")}
+        onCancel={(id) => handleBrowserHandoffResolve(id, "cancel")}
+      />
       <RemoteWorkspaceMirror
         model={effectiveModel}
         pending={pending}
@@ -10402,6 +10476,8 @@ export const RemoteHostConnection: React.FC<{
               connectionNoticeShown={Boolean(connectionStripModel && token)}
               optionsContainer={desktopSidebar ? undefined : terminalOptionsSlot}
               onOptionsClose={() => setMenuOpen(false)}
+              pendingQuestionCount={terminalPendingQuestionCount}
+              onJumpToPendingQuestions={handleJumpToPendingQuestions}
             />
           ) : null}
       </RemoteWorkspaceMirror>

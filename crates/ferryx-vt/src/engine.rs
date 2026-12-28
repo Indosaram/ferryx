@@ -18,6 +18,8 @@ pub const TITLE_MAX: usize = 4096;
 pub const URI_MAX: usize = 2048;
 pub const LINKS_MAX: usize = 1024;
 pub const DEFAULT_SCROLLBACK_LINES: usize = 50_000;
+pub const DEFAULT_CELL_WIDTH_PX: u32 = 8;
+pub const DEFAULT_CELL_HEIGHT_PX: u32 = 16;
 /// Kitty image storage limit per screen, in bytes. Same value as
 /// `IMAGE_LIMIT` in src-tauri/src/native_terminal/png_decoder.rs (src-tauri does
 /// not depend on this crate, so the value is duplicated; keep both equal).
@@ -29,11 +31,12 @@ pub enum Effect {
     Ui(UiEventKind),
 }
 
-#[derive(Default)]
 struct Sink {
     effects: Vec<Effect>,
     cols: u16,
     rows: u16,
+    cell_width: u32,
+    cell_height: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,8 +109,8 @@ unsafe extern "C" fn on_size(_t: Terminal, ud: *mut c_void, out: *mut SizeReport
         *out = SizeReport {
             rows: sink.rows,
             columns: sink.cols,
-            cell_width: 8,
-            cell_height: 16,
+            cell_width: sink.cell_width,
+            cell_height: sink.cell_height,
         }
     };
     true
@@ -220,6 +223,8 @@ impl VtEngine {
             effects: Vec::new(),
             cols,
             rows,
+            cell_width: DEFAULT_CELL_WIDTH_PX,
+            cell_height: DEFAULT_CELL_HEIGHT_PX,
         });
         let ud = &mut *sink as *mut Sink as *const c_void;
         unsafe {
@@ -314,13 +319,35 @@ impl VtEngine {
         self.observe()
     }
 
+    pub fn cell_metrics(&self) -> (u32, u32) {
+        (self.sink.cell_width, self.sink.cell_height)
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) -> Step {
+        self.resize_with_cell_metrics(cols, rows, None)
+    }
+
+    pub fn resize_with_cell_metrics(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_px: Option<(u32, u32)>,
+    ) -> Step {
         let (cols, rows) = normalize_size(cols, rows);
+        let (cell_width, cell_height) = match cell_px {
+            Some((cw, ch)) => (
+                if cw == 0 { DEFAULT_CELL_WIDTH_PX } else { cw },
+                if ch == 0 { DEFAULT_CELL_HEIGHT_PX } else { ch },
+            ),
+            None => (self.sink.cell_width, self.sink.cell_height),
+        };
         self.sink.cols = cols;
         self.sink.rows = rows;
+        self.sink.cell_width = cell_width;
+        self.sink.cell_height = cell_height;
         unsafe {
             check(
-                ghostty_terminal_resize(self.term, cols, rows, 8, 16),
+                ghostty_terminal_resize(self.term, cols, rows, cell_width, cell_height),
                 "resize",
             )
         };
@@ -342,7 +369,7 @@ impl VtEngine {
         let row = self.read_row(tag, y, cols, &mut links);
         let mut w = Vec::new();
         fxsh::Codec::enc(&row, &mut w);
-        for (_, uri) in &links.uris {
+        for uri in links.uris.values() {
             w.extend_from_slice(uri.as_bytes());
         }
         xxhash_rust::xxh3::xxh3_64(&w)
@@ -891,8 +918,21 @@ impl HostTerminal {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Advance {
-        let step = self.engine.resize(cols, rows);
+        self.resize_with_cell_metrics(cols, rows, None)
+    }
+
+    pub fn resize_with_cell_metrics(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_px: Option<(u32, u32)>,
+    ) -> Advance {
+        let step = self.engine.resize_with_cell_metrics(cols, rows, cell_px);
         self.advance(step)
+    }
+
+    pub fn cell_metrics(&self) -> (u32, u32) {
+        self.engine.cell_metrics()
     }
 
     fn advance(&mut self, step: Step) -> Advance {
@@ -1139,7 +1179,7 @@ mod tests {
 
     fn reference_non_scrollback_len(r: &Replica) -> usize {
         let screen: usize = r.screen.iter().map(codec_len).sum();
-        let links: usize = r.hyperlinks.iter().map(|(_, u)| 8 + u.len()).sum();
+        let links: usize = r.hyperlinks.values().map(|u| 8 + u.len()).sum();
         256 + screen
             + codec_len(&r.cursor)
             + codec_len(&r.modes)
@@ -1194,5 +1234,32 @@ mod tests {
             t.non_scrollback_len(),
             reference_non_scrollback_len(&t.replica)
         );
+    }
+
+    #[test]
+    fn resize_uses_caller_cell_metrics_and_defaults_when_omitted() {
+        let mut t = HostTerminal::new(80, 24, 100);
+        assert_eq!(
+            t.cell_metrics(),
+            (DEFAULT_CELL_WIDTH_PX, DEFAULT_CELL_HEIGHT_PX)
+        );
+
+        // CSI 16 t queries cell size in pixels: response is CSI 6 ; height ; width t.
+        let default_reply = t.feed(b"\x1b[16t");
+        assert_eq!(default_reply.vt_replies, vec![b"\x1b[6;16;8t".to_vec()]);
+
+        // Caller-provided cell metrics propagate to ghostty_terminal_resize and size reports.
+        let _ = t.resize_with_cell_metrics(100, 30, Some((11, 22)));
+        assert_eq!(t.cell_metrics(), (11, 22));
+        let custom_reply = t.feed(b"\x1b[16t");
+        assert_eq!(custom_reply.vt_replies, vec![b"\x1b[6;22;11t".to_vec()]);
+
+        // Omitting cell metrics on subsequent resize preserves the active metrics.
+        let _ = t.resize(90, 25);
+        assert_eq!(t.cell_metrics(), (11, 22));
+
+        // Zero cell metrics safely fall back to defaults (8, 16).
+        let _ = t.resize_with_cell_metrics(80, 24, Some((0, 0)));
+        assert_eq!(t.cell_metrics(), (8, 16));
     }
 }
