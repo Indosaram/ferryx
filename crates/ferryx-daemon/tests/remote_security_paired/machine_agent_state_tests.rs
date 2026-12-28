@@ -1149,6 +1149,29 @@ async fn a_close_of_an_unreachable_owner_is_sent_once_after_a_daemon_restart() {
         .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
         let pending = desktop.session_service().close_intents().await;
         anyhow::ensure!(pending.len() == 1);
+        // A restart ends the running send and what it queued on the resumable tunnel. Here
+        // both belong to this test's process: left alone, the old request reaches the owner
+        // when it returns, beside the new daemon's.
+        let descriptor = desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&local)
+            .ok_or_else(|| anyhow::anyhow!("descriptor"))?;
+        crate::paired_host::secure_http::pause_machine_for_test(
+            &fixture.origin,
+            &descriptor.host_id,
+            &descriptor.target.machine_id,
+            Duration::ZERO,
+        );
+        let old = desktop.session_service().clone();
+        old.expire_close_send_for_test(&descriptor.host_id);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while old.close_senders_for_test(&descriptor.host_id) > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        drop(old);
         drop(desktop);
 
         let desktop = desktop_daemon(&fixture, root.path());
@@ -1182,7 +1205,19 @@ async fn a_close_whose_answer_was_lost_is_resent_with_its_id_after_a_restart_and
     let outcome = async {
         let (desktop, local, remote) = pane_on_host(&fixture, root.path()).await?;
         let sessions = desktop.session_service().clone();
-        let mut held = fixture.host.session_service().hold_machine_closes_for_test();
+        let owner = fixture.host.session_service();
+        let mut held = owner.hold_machine_closes_for_test();
+        // Holds the owner's answer after the close has run. The gateway drops a close whose
+        // caller left before it ran, so losing the answer any earlier loses the close too.
+        let (ran, mut has_run) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        *owner.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase: &str| {
+            if phase == "sessionBeforeResponse" {
+                let _ = ran.send(());
+                let _ = released.lock().unwrap().recv();
+            }
+        }));
         let closing = tokio::spawn({
             let sessions = sessions.clone();
             async move {
@@ -1193,23 +1228,27 @@ async fn a_close_whose_answer_was_lost_is_resent_with_its_id_after_a_restart_and
             }
         });
         let (first, reply) = tokio::time::timeout(Duration::from_secs(30), held.recv())
-            .await?
+            .await
+            .map_err(|_| anyhow::anyhow!("the close never reached the owner"))?
             .ok_or_else(|| anyhow::anyhow!("hook closed"))?;
-        let host_id = sessions.close_intents().await.remove(0).host_id;
-        // The owner goes on to execute the close, and the sender gives up before it hears so.
-        // Nothing is awaited between the two, so the answer cannot arrive first.
         let _ = reply.send(Ok(()));
+        tokio::time::timeout(Duration::from_secs(30), has_run.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("the owner never finished the close"))?;
+        let host_id = sessions.close_intents().await.remove(0).host_id;
         sessions.expire_close_send_for_test(&host_id);
         tokio::time::timeout(Duration::from_secs(30), closing)
-            .await??
+            .await
+            .map_err(|_| anyhow::anyhow!("the user's close never returned"))??
             .map_err(anyhow::Error::msg)?;
         let pending = sessions.close_intents().await;
         anyhow::ensure!(
             pending.len() == 1 && pending[0].request_id == first,
             "{pending:?}"
         );
+        *owner.workspace_service.transaction_probe.write() = None;
+        drop(release);
 
-        let owner = fixture.host.session_service();
         let devices = fixture.host_state.auth_manager.list_devices();
         let outcome_of = |request: &str| {
             devices.iter().find_map(|device| {
@@ -1221,17 +1260,9 @@ async fn a_close_whose_answer_was_lost_is_resent_with_its_id_after_a_restart_and
                     .flatten()
             })
         };
-        let executed = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Some(record) =
-                    outcome_of(&first).filter(|record| record.completed_at.is_some())
-                {
-                    return record;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        let executed = outcome_of(&first)
+            .filter(|record| record.completed_at.is_some())
+            .ok_or_else(|| anyhow::anyhow!("the close is not journaled as run"))?;
         anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
         drop(sessions);
         drop(desktop);
