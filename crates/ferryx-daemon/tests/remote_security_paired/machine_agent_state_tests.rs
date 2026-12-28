@@ -2893,19 +2893,7 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
     let workspace = ssh_target_project(root.path());
     let fixture = Fixture::new(root.path()).await.unwrap();
     let outcome = async {
-        let pane = restored_pane(
-            &fixture,
-            root.path(),
-            &workspace,
-            &root.path().join("unused_descriptors.json"),
-        )
-        .await?;
-        let host = fixture
-            .paired_service
-            .list()
-            .await
-            .map_err(|error| anyhow::anyhow!("list: {}", error.code))?
-            .remove(0);
+        let host = fixture.pair().await?;
         fixture
             .paired_service
             .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
@@ -2916,18 +2904,51 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         let (second, _) = ssh_desktop(&fixture, &root.path().join("second"), &workspace);
         let target = fixture.host.session_service();
 
-        // The first desktop's own pane, shown by a document it kept before the target had one.
-        let lost = pane
-            .desktop
-            .terminal_service()
-            .paired()
-            .descriptor(&pane.old)
-            .expect("descriptor");
+        // Two sessions running on the target. The first desktop already shows one of them, in a
+        // document it kept before the target had one.
+        let create = || async {
+            let created = MachineClient::new()
+                .execute(
+                    &fixture.paired_service,
+                    OperationRequest {
+                        host_id: host.host_id.clone(),
+                        generation: host.generation,
+                        operation: Operation::CreateSession {
+                            request: m::CreateSessionRequest {
+                                request_id: uuid::Uuid::new_v4().to_string(),
+                                workspace_id: remote_id.clone(),
+                                worktree: None,
+                                worktree_path: None,
+                                cols: 80,
+                                rows: 24,
+                                inherit_from_session_id: None,
+                                cwd_relative: None,
+                                startup: m::Startup::Shell,
+                                shell: None,
+                            },
+                        },
+                    },
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+            match created.result {
+                OperationResult::CreateSession(session) => Ok(session),
+                other => anyhow::bail!("expected a session, got {other:?}"),
+            }
+        };
+        let shown = create().await?;
+        let unseen = create().await?;
+        let own = Descriptor {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            target: shown.target.clone(),
+            after_sequence: None,
+        };
         let proxy = first
             .terminal_service()
             .paired()
             .install(
-                Proxy::new(lost.clone(), first.terminal_service().output_hub().clone()).unwrap(),
+                Proxy::new(own.clone(), first.terminal_service().output_hub().clone()).unwrap(),
             )
             .unwrap();
         first
@@ -2948,13 +2969,13 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
         assert_eq!(leaf_session(&seeded), proxy);
         assert_eq!(seeded.revision, 1);
         let held = target.layout_for(&remote_id, None);
-        assert_eq!(leaf_session(&held), lost.target.session_id);
+        assert_eq!(leaf_session(&held), own.target.session_id);
         let other = second.session_service().read_layout(&ssh_id, None).await;
         assert_eq!(other.revision, 1);
         assert_eq!(leaf_session(&other), proxy);
 
         // The target now shows a session this desktop has no pane for.
-        let restored = &pane.restored.target.session_id;
+        let restored = &unseen.target.session_id;
         target
             .put_layout_for(&remote_id, None, 1, one_leaf(restored))
             .await
@@ -2968,7 +2989,7 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
                 .descriptor(&opened)
                 .expect("proxy of the new session")
                 .target,
-            pane.restored.target
+            unseen.target
         );
         second
             .session_service()
