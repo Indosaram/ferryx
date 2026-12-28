@@ -1378,6 +1378,10 @@ pub async fn sidebar(State(state): State<Arc<RemoteGatewayState>>, headers: Head
                     model
                 });
                 let mut body = serde_json::json!({ "model": model });
+                // The saved rows stay; the reader overlays what the owner daemon holds now.
+                if !services.workspaces.sidebar.desktop_connected() {
+                    body["live"] = false.into();
+                }
                 if let Some(lifecycle) = lifecycle {
                     body["lifecycle"] = lifecycle;
                 }

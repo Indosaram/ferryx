@@ -197,6 +197,20 @@ describe("useRemoteSidebarModel", () => {
     await waitFor(() => expect(m.sidebarFetches()).toBe(2));
   });
 
+  it("reads a saved model again when a view changes with no desktop window", async () => {
+    const m = fakeMachine(() => ({
+      ...inventoryRoutes,
+      "/api/v1/workspace/sidebar": json(200, { model: published(1, "saved"), live: false }),
+    }));
+    const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));
+    await waitFor(() => expect(result.current[0]?.state).toBe("ok"));
+    expect(result.current[0]?.model?.live).toBe(false);
+
+    m.emit({ type: "inventoryInvalidated", workspaceId: "ferryx" });
+
+    await waitFor(() => expect(m.sidebarFetches()).toBe(2));
+  });
+
   it("falls back to the inventory when the desktop predates the sidebar route", async () => {
     const m = fakeMachine(() => inventoryRoutes);
     const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));

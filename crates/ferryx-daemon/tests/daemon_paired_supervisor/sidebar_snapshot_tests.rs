@@ -313,6 +313,12 @@ async fn sidebar_snapshot_never_reloads_live_signals_from_disk() {
             served.get("signals").is_none(),
             "a previous desktop session's live state is not served: {served}"
         );
+        // The route marks this model not live until a window of the new daemon connects.
+        assert!(!reloaded.desktop_connected());
+        reloaded.desktop_stream_opened(&events);
+        assert!(reloaded.desktop_connected());
+        reloaded.desktop_stream_closed(&events).unwrap();
+        assert!(!reloaded.desktop_connected());
         assert_eq!(
             served["projects"][0]["label"], "published",
             "the structure persists"

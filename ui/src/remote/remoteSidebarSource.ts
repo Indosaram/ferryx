@@ -2,6 +2,7 @@
 // desktop has not published one (or predates the route), the same model rebuilt with the shared
 // builder from the machine's project inventory.
 import { buildSidebarModel, worktreeActivityKey, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { applyOwnerOrder } from "../components/sidebar/ownerOrder";
 import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
@@ -205,7 +206,8 @@ function sshProjectsOf(state: unknown, known: ReadonlySet<string>): RegisteredPr
 
 const sidebarAutoScopeUnsupportedFetch = new WeakSet<object>();
 
-async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
+/** What the owner daemon itself holds: its projects, their worktrees, and its order and unread marks. */
+async function readOwner(fetchLike: SidebarFetch) {
   let catalog: UnknownRecord;
   if (sidebarAutoScopeUnsupportedFetch.has(fetchLike)) {
     catalog = await requireOk(fetchLike, "/api/v1/workspace/projects");
@@ -268,7 +270,11 @@ async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, ready.length) }, worker));
-  const stateAnswer = await stateRequest;
+  return { parsed, rows, ownerOrders, unreadKeys, listingFailures, stateAnswer: await stateRequest };
+}
+
+async function inventoryModel(fetchLike: SidebarFetch): Promise<SidebarModel> {
+  const { parsed, rows, ownerOrders, unreadKeys, listingFailures, stateAnswer } = await readOwner(fetchLike);
   const projects = parsed.map((entry) => entry.project);
   const ssh = stateAnswer && ok(stateAnswer) ? sshProjectsOf(stateAnswer.data, new Set(projects.map((p) => p.workspaceId))) : [];
   const model = buildSidebarModel({
@@ -316,6 +322,41 @@ async function showsLeaf(
   return Array.isArray(tabs) && tabs.some((tab) => has(objectOf(tab)?.paneTree));
 }
 
+/**
+ * The saved desktop model once no desktop is connected. It keeps every row only the desktop knows
+ * (paired hosts, labels, groups) and takes the owner's current order and unread marks over it.
+ */
+async function savedModel(fetchLike: SidebarFetch, saved: SidebarModel): Promise<SidebarModel> {
+  const model: SidebarModel = { ...saved, live: false };
+  let owner: Awaited<ReturnType<typeof readOwner>>;
+  try {
+    owner = await readOwner(fetchLike);
+  } catch (error) {
+    // The saved rows stay on screen; the next change event reads the owner again.
+    if (error instanceof SidebarRequestError) return model;
+    throw error;
+  }
+  const { parsed, rows, ownerOrders, unreadKeys } = owner;
+  const projects = parsed.map((entry) => entry.project);
+  const ordered: SidebarModel = {
+    ...model,
+    projects: model.projects.map((project) => {
+      const nodes = new Map(project.worktrees.map((node) => {
+        const listed = rows[node.workspaceId]?.find((row) => row.path === node.path);
+        const row: Worktree = {
+          ...(listed ?? { path: node.path, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null }),
+          workspaceId: node.workspaceId,
+        };
+        return [row, node] as const;
+      }));
+      const worktrees = applyOwnerOrder([...nodes.keys()], project.groupId, projects, ownerOrders)
+        .map((row) => nodes.get(row)!);
+      return { ...project, worktrees };
+    }),
+  };
+  return { ...ordered, signals: sidebarSessionSignals(ordered, { unreadWorktreeKeys: unreadKeys }) };
+}
+
 /** GET /api/v1/workspace/sidebar; `{model:null}`, a 404 or an unknown schema fall back to the inventory. */
 export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<RemoteSidebarResult> {
   try {
@@ -325,7 +366,9 @@ export async function loadRemoteSidebar(fetchLike: SidebarFetch): Promise<Remote
     }
     const data = ok(answer) ? objectOf(answer.data) : null;
     const published = data?.model;
-    const model = isSidebarModel(published) ? published : await inventoryModel(fetchLike);
+    const model = !isSidebarModel(published)
+      ? await inventoryModel(fetchLike)
+      : data?.live === false ? await savedModel(fetchLike, published) : published;
     return { kind: "ok", model: isLaneLifecycleModel(data?.lifecycle) ? applyLaneLifecycleModel(model, data.lifecycle) : model };
   } catch (err) {
     if (err instanceof SidebarRequestError) return { kind: "error", code: err.code, message: err.message };

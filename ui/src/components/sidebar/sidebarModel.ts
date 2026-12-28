@@ -111,6 +111,8 @@ export type SidebarModel = {
    * clients ignore it; snapshots from older desktops lack it and render as synced.
    */
   syncStatus?: SidebarSyncStatus;
+  /** `false` on a saved desktop model served while no desktop is connected. */
+  live?: boolean;
   /** Set only on a published snapshot: the desktop's live-only signals at publish time. */
   signals?: SidebarSessionSignals;
 };

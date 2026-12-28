@@ -87,11 +87,11 @@ function frameOf(frame: unknown): Record<string, unknown> | null {
  * have missed one, which the shared boundary decoder names. A model rebuilt from the inventory
  * also goes stale on any inventory change.
  */
-function wantsRefetch(frame: unknown, source: SidebarModel["source"] | null): boolean {
+function wantsRefetch(frame: unknown, model: SidebarModel | null): boolean {
   const event = frameOf(frame);
   if (event?.type === SIDEBAR_CHANGED_FRAME) return true;
   if (event?.type !== "inventoryInvalidated") return false;
-  return isResyncBoundaryFrame(event) || source === "inventory";
+  return isResyncBoundaryFrame(event) || model?.source === "inventory" || model?.live === false;
 }
 
 function settle(previous: Settled | undefined, result: RemoteSidebarResult): Settled {
@@ -341,7 +341,7 @@ export function useRemoteSidebarModel({ machines, accountMode = false, superviso
           });
           return;
         }
-        if (wantsRefetch(frame, settledRef.current[machineId]?.model?.source ?? null)) void refetch();
+        if (wantsRefetch(frame, settledRef.current[machineId]?.model ?? null)) void refetch();
       });
       void refetch();
       cleanups.push(() => {
