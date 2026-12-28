@@ -500,6 +500,26 @@ pub async fn close_session_as(
     }
 }
 
+/// Whether a session list proves that nothing runs under `session_id`. A partial list may omit a
+/// running session, so only a complete one does; the close stays pending otherwise.
+fn listing_shows_stopped(
+    listed: &ferryx_daemon_client::remote::machine_protocol::Sessions,
+    session_id: &str,
+) -> Result<(), crate::client::ClientError> {
+    use ferryx_daemon_client::remote::machine_protocol::Completeness;
+    if listed
+        .sessions
+        .iter()
+        .any(|row| row.running && row.target.session_id == session_id)
+    {
+        return Err(crate::client::ClientError::local("SESSION_STILL_RUNNING"));
+    }
+    if listed.completeness != Completeness::Complete {
+        return Err(crate::client::ClientError::local("MACHINE_SERVICE_UNAVAILABLE"));
+    }
+    Ok(())
+}
+
 async fn close_once(
     service: &PairedHostService,
     host_id: &str,
@@ -563,14 +583,7 @@ async fn close_once(
                     "PAIRED_HOST_INVALID_RESPONSE",
                 ));
             };
-            if sessions
-                .sessions
-                .iter()
-                .any(|row| row.running && row.target.session_id == target.session_id)
-            {
-                return Err(crate::client::ClientError::local("SESSION_STILL_RUNNING"));
-            }
-            Ok(())
+            listing_shows_stopped(&sessions, &target.session_id)
         }
         Err(error) if close_answer_means_gone(&error.code) => Ok(()),
         Err(error) => Err(error),

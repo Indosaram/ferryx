@@ -2293,6 +2293,215 @@ async fn removing_an_ssh_project_detaches_a_pane_the_target_opened() {
     outcome.unwrap();
 }
 
+/// The second desktop removes its project while the session of a pane it adopted runs on: nothing
+/// is closed on the target, whoever holds control, and no record of the pane stays behind.
+async fn assert_removal_leaves_running(
+    fixture: &Fixture,
+    viewer: DaemonServer,
+    viewer_root: &Path,
+    workspace: &Path,
+    pane: &str,
+    running: &str,
+) -> anyhow::Result<()> {
+    assert_eq!(
+        viewer
+            .session_service()
+            .adopted_ssh_panes_for_test()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        vec![pane]
+    );
+    // The mark is on disk: a restarted daemon removes the project the same way.
+    drop(viewer);
+    let (restarted, ssh_id) = ssh_desktop(fixture, viewer_root, workspace);
+    let sessions = restarted.session_service();
+    sessions
+        .handle_unregister_workspace(&ssh_id)
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    assert!(fixture
+        .host
+        .terminal_service()
+        .list_sessions()
+        .iter()
+        .any(|id| id == running));
+    assert!(restarted
+        .terminal_service()
+        .paired()
+        .descriptor(pane)
+        .is_none());
+    assert!(sessions.durable_ssh_panes_for_test().is_empty());
+    assert!(sessions.durable_ssh_aliases_for_test().is_empty());
+    assert!(sessions.adopted_ssh_panes_for_test().is_empty());
+    Ok(())
+}
+
+/// Two desktops on one target: the first creates a session, the second shows it and then removes
+/// its project. `first_in_control` decides whose control the target sees at that moment.
+async fn removal_of_another_desktops_session(first_in_control: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let created = MachineClient::new()
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: Operation::CreateSession {
+                        request: m::CreateSessionRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id: remote_id.clone(),
+                            worktree: None,
+                            worktree_path: None,
+                            cols: 80,
+                            rows: 24,
+                            inherit_from_session_id: None,
+                            cwd_relative: None,
+                            startup: m::Startup::Shell,
+                            shell: None,
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+        let OperationResult::CreateSession(session) = created.result else {
+            anyhow::bail!("expected a session, got {:?}", created.result);
+        };
+        let running = session.target.session_id.clone();
+        let target = fixture.host.session_service();
+        target
+            .put_layout_for(&remote_id, None, 0, one_leaf(&running))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+
+        let viewer_root = root.path().join("viewer");
+        let (viewer, ssh_id) = ssh_desktop(&fixture, &viewer_root, &workspace);
+        let shown = viewer.session_service().read_layout(&ssh_id, None).await;
+        let pane = leaf_session(&shown).to_owned();
+        // With no reservation the target takes the creating device to be in control, which is
+        // the paired device here: its bare close would be accepted.
+        let _other = if first_in_control {
+            let mut controllers = target.machine_controllers.lock().await;
+            Some(
+                crate::daemon::session_service::DaemonSessionService::acquire_machine_controller_with(
+                    &mut controllers,
+                    &running,
+                    "first-desktop",
+                    true,
+                )
+                .map_err(anyhow::Error::msg)?,
+            )
+        } else {
+            None
+        };
+
+        assert_removal_leaves_running(
+            &fixture,
+            viewer,
+            &viewer_root,
+            &workspace,
+            &pane,
+            &running,
+        )
+        .await
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_project_removal_passes_over_a_session_another_desktop_controls() {
+    removal_of_another_desktops_session(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_project_removal_never_ends_a_session_it_did_not_create() {
+    removal_of_another_desktops_session(false).await;
+}
+
+/// The target restored a session, which makes it open to a bare close from any paired client.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_project_removal_leaves_a_restored_session_of_another_desktop_running() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let restored = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let host = fixture
+            .paired_service
+            .list()
+            .await
+            .map_err(|error| anyhow::anyhow!("hosts: {}", error.code))?
+            .remove(0);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let viewer_root = root.path().join("viewer");
+        let (viewer, ssh_id) = ssh_desktop(&fixture, &viewer_root, &workspace);
+        let shown = viewer.session_service().read_layout(&ssh_id, None).await;
+        let pane = leaf_session(&shown).to_owned();
+
+        assert_removal_leaves_running(
+            &fixture,
+            viewer,
+            &viewer_root,
+            &workspace,
+            &pane,
+            &restored.restored.target.session_id,
+        )
+        .await
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// The mark follows a pane to the session its target restored.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_keeps_the_adoption_mark_across_a_rebind() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let sessions = pane.desktop.session_service();
+        sessions.mark_ssh_pane_adopted_for_test(&pane.old, RESTORED_PROJECT);
+        let current = rebind(&pane).await?;
+        assert_eq!(
+            sessions
+                .adopted_ssh_panes_for_test()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            vec![current]
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// An id that names nothing on the target never reaches it, a project the target removed is
 /// registered again, and a project that cannot be looked up gets no second copy here.
 #[cfg(unix)]
@@ -2323,6 +2532,15 @@ async fn ssh_layout_forwards_only_what_the_target_can_hold() {
             .handle_unregister_workspace(&remote_id)
             .await
             .map_err(anyhow::Error::msg)?;
+        // A write that arrives before any read must not seed the dropped project again.
+        let cached = sessions.layout_for(&ssh_id, None);
+        assert!(matches!(
+            sessions
+                .write_layout(&ssh_id, None, cached.revision, one_leaf("gone-local-pane"))
+                .await,
+            Err(crate::daemon::session_service::LayoutPutError::Unavailable)
+        ));
+        assert_eq!(target.layout_for(&remote_id, None).revision, 0);
         // The first read finds the project gone, the second registers it again.
         sessions.read_layout(&ssh_id, None).await;
         sessions.read_layout(&ssh_id, None).await;

@@ -681,8 +681,17 @@ impl DaemonSessionService {
             id.clone(),
             workspace_id.to_owned(),
         );
+        let adopted = self.adopted_ssh_panes_path();
         ferryx_foundation::blocking::run_blocking(move || {
-            super::paired_ssh_panes::insert(&panes, &pane, &workspace).map_err(IpcError::internal)
+            let record = || -> Result<(), String> {
+                // A pane with a record but no mark is one this desktop created. The mark goes
+                // first: a crash in between must not leave the pane looking like its own.
+                if !super::paired_ssh_panes::load(&panes)?.contains_key(&pane) {
+                    super::paired_ssh_panes::insert(&adopted, &pane, &workspace)?;
+                }
+                super::paired_ssh_panes::insert(&panes, &pane, &workspace)
+            };
+            record().map_err(IpcError::internal)
         })
         .await?;
         self.session_router.register_workspace(
@@ -1003,6 +1012,14 @@ impl DaemonSessionService {
             }
         };
         layout.worktree_key = worktree_key.map(str::to_owned);
+        // Adopting the empty answer of a dropped project would seed it again from the local copy.
+        if conflict
+            && self
+                .target_dropped_project(&target, workspace_id, &remote, &layout)
+                .await
+        {
+            return Err(LayoutPutError::Unavailable);
+        }
         let layout = self
             .adopt_layout(&target, workspace_id, &remote, layout)
             .await;
