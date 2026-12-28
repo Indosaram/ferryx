@@ -938,6 +938,57 @@ describe("a poll that delivers this window's own put first", () => {
   });
 });
 
+describe("a put the owner saved but whose answer was lost", () => {
+  it("is not applied over an edit made during the wait", async () => {
+    const tab = (label: string): SharedTab => ({ id: "t", kind: "terminal", label, pinned: false, paneTree: null });
+    let local = [tab("first")];
+    let dropAnswer!: (error: Error) => void;
+    const lost = new Promise<never>((_resolve, reject) => { dropAnswer = reject; });
+    const own = deferred<SharedLayout>();
+    const secondRead = deferred<void>();
+    const resent = deferred<void>();
+    const applyRemote = vi.fn();
+    const put = vi.fn(async (base: number, tabs: SharedTab[]) => {
+      if (put.mock.calls.length === 1) return lost;
+      if (base === 3) return { layout: { ...emptyDoc(4), tabs: [tab("second")] }, conflict: true };
+      resent.resolve();
+      return { layout: { ...emptyDoc(base + 1), tabs }, conflict: false };
+    });
+    let reads = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: false,
+      transport: {
+        get: async () => {
+          reads += 1;
+          if (reads === 1) return { ...emptyDoc(3), tabs: [tab("first")] };
+          if (reads > 2) return new Promise<SharedLayout>(() => {});
+          secondRead.resolve();
+          return own.promise;
+        },
+        put,
+      },
+      readLocal: () => local,
+      applyRemote,
+    });
+    void loop.start();
+    await secondRead.promise;
+    applyRemote.mockClear();
+    local = [tab("second")];
+    loop.localChanged();
+    const flushed = loop.flush().catch(() => {});
+    local = [tab("third")];
+    loop.localChanged();
+    dropAnswer(new Error("connection lost"));
+    own.resolve({ ...emptyDoc(4), tabs: [tab("second")] });
+    await flushed;
+    await resent.promise;
+    loop.stop();
+
+    expect(applyRemote).not.toHaveBeenCalled();
+    expect(put.mock.calls.at(-1)).toEqual([4, [tab("third")]]);
+  });
+});
+
 describe("a put answer slower than the poll waits", () => {
   it("skips the document, keeps the newer edit and goes on polling", async () => {
     vi.useFakeTimers();
