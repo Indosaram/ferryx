@@ -2228,6 +2228,23 @@ describe("App project workspace flow", () => {
     expect(screen.queryByRole("button", { name: "Project project-1" })).not.toBeInTheDocument();
   });
 
+  it("names a removed remote project by its folder and host, not by its id", async () => {
+    native.isTauriRuntime.mockReturnValue(true);
+    const { toast } = await import("./components/ui/sonner");
+    vi.mocked(toast.success).mockClear();
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([
+      { workspaceId: "project-1", repoRoot: "/repos/project-1" },
+      { workspaceId: "ssh:0123abcd", repoRoot: "/srv/api", gitRoot: null, target: { kind: "ssh", hostId: "build" } },
+    ]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "project-1");
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove project ssh:0123abcd" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Project" }));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Removed project api (build)"));
+  });
+
   it("shows a genuine empty state and does not re-register the default project after removing the last project", async () => {
     native.isTauriRuntime.mockReturnValue(true);
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "only-project", repoRoot: "/repos/only" }]));

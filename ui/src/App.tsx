@@ -118,7 +118,7 @@ import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
 import { buildNativeMenuTable, isBrowserModeBlockedByModal, isBrowserModeLayoutAction, isMacShortcutPlatform, isRemoteDesktopCapturingKeys, NATIVE_BROWSER_MODE_SWALLOW, resolvedShortcuts, routeBrowserModeShortcut, routeNativeBrowserModeShortcut, shortcutLabel, useShortcuts, type ShortcutActionId, type ShortcutBinding, type ShortcutCommandContext } from "./lib/shortcuts";
 import { pushNativeMenuTable } from "./lib/nativeShortcutTable";
 import { executePaletteOpenInSplit, planPaletteOpenInSplit } from "./lib/paletteSplit";
-import { markStartupSettled, useStartupSettled } from "./state/startupSettled";
+import { markStartupSettled, requirePairedHosts, useStartupSettled } from "./state/startupSettled";
 import {
   broadcastInputToLeaves,
   paneBroadcastStore,
@@ -822,6 +822,19 @@ const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
   archive: "Archived",
   activate: "Reactivated",
 };
+
+/** Whether `project` cannot open a selected worktree yet: it is being registered or its saved layout loads. */
+function selectionMustWait(
+  project: RegisteredProject,
+  registeredProjectId: string | null,
+  restoreStatus: ReturnType<typeof getWorkspaceRestoreStatus>,
+): boolean {
+  // The rendered status can be older than a load this commit's restore effect has just started.
+  if (getWorkspaceRestoreStatus(project.workspaceId) === "loading") return true;
+  const remote = project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon";
+  return remote
+    && (registeredProjectId !== project.workspaceId || restoreStatus === "idle" || restoreStatus === "loading");
+}
 
 export function App() {
   useApplyAppearanceSettings();
@@ -2266,7 +2279,9 @@ function WorkspaceApp({
   // successful registration enriches hostLabel/branch fields via setLocalProjects).
   // Key the effect on stable target identity so equivalent projects do not
   // re-register behind the user's back.
-  const pairedMachineFeaturesEnabled = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState).machineFeaturesEnabled === true;
+  const pairedInventory = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
+  const pairedMachineFeaturesEnabled = pairedInventory.machineFeaturesEnabled === true;
+  const pairedInventoryFailed = pairedInventory.nativeStatus === "unavailable";
   const pairedTerminalsUnavailable = activeProject.target?.kind === "pairedDaemon" && !pairedMachineFeaturesEnabled;
   const activeProjectTargetKey = activeProject.target?.kind === "ssh"
     ? `ssh:${activeProject.target.hostId}`
@@ -2294,6 +2309,8 @@ function WorkspaceApp({
     }
     // An account entry this desktop cannot open has no root here to register.
     if (isAccountPlaceholderWorkspaceId(activeProject.workspaceId)) {
+      // The entry belongs to another machine, which may turn out to be a paired one.
+      requirePairedHosts();
       switchDebug("project.register.skipped", { reason: "account-placeholder" });
       return;
     }
@@ -2304,6 +2321,7 @@ function WorkspaceApp({
     });
     // Paired references are already registered by their owning daemon. Their
     // paths must never be canonicalized or registered on this desktop.
+    if (activeProject.target?.kind === "pairedDaemon") requirePairedHosts();
     if (activeProject.target?.kind === "pairedDaemon" && !pairedMachineFeaturesEnabled) return;
     registrationInFlightRef.current = true;
     const registration = activeProject.target?.kind === "pairedDaemon"
@@ -3988,6 +4006,20 @@ function WorkspaceApp({
     setPendingWorktreePath(null);
     setPendingRemoteSlug(null);
   }, [setPendingWorktreePath]);
+  /** Tab and pane moves as the user makes them. */
+  const userMoves = useMemo(() => {
+    const chosen = <Args extends unknown[], Result>(move: (...args: Args) => Result) => (...args: Args): Result => {
+      dropQueuedSelection();
+      return move(...args);
+    };
+    return {
+      reorderTab: chosen(reorderTab),
+      moveTabToGroup: chosen(moveTabToGroup),
+      moveTabToSplit: chosen(moveTabToSplit),
+      detachPaneToTab: chosen(detachPaneToTab),
+      swapPanes: chosen(swapPanes),
+    };
+  }, [detachPaneToTab, dropQueuedSelection, moveTabToGroup, moveTabToSplit, reorderTab, swapPanes]);
   const handleContinuityFocusPane = useCallback((tabId: string, leafId: string) => {
     dropQueuedSelection();
     /* Focusing the pane that is already the committed selection is not a new intent: publishing
@@ -4185,15 +4217,16 @@ function WorkspaceApp({
     // Removal from the account document applies to every machine and leaves every daemon catalog
     // row and worktree in place. The machine that owns the project ends its sessions when the key
     // leaves the document (`useAccountProjects`); an SSH project's sessions run on this desktop.
+    const name = projectDisplayLabel(target, projectHostLabel(target) ?? null, true);
     if (key) {
       const accountId = getStoredAccount()?.accountId;
       if (target.target?.kind === "ssh" && accountId) closeAccountProjectSessions({ accountId, key, workspaceId: target.workspaceId });
-      toast.success(`Removed project ${target.workspaceId}`);
+      toast.success(`Removed project ${name}`);
       return;
     }
     try {
       await unregisterProject({ workspaceId: target.workspaceId });
-      toast.success(`Removed project ${target.workspaceId}`);
+      toast.success(`Removed project ${name}`);
     } catch (err) {
       reportRuntimeError(err);
     }
@@ -4227,14 +4260,9 @@ function WorkspaceApp({
         setPendingWorktree(worktree);
         return;
       }
-      if (
-        (activeProjectRef.current.target?.kind === "ssh" || activeProjectRef.current.target?.kind === "pairedDaemon") &&
-        registeredProjectIdRef.current !== activeProjectRef.current.workspaceId
-      ) {
-        setPendingWorktree(worktree);
-        return;
-      }
-      if (getWorkspaceRestoreStatus(activeProjectRef.current.workspaceId) === "loading") {
+      if (selectionMustWait(
+        activeProjectRef.current, registeredProjectIdRef.current, getWorkspaceRestoreStatus(activeProjectRef.current.workspaceId),
+      )) {
         setPendingRemoteSlug(null);
         setPendingWorktree(worktree);
         return;
@@ -4247,17 +4275,9 @@ function WorkspaceApp({
   useEffect(() => {
     if (!pendingWorktree) return;
     if (activeRemoteHostRef.current) return;
-    if (
-      (activeProject.target?.kind === "ssh" || activeProject.target?.kind === "pairedDaemon") &&
-      (registeredProjectId !== activeProject.workspaceId ||
-        workspaceRestoreStatus === "idle" ||
-        workspaceRestoreStatus === "loading")
-    ) {
-      return;
-    }
     // `ensureTabForWorktree` opens nothing while the saved layout is loading. Read the status now:
     // this commit's restore effect may have started that load after the render.
-    if (getWorkspaceRestoreStatus(activeProject.workspaceId) === "loading") return;
+    if (selectionMustWait(activeProject, registeredProjectId, workspaceRestoreStatus)) return;
     const target =
       state.worktrees.find((worktree) => worktree.path === pendingWorktree.path) ??
       inactiveProjectWorktrees[activeProject.workspaceId]?.find((worktree) => worktree.path === pendingWorktree.path) ??
@@ -4359,10 +4379,7 @@ function WorkspaceApp({
       return;
     }
     if (state.workspaceId && state.workspaceId !== pendingRemoteSlug.workspaceId) return;
-    if ((activeProject.target?.kind === "ssh" || activeProject.target?.kind === "pairedDaemon") &&
-      (registeredProjectId !== activeProject.workspaceId ||
-        workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading")) return;
-    if (getWorkspaceRestoreStatus(activeProject.workspaceId) === "loading") return;
+    if (selectionMustWait(activeProject, registeredProjectId, workspaceRestoreStatus)) return;
     const target = pendingRemoteSlug.slug
       ? matchWorktreeBySlug(state.worktrees, pendingRemoteSlug.slug)
       : pendingRemoteSlug.worktreePath
@@ -4521,6 +4538,7 @@ function WorkspaceApp({
   // this computer that no pane shows yet (an agent or the supervisor started it) is attached as an
   // active tab through the window-adoption queue: nothing is spawned or closed.
   const handleFocusSupervisorSession = useCallback((sessionRef: string) => {
+    dropQueuedSelection();
     const target = findSessionByBackendId(sessionRef, [
       [activeProjectRef.current.workspaceId, stateRef.current],
       ...listWorkspaceSnapshots(),
@@ -4570,7 +4588,7 @@ function WorkspaceApp({
     selectActivityMode("worktrees");
     handleNotificationTarget(target);
     flashPane(target.sessionId);
-  }, [handleNotificationTarget, selectActivityMode]);
+  }, [dropQueuedSelection, handleNotificationTarget, selectActivityMode]);
 
   const handleAcknowledgeInboxItem = useCallback((item: AttentionItem) => {
     void dispatchAttentionAction({ type: "acknowledge", key: item.key }).catch((error) =>
@@ -4834,6 +4852,7 @@ function WorkspaceApp({
 
   const handleLaunchAgent = useCallback(
     async (agent: { name: string; command: string; args: string }, accountId?: string | null) => {
+      dropQueuedSelection();
       const targetWorktree = activeWorktreeRef.current ?? stateRef.current.worktrees[0];
       if (!targetWorktree) {
         refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
@@ -4841,7 +4860,7 @@ function WorkspaceApp({
       }
       await launchAgentInWorktree(targetWorktree, agent, { accountId });
     },
-    [launchAgentInWorktree, refuseTerminalOpen],
+    [dropQueuedSelection, launchAgentInWorktree, refuseTerminalOpen],
   );
 
   // New chats may start in any project's view; whether a pane shows chat is decided per pane:
@@ -4872,9 +4891,10 @@ function WorkspaceApp({
         refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
         return;
       }
+      dropQueuedSelection();
       await launchAgentInWorktree(targetWorktree, agent, { view: "chat" });
     },
-    [launchAgentInWorktree, refuseTerminalOpen],
+    [dropQueuedSelection, launchAgentInWorktree, refuseTerminalOpen],
   );
 
   const handleNewChatShortcut = useCallback(() => {
@@ -5129,6 +5149,7 @@ function WorkspaceApp({
   );
 
   const handleReopenClosedBrowserTab = useCallback(() => {
+    dropQueuedSelection();
     if (activeRemoteHostRef.current) return;
     // Browser mode reopens into the Maho Space on screen, never into the hidden worktree layout.
     // A file preview on top of the stack has no Browser-mode surface and stays for Worktrees.
@@ -5146,7 +5167,7 @@ function WorkspaceApp({
       profileId: entry.profileId,
       worktreePath: entry.worktreePath,
     }).catch(reportRuntimeError);
-  }, [createBrowserTab, openFilePreviewTab, reportRuntimeError]);
+  }, [dropQueuedSelection, createBrowserTab, openFilePreviewTab, reportRuntimeError]);
 
   const handleBrowserPrint = useCallback(
     (browserId: string) => {
@@ -5284,9 +5305,10 @@ function WorkspaceApp({
       switchDebug("split.active.requested", {
         reason: `direction=${direction} targetLeafId=${targetLeafId}`,
       });
+      dropQueuedSelection();
       void splitPane(activeTab.id, targetLeafId, direction).catch(reportRuntimeError);
     },
-    [reportRuntimeError, splitPane],
+    [dropQueuedSelection, reportRuntimeError, splitPane],
   );
 
   /**
@@ -5493,6 +5515,7 @@ function WorkspaceApp({
   // Settings > Remote hands one machine to Remote Desktop mode: connect it in the keep-alive store
   // and switch the shell there instead of opening a worktree tab that would unmount on switch.
   const handleOpenRemoteDesktop = useCallback((hostId: string, label: string) => {
+    dropQueuedSelection();
     if (activeRemoteHostRef.current) return;
     settingsOnboardingResumeRef.current = null;
     setIsSettingsOpen(false);
@@ -5501,7 +5524,7 @@ function WorkspaceApp({
     setRemoteDesktopHostId(hostId);
     selectActivityMode("remoteDesktop");
     void remoteDesktopStore.connect(hostId, label);
-  }, [selectActivityMode]);
+  }, [dropQueuedSelection, selectActivityMode]);
   // Settings > Remote hands one machine to Add Project; the dialog routes pairedDaemon to its form.
   const handleOpenMachineProject = useCallback((target: MachineProjectTarget) => {
     if (activeRemoteHostRef.current) return;
@@ -5777,6 +5800,7 @@ function WorkspaceApp({
   // "Move to Window": the backend flips ownership and tells the target to adopt; only after it
   // answers does this window drop the tab. The daemon session is never closed here.
   const handleMoveTabToWindow = useCallback((tabId: string, targetLabel: string | null) => {
+    dropQueuedSelection();
     const plan = planTabMove(stateRef.current, tabId);
     if (!plan.ok) {
       toast.warning(plan.reason);
@@ -5794,7 +5818,7 @@ function WorkspaceApp({
         }
       })
       .catch((error: unknown) => reportRuntimeErrorRef.current(error));
-  }, [releaseTabsForMove]);
+  }, [dropQueuedSelection, releaseTabsForMove]);
   const handleListOtherWindows = useCallback(
     async () => (await listAppWindows()).filter((label) => label !== currentWindowLabel()),
     [],
@@ -6012,6 +6036,7 @@ function WorkspaceApp({
    */
   const handleDetachBrowserPane = useCallback(
     (browserId: string, tabId: string, leafId: string) => {
+      dropQueuedSelection();
       detachBrowserFromWorktreeSplit(browserId, browserStore);
       const ownerTab = stateRef.current.layout.tabs.find((tab) => tab.id === tabId);
       if (ownerTab && isTerminalTab(ownerTab)) {
@@ -6024,7 +6049,7 @@ function WorkspaceApp({
       }
       toast.success("Browser tab detached", { description: "It stays open in Browser mode." });
     },
-    [dispatchWorkspaceAction],
+    [dropQueuedSelection, dispatchWorkspaceAction],
   );
 
   /** Context menu "Open in Browser fullscreen": the same browserId, no reload. */
@@ -6049,9 +6074,10 @@ function WorkspaceApp({
 
   const handleDuplicateBrowserTab = useCallback(
     (tabId: string, profileId?: string) => {
+      dropQueuedSelection();
       void duplicateBrowserTab(tabId, profileId).catch(reportRuntimeError);
     },
-    [duplicateBrowserTab, reportRuntimeError],
+    [dropQueuedSelection, duplicateBrowserTab, reportRuntimeError],
   );
   const handleNavigateBrowserTab = useCallback(
     (tabId: string, url: string, browserId?: string) => {
@@ -6096,6 +6122,7 @@ function WorkspaceApp({
   /** Adds a remote desktop surface beside an existing pane instead of opening its own tab. */
   const handleSplitRemoteDesktop = useCallback(
     (tabId: string, leafId: string, direction: PaneDirection, hostId: string): Promise<string | null> => {
+      dropQueuedSelection();
       if (!hostId) return Promise.resolve(null);
       return splitPane(tabId, leafId, direction, { content: createRemoteDesktopPaneContent(hostId) })
         .catch((error: unknown) => {
@@ -6103,7 +6130,7 @@ function WorkspaceApp({
           return null;
         });
     },
-    [reportRuntimeError, splitPane],
+    [dropQueuedSelection, reportRuntimeError, splitPane],
   );
 
   /** Pane toolbar: put a browser beside this pane. Reuses the worktree the tab belongs to. */
@@ -6122,6 +6149,7 @@ function WorkspaceApp({
    */
   const handleSplitWithRemoteDesktop = useCallback(
     (tabId: string, leafId: string, direction: PaneDirection) => {
+      dropQueuedSelection();
       const hostId =
         remoteDesktopHostId ?? selectHostList(remoteHostStore.getState())[0]?.hostId ?? null;
       if (!hostId) {
@@ -6130,7 +6158,7 @@ function WorkspaceApp({
       }
       void handleSplitRemoteDesktop(tabId, leafId, direction, hostId);
     },
-    [handleSplitRemoteDesktop, refuseTerminalOpen, remoteDesktopHostId],
+    [dropQueuedSelection, handleSplitRemoteDesktop, refuseTerminalOpen, remoteDesktopHostId],
   );
 
   /**
@@ -6139,9 +6167,10 @@ function WorkspaceApp({
    */
   const handleSplitWithMail = useCallback(
     (tabId: string, leafId: string, direction: PaneDirection) => {
+      dropQueuedSelection();
       void splitPane(tabId, leafId, direction, { content: createMailPaneContent() }).catch(reportRuntimeError);
     },
-    [reportRuntimeError, splitPane],
+    [dropQueuedSelection, reportRuntimeError, splitPane],
   );
 
   /**
@@ -6197,10 +6226,10 @@ function WorkspaceApp({
 
   const handlePaletteOpenInSplit = useCallback((tabId: string) => {
     const plan = planPaletteTabSplit(tabId);
-    if (!plan || !executePaletteOpenInSplit(plan, moveTabToSplit)) {
+    if (!plan || !executePaletteOpenInSplit(plan, userMoves.moveTabToSplit)) {
       refuseTerminalOpen("no-terminal-tab", "Tab was not opened in a split: there is no other pane to put it beside.");
     }
-  }, [moveTabToSplit, planPaletteTabSplit, refuseTerminalOpen]);
+  }, [planPaletteTabSplit, refuseTerminalOpen, userMoves]);
 
   const canPaletteOpenInSplit = useCallback(
     (tabId: string) => planPaletteTabSplit(tabId)?.ok === true,
@@ -6214,6 +6243,7 @@ function WorkspaceApp({
    */
   const handleOpenRemoteDesktopBeside = useCallback(
     (hostId: string) => {
+      dropQueuedSelection();
       if (!hostId) return;
       if (activeRemoteHostRef.current) {
         refuseTerminalOpen("remote-host-active", "Remote desktop pane was not opened while a remote host is active.");
@@ -6241,7 +6271,7 @@ function WorkspaceApp({
         handleContinuityFocusPane(activeTab.id, leafId);
       });
     },
-    [handleContinuityFocusPane, handleSplitRemoteDesktop, refuseTerminalOpen, selectActivityMode],
+    [dropQueuedSelection, handleContinuityFocusPane, handleSplitRemoteDesktop, refuseTerminalOpen, selectActivityMode],
   );
 
   /**
@@ -6320,9 +6350,10 @@ function WorkspaceApp({
   );
   const handleOpenBrowserBeside = useCallback(
     (browserId: string) => {
+      dropQueuedSelection();
       void openBrowserBesideLeaf(browserId);
     },
-    [openBrowserBesideLeaf],
+    [dropQueuedSelection, openBrowserBesideLeaf],
   );
 
   // "Attach agent to this tab": the agent runs in the tab's worktree (or the active one) and
@@ -6364,6 +6395,7 @@ function WorkspaceApp({
 
   const handleSplitChat = useCallback(
     (tabId: string, direction: PaneDirection, agent: { name: string; command: string; args: string }) => {
+      dropQueuedSelection();
       if (!chatLaunchAvailableRef.current) return;
       const command = agent.command.trim();
       if (!command) return;
@@ -6386,7 +6418,7 @@ function WorkspaceApp({
         reportRuntimeError(error);
       });
     },
-    [handleSplitPane, reportRuntimeError],
+    [dropQueuedSelection, handleSplitPane, reportRuntimeError],
   );
 
   const handleSetPaneView = useCallback(
@@ -6421,6 +6453,7 @@ function WorkspaceApp({
 
   const handleOpenChatFile = useCallback(
     (session: TerminalSession, leafId: string, path: string, line?: number) => {
+      dropQueuedSelection();
       const backendSessionId = session.backendSessionId ?? "";
       const source = {
         leafId,
@@ -6436,7 +6469,7 @@ function WorkspaceApp({
       };
       openFilePreviewTab(source, previewRequestForSource(source, request));
     },
-    [openFilePreviewTab],
+    [dropQueuedSelection, openFilePreviewTab],
   );
 
   const handleOpenChatExternal = useCallback(
@@ -6500,6 +6533,7 @@ function WorkspaceApp({
         toast.dismiss(settledOffer.toastId);
       }
       const newBrowserId = payload.newBrowserId ?? undefined;
+      dropQueuedSelection();
       void createBrowserTab(payload.targetUrl, undefined, {
         profileId: payload.profileId,
         worktreePath: payload.worktreePath ?? undefined,
@@ -6521,7 +6555,7 @@ function WorkspaceApp({
       disposed = true;
       unlisten?.();
     };
-  }, [createBrowserTab, reportRuntimeError]);
+  }, [createBrowserTab, dropQueuedSelection, reportRuntimeError]);
 
   // The offer prompts. Further offers from a tab are dropped while its prompt is up, so a page
   // cannot swap the URL under the user's cursor or stack prompts.
@@ -6569,6 +6603,7 @@ function WorkspaceApp({
         const tabId = browserTabIdForBrowserId(tabs, offer.browserId);
         const opener = tabId ? getTabById(stateRef.current, tabId) : undefined;
         const source = opener?.kind === "browser" ? opener : undefined;
+        dropQueuedSelection();
         void createBrowserTab(offer.url, undefined, {
           profileId: source?.profileId,
           worktreePath: source?.worktreePath,
@@ -6596,7 +6631,7 @@ function WorkspaceApp({
       }
       pending.clear();
     };
-  }, [createBrowserTab, reportRuntimeError]);
+  }, [createBrowserTab, dropQueuedSelection, reportRuntimeError]);
 
   useEffect(() => {
     let disposed = false;
@@ -6672,6 +6707,8 @@ function WorkspaceApp({
       // `_blank`, Cmd/Ctrl-click and middle-click ask for a new browsing context; a plain click
       // stays in the tab it came from.
       if (payload.modifier || payload.blank || payload.background) {
+        // A background tab leaves the view where it is, so the queued worktree still applies.
+        if (!payload.background) dropQueuedSelection();
         void createBrowserTab(payload.targetUrl, undefined, {
           profileId: payload.profileId,
           worktreePath: payload.worktreePath ?? undefined,
@@ -6688,7 +6725,7 @@ function WorkspaceApp({
       disposed = true;
       unlisten?.();
     };
-  }, [createBrowserTab, reportRuntimeError]);
+  }, [createBrowserTab, dropQueuedSelection, reportRuntimeError]);
 
   // An http(s) link handed to Ferryx by the OS (Ferryx set as the default browser, so `open -a`
   // and a link click in another app arrive as an Apple Event) is queued by the backend and
@@ -6700,6 +6737,7 @@ function WorkspaceApp({
     void createBrowserTab(url).catch(reportRuntimeError);
   });
   inboundOpenRef.current = (url) => {
+    dropQueuedSelection();
     void createBrowserTab(url).catch(reportRuntimeError);
   };
   // A `mailto:` link shows Mail mode first and queues its draft once that has rendered, so a mail
@@ -6742,12 +6780,13 @@ function WorkspaceApp({
         request: Parameters<typeof openFilePreviewTab>[1];
       }>).detail;
       if (!detail?.source || !detail.request) return;
+      dropQueuedSelection();
       // A remote link was just re-fetched into the same cache path: re-read it.
       openFilePreviewTab(detail.source, previewRequestForSource(detail.source, detail.request));
     };
     window.addEventListener("ferryx:open-file-preview", onOpenFilePreview);
     return () => window.removeEventListener("ferryx:open-file-preview", onOpenFilePreview);
-  }, [openFilePreviewTab]);
+  }, [dropQueuedSelection, openFilePreviewTab]);
 
   useEffect(() => {
     const onOpenSettings = (event: Event) => {
@@ -6949,9 +6988,10 @@ function WorkspaceApp({
   useEffect(() => {
     return registerBuiltInBrowserLinkOpener((url) => {
       if (activeRemoteHostRef.current) return;
+      dropQueuedSelection();
       void createBrowserTab(url).catch(reportRuntimeError);
     });
-  }, [createBrowserTab, reportRuntimeError]);
+  }, [createBrowserTab, dropQueuedSelection, reportRuntimeError]);
 
   useEffect(() => {
     return registerWorktreePathOpener((path) => {
@@ -7218,6 +7258,7 @@ function WorkspaceApp({
         return;
       }
       if ((action as string) === "tab-new-browser") {
+        dropQueuedSelection();
         void createBrowserTab(newBrowserTabUrl()).catch(reportRuntimeError);
         return;
       }
@@ -7309,6 +7350,7 @@ function WorkspaceApp({
     handleBrowserZoom,
     handleBrowserPrint,
     createBrowserTab,
+    dropQueuedSelection,
     shortcutBrowserId,
     reportRuntimeError,
   ]);
@@ -7379,6 +7421,7 @@ function WorkspaceApp({
         "tab.newChat": chatLaunchAvailable ? handleNewChatShortcut : undefined,
         "tab.newBrowser": () => {
           if (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
+          dropQueuedSelection();
           void createBrowserTab(newBrowserTabUrl()).catch(reportRuntimeError);
         },
         "tab.reopenClosed": () => {
@@ -7462,6 +7505,7 @@ function WorkspaceApp({
     [
       activeRemoteHost,
       createBrowserTab,
+      dropQueuedSelection,
       handleAddTerminalTab,
       chatLaunchAvailable,
       handleNewChatShortcut,
@@ -7542,8 +7586,8 @@ function WorkspaceApp({
     if (projects.length === 0) markStartupSettled("empty-project");
     else if (activeWorktree && workspaceRestoreStatus !== "idle" && workspaceRestoreStatus !== "loading") {
       markStartupSettled("first-meaningful-paint");
-    } else if (!activeWorktree && runtimeError) markStartupSettled("boot-error");
-  }, [activeRemoteHost, activeWorktree, projects.length, runtimeError, workspaceRestoreStatus]);
+    } else if (!activeWorktree && (runtimeError || (pairedTerminalsUnavailable && pairedInventoryFailed))) markStartupSettled("boot-error");
+  }, [activeRemoteHost, activeWorktree, pairedInventoryFailed, pairedTerminalsUnavailable, projects.length, runtimeError, workspaceRestoreStatus]);
 
   const startupSettled = useStartupSettled().settled;
   const summonBinding = useMemo(
@@ -8324,10 +8368,10 @@ function WorkspaceApp({
             onCloseOtherTabs={handleCloseOtherTabs}
             onCloseTabsToRight={handleCloseTabsToRight}
             onCloseTabsToLeft={handleCloseTabsToLeft}
-            onReorderTab={reorderTab}
-            onMoveTabToGroup={moveTabToGroup}
-            onMoveTabToSplit={moveTabToSplit}
-            onDetachPaneToTab={detachPaneToTab}
+            onReorderTab={userMoves.reorderTab}
+            onMoveTabToGroup={userMoves.moveTabToGroup}
+            onMoveTabToSplit={userMoves.moveTabToSplit}
+            onDetachPaneToTab={userMoves.detachPaneToTab}
             onRenameTab={renameTab}
             onToggleTabPin={setTabPinned}
             onResetAgentState={handleResetTabAgentState}
@@ -8370,7 +8414,7 @@ function WorkspaceApp({
             onEqualizePaneRun={equalizePaneRun}
             onTogglePaneExpanded={handleTogglePaneExpanded}
             onEqualizeGroupRun={equalizeTabGroupRun}
-            onSwapPanes={swapPanes}
+            onSwapPanes={userMoves.swapPanes}
             onFocusPane={handleContinuityFocusPane}
             searchLeafId={searchLeafId}
             onCloseSearch={handleCloseSearch}
@@ -8478,7 +8522,7 @@ function WorkspaceApp({
             onCloseTabsToRight={handleCloseTabsToRight}
             onResetTabAgentState={handleResetTabAgentState}
             onRestartPane={restartFocusedPane}
-            onDetachPaneToTab={detachPaneToTab}
+            onDetachPaneToTab={userMoves.detachPaneToTab}
             onSetPaneView={handleSetPaneView}
             canActivePaneChat={canActivePaneChat}
             onOpenTabInSplit={handlePaletteOpenInSplit}
@@ -8771,6 +8815,7 @@ function WorkspaceApp({
           cwd={historyProject.repoRoot || null}
           onClose={() => setHistoryProject(null)}
           onResume={async (entry: AgentHistoryEntry) => {
+            dropQueuedSelection();
             const project = historyProject;
             try {
               const targetWorktree =
