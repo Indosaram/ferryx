@@ -1143,7 +1143,7 @@ describe("App SSH project lifecycle", () => {
     });
   });
 
-  it("closing the last SSH tab removes it immediately without confirmation, does not auto-reconnect SSH on closing disconnect, and persists the empty layout", async () => {
+  it("closing the last SSH tab needs no confirmation, keeps it until the close is accepted without auto-reconnecting, and persists the empty layout", async () => {
     vi.useFakeTimers();
     try {
       native.isTauriRuntime.mockReturnValue(true);
@@ -1192,14 +1192,14 @@ describe("App SSH project lifecycle", () => {
       native.saveSession.mockClear();
       native.retryTerminalRemoteSession.mockClear();
 
-      // Close the last remaining single-pane SSH tab: no confirmation dialog, tab closes immediately
-      // even before closeTerminal resolves.
+      // Close the last remaining single-pane SSH tab: no confirmation dialog, and the tab stays
+      // until the close is accepted, so a refused close cannot hide a running session.
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Close remote tab" }));
       });
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
-      expect(native.closeTerminal).toHaveBeenCalledWith("old-backend");
+      expect(screen.getByTestId("active-tab")).toHaveTextContent("saved-tab");
+      expect(native.closeTerminal).toHaveBeenCalledWith("old-backend", { removePanes: true });
 
       // While backend close is in flight, the daemon emits Disconnected (generation + 1).
       // SSH recovery must already be fenced so no automatic retry/reconnect is issued.
@@ -1220,8 +1220,10 @@ describe("App SSH project lifecycle", () => {
       await act(async () => {
         closePending.resolve();
         await closePending.promise;
-        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1000);
       });
+      expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
+      expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
 
       // Debounced session persistence must save the now-empty workspace so the closed SSH tab
       // does not come back on restart.

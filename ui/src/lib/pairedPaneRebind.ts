@@ -54,7 +54,7 @@ export function ownerSessionIdOf(
   return session.id.startsWith(LAYOUT_SYNC_PREFIX) ? session.id.slice(LAYOUT_SYNC_PREFIX.length) : null;
 }
 
-function pairedOwner(hostId: string): PairedOwnerAdapter | null {
+function pairedOwner(hostId: string): PairedDaemonProjectAdapter | null {
   const state = remoteHostStore.getState();
   const host = state.hosts[hostId];
   if (state.nativeStatus !== "ready" || !host?.generation || host.authStatus !== "paired" || host.grantScope !== "machine") {
