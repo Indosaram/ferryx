@@ -4,6 +4,8 @@ import {
   createPairedDaemonProjectAdapter,
   type PairedDaemonProjectAdapter,
 } from "../lib/pairedDaemonProject";
+import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
+import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { isPaneEnded, paneContinuitySupport } from "../lib/paneContinuity";
 import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { isPairedProxySessionId } from "../lib/remoteProject";
@@ -27,6 +29,7 @@ import {
   type UnshownSharedTab,
 } from "./layoutSync";
 import { remoteHostStore } from "./remoteHostStore";
+import { createStandaloneFollow } from "./standaloneFollow";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
 
 /**
@@ -223,6 +226,7 @@ export function useLayoutSync({
   const errorRef = useRef(onError);
   errorRef.current = onError;
   const snapshotRef = useRef<string>("");
+  const followRef = useRef(createStandaloneFollow());
   // Standalone tabs of the applied document that this window cannot show, published back with it.
   const unshownRef = useRef<UnshownSharedTab[]>([]);
   const prevLayoutRef = useRef<WorkspaceState["layout"] | null>(null);
@@ -273,10 +277,13 @@ export function useLayoutSync({
       : layoutSyncHostTransport(workspaceId, wireKey);
     const readShared = (layout: WorkspaceState["layout"], sessions: WorkspaceState["sessions"]): SharedTab[] =>
       withUnshownTabs(
-        toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, project.repoRoot),
+        followRef.current.outgoing(
+          toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, project.repoRoot),
+        ),
         unshownRef.current,
       );
     unshownRef.current = [];
+    followRef.current = createStandaloneFollow();
     // Every async continuation below runs after this effect may have been torn down by a
     // workspace switch, a worktree switch or unmount; none of them may dispatch then.
     let cancelled = false;
@@ -445,9 +452,11 @@ export function useLayoutSync({
         moved.set(bound.id, backendSessionId);
         return bound.id;
       };
+      const follow = followRef.current.incoming(doc, readShared(current.layout, current.sessions));
       const { layout } = applySharedLayout(current.layout, doc, resolveSession, {
         workspaceRoot: project.repoRoot,
         workspaceId,
+        follow,
       });
       unshownRef.current = unshownSharedTabs(doc, layout);
       const sessions = { ...current.sessions, ...Object.fromEntries(minted) };
@@ -469,7 +478,26 @@ export function useLayoutSync({
       prevLayoutRef.current = layout;
       recordBackendIds(sessions, prevBackendIdsRef.current);
       dispatchRef.current({ type: "RESTORE_WORKSPACE", state: next });
+      showFollowed(current.layout, layout, follow);
       enrichDetached(minted, next, moved);
+    };
+
+    /** Brings the live objects of followed tabs to what their tab now names. */
+    const showFollowed = (before: WorkspaceState["layout"], after: WorkspaceState["layout"], follow: Set<string>) => {
+      for (const tab of after.tabs) {
+        if (!follow.has(tab.id)) continue;
+        const previous = before.tabs.find((candidate) => candidate.id === tab.id);
+        if (tab.kind === "browser" && previous?.kind === "browser" && previous.url !== tab.url) {
+          // No session yet (BROWSER_NOT_FOUND): it opens at the tab's URL when first shown.
+          void navigateBrowser(tab.browserId, tab.url)?.catch((error: unknown) => {
+            if (extractBrowserErrorCode(error) !== "BROWSER_NOT_FOUND") errorRef.current?.(error);
+          });
+        }
+        // The pane reopens the preview for the new path once the old one is gone.
+        if (tab.kind === "file" && previous?.kind === "file" && previous.path !== tab.path) {
+          void releaseFilePreview(tab.previewId).catch((error: unknown) => errorRef.current?.(error));
+        }
+      }
     };
 
     const loop = createLayoutSyncLoop({
@@ -477,6 +505,7 @@ export function useLayoutSync({
       isPaired,
       readLocal: () => readShared(stateRef.current.layout, stateRef.current.sessions),
       applyRemote,
+      onPublished: (doc) => followRef.current.published(doc),
       onError: (error) => {
         if (!cancelled) errorRef.current?.(error);
       },
@@ -508,12 +537,12 @@ export function useLayoutSync({
     prevLayoutRef.current = state.layout;
     recordBackendIds(state.sessions, prevBackendIdsRef.current);
     const shared: SharedTab[] = withUnshownTabs(
-      toSharedLayout(
+      followRef.current.outgoing(toSharedLayout(
         state.layout,
         state.sessions,
         isPaired ? pairedHostBackends(state.sessions) : undefined,
         project.repoRoot,
-      ),
+      )),
       unshownRef.current,
     );
     const key = JSON.stringify(shared);

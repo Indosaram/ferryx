@@ -251,6 +251,76 @@ describe("useLayoutSync standalone tabs", () => {
   });
 });
 
+describe("useLayoutSync standalone tab convergence", () => {
+  const web = (url: string): SharedTab => ({
+    id: "web", kind: "browser", label: "Docs", pinned: false, paneTree: null, content: { paneKind: "browser", url },
+  });
+  const urlOf = (tab: WorkspaceTab | undefined) => (tab?.kind === "browser" ? tab.url : undefined);
+
+  /** Window B, already showing the document's first URL, with the loop driven by hand. */
+  async function windowB() {
+    syncMocks.stubLoop = true;
+    syncMocks.localChanged.mockClear();
+    const view = renderSync({ project: localProject(), state: stateWith([], null) });
+    await waitFor(() => expect(syncMocks.start).toHaveBeenCalled());
+    act(() => syncMocks.lastApplyRemote?.(doc(1, [web("https://a.test/1")])));
+    const read = () => {
+      let state!: WorkspaceState;
+      act(() => view.handle.setState((current) => (state = current)));
+      return state;
+    };
+    const navigate = (url: string) => act(() => view.handle.setState((state) => ({
+      ...state,
+      layout: {
+        ...state.layout,
+        tabs: state.layout.tabs.map((tab) => (tab.id === "web" && tab.kind === "browser" ? { ...tab, url } : tab)),
+      },
+    })));
+    return { ...view, read, navigate };
+  }
+
+  it("follows the other window's navigation once and publishes nothing back", async () => {
+    const b = await windowB();
+
+    act(() => syncMocks.lastApplyRemote?.(doc(2, [web("https://a.test/2")])));
+
+    expect(urlOf(b.read().layout.tabs[0])).toBe("https://a.test/2");
+    expect(syncMocks.localChanged).not.toHaveBeenCalled();
+    b.unmount();
+  });
+
+  it("does not publish the redirect of a page it just followed", async () => {
+    const b = await windowB();
+    act(() => syncMocks.lastApplyRemote?.(doc(2, [web("https://a.test/2")])));
+
+    b.navigate("https://a.test/login");
+
+    expect(syncMocks.localChanged).not.toHaveBeenCalled();
+    b.unmount();
+  });
+
+  it("does not let an unrelated document change undo a local navigation", async () => {
+    const b = await windowB();
+    b.navigate("https://b.test/");
+
+    act(() => syncMocks.lastApplyRemote?.(doc(2, [web("https://a.test/1"), terminalTab("tab", "backend-1")])));
+
+    expect(urlOf(b.read().layout.tabs.find((tab) => tab.id === "web"))).toBe("https://b.test/");
+    b.unmount();
+  });
+
+  it("takes the document's URL when both windows navigated", async () => {
+    const b = await windowB();
+    b.navigate("https://b.test/");
+
+    // What a refused publish answers with: the other window's write.
+    act(() => syncMocks.lastApplyRemote?.(doc(2, [web("https://a.test/2")])));
+
+    expect(urlOf(b.read().layout.tabs[0])).toBe("https://a.test/2");
+    b.unmount();
+  });
+});
+
 describe("useLayoutSync transport scoping", () => {
   it("sends the managed worktree slug, never a path, for both desktop and paired clients", async () => {
     parkedRead(doc(1));
