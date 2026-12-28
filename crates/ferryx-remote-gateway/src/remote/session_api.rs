@@ -455,7 +455,14 @@ async fn mutation(
                     check.clone(),
                 )
                 .await
-                .map_err(|e| failure(&e, &id))?;
+                .map_err(|refused| match refused.existing_session_id {
+                    Some(existing) => {
+                        let mut details = serde_json::Map::new();
+                        details.insert("existingSessionId".into(), existing.into());
+                        failure_with(&refused.code, &id, details)
+                    }
+                    None => failure(&refused.code, &id),
+                })?;
         }
         check().map_err(|e| failure(&e, &id))?;
         let record = reconcile(services.workspaces.clone(), device.id.clone(), id.clone())

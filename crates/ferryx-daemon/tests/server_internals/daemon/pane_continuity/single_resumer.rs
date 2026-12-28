@@ -1,17 +1,19 @@
 //! The daemon alone resumes a lost pane: clients that ask meanwhile get the restored session.
 use super::resume::{conversation, isolated, uuid, Daemon};
-use ferryx_daemon::daemon::protocol::{
-    DaemonResponse, PaneContinuityState, TerminalStartup,
-};
+use ferryx_daemon::daemon::protocol::{DaemonResponse, PaneContinuityState, TerminalStartup};
 use ferryx_daemon::daemon::session_service::{SpawnError, SpawnOptions};
 use ferryx_daemon::remote::machine_protocol::{
     CreateSessionRequest, RemoteTerminalTarget, SharedPane, SharedTab, Startup,
 };
+use ferryx_daemon::remote::server::create_remote_router;
+use ferryx_daemon::remote::{DeviceAccessScope, DevicePermission};
 use ferryx_foundation::scoped_contracts::Epoch;
 use std::{
-    sync::Arc,
+    net::SocketAddr,
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as SocketError};
 
 const BOUND: Duration = Duration::from_secs(60);
 
@@ -209,6 +211,156 @@ fn a_layout_leaf_without_a_record_is_listed_as_interrupted() {
                 daemon.server.describe_session_identity("orphan").await,
                 DaemonResponse::DescribeSessionOk { session, .. } if !session.running
             ));
+        },
+    );
+}
+
+/// The daemon's gateway on a loopback port, with a paired machine-control device.
+struct Gateway {
+    address: SocketAddr,
+    token: String,
+    _served: tokio::task::JoinSet<()>,
+}
+
+/// The gateway's running epoch, and one an earlier daemon generation issued.
+const EPOCH: u64 = 5;
+const OLD_EPOCH: u64 = 2;
+
+impl Gateway {
+    async fn start(daemon: &Daemon) -> Self {
+        let state = Arc::clone(daemon.server.remote_state());
+        state.daemon_epoch.store(EPOCH, Ordering::SeqCst);
+        let pin = state
+            .auth_manager
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "client")
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut served = tokio::task::JoinSet::new();
+        served.spawn(async move {
+            axum::serve(listener, create_remote_router(state))
+                .await
+                .unwrap();
+        });
+        Self {
+            address,
+            token,
+            _served: served,
+        }
+    }
+
+    async fn answer(&self, request: reqwest::RequestBuilder) -> (u16, String) {
+        let response = request.bearer_auth(&self.token).send().await.unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    async fn get(&self, path: &str) -> (u16, String) {
+        let url = format!("http://{}{path}", self.address);
+        self.answer(reqwest::Client::new().get(url)).await
+    }
+
+    /// The refusal of a terminal attach: its status and body.
+    async fn refused_attach(&self, id: &str, epoch: u64, json: bool) -> (u16, String) {
+        let mut request = format!(
+            "ws://{}/api/v1/terminal/{id}?daemonEpoch={epoch}",
+            self.address
+        )
+        .into_client_request()
+        .unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.token).parse().unwrap(),
+        );
+        if json {
+            request
+                .headers_mut()
+                .insert("x-ferryx-refusal-format", "json".parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Err(SocketError::Http(response)) => (
+                response.status().as_u16(),
+                String::from_utf8(response.body().clone().unwrap_or_default()).unwrap(),
+            ),
+            other => panic!("the attach must be refused: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_gateway_names_the_replacement_of_a_replaced_id() {
+    isolated(
+        "single_resumer::the_gateway_names_the_replacement_of_a_replaced_id",
+        |daemon| async move {
+            let id = uuid();
+            daemon.seed(vec![daemon.agent("lost", &id)]).await;
+            daemon.plan().await;
+            daemon.restore().await;
+            let current = daemon.current("lost").session_id;
+            let gateway = Gateway::start(&daemon).await;
+
+            for epoch in [EPOCH, OLD_EPOCH] {
+                let (status, body) = gateway
+                    .get(&format!("/api/v1/sessions/lost?daemonEpoch={epoch}"))
+                    .await;
+                assert_eq!(status, 404, "{body}");
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["error"]["code"], "SESSION_NOT_FOUND");
+                assert_eq!(
+                    body["error"]["details"]["replacementSessionId"],
+                    current.as_str()
+                );
+
+                let (status, body) = gateway.refused_attach("lost", epoch, true).await;
+                assert_eq!(status, 404, "{body}");
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["code"], "SESSION_NOT_FOUND");
+                assert_eq!(body["details"]["replacementSessionId"], current.as_str());
+
+                let (status, body) = gateway.refused_attach("lost", epoch, false).await;
+                assert_eq!((status, body.as_str()), (404, "SESSION_NOT_FOUND"));
+            }
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn a_machine_resume_of_a_live_conversation_names_its_session() {
+    isolated(
+        "single_resumer::a_machine_resume_of_a_live_conversation_names_its_session",
+        |daemon| async move {
+            let id = uuid();
+            daemon.store(&id, &daemon.repo);
+            let live = local_resume(&daemon, "first".into(), &id)
+                .await
+                .unwrap()
+                .unwrap();
+            daemon.ready(&live).await;
+            let gateway = Gateway::start(&daemon).await;
+
+            let request = serde_json::json!({
+                "requestId": uuid(), "workspaceId": "ws", "worktree": null,
+                "inheritFromSessionId": null, "cwdRelative": null, "cols": 80, "rows": 24,
+                "startup": serde_json::to_value(Startup::AgentResume {
+                    agent_type: "claude".into(),
+                    provider_session: conversation(&id),
+                })
+                .unwrap(),
+            });
+            let url = format!("http://{}/api/v1/sessions", gateway.address);
+            let (status, body) = gateway
+                .answer(reqwest::Client::new().post(url).json(&request))
+                .await;
+
+            assert_eq!(status, 409, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["code"], "AGENT_SESSION_CONFLICT");
+            assert_eq!(body["error"]["details"]["existingSessionId"], live.as_str());
+            daemon.close_all().await;
         },
     );
 }

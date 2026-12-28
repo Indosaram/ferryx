@@ -1030,6 +1030,33 @@ fn a_replacement_session_id_survives_the_projection_only_on_not_found() {
     );
 }
 
+#[test]
+fn a_live_conversation_owner_survives_the_projection_only_on_a_conflict() {
+    let project = |code: &str, existing: serde_json::Value| {
+        project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: json!({"existingSessionId": existing, "secret": "fixture-secret"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        })
+    };
+    assert_eq!(
+        serde_json::to_value(project("AGENT_SESSION_CONFLICT", json!("live-session")).details)
+            .unwrap(),
+        json!({"existingSessionId": "live-session"})
+    );
+    assert!(project("AGENT_SESSION_CONFLICT", json!("../etc"))
+        .details
+        .is_empty());
+    assert!(project("SESSION_NOT_FOUND", json!("live-session"))
+        .details
+        .is_empty());
+}
+
 /// A holder's typed supervisor refusal reaches the standby as its code; a standby refusal keeps
 /// only the holder it names. A code outside the supervisor contract stays generic.
 #[test]
