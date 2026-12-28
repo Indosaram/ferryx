@@ -69,7 +69,7 @@ function unconnected(machine: RemoteSidebarMachine, previous: Settled | undefine
   return model ? { state: "disconnected", model, error: null } : { state: "loading", model: null, error: null };
 }
 
-function frameOf(frame: unknown): Record<string, unknown> | null {
+export function frameOf(frame: unknown): Record<string, unknown> | null {
   let value = frame;
   if (typeof frame === "string") {
     try {

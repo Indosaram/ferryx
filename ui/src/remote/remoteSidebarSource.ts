@@ -6,10 +6,11 @@ import { applyOwnerOrder } from "../components/sidebar/ownerOrder";
 import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
-import { decodeWorkspaceView } from "../lib/workspaceView";
+import { decodeWorkspaceView, type PaneMarkRead, type WorkspaceView } from "../lib/workspaceView";
 import { wireWorktreeKey } from "../state/layoutSync";
 import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP, sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
 import { isSidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
+import type { RemoteSidebarSelection } from "./remoteSidebarLive";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
 import { applyLaneLifecycleModel } from "./supervisorPanel/panelModel";
 
@@ -48,10 +49,10 @@ function decode(body: SupervisorHttpResponse["body"]): unknown {
   }
 }
 
-async function request(fetchLike: SidebarFetch, path: string): Promise<Answer> {
+async function request(fetchLike: SidebarFetch, path: string, init?: Parameters<SidebarFetch>[1]): Promise<Answer> {
   let res: SupervisorHttpResponse;
   try {
-    res = await fetchLike(path);
+    res = await (init ? fetchLike(path, init) : fetchLike(path));
   } catch (err) {
     throw new SidebarRequestError(SIDEBAR_OFFLINE, err instanceof Error ? err.message : String(err));
   }
@@ -272,8 +273,7 @@ async function readOwner(fetchLike: SidebarFetch, removed?: ReadonlySet<string>)
         if (Array.isArray(data.worktrees) && rows[workspaceId].length === answered.length) listed.add(workspaceId);
         // Optional: a machine without `workspaceViewV1` keeps its own listing order, as does one
         // whose view read fails.
-        const view = await request(fetchLike, `/api/v1/workspace/view?workspaceId=${encodeURIComponent(workspaceId)}`).catch(() => null);
-        const decoded = view && ok(view) ? decodeWorkspaceView(objectOf(view.data)?.view) : null;
+        const decoded = await readRemoteView(fetchLike, workspaceId);
         if (decoded?.worktreeOrder?.length) ownerOrders[workspaceId] = decoded.worktreeOrder;
         const unreadLeaves = new Set(decoded?.marks.filter((mark) => mark.readAt === undefined).map((mark) => mark.leafId));
         if (unreadLeaves.size > 0) {
@@ -383,26 +383,77 @@ function currentProjects(
   return [...updated, ...fresh.projects.filter((project) => !membersOf(project).some((id) => known.has(id)))];
 }
 
-/** Whether a worktree's shared layout shows one of `leafIds`; an unreadable layout shows none. */
+/** One workspace's order and marks; null when the owner has no such document or the read fails. */
+export async function readRemoteView(fetchLike: SidebarFetch, workspaceId: string): Promise<WorkspaceView | null> {
+  const answer = await request(fetchLike, `/api/v1/workspace/view?workspaceId=${encodeURIComponent(workspaceId)}`).catch(() => null);
+  return answer && ok(answer) ? decodeWorkspaceView(objectOf(answer.data)?.view) : null;
+}
+
+/** Marks episodes read against `baseRevision`; a stale base answers the current document. */
+export async function writeRemoteViewReads(
+  fetchLike: SidebarFetch,
+  workspaceId: string,
+  baseRevision: number,
+  read: readonly PaneMarkRead[],
+): Promise<{ view: WorkspaceView; conflict: boolean }> {
+  const answer = await request(fetchLike, "/api/v1/workspace/view", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workspaceId, baseRevision, read }),
+  });
+  const data = objectOf(answer.data);
+  const conflict = answer.status === 409 && data?.conflict === true;
+  const view = ok(answer) || conflict ? decodeWorkspaceView(data?.view) : null;
+  if (!view) throw new SidebarRequestError("HTTP_ERROR", `Workspace view write failed (${answer.status})`);
+  return { view, conflict };
+}
+
+/** The leaves of one worktree's shared layout; an unreadable layout has none. */
+async function layoutLeaves(
+  fetchLike: SidebarFetch,
+  workspaceId: string,
+  worktreeKey: string | undefined,
+): Promise<UnknownRecord[]> {
+  if (!worktreeKey) return [];
+  const answer = await request(
+    fetchLike,
+    `/api/v1/workspace/layout?workspaceId=${encodeURIComponent(workspaceId)}&worktreeKey=${encodeURIComponent(worktreeKey)}`,
+  ).catch(() => null);
+  if (!answer || !ok(answer)) return [];
+  const leavesOf = (pane: unknown): UnknownRecord[] => {
+    const node = objectOf(pane);
+    if (!node) return [];
+    return node.type === "leaf" ? [node] : [...leavesOf(node.first), ...leavesOf(node.second)];
+  };
+  const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
+  return Array.isArray(tabs) ? tabs.flatMap((tab) => leavesOf(objectOf(tab)?.paneTree)) : [];
+}
+
+/** Whether a worktree's shared layout shows one of `leafIds`. */
 async function showsLeaf(
   fetchLike: SidebarFetch,
   workspaceId: string,
   worktreeKey: string | undefined,
   leafIds: ReadonlySet<string>,
 ): Promise<boolean> {
-  if (!worktreeKey) return false;
-  const answer = await request(
-    fetchLike,
-    `/api/v1/workspace/layout?workspaceId=${encodeURIComponent(workspaceId)}&worktreeKey=${encodeURIComponent(worktreeKey)}`,
-  ).catch(() => null);
-  if (!answer || !ok(answer)) return false;
-  const has = (pane: unknown): boolean => {
-    const node = objectOf(pane);
-    if (!node) return false;
-    return node.type === "leaf" ? leafIds.has(String(node.leafId)) : has(node.first) || has(node.second);
-  };
-  const tabs = objectOf(objectOf(answer.data)?.layout)?.tabs;
-  return Array.isArray(tabs) && tabs.some((tab) => has(objectOf(tab)?.paneTree));
+  return (await layoutLeaves(fetchLike, workspaceId, worktreeKey)).some((leaf) => leafIds.has(String(leaf.leafId)));
+}
+
+/** The leaves that show `sessionId` in the selected worktree's shared layout. */
+export async function sessionLeafIds(
+  fetchLike: SidebarFetch,
+  { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
+  sessionId: string,
+): Promise<ReadonlySet<string>> {
+  // Without a slug the selection is the main checkout or an external worktree.
+  const keys = worktreeSlug
+    ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" })]
+    : ["main", worktreePath ? wireWorktreeKey({ identity: null, path: worktreePath }) : undefined];
+  for (const key of keys) {
+    const shown = (await layoutLeaves(fetchLike, workspaceId, key)).filter((leaf) => leaf.backendSessionId === sessionId);
+    if (shown.length > 0) return new Set(shown.map((leaf) => String(leaf.leafId)));
+  }
+  return new Set();
 }
 
 /**
