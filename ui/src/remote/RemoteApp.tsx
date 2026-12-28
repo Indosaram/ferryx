@@ -2626,6 +2626,7 @@ export const RemoteHostConnection: React.FC<{
     setModel(EMPTY_MODEL);
     setPending(null);
     setOptimisticSessionId(null);
+    setHeldPick(null);
     optimisticSocketSessionIdRef.current = null;
     optimisticSocketClosedRef.current = false;
     pendingSelectionRef.current = null;
@@ -2721,8 +2722,9 @@ export const RemoteHostConnection: React.FC<{
   /** A direct connection's session rows, kept apart from the account inventories. */
   const [directHostRows, setDirectHostRows] = useState<{ connection: string; inventory: RemoteSessionInventory } | null>(null);
   const directHostRowsRef = useRef(directHostRows);
-  /** A direct connection's pick of a held pane, which the desktop state never names as active. */
-  const [heldPick, setHeldPick] = useState<string | null>(null);
+  /** A direct connection's pick of a held pane. `desktop` is where the desktop stood when it was
+      made (or since it reached the pane), so a later report elsewhere means it moved on. */
+  const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string } | null>(null);
   const directConnectionRef = useRef<string | null>(null);
   const directReadRef = useRef(0);
   const directAppliedRef = useRef(0);
@@ -3255,7 +3257,7 @@ export const RemoteHostConnection: React.FC<{
       referenceDrafts.move(draftOf(heldSid), draftOf(replacement.sessionId));
     }
     setOptimisticSessionId((optimistic) => (optimistic === heldSid ? replacement.sessionId : optimistic));
-    setHeldPick((pick) => (pick === heldSid ? replacement.sessionId : pick));
+    setHeldPick((pick) => (pick?.sessionId === heldSid ? { ...pick, sessionId: replacement.sessionId } : pick));
   }, []);
 
   directConnectionRef.current = activeTunnelConnection ? null : `${transportBaseUrl}\n${token}`;
@@ -4781,7 +4783,12 @@ export const RemoteHostConnection: React.FC<{
       : directHostRowsRef.current?.inventory.entries.find((entry) => entry.sessionId === picked);
     if (held && !held.running && isListedPane(held)) {
       // Shown here whether or not a desktop window takes the selection; one that does focuses its tab.
-      setHeldPick(held.sessionId);
+      setHeldPick({
+        sessionId: held.sessionId,
+        tabId: requestedOption.tabId
+          ?? model.context.terminalTabs?.find((tab) => tab.sessionId === held.sessionId)?.id ?? null,
+        desktop: JSON.stringify([model.context.activeTabId ?? null, model.context.activeTerminal?.sessionId ?? null]),
+      });
       setOptimisticSessionId(null);
       void remoteFetch(transportBaseUrl, "/api/v1/workspace/select", {
         method: "POST",
@@ -5059,7 +5066,25 @@ export const RemoteHostConnection: React.FC<{
   const activeTerminal = model.context.activeTerminal;
   const effectiveSessionId = initialAccountTarget
     ? null
-    : (heldPick ?? optimisticSessionId ?? activeTerminal?.sessionId ?? null);
+    : (heldPick?.sessionId ?? optimisticSessionId ?? activeTerminal?.sessionId ?? null);
+
+  useEffect(() => {
+    if (!heldPick) return;
+    if (activeTunnelConnection) { setHeldPick(null); return; }
+    const tabId = model.context.activeTabId ?? null;
+    // Only a desktop window names a tab. Without one the pick holds.
+    if (!tabId) return;
+    const sessionId = model.context.activeTerminal?.sessionId ?? null;
+    const desktop = JSON.stringify([tabId, sessionId]);
+    if (sessionId === heldPick.sessionId || (sessionId === null && tabId === heldPick.tabId)) {
+      const running = directHostRows?.inventory.entries
+        .some((entry) => entry.sessionId === heldPick.sessionId && entry.running);
+      if (running) setHeldPick(null);
+      else if (desktop !== heldPick.desktop) setHeldPick({ ...heldPick, desktop });
+    } else if (desktop !== heldPick.desktop) {
+      setHeldPick(null);
+    }
+  }, [activeTunnelConnection, directHostRows, heldPick, model.context.activeTabId, model.context.activeTerminal?.sessionId]);
 
   /* Takeover authority belongs to the session it was granted for. If the user navigates away
      before the lazy mount dials, that authority must not survive and displace another holder

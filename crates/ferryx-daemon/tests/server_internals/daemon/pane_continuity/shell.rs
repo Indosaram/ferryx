@@ -1,5 +1,6 @@
 //! Reopening interrupted shells and `RetryPaneRestore`. Every wait is on the restore itself or on
 //! the pane's output, never on timing.
+use super::single_resumer::Gateway;
 use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
 use ferryx_daemon::daemon::pane_continuity::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use ferryx_daemon::daemon::pane_continuity::store::{
@@ -442,17 +443,43 @@ async fn a_pane_lost_in_two_crashes_fails_while_others_recover() {
 }
 
 #[tokio::test]
-async fn only_panes_held_for_restore_can_be_selected_without_a_process() {
+async fn the_select_route_accepts_only_panes_this_host_holds_for_restore() {
     let daemon = Daemon::new();
-    daemon.seed(failed("held", daemon.repo.path())).await;
-    for (id, state) in [("closed", PaneState::Closed), ("exited", PaneState::Exited)] {
+    let other = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .arg("init")
+        .current_dir(other.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    daemon
+        .server
+        .handle_register_workspace("other", other.path().to_str().unwrap())
+        .unwrap();
+    daemon.seed(failed("failed", daemon.repo.path())).await;
+    for (id, state) in [
+        ("restoring", PaneState::Restoring),
+        ("closed", PaneState::Closed),
+        ("exited", PaneState::Exited),
+    ] {
         let mut record = shell(id, daemon.repo.path());
         record.state = state;
         daemon.seed(record).await;
     }
+    let gateway = Gateway::start(&daemon.server).await;
 
-    assert_eq!(daemon.service.held_pane_workspace("held").as_deref(), Some("ws"));
-    for id in ["closed", "exited", "unknown"] {
-        assert_eq!(daemon.service.held_pane_workspace(id), None, "{id}");
+    for id in ["failed", "restoring"] {
+        let (status, body) = gateway.select("ws", id).await;
+        assert_eq!(status, 200, "{id}: {body}");
+    }
+    for (workspace, id) in [
+        ("ws", "closed"),
+        ("ws", "exited"),
+        ("ws", "unknown"),
+        ("other", "failed"),
+        ("other", "restoring"),
+    ] {
+        let (status, body) = gateway.select(workspace, id).await;
+        assert_eq!(status, 400, "{workspace}/{id}: {body}");
     }
 }

@@ -292,3 +292,85 @@ it("opens a failed pane picked on a direct connection while the desktop stays on
   expect(await screen.findByRole("button", { name: "Retry" })).toBeDefined();
   expect(picks.some((body) => body.includes("s-failed"))).toBe(true);
 });
+
+/** A phone that picked a failed pane while the desktop window sits on the live tab. */
+async function pickHeldPane() {
+  localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
+  vi.stubGlobal("WebSocket", EventSocket);
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const row = (sessionId: string, extra: Record<string, unknown>) => ({
+    target: { machineId: "direct-host", sessionId, daemonEpoch: "7" }, workspaceId: "ws-direct", sessionId, ...extra,
+  });
+  const desktop = { tabId: "live", sessionId: "s-live", liveLabel: "live", heldSessionId: "s-failed" };
+  let rows = [
+    row("s-live", { running: true }), row("s-other", { running: true }),
+    row("s-failed", { running: false, continuity: { state: "failed", owned: true } }),
+  ];
+  vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    if (init?.method === "POST") return json({});
+    if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", machineId: "direct-host",
+      capabilities: ["paneContinuityV1"] });
+    if (path === "/api/v1/sessions") return json({ sessions: rows, completeness: "complete", revision: "1" });
+    if (path === "/api/v1/workspace/state") return json({
+      activeContext: { workspaceId: "ws-direct", sessionId: desktop.sessionId, tabId: desktop.tabId, terminalTabs: [
+        { id: "live", sessionId: "s-live", label: desktop.liveLabel },
+        { id: "other", sessionId: "s-other", label: "other" },
+        { id: "failed", sessionId: desktop.heldSessionId, label: "broken" },
+      ] }, projects: [], sessions: [],
+    });
+    return json({}, 404);
+  }) as unknown as typeof fetch));
+  render(<RemoteApp />);
+  await act(async () => {});
+  act(() => { openRemoteTerminalView(); });
+  await screen.findByText("s-live", { selector: "[data-testid=session]" });
+  const tab = await screen.findByRole("tab", { name: /broken/ });
+  await act(async () => { tab.click(); });
+  await screen.findByRole("button", { name: "Retry" });
+
+  /** The desktop publishes, and the phone re-reads it. */
+  const report = async (change: Partial<typeof desktop>, nextRows = rows) => {
+    Object.assign(desktop, change);
+    rows = nextRows;
+    const events = EventSocket.instances[EventSocket.instances.length - 1]!;
+    await act(async () => {
+      events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
+    });
+  };
+  return { report, row };
+}
+
+const shownSession = (id: string) => screen.findByText(id, { selector: "[data-testid=session]" });
+
+it("keeps a picked held pane through a report that still names the old tab", async () => {
+  const { report } = await pickHeldPane();
+
+  await report({ liveLabel: "renamed" });
+
+  await screen.findByRole("tab", { name: /renamed/ });
+  expect(screen.getByRole("button", { name: "Retry" })).toBeDefined();
+});
+
+it("follows the desktop again once it switches tabs after a held pick", async () => {
+  const { report } = await pickHeldPane();
+
+  await report({ tabId: "other", sessionId: "s-other" });
+
+  await shownSession("s-other");
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("resumes following after Retry restores the pane and the desktop shows it", async () => {
+  const { report, row } = await pickHeldPane();
+  await act(async () => { screen.getByRole("button", { name: "Retry" }).click(); });
+
+  await report({ tabId: "failed", sessionId: "s-new", heldSessionId: "s-new" }, [
+    row("s-live", { running: true }), row("s-other", { running: true }),
+    row("s-new", { running: true, continuity: { state: "restored", owned: true, recoveredFrom: "s-failed" } }),
+  ]);
+  await shownSession("s-new");
+  await report({ tabId: "live", sessionId: "s-live" });
+
+  await shownSession("s-live");
+});
