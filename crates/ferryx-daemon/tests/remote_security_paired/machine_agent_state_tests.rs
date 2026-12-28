@@ -2122,6 +2122,7 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
             &ssh_id,
             None,
             restoring.revision,
+            std::slice::from_ref(&pending),
             Duration::from_secs(20),
         );
         let (started, ()) = tokio::join!(waiting, async {
@@ -2132,11 +2133,28 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
         assert_eq!(target.layout_for(&remote_id, None).revision, target_revision);
         assert!(!leaf_session(&started).starts_with("ssh-pending:"));
         assert!(sessions.processless_details_for_test(&pending).is_none());
-        // A client that was between two polls when another one saw the rename.
+        // A client that was away while another one saw the rename still holds the pending leaf.
         let late = sessions
-            .await_layout(&ssh_id, None, restoring.revision, Duration::from_secs(20))
+            .await_layout(
+                &ssh_id,
+                None,
+                restoring.revision,
+                std::slice::from_ref(&pending),
+                Duration::from_secs(20),
+            )
             .await;
         assert_eq!(late, started);
+        // One that holds the renamed document waits for the next change.
+        let current = sessions.await_layout(
+            &ssh_id,
+            None,
+            started.revision,
+            &[],
+            Duration::from_secs(20),
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(500), current)
+            .await
+            .is_err());
 
         let failed = processless_record(
             "failed-pane",

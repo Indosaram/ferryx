@@ -868,6 +868,10 @@ pub enum DaemonRequest {
         worktree_key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_revision: Option<u64>,
+        /// Leaf ids of the polling client's document that still wait for a pane. The poll is
+        /// answered at once when the stored document no longer shows one of them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_leaves: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
     LayoutPut {

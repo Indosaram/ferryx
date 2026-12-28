@@ -1061,12 +1061,14 @@ impl DaemonServer {
                     workspace_id,
                     worktree_key,
                     after_revision,
+                    pending_leaves,
                 }) => match after_revision {
                     Some(after) => DaemonResponse::LayoutOk {
                         layout: Box::pin(self.session_service.await_layout(
                             &workspace_id,
                             worktree_key.as_deref(),
                             after,
+                            &pending_leaves,
                             crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
                         ))
                         .await,

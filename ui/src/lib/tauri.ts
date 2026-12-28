@@ -2200,8 +2200,10 @@ export async function layoutGet(
   workspaceId: string,
   afterRevision?: number | null,
   worktreeKey?: string,
+  pendingLeaves: string[] = [],
 ): Promise<SharedLayout> {
   const raw = await invokeCommand<unknown>('cmd_layout_get', {
+    ...(pendingLeaves.length === 0 ? {} : { pendingLeaves }),
     workspaceId,
     ...(worktreeKey === undefined ? {} : { worktreeKey }),
     ...(afterRevision == null ? {} : { afterRevision }),
