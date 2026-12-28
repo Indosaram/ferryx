@@ -52,9 +52,8 @@ describe("useOwnerPaneMarks", () => {
   it("leaves a newer prompt alone when an older episode was read elsewhere", async () => {
     const markSessionSeen = vi.fn();
     vi.spyOn(attention, "getAttentionSnapshot").mockReturnValue({
-      items: [{ key: { type: "session", backendSessionId: "b1" }, episodeId: "prompt:2", state: "pending" }],
+      items: [{ key: { type: "session", backendSessionId: "b1" }, episodeId: "prompt:2", status: { type: "active" } }],
     } as unknown as ReturnType<typeof attention.getAttentionSnapshot>);
-    vi.spyOn(attention, "isAttentionItemActive").mockReturnValue(true);
     const dispatch = vi.spyOn(tauri, "dispatchAttentionAction").mockResolvedValue(undefined as never);
     const owner = createFakeViewOwner("daemon:ws", { marks: [{ ...mark, episodeId: "prompt:1", readAt: 1 }] });
     renderHook(() => useOwnerPaneMarks({

@@ -4,7 +4,8 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
-import { getAttentionSnapshot, isAttentionItemActive } from "../lib/attentionStore";
+import { getAttentionSnapshot } from "../lib/attentionStore";
+import { isAttentionItemActive } from "../lib/attentionTypes";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { dispatchAttentionAction, type RegisteredProject } from "../lib/tauri";
 import { remoteHostStore } from "./remoteHostStore";

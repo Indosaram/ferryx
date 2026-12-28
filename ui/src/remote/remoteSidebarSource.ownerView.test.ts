@@ -16,8 +16,14 @@ describe("phone sidebar after the last desktop window closed", () => {
     schemaVersion: 1, revision: 3, generatedAt: "2026-12-28T00:00:00Z", source: "desktop",
     collapsedGroupIds: [], advancedFeatures: true, emptyState: null,
     projects: [
-      { groupId: "alpha", label: "Alpha", worktrees: [node(main.path), node(side.path)] },
-      { groupId: "daemon:x", label: "Paired only", worktrees: [] },
+      {
+        groupId: "alpha", primaryWorkspaceId: "alpha", label: "Alpha",
+        members: [{ workspaceId: "alpha", kind: "local", machineId: null }], worktrees: [node(main.path), node(side.path)],
+      },
+      {
+        groupId: "daemon:x", primaryWorkspaceId: "daemon:x", label: "Paired only",
+        members: [{ workspaceId: "daemon:x", kind: "paired", machineId: null }], worktrees: [],
+      },
     ],
   };
 
@@ -27,7 +33,7 @@ describe("phone sidebar after the last desktop window closed", () => {
     const load = () => loadRemoteSidebar(async (path) => {
       const answers: Record<string, unknown> = {
         "/api/v1/workspace/sidebar": { model: saved, live: false },
-        "/api/v1/workspace/projects?scope=auto": {
+        "/api/v1/workspace/projects": {
           projects: [{ workspaceId: "alpha", repoRoot: main.path, gitRoot: main.path, availability: "ready" }],
         },
         "/api/v1/workspace/worktrees?workspaceId=alpha": { worktrees: [main, side] },
@@ -61,6 +67,81 @@ describe("phone sidebar after the last desktop window closed", () => {
     order = [wireWorktreeKey(side, main.path)!, "main"];
     readAt = 2;
     expect(await shown()).toMatchObject({ paths: [side.path, main.path], unread: {} });
+  });
+});
+
+describe("phone sidebar rows with no desktop window", () => {
+  const node = (workspaceId: string, path: string) => ({
+    key: `${workspaceId}:${path}`, workspaceId, path, worktreeSlug: null, lifecycleKey: path, lifecycle: null,
+    pinnedTabs: [], label: `saved ${path}`, hostLabel: null, stale: false, listingFailure: null,
+  });
+  const group = (id: string, paths: string[], kind = "local") => ({
+    groupId: id, primaryWorkspaceId: id, label: `Saved ${id}`,
+    members: [{ workspaceId: id, kind, machineId: null }], worktrees: paths.map((path) => node(id, path)),
+  });
+  const saved = {
+    schemaVersion: 1, revision: 3, generatedAt: "2026-12-28T00:00:00Z", source: "desktop",
+    collapsedGroupIds: ["alpha"], advancedFeatures: true, emptyState: null,
+    projects: [
+      group("alpha", [main.path, side.path]),
+      group("daemon:x", ["/paired/repo"], "paired"),
+      group("ssh:box", ["/ssh/repo"], "ssh"),
+      group("removed", ["/repos/removed"]),
+    ],
+  };
+  const load = async (worktrees: unknown, overrides: Record<string, unknown> = {}) => {
+    const answers: Record<string, unknown> = {
+      "/api/v1/workspace/sidebar": { model: saved, live: false },
+      "/api/v1/workspace/projects": {
+        projects: ["alpha", "beta"].map((id) => ({
+          workspaceId: id, repoRoot: id === "alpha" ? main.path : "/repos/beta", availability: "ready",
+        })),
+      },
+      "/api/v1/workspace/worktrees?workspaceId=beta": { worktrees: [{ path: "/repos/beta" }] },
+      ...(worktrees ? { "/api/v1/workspace/worktrees?workspaceId=alpha": { worktrees } } : {}),
+      ...overrides,
+    };
+    const result = await loadRemoteSidebar(async (path) => (path in answers
+      ? { status: 200, body: JSON.stringify(answers[path]) }
+      : { status: 404, body: "" }));
+    if (result.kind !== "ok") throw new Error(result.message);
+    return result.model;
+  };
+  const paths = (model: Awaited<ReturnType<typeof load>>) =>
+    model.projects.map((project) => [project.groupId, project.worktrees.map((row) => row.path)]);
+
+  it("adds created worktrees and projects and drops deleted ones", async () => {
+    const model = await load([main, { path: "/repos/alpha-new" }]);
+
+    expect(paths(model)).toEqual([
+      ["alpha", [main.path, "/repos/alpha-new"]],
+      ["daemon:x", ["/paired/repo"]],
+      ["ssh:box", ["/ssh/repo"]],
+      ["beta", ["/repos/beta"]],
+    ]);
+    expect(model.projects[0].label).toBe("Saved alpha");
+    expect(model.projects[0].worktrees[0].label).toBe(`saved ${main.path}`);
+    expect(model.collapsedGroupIds).toEqual(["alpha"]);
+  });
+
+  it("keeps a local project only the last window's list still names", async () => {
+    const model = await load([main], {
+      "/api/v1/workspace/projects": {
+        desktopLocalSnapshotExists: true,
+        projects: [{ workspaceId: "alpha", repoRoot: main.path, availability: "ready" }],
+      },
+      "/api/v1/workspace/projects?scope=desktopLocal": {
+        projects: [{ workspaceId: "removed", repoRoot: "/repos/removed", availability: "invalid" }],
+      },
+    });
+
+    expect(model.projects.map((project) => project.groupId)).toContain("removed");
+  });
+
+  it("removes nothing when a listing fails or is only partly readable", async () => {
+    for (const worktrees of [null, [main, { broken: true }]]) {
+      expect(paths(await load(worktrees))[0]).toEqual(["alpha", [main.path, side.path]]);
+    }
   });
 });
 
