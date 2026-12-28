@@ -67,7 +67,8 @@ pub struct AgentSpec {
     /// The agent runs as an interpreted entry point (bun/node/python plus its script).
     pub interpreted_entry: bool,
     pub discovery: Discovery,
-    /// Flags whose value is the conversation, in the launch argv.
+    /// Flags or subcommands followed by the conversation, in the launch argv. Includes the one
+    /// `resume_args` ends with.
     pub resume_flags: &'static [&'static str],
     pub session_id_shape: SessionIdShape,
     /// The CLI leaves no process-bound record of a fresh session, so its store file plus the
@@ -114,7 +115,7 @@ pub const AGENTS: &[AgentSpec] = &[
         excluded_args: &[],
         interpreted_entry: false,
         discovery: Discovery::OpenFiles,
-        resume_flags: &[],
+        resume_flags: &["resume"],
         session_id_shape: SessionIdShape::Uuid,
         no_process_bound_session: false,
         store_markers: &["/.codex/sessions/"],
@@ -154,7 +155,7 @@ pub const AGENTS: &[AgentSpec] = &[
         excluded_args: &[],
         interpreted_entry: false,
         discovery: Discovery::OpenFiles,
-        resume_flags: &[],
+        resume_flags: &["--resume"],
         session_id_shape: SessionIdShape::Uuid,
         no_process_bound_session: false,
         store_markers: &["/.cursor/chats/"],

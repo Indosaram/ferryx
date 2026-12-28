@@ -628,7 +628,7 @@ pub(crate) fn launched_conversation(
     Some((agent, id))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProviderSessionClaimKey {
     agent_type: String,
     provider_key: AgentProviderSessionKey,
@@ -636,7 +636,35 @@ pub struct ProviderSessionClaimKey {
     transcript_path: Option<String>,
 }
 
+/// The conversation id names the claim; the transcript path stands in only where there is none.
+impl PartialEq for ProviderSessionClaimKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for ProviderSessionClaimKey {}
+
+impl std::hash::Hash for ProviderSessionClaimKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
+}
+
 impl ProviderSessionClaimKey {
+    fn identity(&self) -> (&str, AgentProviderSessionKey, &str, Option<&str>) {
+        let transcript = self
+            .transcript_path
+            .as_deref()
+            .filter(|_| self.provider_id.is_empty());
+        (
+            &self.agent_type,
+            self.provider_key,
+            &self.provider_id,
+            transcript,
+        )
+    }
+
     /// The resume startup that names this conversation.
     pub(crate) fn resume_startup(&self) -> TerminalStartup {
         TerminalStartup::AgentResume {
