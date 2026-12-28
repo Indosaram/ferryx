@@ -31,6 +31,11 @@ impl Daemon {
             .output()
             .unwrap();
         assert!(init.status.success());
+        Self::start(root, repo)
+    }
+
+    /// A daemon over the state kept in `root`.
+    fn start(root: tempfile::TempDir, repo: tempfile::TempDir) -> Self {
         let server = DaemonServer::new_with_paths(
             Some(root.path().join("config")),
             Some(root.path().join("auth")),
@@ -49,6 +54,20 @@ impl Daemon {
             root,
             repo,
         }
+    }
+
+    /// Ends this daemon as a crash would, with nothing more written, and starts the next one.
+    async fn crash(self) -> Self {
+        self.service.pane_continuity.set_writes_closed(true);
+        for session_id in self.service.terminal_service.list_sessions() {
+            self.service
+                .terminal_service
+                .close_session(&session_id)
+                .await
+                .unwrap();
+        }
+        let Self { root, repo, .. } = self;
+        Self::start(root, repo)
     }
 
     async fn seed(&self, record: PaneRecord) {
@@ -393,14 +412,16 @@ async fn lose(daemon: &Daemon, session_id: &str) {
 
 #[tokio::test]
 async fn a_pane_lost_in_two_crashes_fails_while_others_recover() {
-    let daemon = Daemon::new();
+    let mut daemon = Daemon::new();
     let cwd = daemon.repo.path().to_path_buf();
     daemon.seed(shell("bad", &cwd)).await;
-    for _ in 0..2 {
+    for attempt in 1..=2 {
         lose(&daemon, "bad").await;
         daemon.plan().await;
         daemon.restore().await;
-        assert_eq!(daemon.current("bad").state, PaneState::Running);
+        let bad = daemon.current("bad");
+        assert_eq!((bad.state, bad.attempts), (PaneState::Running, attempt));
+        daemon = daemon.crash().await;
     }
     lose(&daemon, "bad").await;
     let mut good = shell("good", &cwd);
