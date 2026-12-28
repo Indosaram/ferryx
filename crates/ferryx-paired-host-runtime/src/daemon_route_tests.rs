@@ -360,3 +360,76 @@ fn helper_drain_rechecks_kept_helpers_later_and_retries_failed_passes() {
     );
     assert!(claim_drain(&mut drains, "other", now));
 }
+
+fn pane_row(session_id: &str, running: bool, continuity: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "target": {"machineId": "machine-b", "daemonEpoch": "4", "sessionId": session_id},
+        "workspaceId": "ws", "worktree": null, "cwd": "/srv", "cols": 80, "rows": 24,
+        "running": running, "providerSession": null, "startSequence": "0", "endSequence": "0",
+        "continuity": continuity,
+    })
+}
+
+fn listed(
+    rows: Vec<serde_json::Value>,
+) -> ferryx_daemon_client::remote::machine_protocol::Sessions {
+    serde_json::from_value(serde_json::json!({
+        "revision": "1", "completeness": "complete", "sessions": rows,
+        "unavailableWorkspaceIds": [],
+    }))
+    .expect("session list")
+}
+
+fn replaced_id(found: Option<LostSession>) -> Option<String> {
+    match found {
+        Some(LostSession::Replaced(session)) => Some(session.target.session_id),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_replacement_is_found_by_its_origin_or_by_the_id_the_target_named() {
+    let sessions = listed(vec![
+        pane_row("other", true, serde_json::Value::Null),
+        pane_row(
+            "new",
+            true,
+            serde_json::json!({"state": "restored", "owned": true, "recoveredFrom": "old"}),
+        ),
+    ]);
+    assert_eq!(
+        replaced_id(classify_replacement(&sessions, "old", None)),
+        Some("new".into())
+    );
+    // A chain collapses to the latest id, which only the target's answer can name.
+    assert_eq!(
+        replaced_id(classify_replacement(&sessions, "older", Some("new"))),
+        Some("new".into())
+    );
+    assert_eq!(classify_replacement(&sessions, "unrelated", None), None);
+}
+
+#[test]
+fn a_replacement_that_is_not_running_is_waited_for_or_reported_gone() {
+    let classify = |state: &str, owned: bool| {
+        let sessions = listed(vec![pane_row(
+            "new",
+            false,
+            serde_json::json!({"state": state, "owned": owned, "recoveredFrom": "old"}),
+        )]);
+        classify_replacement(&sessions, "old", None)
+    };
+    assert_eq!(classify("restoring", true), Some(LostSession::Pending));
+    assert_eq!(
+        classify("failed", true),
+        Some(LostSession::Gone {
+            target_restores: true
+        })
+    );
+    assert_eq!(
+        classify("interrupted", false),
+        Some(LostSession::Gone {
+            target_restores: false
+        })
+    );
+}

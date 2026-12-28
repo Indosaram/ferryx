@@ -1104,6 +1104,8 @@ pub struct DaemonSessionService {
     /// The paired-host inventory new SSH panes open their target daemon session through. Set once
     /// the daemon has installed the inventory's event sinks.
     pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
+    /// Per-pane locks of SSH panes being moved or closed.
+    pub(super) ssh_pane_moves: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub session_metadata: Arc<RwLock<SessionMetaTable>>,
     pub provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
     pub desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
@@ -5018,14 +5020,279 @@ impl DaemonSessionService {
             return;
         }
         let (panes, pane) = (self.paired_ssh_panes_path(), session_id.to_owned());
-        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
-            super::paired_ssh_panes::remove(&panes, &pane)
-                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        let aliases = self.paired_ssh_aliases_path();
+        match ferryx_foundation::blocking::run_blocking(move || {
+            let drop_records = || -> Result<Vec<String>, String> {
+                super::paired_ssh_panes::remove(&panes, &pane)?;
+                let former = super::paired_ssh_panes::remove_aliases_of(&aliases, &pane)?;
+                for old in &former {
+                    super::paired_ssh_panes::remove(&panes, old)?;
+                }
+                Ok(former)
+            };
+            drop_records().map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         {
-            tracing::warn!(%session_id, error = %error.message, "Could not drop the SSH pane record of a closed pane");
+            // A move interrupted after its commit leaves the former descriptor behind.
+            Ok(former) => {
+                for old in former {
+                    self.terminal_service.paired().remove_descriptor(&old);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%session_id, error = %error.message, "Could not drop the SSH pane record of a closed pane");
+            }
         }
+    }
+
+    /// Former pane id -> current pane id, for SSH panes the target daemon restored.
+    fn paired_ssh_aliases_path(&self) -> PathBuf {
+        self.remote_sessions_path
+            .with_file_name("paired_ssh_aliases.json")
+    }
+
+    /// Serializes a pane's move to a restored session against a close under the same id.
+    async fn lock_ssh_pane(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = Arc::clone(
+            self.ssh_pane_moves
+                .lock()
+                .entry(session_id.to_owned())
+                .or_default(),
+        );
+        lock.lock_owned().await
+    }
+
+    /// Drops the proxy an unfinished move created, leaving the old pane for the next probe to move.
+    async fn abandon_ssh_proxy(&self, session_id: &str) {
+        let paired = self.terminal_service.paired();
+        if let Err(detach) = paired.detach(session_id).await {
+            tracing::warn!(%session_id, %detach, "Could not stop the proxy of an unrecorded SSH pane");
+        }
+        paired.remove_descriptor(session_id);
+    }
+
+    /// The id that now stands for `session_id`. For closing only: input and attach addressed to a
+    /// replaced id are never redirected.
+    pub(super) async fn current_pane_id(&self, session_id: &str) -> String {
+        let current = self.pane_records.current_id(session_id);
+        if !crate::terminal::paired_runtime::Runtime::owns(&current) {
+            return current;
+        }
+        self.paired_ssh_alias(&current).await.unwrap_or(current)
+    }
+
+    /// The pane that replaced `session_id`, while its proxy descriptor is still held.
+    async fn paired_ssh_alias(&self, session_id: &str) -> Option<String> {
+        let (aliases, pane) = (self.paired_ssh_aliases_path(), session_id.to_owned());
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::load(&aliases)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .ok()?
+        .remove(&pane)
+        .filter(|current| self.terminal_service.paired().descriptor(current).is_some())
+    }
+
+    fn replaced_ssh_status(
+        &self,
+        current: &str,
+        continuity: Option<crate::daemon::protocol::PaneContinuity>,
+    ) -> Option<crate::terminal::paired_runtime::PairedSessionStatus> {
+        let descriptor = self.terminal_service.paired().descriptor(current)?;
+        Some(crate::terminal::paired_runtime::PairedSessionStatus {
+            state: crate::terminal::remote::RemoteConnectionState::Reconnecting,
+            generation: 0,
+            failure: None,
+            replacement: Some(ferryx_daemon_client::terminal::paired_runtime::PairedReplacement {
+                session_id: current.to_owned(),
+                daemon_epoch: descriptor.target.daemon_epoch.0.to_string(),
+                incarnation: crate::remote::machine_protocol::proxy_incarnation(current),
+                continuity,
+            }),
+        })
+    }
+
+    /// The status of an SSH pane whose target session is gone or already replaced. The target
+    /// daemon restores its own panes, so this follows its answer: the pane moves to the restored
+    /// session, waits while the target restores or cannot be asked, or is reported as ended
+    /// without a client resume. `None` keeps the proxy's own status, which is all a pane of a
+    /// target that does not restore panes ever gets.
+    pub(super) async fn restored_ssh_pane_status(
+        &self,
+        session_id: &str,
+        outcome: Option<&crate::terminal::paired_runtime::PairedRecoveryOutcome>,
+    ) -> Option<crate::terminal::paired_runtime::PairedSessionStatus> {
+        use crate::ssh::daemon_route::LostSession;
+        use crate::terminal::paired_runtime::PairedSessionStatus;
+        use crate::terminal::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        if let Some(current) = self.paired_ssh_alias(session_id).await {
+            return self.replaced_ssh_status(&current, None);
+        }
+        let refusal = outcome?.blocked_reason.as_deref().filter(|code| {
+            ferryx_daemon_client::terminal::paired_runtime::is_remote_session_gone_code(code)
+        })?;
+        let descriptor = self.paired_ssh_descriptor(session_id).await?;
+        let service = self.paired_hosts.lock().clone()?;
+        let waiting = PairedSessionStatus {
+            state: RemoteConnectionState::Reconnecting,
+            generation: 0,
+            failure: None,
+            replacement: None,
+        };
+        match crate::ssh::daemon_route::locate_lost_session(
+            &service,
+            &descriptor.host_id,
+            descriptor.generation,
+            &descriptor.target,
+        )
+        .await
+        {
+            LostSession::Replaced(session) => {
+                match self.rebind_paired_ssh_pane(session_id, &session).await {
+                    Ok(current) => {
+                        self.replaced_ssh_status(&current, session.continuity.clone())
+                    }
+                    Err(error) => {
+                        tracing::warn!(%session_id, error = %error.message, "Could not move an SSH pane to the session its target restored");
+                        Some(waiting)
+                    }
+                }
+            }
+            LostSession::Pending => Some(waiting),
+            LostSession::Gone {
+                target_restores: true,
+            } => Some(PairedSessionStatus {
+                state: RemoteConnectionState::Expired,
+                // Not an `expired` failure: that would make the client resume the pane.
+                failure: Some(RemoteFailure {
+                    kind: RemoteFailureKind::Disconnected,
+                    message: refusal.to_owned(),
+                }),
+                ..waiting
+            }),
+            LostSession::Gone {
+                target_restores: false,
+            } => None,
+        }
+    }
+
+    /// Moves an SSH pane from its lost target session to `session`: a proxy and its durable
+    /// descriptor for the new target, then every record of the pane, then the old proxy goes.
+    /// Nothing on disk names the new id before its descriptor is there, and the alias write is the
+    /// commit: before it the old pane is intact, after it the old id resolves to the new one.
+    /// Returns the new pane id; a second caller gets the same one.
+    pub async fn rebind_paired_ssh_pane(
+        &self,
+        old: &str,
+        session: &crate::remote::machine_protocol::Session,
+    ) -> Result<String, ferryx_foundation::ipc_error::IpcError> {
+        use ferryx_foundation::ipc_error::IpcError;
+        let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+        let _moving = self.lock_ssh_pane(old).await;
+        if let Some(current) = self.paired_ssh_alias(old).await {
+            return Ok(current);
+        }
+        let descriptor = self
+            .paired_ssh_descriptor(old)
+            .await
+            .ok_or_else(|| IpcError::internal("SSH pane is closed"))?;
+        let service = self
+            .paired_hosts
+            .lock()
+            .clone()
+            .ok_or_else(|| IpcError::internal("MACHINE_SERVICE_UNAVAILABLE"))?;
+        let (cols, rows) = self
+            .desktop_geometries
+            .lock()
+            .get(old)
+            .map_or((session.cols, session.rows), |size| (size.cols, size.rows));
+        self.ensure_agent_sink();
+        let paired = self.terminal_service.paired();
+        let (current, _) = paired
+            .get_or_rearm(
+                crate::terminal::paired_daemon::Descriptor {
+                    host_id: descriptor.host_id,
+                    generation: descriptor.generation,
+                    target: session.target.clone(),
+                    after_sequence: None,
+                },
+                self.terminal_service.output_hub().clone(),
+                service,
+                Some((cols, rows)),
+            )
+            .map_err(|error| IpcError::internal(error.code))?;
+        if let Err(error) = paired.persist_descriptors().await {
+            self.abandon_ssh_proxy(&current).await;
+            return Err(IpcError::internal(error));
+        }
+        let workspace = self
+            .session_metadata
+            .read()
+            .get(old)
+            .map(|meta| meta.workspace_id.clone());
+        let (panes, aliases) = (self.paired_ssh_panes_path(), self.paired_ssh_aliases_path());
+        let (from, to, known) = (old.to_owned(), current.clone(), workspace.clone());
+        let recorded = ferryx_foundation::blocking::run_blocking(move || {
+            let record = || -> Result<Option<String>, String> {
+                let workspace = match known {
+                    Some(workspace) => Some(workspace),
+                    None => super::paired_ssh_panes::load(&panes)?.remove(&from),
+                };
+                if let Some(workspace) = &workspace {
+                    super::paired_ssh_panes::insert(&panes, &to, workspace)?;
+                }
+                if let Err(error) = super::paired_ssh_panes::replace(&aliases, &from, &to) {
+                    super::paired_ssh_panes::remove(&panes, &to)?;
+                    return Err(error);
+                }
+                // Past the commit: a record left under the old id goes when the pane closes.
+                if let Err(error) = super::paired_ssh_panes::remove(&panes, &from) {
+                    tracing::warn!(session_id = %from, %error, "Kept the record of a replaced SSH pane");
+                }
+                Ok(workspace)
+            };
+            record().map_err(IpcError::internal)
+        })
+        .await;
+        let workspace = match recorded {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.abandon_ssh_proxy(&current).await;
+                return Err(error);
+            }
+        };
+        {
+            let mut metadata = self.session_metadata.write();
+            if let Some(meta) = metadata.remove(old) {
+                if let Some(claim) = meta.provider_claim.clone() {
+                    self.provider_session_claims
+                        .lock()
+                        .insert(claim, current.clone());
+                }
+                metadata.insert(current.clone(), meta);
+            }
+        }
+        if let Some(workspace) = workspace {
+            self.session_router.register_workspace(
+                &current,
+                &workspace,
+                Some(self.ssh_store_path.clone()),
+            );
+        }
+        self.record_desktop_geometry(&current, cols, rows);
+        self.release_session_ownership(old);
+        if let Err(error) = self.terminal_service.close_session(old).await {
+            tracing::warn!(session_id = %old, %error, "Could not stop the proxy of a replaced SSH pane");
+        }
+        paired.remove_descriptor(old);
+        if let Err(error) = paired.flush_descriptors().await {
+            tracing::error!(%error, "Could not save the descriptor of a restored SSH pane");
+        }
+        self.session_removed(old);
+        self.agent_states.remove(old);
+        Ok(current)
     }
 
     /// Retires the capability minted for `principal` when the pane it was minted for never
@@ -6593,7 +6860,12 @@ impl DaemonSessionService {
     }
 
     async fn close_pane(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
-        let current = self.pane_records.current_id(session_id);
+        let _moving = if crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            Some(self.lock_ssh_pane(session_id).await)
+        } else {
+            None
+        };
+        let current = self.current_pane_id(session_id).await;
         let session_id = current.as_str();
         let ticket = self
             .pane_records
@@ -6994,6 +7266,11 @@ impl DaemonSessionService {
     #[cfg(feature = "test-support")]
     pub fn durable_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
         super::paired_ssh_panes::load(&self.paired_ssh_panes_path()).expect("durable SSH panes")
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn durable_ssh_aliases_for_test(&self) -> std::collections::BTreeMap<String, String> {
+        super::paired_ssh_panes::load(&self.paired_ssh_aliases_path()).expect("durable SSH aliases")
     }
 
     #[cfg(feature = "test-support")]

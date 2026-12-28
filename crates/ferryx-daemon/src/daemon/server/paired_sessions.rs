@@ -141,15 +141,28 @@ impl DaemonServer {
     /// daemon has no SSH helper session, which must not read as one an older version started.
     pub(super) async fn paired_session_details(&self, session_id: &str) -> DaemonResponse {
         use crate::terminal::paired_runtime::PairedSessionStatus;
-        let paired = match self.paired_outcome(session_id).await {
-            Ok(Some(outcome)) => Some(PairedSessionStatus::from(&outcome)),
-            Ok(None) => self
+        let outcome = match self.paired_outcome(session_id).await {
+            Ok(outcome) => outcome,
+            Err(message) => return daemon_error(message),
+        };
+        // Only the daemon that owns the proxy may move the pane.
+        let restored = if self.serves_paired_here(session_id) {
+            Box::pin(
+                self.session_service
+                    .restored_ssh_pane_status(session_id, outcome.as_ref()),
+            )
+            .await
+        } else {
+            None
+        };
+        let paired = restored.or_else(|| match outcome {
+            Some(outcome) => Some(PairedSessionStatus::from(&outcome)),
+            None => self
                 .terminal_service
                 .paired()
                 .descriptor(session_id)
                 .map(|_| PairedSessionStatus::owner_unavailable()),
-            Err(message) => return daemon_error(message),
-        };
+        });
         DaemonResponse::RemoteSessionDetailsOk {
             details: None,
             legacy_direct_ssh: false,

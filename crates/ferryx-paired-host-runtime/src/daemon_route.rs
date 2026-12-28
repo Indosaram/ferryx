@@ -503,6 +503,124 @@ pub fn close_answer_means_gone(code: &str) -> bool {
     )
 }
 
+/// What a target daemon says about a session whose paired proxy can no longer attach.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LostSession {
+    /// The target restored the pane as this running session.
+    Replaced(Box<ferryx_daemon_client::remote::machine_protocol::Session>),
+    /// The target is still restoring it, or could not be asked.
+    Pending,
+    /// The target runs nothing for it. `target_restores` means the target brings back its own
+    /// panes, so no client may resume this one.
+    Gone { target_restores: bool },
+}
+
+/// The row that replaced `lost`, if `sessions` lists one: the id the target named for it, or the
+/// row recovered from it. `None` means the list says nothing about the lost session.
+pub fn classify_replacement(
+    sessions: &ferryx_daemon_client::remote::machine_protocol::Sessions,
+    lost: &str,
+    named: Option<&str>,
+) -> Option<LostSession> {
+    use ferryx_daemon_client::daemon::protocol::PaneContinuityState as State;
+    let row = sessions.sessions.iter().find(|row| {
+        row.target.session_id != lost
+            && (named == Some(row.target.session_id.as_str())
+                || row
+                    .continuity
+                    .as_ref()
+                    .is_some_and(|c| c.recovered_from.as_deref() == Some(lost)))
+    })?;
+    if row.running {
+        return Some(LostSession::Replaced(Box::new(row.clone())));
+    }
+    Some(match &row.continuity {
+        Some(continuity) if continuity.state == State::Restoring => LostSession::Pending,
+        // A pane the target does not restore itself stays on the client's resume path.
+        Some(continuity) => LostSession::Gone {
+            target_restores: continuity.owned,
+        },
+        None => LostSession::Gone {
+            target_restores: false,
+        },
+    })
+}
+
+/// Asks the target what became of `lost`, after it refused an attach as gone.
+pub async fn locate_lost_session(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: ferryx_foundation::scoped_contracts::Epoch,
+    lost: &ferryx_daemon_client::remote::machine_protocol::RemoteTerminalTarget,
+) -> LostSession {
+    use crate::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    use ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
+    use ferryx_daemon_client::remote::machine_protocol as m;
+    let client = MachineClient::new();
+    let execute = |operation| {
+        client.execute(
+            service,
+            OperationRequest {
+                host_id: host_id.to_owned(),
+                generation,
+                operation,
+            },
+        )
+    };
+    let Ok(listed) = execute(Operation::Sessions { workspace_id: None }).await else {
+        return LostSession::Pending;
+    };
+    let OperationResult::Sessions(sessions) = listed.result else {
+        return LostSession::Pending;
+    };
+    if let Some(found) = classify_replacement(&sessions, &lost.session_id, None) {
+        return found;
+    }
+    match execute(Operation::Session {
+        session_id: lost.session_id.clone(),
+        daemon_epoch: lost.daemon_epoch,
+    })
+    .await
+    {
+        Ok(described) => match described.result {
+            OperationResult::Session(
+                m::SessionDetail::Exited { .. } | m::SessionDetail::Expired { .. },
+            ) => {}
+            // The target still runs it: the refusal that brought us here is out of date.
+            _ => return LostSession::Pending,
+        },
+        Err(error) => {
+            let named = error
+                .machine_error
+                .as_ref()
+                .and_then(|refusal| refusal.details.get("replacementSessionId"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(named) = named {
+                return classify_replacement(&sessions, &lost.session_id, Some(named))
+                    .unwrap_or(LostSession::Pending);
+            }
+            if !close_answer_means_gone(&error.code) {
+                return LostSession::Pending;
+            }
+        }
+    }
+    if sessions.completeness != m::Completeness::Complete {
+        return LostSession::Pending;
+    }
+    let Ok(answered) = execute(Operation::Capabilities).await else {
+        return LostSession::Pending;
+    };
+    let OperationResult::Capabilities(capabilities) = answered.result else {
+        return LostSession::Pending;
+    };
+    LostSession::Gone {
+        target_restores: capabilities
+            .capabilities
+            .iter()
+            .any(|name| name == PANE_CONTINUITY_CAPABILITY),
+    }
+}
+
 /// A UUID the host journal accepts, stable for one client request and purpose.
 pub fn derived_request_id(client_request_id: &str, purpose: &str) -> String {
     use sha2::{Digest, Sha256};

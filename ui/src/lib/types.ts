@@ -348,7 +348,15 @@ export type RemoteSessionStatusResponse = {
   paired?: PairedSessionStatus | null;
 };
 /** Connection of a paired proxy; generation 0 means it holds no controller right now. */
-export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure">;
+export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure"> & {
+  /** Set when the target restored the pane under a new session: the pane moves there. */
+  replacement?: {
+    sessionId: string;
+    daemonEpoch: string;
+    incarnation: string;
+    continuity?: PaneContinuity | null;
+  } | null;
+};
 export type SshRecoveryStatus = Omit<TerminalRemoteStatus, "state"> & {
   state: RemoteConnectionState | "missing" | "legacyLost";
 };
