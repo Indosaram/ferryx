@@ -264,7 +264,7 @@ import {
   type RemoteSessionInventoryEntry,
   isListedPane,
 } from "./remoteSessionInventory";
-import { canRetryPane, findReplacementRow, isPaneEnded, isPaneUnsaved, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
+import { canRetryPane, findReplacementRow, isPaneEnded, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
 import { PANE_CONTINUITY_CAPABILITY } from "../lib/types";
 
 const EXTERNAL_WORKTREE_SPAWN_V1 = "externalWorktreeSpawnV1";
@@ -610,7 +610,6 @@ function worktreeSlugFrom(entered: string): string {
 
 /** How long a connection may take before the screen says the computer may be asleep. */
 const SLOW_CONNECT_MS = 10000;
-const UNSAVED_PANE_CHECK_MS = 10_000;
 
 /** The Session screen while a worktree is being opened: progress, a way out, and the cause on failure. */
 function ConnectingBody({ label, error, onRetry, onCancel }: {
@@ -5652,13 +5651,6 @@ export const RemoteHostConnection: React.FC<{
     : null;
   inventoryRef.current = activeMachineInventory;
   const selectedSessionEnded = selectedSessionEntry?.running === false && isPaneEnded(selectedSessionEntry.continuity);
-  // The machine announces no later save, so an unsaved pane is read again until it is saved.
-  const selectedSessionUnsaved = selectedSessionEntry?.running === true && isPaneUnsaved(selectedSessionEntry.continuity);
-  useEffect(() => {
-    if (!selectedSessionUnsaved) return;
-    const timer = setInterval(() => { void refreshWorkspaceRef.current(); }, UNSAVED_PANE_CHECK_MS);
-    return () => clearInterval(timer);
-  }, [selectedSessionUnsaved, effectiveSessionId]);
   const retrySelectedPane = async (sessionId: string): Promise<void> => {
     if (paneRetryInFlightRef.current === sessionId) return;
     paneRetryInFlightRef.current = sessionId;

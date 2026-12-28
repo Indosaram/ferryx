@@ -3,12 +3,10 @@ import { useEffect, useRef } from "react";
 import { isPaneUnsaved } from "../lib/paneContinuity";
 import type { PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
 import { ownerSessionIdOf } from "../lib/pairedPaneRebind";
-import { listTerminalSessions } from "../lib/tauri";
+import { isRemoteWorkspaceId } from "../lib/remoteProject";
+import { listTerminalSessions, onLocalPanesChanged, onPairedHostPanesChanged } from "../lib/tauri";
 import type { PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
-
-/** The owner announces neither a failed save nor the later one, so a pane shown as unsaved is asked about again. */
-export const UNSAVED_PANE_CHECK_MS = 10_000;
 
 /** The id the pane's row has in its owner's list; null for a pane without a process. */
 function listedId(session: TerminalSession, isPaired: boolean): string | null {
@@ -16,7 +14,16 @@ function listedId(session: TerminalSession, isPaired: boolean): string | null {
   return isPaired ? ownerSessionIdOf(session) : session.backendSessionId;
 }
 
-/** Keeps each running pane's "not saved" mark as its owner lists it: read once per new pane, then until saved. */
+/** The owner may have saved or failed to save a pane while the connection to it was gone. */
+function isCutOff(session: TerminalSession): boolean {
+  return session.remoteConnectionState === "reconnecting" || session.remoteConnectionState === "disconnected";
+}
+
+/**
+ * Keeps each running pane's "not saved" mark as its owner lists it: read for a new or reconnected
+ * pane, and when the owner announces a pane change. The store itself follows that announcement for
+ * local panes (`followLocalPanes`).
+ */
 export function useUnsavedPanes({ project, state, getState, dispatch, enabled, adapter }: {
   project: RegisteredProject;
   state: WorkspaceState;
@@ -30,13 +37,16 @@ export function useUnsavedPanes({ project, state, getState, dispatch, enabled, a
   const latest = useRef({ getState, dispatch });
   latest.current = { getState, dispatch };
   const sessions = Object.values(state.sessions);
-  const running = sessions.flatMap((session) => listedId(session, isPaired) ?? []).sort().join("\n");
-  const unsaved = sessions.some((session) => listedId(session, isPaired) !== null && isPaneUnsaved(session.continuity));
+  const running = sessions.flatMap((session) => (isCutOff(session) ? null : listedId(session, isPaired)) ?? []).sort().join("\n");
+  const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
 
   useEffect(() => {
     if (!enabled || !running) return;
     let stopped = false;
+    let reads = 0;
+    let unsubscribe: (() => void) | null = null;
     const read = async () => {
+      const turn = ++reads;
       const rows = new Map<string, PaneContinuity | null | undefined>();
       if (!isPaired) {
         for (const row of await listTerminalSessions()) if (row.running !== false) rows.set(row.sessionId, row.continuity);
@@ -45,7 +55,8 @@ export function useUnsavedPanes({ project, state, getState, dispatch, enabled, a
         for (const row of listed.sessions) if (row.running) rows.set(row.target.sessionId, row.continuity);
       }
       const current = latest.current.getState();
-      if (stopped || (current.workspaceId !== undefined && current.workspaceId !== project.workspaceId)) return;
+      // An older answer must not undo what a later read found.
+      if (stopped || turn !== reads || (current.workspaceId !== undefined && current.workspaceId !== project.workspaceId)) return;
       for (const session of Object.values(current.sessions)) {
         const id = listedId(session, isPaired);
         if (!id || !rows.has(id)) continue;
@@ -57,11 +68,21 @@ export function useUnsavedPanes({ project, state, getState, dispatch, enabled, a
       }
     };
     const check = () => void read().catch((error: unknown) => console.warn("Could not read which panes are saved", error));
-    check();
-    const timer = unsaved ? setInterval(check, UNSAVED_PANE_CHECK_MS) : null;
+    const listen = async () => {
+      if (isPaired) return onPairedHostPanesChanged((changed) => { if (changed === hostId) check(); });
+      return isRemoteWorkspaceId(project.workspaceId) ? onLocalPanesChanged(check) : null;
+    };
+    // Read only once listening, so no change falls between the two.
+    void listen()
+      .then((unlisten) => {
+        if (stopped) unlisten?.();
+        else unsubscribe = unlisten;
+      })
+      .catch((error: unknown) => console.warn("Pane changes are not observed", error))
+      .then(() => { if (!stopped) check(); });
     return () => {
       stopped = true;
-      if (timer !== null) clearInterval(timer);
+      unsubscribe?.();
     };
-  }, [adapter, enabled, isPaired, project.workspaceId, remoteWorkspaceId, running, unsaved]);
+  }, [adapter, enabled, hostId, isPaired, project.workspaceId, remoteWorkspaceId, running]);
 }
