@@ -1091,7 +1091,7 @@ impl DaemonSessionService {
     }
 
     /// Whether the panes of earlier daemons are still waiting to be looked at.
-    pub(super) fn recovery_unopened(&self) -> bool {
+    pub(crate) fn recovery_unopened(&self) -> bool {
         self.recovery.unopened.lock().is_some()
     }
 

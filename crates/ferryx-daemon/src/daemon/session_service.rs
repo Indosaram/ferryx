@@ -1991,6 +1991,10 @@ impl DaemonSessionService {
         base_revision: u64,
         tabs: Vec<SharedTab>,
     ) -> Result<SharedLayout, LayoutPutError> {
+        // A late open may rewrite the layouts, so the client sends its edit again afterwards.
+        if self.recovery_unopened() {
+            return Err(LayoutPutError::Unavailable);
+        }
         let key = layout_key(workspace_id, worktree_key);
         let store = Arc::clone(&self.pane_continuity);
         let recency = Arc::clone(&self.layout_recency);
