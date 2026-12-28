@@ -76,6 +76,10 @@ pub struct RecoveryPlan {
     queue: Mutex<VecDeque<QueuedRestore>>,
     /// Held while recorded project removals are finished; taken before `spawn_lock`.
     pub(crate) finishing_removals: tokio::sync::Mutex<()>,
+    /// Held while a removal is recorded and the catalog drops its project, and while the desktop's
+    /// project list is taken over, so that list never brings a project back. Never held across a
+    /// close; taken after `spawn_lock`.
+    pub(crate) project_list: tokio::sync::Mutex<()>,
     /// Told when a restore is queued.
     pub(super) queued: tokio::sync::Notify,
     /// Restores that could not see whether their agent still runs, until a listing works.
