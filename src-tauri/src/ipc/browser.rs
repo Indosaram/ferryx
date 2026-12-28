@@ -27,9 +27,6 @@ pub use ferryx_browser_host::ipc_browser_pure::{
     BROWSER_DUMP_STATE_SCRIPT, BROWSER_ENGINE_INSTALL_PROGRESS_EVENT, BROWSER_SESSION_SUPERSEDED,
     BROWSER_STATE_CHANGED_EVENT,
 };
-pub(crate) use ferryx_browser_host::ipc_browser_pure::{
-    cookie_header_from_cookies, prepare_restored_cookies, write_browser_state_file,
-};
 
 #[cfg(target_os = "windows")]
 pub use ferryx_browser_desktop::ipc_browser::forward_frame_focus;
@@ -1268,6 +1265,8 @@ mod app_shell_tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn browser_cookie_header_from_session_cookies() {
+        use ferryx_browser_host::ipc_browser_pure::cookie_header_from_cookies;
+
         // Row 12 security fix (audit D-6). RED mutation: make
         // `cookie_header_from_cookies` skip cookies whose `http_only()` is
         // `Some(true)` — the assertion below fails, because the login session
@@ -1277,13 +1276,13 @@ mod app_shell_tests {
         session.set_secure(true);
         let plain = tauri::webview::Cookie::new("theme", "dark");
         assert_eq!(
-            crate::ipc::browser::cookie_header_from_cookies(&[session, plain]).as_deref(),
+            cookie_header_from_cookies(&[session, plain]).as_deref(),
             Some("session=abc123; theme=dark")
         );
 
         // RED mutation: drop the emptiness guard so the builder always returns
         // `Some(..)` — this assertion then sees `Some("")` instead of `None` and
         // the download path would send an empty `Cookie:` header.
-        assert_eq!(crate::ipc::browser::cookie_header_from_cookies(&[]), None);
+        assert_eq!(cookie_header_from_cookies(&[]), None);
     }
 }
