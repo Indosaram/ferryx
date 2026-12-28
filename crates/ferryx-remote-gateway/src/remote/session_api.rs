@@ -26,6 +26,14 @@ pub(crate) fn replaced_failure(replacement: String, request: &str) -> Response {
     failure_with("SESSION_NOT_FOUND", request, details)
 }
 
+/// The not-found answer for a pane whose end is on record. Readers without `paneEnded` see the
+/// plain refusal.
+fn ended_failure(end: &str, request: &str) -> Response {
+    let mut details = serde_json::Map::new();
+    details.insert("paneEnded".into(), end.into());
+    failure_with("SESSION_NOT_FOUND", request, details)
+}
+
 fn failure_with(
     code: &str,
     request: &str,
@@ -604,12 +612,22 @@ async fn read(
                     .map(crate::scoped_contracts::Epoch)
                     .unwrap_or(epoch);
                 match sessions.machine_detail_routed(&path, detail_epoch).await {
+                    // An expired answer does not tell a closed pane from a lost one.
+                    Ok(SessionDetail::Expired { target }) => match sessions.ended_pane(&path) {
+                        Some(end) => ended_failure(end, &request_id),
+                        None => json(200, SessionDetail::Expired { target }),
+                    },
                     Ok(detail) => json(200, detail),
                     Err(code) => match sessions.replaced_session(&path) {
                         Some(replacement) if code == "SESSION_NOT_FOUND" => {
                             replaced_failure(replacement, &request_id)
                         }
-                        _ => return Err(code),
+                        _ => match sessions.ended_pane(&path) {
+                            Some(end) if code == "SESSION_NOT_FOUND" => {
+                                ended_failure(end, &request_id)
+                            }
+                            _ => return Err(code),
+                        },
                     },
                 }
             }

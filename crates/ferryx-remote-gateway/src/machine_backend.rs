@@ -467,6 +467,9 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// The id that replaced a lost session.
     fn replaced_session(&self, session_id: &str) -> Option<String>;
 
+    /// `closed` or `exited` when the pane records hold that end for `session_id`.
+    fn ended_pane(&self, session_id: &str) -> Option<&'static str>;
+
     fn machine_detail_routed<'a>(
         &'a self,
         id: &'a str,

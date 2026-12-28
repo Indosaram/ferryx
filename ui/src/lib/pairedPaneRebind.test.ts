@@ -81,7 +81,8 @@ describe("paired pane loss and rebind", () => {
     notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
     const sessions = vi.fn(async () => ({ sessions: [], completeness: "complete" }));
     const owner = { capabilities: async () => ({}), sessions,
-      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; } } as unknown as PairedOwnerAdapter;
+      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "gone",
+        details: { paneEnded: lifecycle === "exited" ? "exited" : "closed" } }; } } as unknown as PairedOwnerAdapter;
     const context = { ...workspace(pane({ lifecycle, ownerSessionId: "remote-1", daemonEpoch: "7" })), ownerFor: () => owner };
 
     await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("lost");
@@ -126,10 +127,13 @@ describe("paired pane loss and rebind", () => {
     ["expired", { status: "expired", target }, "complete", "lost"],
     ["expired", { status: "expired", target }, "partial", "waiting"],
     ["not found", null, "complete", "lost"],
-  ] as const)("settles a session answer of %s with a %s list", async (_kind, detail, completeness, outcome) => {
+    ["not found before the owner's generation is open", null, "partial", "waiting"],
+    ["closed", "closed", "partial", "lost"],
+  ] as const)("settles a session answer of %s with a %s list", async (kind, detail, completeness, outcome) => {
     notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
     const owner = { capabilities: async () => ({}), sessions: async () => ({ sessions: [], completeness }),
       session: async () => {
+        if (detail === "closed") throw { code: "SESSION_NOT_FOUND", message: "gone", details: { paneEnded: detail } };
         if (!detail) throw { code: "SESSION_NOT_FOUND", message: "gone" };
         return detail;
       } } as unknown as PairedOwnerAdapter;
@@ -137,14 +141,15 @@ describe("paired pane loss and rebind", () => {
 
     await expect(settleLostPairedPane(context, project, binding)).resolves.toBe(outcome);
 
-    expect(context.session().continuity?.reason === "endedByOwner").toBe(outcome === "lost");
+    // Only a recorded end stops a resume; a pane the owner does not know is left to be resumed.
+    expect(context.session().continuity?.reason === "endedByOwner").toBe(kind === "exited" || kind === "closed");
   });
 
   it("corrects an ended pane only from a complete list that names its replacement", async () => {
     notePaneContinuitySupport(HOST, ["paneContinuityV1"]);
     const sessions = vi.fn(async () => ({ sessions: [] as unknown[], completeness: "complete" }));
     const owner = { context: {}, capabilities: async () => ({}), sessions,
-      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; } } as unknown as PairedOwnerAdapter;
+      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "gone", details: { paneEnded: "closed" } }; } } as unknown as PairedOwnerAdapter;
     const context = { ...workspace(lost()), ownerFor: () => owner };
     await expect(settleLostPairedPane(context, project, binding)).resolves.toBe("lost");
     expect(isAwaitingOwner(context.session())).toBe(true);

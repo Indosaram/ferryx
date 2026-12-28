@@ -611,27 +611,27 @@ pub enum LostSession {
     /// panes, so no client may resume this one.
     Gone {
         target_restores: bool,
-        /// Set when a target that restores its panes no longer has this one at all: what it
-        /// recorded about it. A row it still lists, such as a failed restore, leaves this unset.
+        /// The end a target that restores its panes recorded for this one. A row it still lists,
+        /// such as a failed restore, leaves this unset.
         ended: Option<ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd>,
     },
 }
 
-/// The answer for a session the target neither runs nor lists. `recorded_exit` is whether its
-/// detail names how the session ended.
-fn gone_session(capabilities: &[String], recorded_exit: bool) -> LostSession {
+/// The answer for a session the target neither runs nor lists. Without a recorded end the pane
+/// may simply have been lost, so it stays on the client's resume path.
+fn gone_session(
+    capabilities: &[String],
+    ended: Option<ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd>,
+) -> LostSession {
     use ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY;
-    use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
-    let target_restores = capabilities
-        .iter()
-        .any(|name| name == PANE_CONTINUITY_CAPABILITY);
+    let ended = ended.filter(|_| {
+        capabilities
+            .iter()
+            .any(|name| name == PANE_CONTINUITY_CAPABILITY)
+    });
     LostSession::Gone {
-        target_restores,
-        ended: target_restores.then_some(if recorded_exit {
-            TargetPaneEnd::Ended
-        } else {
-            TargetPaneEnd::Unrecorded
-        }),
+        target_restores: ended.is_some(),
+        ended,
     }
 }
 
@@ -697,7 +697,8 @@ pub async fn locate_lost_session(
     if let Some(found) = classify_replacement(&sessions, &lost.session_id, None) {
         return found;
     }
-    let mut recorded_exit = false;
+    use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
+    let mut ended = None;
     match execute(Operation::Session {
         session_id: lost.session_id.clone(),
         daemon_epoch: lost.daemon_epoch,
@@ -705,7 +706,9 @@ pub async fn locate_lost_session(
     .await
     {
         Ok(described) => match described.result {
-            OperationResult::Session(m::SessionDetail::Exited { .. }) => recorded_exit = true,
+            OperationResult::Session(m::SessionDetail::Exited { .. }) => {
+                ended = Some(TargetPaneEnd::Ended)
+            }
             OperationResult::Session(m::SessionDetail::Expired { .. }) => {}
             // The target still runs it: the refusal that brought us here is out of date.
             _ => return LostSession::Pending,
@@ -723,6 +726,16 @@ pub async fn locate_lost_session(
             if !close_answer_means_gone(&error.code) {
                 return LostSession::Pending;
             }
+            ended = match error
+                .machine_error
+                .as_ref()
+                .and_then(|refusal| refusal.details.get("paneEnded"))
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("closed") => Some(TargetPaneEnd::Closed),
+                Some("exited") => Some(TargetPaneEnd::Ended),
+                _ => None,
+            };
         }
     }
     if sessions.completeness != m::Completeness::Complete {
@@ -734,7 +747,7 @@ pub async fn locate_lost_session(
     let OperationResult::Capabilities(capabilities) = answered.result else {
         return LostSession::Pending;
     };
-    gone_session(&capabilities.capabilities, recorded_exit)
+    gone_session(&capabilities.capabilities, ended)
 }
 
 /// A UUID the host journal accepts, stable for one client request and purpose.

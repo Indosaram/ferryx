@@ -393,15 +393,16 @@ fn only_a_complete_listing_proves_that_a_session_stopped() {
 fn only_a_restoring_target_settles_a_session_it_no_longer_has() {
     use ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd;
     let new = vec![ferryx_daemon_client::daemon::protocol::PANE_CONTINUITY_CAPABILITY.to_owned()];
-    for (capabilities, exit, restores, ended) in [
-        (&new[..], true, true, Some(TargetPaneEnd::Ended)),
-        (&new[..], false, true, Some(TargetPaneEnd::Unrecorded)),
-        (&[], true, false, None),
+    for (capabilities, recorded, ended) in [
+        (&new[..], Some(TargetPaneEnd::Ended), Some(TargetPaneEnd::Ended)),
+        (&new[..], Some(TargetPaneEnd::Closed), Some(TargetPaneEnd::Closed)),
+        (&new[..], None, None),
+        (&[], Some(TargetPaneEnd::Ended), None),
     ] {
         assert_eq!(
-            gone_session(capabilities, exit),
+            gone_session(capabilities, recorded),
             LostSession::Gone {
-                target_restores: restores,
+                target_restores: ended.is_some(),
                 ended
             }
         );

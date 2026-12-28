@@ -3169,6 +3169,30 @@ async fn daemon_route_reports_a_pane_its_target_closed_as_ended() {
             .ok_or_else(|| anyhow::anyhow!("no status for the closed pane"))?;
         assert!(status.ended_on_target.is_some(), "{status:?}");
         assert!(status.replacement.is_none());
+        // A session the target has no record of may simply be lost: the pane stays resumable.
+        let mut unknown = session.target.clone();
+        unknown.session_id = "never-recorded".into();
+        let lost = desktop
+            .terminal_service()
+            .paired()
+            .install(
+                Proxy::new(
+                    Descriptor {
+                        host_id: host.host_id.clone(),
+                        generation: host.generation,
+                        target: unknown,
+                        after_sequence: None,
+                    },
+                    desktop.terminal_service().output_hub().clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        sessions.record_ssh_paired_pane_for_test(&lost, &ssh_id);
+        assert!(sessions
+            .restored_ssh_pane_status_for_test(&lost, "SESSION_NOT_FOUND")
+            .await
+            .is_none());
         Ok::<_, anyhow::Error>(())
     }
     .await;
