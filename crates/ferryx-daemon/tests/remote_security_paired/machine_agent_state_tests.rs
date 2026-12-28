@@ -4249,6 +4249,165 @@ async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
     outcome.unwrap();
 }
 
+/// The target restarts between two layout reads: the second names its pane under a replacement id.
+/// The leaf keeps its place and moves to the replacement, and a pane the target closed is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_layout_moves_a_pane_its_target_restored_between_two_reads() {
+    use crate::daemon::pane_continuity::store::PaneState;
+    use crate::daemon::protocol::PaneContinuityState;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let created = MachineClient::new()
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: Operation::CreateSession {
+                        request: m::CreateSessionRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id: remote_id.clone(),
+                            worktree: None,
+                            worktree_path: None,
+                            cols: 80,
+                            rows: 24,
+                            inherit_from_session_id: None,
+                            cwd_relative: None,
+                            startup: m::Startup::Shell,
+                            shell: None,
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+        let OperationResult::CreateSession(closed) = created.result else {
+            anyhow::bail!("expected a session, got {:?}", created.result);
+        };
+        let closed_id = closed.target.session_id.clone();
+
+        // The target still names the pane the restart will lose, next to one it will close.
+        let target = fixture.host.session_service();
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "exec sleep 60"]);
+        target.set_test_shell_command(command);
+        let record = processless_record(
+            "lost-pane",
+            &remote_id,
+            &workspace,
+            PaneState::Running,
+            PaneContinuityState::None,
+        );
+        target
+            .pane_continuity
+            .update_records(move |file| {
+                file.records.insert(record.session_id.clone(), record);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await??;
+        let mut tabs = one_leaf("lost-pane");
+        let mut other = one_leaf(&closed_id).remove(0);
+        other.id = "closed-tab".into();
+        tabs.push(other);
+        target
+            .put_layout_for(&remote_id, None, 0, tabs)
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let terminal = desktop.terminal_service();
+        let mut lost = closed.target.clone();
+        lost.session_id = "lost-pane".into();
+        let old = terminal
+            .paired()
+            .install(
+                Proxy::new(
+                    Descriptor {
+                        host_id: host.host_id.clone(),
+                        generation: host.generation,
+                        target: lost,
+                        after_sequence: None,
+                    },
+                    terminal.output_hub().clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let sessions = desktop.session_service();
+        sessions.record_ssh_paired_pane_for_test(&old, &ssh_id);
+
+        let before = sessions.read_layout(&ssh_id, None).await;
+        assert_eq!(before.tabs.len(), 2);
+        assert_eq!(leaf_session(&before), old);
+
+        // The restarted target restores the lost pane, and then closes the other one.
+        target.plan_pane_recovery(false, None).await;
+        target.settle_pending_restores().await;
+        Arc::clone(target).run_pane_restores().await;
+        target
+            .close_with(&closed_id, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("target close: {error}"))?;
+        assert!(target.remove_panes_of(vec![closed_id.clone()]).await);
+        let held = target.layout_for(&remote_id, None);
+        let replacement = leaf_session(&held).to_owned();
+        assert_ne!(replacement, "lost-pane");
+
+        let after = sessions.read_layout(&ssh_id, None).await;
+        assert_eq!(after.tabs.len(), 1, "{:?}", after.tabs);
+        assert_eq!(after.tabs[0].id, "tab");
+        let current = leaf_session(&after).to_owned();
+        assert!(matches!(
+            after.tabs[0].pane_tree.as_ref(),
+            Some(m::SharedPane::Leaf { leaf_id, .. }) if leaf_id == "leaf"
+        ));
+        assert_ne!(current, old);
+        assert_eq!(
+            sessions.durable_ssh_aliases_for_test(),
+            std::collections::BTreeMap::from([(old.clone(), current.clone())])
+        );
+        assert_eq!(
+            terminal
+                .paired()
+                .descriptor(&current)
+                .expect("proxy of the replacement")
+                .target
+                .session_id,
+            replacement
+        );
+        assert!(terminal.paired().descriptor(&old).is_none());
+        let proxies = terminal
+            .paired()
+            .list()
+            .into_iter()
+            .filter_map(|id| terminal.paired().descriptor(&id))
+            .filter(|descriptor| descriptor.target.session_id == replacement)
+            .count();
+        assert_eq!(proxies, 1);
+        let records = sessions.durable_ssh_panes_for_test();
+        assert_eq!(records.get(&current), Some(&ssh_id));
+        assert!(!records.contains_key(&old));
+
+        let again = sessions.read_layout(&ssh_id, None).await;
+        assert_eq!(again, after);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 fn processless_record(
     session_id: &str,
     workspace_id: &str,
