@@ -886,6 +886,31 @@ describe("edits during an in-flight put", () => {
 });
 
 describe("a remote document still being applied", () => {
+  it("keeps polling after an apply that rejects", async () => {
+    const failure = new Error("apply failed");
+    const reachedSecond = deferred<void>();
+    const onError = vi.fn();
+    let reads = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: true,
+      transport: {
+        get: async () => (reads < 2 ? emptyDoc(3 + reads++) : new Promise<SharedLayout>(() => {})),
+        put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+      },
+      readLocal: () => [],
+      applyRemote: async (doc) => {
+        if (doc.revision === 3) throw failure;
+        reachedSecond.resolve();
+      },
+      onError,
+    });
+    void loop.start();
+    await reachedSecond.promise;
+    loop.stop();
+
+    expect(onError).toHaveBeenCalledWith(failure);
+  });
+
   it("holds this window's put until the document is applied", async () => {
     const tab: SharedTab = { id: "t", kind: "terminal", label: "t", pinned: false, paneTree: null };
     const held = deferred<void>();
