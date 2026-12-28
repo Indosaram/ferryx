@@ -2,7 +2,7 @@
 use super::resume::{conversation, isolated, uuid, Daemon};
 use ferryx_agent_control_proto::AgentControlOp;
 use ferryx_daemon::daemon::pane_continuity::recovery::REASON_PROCESS_SURVIVED;
-use ferryx_daemon::daemon::pane_continuity::store::PaneProcess;
+use ferryx_daemon::daemon::pane_continuity::store::{PaneProcess, PaneState};
 use ferryx_daemon::daemon::protocol::{
     ContinueMode, DaemonResponse, PaneContinuityState, TerminalStartup,
 };
@@ -495,6 +495,97 @@ fn a_supervisor_resume_during_a_restore_starts_nothing() {
             daemon.ready(&daemon.current("lost").session_id).await;
             assert_eq!(daemon.launches().len(), 1);
             daemon.close_all().await;
+        },
+    );
+}
+
+/// A closed agent pane whose process runs until `release` is dropped.
+async fn closed_agent_still_exiting(daemon: &Daemon, id: &str) -> std::process::Child {
+    daemon.store(id, &daemon.repo);
+    let agent = std::process::Command::new("/bin/sh")
+        .args(["-c", "read _"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut closed = daemon.agent("closed", id);
+    closed.state = PaneState::Closed;
+    closed.processes = vec![PaneProcess {
+        pid: agent.id(),
+        start_time: None,
+    }];
+    daemon.seed(vec![closed]).await;
+    agent
+}
+
+#[test]
+fn a_restart_waits_for_the_closed_agent_to_exit() {
+    isolated(
+        "single_resumer::a_restart_waits_for_the_closed_agent_to_exit",
+        |daemon| async move {
+            let id = uuid();
+            let mut agent = closed_agent_still_exiting(&daemon, &id).await;
+            let (waiting, mut waits) = tokio::sync::mpsc::unbounded_channel();
+            *daemon.service.workspace_service.transaction_probe.write() =
+                Some(Arc::new(move |stage| {
+                    if stage == "sessionAwaitingClosingAgent" {
+                        let _ = waiting.send(());
+                    }
+                }));
+            let restart = local_resume(&daemon, "restart".into(), &id);
+            tokio::time::timeout(BOUND, waits.recv())
+                .await
+                .expect("the restart waits for the old agent")
+                .unwrap();
+            // Nothing else is held up meanwhile.
+            tokio::time::timeout(
+                BOUND,
+                daemon
+                    .service
+                    .handle_spawn("other", "ws", options(&daemon), None),
+            )
+            .await
+            .expect("another spawn in the workspace is not blocked")
+            .unwrap();
+            assert!(daemon.launches().is_empty());
+
+            drop(agent.stdin.take());
+            let session = tokio::time::timeout(BOUND, restart)
+                .await
+                .expect("the restart finished")
+                .unwrap()
+                .unwrap();
+
+            daemon.ready(&session).await;
+            assert_eq!(daemon.launches().len(), 1);
+            agent.wait().unwrap();
+            daemon.close_all().await;
+        },
+    );
+}
+
+#[test]
+fn a_restart_is_refused_while_the_closed_agent_keeps_running() {
+    isolated(
+        "single_resumer::a_restart_is_refused_while_the_closed_agent_keeps_running",
+        |daemon| async move {
+            let id = uuid();
+            let mut agent = closed_agent_still_exiting(&daemon, &id).await;
+
+            let restart = tokio::time::timeout(BOUND, local_resume(&daemon, "restart".into(), &id))
+                .await
+                .expect("the wait is bounded")
+                .unwrap();
+
+            match restart {
+                Err(SpawnError::AgentSessionConflict {
+                    existing_session_id,
+                    ..
+                }) => assert_eq!(existing_session_id, "closed"),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+            assert!(daemon.launches().is_empty());
+            agent.kill().unwrap();
+            agent.wait().unwrap();
         },
     );
 }
