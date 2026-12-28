@@ -995,6 +995,7 @@ async fn scenario_j_thirty_kills_never_duplicate_or_resurrect() {
     // Closed panes, with how often their conversation had started when they were closed.
     let mut closed: Vec<(String, u32, usize)> = Vec::new();
     for round in 0..30 {
+        pair.stubs.round.store(round, std::sync::atomic::Ordering::SeqCst);
         // A pane restored twice is parked by the product, so fresh ones keep arriving. The odd
         // rounds spawn nothing: their kill follows the last restart closely.
         if round % 2 == 0 {
@@ -1092,18 +1093,53 @@ fn conversation_of(stub: &Stub) -> Option<&str> {
     stub.args.get(at..at + 36)
 }
 
+/// State and recorded processes of every pane record of `conversation`.
+fn records_of(root: &std::path::Path, conversation: &str) -> String {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            text += &records_of(&path, conversation);
+        } else if entry.file_name() == "pane-records.v1.json" {
+            let file: Value = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            for (id, record) in file["records"].as_object().into_iter().flatten() {
+                if record["providerSession"]["id"] == conversation {
+                    text += &format!(
+                        "\n  record {id} state {} processes {}",
+                        record["state"], record["processes"]
+                    );
+                }
+            }
+        }
+    }
+    text
+}
+
 /// The first rule of scenario J that does not hold: a conversation that ever had two live
 /// processes, or a closed pane in the layout again.
 fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Option<String> {
     let all = pair.stubs.all();
     for stub in &all {
         let Some(id) = conversation_of(stub) else { continue };
-        let overlapped = all.iter().any(|other| {
+        let overlapped = all.iter().find(|other| {
             stub.beside.contains(&other.pid) && conversation_of(other) == Some(id)
         });
-        if overlapped {
+        if let Some(other) = overlapped {
             let index: u64 = id[24..].parse().unwrap();
-            return Some(format!("two live processes of conversation {index}"));
+            let mut text = format!("two live processes of conversation {index}");
+            for one in [other, stub] {
+                text += &format!(
+                    "\n  pid {} round {} alive {}: {}",
+                    one.pid,
+                    one.round,
+                    one.alive,
+                    one.detail.lock().unwrap()
+                );
+            }
+            return Some(text + &records_of(&pair.owner.root, id));
         }
     }
     closed
