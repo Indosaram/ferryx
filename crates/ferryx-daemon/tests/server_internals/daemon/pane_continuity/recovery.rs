@@ -531,6 +531,50 @@ async fn a_workspace_that_appears_after_the_plan_is_restored() {
 }
 
 #[tokio::test]
+async fn a_close_from_another_machine_cancels_a_restore_and_no_process_starts() {
+    let (host, away) = unmounted().await;
+    let daemon = host.start_registered();
+    daemon.plan().await;
+    std::fs::rename(&away, host.repo.path()).unwrap();
+    let queued = daemon.settle().await;
+    let planned = queued[0].restore.clone();
+
+    daemon
+        .service
+        .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
+            device: "phone",
+            request: "close-restoring",
+            digest: "close",
+            id: &planned.session_id,
+            expected_epoch: ferryx_foundation::scoped_contracts::Epoch(daemon.service.epoch),
+            remove_panes: false,
+            check: Arc::new(|| Ok(())),
+        })
+        .await
+        .unwrap();
+    let spawned = daemon
+        .service
+        .handle_restore_spawn(
+            planned.clone(),
+            "restore-after-close",
+            "ws",
+            ferryx_daemon::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            None,
+        )
+        .await;
+
+    assert!(spawned.is_err());
+    assert!(daemon.service.terminal_service.list_sessions().is_empty());
+    assert_eq!(daemon.record(&planned.session_id).state, PaneState::Closed);
+}
+
+#[tokio::test]
 async fn a_workspace_still_missing_parks_the_pane_until_a_later_start_finds_it() {
     let (host, away) = unmounted().await;
     let absent = host.start_registered();

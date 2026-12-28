@@ -237,6 +237,7 @@ vi.mock("@tauri-apps/plugin-process", () => ({ exit: (code?: number) => exitApp(
 
 vi.mock("./lib/tauri", () => ({
   onPairedHostPanesChanged: vi.fn(async () => () => undefined),
+  onPairedCloseRefused: vi.fn(async () => () => {}),
   isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
   discardWindowSession: vi.fn(async () => undefined),

@@ -429,6 +429,68 @@ impl DaemonSessionService {
         })
     }
 
+    /// Ends what the pending leaf `id` stands for on its target; `None` for any other id. Any
+    /// answer that does not prove the session is gone refuses the close.
+    pub(crate) async fn close_pending_pane(
+        &self,
+        id: &str,
+        remove_panes: bool,
+    ) -> Option<Result<(), String>> {
+        let (host, generation, session, terminal) = match self.pending_close_target(id).await? {
+            Ok(target) => target,
+            Err(error) => return Some(Err(error)),
+        };
+        let Some(service) = self.paired_hosts.lock().clone() else {
+            return Some(Err("HOST_UNAVAILABLE".into()));
+        };
+        let terminal = match terminal {
+            Some(terminal) => Some(terminal),
+            None => {
+                let listed = MachineClient::new()
+                    .execute(
+                        &service,
+                        OperationRequest {
+                            host_id: host.clone(),
+                            generation,
+                            operation: Operation::Sessions { workspace_id: None },
+                        },
+                    )
+                    .await;
+                let Ok(answer) = listed else {
+                    return Some(Err("HOST_UNAVAILABLE".into()));
+                };
+                let OperationResult::Sessions(sessions) = answer.result else {
+                    return Some(Err("HOST_UNAVAILABLE".into()));
+                };
+                let found = sessions
+                    .sessions
+                    .into_iter()
+                    .find(|row| row.target.session_id == session)
+                    .map(|row| row.target);
+                // Only a complete list proves there is nothing to close.
+                if found.is_none() && sessions.completeness != m::Completeness::Complete {
+                    return Some(Err("HOST_UNAVAILABLE".into()));
+                }
+                found
+            }
+        };
+        if let Some(terminal) = terminal {
+            if let Err(error) = crate::ssh::daemon_route::close_session(
+                &service,
+                &host,
+                generation,
+                &terminal,
+                remove_panes,
+            )
+            .await
+            {
+                return Some(Err(error.code));
+            }
+        }
+        self.ssh_documents.lock().pending.remove(id);
+        Some(Ok(()))
+    }
+
     /// Asks the target to restore the session of a pending leaf again.
     pub(crate) async fn retry_pending_pane(&self, id: &str) -> Option<Result<(), String>> {
         let (host, session) = pending_parts(id)?;
@@ -627,12 +689,14 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> m::SharedLayout {
-        match self.forward_layout(workspace_id, worktree_key).await {
+        let mut layout = match self.forward_layout(workspace_id, worktree_key).await {
             Forwarded::Answer(layout) => layout,
             Forwarded::Local | Forwarded::Unreachable => {
                 self.layout_for(workspace_id, worktree_key)
             }
-        }
+        };
+        self.hide_closing(&mut layout.tabs).await;
+        layout
     }
 
     /// The long-poll of [`Self::read_layout`]. With the target unreachable it parks on the last
@@ -640,6 +704,27 @@ impl DaemonSessionService {
     /// leaf under the client's revision, including one of `pending_leaves` renamed before the
     /// client polled.
     pub async fn await_layout(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+        after_revision: u64,
+        pending_leaves: &[String],
+        timeout: Duration,
+    ) -> m::SharedLayout {
+        let mut layout = self
+            .await_stored_layout(
+                workspace_id,
+                worktree_key,
+                after_revision,
+                pending_leaves,
+                timeout,
+            )
+            .await;
+        self.hide_closing(&mut layout.tabs).await;
+        layout
+    }
+
+    async fn await_stored_layout(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
@@ -740,6 +825,15 @@ impl DaemonSessionService {
             }
             Forwarded::Unreachable => return Err(LayoutPutError::Unavailable),
         };
+        // A tree without a leaf that is still being closed must not reach the target as an edit.
+        self.flush_close_intents().await;
+        let waiting = self.close_intents().await;
+        if waiting
+            .iter()
+            .any(|intent| intent.host_id == target.view.host_id)
+        {
+            return Err(LayoutPutError::Unavailable);
+        }
         let mut sent = tabs.clone();
         self.to_target_ids(&target, &mut sent).await;
         let written = target

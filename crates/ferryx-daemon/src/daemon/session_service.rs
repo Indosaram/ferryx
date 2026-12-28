@@ -1874,6 +1874,18 @@ impl DaemonSessionService {
     }
 
     /// The document of one worktree bucket; `None` is the workspace-level document.
+    /// Heals a read after a failed layout write: leaves of panes closed with `removePanes` go.
+    fn without_removed(&self, mut layout: SharedLayout) -> SharedLayout {
+        let records = self.pane_continuity.records();
+        recovery::remove_leaves(&mut layout.tabs, &|id| {
+            records
+                .records
+                .get(id)
+                .is_some_and(|record| record.state == PaneState::Closed && record.remove_panes)
+        });
+        layout
+    }
+
     pub fn layout_for(&self, workspace_id: &str, worktree_key: Option<&str>) -> SharedLayout {
         let key = layout_key(workspace_id, worktree_key);
         let stored = self.pane_continuity.layouts();
@@ -1884,7 +1896,7 @@ impl DaemonSessionService {
         {
             Some(layout) => {
                 touch_layout(&self.layout_recency, key);
-                layout.clone()
+                self.without_removed(layout.clone())
             }
             None => SharedLayout::empty_for(workspace_id, worktree_key),
         }
@@ -2144,7 +2156,7 @@ impl DaemonSessionService {
         *self.session_removed_sink.lock() = Some(sink);
     }
 
-    fn session_removed(&self, session_id: &str) {
+    pub(super) fn session_removed(&self, session_id: &str) {
         if let Some(hub) = self.agent_watch.lock().clone() {
             hub.unwatch(session_id);
         }
@@ -5338,7 +5350,7 @@ impl DaemonSessionService {
     /// Drops the durable project record of a paired pane once nothing runs behind it. Only paired
     /// ids can have one. Best effort: the pane is closed either way, so an unreadable record file
     /// (which refuses every write) must not fail the close of this or any other paired pane.
-    async fn forget_paired_ssh_pane(&self, session_id: &str) {
+    pub(super) async fn forget_paired_ssh_pane(&self, session_id: &str) {
         if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
             return;
         }
@@ -5370,7 +5382,7 @@ impl DaemonSessionService {
     }
 
     /// Former pane id -> current pane id, for SSH panes the target daemon restored.
-    fn paired_ssh_aliases_path(&self) -> PathBuf {
+    pub(super) fn paired_ssh_aliases_path(&self) -> PathBuf {
         self.remote_sessions_path
             .with_file_name("paired_ssh_aliases.json")
     }
@@ -7196,7 +7208,7 @@ impl DaemonSessionService {
 
     /// A user close: also ends a pane on an SSH target's daemon with `removePanes`. The layouts
     /// of this daemon are the caller's to update, with [`Self::remove_panes_of`].
-    pub(crate) async fn close_with(
+    pub async fn close_with(
         &self,
         session_id: &str,
         remove_panes: bool,
@@ -7215,6 +7227,12 @@ impl DaemonSessionService {
         session_id: &str,
         remove_panes: bool,
     ) -> Result<(), crate::terminal::PtyError> {
+        // A pending SSH leaf has neither a pane record nor a paired proxy here.
+        if let Some(closed) = self.close_pending_pane(session_id, remove_panes).await {
+            return closed.map_err(|code| {
+                crate::terminal::PtyError::Other(format!("REMOTE_CLOSE_FAILED: {code}"))
+            });
+        }
         let _moving = if crate::terminal::paired_runtime::Runtime::owns(session_id) {
             Some(self.lock_ssh_pane(session_id).await)
         } else {
@@ -7222,6 +7240,14 @@ impl DaemonSessionService {
         };
         let current = self.current_pane_id(session_id).await;
         let session_id = current.as_str();
+        if remove_panes && crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            return self
+                .close_with_intent(session_id)
+                .await
+                .map_err(|code| {
+                    crate::terminal::PtyError::Other(format!("REMOTE_CLOSE_FAILED: {code}"))
+                });
+        }
         let ticket = self
             .pane_records
             .begin(session_id, PaneState::Closing)

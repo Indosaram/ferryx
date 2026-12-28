@@ -1244,6 +1244,12 @@ export async function signalTerminal(request: { sessionId: string; signal: Termi
   await invokeCommand<void>("cmd_terminal_signal", request);
 }
 
+/** A close the daemon held for an unreachable owner, which that owner then refused. */
+export async function onPairedCloseRefused(handler: (reason: string) => void) {
+  if (!isTauri()) return () => {};
+  return listen<{ reason: string }>("paired-close-refused", (event) => handler(event.payload.reason));
+}
+
 /** `removePanes` marks a user close: the daemon removes the session from every layout. */
 export async function closeTerminal(sessionId: string, options?: { removePanes?: boolean }) {
   if (!isTauri()) return;
