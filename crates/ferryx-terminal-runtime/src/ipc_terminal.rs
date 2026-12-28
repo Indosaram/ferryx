@@ -2574,7 +2574,7 @@ mod tests {
         );
         let client = DaemonClient::<ConnectOnlyLifecycle>::new_with_socket(socket);
 
-        let request_id = "close-taken".to_owned();
+        let request_id = uuid::Uuid::new_v4().to_string();
         let outcome =
             execute_cleanup_close(&client, "host", Epoch(1), "taken", Epoch(1), request_id).await;
 
