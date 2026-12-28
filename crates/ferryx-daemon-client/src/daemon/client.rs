@@ -3336,6 +3336,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             | Operation::Resources
             | Operation::ResourceProcesses { .. }
             | Operation::KillProcess { .. }
+            | Operation::RestorePane { .. }
             | Operation::Operation { .. } => None,
             // A browser command carries no journal id: the host's driver lease, not a replay
             // token, is what keeps a repeated command from applying twice.

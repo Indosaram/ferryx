@@ -412,6 +412,35 @@ describe("createLayoutSyncLoop", () => {
     }
   });
 
+  it("applies a renamed leaf that arrives without a new revision", async () => {
+    vi.useFakeTimers();
+    try {
+      const applied: SharedLayout[] = [];
+      const named = (id: string): SharedLayout => ({
+        ...emptyDoc(5),
+        tabs: [{ id, kind: "terminal", label: id, pinned: false, paneTree: null }],
+      });
+      const answers = [named("waiting"), named("started")];
+      const loop = createLayoutSyncLoop({
+        isPaired: true,
+        transport: {
+          get: async () => answers.shift() ?? named("started"),
+          put: async (baseRevision, tabs) => ({ layout: { ...emptyDoc(baseRevision + 1), tabs }, conflict: false }),
+        },
+        readLocal: () => [],
+        applyRemote: (doc) => applied.push(doc),
+      });
+
+      const started = loop.start();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(applied).toEqual([named("waiting"), named("started")]);
+      loop.stop();
+      await started;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("applies the returned document when the host reports a conflict", async () => {
     vi.useFakeTimers();
     try {
