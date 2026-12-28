@@ -47,7 +47,8 @@ export function planLocalPaneUpdate(
   if (!row?.continuity) return null;
   const moved = row.sessionId !== paneId;
   // The same id can carry a new process after the user's Retry.
-  const revived = row.running !== false && (session.backendSessionId === null ||
+  const started = session.continuity?.state === "restoring" && row.continuity.state !== "restoring";
+  const revived = row.running !== false && (session.backendSessionId === null || started ||
     Boolean(session.incarnation && row.incarnation && session.incarnation !== row.incarnation));
   if (row.running !== false && (moved || revived)) {
     const incarnation = row.incarnation ?? null;
@@ -118,5 +119,5 @@ export async function resolveReplacedSessions(
       };
     }
   }));
-  return [...(inventory as LiveSessionInventoryItem[]), ...added.filter((row) => row !== null)];
+  return [...(inventory as LiveSessionInventoryItem[]), ...added.flatMap((row) => (row ? [row] : []))];
 }

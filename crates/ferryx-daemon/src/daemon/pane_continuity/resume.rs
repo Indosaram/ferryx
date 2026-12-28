@@ -240,6 +240,16 @@ impl DaemonSessionService {
         self.publish_pane_change(workspace_id, &session_id);
     }
 
+    /// Announces how a restore or retry of `session_id` ended. A started pane publishes only
+    /// `sessionStarted`, which carries no rows, so clients that listed it as `restoring` would
+    /// keep doing so.
+    pub(super) fn publish_settled_pane(&self, session_id: &str) {
+        let id = self.pane_records.current_id(session_id);
+        if let Some(record) = self.pane_records.get(&id) {
+            self.publish_pane_change(&record.workspace_id, &id);
+        }
+    }
+
     /// Makes parked clients read the session list again.
     fn publish_pane_change(&self, workspace_id: &str, session_id: &str) {
         self.workspace_service.machine_events.publish(

@@ -13,7 +13,7 @@ import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
-import { isOwnerManagedPane, isPaneRestoring, paneContinuityNotice } from "../lib/paneContinuity";
+import { isOwnerManagedPane, isPaneEnded, isPaneRestoring, paneContinuityNotice } from "../lib/paneContinuity";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -694,9 +694,8 @@ export function TerminalPane({
   }
 
   const continuityNotice = paneContinuityNotice(session);
-  const retryablePaneId = session.lifecycle === "exited" &&
-    (session.continuity?.state === "failed" || session.continuity?.state === "interrupted") &&
-    !isRemoteWorkspaceId(session.workspaceId) && !isPairedWorkspaceId(session.workspaceId)
+  const paneEnded = session.lifecycle === "exited" && isPaneEnded(session.continuity);
+  const retryablePaneId = paneEnded && !isRemoteWorkspaceId(session.workspaceId) && !isPairedWorkspaceId(session.workspaceId)
     ? localPaneSessionId(session)
     : null;
 
@@ -774,20 +773,22 @@ export function TerminalPane({
           agentWorking={activity?.isAgent === true && activity.state === "working"}
         />
       ) : null}
-      {retryablePaneId ? (
+      {paneEnded ? (
         <div role="status" data-testid="pane-restore-failed" className="absolute inset-x-0 top-0 z-20 flex items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px] text-muted-foreground">
           <span className="min-w-0 flex-1">{continuityNotice}</span>
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            className="h-7 text-[11px]"
-            onClick={() => {
-              retryLocalPaneRestore(retryablePaneId).catch((error: unknown) => console.error("Pane restore retry failed:", error));
-            }}
-          >
-            Retry
-          </Button>
+          {retryablePaneId ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              className="h-7 text-[11px]"
+              onClick={() => {
+                retryLocalPaneRestore(retryablePaneId).catch((error: unknown) => console.error("Pane restore retry failed:", error));
+              }}
+            >
+              Retry
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {isPaneRestoring(session) ? (

@@ -471,6 +471,67 @@ describe("paired panes whose owner restores them", () => {
     expect(native.pairedTerminalReattach).not.toHaveBeenCalled();
   });
 
+  /** A first-time client's pane whose owner was still restoring it; no status will ever arrive for it. */
+  async function followFromStart(row: unknown, awaited: WorkspaceAction["type"]) {
+    const session: TerminalSession = {
+      ...pairedSession(),
+      backendSessionId: "remote-2",
+      ownerSessionId: "remote-2",
+      continuity: { state: "restoring", owned: true, recoveredFrom: "remote-1" },
+      lifecycle: "starting",
+      remoteConnectionState: "disconnected",
+    };
+    let state = { ...makeState([session]), activityBySessionId: {} } as WorkspaceState;
+    let settled: () => void = () => {};
+    const done = new Promise<void>((resolve) => { settled = resolve; });
+    const owner = {
+      context: { hostId: HOST_ID, generation: "1" },
+      capabilities: vi.fn(async () => ({})),
+      sessions: vi.fn(async () => ({ sessions: [row] })),
+      session: vi.fn(async () => ({ status: "expired" })),
+    };
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [project],
+      getState: () => state,
+      dispatch: (_id, action) => {
+        state = workspaceReducer(state, action);
+        if (action.type === awaited) settled();
+      },
+      refreshPaired: vi.fn(() => () => undefined),
+      ownerFor: () => owner as unknown as PairedOwnerAdapter,
+      subscribeStatus: async () => () => undefined,
+      subscribeReachability: () => () => undefined,
+      getReachability: () => ({ supported: true, entry: null }),
+      retryIntervalMs: 0,
+    });
+    window.dispatchEvent(new Event("online"));
+    await done;
+    stop();
+    return state.sessions[session.id];
+  }
+
+  it("attaches a pane that was restoring when this client first saw it, once it starts", async () => {
+    const session = await followFromStart(
+      ownerRow("remote-2", { continuity: { state: "restored", owned: true } }), "REBIND_SESSION_BACKEND",
+    );
+
+    expect(session).toMatchObject({
+      backendSessionId: "daemon-session:replacement",
+      ownerSessionId: "remote-2",
+      continuity: { state: "restored", owned: true },
+    });
+  });
+
+  it("ends a pane that was restoring when this client first saw it, once the owner gives up", async () => {
+    const failed = { state: "failed", owned: true, reason: "spawn_failed" };
+    const session = await followFromStart(
+      ownerRow("remote-2", { running: false, continuity: failed }), "PANE_CONTINUITY",
+    );
+
+    expect(session).toMatchObject({ backendSessionId: "remote-2", continuity: failed, lifecycle: "exited" });
+    expect(native.pairedTerminalReattach).not.toHaveBeenCalled();
+  });
+
   it("shows a pane as lost only after two answers without it", async () => {
     const result = await reportGone(pairedSession(), [], "REMOTE_SESSION_GONE");
 

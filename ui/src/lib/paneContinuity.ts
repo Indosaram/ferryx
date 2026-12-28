@@ -16,6 +16,11 @@ export function isPaneRestoring(session: Pick<TerminalSession, "continuity">): b
   return session.continuity?.state === "restoring";
 }
 
+/** The owner keeps the pane but could not bring its process back. */
+export function isPaneEnded(continuity: PaneContinuity | null | undefined): boolean {
+  return continuity?.state === "failed" || continuity?.state === "interrupted";
+}
+
 export function findReplacementRow<Row extends { continuity?: PaneContinuity | null }>(
   rows: readonly Row[],
   lostSessionId: string,

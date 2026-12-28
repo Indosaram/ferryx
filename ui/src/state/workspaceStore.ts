@@ -600,6 +600,18 @@ function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void
               current.recoveryKey === admissionKey && current.recoveryToken === admissionToken);
           };
           if (!fresh()) return { kind: "cancelled" };
+          // A pane first seen while the daemon was still restoring it has no incarnation to
+          // compare yet: the daemon's rows say when it started, or why it did not.
+          if (before.continuity?.state === "restoring") {
+            const rows = await listLocalPaneRows();
+            if (!fresh()) return { kind: "cancelled" };
+            followLocalPaneRows(rows);
+            if (!fresh()) return { kind: "cancelled" };
+            if (getWorkspaceSnapshot(workspaceId)?.sessions[session.id]?.continuity?.state === "restoring") {
+              absentStreak = 0;
+              return { kind: "retryable", reason: "owner_unknown" };
+            }
+          }
           let details: Awaited<ReturnType<typeof describeTerminal>>;
           try {
             details = await describeTerminal(session.backendSessionId!);
@@ -1167,6 +1179,8 @@ export type WorkspaceAction =
       /** The paired owner's id of the session; absent for a local pane. */
       ownerSessionId?: string;
       reconnecting: boolean;
+      /** The owner keeps the pane but has no process for it. */
+      ended?: boolean;
     }
   | { type: "REMOTE_SESSION_EXITED"; sessionId: string; backendSessionId: string }
   | {
@@ -5628,6 +5642,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         ...(action.ownerSessionId ? { ownerSessionId: action.ownerSessionId } : {}),
         ...(action.reconnecting
           ? { remoteConnectionState: "reconnecting" as const, recoveryState: null, backendUnavailableReason: null }
+          : {}),
+        ...(action.ended
+          ? { lifecycle: "exited" as const, processState: "standby" as const,
+              remoteConnectionState: "disconnected" as const, reconnectLifecycle: "idle" as const, recoveryState: null }
           : {}),
       } } };
     }
