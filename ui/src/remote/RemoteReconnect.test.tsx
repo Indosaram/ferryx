@@ -365,3 +365,68 @@ it("shows the restored pane of a held pick the desktop never focused", async () 
 
   await shownSession("s-new");
 });
+
+/** A direct phone after the computer rebooted: no desktop window has published a worktree or a tab. */
+async function openWithoutDesktop() {
+  localStorage.setItem(`ferryx_remote_token_local:${window.location.origin}`, "paired");
+  vi.stubGlobal("WebSocket", EventSocket);
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const row = (sessionId: string, extra: Record<string, unknown>) => ({
+    target: { machineId: "direct-host", sessionId, daemonEpoch: "7" }, workspaceId: "ws-direct", sessionId, ...extra,
+  });
+  const live = row("s-live", { running: true, continuity: { state: "restoring", owned: true } });
+  let rows = [live, row("s-failed", { running: false, continuity: { state: "failed", owned: true } })];
+  vi.stubGlobal("fetch", ticketed(vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input instanceof Request ? input.url : input), window.location.origin).pathname;
+    if (path.endsWith("/restore")) return json({ error: { code: "PANE_NOT_RESTORABLE",
+      details: { survivorPid: 4242, survivorCommand: "codex" } } }, 409);
+    if (init?.method === "POST") return json({});
+    if (path === "/api/v1/capabilities") return json({ daemonEpoch: "7", machineId: "direct-host",
+      capabilities: ["paneContinuityV1"] });
+    if (path === "/api/v1/sessions") return json({ sessions: rows, completeness: "complete", revision: "1" });
+    if (path === "/api/v1/workspace/projects") return json({ projects: [
+      { workspaceId: "ws-direct", repoRoot: "/repo", worktrees: [{ path: "/repo", branch: "main", isMain: true }] },
+    ] });
+    if (path === "/api/v1/workspace/state") return json({
+      activeContext: { sessionId: "s-live", terminalTabs: [{ id: "s-live", sessionId: "s-live", label: "Terminal" }] },
+      projects: [], sessions: [],
+    });
+    return json({}, 404);
+  }) as unknown as typeof fetch));
+  render(<RemoteApp />);
+  await act(async () => {});
+  act(() => { openRemoteTerminalView(); });
+  await screen.findByTestId("remote-pane-continuity");
+  act(() => { openRemoteSessionSwitcher(); });
+  const failed = await within(await screen.findByRole("dialog", { name: "Sessions" }))
+    .findByTestId("session-switcher-tab-session:s-failed");
+  await act(async () => { failed.click(); });
+  const report = async (nextRows: typeof rows) => {
+    rows = nextRows;
+    const events = EventSocket.instances[EventSocket.instances.length - 1]!;
+    await act(async () => {
+      events.onmessage?.({ data: JSON.stringify({ type: "inventoryInvalidated", sequence: "2", payload: {} }) } as MessageEvent);
+    });
+  };
+  return { row, live, report };
+}
+
+it("lists a failed pane with no desktop window and keeps a refused Retry in plain words", async () => {
+  await openWithoutDesktop();
+
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  await act(async () => { retry.click(); });
+
+  const refusal = await screen.findByRole("alert");
+  expect(refusal.textContent).toContain("codex, pid 4242");
+  expect(refusal.textContent).not.toContain("PANE_NOT_RESTORABLE");
+});
+
+it("keeps the restored pane open with no desktop window", async () => {
+  const { row, live, report } = await openWithoutDesktop();
+
+  await report([live, row("s-new", { running: true,
+    continuity: { state: "restored", owned: true, recoveredFrom: "s-failed" } })]);
+
+  await screen.findByText("s-new", { selector: "[data-testid=session]" });
+});

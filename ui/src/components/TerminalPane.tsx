@@ -13,7 +13,7 @@ import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
-import { isOwnerManagedPane, isPaneEnded, isPaneRestoring, paneContinuityNotice } from "../lib/paneContinuity";
+import { isOwnerManagedPane, isPaneEnded, isPaneRestoring, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
 import {
   getPairedHostReachability,
   subscribePairedHostReachability,
@@ -139,7 +139,10 @@ function PaneRetryButton({ retry }: { retry: () => Promise<void> }) {
           setPending(true);
           setError(null);
           retry()
-            .catch((failure: unknown) => setError(toIpcError(failure).message))
+            .catch((failure: unknown) => {
+              const { code, details, message } = toIpcError(failure);
+              setError(paneRetryRefusal(code, details, message));
+            })
             .finally(() => setPending(false));
         }}
       >

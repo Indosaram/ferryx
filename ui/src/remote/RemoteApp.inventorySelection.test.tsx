@@ -1029,6 +1029,18 @@ describe("RemoteApp machine inventory selection", () => {
     expect(harness.sessionCreatePosts()).toEqual([]);
   });
 
+  it("opens a worktree whose only shell failed without starting another", async () => {
+    const harness = await mountAccountHarness([
+      session(SID_FIRST, "alpha-shell", { running: false, continuity: { state: "failed", owned: true } }),
+    ]);
+    await openWorkspacePicker();
+    const row = await findSidebarRow("ws-ferryx", "main");
+    await act(async () => { fireEvent.click(row); });
+
+    await screen.findByTestId("remote-pane-continuity");
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
   it("rejects a row the machine payload attributes to another machine", async () => {
     const harness = await mountAccountHarness([
       session(SID_FIRST, "alpha-shell"),
