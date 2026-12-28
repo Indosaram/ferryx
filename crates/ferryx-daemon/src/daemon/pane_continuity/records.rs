@@ -213,7 +213,7 @@ fn chain_of(records: &BTreeMap<String, PaneRecord>, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Moves a pane to `target` (`Closing` or `Hibernated`) and returns the states it had.
+/// Moves a pane to `target` (`Closing`, `Hibernated` or `Closed`) and returns the states it had.
 fn set_state(
     records: &mut BTreeMap<String, PaneRecord>,
     id: &str,
@@ -233,8 +233,9 @@ fn set_state(
             continue;
         }
         previous.push((key, record.state));
-        // The exit time of an exited pane stays.
-        if record.state != PaneState::Exited {
+        // The exit time of an exited pane stays, and `closed` keeps the time `closing` had.
+        let finishes_close = record.state == PaneState::Closing && target == PaneState::Closed;
+        if record.state != PaneState::Exited && !finishes_close {
             record.updated_at_ms = now_ms();
         }
         record.state = target;
