@@ -347,7 +347,7 @@ import {
 import { directSidebarInventory } from "./directSidebarInventory";
 import type { SidebarFetch } from "./remoteSidebarSource";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
-import { useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY } from "./useRemotePaneMarks";
+import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY } from "./useRemotePaneMarks";
 import { AccountButton } from "./home/AccountButton";
 import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
@@ -9568,9 +9568,11 @@ export const RemoteHostConnection: React.FC<{
      the worktree picker uses, then pushes the Session screen once the selection is under way. */
   const showPhoneHome = phoneHome
     && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
+  const shownMachineId = activeMachineId ?? DIRECT_SIDEBAR_MACHINE;
   useRemotePaneMarks({
-    machine: sidebarMachines.find((machine) => machine.machineId === (activeMachineId ?? DIRECT_SIDEBAR_MACHINE)) ?? null,
-    selection: sidebarSelection,
+    machine: sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null,
+    selection: paneSelection(selectedSessionEntry, sidebarSelection,
+      sidebarSections.find((section) => section.machineId === shownMachineId)),
     sessionId: effectiveSessionId,
     supported: chatGateway?.capabilities.includes(WORKSPACE_VIEW_CAPABILITY) === true,
     viewing: !showPhoneHome && phoneOpening === null && planLimitNotice === null && !accountPreselection

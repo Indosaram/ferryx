@@ -5,7 +5,9 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { workspaceViewStore, type WorkspaceViewTransport } from "../state/workspaceViewSync";
 import type { RemoteSidebarSelection } from "./remoteSidebarLive";
 import { readRemoteView, sessionLeafIds, writeRemoteViewReads, type SidebarFetch } from "./remoteSidebarSource";
-import { frameOf, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
+import { assignSessionsToWorktrees } from "./RemoteSidebar";
+import { isAbsoluteRemotePath, isPathWithinWorktree, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
+import { frameOf, SIDEBAR_CHANGED_FRAME, type RemoteSidebarMachine, type RemoteSidebarSection } from "./useRemoteSidebarModel";
 
 export const WORKSPACE_VIEW_CAPABILITY = "workspaceViewV1";
 
@@ -19,6 +21,28 @@ export type RemotePaneMarksInput = {
   /** The session's terminal or chat is what this device shows. */
   readonly viewing: boolean;
 };
+
+/**
+ * Where the session on screen lives. Its own row says so: a pane this device holds without a desktop
+ * window moves no selection. A session no row lists is where `selection` points.
+ */
+export function paneSelection(
+  entry: RemoteSessionInventoryEntry | undefined,
+  selection: RemoteSidebarSelection | null,
+  section: RemoteSidebarSection | undefined,
+): RemoteSidebarSelection | null {
+  if (!entry) return selection;
+  const { workspaceId, worktreeSlug, cwd } = entry;
+  if (worktreeSlug !== null) return { workspaceId, worktreeSlug };
+  // An external worktree has no slug either; the row that holds the pane's folder names its path.
+  const nodes = section?.model?.projects.flatMap((project) => project.worktrees)
+    .filter((node) => node.workspaceId === workspaceId && node.worktreeSlug === null) ?? [];
+  const owned = isAbsoluteRemotePath(cwd) ? assignSessionsToWorktrees([entry], nodes) : null;
+  const node = nodes.find((row) => owned?.has(row.key) && isPathWithinWorktree(cwd, row.path));
+  const worktreePath = node?.path
+    ?? (selection?.workspaceId === workspaceId && selection.worktreeSlug === null ? selection.worktreePath : null);
+  return { workspaceId, worktreeSlug, ...(worktreePath ? { worktreePath } : {}) };
+}
 
 function subscribeVisibility(listener: () => void): () => void {
   document.addEventListener("visibilitychange", listener);
@@ -82,6 +106,8 @@ export function useRemotePaneMarks({ machine, selection, sessionId, supported, v
     const unsubscribeStore = workspaceViewStore.subscribe(() => void readViewed());
     const unsubscribeFrames = current.subscribe((frame) => {
       const event = frameOf(frame);
+      // Marks kept on an SSH target raise no event here; a connected desktop that shows them republishes.
+      if (event?.type === SIDEBAR_CHANGED_FRAME && workspaceId.startsWith("ssh:")) transport.changed();
       if (event?.type !== "inventoryInvalidated") return;
       if (typeof event.workspaceId !== "string" || event.workspaceId === workspaceId) transport.changed();
     });
