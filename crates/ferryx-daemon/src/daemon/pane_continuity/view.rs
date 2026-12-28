@@ -284,7 +284,11 @@ pub struct WorkspaceViewService {
     /// Ticked by every saved write; view long-polls park on it.
     generation: watch::Sender<u64>,
     lane_order_holder: RwLock<Option<LaneOrderHolder>>,
+    change_listener: RwLock<Option<ChangeListener>>,
 }
+
+/** Told each workspace whose view revision a saved write moved. */
+pub type ChangeListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl WorkspaceViewService {
     pub fn new(store: Arc<PaneContinuityStore>) -> Self {
@@ -292,7 +296,12 @@ impl WorkspaceViewService {
             store,
             generation: watch::channel(0).0,
             lane_order_holder: RwLock::new(None),
+            change_listener: RwLock::new(None),
         }
+    }
+
+    pub fn set_change_listener(&self, listener: ChangeListener) {
+        *self.change_listener.write() = Some(listener);
     }
 
     pub fn set_lane_order_holder(&self, holder: LaneOrderHolder) {
@@ -409,10 +418,29 @@ impl WorkspaceViewService {
     ) -> Result<Result<R, E>, PaneStoreError> {
         let store = Arc::clone(&self.store);
         let generation = self.generation.clone();
+        let listener = self.change_listener.read().clone();
         ferryx_foundation::task::spawn_blocking(move || {
-            let written = store.update_views_blocking(change);
+            let mut changed = Vec::new();
+            let written = store.update_views_blocking(|views| {
+                let before: HashMap<String, u64> = views
+                    .views
+                    .iter()
+                    .map(|(id, view)| (id.clone(), view.revision))
+                    .collect();
+                let result = change(views);
+                changed = views
+                    .views
+                    .iter()
+                    .filter(|(id, view)| before.get(*id) != Some(&view.revision))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                result
+            });
             if matches!(written, Ok(Ok(_))) {
                 generation.send_modify(|value| *value = value.wrapping_add(1));
+                if let Some(listener) = listener {
+                    changed.iter().for_each(|id| listener(id));
+                }
             }
             written
         })

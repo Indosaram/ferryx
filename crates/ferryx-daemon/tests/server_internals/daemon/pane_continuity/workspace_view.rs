@@ -135,6 +135,28 @@ async fn workspace_view_order_and_marks_survive_a_restart() {
 }
 
 #[tokio::test]
+async fn workspace_view_change_invalidates_inventory_once() {
+    let root = tempfile::tempdir().unwrap();
+    let server = daemon_in(root.path());
+    let service = server.session_service();
+    let mut events = service.workspace_service.machine_events.subscribe();
+    service
+        .workspace_views
+        .put("ws", 0, order(&["main"]), Vec::new())
+        .await
+        .expect("order saved");
+    // Published by the write itself, before it returns; a refused write adds nothing.
+    let event = events.try_recv().expect("an invalidation");
+    assert_eq!(event["type"], "inventoryInvalidated");
+    assert!(service
+        .workspace_views
+        .put("ws", 0, order(&["wt:a"]), Vec::new())
+        .await
+        .is_err());
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn workspace_view_conflict_returns_the_current_document() {
     let root = tempfile::tempdir().unwrap();
     let server = daemon_in(root.path());

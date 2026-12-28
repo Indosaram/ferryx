@@ -1150,6 +1150,19 @@ function leafSessions(tabs: SharedTab[]): string {
   return sessions.sort().join("\n");
 }
 
+/** How long a poll holds its document for a put answer; the transports give up on a request by then. */
+const PUT_ANSWER_WAIT_MS = 15_000;
+
+function settledWithin(promise: Promise<void>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    void promise.then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 export function createLayoutSyncLoop({
   transport,
   isPaired,
@@ -1169,6 +1182,8 @@ export function createLayoutSyncLoop({
   // A local change that still has to be published.
   let pending = false;
   let publishedRevision: number | null = null;
+  // Settles once the put request now in flight has been answered and recorded.
+  let putAnswered: Promise<void> | null = null;
   // Tabs of the document the daemon last handed us or that we last sent it. Publishing the
   // very same document again would only bump the revision and wake every other window.
   let knownTabs: string | null = null;
@@ -1240,8 +1255,13 @@ export function createLayoutSyncLoop({
     const baseRevision = revision;
     let result: { layout: SharedLayout; conflict: boolean };
     try {
-      result = await transport.put(baseRevision, tabs);
+      const request = transport.put(baseRevision, tabs);
+      // Registered before the await below, so a waiting poll resumes after the answer is recorded.
+      putAnswered = request.then(() => {}, () => {});
+      result = await request;
+      putAnswered = null;
     } catch (error) {
+      putAnswered = null;
       fail(error);
       // An unreachable document owner keeps the edit pending: it takes it once it answers again,
       // or answers with a conflict if the document moved meanwhile.
@@ -1309,6 +1329,9 @@ export function createLayoutSyncLoop({
       if (!stopped) fail(error);
       return null;
     }
+    // The owner wakes long polls before it answers a put, so this may be the window's own write:
+    // judge it only once that answer is recorded. A put that never answers is waited for briefly.
+    if (doc && putAnswered) await settledWithin(putAnswered, PUT_ANSWER_WAIT_MS);
     if (stopped) return null;
     if (!doc) return null;
     // Any successful read proves the transport works, even when the document is unchanged.
@@ -1318,6 +1341,9 @@ export function createLayoutSyncLoop({
     // else at the same revision is news. Before the first record there is nothing to compare.
     const renamed = knownLeaves !== null && leafSessions(doc.tabs) !== knownLeaves;
     if (doc.revision === revision && !renamed) return null;
+    // A put answered while this read was out: the read is newer than what was asked for but
+    // older than what is held now, not a restarted owner.
+    if (after !== null && doc.revision > after && doc.revision < revision) return doc;
     // Layouts live in daemon memory only, so a restart or a handover hands back a lower
     // revision - usually 0. Any revision that differs from the last one seen is authoritative,
     // a lower one included: keeping the old number would leave the loop waiting forever on a

@@ -178,6 +178,16 @@ impl DaemonServer {
                 &pane_continuity,
             )),
         );
+        // A phone reads order and marks with its sidebar, so it is told to read again.
+        let view_events = Arc::clone(&workspace_service.machine_events);
+        workspace_views.set_change_listener(Arc::new(move |workspace_id| {
+            view_events.publish(
+                "inventoryInvalidated",
+                Some(workspace_id),
+                None,
+                serde_json::json!({ "workspaceId": workspace_id }),
+            );
+        }));
         #[cfg(feature = "hub")]
         workspace_views
             .set_lane_order_holder(crate::daemon::pane_continuity::view::hub_lane_order_holder());

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
-import { getAttentionSnapshot, selectAttentionItemForSession } from "../lib/attentionStore";
+import { getAttentionSnapshot, isAttentionItemActive } from "../lib/attentionStore";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { dispatchAttentionAction, type RegisteredProject } from "../lib/tauri";
 import { remoteHostStore } from "./remoteHostStore";
@@ -92,10 +92,13 @@ export function useOwnerPaneMarks({ enabled, projects, workspaceId, state, parke
         const key = `${ownerId}\0${mark.leafId}\0${mark.episodeId}`;
         if (handledReads.current.has(key)) continue;
         handledReads.current.add(key);
+        const backend = session.backendSessionId ? owningBackendSessionId(sessionId, session.backendSessionId) : null;
+        const active = getAttentionSnapshot().items.filter((candidate) =>
+          candidate.key.type === "session" && candidate.key.backendSessionId === backend && isAttentionItemActive(candidate));
+        const item = active.find((candidate) => candidate.episodeId === mark.episodeId);
+        // A newer prompt this window already shows was not what the other machine read.
+        if (!item && active.some((candidate) => candidate.episodeId)) continue;
         markSeenRef.current(sessionId, ownerId);
-        const item = session.backendSessionId
-          ? selectAttentionItemForSession(getAttentionSnapshot(), owningBackendSessionId(sessionId, session.backendSessionId))
-          : null;
         if (item) {
           void dispatchAttentionAction({ type: "acknowledge", key: item.key }).catch((error) =>
             console.warn("Could not acknowledge a mark read elsewhere:", error));

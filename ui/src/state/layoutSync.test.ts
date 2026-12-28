@@ -885,6 +885,59 @@ describe("edits during an in-flight put", () => {
   });
 });
 
+describe("a poll that delivers this window's own put first", () => {
+  it("does not apply it over an edit made after the put was sent", async () => {
+    const tab = (label: string): SharedTab => ({ id: "t", kind: "terminal", label, pinned: false, paneTree: null });
+    let local = [tab("first")];
+    const sent = deferred<void>();
+    const held = deferred<{ layout: SharedLayout; conflict: boolean }>();
+    const own = deferred<SharedLayout>();
+    const secondRead = deferred<void>();
+    const applyRemote = vi.fn();
+    const put = vi.fn(async (base: number, tabs: SharedTab[]) => {
+      if (put.mock.calls.length > 1) return { layout: { ...emptyDoc(base + 1), tabs }, conflict: false };
+      sent.resolve();
+      return held.promise;
+    });
+    let reads = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: false,
+      transport: {
+        get: async () => {
+          reads += 1;
+          if (reads === 1) return { ...emptyDoc(3), tabs: local };
+          if (reads === 2) {
+            secondRead.resolve();
+            return own.promise;
+          }
+          return new Promise<SharedLayout>(() => {});
+        },
+        put,
+      },
+      readLocal: () => local,
+      applyRemote,
+    });
+    void loop.start();
+    await secondRead.promise;
+    applyRemote.mockClear();
+    local = [tab("second")];
+    loop.localChanged();
+    const flushed = loop.flush();
+    await sent.promise;
+    own.resolve({ ...emptyDoc(4), tabs: [tab("second")] });
+    await Promise.resolve();
+    local = [tab("third")];
+    loop.localChanged();
+    held.resolve({ layout: { ...emptyDoc(4), tabs: [tab("second")] }, conflict: false });
+    await flushed;
+    await loop.flush();
+    loop.stop();
+
+    expect(applyRemote).not.toHaveBeenCalled();
+    expect(put.mock.calls.at(-1)?.[1]).toEqual([tab("third")]);
+  });
+});
+
 describe("a remote document still being applied", () => {
   it("keeps polling after an apply that rejects", async () => {
     const failure = new Error("apply failed");
