@@ -1190,6 +1190,74 @@ async fn a_launch_naming_a_live_conversation_conflicts_like_a_resume() {
     ));
 }
 
+#[tokio::test]
+async fn a_codex_resume_subcommand_conflicts_with_the_live_conversation() {
+    let server = DaemonServer::new();
+    let resume = TerminalStartup::AgentResume {
+        agent_type: "codex".to_string(),
+        provider_session: AgentProviderSession {
+            launcher: None,
+            key: AgentProviderSessionKey::SessionId,
+            id: NAMED_ID.into(),
+            transcript_path: None,
+        },
+    };
+    let launch = |args: &[&str]| TerminalStartup::AgentLaunch {
+        command: "codex".to_string(),
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        account_id: None,
+    };
+    server
+        .reserve_provider_claim_for_test("owner", "session-a", &resume)
+        .expect("first resume");
+    let conflict = server
+        .reserve_provider_claim_for_test("launch", "session-b", &launch(&["resume", NAMED_ID]))
+        .expect_err("the conversation is live");
+    assert!(matches!(conflict, SpawnError::AgentSessionConflict { .. }));
+    for args in [&["resume"][..], &["resume", "--last"]] {
+        assert_eq!(
+            ProviderSessionClaimKey::from_startup(Some(&launch(args))),
+            None,
+            "{args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pi_launch_by_id_matches_a_claim_that_holds_a_transcript() {
+    let server = DaemonServer::new();
+    let resume = TerminalStartup::AgentResume {
+        agent_type: "pi".to_string(),
+        provider_session: AgentProviderSession {
+            launcher: None,
+            key: AgentProviderSessionKey::SessionId,
+            id: NAMED_ID.into(),
+            transcript_path: Some("/tmp/pi/session.jsonl".into()),
+        },
+    };
+    let launch = TerminalStartup::AgentLaunch {
+        command: "pi".to_string(),
+        args: vec!["--session".to_string(), NAMED_ID.to_string()],
+        account_id: None,
+    };
+    server
+        .reserve_provider_claim_for_test("owner", "session-a", &resume)
+        .expect("first resume");
+    let conflict = server
+        .reserve_provider_claim_for_test("launch", "session-b", &launch)
+        .expect_err("the conversation is live");
+    assert!(matches!(conflict, SpawnError::AgentSessionConflict { .. }));
+}
+
+#[test]
+fn every_resume_command_the_daemon_builds_is_read_back() {
+    for spec in ferryx_agent_detect::registry::AGENTS {
+        if let Some(word) = spec.resume_args.last() {
+            assert!(spec.resume_flags.contains(word), "{}", spec.id);
+        }
+    }
+}
+
 #[test]
 fn a_launch_naming_a_conversation_waits_for_its_restore() {
     let restore = SpawnClaimKeys::new("restore", None, Some(&claude_resume_startup(NAMED_ID)));
