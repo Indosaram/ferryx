@@ -677,6 +677,21 @@ describe("phone home session ownership", () => {
     expect(listedWorktreeSessions(machine, { workspaceId: "ws-gone", worktreeSlug: null })).toBeNull();
   });
 
+  it("opens the main checkout, not a slugless external worktree above it, when no path is given", () => {
+    const model = sidebarModelFixture([{ workspaceId: "ws-app", slug: null, label: "app", projectLabel: "app" }]);
+    const main = { ...model.projects[0]!.worktrees[0]!, root: true };
+    const external = { ...main, key: "external", path: "/elsewhere/app", root: false };
+    model.projects[0]!.worktrees.splice(0, 1, external, main);
+    const machine: RemoteSidebarSection = {
+      ...section("home-mac", "ok", true), model, sessions: [entry("in-main", { workspaceId: "ws-app", cwd: main.path })],
+    };
+
+    const listed = listedWorktreeSessions(machine, { workspaceId: "ws-app", worktreeSlug: null });
+
+    expect(listed?.targetOf(listed.sessions[0]!).node).toBe(main);
+    expect(listed?.sessions.map((session) => session.sessionId)).toEqual(["in-main"]);
+  });
+
   it("lists an agent thread under its worktree by its first prompt and opens that session", () => {
     const { model, app } = homeAndApp();
     const machine: RemoteSidebarSection = {

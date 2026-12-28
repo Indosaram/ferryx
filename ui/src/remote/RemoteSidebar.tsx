@@ -280,7 +280,8 @@ export function listedWorktreeSessions(
   const targets = section.model.projects.flatMap((project) => project.worktrees.map((node) => ({ machineId: section.machineId, project, node })));
   const rows = targets.filter(({ node }) => node.workspaceId === open.workspaceId && node.worktreeSlug === (open.worktreeSlug ?? null));
   const path = normalizeRemotePath(open.worktreePath ?? null);
-  const target = rows.find(({ node }) => path !== null && normalizeRemotePath(node.path) === path) ?? rows[0];
+  // With no path the main checkout is meant: an external worktree has no slug either.
+  const target = rows.find(({ node }) => path === null ? node.root : normalizeRemotePath(node.path) === path) ?? rows[0];
   const owned = assignSessionsToWorktrees(section.sessions, targets.map(({ node }) => node));
   if (!target) {
     if (open.workspaceId !== null) return null;

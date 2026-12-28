@@ -4793,7 +4793,7 @@ export const RemoteHostConnection: React.FC<{
     let picked = requestedOption.sessionId;
     // No desktop will answer for a tapped worktree row: open one of its panes here, a running one first.
     if (!picked && source === "explicit" && !createTerminal && !activeTunnelConnection &&
-        !desktopSidebar && !model.context.activeTabId) {
+        !model.context.activeTabId) {
       const panes = listedWorktreeSessions(sidebarSectionsRef.current[0], requestedOption)?.sessions ?? [];
       picked = (panes.find((pane) => pane.running) ?? panes[0])?.sessionId;
     }
@@ -4802,6 +4802,7 @@ export const RemoteHostConnection: React.FC<{
     // With no desktop window nothing confirms a selection, so a running pane is held here too.
     if (held && isListedPane(held) && (!held.running || !model.context.activeTabId)) {
       // Shown here whether or not a desktop window takes the selection; one that does focuses its tab.
+      setCreationError(null);
       setHeldPick({
         sessionId: held.sessionId,
         tabId: requestedOption.tabId
@@ -4845,7 +4846,7 @@ export const RemoteHostConnection: React.FC<{
     });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
-  }, [activeTunnelConnection, desktopSidebar, model.context, selectContextOnce, setViewMode, token, transportBaseUrl]);
+  }, [activeTunnelConnection, model.context, selectContextOnce, setViewMode, token, transportBaseUrl]);
 
   // Account picker choices only record the target; the selection is issued here once the
   // committed token/connection for the chosen machine are visible to selectContext.

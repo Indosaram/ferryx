@@ -380,8 +380,12 @@ async function openWithoutDesktop(restoreRefused = true) {
   const live = row("s-live", { running: true, continuity: { state: "restoring", owned: true } });
   // A second project, whose only pane sits in a managed worktree.
   const elsewhere = { workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "fix" }, cwd: "/other/.ferryx-worktrees/ws-other/fix" };
+  const mixed = { workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "mix" }, cwd: "/other/.ferryx-worktrees/ws-other/mix" };
   let rows = [live, row("s-failed", { running: false, continuity: { state: "failed", owned: true } }),
-    row("s-away", { ...elsewhere, running: false, continuity: { state: "failed", owned: true } })];
+    row("s-away", { ...elsewhere, running: false, continuity: { state: "failed", owned: true } }),
+    // A worktree whose ended pane is listed before its running one.
+    row("s-mix-ended", { ...mixed, running: false, continuity: { state: "failed", owned: true } }),
+    row("s-mix-running", { ...mixed, running: true })];
   const project = (workspaceId: string, repoRoot: string) => ({ workspaceId, repoRoot, gitRoot: repoRoot,
     gitCommonDir: null, gitRemote: null, gitBranch: "main", gitHead: "111", availability: "ready", revision: "1" });
   const worktree = (workspaceId: string, path: string, slug: string | null) => ({ workspaceId,
@@ -407,7 +411,8 @@ async function openWithoutDesktop(restoreRefused = true) {
     });
     if (path === "/api/v1/workspace/worktrees") return json({ revision: "1",
       worktrees: url.searchParams.get("workspaceId") === "ws-other"
-        ? [worktree("ws-other", "/other", null), worktree("ws-other", elsewhere.cwd, "fix")]
+        ? [worktree("ws-other", "/other", null), worktree("ws-other", elsewhere.cwd, "fix"),
+          worktree("ws-other", mixed.cwd, "mix"), worktree("ws-other", "/other/.ferryx-worktrees/ws-other/empty", "empty")]
         : [worktree("ws-direct", "/repo", null)],
     });
     if (path === "/api/v1/workspace/state") return json({
@@ -484,4 +489,33 @@ it("opens a tapped worktree's held pane with no desktop", async () => {
   await act(async () => { row.click(); });
 
   await screen.findByRole("button", { name: "Retry" });
+});
+
+async function findDrawerRow(workspaceId: string, slug: string) {
+  await act(async () => { screen.getByRole("button", { name: "Change workspace context" }).click(); });
+  return findSidebarRow(workspaceId, slug);
+}
+
+it("opens a tapped worktree's running pane before its ended one with no desktop", async () => {
+  await openWithoutDesktop();
+  const row = await findDrawerRow("ws-other", "mix");
+
+  await act(async () => { row.click(); });
+
+  await screen.findByText("s-mix-running", { selector: "[data-testid=session]" });
+});
+
+it("says why an empty worktree did not open, and drops that once a pane is opened", async () => {
+  const { pickFromSheet } = await openWithoutDesktop();
+  const row = await findDrawerRow("ws-other", "empty");
+  vi.useFakeTimers();
+  await act(async () => { row.click(); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(screen.getByRole("alert", { hidden: true })).toBeDefined();
+  vi.useRealTimers();
+
+  await pickFromSheet("s-failed");
+
+  await screen.findByRole("button", { name: "Retry" });
+  expect(screen.queryByRole("alert", { hidden: true })).toBeNull();
 });
