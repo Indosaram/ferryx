@@ -62,8 +62,34 @@ const RECOVERY: Duration = Duration::from_secs(120);
 /// A suspension or a revocation must have closed access within this time.
 const CLOSING: Duration = Duration::from_secs(60);
 
-/// Without control, a node answers from the last answers of control. After 60 s none of them is fresh.
-const STALE: Duration = Duration::from_secs(65);
+/// Outage tests override the node's `FRESH` (8 s) and `STREAM_SILENCE_LIMIT` (6 s) timers so
+/// crossing both thresholds takes 10 s instead of 65 s while exercising the same state machine.
+const OUTAGE_NODE_ENV: [(&str, &str); 2] = [
+    ("FERRYX_RELAY_NODE_FRESH_SECS", "8"),
+    ("FERRYX_RELAY_NODE_STREAM_SILENCE_SECS", "6"),
+];
+const FAST_KILL_CONTROL_ENV: [(&str, &str); 2] = [
+    ("FERRYX_RELAY_NODE_SILENCE_SECS", "9"),
+    ("FERRYX_RELAY_NODE_RECOVERY_CHECK_SECS", "1"),
+];
+const FAST_KILL_NODE_ENV: [(&str, &str); 1] = [("FERRYX_RELAY_NODE_HEARTBEAT_SECS", "3")];
+/// Silent node-loss must outlast `ResumeConfig::client()` (25 s) so Desktop resets its session,
+/// while avoiding the remaining 20 s of idle/connect timeout margin after the 28 s mark.
+const SILENT_LOSS_CONTROL_ENV: [(&str, &str); 2] = [
+    ("FERRYX_RELAY_NODE_SILENCE_SECS", "30"),
+    ("FERRYX_RELAY_NODE_RECOVERY_CHECK_SECS", "1"),
+];
+const SILENT_LOSS_DAEMON_TIMEOUTS: (Duration, Duration, Duration) = (
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(28),
+);
+const FAST_DAEMON_CONTROL_TIMEOUTS: (Duration, Duration, Duration) = (
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(6),
+);
+const STALE: Duration = Duration::from_secs(10);
 
 /// The first 16 bytes of a request tell what it is for. No HTTP request is shorter.
 type Head = [u8; 16];
@@ -203,10 +229,14 @@ struct Node {
 }
 
 impl Node {
-    async fn start(control: &Control, id: &'static str) -> Self {
+    async fn start_with_env(
+        control: &Control,
+        id: &'static str,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let port = free_port();
         let (front, uplink) = (Wire::to(port).await, Wire::to(control.port).await);
-        let process = control.node(id, &front.origin, port, &uplink.origin);
+        let process = control.node_with_env(id, &front.origin, port, &uplink.origin, extra_env);
         let process = Some(process.await);
         Self {
             id,
@@ -230,7 +260,12 @@ struct Machine {
 
 impl Machine {
     /// Enrolls a machine, connects it to control and pairs a phone with it.
-    async fn start(name: &str, dir: &Path, control: &Control) -> Self {
+    async fn start_with_timeouts(
+        name: &str,
+        dir: &Path,
+        control: &Control,
+        control_timeouts: Option<(Duration, Duration, Duration)>,
+    ) -> Self {
         let home = dir.join(name);
         std::fs::create_dir_all(&home).unwrap();
         let identity = load_or_generate_machine_identity(&home).unwrap();
@@ -276,9 +311,12 @@ impl Machine {
             let service = router.into_make_service_with_connect_info::<SocketAddr>();
             axum::serve(listener, service).await.unwrap();
         });
-        let client = RelayClient::with_identity(&control.origin, identity.clone(), address)
+        let mut client = RelayClient::with_identity(&control.origin, identity.clone(), address)
             .with_auth_manager((*gateway.auth).clone())
             .with_home_route_dir(&home);
+        if let Some((connect, ping, idle)) = control_timeouts {
+            client = client.with_control_timeouts(connect, ping, idle);
+        }
         let running = client.clone();
         tasks.spawn(async move { running.run().await });
         let mut admission = client.subscribe_lease_capability();
@@ -368,6 +406,18 @@ struct World {
 
 impl World {
     async fn start() -> Self {
+        Self::start_configured(&[], &[], None).await
+    }
+
+    async fn start_with_node_env(extra_env: &[(&str, &str)]) -> Self {
+        Self::start_configured(&[], extra_env, None).await
+    }
+
+    async fn start_configured(
+        control_env: &[(&str, &str)],
+        node_env: &[(&str, &str)],
+        control_timeouts: Option<(Duration, Duration, Duration)>,
+    ) -> Self {
         LazyLock::force(&PROCESS);
         let dir = tempfile::tempdir().unwrap();
         change(dir.path(), |store| {
@@ -383,12 +433,12 @@ impl World {
             };
             store.sessions.insert(token_hash(LOGIN), session);
         });
-        let control = Control::start(&relay_bin(), dir.path()).await;
-        let node1 = Node::start(&control, "node-1").await;
-        let node2 = Node::start(&control, "node-2").await;
-        let m0 = Machine::start("m0", dir.path(), &control).await;
-        let m1 = Machine::start("m1", dir.path(), &control).await;
-        let m2 = Machine::start("m2", dir.path(), &control).await;
+        let control = Control::start_with_env(&relay_bin(), dir.path(), control_env).await;
+        let node1 = Node::start_with_env(&control, "node-1", node_env).await;
+        let node2 = Node::start_with_env(&control, "node-2", node_env).await;
+        let m0 = Machine::start_with_timeouts("m0", dir.path(), &control, control_timeouts).await;
+        let m1 = Machine::start_with_timeouts("m1", dir.path(), &control, control_timeouts).await;
+        let m2 = Machine::start_with_timeouts("m2", dir.path(), &control, control_timeouts).await;
         let world = Self {
             control,
             node1,
@@ -401,8 +451,10 @@ impl World {
         };
         world.assign(&world.m1, "node-1").await.unwrap();
         world.assign(&world.m2, "node-2").await.unwrap();
-        world.homed(&world.m1, &world.node1).await;
-        world.homed(&world.m2, &world.node2).await;
+        tokio::join!(
+            world.homed(&world.m1, &world.node1),
+            world.homed(&world.m2, &world.node2),
+        );
         world
     }
 
@@ -680,8 +732,7 @@ async fn a_drain_moves_machines_to_its_target_and_ends_no_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_node_costs_only_its_own_machines() {
-    let killed = lose_the_home(false).await;
-    let silent = lose_the_home(true).await;
+    let (killed, silent) = tokio::join!(lose_the_home(false), lose_the_home(true));
     evidence(
         "node-kill.json",
         &json!({ "SIGKILL": killed, "trafficDropped": silent }),
@@ -691,7 +742,16 @@ async fn a_lost_node_costs_only_its_own_machines() {
 /// Loses `m1`'s home, by SIGKILL or `silently`: with all of its traffic dropped and no socket
 /// closed. Returns how long each client of `m1` was without a session.
 async fn lose_the_home(silently: bool) -> Value {
-    let mut world = World::start().await;
+    let mut world = if silently {
+        World::start_configured(
+            &SILENT_LOSS_CONTROL_ENV,
+            &[],
+            Some(SILENT_LOSS_DAEMON_TIMEOUTS),
+        )
+        .await
+    } else {
+        World::start_configured(&FAST_KILL_CONTROL_ENV, &FAST_KILL_NODE_ENV, None).await
+    };
     let relay = world.control.origin.clone();
     let desktop = world.desktop().await;
     let mut on_desktop = desktop.open(world.numbers.port).await.unwrap();
@@ -759,7 +819,7 @@ async fn lose_the_home(silently: bool) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_loses_its_home_falls_back_while_the_node_is_healthy() {
-    let world = World::start().await;
+    let world = World::start_configured(&[], &[], Some(FAST_DAEMON_CONTROL_TIMEOUTS)).await;
     let (m1, node1) = (&world.m1, &world.node1);
     let relay = world.control.origin.as_str();
     node1.front.lose(Loss::Daemons);
@@ -782,7 +842,7 @@ async fn a_machine_that_loses_its_home_falls_back_while_the_node_is_healthy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_control_outage_past_every_fresh_answer_keeps_sessions_and_cached_access() {
-    let mut world = World::start().await;
+    let mut world = World::start_with_node_env(&OUTAGE_NODE_ENV).await;
     let home = world.node1.front.origin.clone();
     let signed_in = async |world: &World| {
         let phone = &world.m1.phone;
@@ -824,7 +884,7 @@ async fn a_control_outage_past_every_fresh_answer_keeps_sessions_and_cached_acce
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_control_that_drops_packets_does_not_slow_down_cached_access() {
-    let mut world = World::start().await;
+    let mut world = World::start_with_node_env(&OUTAGE_NODE_ENV).await;
     let home = world.node1.front.origin.clone();
     let phone = &world.m1.phone;
     let mut session = open(phone, &home, LOGIN, &world.numbers).await.unwrap();
@@ -917,14 +977,13 @@ async fn a_suspension_closes_access_on_every_relay() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_closes_access_on_every_relay() {
-    let world = World::start().await;
-    let relay = world.control.origin.as_str();
-    let relays = [
-        ("node-0", &world.m0, relay),
-        ("node-1", &world.m1, world.node1.front.origin.as_str()),
-    ];
-    let mut report = json!({ "limitSecs": CLOSING.as_secs() });
-    for (name, machine, origin) in relays {
+    async fn check_relay(
+        world: &World,
+        relay: &str,
+        name: &'static str,
+        machine: &Machine,
+        origin: &str,
+    ) -> (&'static str, Value) {
         // A second phone, which the first one's revocation leaves alone.
         let second = pair(&machine.gateway, &machine.phone.machine).await;
         let mut other = open(&second, origin, LOGIN, &world.numbers).await.unwrap();
@@ -953,12 +1012,32 @@ async fn a_revocation_closes_access_on_every_relay() {
         for closed in [device_refused, machine_refused] {
             assert!(closed <= CLOSING, "{name} took {closed:?}");
         }
-        report[name] = json!({
-            "deviceSessionClosedSecs": device_closed,
-            "deviceRefusedSecs": device_refused.as_secs_f64(),
-            "machineSessionClosedSecs": machine_closed,
-            "machineRefusedSecs": machine_refused.as_secs_f64(),
-        });
+        (
+            name,
+            json!({
+                "deviceSessionClosedSecs": device_closed,
+                "deviceRefusedSecs": device_refused.as_secs_f64(),
+                "machineSessionClosedSecs": machine_closed,
+                "machineRefusedSecs": machine_refused.as_secs_f64(),
+            }),
+        )
+    }
+
+    let world = World::start().await;
+    let relay = world.control.origin.as_str();
+    let (r0, r1) = tokio::join!(
+        check_relay(&world, relay, "node-0", &world.m0, relay),
+        check_relay(
+            &world,
+            relay,
+            "node-1",
+            &world.m1,
+            world.node1.front.origin.as_str(),
+        ),
+    );
+    let mut report = json!({ "limitSecs": CLOSING.as_secs() });
+    for (name, entry) in [r0, r1] {
+        report[name] = entry;
     }
     evidence("revocation.json", &report);
 }

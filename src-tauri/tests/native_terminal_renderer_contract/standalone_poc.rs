@@ -1,10 +1,23 @@
 //! Contract test for Phase 2 compiled standalone native-window POC binary command interface.
 
-/// Builds the POC example and returns the executable cargo reports. `cargo test --test <name>`
-/// does not build examples, and a file already under `examples/` may be from an older revision.
+/// Returns the compiled POC executable. Uses `FERRYX_NATIVE_TERMINAL_POC_BIN` when the test
+/// harness already built `--example native_terminal_renderer_poc` in the same cargo invocation;
+/// otherwise builds the example via cargo (`cargo test --test <name>` does not build examples,
+/// and a stale binary already under `examples/` may be from an older revision).
 fn poc_binary_path() -> &'static std::path::Path {
     static BINARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     BINARY.get_or_init(|| {
+        if let Some(prebuilt) = std::env::var_os("FERRYX_NATIVE_TERMINAL_POC_BIN")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+        {
+            assert!(
+                prebuilt.is_file(),
+                "FERRYX_NATIVE_TERMINAL_POC_BIN does not point to an executable file: {}",
+                prebuilt.display()
+            );
+            return prebuilt;
+        }
         let mut cargo = std::process::Command::new(env!("CARGO"));
         // Without a pinned rustc, a run outside `cargo test` lets rustup pick the toolchain file a
         // registry crate ships (sqlx pins 1.78) for that crate's compile.

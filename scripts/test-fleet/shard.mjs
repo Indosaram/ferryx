@@ -77,6 +77,8 @@ const CHUNK_TIMEOUT_MS = 600_000;
 const SLOW_SECONDS = 5;
 // Integration targets that spawn `ferryx-relay` from the split `crates/ferryx-relay` crate.
 export const RELAY_BIN_TARGETS = new Set(["relay_two_node", "relay_node_processes", "relay_mixed_versions", "relay_resume_matrix"]);
+// Integration targets that spawn `ferryx-ptykeeper` from `crates/ferryx-ptykeeper`.
+export const KEEPER_BIN_TARGETS = new Set(["daemon_crash_supervisor_real_keeper_acceptance", "keeper_adopt_real_launchd"]);
 
 const listed = text => text.split(/\r?\n/).filter(l => l.endsWith(": test")).map(l => l.slice(0, -": test".length));
 
@@ -125,11 +127,11 @@ export function shardOf(tests, shards, index) {
 const SUITE_PARTS = { relay_two_node: 13 };
 // Measured seconds of the integration units on a hosted Linux runner; one that is not here takes a few.
 export const UNIT_SECONDS = {
-  "relay_two_node/0": 89, "relay_two_node/1": 92, "relay_two_node/2": 22, "relay_two_node/3": 49,
-  "relay_two_node/4": 94, "relay_two_node/5": 71, "relay_two_node/6": 26, "relay_two_node/7": 3,
-  "relay_two_node/8": 74, "relay_two_node/9": 42, "relay_two_node/10": 30, "relay_two_node/11": 14,
+  "relay_two_node/0": 38, "relay_two_node/1": 30, "relay_two_node/2": 22, "relay_two_node/3": 49,
+  "relay_two_node/4": 52, "relay_two_node/5": 16, "relay_two_node/6": 26, "relay_two_node/7": 3,
+  "relay_two_node/8": 38, "relay_two_node/9": 42, "relay_two_node/10": 30, "relay_two_node/11": 14,
   "relay_two_node/12": 27,
-  daemon_crash_supervisor_real_keeper_acceptance: 51, native_terminal_renderer_contract: 45, daemon_crash_supervisor_acceptance: 45,
+  daemon_crash_supervisor_real_keeper_acceptance: 51, native_terminal_renderer_contract: 12, daemon_crash_supervisor_acceptance: 45,
   daemon_handover_transfer_contract: 30, ssh_tunnel_daemon: 22, daemon_handover_contract: 12, daemon_persistence_contract: 8, native_terminal_placeholder_images: 7,
 };
 
@@ -404,16 +406,33 @@ async function integration({ index, of, from, concurrency }) {
     const started = Date.now();
     const mineStandalone = mine.map(n => standaloneByName.get(n)).filter(Boolean);
     const mineConsolidated = mine.filter(n => !standaloneByName.has(n));
+    const consolidatedFeatures = consolidated.features.join(",");
+    const featureGroups = new Set([
+      ...(mineConsolidated.length ? [consolidatedFeatures] : []),
+      ...mineStandalone.map(t => t.features.join(",")),
+    ]);
+    let keeperBin, relayBin;
+    const helpers = {
+      keeper: async () => (keeperBin ??= (await compile("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin")),
+      relay: async () => (relayBin ??= (await compile("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin")),
+    };
 
-    // Compile consolidated `integration` binary ONCE for all suites in this slice.
-    if (mineConsolidated.length) {
-      const exe = await compile("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(consolidated.features.length ? ["--features", consolidated.features.join(",")] : []), "--test", "integration");
-      await runConsolidatedSuites(r, mineConsolidated, exe, concurrency, compile);
-    }
-    for (const features of new Set(mineStandalone.map(t => t.features.join(",")))) {
+    // Compile consolidated `integration` + matching-feature standalone targets (+ standalone POC
+    // example when native_terminal_renderer_contract is in this slice) in ONE cargo pass per feature set.
+    for (const features of featureGroups) {
+      const includeConsolidated = mineConsolidated.length > 0 && features === consolidatedFeatures;
       const group = mineStandalone.filter(t => t.features.join(",") === features);
-      const exe = await compile("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
-      await runTargets(r, group, exe, concurrency, compile);
+      const includePocExample = !prebuilt && includeConsolidated && mineConsolidated.some(u => suiteOf(u) === "native_terminal_renderer_contract");
+      const testFlags = [
+        ...(includeConsolidated ? ["--test", "integration"] : []),
+        ...group.flatMap(t => ["--test", t.name]),
+      ];
+      const exe = await compile("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...testFlags);
+      const pocBin = includePocExample
+        ? (await compile("build", "--manifest-path", "src-tauri/Cargo.toml", ...jobs, ...(features ? ["--features", features] : []), "--example", "native_terminal_renderer_poc"))("native_terminal_renderer_poc", "example")
+        : undefined;
+      if (includeConsolidated) await runConsolidatedSuites(r, mineConsolidated, exe, concurrency, helpers, pocBin);
+      if (group.length) await runTargets(r, group, exe, concurrency, helpers);
     }
     r.seconds = (Date.now() - started) / 1000;
     for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
@@ -428,11 +447,16 @@ async function integration({ index, of, from, concurrency }) {
   const jobs = totalmem() < 12 * 2 ** 30 ? ["--jobs", "2"] : [];
   const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
   const started = Date.now();
+  let keeperBin, relayBin;
+  const helpers = {
+    keeper: async () => (keeperBin ??= (await compile("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin")),
+    relay: async () => (relayBin ??= (await compile("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin")),
+  };
   // A build overwrites the programs of the one before it, so each feature set runs before the next.
   for (const features of new Set(mine.map(t => t.features.join(",")))) {
     const group = mine.filter(t => t.features.join(",") === features);
     const exe = await compile("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
-    await runTargets(r, group, exe, concurrency, compile);
+    await runTargets(r, group, exe, concurrency, helpers);
   }
   r.seconds = (Date.now() - started) / 1000;
   for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
@@ -441,17 +465,20 @@ async function integration({ index, of, from, concurrency }) {
   return !r.complete || r.failed.length ? 1 : 0;
 }
 
-async function runConsolidatedSuites(r, units, exe, concurrency, compile) {
+async function runConsolidatedSuites(r, units, exe, concurrency, helpers, pocBin) {
   const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
+  if (pocBin) env.FERRYX_NATIVE_TERMINAL_POC_BIN = pocBin;
   if (process.platform === "darwin" && !env.A12_PROVIDER_FIXTURE_SHELL) {
     const shell = "/opt/homebrew/bin/bash";
     if (!existsSync(shell) && process.env.GITHUB_ACTIONS) await capture(["brew", "install", "bash"]);
     env.A12_PROVIDER_FIXTURE_SHELL = shell;
   }
-  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await compile("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  if (process.platform !== "win32" && units.some(u => KEEPER_BIN_TARGETS.has(suiteOf(u)))) {
+    env.FERRYX_PTY_KEEPER_BIN = await helpers.keeper();
+  }
   if (units.some(u => RELAY_BIN_TARGETS.has(suiteOf(u)))) {
-    env.FERRYX_RELAY_BIN = (await compile("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
+    env.FERRYX_RELAY_BIN = await helpers.relay();
   }
   const bin = exe("integration", "test");
   const list = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri", env });
@@ -513,7 +540,7 @@ async function runConsolidatedSuites(r, units, exe, concurrency, compile) {
   }
 }
 
-async function runTargets(r, targets, exe, concurrency, compile) {
+async function runTargets(r, targets, exe, concurrency, helpers) {
   const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   // ps hides the environment of protected system programs, so the macOS provider fixture needs a
@@ -524,9 +551,11 @@ async function runTargets(r, targets, exe, concurrency, compile) {
     if (!existsSync(shell) && process.env.GITHUB_ACTIONS) await capture(["brew", "install", "bash"]);
     env.A12_PROVIDER_FIXTURE_SHELL = shell;
   }
-  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await compile("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  if (process.platform !== "win32" && targets.some(t => KEEPER_BIN_TARGETS.has(t.name))) {
+    env.FERRYX_PTY_KEEPER_BIN = await helpers.keeper();
+  }
   if (targets.some(t => RELAY_BIN_TARGETS.has(t.name))) {
-    env.FERRYX_RELAY_BIN = (await compile("build", "--manifest-path", "crates/ferryx-relay/Cargo.toml", "--bin", "ferryx-relay"))("ferryx-relay", "bin");
+    env.FERRYX_RELAY_BIN = await helpers.relay();
   }
   const defaultWorkers = process.env.GITHUB_ACTIONS ? 2 : Math.min(hostCpus(), 4);
   const workers = Math.max(1, Math.min(targets.length || 1, parseConcurrency(concurrency ?? process.env.FLEET_TEST_CONCURRENCY, defaultWorkers)));

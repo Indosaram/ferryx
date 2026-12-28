@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { balance, chunk, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf, UNIT_SECONDS, unitsOf, unitTests, withIsolatedTemp } from "./shard.mjs";
+import { balance, chunk, KEEPER_BIN_TARGETS, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf, UNIT_SECONDS, unitsOf, unitTests, withIsolatedTemp } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -27,8 +27,8 @@ test("a split suite runs every test once, with its slowest parts on different ma
   expect(unitTests("a", ["a::x"])).toEqual(["a::x"]);
   const slices = Array.from({ length: 8 }, (_, i) => balance(units, 8, i));
   expect(slices.flat().sort()).toEqual(units.toSorted());
-  const heavy = parts.filter(u => (UNIT_SECONDS[u] ?? 0) >= 50);
-  expect(heavy.length).toBeGreaterThanOrEqual(5);
+  const heavy = parts.toSorted((a, b) => (UNIT_SECONDS[b] ?? 0) - (UNIT_SECONDS[a] ?? 0)).slice(0, 5);
+  expect(heavy.length).toBe(5);
   for (const s of slices) expect(s.filter(u => heavy.includes(u)).length).toBeLessThan(2);
 });
 
@@ -57,6 +57,9 @@ test("relay integration targets request the split ferryx-relay binary", () => {
     expect(RELAY_BIN_TARGETS.has(name)).toBe(true);
   }
   expect(RELAY_BIN_TARGETS.has("backend_hardening")).toBe(false);
+  expect(KEEPER_BIN_TARGETS.has("daemon_crash_supervisor_real_keeper_acceptance")).toBe(true);
+  expect(KEEPER_BIN_TARGETS.has("keeper_adopt_real_launchd")).toBe(true);
+  expect(KEEPER_BIN_TARGETS.has("relay_two_node")).toBe(false);
 });
 
 test("a run is complete only when the summary accounts for every test", () => {
