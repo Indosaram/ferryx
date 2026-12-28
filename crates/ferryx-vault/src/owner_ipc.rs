@@ -268,12 +268,16 @@ pub async fn dispatch_with_presence(
     }
     if is_device_sync_method(&method) {
         let broker = Arc::clone(broker);
-        let result = ferryx_foundation::task::spawn_blocking(move || {
-            dispatch_device_sync(&broker, presence.as_ref(), &method, &params)
+        let (result, changed) = ferryx_foundation::task::spawn_blocking(move || {
+            let result = dispatch_device_sync(&broker, presence.as_ref(), &method, &params);
+            let changed = device_sync_changed(&method, &result);
+            (result, changed)
         })
         .await
         .map_err(|_| VaultBrokerError::Unavailable)?;
-        super::auto_sync::local_change();
+        if changed {
+            super::auto_sync::local_change();
+        }
         return result;
     }
     if is_cloud_method(&method) {
@@ -811,6 +815,32 @@ fn is_device_sync_method(method: &str) -> bool {
             | "browser_sync.seal_key"
             | "browser_sync.unseal_key"
     )
+}
+
+/// Whether a device sync operation may have changed this vault. A sync round on a paired machine
+/// reads this vault and applies batches that usually hold nothing new: waking this machine's own
+/// round for those makes it do the same back, and the two machines never stop.
+fn device_sync_changed(method: &str, result: &OwnerResult) -> bool {
+    let applied = |fields: &[&str]| {
+        result.as_ref().is_ok_and(|reply| {
+            fields
+                .iter()
+                .any(|field| reply[*field].as_u64().is_some_and(|count| count > 0))
+        })
+    };
+    match method {
+        "device.list"
+        | "devices"
+        | "devices.list"
+        | "devices.pending_joins"
+        | "device.sync_snapshot"
+        | "device.introduction"
+        | "browser_sync.seal_key"
+        | "browser_sync.unseal_key" => false,
+        "device.sync_apply" => applied(&["written"]),
+        "device.introduce" => applied(&["added", "revoked"]),
+        _ => true,
+    }
 }
 
 fn is_local_joiner_method(method: &str) -> bool {
@@ -1404,6 +1434,31 @@ mod tests {
             op.get("params").and_then(Value::as_object).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn only_device_sync_ops_that_changed_the_vault_wake_a_round() {
+        let changed = |method: &str, reply: Value| device_sync_changed(method, &Ok(reply));
+        for read in ["device.list", "device.introduction", "device.sync_snapshot"] {
+            assert!(!changed(read, json!({})), "{read}");
+        }
+        let merge = |written| {
+            serde_json::to_value(super::super::device_sync::MergeResult {
+                written,
+                skipped: 1,
+            })
+            .unwrap()
+        };
+        assert!(!changed("device.sync_apply", merge(0)));
+        assert!(changed("device.sync_apply", merge(1)));
+        let introduce = |added, revoked| {
+            serde_json::to_value(super::super::device_sync::IntroductionResult { added, revoked })
+                .unwrap()
+        };
+        assert!(!changed("device.introduce", introduce(0, 0)));
+        assert!(changed("device.introduce", introduce(1, 0)));
+        assert!(changed("device.introduce", introduce(0, 1)));
+        assert!(changed("device.remove", json!({ "ok": true })));
     }
 
     #[tokio::test]
