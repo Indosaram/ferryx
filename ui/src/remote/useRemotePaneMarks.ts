@@ -34,11 +34,12 @@ export function paneSelection(
   if (!entry) return selection;
   const { workspaceId, worktreeSlug, cwd } = entry;
   if (worktreeSlug !== null) return { workspaceId, worktreeSlug };
-  // An external worktree has no slug either; the row that holds the pane's folder names its path.
+  // A pane started elsewhere can sit in any worktree; the row that holds its folder names it.
   const nodes = section?.model?.projects.flatMap((project) => project.worktrees)
-    .filter((node) => node.workspaceId === workspaceId && node.worktreeSlug === null) ?? [];
+    .filter((node) => node.workspaceId === workspaceId) ?? [];
   const owned = isAbsoluteRemotePath(cwd) ? assignSessionsToWorktrees([entry], nodes) : null;
   const node = nodes.find((row) => owned?.has(row.key) && isPathWithinWorktree(cwd, row.path));
+  if (node && node.worktreeSlug !== null) return { workspaceId, worktreeSlug: node.worktreeSlug };
   const worktreePath = node?.path
     ?? (selection?.workspaceId === workspaceId && selection.worktreeSlug === null ? selection.worktreePath : null);
   return { workspaceId, worktreeSlug, ...(worktreePath ? { worktreePath } : {}) };

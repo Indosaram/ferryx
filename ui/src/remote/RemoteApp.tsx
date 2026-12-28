@@ -8914,6 +8914,22 @@ export const RemoteHostConnection: React.FC<{
     };
   }, [canOpenMail, remoteMailTransport]);
 
+  const showPhoneHome = phoneHome
+    && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
+  // The sign-in, incompatible-host and no-worktree-chosen screens show no pane.
+  const paneScreen = Boolean(token) && !schemaBlocked;
+  const shownMachineId = activeMachineId ?? DIRECT_SIDEBAR_MACHINE;
+  useRemotePaneMarks({
+    machine: paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
+    selection: paneSelection(selectedSessionEntry, sidebarSelection,
+      sidebarSections.find((section) => section.machineId === shownMachineId)),
+    sessionId: effectiveSessionId,
+    supported: chatGateway?.capabilities.includes(WORKSPACE_VIEW_CAPABILITY) === true,
+    viewing: paneScreen && !showPhoneHome && phoneOpening === null && planLimitNotice === null
+      && (viewMode === "chat" || viewMode === "terminal"),
+  });
+
+  // Every hook of this component sits above this line: the screens below return early.
   if (!token && !accountSessionToken) {
     return (
       <>
@@ -9569,18 +9585,6 @@ export const RemoteHostConnection: React.FC<{
 
   /* Phone home wiring. Every destination opens a session through the same account selection
      the worktree picker uses, then pushes the Session screen once the selection is under way. */
-  const showPhoneHome = phoneHome
-    && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
-  const shownMachineId = activeMachineId ?? DIRECT_SIDEBAR_MACHINE;
-  useRemotePaneMarks({
-    machine: sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null,
-    selection: paneSelection(selectedSessionEntry, sidebarSelection,
-      sidebarSections.find((section) => section.machineId === shownMachineId)),
-    sessionId: effectiveSessionId,
-    supported: chatGateway?.capabilities.includes(WORKSPACE_VIEW_CAPABILITY) === true,
-    viewing: !showPhoneHome && phoneOpening === null && planLimitNotice === null && !accountPreselection
-      && (viewMode === "chat" || viewMode === "terminal"),
-  });
   const openPhoneSession = (
     option: AccountWorktreeOption,
     createTerminal = false,

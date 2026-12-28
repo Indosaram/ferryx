@@ -256,6 +256,20 @@ describe("paneSelection", () => {
       .toEqual({ workspaceId: "alpha", worktreeSlug: null, worktreePath: "/elsewhere/side" });
     expect(paneSelection(undefined, selection, sidebar.result.current[0])).toEqual(selection);
   });
+
+  it("names the managed worktree that holds the folder of a pane without a slug", async () => {
+    const path = `${ROOT}/.ferryx-worktrees/alpha/fix`;
+    const owner = fakeOwner([], { worktrees: [{ path: ROOT }, { path, identity: { wsId: "alpha", slug: "fix" } }] });
+    const machines = [owner.machine];
+    const sidebar = renderHook(() => useRemoteSidebarModel({ machines }));
+    await waitFor(() => expect(sidebar.result.current[0]?.state).toBe("ok"));
+    const entry: RemoteSessionInventoryEntry = {
+      machineId: "m1", workspaceId: "alpha", worktreeSlug: null, worktreeLabel: null, cwd: `${path}/src`, sessionId: "s1",
+      daemonEpoch: null, title: null, running: true, agentType: null, providerSessionId: null, activityState: null,
+    };
+
+    expect(paneSelection(entry, null, sidebar.result.current[0])).toEqual({ workspaceId: "alpha", worktreeSlug: "fix" });
+  });
 });
 
 /** The app on a direct pairing with `owner`. */
