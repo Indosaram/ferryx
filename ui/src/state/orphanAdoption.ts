@@ -1,5 +1,5 @@
-import { isTerminalTab, type TerminalSessionSummary, type Worktree } from "../lib/types";
-import { endedByOwner } from "./ownerHeldSessions";
+import type { TerminalSessionSummary, Worktree } from "../lib/types";
+import { canonicalPath, shownPanes } from "./shownPanes";
 import { canonicalWorktreeKey, type PreSpawnedBackend, type WorkspaceState } from "./workspaceStore";
 
 export type OrphanAdoptionPlanEntry = { backend: PreSpawnedBackend; worktree: Worktree };
@@ -10,8 +10,6 @@ export type OrphanAdoptionPlan = {
   alreadyAttached: string[];
   /** Not in the daemon inventory any more (exited), or not running. */
   missing: string[];
-  /** The missing ones no record says have ended: restoring, unlisted, or without a worktree here. */
-  unproven: string[];
 };
 
 /**
@@ -27,7 +25,7 @@ export function planOrphanAdoption(
   /** Attach generations a source window reported, so the new pane attaches with a newer one. */
   attemptGenerations: Readonly<Record<string, number>> = {},
 ): OrphanAdoptionPlan {
-  const plan: OrphanAdoptionPlan = { adopt: [], alreadyAttached: [], missing: [], unproven: [] };
+  const plan: OrphanAdoptionPlan = { adopt: [], alreadyAttached: [], missing: [] };
   const attached = attachedBackendSessionIds(state);
   const live = new Map(liveSessions.map((summary) => [summary.sessionId, summary]));
   const activeWorktree = state.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(state.activeWorktreePath ?? "")) ?? state.worktrees[0];
@@ -39,13 +37,11 @@ export function planOrphanAdoption(
     const summary = live.get(sessionId);
     if (!summary || summary.running === false) {
       plan.missing.push(sessionId);
-      if (!endedByOwner(summary?.continuity)) plan.unproven.push(sessionId);
       continue;
     }
     const worktree = state.worktrees.find((candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(summary.worktreePath ?? "")) ?? activeWorktree;
     if (!worktree) {
       plan.missing.push(sessionId);
-      plan.unproven.push(sessionId);
       continue;
     }
     plan.adopt.push({
@@ -61,44 +57,9 @@ export function planOrphanAdoption(
   return plan;
 }
 
-/**
- * Backend sessions some pane of this window actually shows.
- *
- * A `sessions` entry alone does not mean a pane shows the session: closing or parking a layout
- * drops the tab while the entry (and its PTY) survives, which is exactly the state a click has to
- * recover from. Counting those entries as attached made the recovery queue treat the session as
- * already on screen and return without doing anything.
- */
+/** Backend sessions some pane of this window actually shows. */
 function attachedBackendSessionIds(state: WorkspaceState): Set<string> {
-  const shown = new Set<string>();
-  const layouts = [state.layout, ...Object.values(state.worktreeLayouts ?? {})];
-  for (const layout of layouts) {
-    for (const tab of layout?.tabs ?? []) {
-      if (!isTerminalTab(tab)) continue;
-      const sessionId = tab.sessionId;
-      const backendSessionId = sessionId ? state.sessions[sessionId]?.backendSessionId : undefined;
-      if (backendSessionId) shown.add(backendSessionId);
-      for (const leafSessionId of Object.values(layout.layoutsByTabId?.[tab.id]?.sessionIdsByLeafId ?? {})) {
-        const leafBackendId = leafSessionId ? state.sessions[leafSessionId]?.backendSessionId : undefined;
-        if (leafBackendId) shown.add(leafBackendId);
-      }
-    }
-  }
-  return shown;
-}
-
-/**
- * Path comparison key. Mirrors `canonicalWorktreeKey` in `workspaceStore.ts`; kept local because a
- * value import of the store would drag its whole runtime (IPC, React, reducers) into every unit
- * test that only needs this planning rule.
- */
-function canonicalPath(path: string | null | undefined): string {
-  if (!path) return "";
-  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) {
-    const stripped = path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-    return stripped.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  }
-  return path.replace(/\/+$/, "");
+  return new Set(shownPanes(state).flatMap(({ session }) => session.backendSessionId ?? []));
 }
 
 /**

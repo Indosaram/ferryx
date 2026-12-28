@@ -15,7 +15,7 @@ const isHeld = (row: SessionRow): boolean =>
   row.running !== false || row.processState === "hibernated" || row.processState === "suspended" ||
   row.continuity?.state === "restoring" || row.continuity?.state === "failed";
 
-export const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
+const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
   isPaneEnded(continuity) && continuity?.reason === OWNER_ENDED_REASON;
 
 /**
@@ -30,6 +30,10 @@ function isSshSessionEnded(session: TerminalSession, row: SessionRow | undefined
   const failure = session.remoteFailure?.kind;
   return session.remoteConnectionState === "expired" && (!failure || failure === "expired" || failure === "missing");
 }
+
+/** Whether a saved or parked pane carries a record that its session ended; everything else is still open. */
+export const isRecordedEnded = (session: TerminalSession, workspaceId: string): boolean =>
+  isRemoteWorkspaceId(workspaceId) ? isSshSessionEnded(session, undefined) : endedByOwner(session.continuity);
 
 /**
  * Asks the machine that runs a workspace's sessions which of them it still holds. The answer tells,

@@ -164,7 +164,24 @@ fn clone_session_file(source: &Path, target: &Path) -> Result<(), IpcError> {
     save_session_to_path(target, &session)
 }
 
-/// Deletes a closed secondary window's session file after its tabs were adopted by another
+/// Reads a closed secondary window's session file, so that another window can take over its panes.
+#[tauri::command]
+pub async fn cmd_session_load_closed_window<R: Runtime>(
+    app: AppHandle<R>,
+    label: String,
+) -> Result<Option<PersistedWorkspaceSession>, IpcError> {
+    if should_skip_session_write(
+        app.try_state::<crate::DemoModeState>()
+            .map(|state| state.is_demo())
+            .unwrap_or(false),
+    ) {
+        return Ok(None);
+    }
+    let path = get_window_session_file_path(&app, &label)?;
+    run_blocking(move || load_session_from_path(&path)).await
+}
+
+/// Deletes a closed secondary window's session file after its panes moved to another
 /// window. The primary window's file is never discarded through this path.
 #[tauri::command]
 pub async fn cmd_session_discard_window<R: Runtime>(

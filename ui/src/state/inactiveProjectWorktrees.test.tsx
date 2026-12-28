@@ -1,8 +1,9 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RegisteredProject, Worktree, WorktreeChangedPayload } from "../lib/types";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { createLayoutState } from "./layout";
 import type { WorkspaceState } from "./workspaceStore";
 import {
   useInactiveProjectWorktrees,
@@ -130,6 +131,42 @@ describe("useInactiveProjectWorktrees", () => {
     // Both projects land in one update, so the marker's rows prove that this one was decided.
     await waitFor(() => expect(result.current.marker).toEqual([mainWorktree]));
     expect(result.current[project.workspaceId].map((row) => row.path)).toEqual(known.map((row) => row.path));
+  });
+
+  it.each(["running", "ended"])("lists the row of an unlisted worktree while its pane is not ended (%s)", async (end) => {
+    const held: Worktree = { ...mainWorktree, path: `${gitProject.repoRoot}/.ferryx-worktrees/ws/held` };
+    setWorkspaceSnapshot(gitProject.workspaceId, {
+      workspaceId: gitProject.workspaceId, worktrees: [mainWorktree, held], activeWorktreePath: mainWorktree.path,
+      layout: createLayoutState(),
+      worktreeLayouts: { [held.path]: createLayoutState([{ id: "tab-held", label: "held", sessionId: "held" }]) },
+      sessions: { held: { id: "held", cwd: held.path, worktreePath: held.path, backendSessionId: "backend-held", lifecycle: "running",
+        ...(end === "ended" ? { continuity: { state: "interrupted", owned: false, reason: "endedByOwner" } } : {}) } },
+    } as unknown as WorkspaceState);
+    const listed: Worktree = { ...mainWorktree, head: "listed" };
+    const services = createServices({ listWorktrees: vi.fn(async () => [listed]) });
+    const { result } = renderHook(() =>
+      useInactiveProjectWorktrees([gitProject, plainProject], plainProject.workspaceId, [], services),
+    );
+    await waitFor(() => expect(result.current[gitProject.workspaceId][0]).toEqual(listed));
+    expect(result.current[gitProject.workspaceId]).toEqual(end === "ended" ? [listed] : [listed, held]);
+  });
+
+  it("keeps the known worktrees when a change event is answered with no git state", async () => {
+    const known = [plainProject.repoRoot, `${plainProject.repoRoot}/.ferryx-worktrees/ws/feature`].map((path) => ({ ...mainWorktree, path }));
+    setWorkspaceSnapshot(plainProject.workspaceId, { workspaceId: plainProject.workspaceId, worktrees: known, activeWorktreePath: known[0].path } as WorkspaceState);
+    const services = createServices({
+      onWorktreeChanged: vi.fn(async (handler: WorktreeChangedHandler) => { worktreeChangedHandlerRef = handler; return () => undefined; }),
+    });
+    const { result } = renderHook(() =>
+      useInactiveProjectWorktrees([gitProject, plainProject], gitProject.workspaceId, [], services),
+    );
+    await settleServices(services);
+    const listWorktrees = vi.mocked(services.listWorktrees);
+    const callsBefore = listWorktrees.mock.calls.length;
+    act(() => { worktreeChangedHandlerRef?.({ workspaceId: plainProject.workspaceId, kind: "deleted", worktree: { wsId: "ws", slug: "other" } }); });
+    expect(listWorktrees.mock.calls.length).toBe(callsBefore + 1);
+    await settleServices(services);
+    expect(result.current[plainProject.workspaceId]).toEqual(known);
   });
 
   it("falls back to the folder root for inactive plain projects", async () => {

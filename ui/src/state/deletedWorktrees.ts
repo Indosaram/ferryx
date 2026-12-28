@@ -1,9 +1,10 @@
+import type { TerminalSession } from "../lib/types";
 import { DELETED_WORKTREES_STORAGE_KEY } from "../lib/storageKeys";
 
 /**
- * Worktrees the user deleted whose sessions may still have to be closed, per project. Kept across
+ * Sessions of worktrees the user deleted that may still have to be closed, per project. Kept across
  * restarts: the project may not be open, or its machine may be offline, when the worktree goes.
- * `key` is the canonical worktree path.
+ * They are named one by one, never by path: a worktree created again at that path is another one.
  */
 const memory = new Map<string, Set<string>>();
 
@@ -28,20 +29,26 @@ function save(marks: Map<string, Set<string>>): void {
   }
 }
 
-export function deletedWorktreeKeys(workspaceId: string): ReadonlySet<string> {
+export function deletedWorktreeSessions(workspaceId: string): ReadonlySet<string> {
   return read().get(workspaceId) ?? new Set();
 }
 
-export function markDeletedWorktree(workspaceId: string, key: string): void {
+export function markDeletedSessions(workspaceId: string, sessionIds: readonly string[]): void {
+  if (sessionIds.length === 0) return;
   const marks = read();
-  marks.set(workspaceId, new Set([...(marks.get(workspaceId) ?? []), key]));
+  marks.set(workspaceId, new Set([...(marks.get(workspaceId) ?? []), ...sessionIds]));
   save(marks);
 }
 
-export function forgetDeletedWorktrees(workspaceId: string, keys: Iterable<string>): void {
+/** The ids that name one session: its own, its owner's, or the pane's while nothing runs behind it. */
+export function deletionIds(session: TerminalSession): string[] {
+  return [session.backendSessionId ?? session.id, ...(session.ownerSessionId ? [session.ownerSessionId] : [])];
+}
+
+export function forgetDeletedSessions(workspaceId: string, ids: Iterable<string>): void {
   const marks = read();
   const left = new Set(marks.get(workspaceId));
-  for (const key of keys) left.delete(key);
+  for (const id of ids) left.delete(id);
   if (left.size > 0) marks.set(workspaceId, left);
   else marks.delete(workspaceId);
   save(marks);

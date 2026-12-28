@@ -3224,6 +3224,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_session_save,
         cmd_session_load,
         cmd_session_clear,
+        crate::ipc::session::cmd_session_load_closed_window,
         crate::ipc::session::cmd_session_discard_window,
         crate::ipc::window::cmd_window_new,
         crate::ipc::window::cmd_window_list,
@@ -4592,7 +4593,7 @@ pub const WINDOW_SESSIONS_ORPHANED_EVENT: &str = "window_sessions_orphaned";
 pub struct WindowSessionsOrphanedPayload {
     /// Label of the window that closed.
     pub label: String,
-    /// Backend session ids the closed window owned. They stay alive in the daemon.
+    /// Backend session ids the closed window owned, possibly none. They stay alive in the daemon.
     pub session_ids: Vec<String>,
 }
 
@@ -4641,7 +4642,8 @@ fn handle_app_window_destroyed<R: tauri::Runtime>(window: &tauri::Window<R>) {
         return;
     };
     let session_ids = registry.forget_window(label);
-    if session_ids.is_empty() {
+    // A secondary window's file may still hold panes that own no session yet (restoring, asleep).
+    if session_ids.is_empty() && label == window_registry::PRIMARY_WINDOW_LABEL {
         return;
     }
     let Some(target) = adopting_window(app, label) else {
@@ -4715,11 +4717,24 @@ mod window_lifecycle_tests {
     }
 
     #[test]
-    fn closing_a_window_without_sessions_emits_nothing() {
+    fn closing_a_window_without_sessions_still_hands_over_a_secondary_windows_file() {
         let (_app, main, secondary) = two_windows();
         let main_events = record(&main);
+        let secondary_events = record(&secondary);
+        handle_window_destroyed(&main.as_ref().window());
+        assert!(secondary_events.try_recv().is_err());
+
         handle_window_destroyed(&secondary.as_ref().window());
-        assert!(main_events.try_recv().is_err());
+        let payload: serde_json::Value = serde_json::from_str(
+            &main_events
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("primary window is told to take over the file"),
+        )
+        .expect("json payload");
+        assert_eq!(
+            payload,
+            serde_json::json!({ "label": "ws-test", "sessionIds": [] })
+        );
     }
 }
 

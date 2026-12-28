@@ -143,8 +143,11 @@ function activeRestoreSessionIds(state: WorkspaceState): Set<string> {
   return sessionIds;
 }
 
-function prepareDiskRestoredState(workspaceId: string, state: WorkspaceState): WorkspaceState {
-  const policy = loadGeneralSettings().sessionRestorePolicy;
+export function prepareDiskRestoredState(
+  workspaceId: string,
+  state: WorkspaceState,
+  policy = loadGeneralSettings().sessionRestorePolicy,
+): WorkspaceState {
   const activeSessionIds = activeRestoreSessionIds(state);
   const sessions = Object.fromEntries(
     Object.entries(state.sessions).map(([id, session]) => {
@@ -180,6 +183,18 @@ function prepareDiskRestoredState(workspaceId: string, state: WorkspaceState): W
     workspaceId,
     sessions,
   };
+}
+
+/** One workspace of a saved session, read against what the daemon runs now. */
+export async function readSavedWorkspace(workspaceId: string, saved: PersistedWorkspaceSession): Promise<WorkspaceState | null> {
+  const [live, hostBootMs] = await Promise.all([
+    Promise.resolve().then(() => defaultListLiveBackendSessionIds()).catch((error: unknown) => {
+      console.warn("Read a saved workspace without the daemon's sessions:", error);
+      return null;
+    }),
+    Promise.resolve().then(() => getHostBootTimeMs()).catch(() => null),
+  ]);
+  return deserializeWorkspaceState(workspaceId, saved, await resolveReplacedSessions(workspaceId, saved, live, describeTerminal), { hostBootMs });
 }
 
 export async function preloadWorkspaceSnapshots(

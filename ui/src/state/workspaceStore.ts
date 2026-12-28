@@ -1047,7 +1047,7 @@ import { getHmrWorkspaceState, setHmrWorkspaceState } from "./hmrWorkspaceState"
 import { getWorkspaceSnapshot, listWorkspaceSnapshots, setWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
 import { createWorkspaceStateStore, useExternalSelector, type WorkspaceStateStore } from "./workspaceStateStore";
 import { getWorkspaceRestoreStatus } from "./workspaceRestore";
-import { deletedWorktreeKeys, forgetDeletedWorktrees, markDeletedWorktree } from "./deletedWorktrees";
+import { deletedWorktreeSessions, deletionIds, forgetDeletedSessions, markDeletedSessions } from "./deletedWorktrees";
 import { ownerHeldSessions } from "./ownerHeldSessions";
 
 export type WorkspaceAction =
@@ -3425,9 +3425,14 @@ function useWorkspaceStoreCore({
   );
 
   // Worktrees the user deleted here: pruning their sessions is a user close, unlike a worktree
-  // that merely dropped out of a listing. The project may be another one than the open one.
+  // that merely dropped out of a listing. The project may be another one than the open one. Only the
+  // sessions it holds now are marked, so a worktree created again at the same path keeps its own.
   const markWorktreeDeleted = useCallback((worktreePath: string, ownerWorkspaceId: string = workspaceId) => {
-    markDeletedWorktree(ownerWorkspaceId, canonicalWorktreeKey(worktreePath));
+    const owner = ownerWorkspaceId === mountedWorkspaceIdRef.current ? stateRef.current : getWorkspaceSnapshot(ownerWorkspaceId);
+    const key = canonicalWorktreeKey(worktreePath);
+    markDeletedSessions(ownerWorkspaceId, Object.values(owner?.sessions ?? {})
+      .filter((session) => canonicalWorktreeKey(sessionWorktreePath(session)) === key)
+      .flatMap(deletionIds));
   }, [workspaceId]);
 
   const registeredProjectsRef = useRef(registeredProjects);
@@ -3485,10 +3490,11 @@ function useWorkspaceStoreCore({
         return keepKnown([]);
       }
       const validWorktreePaths = new Set(listed.map((worktree) => canonicalWorktreeKey(worktree.path)));
-      const isStale = (session: TerminalSession) => !validWorktreePaths.has(canonicalWorktreeKey(sessionWorktreePath(session)));
-      const deletedHere = deletedWorktreeKeys(workspaceId);
-      const isUserDeleted = (session: TerminalSession) =>
-        deletedHere.has(canonicalWorktreeKey(sessionWorktreePath(session)));
+      const isListed = (session: TerminalSession) => validWorktreePaths.has(canonicalWorktreeKey(sessionWorktreePath(session)));
+      const deletedHere = deletedWorktreeSessions(workspaceId);
+      const isUserDeleted = (session: TerminalSession) => deletionIds(session).some((id) => deletedHere.has(id));
+      // A session of a deleted worktree stays stale when a new worktree takes over the path.
+      const isStale = (session: TerminalSession) => !isListed(session) || isUserDeleted(session);
       const isElsewhere = isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId);
       const needsProof = (session: TerminalSession) => isStale(session) && !(isElsewhere && isUserDeleted(session));
       const mountedWorkspaceId = mountedWorkspaceIdRef.current;
@@ -3550,7 +3556,7 @@ function useWorkspaceStoreCore({
         }
       }
       // A pane that stays needs its row: without one it can be neither chosen nor saved.
-      const heldPaths = new Map(stale.filter(isRetained).map((session) => {
+      const heldPaths = new Map(stale.filter((session) => isRetained(session) && !isListed(session)).map((session) => {
         const path = sessionWorktreePath(session);
         return [canonicalWorktreeKey(path), path] as const;
       }));
@@ -3562,6 +3568,9 @@ function useWorkspaceStoreCore({
         return isShown ? [unlistedRow(path)] : [];
       });
       dispatch({ type: "SET_WORKTREES", worktrees: listed, held, retainedSessionIds });
+      for (const session of removedSessions) {
+        if (isListed(session)) dispatch({ type: "SESSION_CLOSED", sessionId: session.id, backendSessionId: null });
+      }
       // Removing a worktree drops its parked layout, file tabs included.
       releaseOrphanPreviews(stateRef.current);
       await Promise.allSettled([
@@ -3575,10 +3584,10 @@ function useWorkspaceStoreCore({
             return closeBrowser(browserId);
           }),
       ]);
-      // The saved panes of a project that is not restored yet may still name a deleted worktree.
+      // The saved panes of a project that is not restored yet may still name a marked session.
       if (deletedHere.size > 0 && getWorkspaceRestoreStatus(workspaceId) === "restored") {
-        const pending = new Set(Object.values(stateRef.current.sessions).map((session) => canonicalWorktreeKey(sessionWorktreePath(session))));
-        forgetDeletedWorktrees(workspaceId, [...deletedHere].filter((key) => !pending.has(key)));
+        const pending = new Set(Object.values(stateRef.current.sessions).flatMap(deletionIds));
+        forgetDeletedSessions(workspaceId, [...deletedHere].filter((id) => !pending.has(id)));
       }
       return stateRef.current.worktrees;
     },

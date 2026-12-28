@@ -9,6 +9,7 @@ vi.mock("../lib/pairedDaemonProject", async (importOriginal) => ({
 
 import type { PaneContinuity, RegisteredProject, TerminalSession, TerminalSessionSummary, Worktree } from "../lib/types";
 import { remoteHostStore } from "./remoteHostStore";
+import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { useWorkspaceRuntime, type WorkspaceRuntimeServices } from "./workspaceRuntime";
 import { localRecoveryBlockReason, useWorkspaceStore, workspaceReducer, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
 
@@ -198,7 +199,15 @@ describe("what a worktree listing may take away", () => {
   const pairedId = `daemon:${"a".repeat(64)}`;
   const pairedProject: RegisteredProject = { workspaceId: pairedId, repoRoot: beta.path, gitRoot: beta.path,
     target: { kind: "pairedDaemon", hostId: "host-a" }, remoteWorkspaceId: "remote" };
-  afterEach(() => { remoteHostStore.reset(); localStorage.clear(); });
+  afterEach(() => { remoteHostStore.reset(); localStorage.clear(); clearWorkspaceSnapshot(); });
+
+  /** Deletes alpha of an SSH project while another project is open; its pane is only in the snapshot. */
+  function deleteAlphaWhileClosed() {
+    setWorkspaceSnapshot("ssh:build", { ...stateWithVisibleTab(alpha.path, { activeWorktreePath: beta.path }), workspaceId: "ssh:build" });
+    const before = open("default");
+    act(() => before.result.current.store.markWorktreeDeleted(alpha.path, "ssh:build"));
+    before.unmount();
+  }
 
   /** A store that shows beta, with one pane parked in alpha. */
   function open(workspaceId: string, rows?: () => Promise<TerminalSessionSummary[]>, pane: Partial<TerminalSession> = {}) {
@@ -322,10 +331,7 @@ describe("what a worktree listing may take away", () => {
   });
 
   it("closes the panes of a deleted SSH worktree after a restart, once its machine accepts the close", async () => {
-    // Deleted while another project was open; its panes are only in the saved session.
-    const before = open("default");
-    act(() => before.result.current.store.markWorktreeDeleted(alpha.path, "ssh:build"));
-    before.unmount();
+    deleteAlphaWhileClosed();
 
     const { closeTerminal, state, sync } = open("ssh:build", async () => [localRow(false)], { remoteConnectionState: "disconnected" });
     closeTerminal.mockRejectedValueOnce({ code: "SSH_CONNECT_FAILED", message: "offline", details: {} });
@@ -338,6 +344,24 @@ describe("what a worktree listing may take away", () => {
     expect(closeTerminal).toHaveBeenCalledTimes(2);
     expect(state().sessions).toEqual({});
     expect(state().worktrees.map((row) => row.path)).toEqual([beta.path]);
+  });
+
+  it("closes only the old panes when a deleted SSH worktree is created again under the same name", async () => {
+    deleteAlphaWhileClosed();
+    const { closeTerminal, result, state, sync } = open("ssh:build", async () => [localRow(true)]);
+    await sync([alpha, beta]);
+    expect(closeTerminal).toHaveBeenCalledExactlyOnceWith("backend-live", { removePanes: true });
+    expect(state().sessions).toEqual({});
+    expect(state().worktrees).toEqual([alpha, beta]);
+
+    // A program in the new worktree is not the user's deletion, also when a listing omits its path.
+    const fresh = stateWithVisibleTab(alpha.path, { activeWorktreePath: alpha.path, backendSessionId: "backend-new" });
+    act(() => result.current.store.restoreWorkspace({ ...fresh, workspaceId: "ssh:build",
+      sessions: { "session-live": { ...fresh.sessions["session-live"], workspaceId: "ssh:build" } } }));
+    await sync([beta]);
+    expect(closeTerminal).toHaveBeenCalledTimes(1);
+    expect(state().sessions["session-live"]?.backendSessionId).toBe("backend-new");
+    expect(tabIds(state())).toEqual(["tab-live"]);
   });
 
   it("drops a failed local pane only when the user deleted its worktree", async () => {

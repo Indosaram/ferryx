@@ -9,6 +9,9 @@ import type { RegisteredProject, Worktree, WorktreeChangedPayload } from "../lib
 import { switchDebug } from "../lib/switchDebug";
 import { projectRootWorktree as plainRootWorktree, sshProjectWorktrees } from "../lib/projectIdentity";
 import { getWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { deletedWorktreeSessions, deletionIds } from "./deletedWorktrees";
+import { isRecordedEnded } from "./ownerHeldSessions";
+import { canonicalPath, shownPanes } from "./shownPanes";
 import { listPairedProjectWorktrees } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
 import { updateListingFailures } from "./worktreeListingFailures";
@@ -33,6 +36,22 @@ const defaultServices: InactiveProjectWorktreeServices = {
   listWorktrees: defaultListWorktrees,
   onWorktreeChanged: defaultOnWorktreeChanged,
 };
+
+/**
+ * A listing plus the rows it leaves out whose panes are not known to have ended. The open project
+ * keeps those rows, so they must not vanish when another project is opened; opening this one again
+ * asks its machine and settles them.
+ */
+function withHeldRows(workspaceId: string, listed: readonly Worktree[]): Worktree[] {
+  const snapshot = getWorkspaceSnapshot(workspaceId);
+  if (!snapshot?.worktrees || !snapshot.sessions) return [...listed];
+  const listedPaths = new Set(listed.map((row) => canonicalPath(row.path)));
+  const deleted = deletedWorktreeSessions(workspaceId);
+  const held = new Set(shownPanes(snapshot)
+    .filter(({ session }) => !isRecordedEnded(session, workspaceId) && !deletionIds(session).some((id) => deleted.has(id)))
+    .map(({ worktreePath }) => canonicalPath(worktreePath)));
+  return [...listed, ...snapshot.worktrees.filter((row) => !listedPaths.has(canonicalPath(row.path)) && held.has(canonicalPath(row.path)))];
+}
 
 function describeListingError(error: unknown): string {
   if (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string") {
@@ -170,7 +189,7 @@ export function useInactiveProjectWorktrees(
           if (listed !== null) {
             const host = remoteHostStore.getState().hosts[pairedTarget.hostId];
             lastAuthoritativeGenRef.current[workspaceId] = host?.generation ?? null;
-            setWorktreesByProject((current) => ({ ...current, [workspaceId]: listed }));
+            setWorktreesByProject((current) => ({ ...current, [workspaceId]: withHeldRows(workspaceId, listed) }));
           } else {
             handleRelistStaleTransition();
           }
@@ -205,7 +224,11 @@ export function useInactiveProjectWorktrees(
           const worktrees = target?.target?.kind === "ssh"
             ? sshProjectWorktrees(target, listed)
             : !target || listed.length > 0 || target.gitRoot !== null ? listed : [plainRootWorktree(target)];
-          setWorktreesByProject((current) => ({ ...current, [workspaceId]: worktrees }));
+          // The root of a project whose git state is not known stands in for a listing, never against one.
+          const isRootAlone = listed.length === 0 && target.gitRoot === null;
+          setWorktreesByProject((current) => isRootAlone && (current[workspaceId]?.length ?? 0) > 1
+            ? current
+            : { ...current, [workspaceId]: withHeldRows(workspaceId, worktrees) });
         })
         .catch((error: unknown) => {
           switchDebug("inactive-worktrees.relist.error", {
@@ -343,7 +366,7 @@ export function useInactiveProjectWorktrees(
               const host = remoteHostStore.getState().hosts[project.target.hostId];
               lastAuthoritativeGenRef.current[id] = host?.generation ?? null;
             }
-            return [[id, [...rows]]];
+            return [[id, withHeldRows(id, rows)]];
           }
           if (project?.target?.kind === "pairedDaemon") {
             const existing = current[id];
