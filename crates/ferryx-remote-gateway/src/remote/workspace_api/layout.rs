@@ -51,7 +51,7 @@ pub async fn get(
     let Some(after_revision) = query.after_revision else {
         return response(
             200,
-            serde_json::json!({"layout": sessions.layout_for(&query.workspace_id, worktree_key)}),
+            serde_json::json!({"layout": sessions.layout_for(&query.workspace_id, worktree_key).await}),
         );
     };
     let revoked = match state.auth_manager.device_revocation(&device) {

@@ -1063,6 +1063,9 @@ export function createLayoutSyncLoop({
       result = await transport.put(baseRevision, tabs);
     } catch (error) {
       fail(error);
+      // An unreachable document owner keeps the edit pending: it takes it once it answers again,
+      // or answers with a conflict if the document moved meanwhile.
+      if (!stopped && (error as { code?: unknown } | null)?.code === "MACHINE_SERVICE_UNAVAILABLE") retryPublish();
       throw error;
     }
     if (stopped) return;
@@ -1090,14 +1093,23 @@ export function createLayoutSyncLoop({
     return publishing;
   }
 
-  function localChanged() {
-    if (stopped) return;
+  function schedulePublish(delayMs: number) {
     pending = true;
     clearTimer();
     timer = setTimeout(() => {
       timer = null;
       void flush().catch(() => {});
-    }, debounceMs);
+    }, delayMs);
+  }
+
+  function retryPublish() {
+    // A newer local change already has its own timer.
+    if (timer === null) schedulePublish(POLL_RETRY_MS);
+  }
+
+  function localChanged() {
+    if (stopped) return;
+    schedulePublish(debounceMs);
   }
 
   /** One long poll: resolves once a document arrived, the poll ended, or the loop stopped. */

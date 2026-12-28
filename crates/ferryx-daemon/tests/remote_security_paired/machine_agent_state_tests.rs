@@ -1790,3 +1790,197 @@ impl ferryx_hub::agent_control::AgentControl for LiveAndFakeHosts<'_> {
         }
     }
 }
+
+const SSH_HOST: &str = "ssh-layout-target";
+
+fn one_leaf(backend_session_id: &str) -> Vec<m::SharedTab> {
+    serde_json::from_value(serde_json::json!([{
+        "id": "tab",
+        "kind": "terminal",
+        "label": "shell",
+        "pinned": false,
+        "paneTree": {
+            "type": "leaf",
+            "leafId": "leaf",
+            "backendSessionId": backend_session_id,
+        },
+    }]))
+    .unwrap()
+}
+
+fn leaf_session(layout: &m::SharedLayout) -> &str {
+    match layout.tabs[0].pane_tree.as_ref() {
+        Some(m::SharedPane::Leaf {
+            backend_session_id, ..
+        }) => backend_session_id,
+        other => panic!("expected one leaf, got {other:?}"),
+    }
+}
+
+/// A desktop daemon with `repo_root` registered as an SSH project of the paired host.
+fn ssh_desktop(fixture: &Fixture, root: &Path, repo_root: &Path) -> (DaemonServer, String) {
+    let mut desktop =
+        DaemonServer::new_with_paths(Some(root.join("config")), Some(root.join("auth")));
+    desktop.set_paired_hosts_for_test(fixture.paired_service.clone());
+    desktop
+        .terminal_service()
+        .paired()
+        .set_store_path(root.join("paired_descriptors.json"));
+    let store = desktop.session_service().ssh_store_path_for_test();
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(
+        &store,
+        serde_json::to_vec(&crate::ipc::ssh::SshHostStore {
+            hosts: vec![crate::ssh::SshHost {
+                os: None,
+                id: SSH_HOST.into(),
+                label: "Target".into(),
+                hostname: "target.invalid".into(),
+                username: None,
+                port: None,
+                identity_file: None,
+                jump_host: None,
+                source: crate::ssh::SshHostSource::Manual,
+                auth_method: crate::ssh::SshAuthMethod::Agent,
+                disabled: None,
+                shell: None,
+            }],
+            tombstones: vec![],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let repo_root = repo_root.to_string_lossy();
+    let workspace_id = crate::ssh::projects::identity(SSH_HOST, &repo_root);
+    let project = serde_json::from_value(serde_json::json!({
+        "workspaceId": workspace_id,
+        "hostId": SSH_HOST,
+        "repoRoot": repo_root,
+        "gitRoot": null,
+        "gitRemote": null,
+    }))
+    .unwrap();
+    crate::ssh::projects::persist(&store, project).unwrap();
+    (desktop, workspace_id)
+}
+
+/// Two desktops of one SSH target: the target holds the document under its own session ids, each
+/// desktop reads its proxy ids, the local document seeds the target once, and a target that
+/// stops answering leaves the last document readable and refuses writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_layout_is_served_by_the_target_with_ids_translated_both_ways() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(
+            &fixture,
+            root.path(),
+            &workspace,
+            &root.path().join("unused_descriptors.json"),
+        )
+        .await?;
+        let host = fixture
+            .paired_service
+            .list()
+            .await
+            .map_err(|error| anyhow::anyhow!("list: {}", error.code))?
+            .remove(0);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (first, ssh_id) = ssh_desktop(&fixture, &root.path().join("first"), &workspace);
+        let (second, _) = ssh_desktop(&fixture, &root.path().join("second"), &workspace);
+        let target = fixture.host.session_service();
+
+        // The first desktop's own pane, shown by a document it kept before the target had one.
+        let lost = pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&pane.old)
+            .expect("descriptor");
+        let proxy = first
+            .terminal_service()
+            .paired()
+            .install(
+                Proxy::new(lost.clone(), first.terminal_service().output_hub().clone()).unwrap(),
+            )
+            .unwrap();
+        first
+            .session_service()
+            .record_ssh_paired_pane_for_test(&proxy, &ssh_id);
+        first
+            .session_service()
+            .put_layout_for(&ssh_id, None, 0, one_leaf(&proxy))
+            .await
+            .map_err(|error| anyhow::anyhow!("local put: {error:?}"))?;
+        second
+            .session_service()
+            .put_layout_for(&ssh_id, None, 0, Vec::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("local put: {error:?}"))?;
+
+        let seeded = first.session_service().read_layout(&ssh_id, None).await;
+        assert_eq!(leaf_session(&seeded), proxy);
+        assert_eq!(seeded.revision, 1);
+        let held = target.layout_for(&remote_id, None);
+        assert_eq!(leaf_session(&held), lost.target.session_id);
+        let other = second.session_service().read_layout(&ssh_id, None).await;
+        assert_eq!(other.revision, 1);
+        assert_eq!(leaf_session(&other), proxy);
+
+        // The target now shows a session this desktop has no pane for.
+        let restored = &pane.restored.target.session_id;
+        target
+            .put_layout_for(&remote_id, None, 1, one_leaf(restored))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        let moved = second.session_service().read_layout(&ssh_id, None).await;
+        let opened = leaf_session(&moved).to_owned();
+        assert_eq!(
+            second
+                .terminal_service()
+                .paired()
+                .descriptor(&opened)
+                .expect("proxy of the new session")
+                .target,
+            pane.restored.target
+        );
+        second
+            .session_service()
+            .write_layout(&ssh_id, None, moved.revision, one_leaf(&opened))
+            .await
+            .map_err(|error| anyhow::anyhow!("forwarded put: {error:?}"))?;
+        let held = target.layout_for(&remote_id, None);
+        assert_eq!(held.revision, 3);
+        assert_eq!(leaf_session(&held), restored);
+
+        fixture
+            .host
+            .configure_gateway(crate::remote::state::RemoteGatewayConfig {
+                mode: crate::remote::state::RemoteNetworkMode::Off,
+                port: 0,
+                relay_url: None,
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let cached = second.session_service().read_layout(&ssh_id, None).await;
+        assert_eq!(cached.revision, 3);
+        assert_eq!(leaf_session(&cached), opened);
+        assert!(second
+            .session_service()
+            .write_layout(&ssh_id, None, 3, one_leaf(&opened))
+            .await
+            .is_err());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}

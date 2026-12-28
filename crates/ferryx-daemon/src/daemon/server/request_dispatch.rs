@@ -1063,20 +1063,20 @@ impl DaemonServer {
                     after_revision,
                 }) => match after_revision {
                     Some(after) => DaemonResponse::LayoutOk {
-                        layout: self
-                            .session_service
-                            .wait_layout_for(
-                                &workspace_id,
-                                worktree_key.as_deref(),
-                                after,
-                                crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
-                            )
-                            .await,
+                        layout: Box::pin(self.session_service.await_layout(
+                            &workspace_id,
+                            worktree_key.as_deref(),
+                            after,
+                            crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
+                        ))
+                        .await,
                     },
                     None => DaemonResponse::LayoutOk {
-                        layout: self
-                            .session_service
-                            .layout_for(&workspace_id, worktree_key.as_deref()),
+                        layout: Box::pin(
+                            self.session_service
+                                .read_layout(&workspace_id, worktree_key.as_deref()),
+                        )
+                        .await,
                     },
                 },
                 Ok(DaemonRequest::LayoutPut {
@@ -1084,7 +1084,7 @@ impl DaemonServer {
                     worktree_key,
                     base_revision,
                     tabs,
-                }) => match Box::pin(self.session_service.put_layout_for(
+                }) => match Box::pin(self.session_service.write_layout(
                     &workspace_id,
                     worktree_key.as_deref(),
                     base_revision,
@@ -1106,17 +1106,17 @@ impl DaemonServer {
                     workspace_id,
                     after_revision,
                 }) => {
-                    let views = &self.session_service.workspace_views;
                     let view = match after_revision {
                         Some(after) => {
-                            Box::pin(views.wait_view(
-                                &workspace_id,
-                                after,
-                                crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
-                            ))
-                            .await
+                            self.session_service
+                                .await_view(
+                                    &workspace_id,
+                                    after,
+                                    crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
+                                )
+                                .await
                         }
-                        None => Box::pin(views.view(&workspace_id)).await,
+                        None => self.session_service.read_view(&workspace_id).await,
                     };
                     DaemonResponse::WorkspaceViewOk { view }
                 }
@@ -1125,13 +1125,10 @@ impl DaemonServer {
                     base_revision,
                     worktree_order,
                     read,
-                }) => match Box::pin(self.session_service.workspace_views.put(
-                    &workspace_id,
-                    base_revision,
-                    worktree_order,
-                    read,
-                ))
-                .await
+                }) => match self
+                    .session_service
+                    .write_view(&workspace_id, base_revision, worktree_order, read)
+                    .await
                 {
                     Ok(view) => DaemonResponse::WorkspaceViewOk { view },
                     Err(ViewPutError::Conflict(view)) => {

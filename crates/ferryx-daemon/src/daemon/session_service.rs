@@ -9,7 +9,7 @@ mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
 use crate::daemon::pane_continuity::records::{PaneRecorder, RestoreSpawn, SpawnedPane};
 use crate::daemon::pane_continuity::recovery::{self, RecoveryPlan};
-use crate::daemon::pane_continuity::store::{PaneState, PaneStoreError};
+use crate::daemon::pane_continuity::store::{PaneLayouts, PaneState, PaneStoreError};
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
     TerminalStartup,
@@ -122,6 +122,38 @@ fn eviction_victim(
             (shows_kept, recency.get(&key).copied())
         })
         .map(|(index, _)| index)
+}
+
+/// Puts `next` in place of the document at `position`, or appends it, evicting one from a full
+/// store.
+fn store_bucket(
+    file: &mut PaneLayouts,
+    position: Option<usize>,
+    next: SharedLayout,
+    store: &crate::daemon::pane_continuity::store::PaneContinuityStore,
+    recency: &LayoutRecency,
+    metadata: &RwLock<SessionMetaTable>,
+    terminals: &TerminalService,
+) {
+    if let Some(index) = position {
+        file.layouts.remove(index);
+    } else if file.layouts.len() >= MAX_LAYOUT_BUCKETS {
+        // Sessions that are live, or that a record can still bring back.
+        let mut kept: HashSet<String> = metadata.read().keys().cloned().collect();
+        kept.extend(terminals.list_sessions());
+        for (session_id, record) in &store.records().records {
+            if !matches!(record.state, PaneState::Closed | PaneState::Exited) {
+                kept.insert(session_id.clone());
+                kept.extend(record.replacement_id.clone());
+            }
+        }
+        let mut recency = recency.lock();
+        if let Some(index) = eviction_victim(&file.layouts, &recency, &kept) {
+            let evicted = file.layouts.remove(index);
+            recency.remove(&(evicted.workspace_id, evicted.worktree_key));
+        }
+    }
+    file.layouts.push(next);
 }
 
 /// What runs a local machine session's process on this daemon (see
@@ -1125,6 +1157,8 @@ pub struct DaemonSessionService {
     pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
     /// Per-pane locks of SSH panes being moved or closed.
     pub(super) ssh_pane_moves: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Documents of `ssh:` workspaces are served from their target's daemon.
+    pub(super) ssh_documents: Mutex<super::ssh_layouts::SshDocuments>,
     pub session_metadata: Arc<RwLock<SessionMetaTable>>,
     pub provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
     pub desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
@@ -1594,12 +1628,12 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.remote_may_resume_size(session_id, device)
     }
 
-    fn layout_for(
-        &self,
-        workspace_id: &str,
-        worktree_key: Option<&str>,
-    ) -> crate::remote::machine_protocol::SharedLayout {
-        self.0.layout_for(workspace_id, worktree_key)
+    fn layout_for<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        worktree_key: Option<&'a str>,
+    ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::SharedLayout> {
+        Box::pin(self.0.read_layout(workspace_id, worktree_key))
     }
 
     fn put_layout_for<'a>(
@@ -1614,7 +1648,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     > {
         Box::pin(
             self.0
-                .put_layout_for(workspace_id, worktree_key, base_revision, tabs),
+                .write_layout(workspace_id, worktree_key, base_revision, tabs),
         )
     }
 
@@ -1627,7 +1661,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::SharedLayout> {
         Box::pin(
             self.0
-                .wait_layout_for(workspace_id, worktree_key, after_revision, timeout),
+                .await_layout(workspace_id, worktree_key, after_revision, timeout),
         )
     }
 
@@ -1635,7 +1669,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         &'a self,
         workspace_id: &'a str,
     ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::WorkspaceView> {
-        Box::pin(self.0.workspace_views.view(workspace_id))
+        self.0.read_view(workspace_id)
     }
 
     fn put_view<'a>(
@@ -1648,11 +1682,8 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         'a,
         Result<crate::remote::machine_protocol::WorkspaceView, ViewPutError>,
     > {
-        Box::pin(
-            self.0
-                .workspace_views
-                .put(workspace_id, base_revision, worktree_order, read),
-        )
+        self.0
+            .write_view(workspace_id, base_revision, worktree_order, read)
     }
 
     fn wait_view_for<'a>(
@@ -1661,11 +1692,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         after_revision: u64,
         timeout: Duration,
     ) -> futures_util::future::BoxFuture<'a, crate::remote::machine_protocol::WorkspaceView> {
-        Box::pin(
-            self.0
-                .workspace_views
-                .wait_view(workspace_id, after_revision, timeout),
-        )
+        self.0.await_view(workspace_id, after_revision, timeout)
     }
 
     fn has_legacy_peer_for_session(&self, session_id: &str) -> bool {
@@ -1779,6 +1806,41 @@ impl DaemonSessionService {
         }
     }
 
+    /// Keeps the document a forwarded workspace's owner answered with, under its revision.
+    pub(super) async fn cache_layout(&self, layout: SharedLayout) {
+        let key = layout_key(&layout.workspace_id, layout.worktree_key.as_deref());
+        let store = Arc::clone(&self.pane_continuity);
+        let recency = Arc::clone(&self.layout_recency);
+        let metadata = Arc::clone(&self.session_metadata);
+        let terminals = Arc::clone(&self.terminal_service);
+        let generation = self.layout_generation.clone();
+        let written = ferryx_foundation::task::spawn_blocking(move || {
+            let written = store.update_layouts_blocking(|file| {
+                let position = file
+                    .layouts
+                    .iter()
+                    .position(|stored| is_layout_of(stored, &key));
+                if position.is_some_and(|index| file.layouts[index] == layout) {
+                    touch_layout(&recency, key.clone());
+                    return Ok::<_, std::convert::Infallible>(false);
+                }
+                store_bucket(file, position, layout, &store, &recency, &metadata, &terminals);
+                touch_layout(&recency, key.clone());
+                Ok(true)
+            });
+            if matches!(written, Ok(Ok(true))) {
+                bump_layout_generation(&generation);
+            }
+            written
+        })
+        .await;
+        match written {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Could not keep a forwarded layout"),
+            Err(error) => tracing::error!(%error, "The forwarded layout write task failed"),
+        }
+    }
+
     /// Stores `tabs` as revision `base_revision + 1` of the workspace-level document. A caller
     /// whose base is stale receives the stored document instead, so it can rebase without a
     /// second read.
@@ -1836,25 +1898,7 @@ impl DaemonSessionService {
                     revision: current.revision.saturating_add(1),
                     tabs,
                 };
-                if let Some(index) = position {
-                    file.layouts.remove(index);
-                } else if file.layouts.len() >= MAX_LAYOUT_BUCKETS {
-                    // Sessions that are live, or that a record can still bring back.
-                    let mut kept: HashSet<String> = metadata.read().keys().cloned().collect();
-                    kept.extend(terminals.list_sessions());
-                    for (session_id, record) in &store.records().records {
-                        if !matches!(record.state, PaneState::Closed | PaneState::Exited) {
-                            kept.insert(session_id.clone());
-                            kept.extend(record.replacement_id.clone());
-                        }
-                    }
-                    let mut recency = recency.lock();
-                    if let Some(index) = eviction_victim(&file.layouts, &recency, &kept) {
-                        let evicted = file.layouts.remove(index);
-                        recency.remove(&(evicted.workspace_id, evicted.worktree_key));
-                    }
-                }
-                file.layouts.push(next.clone());
+                store_bucket(file, position, next.clone(), &store, &recency, &metadata, &terminals);
                 touch_layout(&recency, key.clone());
                 Ok(next)
             });
@@ -5028,7 +5072,7 @@ impl DaemonSessionService {
         Ok(id)
     }
 
-    fn paired_ssh_panes_path(&self) -> PathBuf {
+    pub(super) fn paired_ssh_panes_path(&self) -> PathBuf {
         self.remote_sessions_path
             .with_file_name("paired_ssh_panes.json")
     }
@@ -5085,7 +5129,7 @@ impl DaemonSessionService {
     }
 
     /// Drops the proxy an unfinished move created, leaving the old pane for the next probe to move.
-    async fn abandon_ssh_proxy(&self, session_id: &str) {
+    pub(super) async fn abandon_ssh_proxy(&self, session_id: &str) {
         let paired = self.terminal_service.paired();
         if let Err(detach) = paired.detach(session_id).await {
             tracing::warn!(%session_id, %detach, "Could not stop the proxy of an unrecorded SSH pane");
@@ -7303,6 +7347,11 @@ impl DaemonSessionService {
     #[cfg(feature = "test-support")]
     pub fn durable_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
         super::paired_ssh_panes::load(&self.paired_ssh_panes_path()).expect("durable SSH panes")
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn ssh_store_path_for_test(&self) -> PathBuf {
+        self.ssh_store_path.clone()
     }
 
     #[cfg(feature = "test-support")]
