@@ -5403,6 +5403,13 @@ impl DaemonSessionService {
             .with_file_name("paired_ssh_panes.json")
     }
 
+    /// Pane id -> `ssh:` workspace id of the panes opened here on a session another desktop
+    /// created. Removing the project detaches them; only a close the user asks for ends them.
+    pub(super) fn adopted_ssh_panes_path(&self) -> PathBuf {
+        self.remote_sessions_path
+            .with_file_name("paired_ssh_adopted_panes.json")
+    }
+
     /// Drops the durable project record of a paired pane once nothing runs behind it. Only paired
     /// ids can have one. Best effort: the pane is closed either way, so an unreadable record file
     /// (which refuses every write) must not fail the close of this or any other paired pane.
@@ -5412,13 +5419,16 @@ impl DaemonSessionService {
         }
         let (panes, pane) = (self.paired_ssh_panes_path(), session_id.to_owned());
         let aliases = self.paired_ssh_aliases_path();
+        let adopted = self.adopted_ssh_panes_path();
         match ferryx_foundation::blocking::run_blocking(move || {
             let drop_records = || -> Result<Vec<String>, String> {
                 super::paired_ssh_panes::remove(&panes, &pane)?;
                 let former = super::paired_ssh_panes::remove_aliases_of(&aliases, &pane)?;
                 for old in &former {
                     super::paired_ssh_panes::remove(&panes, old)?;
+                    super::paired_ssh_panes::remove(&adopted, old)?;
                 }
+                super::paired_ssh_panes::remove(&adopted, &pane)?;
                 Ok(former)
             };
             drop_records().map_err(ferryx_foundation::ipc_error::IpcError::internal)
@@ -5628,6 +5638,7 @@ impl DaemonSessionService {
             .get(old)
             .map(|meta| meta.workspace_id.clone());
         let (panes, aliases) = (self.paired_ssh_panes_path(), self.paired_ssh_aliases_path());
+        let adopted = self.adopted_ssh_panes_path();
         let (from, to, known) = (old.to_owned(), current.clone(), workspace.clone());
         let recorded = ferryx_foundation::blocking::run_blocking(move || {
             let record = || -> Result<Option<String>, String> {
@@ -5635,6 +5646,9 @@ impl DaemonSessionService {
                     Some(workspace) => Some(workspace),
                     None => super::paired_ssh_panes::load(&panes)?.remove(&from),
                 };
+                if let Some(mark) = super::paired_ssh_panes::load(&adopted)?.get(&from) {
+                    super::paired_ssh_panes::insert(&adopted, &to, mark)?;
+                }
                 if let Some(workspace) = &workspace {
                     super::paired_ssh_panes::insert(&panes, &to, workspace)?;
                 }
@@ -5643,7 +5657,9 @@ impl DaemonSessionService {
                     return Err(error);
                 }
                 // Past the commit: a record left under the old id goes when the pane closes.
-                if let Err(error) = super::paired_ssh_panes::remove(&panes, &from) {
+                if let Err(error) = super::paired_ssh_panes::remove(&panes, &from)
+                    .and_then(|()| super::paired_ssh_panes::remove(&adopted, &from))
+                {
                     tracing::warn!(session_id = %from, %error, "Kept the record of a replaced SSH pane");
                 }
                 Ok(workspace)
@@ -7295,8 +7311,8 @@ impl DaemonSessionService {
         self.close_with(session_id, false).await
     }
 
-    /// The bare close of a workspace removal. A pane the SSH target's own desktop opened stays
-    /// running there and is only detached here.
+    /// The close of a workspace removal. A pane on a session this desktop did not create, or one
+    /// the SSH target's own desktop opened, keeps running there and is only detached here.
     async fn close_for_workspace_removal(
         &self,
         session_id: &str,
@@ -7330,7 +7346,7 @@ impl DaemonSessionService {
         &self,
         session_id: &str,
         remove_panes: bool,
-        detach_refused: bool,
+        removing_project: bool,
     ) -> Result<(), crate::terminal::PtyError> {
         // A pending SSH leaf has neither a pane record nor a paired proxy here.
         if let Some(closed) = self.close_pending_pane(session_id, remove_panes).await {
@@ -7370,7 +7386,7 @@ impl DaemonSessionService {
         let closed = self.terminal_service.close_session(session_id).await;
         let target_closed = match descriptor {
             Some(descriptor) => {
-                self.close_paired_ssh_target(session_id, descriptor, remove_panes, detach_refused)
+                self.close_paired_ssh_target(session_id, descriptor, remove_panes, removing_project)
                     .await
             }
             // No descriptor: nothing on a target to stop, so a durable record has nothing to keep.
@@ -7437,6 +7453,21 @@ impl DaemonSessionService {
             .then_some(descriptor)
     }
 
+    /// Fails on an unreadable mark file, so that nothing is ended on a guess.
+    async fn is_adopted_ssh_pane(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, crate::terminal::PtyError> {
+        let (adopted, pane) = (self.adopted_ssh_panes_path(), session_id.to_owned());
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::load(&adopted)
+                .map(|panes| panes.contains_key(&pane))
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        })
+        .await
+        .map_err(|error| crate::terminal::PtyError::Other(error.message))
+    }
+
     /// Ends the target PTY behind a paired SSH pane, then drops the pane's stored descriptor and
     /// its durable project record. Both stay while the target has not confirmed the stop, so a
     /// later Remove Project or pane close (after a restart too) retries it instead of orphaning
@@ -7446,8 +7477,14 @@ impl DaemonSessionService {
         session_id: &str,
         descriptor: crate::terminal::paired_daemon::Descriptor,
         remove_panes: bool,
-        detach_refused: bool,
+        removing_project: bool,
     ) -> Result<(), crate::terminal::PtyError> {
+        if removing_project && self.is_adopted_ssh_pane(session_id).await? {
+            // Not this desktop's process: no close is sent, whoever holds control of it.
+            self.terminal_service.paired().remove_descriptor(session_id);
+            self.forget_paired_ssh_pane(session_id).await;
+            return Ok(());
+        }
         let service = self.paired_hosts.lock().clone().ok_or_else(|| {
             crate::terminal::PtyError::Other("MACHINE_SERVICE_UNAVAILABLE".into())
         })?;
@@ -7461,7 +7498,7 @@ impl DaemonSessionService {
         .await;
         if let Err(error) = closed {
             // The target's own session is refused, not lost: it stays reachable over there.
-            if !(detach_refused && error.code == "SESSION_STILL_RUNNING") {
+            if !(removing_project && error.code == "SESSION_STILL_RUNNING") {
                 return Err(crate::terminal::PtyError::Other(format!(
                     "REMOTE_CLOSE_FAILED: {} (host {}, session {})",
                     error.code, descriptor.host_id, descriptor.target.session_id
@@ -7778,6 +7815,17 @@ impl DaemonSessionService {
     #[cfg(feature = "test-support")]
     pub fn forget_in_memory_ownership_for_test(&self, id: &str) {
         self.release_session_ownership(id);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn mark_ssh_pane_adopted_for_test(&self, id: &str, workspace_id: &str) {
+        super::paired_ssh_panes::insert(&self.adopted_ssh_panes_path(), id, workspace_id)
+            .expect("mark the SSH pane");
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn adopted_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
+        super::paired_ssh_panes::load(&self.adopted_ssh_panes_path()).expect("adopted SSH panes")
     }
 
     #[cfg(feature = "test-support")]

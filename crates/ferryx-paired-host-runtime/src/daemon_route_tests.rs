@@ -380,6 +380,15 @@ fn listed(
     .expect("session list")
 }
 
+#[test]
+fn only_a_complete_listing_proves_that_a_session_stopped() {
+    let mut list = listed(Vec::new());
+    assert!(listing_shows_stopped(&list, "gone").is_ok());
+    list.completeness = ferryx_daemon_client::remote::machine_protocol::Completeness::Partial;
+    let error = listing_shows_stopped(&list, "gone").expect_err("a partial list proves nothing");
+    assert_eq!(error.code, "MACHINE_SERVICE_UNAVAILABLE");
+}
+
 fn replaced_id(found: Option<LostSession>) -> Option<String> {
     match found {
         Some(LostSession::Replaced(session)) => Some(session.target.session_id),
