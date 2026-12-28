@@ -467,6 +467,10 @@ async fn mutation(
                     Some(existing) => {
                         let mut details = serde_json::Map::new();
                         details.insert("existingSessionId".into(), existing.into());
+                        if let Some((pid, command)) = refused.survivor {
+                            details.insert("survivorPid".into(), pid.into());
+                            details.insert("survivorCommand".into(), command.into());
+                        }
                         failure_with(&refused.code, &id, details)
                     }
                     None => failure(&refused.code, &id),

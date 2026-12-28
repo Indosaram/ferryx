@@ -180,6 +180,8 @@ pub struct SpawnPaneFailure {
 pub struct MachineSpawnFailure {
     pub code: String,
     pub existing_session_id: Option<String>,
+    /// The pid and command of an agent that runs without a session, for the user to end.
+    pub survivor: Option<(u32, String)>,
 }
 
 impl From<String> for MachineSpawnFailure {
@@ -187,6 +189,7 @@ impl From<String> for MachineSpawnFailure {
         Self {
             code,
             existing_session_id: None,
+            survivor: None,
         }
     }
 }

@@ -742,7 +742,9 @@ pub fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
                 error.message,
             ),
         },
-        SpawnError::AgentSessionConflict { .. } | SpawnError::ContinueConflict { .. } => failure(
+        SpawnError::AgentSessionConflict { .. }
+        | SpawnError::ContinueConflict { .. }
+        | SpawnError::AgentSurvived { .. } => failure(
             ScopeErrorCode::RequestConflict,
             "REQUEST_CONFLICT",
             error.to_string(),
@@ -3975,17 +3977,26 @@ impl DaemonSessionService {
         }
         result.map_err(|e| {
             let code: String = match e {
-                SpawnError::AgentSessionConflict {
+                SpawnError::AgentSurvived {
                     existing_session_id,
+                    pid,
+                    command,
                     ..
+                } => {
+                    return MachineSpawnFailure {
+                        code: "AGENT_SESSION_CONFLICT".into(),
+                        existing_session_id: Some(existing_session_id),
+                        survivor: Some((pid, command)),
+                    };
                 }
-                | SpawnError::AgentSurvived {
+                SpawnError::AgentSessionConflict {
                     existing_session_id,
                     ..
                 } => {
                     return MachineSpawnFailure {
                         code: "AGENT_SESSION_CONFLICT".into(),
                         existing_session_id: Some(existing_session_id),
+                        survivor: None,
                     };
                 }
                 SpawnError::ContinueUnsupported => {

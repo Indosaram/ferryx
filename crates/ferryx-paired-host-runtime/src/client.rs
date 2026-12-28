@@ -200,6 +200,24 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
             details.insert(key.into(), id.into());
         }
     }
+    // What still runs a conversation without a session, so the user can find and end it.
+    if code == "AGENT_SESSION_CONFLICT" {
+        if let Some(pid) = error
+            .details
+            .get("survivorPid")
+            .and_then(serde_json::Value::as_u64)
+        {
+            details.insert("survivorPid".into(), pid.into());
+        }
+        if let Some(command) = error
+            .details
+            .get("survivorCommand")
+            .and_then(serde_json::Value::as_str)
+        {
+            let command: String = command.chars().filter(|c| !c.is_control()).take(256).collect();
+            details.insert("survivorCommand".into(), command.into());
+        }
+    }
     if matches!(
         code,
         "WORKTREE_REMOVED_BRANCH_RETAINED" | "WORKTREE_REMOVED_PRUNE_FAILED"
