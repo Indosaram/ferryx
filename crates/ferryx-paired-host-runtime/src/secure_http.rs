@@ -288,6 +288,98 @@ impl AsyncWrite for PairedStream {
     }
 }
 
+/// The most refusal body an upgrade reads; every typed refusal is far smaller.
+const MAX_REFUSAL_BODY: u64 = 16 * 1024;
+
+/// Lends a stream to the WebSocket handshake and keeps a copy of what the handshake read.
+struct HandshakeTap<'a, S> {
+    stream: &'a mut S,
+    read: &'a mut Vec<u8>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for HandshakeTap<'_, S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut *this.stream).poll_read(cx, buf);
+        this.read.extend_from_slice(&buf.filled()[before..]);
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for HandshakeTap<'_, S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.get_mut().stream).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().stream).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+/// Upgrades `stream` to a WebSocket. tungstenite drops the stream as soon as a refusal's headers
+/// are in, with only the body bytes that came in the same read; this finishes the body its
+/// `Content-Length` announces, so a refusal keeps its code and details however the network splits
+/// it. The caller's deadline bounds the wait, and a connection that ends early yields what arrived.
+async fn upgrade_websocket<S: AsyncRead + AsyncWrite + Unpin>(
+    request: tungstenite::handshake::client::Request,
+    mut stream: S,
+    config: WebSocketConfig,
+) -> Result<(WebSocketStream<S>, tungstenite::handshake::client::Response), tungstenite::Error> {
+    use tokio::io::AsyncReadExt;
+    use tungstenite::{
+        error::ProtocolError,
+        handshake::{client::Response, machine::TryParse},
+        protocol::Role,
+    };
+    let mut read = Vec::new();
+    let tap = HandshakeTap {
+        stream: &mut stream,
+        read: &mut read,
+    };
+    let upgraded = tokio_tungstenite::client_async_with_config(request, tap, Some(config))
+        .await
+        .map(|(_, response)| response);
+    match upgraded {
+        Ok(response) => {
+            // Frames sent right behind the 101 were read with it and belong to the socket.
+            let (head, _) = Response::try_parse(&read)?.ok_or(tungstenite::Error::Protocol(
+                ProtocolError::HandshakeIncomplete,
+            ))?;
+            let frames = read.split_off(head);
+            let socket =
+                WebSocketStream::from_partially_read(stream, frames, Role::Client, Some(config))
+                    .await;
+            Ok((socket, response))
+        }
+        Err(tungstenite::Error::Http(mut refusal)) => {
+            let announced = refusal
+                .headers()
+                .get("content-length")
+                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(MAX_REFUSAL_BODY);
+            let body = refusal.body_mut().get_or_insert_default();
+            let missing = announced.saturating_sub(body.len() as u64);
+            if let Err(error) = (&mut stream).take(missing).read_to_end(body).await {
+                tracing::warn!(%error, "paired host upgrade refusal ended early");
+            }
+            Err(tungstenite::Error::Http(refusal))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Dials a `ws`/`wss` URL over TCP the way `connect_async_with_config(.., true)` does
 /// (Nagle off, default rustls roots for `wss`), yielding the shared socket type.
 pub async fn connect_net_websocket(
@@ -323,6 +415,10 @@ pub async fn connect_net_websocket_with_response(
         .ok_or(tungstenite::Error::Url(UrlError::UnsupportedUrlScheme))?;
     let tcp = TcpStream::connect((host.as_str(), port)).await?;
     ferryx_remote_core::tcp_keepalive::configure_relay_tcp(&tcp);
+    if request.uri().scheme_str() == Some("ws") {
+        let stream = MaybeTlsStream::Plain(PairedStream::Net(tcp));
+        return upgrade_websocket(request, stream, config).await;
+    }
     tokio_tungstenite::client_async_tls_with_config(
         request,
         PairedStream::Net(tcp),
@@ -2155,10 +2251,10 @@ async fn upgrade_mux_websocket(
     Result<(PairedSocket, tungstenite::handshake::client::Response), tungstenite::Error>,
     tokio::time::error::Elapsed,
 > {
-    let upgrade = tokio_tungstenite::client_async_with_config(
+    let upgrade = upgrade_websocket(
         request,
         MaybeTlsStream::Plain(PairedStream::Mux(stream)),
-        Some(config),
+        config,
     );
     tokio::pin!(upgrade);
     let probe_sleep = tokio::time::sleep(probe_delay);
@@ -2386,10 +2482,10 @@ pub async fn open_secure_websocket_with_path(
     let request = build_request()?;
     let (socket, _) = tokio::time::timeout_at(
         deadline,
-        tokio_tungstenite::client_async_with_config(
+        upgrade_websocket(
             request,
             MaybeTlsStream::Plain(PairedStream::Tunnel(local)),
-            Some(config),
+            config,
         ),
     )
     .await
@@ -3237,6 +3333,96 @@ mod tests {
         assert_eq!(candidates[0].base_origin, route);
 
         GLOBAL_DIRECT_ROUTES.reset(host_id);
+    }
+
+    /// Upgrades against a mock host that writes `head` and `rest` separately. The pipe holds
+    /// exactly `head`, so `rest` cannot be written before the client has read the headers.
+    async fn refused_in_two_writes(head: String, rest: &'static str) -> ClientError {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut host) = tokio::io::duplex(head.len());
+        let serve = async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_ne!(host.read_buf(&mut request).await.unwrap(), 0);
+            }
+            host.write_all(head.as_bytes()).await.unwrap();
+            host.flush().await.unwrap();
+            host.write_all(rest.as_bytes()).await.unwrap();
+            host.flush().await.unwrap();
+        };
+        let upgrade = upgrade_websocket(
+            "ws://localhost/api/v1/terminal/s"
+                .into_client_request()
+                .unwrap(),
+            MaybeTlsStream::Plain(PairedStream::Tunnel(client)),
+            WebSocketConfig::default(),
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(upgrade, serve)
+        })
+        .await
+        .expect("the refusal ends the upgrade");
+        websocket_upgrade_error(result.err().expect("the host refuses"))
+    }
+
+    #[tokio::test]
+    async fn a_refusal_split_from_its_headers_keeps_its_code_holder_and_takeover() {
+        const BODY: &str = r#"{"code":"CONTROL_CONFLICT","message":"CONTROL_CONFLICT","details":{"holder":"Studio","takeover":true}}"#;
+        let head = |length: usize| {
+            format!("HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: {length}\r\n\r\n")
+        };
+        let refusal = refused_in_two_writes(head(BODY.len()), BODY).await;
+        assert_eq!(refusal.code, "CONTROL_CONFLICT");
+        let details = refusal.machine_error.unwrap().details;
+        assert_eq!(details.get("holder"), Some(&serde_json::json!("Studio")));
+        assert_eq!(details.get("takeover"), Some(&serde_json::json!(true)));
+
+        // An older host's plain refusal keeps its code the same way.
+        let plain = "CONTROL_CONFLICT\nStudio";
+        let refusal = refused_in_two_writes(head(plain.len()), plain).await;
+        assert_eq!(refusal.code, "CONTROL_CONFLICT");
+
+        // A connection that ends inside the body reports the refusal without inventing a code.
+        let refusal = refused_in_two_writes(head(BODY.len()), &BODY[..20]).await;
+        assert_eq!(refusal.code, "PAIRED_HOST_REMOTE_ERROR");
+    }
+
+    /// The handshake reads past the 101 when the host's first frame follows it at once.
+    #[tokio::test]
+    async fn a_frame_sent_with_the_upgrade_response_reaches_the_socket() {
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = "ws://localhost/api/v1/terminal/s"
+            .into_client_request()
+            .unwrap();
+        let accept = tungstenite::handshake::derive_accept_key(
+            request.headers()["sec-websocket-key"].as_bytes(),
+        );
+        let (client, mut host) = tokio::io::duplex(4096);
+        let serve = async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_ne!(host.read_buf(&mut request).await.unwrap(), 0);
+            }
+            let mut reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: {accept}\r\n\r\n"
+            )
+            .into_bytes();
+            reply.extend_from_slice(b"\x81\x02hi");
+            host.write_all(&reply).await.unwrap();
+            host
+        };
+        let (result, _host) = tokio::join!(
+            upgrade_websocket(request, client, WebSocketConfig::default()),
+            serve
+        );
+        let (mut socket, _) = result.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame, tungstenite::Message::text("hi"));
     }
 
     #[test]

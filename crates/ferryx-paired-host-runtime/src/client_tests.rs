@@ -1273,7 +1273,7 @@ async fn a_control_conflict_keeps_its_holder_and_only_a_takeover_attach_says_so(
     let (root, service, host, task) = fixture_identity_capabilities(
         route,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        vec!["terminalStreamV1"],
+        vec!["terminalCreateV1", "terminalStreamV1"],
     )
     .await;
     let descriptor = crate::terminal_transport::Descriptor {
