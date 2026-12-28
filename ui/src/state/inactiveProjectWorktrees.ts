@@ -240,6 +240,7 @@ export function useInactiveProjectWorktrees(
     void (async () => {
       const listingFailures: Array<{ project: RegisteredProject; error: unknown }> = [];
       const listedIds: string[] = [];
+      const unlistedIds = new Set<string>();
       const resolved = await Promise.all(
         targets.map(async (project) => {
           // An account entry this desktop cannot open has nothing to list; its row carries the reason.
@@ -257,6 +258,7 @@ export function useInactiveProjectWorktrees(
           // SSH projects still list their remote worktrees on initial load.
           if (project.target?.kind === "ssh") {
             if (project.gitRoot === null) {
+              unlistedIds.add(project.workspaceId);
               return [project.workspaceId, [plainRootWorktree(project)]] as const;
             }
             try {
@@ -285,7 +287,9 @@ export function useInactiveProjectWorktrees(
               registeredWorkspaceId: registered.workspaceId,
             });
             const listed = await services.listWorktrees(project.workspaceId);
-            const worktrees = listed.length > 0 || project.gitRoot !== null ? listed : [plainRootWorktree(project)];
+            const isListed = listed.length > 0 || project.gitRoot !== null;
+            if (!isListed) unlistedIds.add(project.workspaceId);
+            const worktrees = isListed ? listed : [plainRootWorktree(project)];
             switchDebug("inactive-worktrees.listed", {
               workspaceId: project.workspaceId,
               listedCount: listed.length,
@@ -332,6 +336,8 @@ export function useInactiveProjectWorktrees(
         ...current,
         ...Object.fromEntries(resolved.flatMap(([id, rows]) => {
           const project = targets.find(target => target.workspaceId === id);
+          // The root of a project whose git state is not known stands in for a listing, never against one.
+          if (unlistedIds.has(id) && (current[id]?.length ?? 0) > 1) return [];
           if (rows !== null) {
             if (project?.target?.kind === "pairedDaemon") {
               const host = remoteHostStore.getState().hosts[project.target.hostId];

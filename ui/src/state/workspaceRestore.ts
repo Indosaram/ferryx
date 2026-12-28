@@ -15,7 +15,7 @@ import { defaultTauriTransport } from "../lib/terminalTransport/tauriTransport";
 import { isTerminalTab, type PersistedWorkspaceSession } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
 import { getHmrWorkspaceState } from "./hmrWorkspaceState";
-import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { getWorkspaceSnapshot, setSavedSessionUnread, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import type { WorkspaceState } from "./workspaceStore";
 
 function hasAnyTabs(state: WorkspaceState): boolean {
@@ -191,6 +191,8 @@ export async function preloadWorkspaceSnapshots(
 ): Promise<void> {
   switchDebug("workspace.preload.start", { workspaceIds });
   const persistedSession = (typeof session === "function" ? await session() : session) as PersistedWorkspaceSession | null;
+  // Asked again after a failed read, and answered this time.
+  if (typeof session === "function") setSavedSessionUnread(false);
   if (!persistedSession) {
     switchDebug("workspace.preload.empty", { workspaceIds });
     for (const workspaceId of workspaceIds) {

@@ -1,4 +1,5 @@
 import { isTerminalTab, type TerminalSessionSummary, type Worktree } from "../lib/types";
+import { endedByOwner } from "./ownerHeldSessions";
 import { canonicalWorktreeKey, type PreSpawnedBackend, type WorkspaceState } from "./workspaceStore";
 
 export type OrphanAdoptionPlanEntry = { backend: PreSpawnedBackend; worktree: Worktree };
@@ -9,6 +10,8 @@ export type OrphanAdoptionPlan = {
   alreadyAttached: string[];
   /** Not in the daemon inventory any more (exited), or not running. */
   missing: string[];
+  /** The missing ones no record says have ended: restoring, unlisted, or without a worktree here. */
+  unproven: string[];
 };
 
 /**
@@ -24,7 +27,7 @@ export function planOrphanAdoption(
   /** Attach generations a source window reported, so the new pane attaches with a newer one. */
   attemptGenerations: Readonly<Record<string, number>> = {},
 ): OrphanAdoptionPlan {
-  const plan: OrphanAdoptionPlan = { adopt: [], alreadyAttached: [], missing: [] };
+  const plan: OrphanAdoptionPlan = { adopt: [], alreadyAttached: [], missing: [], unproven: [] };
   const attached = attachedBackendSessionIds(state);
   const live = new Map(liveSessions.map((summary) => [summary.sessionId, summary]));
   const activeWorktree = state.worktrees.find((worktree) => canonicalWorktreeKey(worktree.path) === canonicalWorktreeKey(state.activeWorktreePath ?? "")) ?? state.worktrees[0];
@@ -36,11 +39,13 @@ export function planOrphanAdoption(
     const summary = live.get(sessionId);
     if (!summary || summary.running === false) {
       plan.missing.push(sessionId);
+      if (!endedByOwner(summary?.continuity)) plan.unproven.push(sessionId);
       continue;
     }
     const worktree = state.worktrees.find((candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(summary.worktreePath ?? "")) ?? activeWorktree;
     if (!worktree) {
       plan.missing.push(sessionId);
+      plan.unproven.push(sessionId);
       continue;
     }
     plan.adopt.push({

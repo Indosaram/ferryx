@@ -33,6 +33,7 @@ import {
   getWorktreeStatus,
   listProjectRefs,
   previewGitHubIssue,
+  listTerminalInventory,
   listTerminalSessions,
   onNativeTerminalScrollbar,
   onNativeTerminalBell,
@@ -660,6 +661,17 @@ describe("Tauri IPC wrapper contract", () => {
       signal: "interrupt",
     });
     expect(core.invoke).toHaveBeenNthCalledWith(2, "cmd_terminal_list", undefined);
+  });
+
+  it("says whether the terminal inventory is complete, and rejects where the shell lacks it", async () => {
+    core.invoke.mockResolvedValueOnce({ completeness: "partial", sessions: [{ sessionId: "terminal-1", worktreePath: "/repo" }] });
+    const listed = await listTerminalInventory();
+    expect(core.invoke).toHaveBeenCalledWith("cmd_terminal_inventory", undefined);
+    expect([...listed]).toEqual([{ sessionId: "terminal-1", worktreePath: "/repo" }]);
+    expect(listed.completeness).toBe("partial");
+
+    core.invoke.mockRejectedValueOnce("Command cmd_terminal_inventory not found");
+    await expect(listTerminalInventory()).rejects.toBeDefined();
   });
 
   it("coalesces overlapping terminal session listings into one in-flight call and one follow-up", async () => {

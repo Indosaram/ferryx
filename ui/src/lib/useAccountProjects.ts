@@ -42,6 +42,7 @@ import { DEFAULT_WORKSPACE_ID, type RegisteredProject } from "./tauri";
 /** The text a placeholder row shows through the sidebar's listing-failure slot. */
 export const ACCOUNT_PLACEHOLDER_REASONS: Record<AccountProjectUnavailable, string> = {
   notOnThisMachine: "No longer registered on this machine",
+  notRead: "This machine's project list could not be read",
   serviceTooOld: "This machine's background service needs an update",
   notPaired: "Its machine is not paired with this desktop",
   machineOffline: "Its machine is offline",
@@ -424,6 +425,7 @@ export function useAccountProjects(
       }),
     )).then((rows) => {
       if (cancelled) return;
+      if (rows.some((row) => isAccountProjectPlaceholder(row) && (row.unavailable === "notRead" || row.unavailable === "serviceTooOld"))) ownResolved = false;
       const next = new Map(entries.map((entry, index) => [entry.key, rows[index]] as const));
       setResolved((previous) => previous?.accountId === accountId && previous.ownResolved === ownResolved &&
         JSON.stringify([...previous.rows]) === JSON.stringify([...next]) ? previous : { accountId, rows: next, ownResolved });

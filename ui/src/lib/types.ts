@@ -258,6 +258,11 @@ export type TerminalSessionSummary = {
   continuity?: PaneContinuity | null;
 };
 
+/** A session list; one that says it is partial left sessions out, so an absent row proves nothing. */
+export interface TerminalSessionList extends Array<TerminalSessionSummary> {
+  completeness?: "complete" | "partial";
+}
+
 export type AgentProviderSessionKey = "session_id" | "conversation_id";
 
 export type AgentProviderSession = {

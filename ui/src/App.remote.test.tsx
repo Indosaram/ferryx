@@ -27,6 +27,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   getInitialProject: async () => ({ workspaceId: "local", repoRoot: "/local", gitRoot: null }),
   detectAgents: async () => [],
   listTerminalSessions: async () => [],
+  listTerminalInventory: async () => [],
   ensureTerminalEvents: async () => undefined,
   onWorktreeChanged: async () => () => undefined,
   onTerminalLifecycle: async () => () => undefined,
@@ -819,7 +820,8 @@ describe("App SSH project lifecycle", () => {
         remoteHostStore.setState((state) => ({ ...state, nativeStatus, machineFeaturesEnabled: nativeStatus === "ready" })));
       stop = scheduleStartupBootstraps(run);
     }
-    beforeEach(() => { stop = () => undefined; });
+    // clearAllMocks keeps the inventory answer an earlier case gave.
+    beforeEach(() => { stop = () => undefined; run.pairedHosts.mockReset(); });
     afterEach(() => { stop(); cleanup(); resetStartupSettledForTests(); });
 
     it.each([

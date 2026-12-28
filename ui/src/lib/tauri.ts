@@ -53,6 +53,7 @@ export type {
   SplitOperationResponse,
   TerminalLifecyclePayload,
   TerminalReplayGap,
+  TerminalSessionList,
   TerminalSessionSummary,
   TerminalSignal,
   WorkspaceDiskProgress,
@@ -1314,6 +1315,16 @@ export function listTerminalSessions(): Promise<TerminalSessionSummary[]> {
       });
   }
   return terminalListQueued;
+}
+
+/**
+ * The daemon's sessions, and whether they are all of them. Anything decided from a session that is
+ * missing reads this instead of `listTerminalSessions`; a shell without the command rejects.
+ */
+export async function listTerminalInventory(): Promise<TerminalSessionList> {
+  if (!isTauri()) return [];
+  const { completeness, sessions } = await invokeCommand<{ completeness: "complete" | "partial"; sessions: TerminalSessionSummary[] }>("cmd_terminal_inventory");
+  return Object.assign([...sessions], { completeness });
 }
 
 function runTerminalList(): Promise<TerminalSessionSummary[]> {

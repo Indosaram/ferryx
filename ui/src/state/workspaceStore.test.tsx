@@ -1770,7 +1770,8 @@ describe("worktree tab and session isolation", () => {
       await result.current.syncWorktrees([worktree]);
     });
 
-    expect(result.current.state.worktrees.map((entry) => entry.path)).toEqual([worktree.path]);
+    // The row stays with the pane, so that it can still be chosen and is saved.
+    expect(result.current.state.worktrees).toEqual([worktree, featureWorktree]);
     expect(
       Object.values(result.current.state.sessions).some((session) => session.backendSessionId === featureBackend),
     ).toBe(true);

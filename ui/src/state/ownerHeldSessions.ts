@@ -3,7 +3,7 @@ import { ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { createPairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
-import type { PaneContinuity, RegisteredProject, SessionProcessState, TerminalSession, TerminalSessionSummary } from "../lib/types";
+import type { PaneContinuity, RegisteredProject, SessionProcessState, TerminalSession, TerminalSessionList } from "../lib/types";
 import { REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { readyPairedHost } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
@@ -15,7 +15,7 @@ const isHeld = (row: SessionRow): boolean =>
   row.running !== false || row.processState === "hibernated" || row.processState === "suspended" ||
   row.continuity?.state === "restoring" || row.continuity?.state === "failed";
 
-const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
+export const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
   isPaneEnded(continuity) && continuity?.reason === OWNER_ENDED_REASON;
 
 /**
@@ -39,8 +39,8 @@ function isSshSessionEnded(session: TerminalSession, row: SessionRow | undefined
 export async function ownerHeldSessions(
   workspaceId: string,
   project: RegisteredProject | undefined,
-  listTerminalSessions: (() => Promise<TerminalSessionSummary[]>) | undefined,
-): Promise<((session: TerminalSession) => boolean) | null> {
+  listTerminalSessions: (() => Promise<TerminalSessionList>) | undefined,
+): Promise<((session: TerminalSession, worktreeDeletedHere: boolean) => boolean) | null> {
   if (isPairedWorkspaceId(workspaceId)) {
     const hostId = project?.target?.kind === "pairedDaemon" ? project.target.hostId : null;
     const host = hostId ? readyPairedHost(remoteHostStore.getState(), hostId) : null;
@@ -61,9 +61,14 @@ export async function ownerHeldSessions(
   }
   const isSsh = isRemoteWorkspaceId(workspaceId);
   if (!listTerminalSessions) return isSsh ? null : () => false;
-  const rows = new Map((await listTerminalSessions()).map((row) => [row.sessionId, row] as const));
-  return (session) => {
+  const listed = await listTerminalSessions();
+  if (listed.completeness === "partial") return null;
+  const rows = new Map(listed.map((row) => [row.sessionId, row] as const));
+  return (session, worktreeDeletedHere) => {
     const row = rows.get(session.backendSessionId ?? session.id);
-    return isSsh ? !isSshSessionEnded(session, row) : row !== undefined && isHeld(row);
+    if (isSsh) return !isSshSessionEnded(session, row);
+    // Nothing brings back a failed pane whose worktree the user deleted.
+    if (worktreeDeletedHere && row?.running === false && row.continuity?.state === "failed") return false;
+    return row !== undefined && isHeld(row);
   };
 }

@@ -11,7 +11,7 @@ import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
-import { layoutGet, layoutPut, listTerminalSessions, pairedTerminalReattach } from "../lib/tauri";
+import { layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach } from "../lib/tauri";
 import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
@@ -473,7 +473,7 @@ export function useLayoutSync({
       !wireKey || !hostId ? false : paneContinuitySupport(hostId) ?? null;
     const ownerSessions = async (): Promise<OwnerSessionList | null> => {
       if (!isPaired) {
-        const listed = await listTerminalSessions();
+        const listed = await listTerminalInventory();
         return {
           rows: listed.map((row) => ({
             sessionId: row.sessionId,
@@ -484,7 +484,7 @@ export function useLayoutSync({
             inWorktree: false,
           })),
           // The local daemon cannot say that it knows every session of an SSH target.
-          complete: isLocal,
+          complete: isLocal && listed.completeness !== "partial",
         };
       }
       if (!adapter || !remoteWorkspaceId) return null;

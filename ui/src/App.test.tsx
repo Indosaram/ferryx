@@ -293,6 +293,7 @@ vi.mock("./lib/tauri", () => ({
   loadSession: native.loadSession,
   clearSession: native.clearSession,
   listTerminalSessions: native.listTerminalSessions,
+  listTerminalInventory: native.listTerminalSessions,
   getHostBootTimeMs: vi.fn(async () => null),
   spawnTerminal: native.spawnTerminal,
   spawnTerminalsBatch: vi.fn(async () => []),
@@ -4341,9 +4342,12 @@ describe("App project workspace flow", () => {
     act(() => emitOrphaned({ fromLabel: "main", sessionIds: [] }));
     await waitFor(() => expect(native.listTerminalSessions).toHaveBeenCalled());
 
+    // Windows are handled in order, so the last one proves that the ones before it were decided.
+    act(() => emitOrphaned({ fromLabel: "ws-unproven", sessionIds: ["still-restoring"] }));
     act(() => emitOrphaned({ fromLabel: "ws-closed", sessionIds: [] }));
     await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-closed"));
     expect(discard).not.toHaveBeenCalledWith("main");
+    expect(discard).not.toHaveBeenCalledWith("ws-unproven");
   });
 
   it("does not starve debounced session persistence when transient title/activity ticks arrive faster than debounce interval", async () => {

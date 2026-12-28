@@ -24,7 +24,7 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   layoutGet: mocks.layoutGet,
   layoutPut: mocks.layoutPut,
   pairedTerminalReattach: mocks.pairedTerminalReattach,
-  listTerminalSessions: mocks.listTerminalSessions,
+  listTerminalInventory: mocks.listTerminalSessions,
 }));
 
 vi.mock("./layoutSync", async (importOriginal) => {

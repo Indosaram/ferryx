@@ -119,6 +119,8 @@ vi.mock("./accountProjectIdentity", async (importOriginal) => ({
   }),
 }));
 
+const { createAccountProjectIdentity, desktopAccountProjectIdentityDependencies } = await vi.importActual<typeof import("./accountProjectIdentity")>("./accountProjectIdentity");
+
 describe("useAccountProjects SSH-to-paired dedup guard", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -233,10 +235,14 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
       return own;
     };
     try {
-      mocks.resolveProject.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
-        if (workspaceId === "own") throw new Error("daemon restarting");
-        return daemonProject;
+      const identity = createAccountProjectIdentity({
+        ...desktopAccountProjectIdentityDependencies,
+        localProjects: () => [],
+        catalogProjects: async () => { throw new Error("daemon restarting"); },
       });
+      type Args = Parameters<typeof identity.projectFromAccountEntry>;
+      mocks.resolveProject.mockImplementation((entry: Args[0], self: Args[1], remoteState: Args[2], revision: Args[3]) =>
+        entry.workspaceId === "own" ? identity.projectFromAccountEntry(entry, self, remoteState, revision) : Promise.resolve(daemonProject));
       expect(await show()).toBeNull();
     } finally {
       lists.forEach((list) => list.splice(list.indexOf(entry), 1));

@@ -4392,7 +4392,8 @@ export const RemoteHostConnection: React.FC<{
                   optionScope,
                 )
               : null;
-            if (cachedId && !deterministic && !optionWorktreePath) {
+            // A partial list may only have left the remembered pane out.
+            if (cachedId && !deterministic && !optionWorktreePath && parsedListing.ok && isComplete) {
               setAccountPreferredSessionId(relayUrl, machineId, option.workspaceId, option.worktreeSlug, "");
             }
             if (deterministic) {

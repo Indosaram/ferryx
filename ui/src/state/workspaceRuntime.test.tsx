@@ -167,7 +167,8 @@ describe("useWorkspaceRuntime", () => {
       isTauriRuntime: vi.fn(() => true),
     };
     const syncedWorkspaces: Array<{ workspaceId: string; paths: string[] }> = [];
-    const syncWorktrees = vi.fn(async (list: Worktree[]) => {
+    const syncWorktrees = vi.fn(async (listed: Worktree[] | null) => {
+      const list = listed ?? [];
       syncedWorkspaces.push({
         workspaceId: currentWorkspaceId,
         paths: list.map((candidate) => candidate.path),
@@ -278,7 +279,7 @@ describe("useWorkspaceRuntime", () => {
       onWorktreeChanged: vi.fn(async () => () => undefined),
       isTauriRuntime: vi.fn(() => true),
     };
-    const syncWorktrees = vi.fn(async (_list: Worktree[]) => undefined);
+    const syncWorktrees = vi.fn(async (_list: Worktree[] | null) => undefined);
 
     const { rerender } = renderHook(
       ({ workspaceId }: { workspaceId: string }) =>
@@ -316,7 +317,7 @@ describe("useWorkspaceRuntime", () => {
       await Promise.resolve();
     });
 
-    const syncedPaths = syncWorktrees.mock.calls.map((call) => call[0].at(0)?.path);
+    const syncedPaths = syncWorktrees.mock.calls.map((call) => call[0]?.at(0)?.path);
     expect(syncedPaths).toContain("/repo/fresh-a");
     expect(syncedPaths).not.toContain("/repo/stale-a");
   });
