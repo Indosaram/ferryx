@@ -937,6 +937,16 @@ async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_wor
         .await
         .expect("the successor side finishes receiving")
         .expect("the receiving task joins");
+    // Read before the children die: their exit removes the sessions from the hub.
+    let published: Vec<_> = received
+        .iter()
+        .flatten()
+        .map(|export| {
+            service
+                .output_hub()
+                .session_next_sequence(&export.session_id)
+        })
+        .collect();
     for export in received.iter().flatten() {
         kill_session_child(export.pid);
     }
@@ -953,7 +963,7 @@ async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_wor
     );
     let exports = received.expect("every exported session arrives");
     assert_eq!(exports.len(), SESSIONS);
-    for export in &exports {
+    for (export, published) in exports.iter().zip(published) {
         let snapshot = export
             .hub_snapshot
             .as_ref()
@@ -963,9 +973,7 @@ async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_wor
             "the snapshot holds the output the reader published"
         );
         assert_eq!(
-            service
-                .output_hub()
-                .session_next_sequence(&export.session_id),
+            published,
             Some(snapshot.next_sequence),
             "the predecessor published output the snapshot of {} does not hold",
             export.session_id
