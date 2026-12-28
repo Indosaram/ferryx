@@ -66,16 +66,19 @@ Standalone background daemon managing persistent terminal PTY processes, session
   `PANE_NOT_RESTORABLE`. Closing the pane ends the process, after the close has passed its checks.
 - **Windows**: a pane whose processes are still ending is judged up to 5 s after readiness, and
   agents are also found by their resume command line. A recorded agent that is gone with nothing
-  left under its shell counts as ended.
+  left under its shell counts as ended. A child is never older than its parent (pids are reused),
+  and only an orphan of the same logon session, born after the pane's shell, may count for the pane.
 - **Older release in between** (`generation.rs`): seen by a crash-log start line without
   `continuity=1`, a `remote_sessions.json` that differs from the stamp in the records header, or a
-  newer `owner.json` of another epoch without the continuity mark. Linux and macOS clear
+  newer `owner.json` of another epoch without the continuity mark (a marked `owner.json` carries the
+  unmarked one it replaced). Linux and macOS clear
   `owner.json` with the runtime dir at reboot, leaving the first two. Running and restoring records
   then become `interrupted` (`olderVersionRan`). A handover from an older release shows it through
-  the predecessor's epoch: stored layouts are cleared and unheld records that had not ended are left
-  not running.
-- **Startup order**: load the files and plan recovery, holding the spawn and conversation claims,
-  before any client is accepted; spawn after readiness, 3 panes at a time. `attempts` is written
+  the predecessor's epoch: unheld records that had not ended are left not running, and stored layouts
+  are emptied once the new header is on disk (`layouts_stale` makes a later start finish this).
+- **Startup order**: stamp the generation header, then plan recovery, holding the spawn and
+  conversation claims, before any client is accepted; spawn after readiness, 3 panes at a time. While
+  the header cannot be written, nothing is planned and layout puts are refused. `attempts` is written
   before each spawn, and 2 attempts without 10 minutes of survival wait for an explicit retry.
   Planning also reads `paired_ssh_panes.json`, so SSH panes are not taken for unrecorded leaves.
 - **Ids**: a dead session id is never reused. A lost pane gets a new UUID; the records
@@ -83,6 +86,18 @@ Standalone background daemon managing persistent terminal PTY processes, session
   Describing or attaching a replaced id answers not-found with `details.replacementSessionId`.
 - **One resumer**: the daemon alone resumes panes marked `continuity.owned`; clients render and
   rebind them. Other panes keep the client path. Shell commands are never run again.
+- **Recorded end**: a client ends a remote pane only on its owner's word (`paneEnded` on a session
+  lookup, `endedOnTarget` in an SSH status, `exited`, or an ended continuity). A pane with no record
+  is lost and may be resumed once, through the owner's claim.
+- **Conversation claim**: a launch whose resume flags name a conversation claims it like a resume
+  does, so it cannot run twice. A fork claims nothing.
+- **Close**: a close of a replaced id follows only `recoveredFrom` links, never to a session the pane
+  was merely pointed at because it already ran the conversation.
+- **Shared layout**: a document per workspace and worktree holds tabs and pane trees whose leaves
+  name a leaf id and a backend session id, with optional metadata. A put is compare-and-set on its
+  revision. The owner rewrites replaced ids, drops removed panes and keeps leaves hidden by a pending
+  close. A paired client publishes a worktree's first document only to an owner with
+  `paneContinuityV1`.
 - **Layouts and marks**: the records are the source of replaced ids, and every start applies them
   to the layouts again. `view.rs` keeps each workspace's worktree order and its panes' unread and
   needs-input marks. A mark is keyed by layout leaf, so it survives a new session id, and goes when
@@ -96,11 +111,12 @@ Standalone background daemon managing persistent terminal PTY processes, session
 
 ### Pending paired closes
 
-A user close of a paired session is saved in `paired-close-intents.v1.json` (beside the paired SSH
+A user close of a paired session is saved, before it is sent, in `paired-close-intents.v1.json` (beside the paired SSH
 aliases, 0600 on Unix, atomic replace; a file that does not parse is renamed `.corrupt-<ms>`) and
 resent with the same request id until the owner answers. It also ends when the host is removed; a
 refusal drops it and shows the pane again. After `OPERATION_OUTCOME_UNKNOWN` it is resent only if
-the owner still lists the session, once per send, under a new id saved first. A daemon that does
+the owner still lists the session, once per send, under a new id saved first. One close per host is
+sent at a time, and the user is answered after 5 s at most while sending goes on. A daemon that does
 this advertises `pairedCloseIntentV1`;
 clients send the deferred close only then, because an older daemon just detaches the proxy. See
 `crates/ferryx-daemon/src/daemon/paired_close.rs`.
