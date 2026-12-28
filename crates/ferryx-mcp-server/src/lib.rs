@@ -6,6 +6,7 @@ pub mod stdio;
 pub mod tools;
 pub mod tools_agent;
 pub mod tools_ask_user;
+pub mod tools_browser_handoff;
 pub mod tools_quota;
 
 use crate::audit::{McpAuditEntry, McpAuditLog};

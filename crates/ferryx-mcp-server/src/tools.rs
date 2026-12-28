@@ -84,7 +84,7 @@ fn tool_def(name: &str, description: &str, input_schema: Value) -> McpToolDefini
 }
 
 pub fn tool_definitions() -> Vec<McpToolDefinition> {
-    let defs = vec![
+    let mut defs = vec![
         // Workspaces
         tool_def(
             "ferryx_workspace_list",
@@ -327,8 +327,8 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
         // Agent Account Quotas
         crate::tools_quota::tool_definition(),
     ];
-    let mut defs = defs;
     defs.extend(crate::tools_agent::agent_tool_definitions());
+    defs.extend(crate::tools_browser_handoff::browser_handoff_tool_definitions());
     defs
 }
 
@@ -514,6 +514,10 @@ pub fn dispatch_tool_call<'a>(
         }
         other => {
             if let Some(res) = crate::tools_agent::validate_agent_tool_call(other, &args) {
+                res
+            } else if let Some(res) =
+                crate::tools_browser_handoff::validate_browser_handoff_tool(other, &args)
+            {
                 res
             } else {
                 Err(McpToolError::not_found(other))

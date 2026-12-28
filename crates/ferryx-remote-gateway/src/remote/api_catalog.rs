@@ -212,6 +212,9 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/browser/engine/install", Device, "Install the headless browser engine (Control devices)."),
     route("POST", "/api/v1/browser/command", Device, "Run one whitelisted browser command."),
     route("GET", "/api/v1/browser/identify", Device, "Identify the browser session."),
+    route("POST", "/api/v1/browser/{browserId}/request-help", Device, "Request human handoff on a browser tab (Control devices)."),
+    route("POST", "/api/v1/browser/{browserId}/done-handoff", Device, "Complete or cancel a browser handoff (Control devices)."),
+    route("GET", "/api/v1/browser/{browserId}/handoff-status", Device, "Read current browser handoff status (Control devices)."),
     route("GET", "/api/v1/browser/{browserId}", Ticket, "WebSocket: browser screencast and input."),
     // Machine channels
     route("GET", "/api/v1/cloud/socket", Ticket, "WebSocket: raw forward to the host's RPC socket (machine Control devices)."),

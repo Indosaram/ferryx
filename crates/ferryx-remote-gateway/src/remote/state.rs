@@ -12,6 +12,7 @@ pub use ferryx_remote_core::state::{
     RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy, REMOTE_GATEWAY_PORT,
 };
 use parking_lot::RwLock;
+use std::collections::HashMap;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -841,6 +842,9 @@ pub struct RemoteGatewayState {
     headless_browser:
         RwLock<Option<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>>>,
     pub admission_controller: Arc<AdmissionController>,
+    /// Active and recently resolved browser handoff records keyed by `browser_id`.
+    browser_handoffs:
+        RwLock<HashMap<String, crate::remote::server::BrowserHandoffRecord>>,
     /// The daemon-owned remote desktop host behind `/api/v1/remote-desktop/*`.
     #[cfg(feature = "remote-desktop")]
     pub remote_desktop: Arc<crate::remote::remote_desktop::RemoteDesktopHost>,
@@ -1296,6 +1300,7 @@ impl RemoteGatewayState {
                 ),
             )),
             admission_controller: Arc::new(AdmissionController::new()),
+            browser_handoffs: RwLock::new(HashMap::new()),
             browser_service_epoch: AtomicU64::new(1),
             paired_hosts: RwLock::new(None),
             paired_fleet: RwLock::new(None),
@@ -1363,6 +1368,28 @@ impl RemoteGatewayState {
 
     pub fn set_browser_backend(&self, backend: Arc<dyn RemoteBrowserBackend>) {
         *self.browser_backend.write() = backend;
+    }
+
+    pub fn get_browser_handoff(
+        &self,
+        browser_id: &str,
+    ) -> Option<crate::remote::server::BrowserHandoffRecord> {
+        self.browser_handoffs.read().get(browser_id).cloned()
+    }
+
+    pub fn pending_browser_handoffs(&self) -> Vec<crate::remote::server::BrowserHandoffRecord> {
+        self.browser_handoffs
+            .read()
+            .values()
+            .filter(|record| record.status == crate::remote::server::BrowserHandoffStatus::Pending)
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_browser_handoff(&self, record: crate::remote::server::BrowserHandoffRecord) {
+        self.browser_handoffs
+            .write()
+            .insert(record.browser_id.clone(), record);
     }
 
     pub fn bump_browser_service_epoch(&self) -> u64 {
