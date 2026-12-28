@@ -245,14 +245,14 @@ export function settleLostPairedPane(
   const { workspaceId, remoteWorkspaceId } = project;
   const { sessionId, backendSessionId } = pane;
   // Only an end the owner recorded stops a resume; a pane it merely does not know stays resumable.
-  const lose = (ownerRestores = false): "lost" => {
+  const lose = (endRecorded = false): "lost" => {
     // A pane kept as ended is found again by the owner's id, which only a report may have named.
-    if (ownerRestores && lostId && stillBound()) {
+    if (endRecorded && lostId && stillBound()) {
       context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
         continuity: session?.continuity ?? null, ownerSessionId: lostId });
     }
     context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId,
-      ...(ownerRestores ? { ownerRestores } : {}) });
+      ...(endRecorded ? { endRecorded } : {}) });
     return "lost";
   };
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;

@@ -415,7 +415,6 @@ describe("paired panes whose owner restores them", () => {
       sessions: vi.fn(async () => ({ sessions: rows, completeness: "complete" })),
       // The owner holds the lost pane as closed.
       session: vi.fn(async () => { throw { code: "SESSION_NOT_FOUND", message: "gone", details: { paneEnded: "closed" } }; }),
-      session: vi.fn(async () => { throw { code: "SESSION_NOT_FOUND", message: "gone" }; }),
     };
     let emit: (status: TerminalRemoteStatus) => void = () => {};
     const stop = startPairedRemoteWatcher({

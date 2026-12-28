@@ -104,7 +104,7 @@ export function startSshRecovery(options: {
       terminalFences.add(sessionId);
       clearSlowProbe(sessionId);
       paused.delete(sessionId);
-      options.dispatch({ type: "REMOTE_SESSION_GONE", sessionId: session.id, backendSessionId: sessionId, ownerRestores: true });
+      options.dispatch({ type: "REMOTE_SESSION_GONE", sessionId: session.id, backendSessionId: sessionId, endRecorded: true });
     }
     return result;
   };
