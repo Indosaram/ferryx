@@ -34,6 +34,35 @@ pub fn remove(path: &Path, session_id: &str) -> Result<(), String> {
     })
 }
 
+/// Records in an alias file that pane `old` is now `new`. Earlier aliases of `old` follow it, so
+/// a client holding any former id reaches the current one.
+pub fn replace(path: &Path, old: &str, new: &str) -> Result<(), String> {
+    update(path, |aliases| {
+        for current in aliases.values_mut() {
+            if current == old {
+                *current = new.to_owned();
+            }
+        }
+        aliases.insert(old.to_owned(), new.to_owned());
+    })
+}
+
+/// Drops the aliases of a closed pane from an alias file and returns its former ids, so that
+/// whatever an interrupted move left recorded under them can be dropped too.
+pub fn remove_aliases_of(path: &Path, session_id: &str) -> Result<Vec<String>, String> {
+    let mut former = Vec::new();
+    update(path, |aliases| {
+        aliases.retain(|old, current| {
+            let keep = current != session_id;
+            if !keep {
+                former.push(old.clone());
+            }
+            keep
+        })
+    })?;
+    Ok(former)
+}
+
 fn update(path: &Path, change: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<(), String> {
     // A draining predecessor and its successor share this file, so the lock spans processes.
     let _lock =

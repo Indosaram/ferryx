@@ -218,6 +218,7 @@ impl DaemonServer {
                 .map(|p| p.join("ssh_hosts.json"))
                 .unwrap_or_else(daemon_ssh_store_path),
             paired_hosts: Mutex::new(None),
+            ssh_pane_moves: Default::default(),
             session_metadata: Arc::new(RwLock::new(SessionMetaTable::default())),
             provider_session_claims: Arc::new(Mutex::new(HashMap::new())),
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),

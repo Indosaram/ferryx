@@ -59,12 +59,17 @@ impl FsFault {
     }
 }
 
+/// Writes and flushes through one handle opened for writing: `sync_all` is `FlushFileBuffers` on
+/// Windows, which refuses a read-only handle.
 fn fs_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     #[cfg(test)]
     if FsFault::get() == FsFault::FailTempWrite {
         return Err(std::io::Error::other("injected temp write failure"));
     }
-    std::fs::write(path, bytes)
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn fs_rename(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -132,9 +137,6 @@ fn save_descriptors_locked(
     let tmp_seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), tmp_seq));
     fs_write(&tmp, &bytes).map_err(|e| format!("PAIRED_DESCRIPTOR_TEMP_WRITE: {e}"))?;
-    if let Ok(f) = std::fs::File::open(&tmp) {
-        let _ = f.sync_all();
-    }
     if let Err(e) = fs_rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("PAIRED_DESCRIPTOR_REPLACE: {e}"));
@@ -506,6 +508,8 @@ pub struct Runtime {
     persister: Arc<DescriptorPersister>,
     agent_sink: Arc<parking_lot::RwLock<Option<Arc<dyn crate::remote::AgentStateSink>>>>,
     installation: Mutex<()>,
+    #[cfg(any(test, feature = "test-support"))]
+    refuse_persist: AtomicBool,
     #[cfg(any(test, feature = "local-split-qa"))]
     status_events: tokio::sync::broadcast::Sender<StatusEvent>,
 }
@@ -631,6 +635,8 @@ impl Runtime {
             persister,
             agent_sink: Arc::new(parking_lot::RwLock::new(None)),
             installation: Mutex::new(()),
+            #[cfg(any(test, feature = "test-support"))]
+            refuse_persist: AtomicBool::new(false),
             #[cfg(any(test, feature = "local-split-qa"))]
             status_events: tokio::sync::broadcast::channel(128).0,
         }
@@ -1015,15 +1021,36 @@ impl Runtime {
         self.descriptors.lock().remove(id);
         self.persister.schedule_immediate();
     }
+    /// Writes the descriptors now. A runtime with persistence disabled has nothing to write.
     pub async fn flush_descriptors(&self) -> Result<(), String> {
+        self.write_descriptors().await.map(|_| ())
+    }
+    /// Like [`Self::flush_descriptors`] for a caller about to name a descriptor in another file:
+    /// succeeds only once the descriptors are on disk.
+    pub async fn persist_descriptors(&self) -> Result<(), String> {
+        match self.write_descriptors().await? {
+            true => Ok(()),
+            false => Err("PAIRED_DESCRIPTOR_STORE_UNAVAILABLE".into()),
+        }
+    }
+    /// Makes explicit descriptor writes fail, as a full or read-only disk would.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refuse_persist_for_test(&self, refuse: bool) {
+        self.refuse_persist.store(refuse, Ordering::Release);
+    }
+    async fn write_descriptors(&self) -> Result<bool, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.refuse_persist.load(Ordering::Acquire) {
+            return Err("PAIRED_DESCRIPTOR_TEMP_WRITE: refused".into());
+        }
         let descriptors = self.descriptors.clone();
         let path = self.store_path.clone();
         ferryx_foundation::task::spawn_blocking(move || {
             let _guard = PERSIST_MUTEX.lock().map_err(|error| error.to_string())?;
             let Some(path) = path.lock().clone() else {
-                return Ok(());
+                return Ok(false);
             };
-            save_descriptors_locked(&path, &descriptors.lock().clone())
+            save_descriptors_locked(&path, &descriptors.lock().clone()).map(|()| true)
         })
         .await
         .map_err(|error| error.to_string())?

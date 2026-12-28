@@ -91,7 +91,38 @@ export function startSshRecovery(options: {
   }
 
   const list = coalesceListCalls(options.list ?? listTerminalSessions);
-  const probe = options.status ?? getTerminalRemoteStatus;
+  const readStatus = options.status ?? getTerminalRemoteStatus;
+  const probe = async (sessionId: string) => {
+    const result = await readStatus(sessionId);
+    const replacement = result.paired?.replacement;
+    if (replacement && !stopped && ids.has(sessionId) && !terminalFences.has(sessionId)) {
+      followReplacement(sessionId, replacement);
+    }
+    return result;
+  };
+  // The target daemon restored the pane under a new session. The old id is finished; the rebound
+  // session gets its own recovery, and every continuation for the old one stops at the fence.
+  const followReplacement = (
+    backendId: string,
+    replacement: NonNullable<NonNullable<RemoteSessionStatusResponse["paired"]>["replacement"]>,
+  ) => {
+    const session = sessionMap.get(backendId);
+    if (!session) return;
+    terminalFences.add(backendId);
+    clearSlowProbe(backendId);
+    paused.delete(backendId);
+    const state = replacement.continuity?.state;
+    options.dispatch({
+      type: "REBIND_SESSION_BACKEND",
+      sessionId: session.id,
+      backendSessionId: replacement.sessionId,
+      daemonEpoch: replacement.daemonEpoch,
+      incarnation: replacement.incarnation,
+      recoveryKey: null,
+      // A restored agent keeps its identity; a pane reopened as a shell does not.
+      clearAgent: state === "interrupted" || state === "failed",
+    });
+  };
   const retry = options.retry ?? retryTerminalRemoteSession;
   const clock = options.clock ?? defaultRecoveryClock;
   const subscribeFn = options.subscribe ?? onTerminalRemoteStatus;

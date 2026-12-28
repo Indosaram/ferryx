@@ -241,6 +241,55 @@ describe("SSH recovery", () => {
     recovery.stop();
   });
 
+  it.each([
+    ["restored", "claude"],
+    ["interrupted", null],
+  ] as const)("moves a pane to the session its target restored (%s)", async (state, agentType) => {
+    const dispatch = vi.fn();
+    const retry = vi.fn(async () => undefined);
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async () => () => {},
+      status: async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+        paired: { state: "reconnecting", generation: 0, failure: null, replacement: {
+          sessionId: "restored", daemonEpoch: "9", incarnation: "paired:restored",
+          continuity: { state, owned: true, recoveredFrom: "target-old" },
+        } } }),
+      retry, list: async () => [],
+    });
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
+    const action = dispatch.mock.calls[0][0];
+    expect(action).toMatchObject({ type: "REBIND_SESSION_BACKEND", sessionId: "pane", backendSessionId: "restored", daemonEpoch: "9" });
+    const layout = createLayoutState();
+    const next = workspaceReducer({ worktrees: [], activeWorktreePath: "/srv", layout, sessions: { pane: session } }, action);
+    expect(next.sessions.pane).toMatchObject({ backendSessionId: "restored", incarnation: "paired:restored", lifecycle: "running" });
+    expect(next.sessions.pane.agentType ?? null).toBe(agentType);
+    expect(next.layout).toBe(layout);
+    expect(retry).not.toHaveBeenCalled();
+    recovery.stop();
+  });
+
+  it("keeps a pane reconnecting while its target is restoring or unreachable", async () => {
+    const dispatch = vi.fn();
+    const recovery = startSshRecovery({ sessions: [session], dispatch, onError: error => { throw error; },
+      subscribe: async () => () => {},
+      status: async () => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+        paired: { state: "reconnecting", generation: 0, failure: null } }),
+      list: async () => [],
+    });
+    await recovery.ready;
+    const next = workspaceReducer({ worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } },
+      dispatch.mock.calls.at(-1)![0]);
+    expect(next.sessions.pane).toMatchObject({ backendSessionId: "stable", lifecycle: "running", remoteConnectionState: "reconnecting" });
+    recovery.stop();
+  });
+
+  it("does not resume a pane a restoring target ended", () => {
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } };
+    const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", status: { ...sshAuthority, sessionId: "stable",
+      state: "expired", generation: 0, failure: { kind: "disconnected", message: "SESSION_NOT_FOUND" }, replayGap: null } });
+    expect(next.sessions.pane).toMatchObject({ backendSessionId: "stable", remoteConnectionState: "expired" });
+  });
+
   it("re-arms a pane whose proxy is not running and settles on the recovered proxy", async () => {
     const dispatch = vi.fn();
     const retry = vi.fn(async () => undefined);

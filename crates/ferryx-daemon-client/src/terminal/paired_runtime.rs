@@ -77,6 +77,21 @@ pub struct PairedSessionStatus {
     pub state: super::remote::RemoteConnectionState,
     pub generation: u64,
     pub failure: Option<super::remote::RemoteFailure>,
+    /// Set when the target restored the pane under a new session: the client moves it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<PairedReplacement>,
+}
+
+/// The paired proxy that now serves a pane whose target session was replaced.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedReplacement {
+    pub session_id: String,
+    /// The target daemon's epoch, which a proxy pane is bound to.
+    pub daemon_epoch: String,
+    pub incarnation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<crate::daemon::protocol::PaneContinuity>,
 }
 
 impl PairedSessionStatus {
@@ -89,6 +104,7 @@ impl PairedSessionStatus {
                 kind: super::remote::RemoteFailureKind::Disconnected,
                 message: "OWNER_UNAVAILABLE".into(),
             }),
+            replacement: None,
         }
     }
 }
@@ -114,6 +130,7 @@ impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
             state,
             generation: outcome.generation.unwrap_or(0),
             failure,
+            replacement: None,
         }
     }
 }

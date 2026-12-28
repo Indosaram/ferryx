@@ -1024,6 +1024,213 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
     outcome.unwrap();
 }
 
+/// A desktop daemon holding one SSH pane on a session that its target has since replaced with
+/// `restored`.
+struct RestoredPane {
+    desktop: DaemonServer,
+    old: String,
+    restored: m::Session,
+}
+
+const RESTORED_PROJECT: &str = "ssh:restored-project";
+
+async fn restored_pane(
+    fixture: &Fixture,
+    root: &Path,
+    workspace: &Path,
+    store: &Path,
+) -> anyhow::Result<RestoredPane> {
+    let host = fixture.pair().await?;
+    let workspace_id = register_workspace(&fixture.host_state, workspace).await?;
+    let client = MachineClient::new();
+    let create = || async {
+        let created = client
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: Operation::CreateSession {
+                        request: m::CreateSessionRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id: workspace_id.clone(),
+                            worktree: None,
+                            worktree_path: None,
+                            cols: 80,
+                            rows: 24,
+                            inherit_from_session_id: None,
+                            cwd_relative: None,
+                            startup: m::Startup::Shell,
+                            shell: None,
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+        match created.result {
+            OperationResult::CreateSession(session) => Ok(session),
+            other => anyhow::bail!("expected a session, got {other:?}"),
+        }
+    };
+    let lost = create().await?;
+    let restored = create().await?;
+
+    let desktop_root = root.join("desktop-daemon");
+    let mut desktop = DaemonServer::new_with_paths(
+        Some(desktop_root.join("config")),
+        Some(desktop_root.join("auth")),
+    );
+    desktop.set_paired_hosts_for_test(fixture.paired_service.clone());
+    let terminal = desktop.terminal_service();
+    terminal.paired().set_store_path(store.to_path_buf());
+    let sessions = desktop.session_service();
+    let proxy = Proxy::new(
+        Descriptor {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            target: lost.target.clone(),
+            after_sequence: None,
+        },
+        terminal.output_hub().clone(),
+    )
+    .unwrap();
+    let old = terminal.paired().install(proxy).unwrap();
+    sessions.record_ssh_paired_pane_for_test(&old, RESTORED_PROJECT);
+    Ok(RestoredPane {
+        desktop,
+        old,
+        restored,
+    })
+}
+
+async fn rebind(pane: &RestoredPane) -> anyhow::Result<String> {
+    pane.desktop
+        .session_service()
+        .rebind_paired_ssh_pane(&pane.old, &pane.restored)
+        .await
+        .map_err(|error| anyhow::anyhow!("rebind: {}", error.message))
+}
+
+fn ssh_target_project(root: &Path) -> std::path::PathBuf {
+    let workspace = std::fs::canonicalize(root)
+        .unwrap()
+        .join("ssh-target-project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    workspace
+}
+
+fn stored_descriptor_ids(store: &Path) -> Vec<String> {
+    let stored: std::collections::BTreeMap<String, Descriptor> =
+        serde_json::from_slice(&std::fs::read(store).unwrap()).unwrap();
+    stored.into_keys().collect()
+}
+
+/// The target restored a pane under a new session: the desktop's pane moves to it, the stored
+/// descriptor names the new target, and a repeated move answers with the same pane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_moves_an_ssh_pane_to_the_session_its_target_restored() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+
+        let current = rebind(&pane).await?;
+        let again = rebind(&pane).await?;
+
+        assert_eq!(current, again);
+        assert_ne!(current, pane.old);
+        assert_eq!(stored_descriptor_ids(&store), vec![current.clone()]);
+        let descriptor = pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&current)
+            .expect("descriptor of the restored pane");
+        assert_eq!(descriptor.target, pane.restored.target);
+        assert_eq!(
+            pane.desktop.session_service().durable_ssh_panes_for_test(),
+            std::collections::BTreeMap::from([(current, RESTORED_PROJECT.to_owned())])
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// The new descriptor cannot be written: the pane stays as it was, and the next attempt moves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_keeps_the_ssh_pane_when_its_new_descriptor_cannot_be_saved() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let sessions = pane.desktop.session_service();
+        let terminal = pane.desktop.terminal_service();
+        let before = sessions.durable_ssh_panes_for_test();
+        terminal.paired().refuse_persist_for_test(true);
+
+        assert!(rebind(&pane).await.is_err());
+
+        assert_eq!(sessions.durable_ssh_panes_for_test(), before);
+        assert!(sessions.durable_ssh_aliases_for_test().is_empty());
+        assert!(terminal.paired().descriptor(&pane.old).is_some());
+
+        terminal.paired().refuse_persist_for_test(false);
+        let current = rebind(&pane).await?;
+        assert_eq!(stored_descriptor_ids(&store), vec![current]);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// A client that missed the move closes the pane by its old id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_route_closes_the_restored_session_through_the_old_pane_id() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let store = root.path().join("paired_descriptors.json");
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let pane = restored_pane(&fixture, root.path(), &workspace, &store).await?;
+        let current = rebind(&pane).await?;
+        let sessions = pane.desktop.session_service();
+
+        sessions
+            .close_for_test(&pane.old)
+            .await
+            .map_err(|error| anyhow::anyhow!("close: {error}"))?;
+
+        let remaining = fixture.host.terminal_service().list_sessions();
+        assert!(
+            !remaining.contains(&pane.restored.target.session_id),
+            "closing the old id must end the restored PTY: {remaining:?}"
+        );
+        assert!(sessions.durable_ssh_aliases_for_test().is_empty());
+        assert!(sessions.durable_ssh_panes_for_test().is_empty());
+        assert!(pane
+            .desktop
+            .terminal_service()
+            .paired()
+            .descriptor(&current)
+            .is_none());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// A close the target never confirmed must not forget the pane: with the host unreachable the
 /// stored descriptor and the durable record stay, so a later close or Remove Project retries it
 /// instead of orphaning a running PTY.
