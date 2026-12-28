@@ -46,6 +46,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "run",
     "cloud",
     "notify",
+    "agent-accounts",
 ];
 
 /// A positional argument.
@@ -1034,6 +1035,23 @@ pub const CATALOG: &[Command] = &[
             ("0", "ok"),
             ("1", "failure reading notification diagnostics or settings"),
             ("2", "usage error"),
+        ],
+    },
+    Command {
+        name: "agent-accounts",
+        summary: "Inspect remaining Claude and Codex account quotas on this host or a paired remote host",
+        output: "text or json (--json)",
+        subcommands: &[sub!(
+            "quota",
+            &[],
+            &[value!("--host"), value!("--provider"), JSON],
+        )],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "failure reading local or remote account quotas"),
+            ("2", "usage error"),
+            ("3", "paired host not found"),
+            ("4", "refused or unauthorized"),
         ],
     },
 ];

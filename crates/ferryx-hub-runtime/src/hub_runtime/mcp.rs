@@ -348,6 +348,96 @@ impl ferryx_hub::mcp::CronDeliverRoute for DaemonCronDeliverRoute {
 /// `requestId` returns its result).
 pub struct DaemonOwnerRoute;
 
+pub struct DaemonAccountQuotaRoute;
+
+#[async_trait::async_trait]
+impl ferryx_hub::mcp::AccountQuotaRoute for DaemonAccountQuotaRoute {
+    async fn read_quota(
+        &self,
+        host: Option<&str>,
+        provider: Option<&str>,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let provider_filter = match provider {
+            None => None,
+            Some("claude") => Some(crate::agent_accounts::AccountProvider::Claude),
+            Some("codex") => Some(crate::agent_accounts::AccountProvider::Codex),
+            Some(other) => {
+                return Err(format!(
+                    "INVALID_PARAMS: unsupported provider `{other}` (expected `claude` or `codex`)"
+                ));
+            }
+        };
+        let now_ms = crate::agent_accounts::now_ms();
+        match host {
+            None | Some("local") => {
+                let quota = ferryx_foundation::blocking::run_blocking(move || {
+                    let store = crate::agent_accounts::AgentAccountStore::from_env()?;
+                    let file = store.load()?;
+                    let view = crate::agent_accounts::accounts_view(file, now_ms);
+                    Ok(crate::agent_accounts::project_accounts_quota(
+                        view,
+                        "local",
+                        provider_filter,
+                        now_ms,
+                    ))
+                })
+                .await
+                .map_err(|e| format!("ACCOUNT_QUOTA_ERROR: {}", e.message))?;
+                serde_json::to_value(&quota).map_err(|e| format!("SERIALIZE_ERROR: {e}"))
+            }
+            Some(host_ref_name) => {
+                let wait = ferryx_daemon_client::daemon::client::daemon_restart_wait_from_env();
+                let client = crate::daemon::DaemonClient::existing_only(wait);
+                let hosts = client
+                    .paired_host_list()
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                let resolved = ferryx_paired_host_runtime::host_ref::resolve_host(
+                    &hosts,
+                    host_ref_name,
+                )
+                .map_err(|miss| format!("{}: {}", miss.code, miss.message))?;
+                let response = client
+                    .paired_host_operation(
+                        ferryx_daemon_client::paired_host::client::OperationRequest {
+                            host_id: resolved.host_id.clone(),
+                            generation: resolved.generation,
+                            operation:
+                                ferryx_daemon_client::paired_host::client::Operation::AgentAccounts,
+                        },
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "REMOTE_QUOTA_FAILED: remote host `{}` returned {}",
+                            resolved.host_id, e.code
+                        )
+                    })?;
+                let raw_view = match response.result {
+                    ferryx_daemon_client::paired_host::client::OperationResult::AgentAccounts(v) => v,
+                    _ => {
+                        return Err(
+                            "INTERNAL: unexpected paired-host result for agent-accounts".to_owned(),
+                        );
+                    }
+                };
+                let view: crate::agent_accounts::AgentAccountsView =
+                    serde_json::from_value(raw_view).map_err(|_| {
+                        "INVALID_REMOTE_RESPONSE: remote host returned an invalid agent-accounts payload"
+                            .to_owned()
+                    })?;
+                let quota = crate::agent_accounts::project_accounts_quota(
+                    view,
+                    resolved.host_id,
+                    provider_filter,
+                    now_ms,
+                );
+                serde_json::to_value(&quota).map_err(|e| format!("SERIALIZE_ERROR: {e}"))
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl ferryx_hub::mcp::OwnerRoute for DaemonOwnerRoute {
     async fn forward(
@@ -537,6 +627,7 @@ pub fn run_mcp(args: &[String]) -> i32 {
             tracker_token: config.tracker_owner_token.unwrap_or_default(),
             owner_route: Some(Arc::new(DaemonOwnerRoute)),
             cron_deliver: Some(Arc::new(DaemonCronDeliverRoute::new(tracker_addr))),
+            account_quota: Some(Arc::new(DaemonAccountQuotaRoute)),
             // This process runs no hub generation: its writes wake nothing here, and the
             // daemon's dispatcher and scheduler pick them up on their rescans.
             runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),

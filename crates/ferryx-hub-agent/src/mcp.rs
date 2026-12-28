@@ -36,6 +36,9 @@ pub struct McpContext {
     /// Forwards explicit cron `deliver_output` tool calls to the running hub daemon's
     /// `POST /api/cron/runs/{run_id}/deliver` endpoint.
     pub cron_deliver: Option<Arc<dyn CronDeliverRoute>>,
+    /// Reads redacted Claude/Codex agent account quotas for local or paired remote hosts.
+    /// When `None`, local reads fall back directly to `<FERRYX_DATA_DIR>/agent-accounts.json`.
+    pub account_quota: Option<Arc<dyn AccountQuotaRoute>>,
 }
 
 impl McpContext {
@@ -44,6 +47,23 @@ impl McpContext {
         self.cron_deliver = Some(route);
         self
     }
+
+    /// Attaches a daemon route for reading local and remote agent account quotas.
+    pub fn with_account_quota(mut self, route: Arc<dyn AccountQuotaRoute>) -> Self {
+        self.account_quota = Some(route);
+        self
+    }
+}
+
+/// Where `ferryx_agent_accounts_quota` reads local or paired remote account quotas when wired
+/// to the daemon runtime.
+#[async_trait::async_trait]
+pub trait AccountQuotaRoute: Send + Sync {
+    async fn read_quota(
+        &self,
+        host: Option<&str>,
+        provider: Option<&str>,
+    ) -> std::result::Result<Value, String>;
 }
 
 /// Where `supervisor.request` writes go when the MCP process is not the authority itself:
@@ -488,6 +508,17 @@ pub fn tool_list() -> Vec<Value> {
                 &["path", "reference"],
             ),
         ),
+        (
+            "ferryx_agent_accounts_quota",
+            "Inspect remaining Claude and Codex agent account quotas (fiveHourRemainingPct, weeklyRemainingPct, resetsAtMs, and QuotaStatus) on this host or a paired remote host. Never returns credentials, tokens, cookies, or local home paths.",
+            strict_schema(
+                json!({
+                    "host": {"type": "string", "description": "Optional paired host id, label, or machine id; omit for local host"},
+                    "provider": {"type": "string", "enum": ["claude", "codex"], "description": "Optional provider filter"}
+                }),
+                &[],
+            ),
+        ),
     ];
     tools
         .into_iter()
@@ -537,7 +568,8 @@ async fn call_tool(
     // it to the holder); agent tools act on this machine's panes through the daemon.
     if let Some(refusal) = crate::holder::standby_refusal() {
         let routed = (name == "supervisor.request" && context.owner_route.is_some())
-            || (name == "deliver_output" && context.cron_deliver.is_some());
+            || (name == "deliver_output" && context.cron_deliver.is_some())
+            || name == "ferryx_agent_accounts_quota";
         if !routed && !name.starts_with("agents.") {
             return Err(RpcError::server(format!(
                 "{}: {}",
@@ -1076,6 +1108,7 @@ async fn call_standard_tool(
         }
         "message_context" => message_context(context, args).await,
         "deliver_output" => deliver_output(context, args).await,
+        "ferryx_agent_accounts_quota" => agent_accounts_quota(context, args).await,
         other => Err(format!("unknown tool {other}")),
     }
 }
@@ -1352,6 +1385,352 @@ async fn supervisor_request(
         .map_err(fail)
 }
 
+const CODEX_PROBE_CADENCE_MS: u64 = 300_000;
+const CLAUDE_PROBE_CADENCE_MS: u64 = 900_000;
+
+fn is_safe_probe_code(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn quota_redaction_patterns() -> &'static [regex::Regex] {
+    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            r"(?i)\b(?:authorization\s*:\s*)?bearer\s+[A-Za-z0-9._~+/=-]{6,}",
+            r"(?i)\b(?:set-)?cookie\s*:\s*[^\r\n;]+(?:;[^\r\n]+)*",
+            r#"(?i)\b(?:access_token|refresh_token|id_token|oauth_token|api_key|apikey|sessionkey|session_key|session_token|client_secret|password|passwd|secret|token)\s*[:=]\s*[^\s,;\"']+"#,
+            r"\bsk-ant-[A-Za-z0-9_-]{8,}",
+            r"\bsk-[A-Za-z0-9_-]{12,}",
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}",
+            r"\bxox[baprs]-[A-Za-z0-9-]{10,}",
+            r"\bAIza[0-9A-Za-z_-]{16,}",
+            r"\bya29\.[0-9A-Za-z._-]{12,}",
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+            r#"(?i)[A-Z]:[\\/][^\s\"'<>|]+"#,
+            r#"\\\\[^\s\"'<>|]+"#,
+            r#"(?i)%(?:USERPROFILE|APPDATA|LOCALAPPDATA|HOMEPATH|HOMEDRIVE)%(?:[\\/][^\s\"'<>|]*)?"#,
+            r#"/(?:Users|home|root|var/folders|private|tmp|opt|etc)/[^\s\"'<>|]+"#,
+            r#"~[\\/][^\s\"'<>|]+"#,
+            r#"(?i)\baccount-homes[\\/][^\s\"'<>|]+"#,
+        ]
+        .into_iter()
+        .map(|pat| regex::Regex::new(pat).expect("valid redaction regex"))
+        .collect()
+    })
+}
+
+fn redact_quota_text(raw: &str) -> String {
+    let mut cleaned = raw.replace(['\r', '\n', '\0'], " ");
+    for pattern in quota_redaction_patterns() {
+        cleaned = pattern.replace_all(&cleaned, "[REDACTED]").into_owned();
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > 160 {
+        let mut out: String = trimmed.chars().take(157).collect();
+        out.push_str("...");
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn redact_probe_field(raw: &str, fallback: &str) -> String {
+    if is_safe_probe_code(raw) {
+        return raw.to_owned();
+    }
+    let redacted = redact_quota_text(raw);
+    if redacted.is_empty() || redacted == "[REDACTED]" {
+        fallback.to_owned()
+    } else {
+        redacted
+    }
+}
+
+fn sanitize_quota_status_value(status: Value) -> Value {
+    let Some(mut obj) = status.as_object().cloned() else {
+        return json!({"state": "unknown"});
+    };
+    let state = obj
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    match state.as_str() {
+        "fresh" | "stale" | "unknown" | "probeDisabled" => json!({"state": state}),
+        "probeBlocked" => {
+            let reason = obj
+                .remove("reason")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            json!({
+                "state": "probeBlocked",
+                "reason": redact_probe_field(&reason, "PROBE_BLOCKED_REDACTED"),
+            })
+        }
+        "probeError" => {
+            let code = obj
+                .remove("code")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            json!({
+                "state": "probeError",
+                "code": redact_probe_field(&code, "PROBE_ERROR_REDACTED"),
+            })
+        }
+        _ => json!({"state": "unknown"}),
+    }
+}
+
+fn sanitize_quota_payload_value(mut payload: Value) -> Value {
+    if let Some(accounts) = payload.get_mut("accounts").and_then(Value::as_array_mut) {
+        for account in accounts.iter_mut() {
+            if let Some(obj) = account.as_object_mut() {
+                obj.remove("homeDirName");
+                obj.remove("home_dir_name");
+                if let Some(label) = obj.get("label").and_then(Value::as_str) {
+                    obj.insert("label".into(), Value::String(redact_quota_text(label)));
+                }
+                if let Some(status) = obj.remove("status") {
+                    obj.insert("status".into(), sanitize_quota_status_value(status));
+                }
+            }
+        }
+    }
+    payload
+}
+
+fn project_local_agent_accounts_file(
+    raw: Value,
+    host: &str,
+    provider_filter: Option<&str>,
+    now_ms: u64,
+) -> Value {
+    let profiles = raw
+        .get("profiles")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut accounts = Vec::new();
+    for profile in profiles {
+        let Some(obj) = profile.as_object() else {
+            continue;
+        };
+        let provider = obj.get("provider").and_then(Value::as_str).unwrap_or("");
+        if let Some(filter) = provider_filter {
+            if provider != filter {
+                continue;
+            }
+        }
+        let cadence_ms = if provider == "claude" {
+            CLAUDE_PROBE_CADENCE_MS
+        } else {
+            CODEX_PROBE_CADENCE_MS
+        };
+        let quota_blocked_until_ms = obj
+            .get("quotaBlockedUntilMs")
+            .and_then(Value::as_u64)
+            .filter(|&until| now_ms < until);
+        let quota_blocked = quota_blocked_until_ms.is_some();
+        let claude_probe_opt_in = obj
+            .get("claudeUsageProbeOptIn")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let (
+            five_hour_remaining_pct,
+            weekly_remaining_pct,
+            resets_at_ms,
+            weekly_resets_at_ms,
+            sampled_at_ms,
+            status,
+        ) = if let Some(quota) = obj.get("lastQuota").and_then(Value::as_object) {
+            let sampled_at = quota.get("sampledAtMs").and_then(Value::as_u64).unwrap_or(0);
+            let raw_status = quota
+                .get("status")
+                .cloned()
+                .unwrap_or_else(|| json!({"state": "unknown"}));
+            let is_fresh = raw_status.get("state").and_then(Value::as_str) == Some("fresh");
+            let effective_status =
+                if is_fresh && now_ms.saturating_sub(sampled_at) > cadence_ms.saturating_mul(3) {
+                    json!({"state": "stale"})
+                } else {
+                    sanitize_quota_status_value(raw_status)
+                };
+            (
+                quota.get("fiveHourRemainingPct").and_then(Value::as_f64),
+                quota.get("weeklyRemainingPct").and_then(Value::as_f64),
+                quota.get("resetsAtMs").and_then(Value::as_u64),
+                quota.get("weeklyResetsAtMs").and_then(Value::as_u64),
+                Some(sampled_at),
+                effective_status,
+            )
+        } else {
+            let default_status = if provider == "claude" && !claude_probe_opt_in {
+                json!({"state": "probeDisabled"})
+            } else {
+                json!({"state": "unknown"})
+            };
+            (None, None, None, None, None, default_status)
+        };
+
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "id".into(),
+            Value::String(
+                obj.get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+        );
+        entry.insert("provider".into(), Value::String(provider.to_owned()));
+        entry.insert(
+            "label".into(),
+            Value::String(redact_quota_text(
+                obj.get("label").and_then(Value::as_str).unwrap_or_default(),
+            )),
+        );
+        entry.insert(
+            "enabled".into(),
+            Value::Bool(obj.get("enabled").and_then(Value::as_bool).unwrap_or(true)),
+        );
+        entry.insert("quotaBlocked".into(), Value::Bool(quota_blocked));
+        if let Some(until) = quota_blocked_until_ms {
+            entry.insert("quotaBlockedUntilMs".into(), json!(until));
+        }
+        entry.insert(
+            "fiveHourRemainingPct".into(),
+            five_hour_remaining_pct.map_or(Value::Null, |v| json!(v)),
+        );
+        entry.insert(
+            "weeklyRemainingPct".into(),
+            weekly_remaining_pct.map_or(Value::Null, |v| json!(v)),
+        );
+        entry.insert(
+            "resetsAtMs".into(),
+            resets_at_ms.map_or(Value::Null, |v| json!(v)),
+        );
+        if let Some(weekly_resets) = weekly_resets_at_ms {
+            entry.insert("weeklyResetsAtMs".into(), json!(weekly_resets));
+        }
+        if let Some(sampled) = sampled_at_ms {
+            entry.insert("sampledAtMs".into(), json!(sampled));
+        }
+        entry.insert("status".into(), status);
+        accounts.push(Value::Object(entry));
+    }
+
+    let mut fallback_chains = serde_json::Map::new();
+    if let Some(chains) = raw.get("fallbackChains").and_then(Value::as_object) {
+        for (provider, ids) in chains {
+            if let Some(filter) = provider_filter {
+                if provider != filter {
+                    continue;
+                }
+            }
+            fallback_chains.insert(provider.clone(), ids.clone());
+        }
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("host".into(), Value::String(host.to_owned()));
+    if let Some(filter) = provider_filter {
+        out.insert("providerFilter".into(), Value::String(filter.to_owned()));
+    }
+    out.insert("accounts".into(), Value::Array(accounts));
+    out.insert("fallbackChains".into(), Value::Object(fallback_chains));
+    Value::Object(out)
+}
+
+async fn read_local_agent_accounts_quota(
+    provider_filter: Option<String>,
+) -> std::result::Result<Value, String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    ferryx_foundation::blocking::run_blocking(move || {
+        let data_dir = ferryx_foundation::worktree_naming::data_dir_with_env(|key| {
+            std::env::var_os(key)
+        })
+        .ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal(
+                "LOCAL_STORAGE_UNAVAILABLE: could not resolve Ferryx data directory",
+            )
+        })?;
+        let store_path = data_dir.join("agent-accounts.json");
+        let raw = match std::fs::read_to_string(&store_path) {
+            Ok(text) => serde_json::from_str::<Value>(&text).map_err(|err| {
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "ACCOUNT_STORE_CORRUPT: {err}"
+                ))
+            })?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                json!({"version": 1, "profiles": [], "fallbackChains": {}})
+            }
+            Err(err) => {
+                return Err(ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "ACCOUNT_STORE_READ_FAILED: {err}"
+                )))
+            }
+        };
+        Ok(project_local_agent_accounts_file(
+            raw,
+            "local",
+            provider_filter.as_deref(),
+            now_ms,
+        ))
+    })
+    .await
+    .map_err(|err| err.message)
+}
+
+async fn agent_accounts_quota(
+    context: &McpContext,
+    args: &Value,
+) -> std::result::Result<Value, String> {
+    let host = args
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provider = match args.get("provider").and_then(Value::as_str) {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower != "claude" && lower != "codex" {
+                    return Err(format!(
+                        "INVALID_PROVIDER: expected 'claude' or 'codex', got '{trimmed}'"
+                    ));
+                }
+                Some(lower)
+            }
+        }
+        None => None,
+    };
+
+    if let Some(route) = &context.account_quota {
+        let value = route
+            .read_quota(host, provider.as_deref())
+            .await?;
+        return Ok(sanitize_quota_payload_value(value));
+    }
+
+    if let Some(host_id) = host {
+        return Err(format!(
+            "ACCOUNT_QUOTA_REMOTE_UNAVAILABLE: remote host '{host_id}' requires an active daemon account-quota route"
+        ));
+    }
+
+    read_local_agent_accounts_quota(provider).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1387,6 +1766,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let send = |session: &str| {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agents.send",
@@ -1435,6 +1815,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let drive = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lane.drive",
             "arguments":{"key":"ledger"}}});
@@ -1476,6 +1857,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let standby = Some(crate::holder::standby_failure(
             Some("mach-b"),
@@ -1509,6 +1891,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let args = json!({"channelId":"C1", "text":"요청한 문서가 승인됐습니다.",
             "topic":"document:alpha", "state":"approved"});
@@ -1572,6 +1955,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let listed = dispatch(
             &context,
@@ -1609,6 +1993,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         }
     }
 
@@ -1741,6 +2126,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let tools = tool_list();
         // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2);
@@ -1774,6 +2160,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         // Inside a Ferryx pane nothing is applied.
         let in_pane = apply_owner_directive(&context, &json!({"text": "메일 알림 꺼"}), true).await;
@@ -1861,6 +2248,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let wait = |arguments: Value| {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -1926,6 +2314,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": arguments}});
         let set = dispatch(
@@ -1969,6 +2358,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let call = |arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": "lane_goal_set", "arguments": arguments}});
         let first = dispatch(
@@ -2046,6 +2436,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": arguments}});
         let text = |response: &Value| -> Value {
@@ -2098,6 +2489,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: Some(route.clone()),
             cron_deliver: None,
+            account_quota: None,
         };
         for (action, payload) in [("approve", json!({})), ("pause", json!({}))] {
             let call_args = json!({"requestId": format!("mcp-{action}"), "goalId": goal_id, "expectedRevision": 1,
@@ -2272,6 +2664,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
         let response = dispatch(
             &context,
@@ -2472,6 +2865,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
 
         let call = |id: u64, name: &str, arguments: Value| {
@@ -2694,6 +3088,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
 
         crate::holder::scope_standby(
@@ -2838,6 +3233,7 @@ mod tests {
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
+            account_quota: None,
         };
 
         // Tool is listed in tools/list.
@@ -2928,6 +3324,270 @@ mod tests {
                 "daily digest".to_owned(),
                 Some(vec!["slack".to_owned(), "telegram:4242".to_owned()])
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_quota_tool_is_advertised_and_validates_provider() {
+        let pool = crate::storage::memory().await.unwrap();
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let ctx = McpContext {
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("s1")),
+            pool,
+            runtime,
+            meta_session_id: "meta-quota".to_owned(),
+            tracker_token: "tok".to_owned(),
+            owner_route: None,
+            cron_deliver: None,
+            account_quota: None,
+        };
+
+        let listed = dispatch(
+            &ctx,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == "ferryx_agent_accounts_quota"),
+            "ferryx_agent_accounts_quota must be listed in hub MCP tools/list"
+        );
+
+        let invalid = dispatch(
+            &ctx,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "ferryx_agent_accounts_quota",
+                    "arguments": { "provider": "gemini" }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("INVALID_PROVIDER"),
+            "{invalid}"
+        );
+    }
+
+    #[test]
+    fn accounts_quota_projects_all_status_states_and_redacts_secrets_and_paths() {
+        let now_ms = 10_000_000_u64;
+        let raw = json!({
+            "version": 1,
+            "profiles": [
+                {
+                    "id": "codex-fresh",
+                    "provider": "codex",
+                    "label": "Work /Users/alice/.codex/auth.json",
+                    "homeDirName": "codex-fresh-secret-dir",
+                    "enabled": true,
+                    "lastQuota": {
+                        "fiveHourRemainingPct": 82.5,
+                        "weeklyRemainingPct": 64.0,
+                        "resetsAtMs": 10_500_000,
+                        "sampledAtMs": 9_950_000,
+                        "status": {"state": "fresh"}
+                    }
+                },
+                {
+                    "id": "codex-stale",
+                    "provider": "codex",
+                    "label": "Stale account",
+                    "homeDirName": "codex-stale-dir",
+                    "enabled": true,
+                    "lastQuota": {
+                        "fiveHourRemainingPct": 40.0,
+                        "weeklyRemainingPct": 20.0,
+                        "resetsAtMs": 10_600_000,
+                        "sampledAtMs": 1_000_000,
+                        "status": {"state": "fresh"}
+                    }
+                },
+                {
+                    "id": "codex-unknown",
+                    "provider": "codex",
+                    "label": "No reading yet",
+                    "homeDirName": "codex-unknown-dir",
+                    "enabled": true
+                },
+                {
+                    "id": "claude-disabled",
+                    "provider": "claude",
+                    "label": "Claude opt-out",
+                    "homeDirName": "claude-disabled-dir",
+                    "enabled": true,
+                    "claudeUsageProbeOptIn": false
+                },
+                {
+                    "id": "claude-blocked",
+                    "provider": "claude",
+                    "label": "Claude blocked",
+                    "homeDirName": "claude-blocked-dir",
+                    "enabled": true,
+                    "claudeUsageProbeOptIn": true,
+                    "lastQuota": {
+                        "sampledAtMs": 9_990_000,
+                        "status": {
+                            "state": "probeBlocked",
+                            "reason": "Authorization: Bearer sk-ant-secret1234567890 Cookie: sessionKey=abc123 path=/home/bob/.claude/creds.json"
+                        }
+                    }
+                },
+                {
+                    "id": "claude-error",
+                    "provider": "claude",
+                    "label": "Claude error",
+                    "homeDirName": "claude-error-dir",
+                    "enabled": true,
+                    "claudeUsageProbeOptIn": true,
+                    "lastQuota": {
+                        "sampledAtMs": 9_990_000,
+                        "status": {
+                            "state": "probeError",
+                            "code": "C:\\Users\\bob\\AppData\\Roaming\\claude\\token.json refresh_token=rt_secret_999"
+                        }
+                    }
+                }
+            ],
+            "fallbackChains": {
+                "codex": ["codex-fresh", "codex-stale"],
+                "claude": ["claude-blocked"]
+            }
+        });
+
+        let projected = project_local_agent_accounts_file(raw, "local", None, now_ms);
+        let serialized = projected.to_string();
+        for forbidden in [
+            "homeDirName",
+            "codex-fresh-secret-dir",
+            "/Users/alice",
+            "/home/bob",
+            "C:\\Users\\bob",
+            "sk-ant-secret1234567890",
+            "sessionKey=abc123",
+            "rt_secret_999",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "projected quota payload leaked '{forbidden}': {serialized}"
+            );
+        }
+
+        let accounts = projected["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 6);
+        assert_eq!(accounts[0]["fiveHourRemainingPct"], json!(82.5));
+        assert_eq!(accounts[0]["weeklyRemainingPct"], json!(64.0));
+        assert_eq!(accounts[0]["resetsAtMs"], json!(10_500_000));
+        assert_eq!(accounts[0]["status"]["state"], json!("fresh"));
+        assert_eq!(accounts[1]["status"]["state"], json!("stale"));
+        assert_eq!(accounts[2]["status"]["state"], json!("unknown"));
+        assert_eq!(accounts[3]["status"]["state"], json!("probeDisabled"));
+        assert_eq!(accounts[4]["status"]["state"], json!("probeBlocked"));
+        assert_eq!(accounts[5]["status"]["state"], json!("probeError"));
+    }
+
+    #[tokio::test]
+    async fn accounts_quota_forwards_to_route_and_sanitizes_remote_payload() {
+        use std::sync::Mutex;
+
+        struct FakeQuotaRoute {
+            calls: Mutex<Vec<(Option<String>, Option<String>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AccountQuotaRoute for FakeQuotaRoute {
+            async fn read_quota(
+                &self,
+                host: Option<&str>,
+                provider: Option<&str>,
+            ) -> std::result::Result<Value, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((host.map(str::to_owned), provider.map(str::to_owned)));
+                Ok(json!({
+                    "host": host.unwrap_or("local"),
+                    "providerFilter": provider,
+                    "accounts": [{
+                        "id": "c1",
+                        "provider": "claude",
+                        "label": "Remote /Users/secret/home",
+                        "homeDirName": "must-be-stripped",
+                        "enabled": true,
+                        "quotaBlocked": false,
+                        "fiveHourRemainingPct": 55.0,
+                        "weeklyRemainingPct": 70.0,
+                        "resetsAtMs": 123456789,
+                        "status": {
+                            "state": "probeBlocked",
+                            "reason": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456"
+                        }
+                    }],
+                    "fallbackChains": { "claude": ["c1"] }
+                }))
+            }
+        }
+
+        let pool = crate::storage::memory().await.unwrap();
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let route = Arc::new(FakeQuotaRoute {
+            calls: Mutex::new(Vec::new()),
+        });
+        let ctx = McpContext {
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("s1")),
+            pool,
+            runtime,
+            meta_session_id: "meta-quota-route".to_owned(),
+            tracker_token: "tok".to_owned(),
+            owner_route: None,
+            cron_deliver: None,
+            account_quota: None,
+        }
+        .with_account_quota(route.clone());
+
+        let resp = dispatch(
+            &ctx,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "ferryx_agent_accounts_quota",
+                    "arguments": { "host": "mac-mini", "provider": "claude" }
+                }
+            }),
+        )
+        .await;
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("must-be-stripped"), "{text}");
+        assert!(!text.contains("/Users/secret/home"), "{text}");
+        assert!(!text.contains("eyJhbGciOiJIUzI1NiJ9"), "{text}");
+
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["host"], json!("mac-mini"));
+        assert_eq!(parsed["accounts"][0]["fiveHourRemainingPct"], json!(55.0));
+        assert_eq!(parsed["accounts"][0]["weeklyRemainingPct"], json!(70.0));
+        assert_eq!(parsed["accounts"][0]["resetsAtMs"], json!(123456789));
+        assert_eq!(
+            parsed["accounts"][0]["status"]["state"],
+            json!("probeBlocked")
+        );
+
+        let recorded = route.calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![(Some("mac-mini".to_owned()), Some("claude".to_owned()))]
         );
     }
 }

@@ -26,6 +26,9 @@ pub struct OperationRequest {
 )]
 pub enum Operation {
     Capabilities,
+    /// Reads this paired host's redacted agent account profiles and quota snapshots
+    /// (`GET /api/v1/agent-accounts`).
+    AgentAccounts,
     Directories {
         path: Option<String>,
         include_hidden: bool,
@@ -288,6 +291,7 @@ pub struct OperationResponse {
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum OperationResult {
     Capabilities(m::Capabilities),
+    AgentAccounts(serde_json::Value),
     Directories(m::Directories),
     DiscoverRepos(DiscoveredRepos),
     Projects(projects::Projects),
@@ -498,6 +502,9 @@ impl Operation {
         match self {
             Self::Capabilities => {
                 path = "capabilities";
+            }
+            Self::AgentAccounts => {
+                path = "agent-accounts";
             }
             Self::Resources => {
                 path = "resources";

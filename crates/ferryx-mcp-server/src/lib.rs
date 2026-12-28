@@ -6,6 +6,7 @@ pub mod stdio;
 pub mod tools;
 pub mod tools_agent;
 pub mod tools_ask_user;
+pub mod tools_quota;
 
 use crate::audit::{McpAuditEntry, McpAuditLog};
 use crate::config::{generate_bearer_token, load_config, mask_token, save_config, McpConfig};

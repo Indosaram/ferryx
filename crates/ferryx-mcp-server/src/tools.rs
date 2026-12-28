@@ -324,6 +324,8 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
         ),
         // Universal Agent Ask-User (backed by AgentControlOp::Ask)
         crate::tools_ask_user::tool_definition(),
+        // Agent Account Quotas
+        crate::tools_quota::tool_definition(),
     ];
     let mut defs = defs;
     defs.extend(crate::tools_agent::agent_tool_definitions());
@@ -506,6 +508,9 @@ pub fn dispatch_tool_call<'a>(
         "ferryx_notification_send" => require_non_empty_str(&args, "title").map(|_| ()),
         crate::tools_ask_user::TOOL_NAME => {
             crate::tools_ask_user::parse_and_validate_args(&args).map(|_| ())
+        }
+        crate::tools_quota::TOOL_AGENT_ACCOUNTS_QUOTA => {
+            crate::tools_quota::validate_args(&args).map(|_| ())
         }
         other => {
             if let Some(res) = crate::tools_agent::validate_agent_tool_call(other, &args) {
