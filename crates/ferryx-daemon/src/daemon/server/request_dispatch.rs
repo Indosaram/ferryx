@@ -1595,7 +1595,7 @@ impl DaemonServer {
                 }) => {
                     // A replaced id closes the pane that stands for it now.
                     let requested = session_id;
-                    let session_id = self.session_service.current_pane_id(&requested).await;
+                    let session_id = self.session_service.close_pane_id(&requested).await;
                     self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");

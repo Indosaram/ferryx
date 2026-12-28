@@ -537,7 +537,11 @@ pub(crate) fn name_current_ids(tabs: &mut [SharedTab], records: &BTreeMap<String
                 backend_session_id, ..
             } = leaf
             {
-                if records.contains_key(backend_session_id.as_str()) {
+                // A closed pane's leaf keeps its own id, so that it goes with the pane.
+                let open = records
+                    .get(backend_session_id.as_str())
+                    .is_some_and(|record| record.state != PaneState::Closed);
+                if open {
                     *backend_session_id = current_id_in(records, backend_session_id);
                 }
             }

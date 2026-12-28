@@ -1790,6 +1790,13 @@ async fn close_of_a_pane_restored_under_another_id(with_target: bool) {
         replaced.state = crate::daemon::pane_continuity::store::PaneState::Restoring;
         replaced.replacement_id = Some(remote.clone());
         owner.pane_records.stage(replaced);
+        // A restore says so on the pane it made; that is what a close may follow.
+        let mut restored = owner
+            .pane_records
+            .get(&remote)
+            .ok_or_else(|| anyhow::anyhow!("the owner has no record of the pane"))?;
+        restored.recovered_from = Some(lost.clone());
+        owner.pane_records.stage(restored);
         let listing = owner
             .machine_sessions_routed(crate::scoped_contracts::Epoch(1))
             .await
@@ -1857,6 +1864,66 @@ async fn a_close_the_owner_journaled_but_never_marked_ends_the_restored_pane() {
 #[tokio::test]
 async fn a_close_without_a_terminal_ends_the_pane_that_replaced_it() {
     close_of_a_pane_restored_under_another_id(false).await;
+}
+
+#[tokio::test]
+async fn closing_a_pane_pointed_at_a_live_session_leaves_that_session_running() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (_desktop, _local, remote) = pane_on_host(&fixture, root.path()).await?;
+        let owner = fixture.host.session_service();
+        let waiting = uuid::Uuid::new_v4().to_string();
+        owner
+            .put_layout_for(
+                "ws",
+                None,
+                0,
+                vec![leaf_tab("a", &waiting), leaf_tab("b", &remote)],
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("seed"))?;
+        // Recovery found the conversation running in `remote` and only pointed the pane at it.
+        let mut pointed = owner
+            .pane_records
+            .get(&remote)
+            .ok_or_else(|| anyhow::anyhow!("the owner has no record of the pane"))?;
+        pointed.session_id = waiting.clone();
+        pointed.state = crate::daemon::pane_continuity::store::PaneState::Restoring;
+        pointed.replacement_id = Some(remote.clone());
+        pointed.processes.clear();
+        owner.pane_records.stage(pointed);
+
+        // What the daemon's own `Close` does with a pane that has no process.
+        match owner.close_with(&waiting, true).await {
+            Ok(()) => {}
+            Err(crate::terminal::PtyError::SessionNotFound(_)) => {
+                owner.pane_records.close_absent(&waiting).await?
+            }
+            Err(error) => return Err(error.into()),
+        }
+        owner.remove_panes_of(vec![waiting.clone()]).await;
+
+        anyhow::ensure!(
+            fixture.host.terminal_service().list_sessions().contains(&remote),
+            "the session the user did not close was ended"
+        );
+        let closed = owner.pane_records.get(&waiting).map(|record| record.state);
+        anyhow::ensure!(
+            closed == Some(crate::daemon::pane_continuity::store::PaneState::Closed),
+            "the closed pane's record is {closed:?}"
+        );
+        let tabs = owner.layout_for("ws", None).tabs;
+        anyhow::ensure!(
+            tabs.len() == 1 && tabs[0] == leaf_tab("b", &remote),
+            "the layout is {tabs:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
 }
 
 #[tokio::test]
