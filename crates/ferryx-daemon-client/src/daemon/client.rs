@@ -6542,6 +6542,27 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
+    /// Reopens a failed or interrupted pane that has no process.
+    pub async fn retry_pane_restore(&self, session_id: &str) -> Result<(), IpcError> {
+        let resp = self
+            .send_request(DaemonRequest::RetryPaneRestore {
+                session_id: session_id.to_string(),
+            })
+            .await?;
+
+        match resp {
+            DaemonResponse::RetryPaneRestoreOk => Ok(()),
+            DaemonResponse::Error { message, code, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message)
+                    .with_details(serde_json::json!({ "code": code })))
+            }
+            _ => Err(IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unexpected daemon response",
+            )),
+        }
+    }
+
     pub async fn resume_terminal(&self, session_id: &str) -> Result<(), IpcError> {
         let resp = self
             .send_request(DaemonRequest::Resume {

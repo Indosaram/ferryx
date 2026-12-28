@@ -265,6 +265,7 @@ import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { settleLostPairedPane } from "./lib/pairedPaneRebind";
+import { isOwnerManagedPane } from "./lib/paneContinuity";
 import { reconnectAgentSession } from "./lib/agentReconnect";
 import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
 import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
@@ -2473,6 +2474,8 @@ function WorkspaceApp({
       const deadSessions = Object.values(restoredState.sessions).filter(
         (session) =>
           (session.backendSessionId === null || isStandbyBackendSessionId(session.backendSessionId)) &&
+          // The owning daemon restores these panes itself.
+          !isOwnerManagedPane(session) &&
           ((!isRemoteWorkspaceId(session.workspaceId) && !isPairedWorkspaceId(session.workspaceId)) ||
             // A remote pane whose backend was confirmed gone resumes its agent like a local one.
             session.backendUnavailableReason === REMOTE_SESSION_GONE_REASON),

@@ -558,6 +558,7 @@ export type LiveSessionInventoryItem =
       running?: boolean;
       affirmativeExit?: boolean;
       recoveryAuthority?: RecoveryAuthorityEvidence | null;
+      continuity?: import("./types").PaneContinuity | null;
     };
 
 export type LiveSessionInventory =
@@ -600,7 +601,7 @@ export function deserializeWorkspaceState(
   const fallbackProfileId = browserSettings.defaultProfileId;
 
   let globalLiveEpoch: string | null = null;
-  const liveSessionMap = new Map<string, { daemonEpoch: string | null; running: boolean; incarnation?: string | null; recoveryAuthority?: RecoveryAuthorityEvidence | null }>();
+  const liveSessionMap = new Map<string, { daemonEpoch: string | null; running: boolean; incarnation?: string | null; recoveryAuthority?: RecoveryAuthorityEvidence | null; continuity?: import("./types").PaneContinuity | null }>();
   const hasLiveSessionQuery = liveBackendSessionIds !== null && liveBackendSessionIds !== undefined;
   let isAuthoritative = hasLiveSessionQuery;
   if (typeof liveBackendSessionIds === "object" && liveBackendSessionIds !== null) {
@@ -660,6 +661,7 @@ export function deserializeWorkspaceState(
             running: isRunning,
             incarnation: item.incarnation ?? null,
             recoveryAuthority: item.recoveryAuthority ?? null,
+            continuity: item.continuity ?? null,
           });
         }
       }
@@ -678,6 +680,7 @@ export function deserializeWorkspaceState(
             running: isRunning,
             incarnation: item.incarnation ?? null,
             recoveryAuthority: item.recoveryAuthority ?? null,
+            continuity: item.continuity ?? null,
           });
         }
       }
@@ -698,7 +701,17 @@ export function deserializeWorkspaceState(
   const knownWorktreePaths = new Set(worktrees.map((wt) => wt.path));
 
   const sessions: Record<string, TerminalSession> = {};
-  for (const [mapKey, sess] of Object.entries(ws.terminalSessions || {})) {
+  for (const [mapKey, persisted] of Object.entries(ws.terminalSessions || {})) {
+    // A saved local pane whose session the daemon replaced restores as the current one.
+    const savedId = persisted.backendSessionId;
+    const replaced = ws.target?.kind !== "ssh" && ws.target?.kind !== "pairedDaemon" && !workspaceId.startsWith("ssh:") &&
+      savedId && !liveSessionMap.has(savedId)
+      ? [...liveSessionMap].find(([, row]) => row.continuity?.recoveredFrom === savedId)
+      : undefined;
+    const sess = replaced
+      ? { ...persisted, backendSessionId: replaced[0], daemonEpoch: replaced[1].daemonEpoch,
+          incarnation: replaced[1].incarnation ?? null, lastOutputSequence: null }
+      : persisted;
     const localSessionId = sess.localSessionId || mapKey || sess.sessionId || "";
     if (!localSessionId) continue;
     const savedBackendSessionId = isV2 ? (sess.backendSessionId ?? null) : (sess.backendSessionId ?? sess.sessionId ?? null);
@@ -923,6 +936,9 @@ export function deserializeWorkspaceState(
       agentType: migratedAgentType,
       agentSessionId,
       providerSession: restoredProviderSession,
+      ...(!isSshSession && !isPairedSession && persistedBackendSessionId && liveSessionMap.get(persistedBackendSessionId)?.continuity
+        ? { continuity: liveSessionMap.get(persistedBackendSessionId)!.continuity }
+        : {}),
       reconnectLifecycle: isBlockedConflict ? "failed" : "idle",
       reconnectError: isBlockedConflict
         ? {

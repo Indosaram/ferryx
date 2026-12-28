@@ -19,7 +19,7 @@ import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrows
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
 import { browserStore } from "./browserStore";
-import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalFocus, onNativeTerminalTitle, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
+import { closeTerminal, describeTerminal, DEFAULT_WORKSPACE_ID, discoverAgentProviderSession, getTerminalCwd, onNativeTerminalAgentState, onNativeTerminalFocus, onNativeTerminalTitle, replacementSessionId, retryPaneRestore, spawnTerminal, toIpcError, waitForTerminalExit, type SpawnTerminalRequest } from "../lib/tauri";
 import * as tauriIpc from "../lib/tauri";
 import { onAgentSpawned, type AgentSpawnedEvent } from "../lib/agentSpawned";
 import { ensureTerminalEvents, terminalEventBus } from "../lib/terminalEvents";
@@ -107,6 +107,7 @@ import { createLayoutState, createTabForPaneContent, getFocusedGroupId, getGroup
 import { collectLeafIds, type PaneDirection, type PaneView, type ResolvedSeam } from "./paneTree";
 import { moveTabIntoPaneSplit } from "./tabPaneDrop";
 import { hasRecentObservationInteraction } from "../lib/observationInteraction";
+import { planLocalPaneUpdate, type LocalPaneRow, type NamedReplacement } from "../lib/localPaneRebind";
 import { formatRecoveryKey, RecoveryScheduler, type AuthorityCorrectionReceipt, type RecoveryClock } from "../lib/sessionRecovery";
 
 const LAST_TAB_EXIT_TIMEOUT_MS = 5_000;
@@ -484,6 +485,47 @@ export function requestLocalRecoveryAdmission(workspaceId: string, frontendSessi
   return () => { if (!live) return; live = false; owner?.requesters.delete(finish); unsubscribe(); };
 }
 
+/**
+ * Applies the daemon's session rows to every loaded local workspace, open or parked, so a restored
+ * pane moves to its new session without being viewed.
+ */
+function followLocalPaneRows(rows: readonly LocalPaneRow[], named?: NamedReplacement): void {
+  for (const [workspaceId, state] of listWorkspaceSnapshots()) {
+    if (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId)) continue;
+    let changed = false;
+    for (const session of Object.values(state.sessions)) {
+      const action = planLocalPaneUpdate(session, rows, named);
+      if (!action) continue;
+      applyLocalRecovery(workspaceId, action);
+      changed = true;
+    }
+    const next = getWorkspaceSnapshot(workspaceId);
+    if (!changed || !next || !persistLocalRecovery) continue;
+    void persistLocalRecovery(workspaceId, next, () => getWorkspaceSnapshot(workspaceId) === next)
+      // A newer state replaced this one and is saved by its own writer.
+      .catch((error: unknown) => switchDebug("pane.rebind.persist-skipped", { workspaceId, error: String(error) }));
+  }
+}
+
+async function listLocalPaneRows(): Promise<readonly LocalPaneRow[]> {
+  const list = optionalTauriFn("listTerminalSessions") as WorkspaceServices["listTerminalSessions"];
+  return (await list?.()) ?? [];
+}
+
+const localPaneRetries = new Map<string, Promise<void>>();
+
+/** The user's Retry of a failed or interrupted local pane; repeated clicks share one request. */
+export function retryLocalPaneRestore(sessionId: string): Promise<void> {
+  let retry = localPaneRetries.get(sessionId);
+  if (!retry) {
+    retry = retryPaneRestore(sessionId)
+      .then(async () => followLocalPaneRows(await listLocalPaneRows()))
+      .finally(() => localPaneRetries.delete(sessionId));
+    localPaneRetries.set(sessionId, retry);
+  }
+  return retry;
+}
+
 function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void): void {
   if (reconcilingLocalRecovery) return;
   if (!persistLocalRecovery && localRecoveryOwners.size === 0 && localRecoveryReceipts.size === 0) return;
@@ -563,6 +605,24 @@ function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void
             details = await describeTerminal(session.backendSessionId!);
           } catch (error) {
             if (!fresh()) return { kind: "cancelled" };
+            const replacement = replacementSessionId(error);
+            if (replacement || isConfirmedLocalAbsence(error)) {
+              const rows = await listLocalPaneRows();
+              if (!fresh()) return { kind: "cancelled" };
+              followLocalPaneRows(rows, replacement ? { from: session.backendSessionId!, to: replacement } : undefined);
+              if (!fresh()) return { kind: "cancelled" };
+              const continuity = getWorkspaceSnapshot(workspaceId)?.sessions[session.id]?.continuity;
+              // The daemon is still bringing this pane back: neither absent nor to be replaced.
+              if (replacement || continuity?.state === "restoring") {
+                absentStreak = 0;
+                if (continuity?.state !== "restoring") {
+                  applyLocalRecovery(workspaceId, { type: "PANE_CONTINUITY", sessionId: session.id,
+                    backendSessionId: session.backendSessionId, continuity: { state: "restoring", owned: true },
+                    reconnecting: true });
+                }
+                return { kind: "retryable", reason: "owner_unknown", error };
+              }
+            }
             if (!isConfirmedLocalAbsence(error)) { absentStreak = 0; throw error; }
             absentStreak += 1;
             if (absentStreak < LOCAL_ABSENCE_CONFIRMATIONS) return { kind: "retryable", reason: "owner_unknown", error };
@@ -574,6 +634,15 @@ function reconcileLoadedLocalRecovery(join?: (owner: LocalRecoveryOwner) => void
           absentStreak = 0;
           if (!fresh()) return { kind: "cancelled" };
           if (!details || details.sessionId !== session.backendSessionId || details.isPairedProxy) return { kind: "retryable", reason: "owner_unknown" };
+          // The daemon keeps this pane but has no process for it: show why and offer Retry.
+          if (!details.running && (details.continuity?.state === "failed" || details.continuity?.state === "interrupted")) {
+            applyLocalRecovery(workspaceId, { type: "PANE_CONTINUITY", sessionId: session.id,
+              backendSessionId: session.backendSessionId, continuity: details.continuity, reconnecting: false });
+            applyLocalRecovery(workspaceId, { type: "SESSION_CONFIRMED_ABSENT", sessionId: session.id,
+              backendSessionId: session.backendSessionId!, key: admissionKey, token: admissionToken });
+            return getWorkspaceSnapshot(workspaceId)?.sessions[session.id]?.lifecycle === "exited"
+              ? { kind: "exited" } : { kind: "cancelled" };
+          }
           if (session.incarnation && details.incarnation && session.incarnation !== details.incarnation) return { kind: "blocked", reason: "identity_conflict" };
           const authority = details.recoveryAuthority;
           if (authority?.status === "blocked" || authority?.status === "identity_conflict" || authority?.status === "correction_required") return { kind: "blocked", reason: "identity_conflict", error: authority };
@@ -1093,9 +1162,10 @@ export type WorkspaceAction =
       /** What the owner reported about a pane that is not lost, or why it has no process. */
       type: "PANE_CONTINUITY";
       sessionId: string;
-      backendSessionId: string;
+      backendSessionId: string | null;
       continuity: import("../lib/types").PaneContinuity | null;
-      ownerSessionId: string;
+      /** The paired owner's id of the session; absent for a local pane. */
+      ownerSessionId?: string;
       reconnecting: boolean;
     }
   | { type: "REMOTE_SESSION_EXITED"; sessionId: string; backendSessionId: string }
@@ -5555,7 +5625,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return { ...state, sessions: { ...state.sessions, [session.id]: {
         ...session,
         continuity: action.continuity,
-        ownerSessionId: action.ownerSessionId,
+        ...(action.ownerSessionId ? { ownerSessionId: action.ownerSessionId } : {}),
         ...(action.reconnecting
           ? { remoteConnectionState: "reconnecting" as const, recoveryState: null, backendUnavailableReason: null }
           : {}),
@@ -6066,6 +6136,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         delete nextRebind.ownerSessionId;
         delete nextRebind.continuity;
       }
+      if (action.continuity !== undefined) nextRebind.continuity = action.continuity;
       if (action.ownerSessionId) {
         nextRebind.ownerSessionId = action.ownerSessionId;
         nextRebind.continuity = action.continuity ?? null;

@@ -272,6 +272,8 @@ export type TerminalDescribeResult = {
   cols: number;
   rows: number;
   running: boolean;
+  /** See `Session.continuity`; absent from older daemons. */
+  continuity?: import("./types").PaneContinuity | null;
   startSequence?: number | null;
   endSequence?: number | null;
   /** Milliseconds since the daemon last read PTY output. Null/absent = unknown. */
@@ -1307,6 +1309,11 @@ function runTerminalList(): Promise<TerminalSessionSummary[]> {
 
 export async function getTerminalRemoteStatus(sessionId: string): Promise<import("./types").RemoteSessionStatusResponse> {
   return invokeCommand("cmd_terminal_remote_status", { sessionId });
+}
+
+/** Asks the local daemon to reopen a failed or interrupted pane that has no process. */
+export async function retryPaneRestore(sessionId: string): Promise<void> {
+  await invokeCommand<void>("cmd_terminal_retry_pane_restore", { sessionId });
 }
 
 export async function retryTerminalRemoteSession(sessionId: string): Promise<

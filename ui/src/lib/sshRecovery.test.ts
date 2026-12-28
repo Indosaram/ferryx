@@ -142,6 +142,13 @@ describe("SSH recovery", () => {
     });
   });
 
+  it("keeps the target's continuity, so the client does not resume a pane the target restores", () => {
+    const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } };
+    const next = workspaceReducer(state, { type: "REBIND_SESSION_BACKEND", sessionId: "pane", backendSessionId: "restored",
+      clearAgent: false, continuity: { state: "restored", owned: true } });
+    expect(next.sessions.pane.continuity).toEqual({ state: "restored", owned: true });
+  });
+
   it("does not preserve agent references when an arbitrary different SSH backend is assigned", () => {
     const state: WorkspaceState = { worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session } };
     const next = workspaceReducer(state, { type: "REBIND_SESSION_BACKEND", sessionId: "pane", backendSessionId: "different" });

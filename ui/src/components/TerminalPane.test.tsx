@@ -37,6 +37,12 @@ vi.mock("./NativeTerminalPane", async (importOriginal) => {
   };
 });
 
+const retryPaneRestore = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock("../state/workspaceStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../state/workspaceStore")>()),
+  retryLocalPaneRestore: retryPaneRestore,
+}));
+
 vi.mock("./TerminalSearchOverlay", () => ({
   TerminalSearchOverlay: vi.fn(({ sessionId, onClose }) => (
     <div data-testid="terminal-search-overlay" data-session-id={sessionId} onClick={onClose} />
@@ -82,6 +88,18 @@ function seedPairedProject(): void {
 }
 
 describe("TerminalPane native routing contract", () => {
+  it("offers Retry on a pane its daemon could not restore and starts nothing itself", () => {
+    const session = createExitedSession({ lastBackendSessionId: "lost-backend",
+      continuity: { state: "failed", owned: true, reason: "spawn_failed" } });
+    const onReconnect = vi.fn(async () => undefined);
+    render(<TerminalPane session={session} active={true} onReconnect={onReconnect} />);
+
+    expect(screen.getByTestId("pane-restore-failed")).toHaveTextContent("spawn_failed");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retryPaneRestore).toHaveBeenCalledWith("lost-backend");
+    expect(onReconnect).not.toHaveBeenCalled();
+  });
+
   it("automatically resumes a local conversation after confirmed process loss", () => {
     const session = createExitedSession({ recoveryState: { phase: "exited", reason: "absent" } });
     const onReconnect = vi.fn(async () => undefined);

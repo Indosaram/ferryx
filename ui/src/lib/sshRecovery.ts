@@ -119,6 +119,7 @@ export function startSshRecovery(options: {
       daemonEpoch: replacement.daemonEpoch,
       incarnation: replacement.incarnation,
       recoveryKey: null,
+      continuity: replacement.continuity ?? null,
       // A restored agent keeps its identity; a pane reopened as a shell does not.
       clearAgent: state === "interrupted" || state === "failed",
     });

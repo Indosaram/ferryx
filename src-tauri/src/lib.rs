@@ -3051,6 +3051,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_terminal_resize,
         cmd_terminal_remote_status,
         cmd_terminal_remote_retry,
+        cmd_terminal_retry_pane_restore,
         cmd_terminal_remote_write,
         cmd_terminal_remote_resize,
         cmd_terminal_signal,

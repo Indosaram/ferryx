@@ -9,7 +9,8 @@ import {
   registerSessionSnapshot,
   setSessionSleeping,
 } from "../lib/sessionLifecycle";
-import { getHostBootTimeMs, isTauriRuntime, listTerminalSessions, loadSession } from "../lib/tauri";
+import { describeTerminal, getHostBootTimeMs, isTauriRuntime, listTerminalSessions, loadSession } from "../lib/tauri";
+import { resolveReplacedSessions } from "../lib/localPaneRebind";
 import { defaultTauriTransport } from "../lib/terminalTransport/tauriTransport";
 import { isTerminalTab, type PersistedWorkspaceSession } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
@@ -103,7 +104,7 @@ export type UseWorkspaceRestoreOptions = {
   enabled?: boolean;
 };
 
-export async function defaultListLiveBackendSessionIds(): Promise<Array<{ sessionId: string; daemonEpoch?: string | null; incarnation?: string | null; worktreePath?: string | null; running?: boolean }>> {
+export async function defaultListLiveBackendSessionIds(): Promise<Array<{ sessionId: string; daemonEpoch?: string | null; incarnation?: string | null; worktreePath?: string | null; running?: boolean; continuity?: import("../lib/types").PaneContinuity | null }>> {
   if (isTauriRuntime()) {
     const liveSummaries = await listTerminalSessions();
     return liveSummaries.map((candidate) => ({
@@ -112,6 +113,7 @@ export async function defaultListLiveBackendSessionIds(): Promise<Array<{ sessio
       incarnation: candidate.incarnation ?? null,
       worktreePath: candidate.worktreePath ?? null,
       running: candidate.running ?? true,
+      ...(candidate.continuity ? { continuity: candidate.continuity } : {}),
     }));
   }
   const liveSessions = await defaultTauriTransport.listSessions();
@@ -219,7 +221,7 @@ export async function preloadWorkspaceSnapshots(
     const restoredState = deserializeWorkspaceState(
       workspaceId,
       persistedSession,
-      liveBackendIds,
+      await resolveReplacedSessions(workspaceId, persistedSession, liveBackendIds, describeTerminal),
       { hostBootMs },
     );
     if (!restoredState) {
@@ -374,7 +376,9 @@ export function useWorkspaceRestore({
               : typeof liveBackendIds,
         });
 
-        const restoredState = deserializeWorkspaceState(workspaceId, session, liveBackendIds, { hostBootMs });
+        const inventory = await resolveReplacedSessions(workspaceId, session, liveBackendIds, describeTerminal);
+        if (cancelled) return;
+        const restoredState = deserializeWorkspaceState(workspaceId, session, inventory, { hostBootMs });
         if (cancelled) return;
 
         const hasRestoredTabs =
