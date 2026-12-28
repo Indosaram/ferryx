@@ -7,7 +7,7 @@ use super::recovery::{living_agent, process_alive, REASON_PROCESS_SURVIVED};
 use super::shell::unrecorded_pane;
 use super::store::{PaneKind, PaneProcess, PaneRecord, PaneState};
 use crate::daemon::protocol::{
-    DaemonResponse, DaemonSessionDetails, PaneContinuityState, TerminalStartup,
+    DaemonResponse, DaemonSessionDetails, PaneContinuity, PaneContinuityState, TerminalStartup,
 };
 use crate::daemon::session_service::{
     launched_conversation, wire_worktree, DaemonSessionService, SpawnError, RESTORE_SPAWN,
@@ -431,6 +431,23 @@ impl DaemonSessionService {
         }
     }
 
+    /// The continuity of a processless row: what [`Self::processless_pane`] judged, which can
+    /// be ahead of the stored record.
+    fn processless_continuity(
+        &self,
+        session_id: &str,
+        judged: &PaneRecord,
+    ) -> Option<PaneContinuity> {
+        let mut continuity = self.pane_continuity_of(session_id)?;
+        if self.pane_records.get(session_id).is_some() {
+            continuity.state = judged.continuity.state;
+            if continuity.reason.as_deref() != Some("notSaved") {
+                continuity.reason.clone_from(&judged.continuity.reason);
+            }
+        }
+        Some(continuity)
+    }
+
     pub(crate) fn processless_ids(&self) -> Vec<String> {
         let mut ids: BTreeSet<String> = self
             .pane_continuity
@@ -480,6 +497,7 @@ impl DaemonSessionService {
             Err(_) if record.cwd.is_empty() => ".".into(),
             Err(_) => record.cwd.clone(),
         };
+        let continuity = self.processless_continuity(session_id, &record);
         Some(Session {
             title: None,
             agent_type: record.agent_type,
@@ -501,7 +519,7 @@ impl DaemonSessionService {
             pid: None,
             thread_title: None,
             foreground: None,
-            continuity: self.pane_continuity_of(session_id),
+            continuity,
         })
     }
 
@@ -523,13 +541,14 @@ impl DaemonSessionService {
             ),
             None => {
                 let record = self.processless_pane(session_id)?;
+                let continuity = self.processless_continuity(session_id, &record);
                 (
                     record.workspace_id,
                     record.worktree,
                     record.cwd,
                     record.cols,
                     record.rows,
-                    self.pane_continuity_of(session_id),
+                    continuity,
                 )
             }
         };
