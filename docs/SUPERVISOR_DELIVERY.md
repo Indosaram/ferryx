@@ -136,5 +136,10 @@ message (inside a longer message it is not a command):
   is kept, and the files are named. A folder that is ignored as a whole counts as build output and
   is **deleted with the tree**: do not keep your own files in one.
 - **Windows has no guard.**
+- **Pull request mode is not verified against real GitHub.** It passed with a real agent against a
+  stub `gh` and a local origin. Watch the first pull request it delivers.
+- **A recovered model error can count as a failed run.** The bundled fap-drivers keeps an error the
+  agent already retried and recovered from, so a finished run may be reported as failed and run
+  again. Fix: https://github.com/sisyphuslabs/fap-drivers/pull/118, not yet in the pinned version.
 - Ferryx never stashes, resets, force pushes, merges with admin rights, deploys or releases, and it
   does not import GitHub issues into the backlog.
