@@ -951,13 +951,9 @@ async fn a_start_does_not_wait_for_the_closes_of_a_removed_project() {
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let restarted = host.start_registered();
-    restarted
-        ._server
-        .session_router
-        .add_legacy_peer(Arc::new(ferryx_daemon::daemon::proxy::LegacyPeer::new(
-            socket,
-            vec!["older".into()],
-        )));
+    restarted._server.session_router.add_legacy_peer(Arc::new(
+        ferryx_daemon::daemon::proxy::LegacyPeer::new(socket, vec!["older".into()]),
+    ));
     assert!(restarted.plan().await.is_empty());
     // Nobody was asked to close anything, and nothing was ended.
     assert_eq!(

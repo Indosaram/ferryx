@@ -2410,10 +2410,7 @@ impl DaemonSessionService {
             .layouts()
             .removals
             .contains(workspace_id)
-            && self
-                .finish_recorded_removals()
-                .await
-                .contains(workspace_id)
+            && self.finish_recorded_removals().await.contains(workspace_id)
     }
 
     pub fn agent_state_hub(&self) -> Arc<AgentStateHub> {
@@ -6154,8 +6151,7 @@ impl DaemonSessionService {
         // that leaves the project with its layout. One cut off or failing here keeps its record
         // and is finished from it.
         self.forget_workspace_panes(workspace_id).await?;
-        self.clear_removals([workspace_id.to_owned()].into())
-            .await
+        self.clear_removals([workspace_id.to_owned()].into()).await
     }
 
     /// Forgets the layouts of a workspace and closes its panes; see
