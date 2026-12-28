@@ -1,8 +1,10 @@
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../lib/nativeWindowFocus", () => ({ getNativeWindowFocused: () => true }));
 
+import * as attention from "../lib/attentionStore";
+import * as tauri from "../lib/tauri";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import { createFakeViewOwner, whenViews } from "../test/fakeViewOwner";
 import { createLayoutState } from "./layout";
@@ -45,6 +47,25 @@ describe("useOwnerPaneMarks", () => {
     await whenViews(workspaceViewStore, () => Object.keys(workspaceViewStore.getSnapshot().unreadKeys).length > 0);
 
     expect(workspaceViewStore.getSnapshot().unreadKeys).toEqual({ [worktreeActivityKey("daemon:ws", "/repo")]: true });
+  });
+
+  it("leaves a newer prompt alone when an older episode was read elsewhere", async () => {
+    const markSessionSeen = vi.fn();
+    vi.spyOn(attention, "getAttentionSnapshot").mockReturnValue({
+      items: [{ key: { type: "session", backendSessionId: "b1" }, episodeId: "prompt:2", state: "pending" }],
+    } as unknown as ReturnType<typeof attention.getAttentionSnapshot>);
+    vi.spyOn(attention, "isAttentionItemActive").mockReturnValue(true);
+    const dispatch = vi.spyOn(tauri, "dispatchAttentionAction").mockResolvedValue(undefined as never);
+    const owner = createFakeViewOwner("daemon:ws", { marks: [{ ...mark, episodeId: "prompt:1", readAt: 1 }] });
+    renderHook(() => useOwnerPaneMarks({
+      enabled: false, projects: [], workspaceId: "daemon:ws", state, parked: [], viewing: false, markSessionSeen,
+    }));
+    workspaceViewStore.follow([owner.owner]);
+    await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().views["daemon:ws"] !== undefined);
+    await act(async () => {});
+
+    expect(markSessionSeen).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("marks the viewed pane read when the native window has focus and the webview does not", async () => {
