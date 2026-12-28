@@ -1734,10 +1734,17 @@ async fn a_group_change_reaches_the_running_memory_driver() {
     use crate::hub_runtime::memory_sync;
     let machine = Machine::opening().await;
     let data = machine.home.path().join("data");
+    // The daemon loads the store of the bot it starts with in a task of its own. Loads take turns,
+    // so this one waits for a load under way: it may have read the process's home already, and
+    // would open that home's bot in `data` once the paths are set. Without paths no store opens,
+    // so the answer does not matter. A load that starts later reads this machine's home.
+    let _ = within(
+        "the daemon's first memory load ends",
+        memory_sync::reload_active_bot(),
+    )
+    .await;
     memory_sync::use_test_paths(Some((machine.home.path().to_owned(), data.clone())));
-    // Before the starter: the daemon loads the store of the bot it starts with in a task of its
-    // own, which this may overtake. The unhost waits for a load under way, and a later one finds
-    // the group of its time running.
+    // Before the starter: a load that starts later finds the group of its time running.
     machine.ask(json!({"action": "unhost"})).await.unwrap();
     let drivers: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
     let log = Arc::clone(&drivers);
