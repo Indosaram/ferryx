@@ -1244,7 +1244,7 @@ async fn a_close_whose_answer_was_lost_is_resent_with_its_id_after_a_restart_and
         let pending = sessions.close_intents().await;
         anyhow::ensure!(
             pending.len() == 1 && pending[0].request_id == first,
-            "{pending:?}"
+            "the unanswered close is not kept on disk with its request id: {pending:?}"
         );
         *owner.workspace_service.transaction_probe.write() = None;
         drop(release);
@@ -1263,17 +1263,39 @@ async fn a_close_whose_answer_was_lost_is_resent_with_its_id_after_a_restart_and
         let executed = outcome_of(&first)
             .filter(|record| record.completed_at.is_some())
             .ok_or_else(|| anyhow::anyhow!("the close is not journaled as run"))?;
-        anyhow::ensure!(!fixture.host.terminal_service().list_sessions().contains(&remote));
+        anyhow::ensure!(
+            !fixture.host.terminal_service().list_sessions().contains(&remote),
+            "the owner's session outlived its journaled close"
+        );
         drop(sessions);
         drop(desktop);
 
         let desktop = desktop_daemon(&fixture, root.path());
         let sessions = desktop.session_service();
-        let (second, ()) =
+        // A journaled id is answered from the journal and never reaches the close hook.
+        let (replays, mut replayed_ids) = tokio::sync::mpsc::unbounded_channel();
+        *owner.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase: &str| {
+            if let Some(id) = phase.strip_prefix("sessionReplayed:") {
+                let _ = replays.send(id.to_owned());
+            }
+        }));
+        let (ran_again, ()) =
             answer_until(&mut held, Ok(()), sessions.flush_close_intents()).await?;
+        *owner.workspace_service.transaction_probe.write() = None;
+        let second: Vec<String> = std::iter::from_fn(|| replayed_ids.try_recv().ok()).collect();
 
-        anyhow::ensure!(second == [first.clone()], "{second:?}");
-        anyhow::ensure!(sessions.close_intents().await.is_empty());
+        anyhow::ensure!(
+            second == [first.clone()],
+            "the restarted daemon did not resend the same id once: {second:?}"
+        );
+        anyhow::ensure!(
+            ran_again.is_empty(),
+            "the owner ran the resent close instead of replaying it: {ran_again:?}"
+        );
+        anyhow::ensure!(
+            sessions.close_intents().await.is_empty(),
+            "the replayed answer did not clear the intent"
+        );
         let replayed = outcome_of(&first).ok_or_else(|| anyhow::anyhow!("record gone"))?;
         anyhow::ensure!(
             (replayed.status, replayed.completed_at) == (executed.status, executed.completed_at),

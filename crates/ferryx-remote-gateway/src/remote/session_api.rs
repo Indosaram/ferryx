@@ -383,6 +383,13 @@ async fn mutation(
             if record.kind != kind || record.digest != digest {
                 return Err(failure("REQUEST_CONFLICT", &id));
             }
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let probe = services.workspaces.transaction_probe.read().clone();
+                if let Some(probe) = probe {
+                    probe(&format!("sessionReplayed:{id}"));
+                }
+            }
             return Ok(replay(record));
         }
         if let Some(session_id) = &close_id {
