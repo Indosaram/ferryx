@@ -1690,9 +1690,13 @@ const MachineSection = memo(function MachineSection({
   );
 });
 
+function closeAndRemovePanes(backendSessionId: string) {
+  return closeTerminal(backendSessionId, { removePanes: true });
+}
+
 export function SystemResourcesDialog({
   onClose,
-  killSession = closeTerminal,
+  killSession = closeAndRemovePanes,
   now = Date.now,
   workingAgents,
   diskFreeMinGb,

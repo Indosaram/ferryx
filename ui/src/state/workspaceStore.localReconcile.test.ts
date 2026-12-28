@@ -26,11 +26,16 @@ import type { RecoveryClock } from "../lib/sessionRecovery";
 const describeTerminalMock = vi.fn();
 const listTerminalSessionsMock = vi.fn(async (): Promise<unknown[]> => []);
 const retryPaneRestoreMock = vi.fn(async (_id: string): Promise<void> => undefined);
+let localPanesChanged: (() => void) | null = null;
 vi.mock("../lib/tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/tauri")>()),
   describeTerminal: (id: string) => describeTerminalMock(id),
   listTerminalSessions: () => listTerminalSessionsMock(),
   retryPaneRestore: (id: string) => retryPaneRestoreMock(id),
+  onLocalPanesChanged: async (handler: () => void) => {
+    localPanesChanged = handler;
+    return () => { localPanesChanged = null; };
+  },
   isTauriRuntime: () => true,
 }));
 
@@ -891,6 +896,23 @@ describe("restored local panes", () => {
     await followed;
 
     expect(getWorkspaceSnapshot("local")?.sessions["first-s"]).toMatchObject(expected);
+  });
+
+  it("moves a pane another machine retried when the daemon announces it", async () => {
+    const failed: TerminalSession = { ...session("failed-s", "local", null), lifecycle: "exited",
+      lastBackendSessionId: "failed-old", remoteConnectionState: undefined,
+      continuity: { state: "failed", owned: true, reason: "spawn_failed" } };
+    setWorkspaceSnapshot("local", stateWith([failed]));
+    const { unmount } = renderHook(() => useWorkspaceStore({ workspaceId: "local" }));
+    listTerminalSessionsMock.mockResolvedValue([restored("failed-old", "failed-new")]);
+    const moved = waitForSnapshotUpdate(() =>
+      getWorkspaceSnapshot("local")?.sessions["failed-s"]?.backendSessionId === "failed-new");
+
+    act(() => { localPanesChanged?.(); });
+    await moved;
+
+    expect(retryPaneRestoreMock).not.toHaveBeenCalled();
+    unmount();
   });
 
   it("leaves panes alone when the daemon reports no continuity", async () => {

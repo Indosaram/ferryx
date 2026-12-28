@@ -63,6 +63,13 @@ function pairedOwner(hostId: string): PairedDaemonProjectAdapter | null {
   return createPairedDaemonProjectAdapter({ hostId, generation: host.generation });
 }
 
+/** A host this computer no longer knows, or holds no machine grant on, cannot restore a pane. */
+function hostCannotRestore(hostId: string): boolean {
+  const state = remoteHostStore.getState();
+  const host = state.hosts[hostId];
+  return state.nativeStatus === "ready" && (!host || (host.grantScope !== undefined && host.grantScope !== "machine"));
+}
+
 /**
  * Binds the existing frontend session to the owner's session in `row`. The pane stays mounted and
  * its output sequence starts over; a pane that moved on meanwhile is left alone.
@@ -78,6 +85,8 @@ export async function followOwnerSession(
   const details = await describeTerminal(backendSessionId).catch(() => null);
   const current = context.getState(workspaceId)?.sessions[pane.sessionId];
   if (!current || current.backendSessionId !== pane.backendSessionId) return false;
+  // A pane reopened as a plain shell no longer runs its agent.
+  const plainShell = row.continuity?.state === "interrupted" || row.continuity?.state === "failed";
   const providerSession = row.providerSession ?? row.launchProviderSession;
   context.dispatch(workspaceId, {
     type: "REBIND_SESSION_BACKEND",
@@ -86,11 +95,11 @@ export async function followOwnerSession(
     cwd: row.cwd,
     daemonEpoch: row.target.daemonEpoch,
     incarnation: details?.incarnation ?? null,
-    clearAgent: false,
+    clearAgent: plainShell,
     ownerSessionId: row.target.sessionId,
     continuity: row.continuity ?? null,
-    ...(row.agentType ? { agentType: row.agentType } : {}),
-    ...(providerSession ? { providerSession } : {}),
+    ...(!plainShell && row.agentType ? { agentType: row.agentType } : {}),
+    ...(!plainShell && providerSession ? { providerSession } : {}),
   });
   return true;
 }
@@ -212,8 +221,8 @@ const inFlight = new Map<string, Promise<LostPaneOutcome>>();
 
 /**
  * Called when a paired pane is reported gone. For an owner that restores its panes, the pane is
- * only lost after two answers from the reachable owner name no replacement. Any other owner gets
- * today's outcome, synchronously.
+ * only lost after two answers from the reachable owner name no replacement. An owner known not to
+ * restore gets today's outcome, synchronously; one that cannot be asked yet leaves the pane waiting.
  */
 export function settleLostPairedPane(
   context: PairedPaneContext,
@@ -229,29 +238,29 @@ export function settleLostPairedPane(
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
   const session = context.getState(workspaceId)?.sessions[sessionId];
   const lostId = pane.ownerSessionId ?? ownerSessionIdOf(session);
-  if (!hostId || !remoteWorkspaceId || !lostId || paneContinuitySupport(hostId) !== true) return lose();
+  if (!hostId || !remoteWorkspaceId || paneContinuitySupport(hostId) === false) return lose();
   const owner = (context.ownerFor ?? pairedOwner)(hostId);
-  if (!owner) return lose();
+  if (!owner && hostCannotRestore(hostId)) return lose();
 
   const key = `${workspaceId}\u0000${sessionId}\u0000${backendSessionId}`;
   const running = inFlight.get(key);
   if (running) return running;
 
   const stillBound = () => context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId === backendSessionId;
-  const note = (continuity: PaneContinuity | null, ownerSessionId: string, reconnecting: boolean) => {
-    context.dispatch(workspaceId, {
-      type: "PANE_CONTINUITY", sessionId, backendSessionId, continuity, ownerSessionId, reconnecting,
-    });
-  };
   const wait = (continuity: PaneContinuity | null, ownerSessionId = lostId): LostPaneOutcome => {
-    note(continuity, ownerSessionId, true);
+    context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId, continuity,
+      ...(ownerSessionId ? { ownerSessionId } : {}), reconnecting: true });
     return "waiting";
   };
+  // Asked again once the host is reachable.
+  if (!owner) return Promise.resolve(wait(session?.continuity ?? null));
   const epoch = pane.daemonEpoch ?? session?.daemonEpoch ?? null;
 
   const ask = async (): Promise<LostPaneOutcome> => {
     await owner.capabilities();
-    if (paneContinuitySupport(hostId) !== true) return stillBound() ? lose() : "waiting";
+    if (paneContinuitySupport(hostId) === false) return stillBound() ? lose() : "waiting";
+    // Without the owner's id nothing proves the pane gone; a later report that carries it can.
+    if (!lostId) return stillBound() ? wait(session?.continuity ?? null) : "waiting";
     // Two consecutive answers without the pane, so one stale listing cannot lose it.
     for (let answer = 0; answer < 2; answer += 1) {
       const rows = (await owner.sessions(remoteWorkspaceId)).sessions;

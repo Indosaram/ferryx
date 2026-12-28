@@ -217,11 +217,14 @@ export async function preloadWorkspaceSnapshots(
         : typeof liveBackendIds,
   });
 
-  for (const workspaceId of workspaceIds) {
+  // Asked for every workspace at once: a silent daemon costs startup one deadline, not one each.
+  const inventories = await Promise.all(workspaceIds.map((workspaceId) =>
+    resolveReplacedSessions(workspaceId, persistedSession, liveBackendIds, describeTerminal)));
+  for (const [index, workspaceId] of workspaceIds.entries()) {
     const restoredState = deserializeWorkspaceState(
       workspaceId,
       persistedSession,
-      await resolveReplacedSessions(workspaceId, persistedSession, liveBackendIds, describeTerminal),
+      inventories[index],
       { hostBootMs },
     );
     if (!restoredState) {

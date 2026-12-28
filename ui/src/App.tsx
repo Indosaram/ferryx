@@ -1887,6 +1887,8 @@ function WorkspaceApp({
     moveTabToSplit,
     detachPaneToTab,
     closePane,
+    killSession,
+    markWorktreeDeleted,
     activateTab,
     reorderTab,
     renameTab,
@@ -8491,7 +8493,7 @@ function WorkspaceApp({
       ) : null}
       {isResourcesOpen ? (
         <Suspense fallback={null}>
-          <SystemResourcesDialog onClose={() => setIsResourcesOpen(false)} />
+          <SystemResourcesDialog onClose={() => setIsResourcesOpen(false)} killSession={killSession} />
         </Suspense>
       ) : null}
       {isRemoteBrowserPickerOpen ? (
@@ -8664,6 +8666,7 @@ function WorkspaceApp({
             // The browser tabs themselves stay in the global store, so Browser mode keeps them.
             const deletedWorkspaceId = deleteTarget ? worktreeIdentity(deleteTarget)?.wsId ?? deleteTarget.workspaceId : undefined;
             if (deletedWorkspaceId) handleWorktreeDeletedForBrowsers(deletedWorkspaceId, browserStore);
+            markWorktreeDeleted(deleteTarget.path);
             setWorktreeStatuses((current) => {
               const next = { ...current };
               delete next[deleteTarget.path];
@@ -8715,6 +8718,7 @@ function WorkspaceApp({
           projectName={diskManageProject.workspaceId}
           repoRoot={diskManageProject.repoRoot}
           onClose={() => setDiskManageProject(null)}
+          onWorktreeDeleted={markWorktreeDeleted}
         />
       ) : null}
       {historyProject ? (

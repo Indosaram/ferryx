@@ -963,6 +963,12 @@ export async function startSupervisor(supervisorId?: string): Promise<boolean> {
   return invokeCommand<boolean>("cmd_supervisor_start", botArg(supervisorId));
 }
 
+/** This machine's daemon settled a restore or retry of one of its own panes. */
+export async function onLocalPanesChanged(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen("local_panes_changed", () => handler());
+}
+
 /** A paired host announced that its panes changed, for example after restoring one. */
 export async function onPairedHostPanesChanged(handler: (hostId: string) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;

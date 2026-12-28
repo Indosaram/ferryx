@@ -8,6 +8,7 @@ import {
   type PairedResourceResult,
   type ProcessListSnapshot,
 } from "../lib/systemResources";
+import * as tauri from "../lib/tauri";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 
 const {
@@ -239,6 +240,19 @@ describe("SystemResourcesDialog", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Kill session" }).at(-1)!);
     await waitFor(() => expect(killSession).toHaveBeenCalledWith("backend-1"));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+  });
+
+  it("asks for the panes to go when it kills a session on its own", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    const close = vi.spyOn(tauri, "closeTerminal").mockResolvedValue(undefined);
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await screen.findAllByTestId("resource-session-row");
+
+    fireEvent.click(screen.getByRole("button", { name: "Kill session backend-1" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Kill session" }).at(-1)!);
+
+    await waitFor(() => expect(close).toHaveBeenCalledWith("backend-1", { removePanes: true }));
+    close.mockRestore();
   });
 
   it("keeps Tab inside the session confirmation and returns focus to the button that opened it", async () => {

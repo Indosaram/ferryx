@@ -18,6 +18,7 @@ import type {
   TunnelWebSocket,
 } from "./attachTunnel";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { referenceDrafts } from "./chat/referenceDraft";
 
 const MACHINE_ID = "mach-parity-1";
 const OTHER_MACHINE_ID = "mach-other-9";
@@ -28,6 +29,8 @@ const SID_SECOND = "s-1b-beta";
 let desktopScopedProjects: Array<{ workspaceId: string; availability: string }> | null = null;
 /** Worktrees of ws-ferryx the desktop publishes besides main (a second row to open). */
 let extraSidebarSlugs: string[] = [];
+/** Extra tunnel answers by exact path, for what only a host that restores panes serves. */
+const hostAnswers = new Map<string, () => TunnelResponse>();
 
 type SessionRow = {
   workspaceId: string;
@@ -37,6 +40,7 @@ type SessionRow = {
   running: boolean;
   title: string;
   agentType?: string;
+  continuity?: { state: "restoring" | "failed"; owned: boolean; reason?: string };
 };
 
 type SessionsPayload = { revision: string; completeness: string; sessions: SessionRow[] };
@@ -218,6 +222,8 @@ async function mountAccountHarness(initial: SessionRow[], chat?: {
         displayName: "Parity Mac",
       });
     }
+    const hostAnswer = hostAnswers.get(path);
+    if (hostAnswer) return hostAnswer();
     if (path === SIDEBAR_PATH) {
       const workspaces = desktopScopedProjects?.map((project) => project.workspaceId) ?? ["ws-ferryx"];
       return respond(JSON.parse(sidebarBody([
@@ -473,6 +479,7 @@ describe("RemoteApp machine inventory selection", () => {
     cleanup();
     desktopScopedProjects = null;
     extraSidebarSlugs = [];
+    hostAnswers.clear();
     for (const dispose of r25Cleanups) dispose();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -931,6 +938,73 @@ describe("RemoteApp machine inventory selection", () => {
     expect(otherSession).not.toBeNull();
     expect(otherSession).not.toHaveAttribute("aria-current");
     expect(harness.terminalPaths()).toEqual(terminalsBeforeEventPaths);
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  async function attachSecondSession(): Promise<Harness> {
+    hostAnswers.set("/api/v1/capabilities", () => respond({
+      daemonEpoch: EPOCH,
+      referenceHostId: "local",
+      referenceOwnerId: "owner-parity",
+      machineId: MACHINE_ID,
+      capabilities: ["paneContinuityV1"],
+    }));
+    const harness = await mountAccountHarness([session(SID_FIRST, "alpha-shell"), session(SID_SECOND, "beta-agent")]);
+    await openContextPicker();
+    const row = await waitFor(() => {
+      const found = sessionRow(SID_SECOND_ROW);
+      if (!found) throw new Error("second-session row not rendered");
+      return found;
+    });
+    act(() => { fireEvent.click(row); });
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    openRemoteTerminalView();
+    await waitFor(() => {
+      expect(harness.terminalPaths().some((path) => path.includes(SID_SECOND))).toBe(true);
+      expect(harness.timeline()).toContain("GET /api/v1/capabilities");
+    });
+    return harness;
+  }
+
+  it("follows a pane restored several times, moving the draft, without starting anything", async () => {
+    const restored = "s-3c-gamma";
+    const target = (backendSessionId: string) => ({
+      target: { hostId: "local", ownerId: "owner-parity", epoch: EPOCH, backendSessionId },
+    });
+    const harness = await attachSecondSession();
+    referenceDrafts.set(target(SID_SECOND), "half-written");
+    // The row names no earlier id: only the host's answer for the held one does.
+    hostAnswers.set(`/api/v1/sessions/${SID_SECOND}`, () =>
+      respond({ error: { code: "SESSION_NOT_FOUND", details: { replacementSessionId: restored } } }, 404));
+    harness.setSessions([session(SID_FIRST, "alpha-shell"), session(restored, "beta-agent")]);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete" });
+    });
+
+    await waitFor(() => {
+      expect(harness.terminalPaths().some((path) => path.startsWith(`/api/v1/terminal/${restored}`))).toBe(true);
+    });
+    expect(referenceDrafts.read(target(restored)).text).toBe("half-written");
+    expect(referenceDrafts.read(target(SID_SECOND)).text).toBe("");
+    expect(harness.sessionCreatePosts()).toEqual([]);
+  });
+
+  it("asks the owner to restore a pane that ended there when Retry is pressed", async () => {
+    const restorePath = `/api/v1/sessions/${SID_SECOND}/restore`;
+    const harness = await attachSecondSession();
+    hostAnswers.set(restorePath, () => respond({}));
+    harness.setSessions([
+      session(SID_FIRST, "alpha-shell"),
+      session(SID_SECOND, "beta-agent", { running: false, continuity: { state: "failed", owned: true, reason: "spawnFailed" } }),
+    ]);
+    act(() => {
+      harness.publishInventoryEvent({ completeness: "complete" });
+    });
+
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    act(() => { fireEvent.click(retry); });
+
+    await waitFor(() => expect(harness.postPaths()).toContain(restorePath));
     expect(harness.sessionCreatePosts()).toEqual([]);
   });
 

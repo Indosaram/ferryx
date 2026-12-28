@@ -21,7 +21,7 @@ import { setLocalSplitPersistence } from "../lib/localSplitLifecycle";
 import { emitNativeTerminalPresentation, getDurableNativeBinding, resetNativeTerminalLifecycleForTest } from "../lib/nativeTerminalLifecycle";
 import { createLayoutState } from "./layout";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
-import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 const { canonicalWorktreeKey, useWorkspaceStore, workspaceReducer, hasNavigableSession, PROVIDER_SESSION_PROBE_AGENTS } = await import("./workspaceStore");
 type WorkspaceServices = import("./workspaceStore").WorkspaceServices;
 type WorkspaceState = import("./workspaceStore").WorkspaceState;
@@ -1291,6 +1291,83 @@ describe("session title activity", () => {
     expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-1", { removePanes: true }]]);
     expect(result.current.state.worktreeLayouts?.[featureWorktree.path]?.tabs ?? []).toEqual([]);
     expect(result.current.state.sessions["session-1"]).toBeUndefined();
+  });
+
+  function twoViewState(second: { pinned?: boolean } = {}): WorkspaceState {
+    const first: TerminalTab = { id: "tab-first", label: "first", sessionId: "session-1" };
+    const view: TerminalTab = { id: "tab-view", label: "view", sessionId: "session-1", ...second };
+    const leaf = (leafId: string) => ({
+      root: { type: "leaf" as const, leafId }, activeLeafId: leafId, expandedLeafId: null,
+      sessionIdsByLeafId: { [leafId]: "session-1" },
+    });
+    return {
+      worktrees: [worktree],
+      activeWorktreePath: worktree.path,
+      sessions: { "session-1": restoredSession("session-1", "restored-backend-1") },
+      layout: {
+        tabs: [first, view], activeTabId: first.id,
+        layoutsByTabId: { [first.id]: leaf("leaf-first"), [view.id]: leaf("leaf-view") },
+      },
+    };
+  }
+
+  it.each([["another tab", false], ["a pinned tab", true]])(
+    "closing a session removes its view in %s", async (_name, pinned) => {
+      const { services } = createServices();
+      const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+      act(() => result.current.restoreWorkspace(twoViewState({ pinned })));
+      expect(result.current.state.layout.tabs).toHaveLength(2);
+
+      await act(async () => {
+        await result.current.closeTab("tab-first");
+      });
+
+      expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-1", { removePanes: true }]]);
+      expect(result.current.state.layout.tabs).toEqual([]);
+      expect(result.current.state.sessions["session-1"]).toBeUndefined();
+    });
+
+  it("closes a session shown in a parked workspace", async () => {
+    const { services } = createServices();
+    const parked: WorkspaceState = { ...twoViewState(), workspaceId: "beta" };
+    setWorkspaceSnapshot("beta", parked);
+    const { result } = renderHook(() => useWorkspaceStore({ workspaceId: "alpha", initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace({ ...twoViewState(), workspaceId: "alpha" }));
+
+    await act(async () => {
+      await result.current.closeTab("tab-first");
+    });
+
+    expect(getWorkspaceSnapshot("beta")?.layout.tabs).toEqual([]);
+    expect(getWorkspaceSnapshot("beta")?.sessions["session-1"]).toBeUndefined();
+  });
+
+  it("killing a session by its backend id removes every pane showing it", async () => {
+    const { services } = createServices();
+    const { result } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace(twoViewState()));
+
+    await act(async () => {
+      await result.current.killSession("restored-backend-1");
+    });
+
+    expect(vi.mocked(services.closeTerminal).mock.calls).toEqual([["restored-backend-1", { removePanes: true }]]);
+    expect(result.current.state.layout.tabs).toEqual([]);
+    expect(result.current.state.sessions["session-1"]).toBeUndefined();
+  });
+
+  it("closing the window sends no close", async () => {
+    const { services } = createServices();
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ initialWorktrees: [worktree], services }));
+    act(() => result.current.restoreWorkspace(twoViewState()));
+
+    await act(async () => {
+      window.dispatchEvent(new window.Event("beforeunload"));
+      window.dispatchEvent(new window.Event("pagehide"));
+      unmount();
+    });
+
+    expect(services.closeTerminal).not.toHaveBeenCalled();
   });
 
   it("reports a refusal that arrives after the panes are gone", async () => {

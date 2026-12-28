@@ -84,7 +84,7 @@ export function sessionPersistenceKey(sessions: Record<string, TerminalSession>)
   return Object.entries(sessions)
     .map(
       ([id, session]) =>
-        `${id}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
+        `${id}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
     )
     .join(",");
 }
@@ -471,6 +471,7 @@ export function serializeWorkspaceState(
       agentType,
       agentSessionId: sess.agentSessionId ?? null,
       providerSession: sess.providerSession ?? null,
+      ...(sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
       recentScrollback: getSessionRecentScrollback(id),
       createdAt,
       incarnation: sess.incarnation ?? null,
@@ -936,6 +937,7 @@ export function deserializeWorkspaceState(
       agentType: migratedAgentType,
       agentSessionId,
       providerSession: restoredProviderSession,
+      ...(isPairedSession && sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
       ...(!isSshSession && !isPairedSession && persistedBackendSessionId && liveSessionMap.get(persistedBackendSessionId)?.continuity
         ? { continuity: liveSessionMap.get(persistedBackendSessionId)!.continuity }
         : {}),

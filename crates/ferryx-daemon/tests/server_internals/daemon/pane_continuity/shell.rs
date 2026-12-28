@@ -326,12 +326,16 @@ async fn a_restore_that_succeeds_tells_clients_to_read_the_rows_again() {
     daemon.publish("lost").await;
     daemon.plan().await;
     let mut events = daemon.service.workspace_service.machine_events.subscribe();
+    let mut desktop = daemon.service.remote_event_tx.subscribe();
 
     daemon.restore().await;
 
     let record = daemon.current("lost");
     assert_eq!(record.state, PaneState::Running);
     assert!(invalidated(&mut events, &record.session_id));
+    assert!(std::iter::from_fn(|| desktop.try_recv().ok()).any(|event| {
+        event.event == "local_panes_changed" && event.payload["sessionId"] == record.session_id
+    }));
     daemon.close_all().await;
 }
 

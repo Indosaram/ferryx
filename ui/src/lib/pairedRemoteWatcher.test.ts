@@ -159,6 +159,8 @@ describe("pairedRemoteWatcher", () => {
     expect(state.sessions["pane-1"].remoteFailure).toBeNull();
 
     // 3. Remote host reboots: daemon reports expired/SESSION_NOT_FOUND at generation 0.
+    // Only a host known not to restore panes loses one at once.
+    notePaneContinuitySupport(HOST_ID, []);
     emitStatus!({
       sessionId: "paired-proxy-1",
       descriptor: matchingDescriptor(),
