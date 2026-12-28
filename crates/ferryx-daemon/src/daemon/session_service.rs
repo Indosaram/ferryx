@@ -6145,6 +6145,9 @@ impl DaemonSessionService {
                 }
             })?;
 
+        // An agent that outlived its daemon holds no claim, only its pane record.
+        self.refuse_beside_survivor(startup.as_ref(), workspace_id, worktree.as_ref())?;
+
         if let Some((project, host)) = remote {
             return self
                 .spawn_remote(

@@ -34,7 +34,7 @@ const SHUTDOWN_WINDOW_MS: u64 = 30_000;
 /// Boot times further apart than this name different boots; platforms report them with jitter.
 const BOOT_TIME_JITTER_MS: u64 = 10_000;
 /// A restored pane that lived this long starts counting attempts again.
-const SURVIVAL_MS: u64 = 10 * 60 * 1000;
+pub(super) const SURVIVAL_MS: u64 = 10 * 60 * 1000;
 /// Restores without surviving [`SURVIVAL_MS`] after which only the user starts one.
 pub const MAX_RESTORE_ATTEMPTS: u32 = 2;
 const FIRST_WRITE_RETRY: Duration = Duration::from_millis(200);
@@ -267,13 +267,12 @@ fn classify(
     if evidence.handover {
         return Verdict::Restore { reuse_id: true };
     }
-    let end = evidence
-        .stopped_at_ms
-        .or(evidence.rebooted_at_ms)
-        .unwrap_or(evidence.now_ms);
+    // Downtime is not survival. A live daemon clears the count itself once a pane has lasted;
+    // a clean stop also proves how long it did.
     if record
         .last_attempt_at_ms
-        .is_some_and(|started| end.saturating_sub(started) >= SURVIVAL_MS)
+        .zip(evidence.stopped_at_ms)
+        .is_some_and(|(started, stopped)| stopped.saturating_sub(started) >= SURVIVAL_MS)
     {
         record.attempts = 0;
     } else if record.attempts >= MAX_RESTORE_ATTEMPTS {
@@ -711,10 +710,19 @@ impl DaemonSessionService {
                     || router.find_legacy_peer_for_session(id).is_some()
                     || terminals.keeper_holds(id)
             });
-            let (queue, pending): (Vec<QueuedRestore>, Vec<QueuedRestore>) = restores
+            // Panes whose directory is here claim first: a conversation held by a pane that has
+            // to wait would block the others in every restore slot, and itself out of them.
+            let (present, away): (Vec<PaneRecord>, Vec<PaneRecord>) = restores
                 .into_iter()
-                .map(|record| queue_restore(&claims, record))
-                .partition(|queued| matches!(workspace(&queued.record), Workspace::Present));
+                .partition(|record| matches!(workspace(record), Workspace::Present));
+            let claim_all = |records: Vec<PaneRecord>| -> Vec<QueuedRestore> {
+                records
+                    .into_iter()
+                    .map(|record| queue_restore(&claims, record))
+                    .collect()
+            };
+            let queue = claim_all(present);
+            let pending = claim_all(away);
             let absent: Vec<String> = absent
                 .into_iter()
                 .filter(|record| matches!(workspace(record), Workspace::Missing(_)))

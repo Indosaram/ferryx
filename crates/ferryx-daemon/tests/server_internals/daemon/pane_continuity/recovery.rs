@@ -1048,3 +1048,24 @@ mod boot {
         );
     }
 }
+
+#[tokio::test]
+async fn time_a_daemon_was_down_does_not_reset_the_attempts() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut crashing = host.pane("crashing");
+    crashing.attempts = 2;
+    crashing.last_attempt_at_ms = Some(crashing.updated_at_ms - 3_600_000);
+    daemon.seed(vec![crashing]).await;
+
+    assert!(daemon.plan().await.is_empty());
+
+    assert_eq!(
+        continuity(&daemon.record("crashing")),
+        (
+            PaneState::NotRunning,
+            PaneContinuityState::Failed,
+            Some(REASON_ATTEMPTS_EXHAUSTED)
+        )
+    );
+}

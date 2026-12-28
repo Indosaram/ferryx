@@ -1,14 +1,33 @@
 //! What clients see of panes that have no process: the id that replaced a lost session, and the
 //! rows of panes being restored, interrupted or failed, including layout leaves without a record.
 
+use super::recovery::process_alive;
 use super::shell::unrecorded_pane;
-use super::store::{PaneRecord, PaneState};
-use crate::daemon::protocol::{DaemonResponse, DaemonSessionDetails, PaneContinuityState};
-use crate::daemon::session_service::{wire_worktree, DaemonSessionService};
+use super::store::{PaneKind, PaneRecord, PaneState};
+use crate::daemon::protocol::{
+    DaemonResponse, DaemonSessionDetails, PaneContinuityState, TerminalStartup,
+};
+use crate::daemon::session_service::{
+    wire_worktree, DaemonSessionService, SpawnError, RESTORE_SPAWN,
+};
+use crate::terminal::foreground::same_agent_family;
+use crate::worktree::WorktreeIdentity;
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
 use crate::remote::workspace_catalog::Catalog;
 use crate::scoped_contracts::Epoch;
 use std::{collections::BTreeSet, path::Path};
+
+/// How a restore is told that the conversation's agent is still running.
+pub(super) const AGENT_PROCESS_SURVIVED: &str = "AGENT_PROCESS_SURVIVED";
+
+/// Whether launch arguments resume the latest conversation instead of naming one.
+fn continues_latest(agent: &str, args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--continue"
+            || (arg == "-c" && same_agent_family(agent, "claude"))
+            || (arg == "--last" && same_agent_family(agent, "codex"))
+    })
+}
 
 impl DaemonSessionService {
     /// The id that replaced a lost session. `None` while `session_id` itself has a PTY.
@@ -18,6 +37,92 @@ impl DaemonSessionService {
         }
         let current = self.pane_records.current_id(session_id);
         (current != session_id).then_some(current)
+    }
+
+    /// An agent pane, not running here, whose recorded process is still alive.
+    fn surviving_agent(&self, conversation: impl Fn(&str, &PaneRecord) -> bool) -> Option<String> {
+        self.pane_continuity
+            .records()
+            .records
+            .values()
+            .find(|record| {
+                record.kind == PaneKind::Agent
+                    && record
+                        .agent_type
+                        .as_deref()
+                        .is_some_and(|agent| conversation(agent, record))
+                    && !self.session_is_live(&record.session_id)
+                    && record.processes.iter().any(process_alive)
+            })
+            .map(|record| record.session_id.clone())
+    }
+
+    /// Refuses a start that would put a second agent on a conversation whose first one outlived
+    /// its daemon. A launch that continues without naming one is matched by agent and directory.
+    pub(crate) fn refuse_beside_survivor(
+        &self,
+        startup: Option<&TerminalStartup>,
+        workspace_id: &str,
+        worktree: Option<&WorktreeIdentity>,
+    ) -> Result<(), SpawnError> {
+        let named = |agent: &str, id: &str| {
+            self.surviving_agent(|recorded, record| {
+                same_agent_family(recorded, agent)
+                    && record
+                        .provider_session
+                        .as_ref()
+                        .is_some_and(|provider| provider.id.trim() == id.trim())
+            })
+        };
+        let refusal = match startup {
+            Some(TerminalStartup::AgentResume {
+                agent_type,
+                provider_session,
+            }) => named(agent_type, &provider_session.id).map(|existing_session_id| {
+                SpawnError::AgentSessionConflict {
+                    agent_type: agent_type.trim().to_ascii_lowercase(),
+                    provider_key: provider_session.key,
+                    provider_id: provider_session.id.trim().to_string(),
+                    existing_session_id,
+                }
+            }),
+            Some(TerminalStartup::AgentContinue {
+                agent_type,
+                provider_session,
+                ..
+            }) => named(agent_type, &provider_session.id).map(|existing_session_id| {
+                SpawnError::ContinueConflict {
+                    existing_session_id,
+                }
+            }),
+            Some(TerminalStartup::AgentLaunch { command, args, .. }) => {
+                let agent = Path::new(command)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(command);
+                if continues_latest(agent, args) {
+                    self.surviving_agent(|recorded, record| {
+                        same_agent_family(recorded, agent)
+                            && record.workspace_id == workspace_id
+                            && record.worktree.as_ref() == worktree
+                    })
+                    .map(|existing_session_id| SpawnError::ContinueConflict {
+                        existing_session_id,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match refusal {
+            None => Ok(()),
+            // A restore must not show the survivor as a live session holding the conversation.
+            Some(_) if RESTORE_SPAWN.try_with(|_| ()).is_ok() => {
+                Err(SpawnError::Other(AGENT_PROCESS_SURVIVED.into()))
+            }
+            Some(error) => Err(error),
+        }
     }
 
     /// The record of a pane that clients must still see although nothing runs it.

@@ -2,8 +2,9 @@
 //! proves the conversation and its directory first. A conversation that cannot be resumed leaves
 //! the pane interrupted, never replaced by a shell, and keeps no claim.
 
+use super::listing::AGENT_PROCESS_SURVIVED;
 use super::records::RestoreSpawn;
-use super::recovery::REASON_AGENT_NOT_RESUMABLE;
+use super::recovery::{REASON_AGENT_NOT_RESUMABLE, REASON_PROCESS_SURVIVED};
 use super::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use super::store::{PaneContinuity, PaneRecord, PaneState};
 use crate::agent_accounts::{AccountProvider, AgentAccountStore};
@@ -69,6 +70,7 @@ fn unresumed(error: SpawnError) -> Unresumed {
             "AGENT_CWD_MISMATCH" | "INVALID_PATH" => Unresumed::Interrupted(REASON_CWD_MISMATCH),
             "AGENT_NOT_INSTALLED" => Unresumed::Interrupted(REASON_AGENT_NOT_INSTALLED),
             "AGENT_RESUME_UNSUPPORTED" => Unresumed::Interrupted(REASON_AGENT_NOT_RESUMABLE),
+            AGENT_PROCESS_SURVIVED => Unresumed::Interrupted(REASON_PROCESS_SURVIVED),
             "PANE_RESTORE_CANCELLED" => Unresumed::Cancelled,
             _ => Unresumed::Failed,
         },
