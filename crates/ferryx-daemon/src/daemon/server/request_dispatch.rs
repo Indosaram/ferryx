@@ -1583,13 +1583,13 @@ impl DaemonServer {
                         }
                     } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
                         let records = &self.session_service.pane_records;
+                        let id = session_id.clone();
+                        let close = async move { peer.close(&id).await };
                         match records
-                            .begin(&session_id, crate::daemon::pane_continuity::store::PaneState::Closing)
+                            .closing(&session_id, close, |closed| closed.is_err())
                             .await
                         {
-                            Ok(ticket) => {
-                                let closed = peer.close(&session_id).await;
-                                records.settle(ticket, closed.is_err()).await;
+                            Ok(closed) => {
                                 match closed {
                                     Ok(()) => {
                                         #[cfg(feature = "local-split-qa")]

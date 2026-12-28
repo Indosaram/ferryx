@@ -436,6 +436,9 @@ mod spawned {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (_root, owner, request) = fixture().await;
         let service = owner.session_service.clone();
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "trap '' HUP INT TERM; echo ready; exec sleep 60"]);
+        service.set_test_shell_command(command);
         let issued = target();
         let id = service
             .spawn_machine(
@@ -448,7 +451,21 @@ mod spawned {
             )
             .await
             .unwrap();
-        // The fourth authorization is the one the PTY manager asks for before it kills.
+        // Calls: entry, journal intent, before the close, the PTY manager's entry, then the one
+        // right before the kill, reached only because the child ignores the gentle signals.
+        let (history, mut output) = service
+            .terminal_service
+            .output_hub()
+            .subscribe(&id)
+            .unwrap();
+        let mut seen = history;
+        tokio::time::timeout(BOUND, async {
+            while !seen.windows(5).any(|window| window == b"ready") {
+                seen.extend_from_slice(&output.recv().await.unwrap().bytes);
+            }
+        })
+        .await
+        .expect("the trap is installed");
         let calls = AtomicUsize::new(0);
         let closed = service
             .close_machine(ferryx_daemon::daemon::session_service::MachineClose {
@@ -458,7 +475,7 @@ mod spawned {
                 id: &id,
                 expected_epoch: issued.daemon_epoch,
                 check: Arc::new(move || match calls.fetch_add(1, Ordering::SeqCst) {
-                    0..=2 => Ok(()),
+                    0..=3 => Ok(()),
                     _ => Err("kill refused".into()),
                 }),
             })
@@ -531,6 +548,119 @@ mod spawned {
         assert!(rows[0].owned && !rows[1].owned);
         assert_eq!(rows[1].reason.as_deref(), Some("notSaved"));
         daemon.unblock_writes();
+    }
+
+    /// Holds the records writer until the returned sender is used or dropped.
+    fn hold_writer(daemon: &Daemon) -> std::sync::mpsc::Sender<()> {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel();
+        let store = Arc::clone(&daemon.service.pane_continuity);
+        std::thread::spawn(move || {
+            let _ = store.update_records_blocking(|_| {
+                held.send(()).unwrap();
+                let _ = wait.recv();
+                Err::<(), ()>(())
+            });
+        });
+        is_held.recv().unwrap();
+        release
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_duplicate_spawn_gets_no_id_before_the_record_is_written() {
+        let daemon = daemon_running("exec sleep 60");
+        let release = hold_writer(&daemon);
+        let request = uuid::Uuid::new_v4().to_string();
+        let start = || {
+            let (service, request) = (daemon.service.clone(), request.clone());
+            tokio::spawn(async move {
+                service
+                    .handle_spawn(&request, "ws", options(), None)
+                    .await
+                    .unwrap()
+            })
+        };
+        let first = start();
+        tokio::time::timeout(BOUND, async {
+            while daemon.service.session_metadata.read().sessions_for_request(&request).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first spawn published its pane");
+        let second = start();
+        tokio::time::timeout(BOUND, async {
+            while !second.is_finished() && daemon.service.spawn_claims.waiters() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the duplicate either waits or returns");
+        assert!(!second.is_finished() && !first.is_finished());
+        release.send(()).unwrap();
+        let first = first.await.unwrap();
+        assert_eq!(second.await.unwrap(), first);
+        assert!(daemon.on_disk(&first).is_some());
+        daemon.service.handle_close(&first).await.unwrap();
+    }
+
+    /// Polls `close` once, then drops it, as a disconnecting client does.
+    async fn abandon<F: std::future::Future>(close: F) {
+        tokio::select! {
+            biased;
+            _ = close => panic!("the writer is held"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_close_still_completes() {
+        let daemon = daemon_running("exec sleep 60");
+        let id = spawn(&daemon).await;
+        let release = hold_writer(&daemon);
+        abandon(daemon.service.handle_close(&id)).await;
+        release.send(()).unwrap();
+        daemon
+            .committed(&id, |record| record.state == PaneState::Closed)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_machine_close_still_completes() {
+        use crate::daemon::session_service::machine_tests::{fixture, target};
+        let (_root, owner, request) = fixture().await;
+        let service = owner.session_service.clone();
+        let issued = target();
+        let id = service
+            .spawn_machine(
+                request,
+                "device".into(),
+                "digest".into(),
+                issued.clone(),
+                std::time::Instant::now() + Duration::from_secs(10),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .unwrap();
+        let mut changed = service.pane_records.subscribe();
+        abandon(service.close_machine(
+            ferryx_daemon::daemon::session_service::MachineClose {
+                device: "device",
+                request: "abandoned",
+                digest: "abandoned",
+                id: &id,
+                expected_epoch: issued.daemon_epoch,
+                check: Arc::new(|| Ok(())),
+            },
+        ))
+        .await;
+        tokio::time::timeout(BOUND, async {
+            while service.pane_records.get(&id).unwrap().state != PaneState::Closed {
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the close finished");
     }
 
     #[tokio::test]

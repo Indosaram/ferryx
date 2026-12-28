@@ -268,12 +268,20 @@ pub struct PaneTicket {
     previous: Vec<(String, PaneState)>,
 }
 
+#[derive(Default)]
+struct Retry {
+    running: bool,
+    /// Panes whose callback runs once their record is saved.
+    waiting: Vec<(String, Box<dyn FnOnce() + Send>)>,
+}
+
 /// Applies the pane transitions to the store.
 pub struct PaneRecorder {
     store: Arc<PaneContinuityStore>,
     /// Records, or newer versions of records, that are not on disk yet. Never held across I/O.
     unsaved: Mutex<BTreeMap<String, PaneRecord>>,
     stopping: AtomicBool,
+    retry: Mutex<Retry>,
     changed: watch::Sender<u64>,
 }
 
@@ -283,6 +291,7 @@ impl PaneRecorder {
             store,
             unsaved: Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
+            retry: Mutex::new(Retry::default()),
             changed: watch::channel(0).0,
         }
     }
@@ -405,36 +414,61 @@ impl PaneRecorder {
                 tracing::warn!(%error, "Could not write a pane record; retrying");
                 self.keep_unsaved(change);
                 self.tick();
-                let waiting: Vec<String> = self.unsaved.lock().keys().cloned().collect();
-                for session_id in waiting {
+                let waiting = self.unsaved.lock().keys().next().cloned();
+                if let Some(session_id) = waiting {
                     self.retry_until_saved(session_id, || {});
                 }
             }
         }
     }
 
-    /// Retries the write with backoff until the pane's record is on disk, then runs `saved`.
+    /// Runs `saved` once the pane's record is on disk. One task retries for every waiting pane.
     pub fn retry_until_saved(
         self: &Arc<Self>,
         session_id: String,
         saved: impl FnOnce() + Send + 'static,
     ) {
+        let mut retry = self.retry.lock();
+        retry.waiting.push((session_id, Box::new(saved)));
+        if std::mem::replace(&mut retry.running, true) {
+            return;
+        }
         let recorder = Arc::clone(self);
         ferryx_foundation::task::spawn(async move {
             let mut delay = FIRST_RETRY;
-            while recorder.is_unsaved(&session_id) {
+            loop {
+                let ready = {
+                    let mut retry = recorder.retry.lock();
+                    let (waiting, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut retry.waiting)
+                        .into_iter()
+                        .partition(|(id, _)| recorder.is_unsaved(id));
+                    retry.waiting = waiting;
+                    ready
+                };
+                if !ready.is_empty() {
+                    for (_, saved) in ready {
+                        saved();
+                    }
+                    recorder.tick();
+                }
+                {
+                    let mut retry = recorder.retry.lock();
+                    if retry.waiting.is_empty() && recorder.unsaved.lock().is_empty() {
+                        retry.running = false;
+                        return;
+                    }
+                }
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(MAX_RETRY);
                 match recorder.apply(|_| ()).await {
                     Ok(()) => {}
-                    Err(PaneStoreError::HandedOver) => return,
-                    Err(error) => {
-                        tracing::debug!(%error, %session_id, "Pane record still not saved");
+                    Err(PaneStoreError::HandedOver) => {
+                        recorder.retry.lock().running = false;
+                        return;
                     }
+                    Err(error) => tracing::debug!(%error, "Pane records still not saved"),
                 }
             }
-            saved();
-            recorder.tick();
         });
     }
 
@@ -533,11 +567,33 @@ impl PaneRecorder {
         .await;
     }
 
+    /// Runs `close` between `closing` and its outcome on a task of its own, so a caller that goes
+    /// away cannot leave a live pane `closing`.
+    pub async fn closing<F>(
+        self: &Arc<Self>,
+        session_id: &str,
+        close: F,
+        alive: impl FnOnce(&F::Output) -> bool + Send + 'static,
+    ) -> Result<F::Output, PaneStoreError>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let recorder = Arc::clone(self);
+        let id = session_id.to_string();
+        ferryx_foundation::task::spawn(async move {
+            let ticket = recorder.begin(&id, PaneState::Closing).await?;
+            let outcome = close.await;
+            let alive = alive(&outcome);
+            recorder.settle(ticket, alive).await;
+            Ok::<_, PaneStoreError>(outcome)
+        })
+        .await?
+    }
+
     /// Closes a pane that has no process here.
     pub async fn close_absent(self: &Arc<Self>, session_id: &str) -> Result<(), PaneStoreError> {
-        let ticket = self.begin(session_id, PaneState::Closing).await?;
-        self.settle(ticket, false).await;
-        Ok(())
+        self.closing(session_id, async {}, |_| false).await
     }
 
     pub async fn observe(self: &Arc<Self>, observations: Vec<PaneObservation>) {
@@ -833,14 +889,20 @@ impl DaemonSessionService {
         }
         for (session_id, mut ended) in adopted {
             let pty = self.terminal_service.get_session(&session_id);
+            let exit_slot = self.terminal_service.output_hub().exit_status(&session_id);
             let records = Arc::clone(&self.pane_records);
             ferryx_foundation::task::spawn(async move {
                 // The sender is only ever dropped.
                 let _ = ended.changed().await;
                 let relinquished = pty.as_ref().is_some_and(|pty| pty.is_relinquished());
-                let code = pty.and_then(|pty| match pty.state() {
-                    crate::terminal::PtySessionState::Exited { code } => code,
-                    _ => None,
+                let code = exit_slot.and_then(|slot| {
+                    let code = *slot.read();
+                    code
+                }).or_else(|| {
+                    pty.and_then(|pty| match pty.state() {
+                        crate::terminal::PtySessionState::Exited { code } => code,
+                        _ => None,
+                    })
                 });
                 records.process_ended(&session_id, code, relinquished).await;
             });

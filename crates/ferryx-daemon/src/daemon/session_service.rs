@@ -414,6 +414,12 @@ pub struct SpawnClaims {
 }
 
 impl SpawnClaims {
+    /// Spawns waiting for another one's claim.
+    #[cfg(feature = "test-support")]
+    pub fn waiters(&self) -> usize {
+        self.released.receiver_count()
+    }
+
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             inflight: Mutex::new(Vec::new()),
@@ -1065,6 +1071,8 @@ impl DesktopPresenceState {
 /// Headless session authority; owns metadata, claims and spawn idempotency.
 /// Holds no server/gateway or AppHandle. Handover is weak to avoid a callback cycle.
 pub struct DaemonSessionService {
+    /// Lets a close run on its own task, so a caller that goes away cannot stop it half way.
+    pub(super) this: Weak<DaemonSessionService>,
     pub epoch: u64,
     pub(super) machine_identity_dir: Option<PathBuf>,
     pub workspace_service: Arc<DaemonWorkspaceService>,
@@ -1661,19 +1669,20 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
                 .0
                 .session_router
                 .find_legacy_peer_for_session(session_id)?;
-            let ticket = match self
+            let (id, token, body) = (session_id.to_string(), token.to_string(), body.to_vec());
+            let closed = self
                 .0
                 .pane_records
-                .begin(session_id, PaneState::Closing)
-                .await
-            {
-                Ok(ticket) => ticket,
-                Err(error) => return Some(Err(format!("PANE_CLOSE_NOT_SAVED: {error}"))),
-            };
-            let closed = peer.close_machine_http(session_id, token, body).await;
-            let alive = !matches!(&closed, Ok((status, _)) if (200..300).contains(status));
-            self.0.pane_records.settle(ticket, alive).await;
-            Some(closed)
+                .closing(
+                    session_id,
+                    async move { peer.close_machine_http(&id, &token, &body).await },
+                    |closed| !matches!(closed, Ok((status, _)) if (200..300).contains(status)),
+                )
+                .await;
+            Some(match closed {
+                Ok(closed) => closed,
+                Err(error) => Err(format!("PANE_CLOSE_NOT_SAVED: {error}")),
+            })
         })
     }
 
@@ -3834,6 +3843,26 @@ impl DaemonSessionService {
     }
 
     pub async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
+        let this = self.owned();
+        let (device, request) = (close.device.to_owned(), close.request.to_owned());
+        let (digest, id) = (close.digest.to_owned(), close.id.to_owned());
+        let (expected_epoch, check) = (close.expected_epoch, close.check);
+        ferryx_foundation::task::spawn(async move {
+            this.close_machine_pane(MachineClose {
+                device: &device,
+                request: &request,
+                digest: &digest,
+                id: &id,
+                expected_epoch,
+                check,
+            })
+            .await
+        })
+        .await
+        .map_err(|_| "OPERATION_OUTCOME_UNKNOWN")?
+    }
+
+    async fn close_machine_pane(&self, close: MachineClose<'_>) -> Result<(), String> {
         use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
         let MachineClose {
             device,
@@ -5094,18 +5123,16 @@ impl DaemonSessionService {
                 .session_router
                 .find_legacy_peer_for_session(&session_id)
             {
+                let id = session_id.clone();
+                let close = async move { peer.close(&id).await };
                 match self
                     .pane_records
-                    .begin(&session_id, PaneState::Closing)
+                    .closing(&session_id, close, |closed| closed.is_err())
                     .await
                 {
-                    Ok(ticket) => {
-                        let closed = peer.close(&session_id).await;
-                        self.pane_records.settle(ticket, closed.is_err()).await;
-                        closed.map_err(|message| {
-                            format!("failed to close peer session '{session_id}': {message}")
-                        })
-                    }
+                    Ok(closed) => closed.map_err(|message| {
+                        format!("failed to close peer session '{session_id}': {message}")
+                    }),
                     Err(error) => Err(error.to_string()),
                 }
             } else {
@@ -5363,14 +5390,16 @@ impl DaemonSessionService {
             }
             let mut released = {
                 let mut inflight = self.spawn_claims.inflight.lock();
-                if let Some(session_id) =
-                    self.replay_spawn_request(client_request_id, &spawn_fingerprint, now)?
-                {
-                    return Ok(session_id);
-                }
+                // Checked first: a spawn in flight may have cached its id before its pane
+                // record is on disk.
                 if inflight.iter().any(|(_, held)| held.collides(&claim_keys)) {
                     self.spawn_claims.released.subscribe()
                 } else {
+                    if let Some(session_id) =
+                        self.replay_spawn_request(client_request_id, &spawn_fingerprint, now)?
+                    {
+                        return Ok(session_id);
+                    }
                     if let Some(id) = &requested_session_id {
                         if self.session_metadata.read().contains_key(id) {
                             self.release_if_dead(id);
@@ -6218,6 +6247,9 @@ impl DaemonSessionService {
                 let handover_manager = handover_manager.clone();
                 let terminal_service = Arc::clone(&terminal_service);
                 let exited_pty = terminal_service.get_session(&session_id);
+                // The spawn's own exit slot: a shell that ends at once may already have left the
+                // session registry, and the slot still receives its code.
+                let exit_slot = terminal_service.output_hub().exit_status(&session_id);
                 let (spawn_cols, spawn_rows) = exited_pty
                     .as_ref()
                     .map(|pty| pty.get_size())
@@ -6333,9 +6365,14 @@ impl DaemonSessionService {
                             tracing::warn!(%error, "Machine metadata subscription failed")
                         }
                     }
-                    let exit_code = exited_pty.as_ref().and_then(|p| match p.state() {
-                        PtySessionState::Exited { code } => code,
-                        _ => None,
+                    let exit_code = exit_slot.and_then(|slot| {
+                    let code = *slot.read();
+                    code
+                }).or_else(|| {
+                        exited_pty.as_ref().and_then(|p| match p.state() {
+                            PtySessionState::Exited { code } => code,
+                            _ => None,
+                        })
                     });
                     let had_durable_exit = durable_exit.is_some();
                     let gui_exit_workspaces = Arc::clone(&lifecycle_workspaces);
@@ -6541,7 +6578,19 @@ impl DaemonSessionService {
         Ok(())
     }
 
+    fn owned(&self) -> Arc<Self> {
+        self.this.upgrade().expect("a borrowed service is alive")
+    }
+
     pub async fn handle_close(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
+        let this = self.owned();
+        let session_id = session_id.to_string();
+        ferryx_foundation::task::spawn(async move { this.close_pane(&session_id).await })
+            .await
+            .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
+    }
+
+    async fn close_pane(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
         let current = self.pane_records.current_id(session_id);
         let session_id = current.as_str();
         let ticket = self
@@ -6659,6 +6708,14 @@ impl DaemonSessionService {
         &self,
         session_id: &str,
     ) -> Result<(), crate::terminal::PtyError> {
+        let this = self.owned();
+        let session_id = session_id.to_string();
+        ferryx_foundation::task::spawn(async move { this.hibernate_pane(&session_id).await })
+            .await
+            .map_err(|error| crate::terminal::PtyError::Other(error.to_string()))?
+    }
+
+    async fn hibernate_pane(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
         let ticket = self
             .pane_records
             .begin(session_id, PaneState::Hibernated)
