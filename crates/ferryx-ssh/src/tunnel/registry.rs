@@ -70,8 +70,28 @@ pub struct SpawnedTunnel {
 }
 pub trait TunnelSpawner: Send + Sync {
     fn spawn(&self, argv: &[String]) -> io::Result<SpawnedTunnel>;
+    /// Signals the group `pgid` while its leader is alive. The caller need not own the leader.
     fn kill_group(&self, pgid: i32, sig: Signal);
+    /// Like [`Self::kill_group`], for the caller that owns the leader and has not reaped it: a
+    /// leader that already ended still pins its pid, so the helpers it left are signalled too.
+    fn kill_owned_group(&self, pgid: i32, sig: Signal) {
+        self.kill_group(pgid, sig);
+    }
 }
+
+#[cfg(unix)]
+fn signal_group(pgid: i32, sig: Signal) {
+    unsafe {
+        libc::kill(
+            -pgid,
+            match sig {
+                Signal::Term => libc::SIGTERM,
+                Signal::Kill => libc::SIGKILL,
+            },
+        );
+    }
+}
+
 #[derive(Default)]
 pub struct ProcessSpawner;
 impl TunnelSpawner for ProcessSpawner {
@@ -95,22 +115,25 @@ impl TunnelSpawner for ProcessSpawner {
         })
     }
     fn kill_group(&self, pgid: i32, sig: Signal) {
+        // The sweep calls this after a daemon restart for a child it never owned, so a leader
+        // that is gone proves nothing about who uses the group id now.
         #[cfg(unix)]
-        // Only the reaper calls this, while owning the unreaped leader. Its pid
-        // cannot be recycled. Checking pgid anywhere after reap would be unsound.
-        unsafe {
-            let group = libc::getpgid(pgid);
-            // macOS answers ESRCH for a leader that ended unreaped; its helpers may still run.
+        if unsafe { libc::getpgid(pgid) } == pgid {
+            signal_group(pgid, sig);
+        }
+        #[cfg(not(unix))]
+        let _ = (pgid, sig);
+    }
+    fn kill_owned_group(&self, pgid: i32, sig: Signal) {
+        #[cfg(unix)]
+        {
+            let group = unsafe { libc::getpgid(pgid) };
+            // macOS answers ESRCH for a leader that ended unreaped. The caller has not reaped it,
+            // so its pid cannot have been reused.
             if group == pgid
                 || (group == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
             {
-                libc::kill(
-                    -pgid,
-                    match sig {
-                        Signal::Term => libc::SIGTERM,
-                        Signal::Kill => libc::SIGKILL,
-                    },
-                );
+                signal_group(pgid, sig);
             }
         }
         #[cfg(not(unix))]
@@ -983,17 +1006,17 @@ fn register_child(
     let spawner = core.spawner.clone();
     let records = core.records.clone();
     let reaped_id = id.clone();
-    // Reaper is the ONLY owner of Child and the ONLY issuer of group kills.
+    // Reaper is the ONLY owner of Child and the ONLY caller of `kill_owned_group`.
     // Dropping all senders (recv=None) is intentionally a kill request too.
     handle.spawn(ferryx_foundation::task::boxed(async move {
         let result = tokio::select! {
             biased;
             result = child.wait() => result,
             _ = kill_rx.recv() => {
-                spawner.kill_group(pid as i32, Signal::Term);
+                spawner.kill_owned_group(pid as i32, Signal::Term);
                 match timeout(TERM_GRACE, child.wait()).await {
                     Ok(result) => result,
-                    Err(_) => { spawner.kill_group(pid as i32, Signal::Kill); child.wait().await }
+                    Err(_) => { spawner.kill_owned_group(pid as i32, Signal::Kill); child.wait().await }
                 }
             }
         };
@@ -1617,6 +1640,41 @@ mod tests {
             self.kills.fetch_add(1, Ordering::SeqCst);
             ProcessSpawner.kill_group(pgid, sig);
         }
+    }
+
+    #[tokio::test]
+    async fn an_owned_group_is_killed_after_its_leader_ended_unreaped() {
+        // The helper inherits stderr, so its end closes the pipe.
+        let argv = ["/bin/sh", "-c", "sleep 600 & exit 0"].map(String::from);
+        let SpawnedTunnel {
+            mut child,
+            mut stderr,
+        } = ProcessSpawner.spawn(&argv).unwrap();
+        let pid = child.id();
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if waited == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+        }
+
+        ProcessSpawner.kill_owned_group(pid as i32, Signal::Kill);
+        let mut text = Vec::new();
+        timeout(Duration::from_secs(10), stderr.read_to_end(&mut text))
+            .await
+            .expect("the helper is ended")
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
     }
 
     #[tokio::test]

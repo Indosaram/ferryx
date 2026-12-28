@@ -356,7 +356,9 @@ impl RuntimeRecords {
                     record.process_start_time.as_deref(),
                 ) {
                     (Some(pid), Some(pgid), Some(start))
-                        if self.source.start_time(pid).as_deref() == Some(start) =>
+                        // An empty start time is unknown when saved and a missing pid when read.
+                        if !start.is_empty()
+                            && self.source.start_time(pid).as_deref() == Some(start) =>
                     {
                         spawner.kill_group(pgid, Signal::Kill);
                         true
@@ -606,4 +608,75 @@ fn remove_if_free(lock: &Path) -> io::Result<bool> {
 
 fn instance_lock_path(dir: &Path, instance_id: &str) -> PathBuf {
     dir.join(format!("{INSTANCE_LOCK_PREFIX}{instance_id}.lock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::registry::SpawnedTunnel;
+    use super::*;
+
+    const CHILD: u32 = 42;
+
+    /// Answers `child` for the recorded child and `owner` for every other pid.
+    struct Identity {
+        owner: &'static str,
+        child: Option<&'static str>,
+    }
+    impl ProcessIdentity for Identity {
+        fn start_time(&self, pid: u32) -> Option<String> {
+            if pid == CHILD {
+                self.child.map(String::from)
+            } else {
+                Some(self.owner.into())
+            }
+        }
+        fn boot_id(&self) -> String {
+            "boot".into()
+        }
+    }
+
+    #[derive(Default)]
+    struct Kills(Mutex<Vec<i32>>);
+    impl TunnelSpawner for Kills {
+        fn spawn(&self, _: &[String]) -> io::Result<SpawnedTunnel> {
+            Err(io::Error::other("the sweep spawns nothing"))
+        }
+        fn kill_group(&self, pgid: i32, _: Signal) {
+            self.0.lock().unwrap().push(pgid);
+        }
+    }
+
+    /// The groups a successor kills for a child saved and later read with these start times.
+    fn swept_groups(saved: Option<&'static str>, read: Option<&'static str>) -> Vec<i32> {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |owner, child| {
+            RuntimeRecords::open(dir.path().to_path_buf(), Arc::new(Identity { owner, child }))
+                .unwrap()
+        };
+        let dead = open("owner", saved);
+        dead.record_pid(
+            &TunnelRuntimeId("tunnel".into()),
+            1,
+            40_000,
+            CHILD,
+            CHILD as i32,
+        )
+        .unwrap();
+        drop(dead);
+        // The owner's pid is gone, so its record is judged.
+        let successor = open("", read);
+        let kills = Kills::default();
+        successor.sweep(&kills);
+        assert!(successor.load().unwrap().is_empty(), "the claim is released");
+        kills.0.into_inner().unwrap()
+    }
+
+    #[test]
+    fn the_sweep_kills_only_a_child_whose_saved_start_time_is_known_and_matches() {
+        assert_eq!(swept_groups(Some("child"), Some("child")), [CHILD as i32]);
+        // `ps` could not run at spawn, and the pid is gone now: both read as empty.
+        assert!(swept_groups(None, Some("")).is_empty());
+        assert!(swept_groups(Some("child"), Some("")).is_empty());
+        assert!(swept_groups(Some("child"), Some("later")).is_empty());
+    }
 }
