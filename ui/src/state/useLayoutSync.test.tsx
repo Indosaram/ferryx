@@ -1441,7 +1441,7 @@ describe("useLayoutSync forgetting what is over", () => {
       id: "shell", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: null, lastBackendSessionId: "ended", lifecycle: "exited",
     };
     const { handle, unmount } = renderSync({
-      project: { ...localProject(), target: { kind: "ssh", hostId: "host-1" } },
+      project: { workspaceId: "ws", repoRoot: REPO_ROOT, target: { kind: "ssh", hostId: "host-1" } },
       state: {
         ...stateWith([featureWorktree], featureWorktree.path),
         sessions: { shell },
