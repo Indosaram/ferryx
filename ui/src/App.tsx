@@ -4485,6 +4485,7 @@ function WorkspaceApp({
       const project = projectsRef.current.find((candidate) => candidate.workspaceId === target.workspaceId);
       // An unregistered/removed project is stale: never navigate or fall back to another pane.
       if (!project) return;
+      dropQueuedSelection();
       if (activeProjectRef.current.workspaceId === target.workspaceId) {
         // No pane here shows the session. If the daemon still runs it, the tab was closed while
         // the PTY kept running: re-attach it through the adoption queue instead of doing nothing.
@@ -4507,7 +4508,7 @@ function WorkspaceApp({
       handleSelectProject(project);
       setPendingNotificationTarget(target);
     },
-    [dispatchWorkspaceAction, handleOpenMailTarget, handleSelectProject],
+    [dispatchWorkspaceAction, dropQueuedSelection, handleOpenMailTarget, handleSelectProject],
   );
 
   // A Supervisor panel row names a session by `<hostId>:<backendSessionId>`; focus the pane that

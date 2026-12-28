@@ -158,7 +158,8 @@ import { saveGeneralSettings } from "./lib/generalSettings";
 import { remoteHostStore } from "./state/remoteHostStore";
 import { clearWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
-import { resetAttentionStoreForTests } from "./lib/attentionStore";
+import { resetAttentionStoreForTests, setAttentionSnapshotForTests } from "./lib/attentionStore";
+import type { AttentionItem } from "./lib/attentionTypes";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -826,6 +827,36 @@ describe("App SSH project lifecycle", () => {
 
       await setOtherLayout("restored");
       expect(openedPaths()).toEqual([managed("bravo")]);
+    });
+
+    it("stays on the pane of a notification clicked after a queued worktree", async () => {
+      await openBravo();
+      const first = screen.getByTestId("active-tab").textContent;
+      const { sessionId } = await native.spawnTerminalDetailed.mock.results.at(-1)!.value;
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New remote tab" })); });
+      await waitFor(() => expect(openedPaths()).toEqual([managed("bravo"), managed("bravo")]));
+      expect(screen.getByTestId("active-tab").textContent).not.toBe(first);
+
+      await setOtherLayout("loading");
+      await clickRow("charlie");
+      const item: AttentionItem = {
+        key: { type: "session", hostId: "local", backendSessionId: sessionId },
+        kind: "completed", shelf: "center", status: { type: "active" }, title: "Bravo finished", body: "",
+        createdAtMs: 1, updatedAtMs: 1, bannerShown: true, muted: false,
+      };
+      act(() => setAttentionSnapshotForTests({
+        revision: 1, items: [item], stage: [], center: [item],
+        counts: { dockBadge: 1, trayCount: 1, inboxStage: 0, inboxCenter: 1, supervisorNeedsYou: 0, worktreesBadge: 1, mailBadge: 0 },
+        mutedSessions: [],
+      }));
+      await act(async () => { fireEvent.click(screen.getByTestId("inbox-open-button")); });
+      const inbox = await screen.findByTestId("inbox-popover");
+      await act(async () => { fireEvent.click(within(inbox).getByRole("button", { name: /^Bravo finished/ })); });
+      expect(screen.getByTestId("active-tab").textContent).toBe(first);
+
+      await setOtherLayout("restored");
+      expect(screen.getByTestId("active-tab").textContent).toBe(first);
+      expect(openedPaths()).toEqual([managed("bravo"), managed("bravo")]);
     });
 
     it("opens a worktree at once when the project was already restored", async () => {
