@@ -5,10 +5,10 @@ import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
 import { findListedProject, listedProjects } from "./effectiveProjects";
 import { createPairedDaemonProjectAdapter, PairedOperationError, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { nativePairedHostCommands, pairedHostInventory } from "./pairedHostInventory";
-import { paneContinuitySupport } from "./paneContinuity";
+import { paneContinuityNotice, paneContinuitySupport, paneRetryRefusal } from "./paneContinuity";
 import { switchDebug } from "./switchDebug";
 import { describeTerminal, layoutGetCurrent, pairedTerminalReattach, toIpcError, type SpawnTerminalResult } from "./tauri";
-import type { RegisteredProject, TerminalSession, Worktree } from "./types";
+import type { PaneContinuity, RegisteredProject, TerminalSession, Worktree } from "./types";
 import { withTimeout } from "./withTimeout";
 
 /** The workspace and worktree a session was started for. */
@@ -167,8 +167,21 @@ export async function hasSharedTerminals(
   }
 }
 
-const TERMINAL_HELD_COPY =
-  "This pane's terminal stopped, but the server keeps it to resume later, so Ferryx didn't replace it. Try again later, or open a new terminal tab.";
+/** The refusal to replace the pane's own terminal, which stopped and which its server could not start again. */
+export const TERMINAL_HELD = "TERMINAL_HELD";
+
+/** Why a terminal is still stopped after the server was asked to start it again. */
+function heldTerminalCopy(continuity: PaneContinuity | null | undefined, refusal: unknown): string {
+  const { code, details } = toIpcError(refusal);
+  if (code === "UNSUPPORTED_CAPABILITY") {
+    return "This pane's terminal stopped, and the Ferryx on the server is too old to start it again. Update Ferryx there, or start a new shell in this pane.";
+  }
+  const reason = paneContinuityNotice({ lifecycle: "exited", continuity: continuity ?? undefined }) ?? "This pane's terminal stopped.";
+  // An agent that still runs is named, with what to do about it.
+  if (details?.survivorPid !== undefined || details?.survivorCommand !== undefined) return paneRetryRefusal(code, details, reason);
+  return `${reason} The server was asked to start it again, but it is still stopped. Retry, or start a new shell in this pane.`;
+}
+
 const TERMINAL_STILL_STARTING_COPY =
   "A terminal in this worktree is still starting on the server, so Ferryx didn't start another one. Try again in a few seconds.";
 /** How the background service names a pane of an SSH document whose session has no process now. */
@@ -206,7 +219,8 @@ type UnboundPane = SessionPlace & Partial<Pick<TerminalSession, "id" | "lastBack
  * when none of them runs or the machine has no Ferryx: a shell may start.
  *
  * A terminal that a document names, that another pane here shows or had last, or that a supervisor
- * runs for itself is left alone. Rejects with TERMINAL_STILL_STARTING while the owner restores one or
+ * runs for itself is left alone. When the pane's own terminal stopped and the owner keeps it, the
+ * owner is asked once to start it again: {@link TERMINAL_HELD} says why it is still stopped. Rejects with TERMINAL_STILL_STARTING while the owner restores one or
  * gives the desktop that opened it time to name it, which the owner ends by itself, and with
  * {@link WORKTREE_PANES_UNKNOWN} when the machine does not say what runs there.
  */
@@ -217,7 +231,7 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
   getSessions: () => Readonly<Record<string, TerminalSession>>;
   /** Reserves the terminal for the caller; false when another caller has it. */
   claim: (backendSessionId: string) => boolean;
-}): Promise<SpawnTerminalResult | null> {
+}, asked: { sessionId: string; refusal: unknown } | null = null): Promise<SpawnTerminalResult | null> {
   const project = findListedProject(pane.workspaceId);
   if (project?.target?.kind !== "ssh") return null;
   const { hostId } = project.target;
@@ -240,7 +254,7 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
     return { owner, listed, documents, lastOwnerId };
   };
   let isStarting = false;
-  let isHeld = false;
+  let held: { owner: PairedDaemonProjectAdapter; sessionId: string; continuity: PaneContinuity | null | undefined } | null = null;
   try {
     const answer = await withTimeout(ask(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read");
     if (!answer) return null;
@@ -254,19 +268,24 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
       if (!row.running && !row.held) continue;
       const ownerIds = [row.sessionId, row.recoveredFrom].filter((id): id is string => Boolean(id));
       const isPending = (id: string) => id.startsWith(PENDING_PANE_PREFIX) && ownerIds.some((ownerId) => id.endsWith(ownerId));
-      const wasShownHere = lastId !== null && (isPending(lastId) || (lastOwnerId !== null && ownerIds.includes(lastOwnerId)));
-      if (!wasShownHere && (!row.running || !row.inWorktree || row.background)) continue;
+      const showsAt = (isThis: (id: string) => boolean) => {
+        let shows = false;
+        if (leafHere) forEachSharedLeaf(leafHere, (leaf) => { shows ||= leaf.leafId === options.at?.leafId && isThis(leaf.backendSessionId); });
+        return shows;
+      };
+      const wasShownHere = (asked !== null && ownerIds.includes(asked.sessionId))
+        || (lastId !== null && (isPending(lastId) || (lastOwnerId !== null && ownerIds.includes(lastOwnerId))));
+      // A stopped one is this pane's own or nobody's here; the document may know it under a newer id.
+      if (!wasShownHere && (row.running ? !row.inWorktree || row.background : !showsAt(isPending))) continue;
       const sessionId = !row.running ? null : await pairedTerminalReattach({ ...owner.context, target });
       if (sessionId !== null && isShownInPane(sessionId, options.getSessions())) continue;
       const isThis = (id: string) => id === sessionId || isPending(id);
-      let isHere = false;
-      if (leafHere) forEachSharedLeaf(leafHere, (leaf) => { isHere ||= leaf.leafId === options.at?.leafId && isThis(leaf.backendSessionId); });
       const isNamed = documents.some((document) => document !== null && namesSession(document, isThis));
       // That pane attaches to it on its own Retry.
       const isLastOfAnother = Object.values(options.getSessions()).some((session) =>
         session.id !== pane.id && !session.backendSessionId && Boolean(session.lastBackendSessionId && isThis(session.lastBackendSessionId)));
       candidates.push({
-        sessionId, index, isLast: wasShownHere || (lastId !== null && isThis(lastId)), isHere,
+        sessionId, index, isLast: wasShownHere || (lastId !== null && isThis(lastId)), isHere: showsAt(isThis),
         // One that waits for no tab was named by some desktop, or its owner cannot tell.
         isFree: Boolean(continuity?.awaitsTabIn) && !isNamed && !isLastOfAnother,
         isYoung: !continuity?.unclaimed,
@@ -287,13 +306,21 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
         session: { sessionId, cwd: cwd.startsWith("/") ? cwd : null, cols, rows: lines, running: true, incarnation },
       };
     }
-    if (own && own.sessionId === null && sessions[own.index].continuity?.state !== "restoring") isHeld = true;
+    if (own && own.sessionId === null && sessions[own.index].continuity?.state !== "restoring") {
+      held = { owner, sessionId: rows[own.index].sessionId, continuity: sessions[own.index].continuity };
+    }
     isStarting = own ? own.sessionId === null : free.some(({ isYoung }) => isYoung);
   } catch (error) {
     refuseUnlessOlderDaemon(error);
     return null;
   }
-  if (isHeld) throw { code: "TERMINAL_HELD", message: TERMINAL_HELD_COPY };
+  if (held) {
+    const { owner, sessionId, continuity } = held;
+    if (asked) throw { code: TERMINAL_HELD, message: heldTerminalCopy(continuity, asked.refusal) };
+    const refusal = await owner.restorePane(sessionId).then(() => null, (error: unknown) => error);
+    // What the machine lists now decides: a lost answer may hide a restore that worked.
+    return adoptUnshownTerminal(pane, options, { sessionId, refusal });
+  }
   if (isStarting) throw { code: "TERMINAL_STILL_STARTING", message: TERMINAL_STILL_STARTING_COPY };
   return null;
 }

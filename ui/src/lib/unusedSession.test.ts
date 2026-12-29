@@ -213,11 +213,16 @@ describe("closeUnusedSession", () => {
       type Row = NonNullable<Parameters<typeof serve>[0]["sessions"]>[number];
       type Cell = {
         last?: string; rows: Row[]; document?: SharedLayout; workspaceDocument?: SharedLayout; lookupFails?: boolean;
+        /** What the owner lists after it was asked to start its terminal again, and how it refused. */
+        restore?: { rows: Row[]; error?: string; survivor?: string }; olderOwner?: boolean; says?: string;
         sessions?: Record<string, TerminalSession>; partial?: boolean; noFerryx?: boolean; then: string;
       };
       const shell = "start a shell";
       const wait = "TERMINAL_STILL_STARTING";
       const unknown = "WORKTREE_PANES_UNKNOWN";
+      const held = "TERMINAL_HELD";
+      const interrupted = { ...restoring, continuity: { state: "interrupted", owned: true } };
+      const failed = { ...restoring, continuity: { state: "failed", owned: true, reason: "spawnFailed" } };
 
       const lost = { ...here, continuity: { ...awaited, unclaimed: true } };
 
@@ -242,8 +247,23 @@ describe("closeUnusedSession", () => {
           rows: [lost], document: { ...elsewhere, tabs: layout(`ssh-pending:${hostId.length}:${hostId}here`).tabs.map((tab) => ({ ...tab, id: "another-tab" })) }, then: shell,
         }],
         ["a desktop named it in another project", { rows: [here], then: shell }],
-        ["its own terminal is held as interrupted", { last: "own", rows: [{ ...restoring, continuity: { state: "interrupted", owned: true } }, lost], then: "TERMINAL_HELD" }],
-        ["its own terminal could not be restored", { last: "own", rows: [{ ...restoring, continuity: { state: "failed", owned: true } }], then: "TERMINAL_HELD" }],
+        ["its owner starts its interrupted terminal again", { last: "own", rows: [interrupted, lost], restore: { rows: [restored, lost] }, then: "again" }],
+        ["its owner starts its failed terminal again", { last: "own", rows: [failed], restore: { rows: [restored] }, then: "again" }],
+        ["the document shows its failed terminal under a newer id", {
+          last: "own", rows: [{ ...failed, id: "second", continuity: { ...failed.continuity, recoveredFrom: "first" } }],
+          document: layout(`ssh-pending:${hostId.length}:${hostId}second`),
+          restore: { rows: [{ ...restored, continuity: { ...restored.continuity, recoveredFrom: "second" } }] }, then: "again",
+        }],
+        ["the answer to the restore is lost but it worked", { last: "own", rows: [failed], restore: { rows: [restored], error: "TIMEOUT" }, then: "again" }],
+        ["its owner is still starting it", { last: "own", rows: [failed], restore: { rows: [restoring] }, then: wait }],
+        ["its owner cannot start it", {
+          last: "own", rows: [failed, lost], restore: { rows: [failed, lost], error: "PANE_NOT_RESTORABLE" }, then: held, says: "could not be started again",
+        }],
+        ["its agent outlived it", {
+          last: "own", rows: [failed], restore: { rows: [failed], error: "PANE_NOT_RESTORABLE", survivor: "claude" }, then: held, says: "An agent (claude, pid 42)",
+        }],
+        ["its owner is too old to start it", { last: "own", rows: [failed], olderOwner: true, then: held, says: "too old" }],
+        ["its owner dropped it after all", { last: "own", rows: [failed], restore: { rows: [], error: "PANE_NOT_RESTORABLE" }, then: shell }],
         ["its own terminal cannot be looked up", { last: "own", rows: [own], lookupFails: true, then: unknown }],
         ["another pane here shows it", { rows: [lost], sessions: otherPane({ backendSessionId: proxy("here") }), then: shell }],
         ["another pane here had it last", { rows: [lost], sessions: otherPane({ lastBackendSessionId: proxy("here") }), then: shell }],
@@ -256,7 +276,22 @@ describe("closeUnusedSession", () => {
         ["the list is incomplete", { rows: [lost], partial: true, then: unknown }],
         ["the server has no Ferryx", { rows: [lost], noFerryx: true, then: shell }],
       ])("Retry when %s", async (_name, cell) => {
-        connect({ ...listed, sessions: cell.rows, completeness: cell.partial ? "partial" : "complete" }, !cell.noFerryx);
+        const rows = [...cell.rows];
+        connect({
+          capabilities: ["terminalCreateV1", ...(cell.olderOwner ? [] : ["paneContinuityV1"])],
+          sessions: rows, completeness: cell.partial ? "partial" : "complete",
+        }, !cell.noFerryx);
+        const list = ipc.invoke.getMockImplementation()!;
+        const asked: string[] = [];
+        ipc.invoke.mockImplementation(async (command: string, args: { request: { operation: { kind: string; sessionId: string } } }) => {
+          if (command !== "paired_host_operation" || args.request.operation.kind !== "restorePane") return list(command, args);
+          asked.push(args.request.operation.sessionId);
+          rows.splice(0, rows.length, ...cell.restore!.rows);
+          const { error, survivor } = cell.restore!;
+          if (error) throw { machineError: { code: error, message: "refused", requestId: "00000000-0000-4000-8000-000000000001",
+            retryable: false, details: survivor ? { survivorPid: 42, survivorCommand: survivor } : {} } };
+          return { hostId, generation: "7", result: { kind: "restorePane", data: null } };
+        });
         if (cell.lookupFails) {
           const answer = ipc.invoke.getMockImplementation()!;
           ipc.invoke.mockImplementation(async (command: string, args: unknown) => {
@@ -270,9 +305,12 @@ describe("closeUnusedSession", () => {
           const document = worktreeKey ? cell.document : cell.workspaceDocument;
           return (hasListed && document) || layout(null);
         });
+        let said = "";
         const outcome = await adopt(cell.sessions, cell.last ? proxy(cell.last) : null)
-          .then((taken) => taken?.sessionId ?? shell, (error: { code: string }) => error.code);
-        const isTaken = ![shell, wait, unknown, "TERMINAL_HELD"].includes(cell.then);
+          .then((taken) => taken?.sessionId ?? shell, (error: { code: string; message: string }) => { said = error.message; return error.code; });
+        const isTaken = ![shell, wait, unknown, held].includes(cell.then);
+        expect(said).toContain(cell.says ?? "");
+        expect(asked).toEqual(cell.restore ? [cell.rows[0].id] : []);
         expect(outcome).toBe(isTaken ? proxy(cell.then) : cell.then);
         // Only the terminal taken becomes one of the project's.
         const linked = ipc.invoke.mock.calls.filter(([command, args]) => command === "cmd_paired_terminal_reattach" && args.workspaceId);

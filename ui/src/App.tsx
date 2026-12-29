@@ -2916,7 +2916,7 @@ function WorkspaceApp({
   }), [stateRef]);
 
   const handleOpenNewShell = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, options?: { startNew?: boolean }) => {
       takeoverPresses.drop(activeProject.workspaceId, sessionId);
       const session = stateRef.current.sessions[sessionId];
       const isAgent = Boolean(
@@ -2930,7 +2930,8 @@ function WorkspaceApp({
       return replaceExitedShellSession(sessionId, {
         getSessions: () => stateRef.current.sessions,
         dispatch: dispatchWorkspaceAction,
-        adopt: (pane, claim) => adoptUnshownTerminal(pane, {
+        // The person was told that the pane's terminal is stopped and chose a new shell.
+        adopt: options?.startNew ? undefined : (pane, claim) => adoptUnshownTerminal(pane, {
           worktreePaths: stateRef.current.worktrees.map((worktree) => worktree.path),
           at: Object.entries(stateRef.current.layout.layoutsByTabId).flatMap(([tabId, tab]) =>
             Object.entries(tab.sessionIdsByLeafId).flatMap(([leafId, id]) => (id === sessionId ? [{ tabId, leafId }] : [])))[0],

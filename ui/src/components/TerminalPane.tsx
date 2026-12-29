@@ -9,6 +9,7 @@ import { cn } from "../lib/cn";
 import { localSplitIntent, retryLocalSplit, cancelLocalSplit } from "../lib/localSplitLifecycle";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
+import { TERMINAL_HELD } from "../lib/unusedSession";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, isOpenElsewhere, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason, TERMINAL_UNCONFIRMED } from "../lib/recoveryReasonCopy";
@@ -67,7 +68,8 @@ type TerminalPaneProps = {
   onCloseSearch?: () => void;
   onReconnect?: (sessionId: string) => Promise<void> | void;
   onRefreshSessionIdentity?: (sessionId: string, onResult: (result: LocalRecoveryAdmissionResult) => void, targetWorkspaceId?: string, takeover?: boolean) => () => void;
-  onOpenNewShell?: (sessionId: string) => Promise<void> | void;
+  /** `startNew` starts a shell without looking for the terminal the pane had. */
+  onOpenNewShell?: (sessionId: string, options?: { startNew?: boolean }) => Promise<void> | void;
   onBackendSessionUnavailable?: (
     sessionId: string,
     backendSessionId: string,
@@ -184,6 +186,13 @@ export function TerminalPane({
   const dockSearch = Boolean(searchOpen && !isMacShortcutPlatform());
   const advancedFeatures = useAdvancedFeatures();
   const [replacementError, setReplacementError] = useState<string | null>(null);
+  const [heldError, setHeldError] = useState<string | null>(null);
+  const showReplacementFailure = (failure: unknown) => {
+    const error = toIpcError(failure);
+    const reason = spawnFailureReason(error);
+    setReplacementError(reason);
+    setHeldError(error.code === TERMINAL_HELD ? reason : null);
+  };
   const [retryState, setRetryState] = useState<"idle" | "checking" | "failed">("idle");
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [pairedRechecking, setPairedRechecking] = useState(false);
@@ -459,7 +468,7 @@ export function TerminalPane({
     }
   };
 
-  const handleOpenNewShell = async () => {
+  const openShell = async (startNew: boolean) => {
     // A local reconnecting overlay is itself "pending", but the user must always be able to escape a
     // session that may never come back (e.g. every PTY died with an OS reboot). A remote overlay is
     // pending for the same reason: its own reconnect may never settle. Only a replacement already
@@ -467,7 +476,7 @@ export function TerminalPane({
     if ((isPending && !isLocalReconnecting && !isSshSession) || pendingLocal || !onOpenNewShell) return;
     // While the outage is recoverable the old session may still be running; replacing it detaches
     // that work from this pane, so the first press only asks for confirmation.
-    if (isRecoverableOutage && !confirmReplace) {
+    if (!startNew && isRecoverableOutage && !confirmReplace) {
       setConfirmReplace(true);
       return;
     }
@@ -475,13 +484,14 @@ export function TerminalPane({
     setPendingLocal(true);
     setReplacementError(null);
     try {
-      await onOpenNewShell(session.id);
+      await (startNew ? onOpenNewShell(session.id, { startNew }) : onOpenNewShell(session.id));
     } catch (error) {
-      setReplacementError(spawnFailureReason(toIpcError(error)));
+      showReplacementFailure(error);
     } finally {
       setPendingLocal(false);
     }
   };
+  const handleOpenNewShell = () => openShell(false);
 
   const handleResume = () => {
     void resumeRegisteredSession(session.id).catch((error) => {
@@ -636,7 +646,7 @@ export function TerminalPane({
       })
       .catch((error) => {
         if (!mountedRef.current || activeAutoResumeKeyRef.current !== key) return;
-        setReplacementError(spawnFailureReason(toIpcError(error)));
+        showReplacementFailure(error);
         scheduleTransientAutoResumeRetry(error);
       })
       .finally(() => {
@@ -1108,6 +1118,19 @@ export function TerminalPane({
               <p id={descId} role={replacementError ? "alert" : undefined} className="min-w-0 break-words text-[12px] text-muted-foreground" title={errorDescriptionCode ?? undefined}>
                 {errorDescription}
               </p>
+            ) : null}
+
+            {replacementError && replacementError === heldError && onOpenNewShell ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={pendingLocal}
+                onClick={() => void openShell(true)}
+                className="h-7 shrink-0 text-[11px]"
+              >
+                <span>Start a new shell</span>
+              </Button>
             ) : null}
 
             {offersStartRetry ? (
