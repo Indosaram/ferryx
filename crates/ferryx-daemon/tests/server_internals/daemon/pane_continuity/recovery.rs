@@ -2082,6 +2082,45 @@ async fn unreadable_processes_get_time_to_end_and_hold_up_no_other_pane() {
     }
 }
 
+/// Where pid 1 reaps nothing (a container without an init), what a dead daemon left stays listed.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ended_agent_that_nobody_reaps_is_restored_at_once() {
+    let host = Host::new();
+    let daemon = host.start();
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "read _"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pane = host.pane("unreaped");
+    pane.kind = PaneKind::Agent;
+    pane.agent_type = Some("claude".into());
+    pane.provider_session = Some(conversation("unreaped"));
+    pane.processes = vec![PaneProcess {
+        pid: child.id(),
+        start_time: ferryx_foundation::util::process_start_time(child.id()),
+    }];
+    daemon.seed(vec![pane]).await;
+    drop(child.stdin.take());
+    // SAFETY: a zeroed siginfo_t is valid; WNOWAIT leaves the child unreaped.
+    let waited = unsafe {
+        let mut info = std::mem::zeroed::<libc::siginfo_t>();
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(waited, 0);
+
+    let queued = daemon.plan().await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].restore.recovered_from, "unreaped");
+    child.wait().unwrap();
+}
+
 /// A shell pane whose process ends only when its input is closed or it is signalled.
 #[cfg(unix)]
 fn waiting_shell(host: &Host) -> (PaneRecord, std::process::Child) {
