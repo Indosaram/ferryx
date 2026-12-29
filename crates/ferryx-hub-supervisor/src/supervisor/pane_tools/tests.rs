@@ -614,7 +614,7 @@ async fn a_refused_submit_names_no_work() {
     )
     .await
     .unwrap_err();
-    assert_eq!(refused.code, "SUPERVISOR_WORK_INVALID", "{}", refused.message);
+    assert_eq!(refused.code, "SUPERVISOR_WORK_INVALID");
     let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_pane_work")
         .fetch_one(&hub.pool)
         .await
