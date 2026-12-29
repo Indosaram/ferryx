@@ -3,6 +3,7 @@ use crate::supervisor::pane_host::tests::FakeHost;
 use crate::supervisor::pane_host::{Handover, AGENT_UNSUPPORTED};
 use crate::supervisor::pane_session::tests::{rig, Rig, MEMBER, OWNER};
 use crate::supervisor::pane_session::SessionState;
+use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::ChannelProvider;
 
 fn route_of(rig: &Rig) -> Messages {
@@ -1478,4 +1479,62 @@ async fn a_quoted_message_of_the_owner_is_never_joined() {
     assert_eq!(next.joined, None);
     assert_eq!(next.state, MessageState::Accepted);
     assert!(rig.host.state().steered.is_empty());
+}
+
+/// What the agent last reported, as the fleet shows it.
+struct Reports(std::sync::Mutex<(String, i64)>);
+
+#[async_trait::async_trait]
+impl FleetSource for Reports {
+    async fn list(&self) -> Result<Vec<crate::supervisor::panel_contract::FleetSession>, crate::error::HubError> {
+        let (pane, at) = self.0.lock().unwrap().clone();
+        let listed = serde_json::json!({
+            "sessionRef": format!("local:{pane}"),
+            "hostId": "local",
+            "hostLabel": "local",
+            "title": "Supervisor",
+            "cwd": "/tmp",
+            "agent": "maho",
+            "state": "working",
+            "stateSource": "provider",
+            "stateSinceMs": null,
+            "screenChangedAtMs": null,
+            "agentReportedAtMs": at,
+            "pendingPrompt": null,
+            "lastAssistantLine": null,
+            "updatedAtMs": 0,
+            "stale": false,
+            "branch": null,
+        });
+        Ok(vec![serde_json::from_value(listed).expect("fleet row")])
+    }
+}
+
+/// Long work whose agent keeps reporting is never cut, although its pane reads the same.
+#[tokio::test]
+async fn a_turn_whose_agent_keeps_reporting_is_not_cut() {
+    let rig = rig(true).await;
+    let reports = Arc::new(Reports(std::sync::Mutex::new((String::new(), 0))));
+    let route = Messages::new(
+        rig.pool.clone(),
+        Arc::clone(&rig.sessions),
+        Some(Arc::clone(&reports) as Arc<dyn FleetSource>),
+        SessionDefaults {
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            choice: SessionChoice::agent(super::super::pane_session::DEFAULT_AGENT),
+        },
+    );
+    route.set_turn_deadline(Duration::ZERO);
+    route.submit(owner_says("o1", "long work")).await.unwrap();
+    route.tick().await.unwrap();
+    let session = route.message("o1").await.unwrap().unwrap().session;
+    let pane = rig.sessions.load(&session).await.unwrap().pane.unwrap();
+
+    for at in 1..4 {
+        *reports.0.lock().unwrap() = (pane.clone(), at);
+        route.tick().await.unwrap();
+        assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    }
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Uncertain);
 }
