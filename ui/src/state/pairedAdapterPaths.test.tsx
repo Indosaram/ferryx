@@ -22,6 +22,7 @@ vi.mock("@tauri-apps/api/window", async (importOriginal) => ({
 
 import fixtures from "../../../docs/evidence/paired-daemon/fixtures/contracts.json";
 import { TerminalPane } from "../components/TerminalPane";
+import { collectAutoResumeCandidates } from "../lib/agentAutoResume";
 import { persistProjects } from "../lib/appShellPersistence";
 import { canRetryPane, resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
@@ -64,6 +65,7 @@ function ownerMachine(rows: OwnerRow[] = []) {
     refusal: null as { code: string } | null,
     /** What a session list waits for, or fails with. */
     beforeListing: async (): Promise<void> => {},
+    completeness: "complete", restoresPanes: true, exitCode: 1,
   };
   const target = (sessionId: string) => ({ machineId: MACHINE, daemonEpoch: "7", sessionId });
   const rowOf = ({ sessionId, running, continuity }: OwnerRow) => ({
@@ -75,7 +77,8 @@ function ownerMachine(rows: OwnerRow[] = []) {
       case "capabilities":
         return { kind: "capabilities", data: {
           apiVersion: 1, machineId: MACHINE, daemonEpoch: "7", platform: "linux", accessScope: "machine", permission: "control",
-          capabilities: ["machineWorkspaceV1", "managedWorktreesV1", "terminalCreateV1", "layoutSyncV1", "paneContinuityV1", "workspaceViewV1"],
+          capabilities: ["machineWorkspaceV1", "managedWorktreesV1", "terminalCreateV1", "layoutSyncV1", "workspaceViewV1",
+            ...(owner.restoresPanes ? ["paneContinuityV1"] : [])],
           limits: { directoryEntries: 1000, terminalSessions: 64 },
         } };
       case "projects":
@@ -88,11 +91,11 @@ function ownerMachine(rows: OwnerRow[] = []) {
       case "sessions":
         await owner.beforeListing();
         return { kind: "sessions", data: {
-          revision: "1", completeness: "complete", unavailableWorkspaceIds: [], sessions: owner.rows.map(rowOf),
+          revision: "1", completeness: owner.completeness, unavailableWorkspaceIds: [], sessions: owner.rows.map(rowOf),
         } };
       case "session":
         return { kind: "session", data: {
-          status: "exited", session: rowOf({ sessionId: operation.sessionId, running: false }), exit: { code: 1, signal: null },
+          status: "exited", session: rowOf({ sessionId: operation.sessionId, running: false }), exit: { code: owner.exitCode, signal: null },
         } };
       case "layoutGet":
         // Nothing changes the document again, so the poll for a newer one stays parked.
@@ -324,8 +327,8 @@ describe("a pane of the shared layout without a proxy", () => {
   const notice = () => screen.getByTestId("terminal-pane-overlay");
 
   /** Shows the pane; the terminal view may also ask for things that are not the owner's. */
-  function show(owner: ReturnType<typeof ownerMachine>) {
-    owner.layout.tabs = sharedPane;
+  function show(owner: ReturnType<typeof ownerMachine>, leaf: object = {}) {
+    owner.layout.tabs = sharedPane.map((tab) => ({ ...tab, paneTree: { ...tab.paneTree, ...leaf } }) as typeof tab);
     const answer = native.invoke.getMockImplementation()!;
     const answered = ["paired_host_operation", "cmd_paired_terminal_reattach", "cmd_terminal_describe"];
     native.invoke.mockImplementation(async (command: string, args: unknown) =>
@@ -334,12 +337,14 @@ describe("a pane of the shared layout without a proxy", () => {
   }
 
   it.each([
-    ["never answers", () => new Promise<void>(() => {}), [{ sessionId: "pty-1", running: true }]],
+    ["never answers", (released: Promise<void>) => released, [{ sessionId: "pty-1", running: true }]],
     ["fails", async () => { throw { code: "TIMEOUT", message: "TIMEOUT" }; }, [{ sessionId: "pty-1", running: true }]],
     ["lacks the pane", async () => {}, []],
   ] as const)("names its state and offers Retry when the owner's list %s", async (_case, beforeListing, rows) => {
     const owner = ownerMachine([...rows]);
-    owner.beforeListing = beforeListing;
+    let release = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    owner.beforeListing = () => beforeListing(released);
     // The owner still holds the pane, whatever its list says.
     const answer = native.invoke.getMockImplementation()!;
     native.invoke.mockImplementation(async (command: string, args: { request?: PairedHostOperationRequest }) =>
@@ -362,9 +367,73 @@ describe("a pane of the shared layout without a proxy", () => {
     expect(notice()).not.toHaveTextContent("TIMEOUT");
     const lists = () => owner.kinds.filter((kind) => kind === "sessions").length;
     const before = lists();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" })); });
+    fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" }));
+    await advance(0);
     expect(lists()).toBeGreaterThan(before);
     expect(native.invoke.mock.calls.map(([command]) => command)).not.toContain("cmd_native_terminal_attach");
+    desktop.close();
+    // Reads of one machine are shared, so one left waiting would hold up the next case.
+    release();
+    await advance(0);
+  });
+
+  const noReason: PaneContinuity = { state: "none", owned: true };
+  it.each([
+    ["a crashed agent's", undefined, 1], ["a crashed agent's", noReason, 1],
+    ["a finished shell's", undefined, 0], ["a finished shell's", noReason, 0],
+  ] as const)("reads the end of %s row that only says nothing runs (%o), after the first list failed", async (_case, continuity, exitCode) => {
+    const owner = ownerMachine([{ sessionId: "pty-1", running: false, ...(continuity ? { continuity } : {}) }]);
+    owner.exitCode = exitCode;
+    owner.beforeListing = async () => { throw { code: "TIMEOUT", message: "TIMEOUT" }; };
+    const desktop = show(owner, exitCode === 1 ? { agentType: "claude", providerSession: { key: "session_id", id: "conversation" } } : {});
+    await advance(1_000);
+    expect(notice()).toHaveTextContent("Reconnecting...");
+
+    owner.beforeListing = async () => {};
+    fireEvent.focus(window);
+    await advance(1_000);
+    if (exitCode === 0) {
+      expect(desktop.pane()).toBeUndefined();
+      expect(desktop.context.getState().layout.tabs).toEqual([]);
+    } else {
+      expect(desktop.pane()).toMatchObject({ lifecycle: "exited", continuity: { reason: "endedByOwner" } });
+      expect(notice()).toHaveTextContent("Remote session ended");
+      expect(collectAutoResumeCandidates(desktop.context.getState())).toEqual([]);
+    }
+    desktop.close();
+  });
+
+  it("reads the end of a row that only says nothing runs from the first list", async () => {
+    const desktop = show(ownerMachine([{ sessionId: "pty-1", running: false }]));
+    await advance(1_000);
+    expect(desktop.pane()).toMatchObject({ lifecycle: "exited", continuity: { reason: "endedByOwner" } });
+    expect(notice()).toHaveTextContent("Remote session ended");
+    desktop.close();
+  });
+
+  it("loses the pane of an owner that restores nothing only after two complete lists", async () => {
+    const owner = ownerMachine([]);
+    owner.restoresPanes = false;
+    owner.completeness = "partial";
+    // Such an owner has no record of a pane it does not list.
+    const answer = native.invoke.getMockImplementation()!;
+    native.invoke.mockImplementation(async (command: string, args: { request?: PairedHostOperationRequest }) =>
+      args?.request?.operation.kind === "session"
+        ? { hostId: HOST, generation: GENERATION, result: { kind: "session", data: {
+            status: "expired", target: { machineId: MACHINE, daemonEpoch: "7", sessionId: "pty-1" },
+          } } }
+        : answer(command, args));
+    const desktop = show(owner);
+    await advance(1_000);
+    fireEvent.focus(window);
+    await advance(1_000);
+    expect(desktop.pane()).toMatchObject({ backendSessionId: "pty-1", remoteConnectionState: "reconnecting" });
+    expect(desktop.pane().lifecycle).not.toBe("exited");
+
+    owner.completeness = "complete";
+    fireEvent.focus(window);
+    await advance(1_000);
+    expect(desktop.pane()).toMatchObject({ lifecycle: "exited", backendUnavailableReason: "remote_session_gone" });
     desktop.close();
   });
 

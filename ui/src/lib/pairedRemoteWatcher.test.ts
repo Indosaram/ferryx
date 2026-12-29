@@ -160,8 +160,7 @@ describe("pairedRemoteWatcher", () => {
     expect(state.sessions["pane-1"].remoteFailure).toBeNull();
 
     // 3. Remote host reboots: daemon reports expired/SESSION_NOT_FOUND at generation 0.
-    // Only a host known not to restore panes loses one at once.
-    notePaneContinuitySupport(HOST_ID, []);
+    // A project without an owner to ask loses its pane at once.
     emitStatus!({
       sessionId: "paired-proxy-1",
       descriptor: matchingDescriptor(),
@@ -829,10 +828,10 @@ describe("paired panes whose owner restores them", () => {
     });
   });
 
-  it("loses the pane at once on a host without the capability", async () => {
-    const result = await reportGone(pairedSession(), [ownerRow("remote-2")], "REMOTE_SESSION_GONE", []);
+  it("loses the pane of a host without the capability after two complete lists", async () => {
+    const result = await reportGone(pairedSession(), [], "REMOTE_SESSION_GONE", []);
 
-    expect(result.owner.sessions).not.toHaveBeenCalled();
+    expect(result.owner.sessions).toHaveBeenCalledTimes(2);
     expect(result.session.backendUnavailableReason).toBe("remote_session_gone");
   });
 });

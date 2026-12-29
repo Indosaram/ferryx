@@ -211,50 +211,116 @@ function resumeUnrecordedPane(
   return true;
 }
 
-/** Attaches the pane once its process runs, or ends it with the owner's reason when the restore gave up. */
-async function readRestoringPane(
+/** What became of a pane on its owner. */
+type OwnerPane =
+  | { kind: "running" | "stopped"; row: OwnerSessionRow }
+  | { kind: "restoring"; continuity: PaneContinuity; ownerSessionId: string }
+  /** The owner's record of the end, which needs no list. */
+  | { kind: "ended"; end: "exited" | "crashed" | "closed" }
+  /** The owner does not know the pane; proof only together with a complete list. */
+  | { kind: "absent" }
+  /** The owner still holds the pane without saying what it does. */
+  | { kind: "unclear" };
+
+const ownerRow = (rows: readonly OwnerSessionRow[], ownerSessionId: string): OwnerSessionRow | undefined =>
+  findReplacementRow(rows, ownerSessionId) ?? rows.find((row) => row.target.sessionId === ownerSessionId);
+
+/** What a row says by itself. Null when it only says that nothing runs: the owner's record says why. */
+function rowPane(row: OwnerSessionRow | undefined): OwnerPane | null {
+  if (row?.running) return { kind: "running", row };
+  if (row?.continuity?.state === "restoring") {
+    return { kind: "restoring", continuity: row.continuity, ownerSessionId: row.target.sessionId };
+  }
+  return row && isPaneEnded(row.continuity) ? { kind: "stopped", row } : null;
+}
+
+/**
+ * The one place that decides what became of a pane, from the owner's rows and, when they do not
+ * say, from its record. Every reader shows the answer with `showOwnerPane`.
+ */
+async function readOwnerPane(
+  owner: Pick<PairedOwnerAdapter, "session">,
+  rows: readonly OwnerSessionRow[],
+  ownerSessionId: string,
+  daemonEpoch: string | null | undefined,
+): Promise<OwnerPane> {
+  const told = rowPane(ownerRow(rows, ownerSessionId));
+  if (told) return told;
+  const record = await ownerPaneState(owner, ownerSessionId, daemonEpoch);
+  if (typeof record === "object") {
+    // Replaced but not listed as running yet: the owner is still starting it.
+    return rowPane(rows.find((row) => row.target.sessionId === record.replacement)) ??
+      { kind: "restoring", continuity: { state: "restoring", owned: true }, ownerSessionId: record.replacement };
+  }
+  if (record === "gone") return { kind: "absent" };
+  return record === "present" ? { kind: "unclear" } : { kind: "ended", end: record };
+}
+
+/** Shows what became of a pane; one its owner did not account for keeps what it shows. */
+async function showOwnerPane(
+  context: PairedPaneContext,
+  owner: PairedOwnerAdapter,
+  workspaceId: string,
+  pane: PairedPaneBinding & { backendSessionId: string; ownerSessionId: string },
+  state: OwnerPane,
+): Promise<LostPaneOutcome> {
+  const { sessionId, backendSessionId, ownerSessionId } = pane;
+  const shown = context.getState(workspaceId)?.sessions[sessionId];
+  if (shown?.backendSessionId !== backendSessionId) return "waiting";
+  switch (state.kind) {
+    case "running":
+      return await followOwnerSession(context, owner, workspaceId, pane, state.row) ? "rebound" : "waiting";
+    case "restoring":
+      context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
+        continuity: state.continuity, ownerSessionId: state.ownerSessionId, reconnecting: true });
+      return "waiting";
+    case "stopped": {
+      const { continuity = null, target } = state.row;
+      if (resumeUnrecordedPane(context, workspaceId, pane, state.row)) return "lost";
+      if (shown.lifecycle !== "exited" || shown.continuity?.state !== continuity?.state ||
+          shown.continuity?.reason !== continuity?.reason) {
+        // The owner keeps the pane but has no process for it: show why, do not lose it.
+        context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
+          continuity, ownerSessionId: target.sessionId, reconnecting: false, ended: true });
+      }
+      return "waiting";
+    }
+    case "ended":
+      // A pane kept as ended is found again by the owner's id, which only a report may have named.
+      if (shown.ownerSessionId !== ownerSessionId) {
+        context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
+          continuity: shown.continuity ?? null, ownerSessionId, reconnecting: false });
+      }
+      endRecordedPane(context, workspaceId, pane, state.end);
+      return "lost";
+    case "absent":
+    case "unclear":
+      return "waiting";
+  }
+}
+
+/**
+ * Shows a pane without a process here as its owner's list says. One the list does not account for
+ * is settled with the owner, like a pane reported lost.
+ */
+export async function readListedPane(
   context: PairedPaneContext,
   owner: PairedOwnerAdapter,
   project: PairedPaneProject,
   pane: PairedPaneBinding & { backendSessionId: string },
-  { sessions: rows, completeness }: OwnerSessionList,
+  { sessions: rows, completeness }: Pick<OwnerSessionList, "sessions" | "completeness">,
 ): Promise<void> {
   const { workspaceId } = project;
-  const { sessionId, backendSessionId } = pane;
-  const bound = context.getState(workspaceId)?.sessions[sessionId];
-  const ownerId = ownerSessionIdOf(bound);
-  if (!project.remoteWorkspaceId || !ownerId || bound?.backendSessionId !== backendSessionId) return;
-  const ownerEnded = bound.continuity?.reason === OWNER_ENDED_REASON;
-  if (ownerEnded && completeness !== "complete") return;
-  const row = findReplacementRow(rows, ownerId) ?? rows.find((candidate) => candidate.target.sessionId === ownerId);
-  if (!row) {
-    if (!ownerEnded || bound.lifecycle !== "exited") {
-      await settleLostPairedPane({ ...context, ownerFor: () => owner }, project, pane);
-    }
-  } else {
-    await showOwnerRow(context, owner, workspaceId, pane, row);
-  }
-}
-
-/** Shows what the owner's row says: its running session, a restore under way, or why it ended. */
-async function showOwnerRow(
-  context: PairedPaneContext,
-  owner: PairedOwnerAdapter,
-  workspaceId: string,
-  pane: PairedPaneBinding & { backendSessionId: string },
-  row: OwnerSessionRow,
-): Promise<void> {
-  const { sessionId, backendSessionId } = pane;
-  if (row.running) {
-    await followOwnerSession(context, owner, workspaceId, pane, row);
-  } else if (row.continuity) {
-    if (resumeUnrecordedPane(context, workspaceId, pane, row)) return;
-    const ended = isPaneEnded(row.continuity);
-    const shown = context.getState(workspaceId)?.sessions[sessionId];
-    if (ended && shown?.lifecycle === "exited" && shown.continuity?.state === row.continuity.state &&
-        shown.continuity.reason === row.continuity.reason) return;
-    context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
-      continuity: row.continuity, ownerSessionId: row.target.sessionId, reconnecting: !ended, ended });
+  const bound = context.getState(workspaceId)?.sessions[pane.sessionId];
+  const ownerSessionId = pane.ownerSessionId ?? ownerSessionIdOf(bound);
+  if (!project.remoteWorkspaceId || !ownerSessionId || bound?.backendSessionId !== pane.backendSessionId) return;
+  const isShownEnded = bound.continuity?.reason === OWNER_ENDED_REASON && ownerSessionId === ownerSessionIdOf(bound);
+  if (isShownEnded && completeness !== "complete") return;
+  const told = rowPane(ownerRow(rows, ownerSessionId));
+  if (told) {
+    await showOwnerPane(context, owner, workspaceId, { ...pane, ownerSessionId }, told);
+  } else if (!isShownEnded || bound.lifecycle !== "exited") {
+    await settleLostPairedPane({ ...context, ownerFor: () => owner }, project, { ...pane, ownerSessionId });
   }
 }
 
@@ -333,7 +399,7 @@ async function readUnattachedPanes(
   await Promise.all([
     readHeldPanes(context, owner, panes.filter(({ held }) => held), list.sessions),
     ...panes.filter(({ held }) => !held).map(({ project, pane }) =>
-      readRestoringPane(context, shared, project, pane, list)
+      readListedPane(context, shared, project, pane, list)
         .catch((error: unknown) => console.warn("Restoring paired pane is not readable yet:", error))),
   ]);
 }
@@ -376,21 +442,11 @@ async function readHeldPanes(
     const ownerId = ownerSessionIdOf(current());
     if (!ownerId) continue;
     try {
-      let row = findReplacementRow(rows, ownerId) ?? rows.find((candidate) => candidate.target.sessionId === ownerId);
-      if (row?.running && row.target.sessionId === ownerId) continue;
-      if (!row || (!row.running && row.continuity?.state !== "restoring" && !isPaneEnded(row.continuity))) {
-        const state = await ownerPaneState(owner, ownerId, current()?.daemonEpoch);
-        if (!current()) continue;
-        if (state === "exited" || state === "crashed" || state === "closed") {
-          endRecordedPane(context, workspaceId, pane, state);
-          continue;
-        }
-        // No record of an end, or not yet: the next check asks again.
-        if (typeof state === "string") continue;
-        row = rows.find((candidate) => candidate.target.sessionId === state.replacement);
-        if (!row) continue;
-      }
-      await showOwnerRow(context, owner, workspaceId, pane, row);
+      const listed = ownerRow(rows, ownerId);
+      if (listed?.running && listed.target.sessionId === ownerId) continue;
+      const state = await readOwnerPane(owner, rows, ownerId, current()?.daemonEpoch);
+      // No record of an end, or not yet: the next check asks again.
+      if (current()) await showOwnerPane(context, owner, workspaceId, { ...pane, ownerSessionId: ownerId }, state);
     } catch (error) {
       console.warn("A pane open on another device is not readable yet:", error);
     }
@@ -400,32 +456,27 @@ async function readHeldPanes(
 const inFlight = new Map<string, Promise<LostPaneOutcome>>();
 
 /**
- * Called when a paired pane is reported gone. For an owner that restores its panes, the pane is
- * only lost after two answers from the reachable owner name no replacement. An owner known not to
- * restore gets today's outcome, synchronously; one that cannot be asked yet leaves the pane waiting.
+ * Called when a paired pane is reported gone. It is only lost after two complete answers from the
+ * reachable owner name neither it nor a replacement; an owner that cannot be asked yet leaves the
+ * pane waiting. `whenNotRestored` is the outcome for an owner that turns out not to restore panes.
  */
 export function settleLostPairedPane(
   context: PairedPaneContext,
   project: PairedPaneProject,
   pane: PairedPaneBinding & { backendSessionId: string },
+  whenNotRestored?: () => "lost",
 ): "lost" | Promise<LostPaneOutcome> {
   const { workspaceId, remoteWorkspaceId } = project;
   const { sessionId, backendSessionId } = pane;
   // Only an end the owner recorded stops a resume; a pane it merely does not know stays resumable.
-  const lose = (end: "exited" | "crashed" | "closed" | null = null): "lost" => {
-    // A pane kept as ended is found again by the owner's id, which only a report may have named.
-    if (end && lostId && stillBound()) {
-      context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
-        continuity: session?.continuity ?? null, ownerSessionId: lostId, reconnecting: false });
-    }
-    if (end) endRecordedPane(context, workspaceId, { sessionId, backendSessionId }, end);
-    else context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId });
+  const lose = (): "lost" => {
+    context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId });
     return "lost";
   };
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
   const session = context.getState(workspaceId)?.sessions[sessionId];
   const lostId = pane.ownerSessionId ?? ownerSessionIdOf(session);
-  if (!hostId || !remoteWorkspaceId || paneContinuitySupport(hostId) === false) return lose();
+  if (!hostId || !remoteWorkspaceId) return lose();
   const owner = (context.ownerFor ?? pairedOwner)(hostId);
   if (!owner && hostCannotRestore(hostId)) return lose();
 
@@ -434,58 +485,46 @@ export function settleLostPairedPane(
   if (running) return running;
 
   const stillBound = () => context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId === backendSessionId;
-  const wait = (continuity: PaneContinuity | null, ownerSessionId = lostId): LostPaneOutcome => {
-    context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId, continuity,
-      ...(ownerSessionId ? { ownerSessionId } : {}), reconnecting: true });
+  const wait = (continuity = session?.continuity ?? null): LostPaneOutcome => {
+    // A running pane's last answer explains nothing about this wait, and `isAwaitingOwner` would not
+    // ask again for a pane that still carries it.
+    const kept = continuity?.state === "restoring" || session?.lifecycle === "exited" ? continuity : null;
+    context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId, continuity: kept,
+      ...(lostId ? { ownerSessionId: lostId } : {}), reconnecting: true });
     return "waiting";
   };
   // Asked again once the host is reachable.
-  if (!owner) return Promise.resolve(wait(session?.continuity ?? null));
+  if (!owner) return Promise.resolve(wait());
   const epoch = pane.daemonEpoch ?? session?.daemonEpoch ?? null;
 
   const ask = async (): Promise<LostPaneOutcome> => {
-    // The check below reads what the owner said it supports, so that has to be known first.
+    // The checks below read what the owner said it supports, so that has to be known first.
     await owner.capabilities();
-    if (paneContinuitySupport(hostId) === false) return stillBound() ? lose() : "waiting";
-    // Without the owner's id nothing proves the pane gone; a later report that carries it can.
-    if (!lostId) return stillBound() ? wait(session?.continuity ?? null) : "waiting";
+    if (!stillBound()) return "waiting";
+    const restoresNothing = paneContinuitySupport(hostId) === false;
+    if (restoresNothing && whenNotRestored) return whenNotRestored();
+    // Without the owner's id nothing proves the pane gone; a later report that carries it can, but
+    // an owner that keeps no panes never explains one either.
+    if (!lostId) return restoresNothing ? lose() : wait();
     // Two consecutive answers without the pane, so one stale listing cannot lose it.
     for (let answer = 0; answer < 2; answer += 1) {
       const { sessions: rows, completeness } = await owner.sessions(remoteWorkspaceId);
       if (!stillBound()) return "waiting";
-      let row = findReplacementRow(rows, lostId) ?? rows.find((candidate) => candidate.target.sessionId === lostId);
-      // A row without a process or a reason does not say that the pane ended.
-      if (!row || (!row.running && !row.continuity)) {
-        const held = await ownerPaneState(owner, lostId, epoch);
-        // A recorded exit is proof by itself; any other absence needs a complete list.
-        if (held === "exited" || held === "crashed" || held === "closed") return stillBound() ? lose(held) : "waiting";
-        if (held === "present" || (held === "gone" && completeness !== "complete")) {
-          return wait(session?.continuity ?? null);
-        }
-        if (held === "gone") continue;
-        row = rows.find((candidate) => candidate.target.sessionId === held.replacement);
-        // Replaced but not listed yet: the owner is still starting it.
-        if (!row) return wait({ state: "restoring", owned: true });
+      const state = await readOwnerPane(owner, rows, lostId, epoch);
+      if (!stillBound()) return "waiting";
+      if (state.kind === "absent" && completeness === "complete") continue;
+      if (state.kind === "absent" || state.kind === "unclear") return wait();
+      // The same process under the same epoch is still there; try again later.
+      if (state.kind === "running" && state.row.target.sessionId === lostId && state.row.target.daemonEpoch === epoch) {
+        return wait(null);
       }
-      if (row.running) {
-        // The same process under the same epoch is still there; try again later.
-        if (row.target.sessionId === lostId && row.target.daemonEpoch === epoch) return wait(row.continuity ?? null);
-        return await followOwnerSession(context, owner, workspaceId, pane, row) ? "rebound" : "waiting";
-      }
-      if (row.continuity?.state === "restoring") return wait(row.continuity);
-      if (resumeUnrecordedPane(context, workspaceId, pane, row)) return "lost";
-      // The owner keeps the pane but has no process for it: show why, do not lose it.
-      if (row.continuity && isPaneEnded(row.continuity)) {
-        context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
-          continuity: row.continuity, ownerSessionId: row.target.sessionId, reconnecting: false, ended: true });
-        return "waiting";
-      }
+      return await showOwnerPane(context, owner, workspaceId, { sessionId, backendSessionId, ownerSessionId: lostId }, state);
     }
-    return stillBound() ? lose() : "waiting";
+    return lose();
   };
 
   const answer = ask()
-    .catch((): LostPaneOutcome => (stillBound() ? wait(session?.continuity ?? null) : "waiting"))
+    .catch((): LostPaneOutcome => (stillBound() ? wait() : "waiting"))
     .finally(() => inFlight.delete(key));
   inFlight.set(key, answer);
   return answer;
@@ -493,7 +532,8 @@ export function settleLostPairedPane(
 
 /**
  * Called when a paired pane's process is reported ended, which does not say how. For a plain shell
- * the owner is asked, because a clean end takes the tab with it; any other pane is shown as exited.
+ * the owner is asked, because a clean end takes the tab with it, also while it has not said yet
+ * whether it keeps records; any other pane is shown as exited.
  */
 export function settleExitedPairedPane(
   context: PairedPaneContext,
@@ -503,10 +543,12 @@ export function settleExitedPairedPane(
   const { sessionId, backendSessionId } = pane;
   const session = context.getState(project.workspaceId)?.sessions[sessionId];
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
-  if (session && isPlainShell(session) && project.remoteWorkspaceId && hostId &&
-      paneContinuitySupport(hostId) === true && (pane.ownerSessionId ?? ownerSessionIdOf(session))) {
-    return settleLostPairedPane(context, project, pane);
-  }
-  context.dispatch(project.workspaceId, { type: "REMOTE_SESSION_EXITED", sessionId, backendSessionId });
-  return "lost";
+  const showExited = (): "lost" => {
+    context.dispatch(project.workspaceId, { type: "REMOTE_SESSION_EXITED", sessionId, backendSessionId });
+    return "lost";
+  };
+  if (!session || !isPlainShell(session) || !project.remoteWorkspaceId || !hostId ||
+      !(pane.ownerSessionId ?? ownerSessionIdOf(session)) || paneContinuitySupport(hostId) === false ||
+      (!(context.ownerFor ?? pairedOwner)(hostId) && hostCannotRestore(hostId))) return showExited();
+  return settleLostPairedPane(context, project, pane, showExited);
 }

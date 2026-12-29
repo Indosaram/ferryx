@@ -1028,6 +1028,12 @@ describe("App SSH project lifecycle", () => {
       expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
     });
 
+    /** Advances the clock; a toast that this render asked for needs further turns to be drawn or taken away. */
+    const passTime = async (ms: number) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      for (let turn = 0; turn < 3; turn += 1) await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    };
+
     it("explains a silent machine within 15 seconds beside the saved tabs", async () => {
       savePanes();
       // The machine is not seen online yet, so the project opens with its tabs before it is asked.
@@ -1040,18 +1046,17 @@ describe("App SSH project lifecycle", () => {
       vi.useFakeTimers();
       const silent = deferred<Worktree[] | null>();
       native.listPairedProjectWorktrees.mockReturnValue(silent.promise);
-      await act(async () => { setHost(true); await vi.advanceTimersByTimeAsync(9_000); });
+      await act(async () => { setHost(true); });
+      await passTime(8_000);
       expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+      await passTime(5_000);
       const notice = screen.getByTestId("remote-registration-error");
       expect(notice).toHaveTextContent("host-a isn't answering yet. Ferryx is still trying.");
       expect(within(notice).getByRole("button", { name: "Retry" })).toBeEnabled();
       expect(screen.getByTestId("active-tab")).toHaveTextContent("tab-root");
 
-      await act(async () => {
-        silent.resolve([pairedRow("/srv/paired"), pairedRow(feature)]);
-        await vi.advanceTimersByTimeAsync(1_000);
-      });
+      await act(async () => { silent.resolve([pairedRow("/srv/paired"), pairedRow(feature)]); });
+      await passTime(1_000);
       expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
     });
 
@@ -1079,12 +1084,14 @@ describe("App SSH project lifecycle", () => {
       const newer = deferred<Worktree[] | null>();
       native.listPairedProjectWorktrees.mockReturnValue(newer.promise);
       await listAgain();
-      await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+      await passTime(11_000);
       expect(screen.getByTestId("remote-registration-error")).toHaveTextContent("host-a isn't answering yet");
 
-      await act(async () => { older.resolve(null); await vi.advanceTimersByTimeAsync(1_000); });
+      await act(async () => { older.resolve(null); });
+      await passTime(1_000);
       expect(screen.getByTestId("remote-registration-error")).toHaveTextContent("host-a isn't answering yet");
-      await act(async () => { newer.resolve(null); await vi.advanceTimersByTimeAsync(1_000); });
+      await act(async () => { newer.resolve(null); });
+      await passTime(1_000);
       expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
     });
 

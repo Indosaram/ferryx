@@ -6,7 +6,7 @@ import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { mapLimit } from "../lib/mapLimit";
 import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport, recordedEnd } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
-import { followOwnerSession, ownerPaneState, ownerSessionIdOf, settleLostPairedPane } from "../lib/pairedPaneRebind";
+import { followOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId } from "../lib/remoteProject";
 import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, onLocalPanesChanged, onPairedHostPanesChanged, pairedTerminalReattach, toIpcError } from "../lib/tauri";
@@ -397,6 +397,10 @@ export function useLayoutSync({
       void adapter.sessions(remoteWorkspaceId).then(async (listed) => {
         if (cancelled) return;
         const rows = new Map(listed.sessions.map((row) => [row.target.sessionId, row]));
+        const context = {
+          getState: () => (stillCurrent() ? currentBase() : null),
+          dispatch: (_workspaceId: string, action: WorkspaceAction) => dispatchRef.current(action),
+        };
         // Panes the document moved to another host session keep their frontend session.
         for (const [sessionId, hostSessionId] of moved) {
           if (!stillCurrent()) return;
@@ -405,21 +409,15 @@ export function useLayoutSync({
           if (!row || !session) continue;
           if (row.running) {
             await followOwnerSession(
-              {
-                getState: () => (stillCurrent() ? currentBase() : null),
-                dispatch: (_workspaceId, action) => dispatchRef.current(action),
-              },
+              context,
               adapter,
               workspaceId,
               { sessionId, backendSessionId: session.backendSessionId },
               row,
             ).catch((error) => errorRef.current?.(error));
-          } else if (row.continuity && session.backendSessionId) {
-            dispatchRef.current({
-              type: "PANE_CONTINUITY", sessionId, backendSessionId: session.backendSessionId,
-              continuity: row.continuity, ownerSessionId: hostSessionId, reconnecting: row.continuity.state === "restoring",
-              ended: isPaneEnded(row.continuity),
-            });
+          } else if (session.backendSessionId) {
+            await readListedPane(context, adapter, project,
+              { sessionId, backendSessionId: session.backendSessionId, ownerSessionId: hostSessionId }, listed);
           }
         }
         if (cancelled || minted.size === 0) return;
@@ -451,11 +449,7 @@ export function useLayoutSync({
         // The list does not say what became of a pane it lacks; an owner that keeps records does.
         if (hostId && paneContinuitySupport(hostId) === true) {
           for (const pane of unlisted) {
-            void settleLostPairedPane({
-              getState: () => (stillCurrent() ? currentBase() : null),
-              dispatch: (_workspaceId, action) => dispatchRef.current(action),
-              ownerFor: () => adapter,
-            }, project, pane);
+            void settleLostPairedPane({ ...context, ownerFor: () => adapter }, project, pane);
           }
         }
         if (picks.length === 0) return;
@@ -466,7 +460,7 @@ export function useLayoutSync({
           // There is nothing to attach to while the owner keeps a pane without a process; the
           // paired watcher attaches it once the owner's row runs.
           picks.map(async (pick) => {
-            if (pick.row.continuity && !pick.row.running) return null;
+            if (!pick.row.running) return null;
             const sessionId = await pairedTerminalReattach({ ...adapter.context, target: pick.row.target });
             const details = await describeTerminal(sessionId).catch(() => null);
             return { sessionId, incarnation: details?.incarnation ?? null };
@@ -486,6 +480,7 @@ export function useLayoutSync({
           if (proxySessionId) adoptedOwnersRef.current.set(proxySessionId, { workspaceId, owner: hostSessionId });
           const backendSessionId = proxySessionId ?? (pick.rebound ? hostSessionId : null);
           const row = pick.row;
+          const isEnded = !row.running && isPaneEnded(row.continuity);
           const epoch = /^(0|[1-9][0-9]*)$/.test(row.target.daemonEpoch) ? row.target.daemonEpoch : null;
           const providerSession = row.providerSession ?? session.providerSession ?? row.launchProviderSession;
           // The store keeps a pane's binding through a restore, so the new one is dispatched by itself.
@@ -506,11 +501,10 @@ export function useLayoutSync({
             ...(row.agentType ? { agentType: row.agentType } : {}),
             ...(row.continuity ? { continuity: row.continuity } : {}),
             ...(row.continuity || !proxySessionId ? { ownerSessionId: hostSessionId } : {}),
-            lifecycle: row.running ? "working" : row.continuity?.state === "restoring" ? "starting" : "exited",
+            lifecycle: row.running ? "working" : isEnded ? "exited" : "starting",
             processState: row.running ? "running" : "standby",
             // The proxy's own status corrects this; one that is attached already announces nothing.
-            remoteConnectionState: proxySessionId ? "connected"
-              : row.running || row.continuity?.state === "restoring" ? "reconnecting" : "disconnected",
+            remoteConnectionState: proxySessionId ? "connected" : isEnded ? "disconnected" : "reconnecting",
           };
         });
         if (Object.keys(patched).length === 0) return;
@@ -518,6 +512,13 @@ export function useLayoutSync({
           type: "RESTORE_WORKSPACE",
           state: { ...base, sessions: { ...base.sessions, ...patched } },
         });
+        // A row without a process may not say why: the owner is asked, and the answer shown.
+        for (const { id, row } of picks) {
+          const backendSessionId = patched[id]?.backendSessionId;
+          if (row.running || !backendSessionId) continue;
+          void readListedPane(context, adapter, project, { sessionId: id, backendSessionId }, listed)
+            .catch((error) => errorRef.current?.(error));
+        }
       }).catch((error) => {
         if (cancelled) return;
         errorRef.current?.(error);
