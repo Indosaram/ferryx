@@ -6,6 +6,7 @@ import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
 import { BROWSER_ENGINE_CHANGED_EVENT, OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
 import { withTimeout } from "./lib/withTimeout";
 import { onOpenPaneRequest } from "./lib/openPaneRequest";
+import { placePane } from "./lib/continuedPanePlace";
 import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
 
@@ -18,7 +19,7 @@ import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard"
 import { VaultApprovalCard } from "./components/VaultApprovalCard";
 import { EmptyWorkspaceView } from "./components/EmptyWorkspaceView";
 import { SshWorkspaceStatus } from "./components/SshWorkspaceStatus";
-import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type WorktreeAgentLaunch } from "./components/ProjectDialogs";
+import { AddProjectDialog, AddWorktreeDialog, deriveWorkspaceId, RemoveProjectDialog, type WorktreeAgentLaunch } from "./components/ProjectDialogs";
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
@@ -4447,7 +4448,7 @@ function WorkspaceApp({
   // runs it through the same path a notification uses (no unmount, no new surface). A session of
   // this computer that no pane shows yet (an agent or the supervisor started it) is attached as an
   // active tab through the window-adoption queue: nothing is spawned or closed.
-  const handleFocusSupervisorSession = useCallback((sessionRef: string) => {
+  const handleFocusSupervisorSession = useCallback((sessionRef: string, cwd: string | null = null) => {
     const target = findSessionByBackendId(sessionRef, [
       [activeProjectRef.current.workspaceId, stateRef.current],
       ...listWorkspaceSnapshots(),
@@ -4455,26 +4456,54 @@ function WorkspaceApp({
     if (!target) {
       const backendSessionId = localBackendSessionId(sessionRef);
       if (backendSessionId) {
-        // A tab of an SSH or paired project runs on that host: a session of this computer opened
-        // there would be treated as a remote one.
-        const targetKind = activeProjectRef.current.target?.kind;
-        if (targetKind === "ssh" || targetKind === "pairedDaemon") {
+        const adopt = (workspaceId?: string) => {
+          setPendingAdoptions((queue) => [
+            ...queue,
+            {
+              backendSessionIds: [backendSessionId],
+              activate: true,
+              ...(workspaceId ? { workspaceId } : {}),
+              attemptGenerations: {},
+              attempts: 0,
+              origin: "supervisor",
+            },
+          ]);
+          selectActivityMode("worktrees");
+          // The adoption runs asynchronously over the daemon, so without this the click looks
+          // like a no-op until the tab appears (or until the miss toast fires).
+          toast.info("Opening this session…");
+        };
+        // A tab needs a worktree of an open project of this computer (an SSH or paired project's
+        // tab runs on that host): otherwise a project of this computer is opened for it, or the
+        // session's folder is added as one.
+        const place = placePane({
+          projects: projectsRef.current,
+          active: activeProjectRef.current,
+          activeHasWorktrees: stateRef.current.worktrees.length > 0,
+          cwd,
+        });
+        if (place.kind === "none") {
           toast.info("Open a project on this computer to show this session");
           return;
         }
-        // A tab needs a worktree of an open project; without one the adoption would wait forever.
-        if (stateRef.current.worktrees.length === 0) {
-          toast.info("Open a project to show this session");
+        if (place.kind === "register") {
+          void registerProject({ workspaceId: deriveWorkspaceId(place.repoPath, projectsRef.current), repoPath: place.repoPath })
+            .then((project) => {
+              handleRegisteredProject(project);
+              adopt(project.workspaceId);
+            })
+            .catch((error: unknown) =>
+              toast.error("Could not open this session's folder as a project", {
+                description: error instanceof Error ? error.message : String(error),
+              }),
+            );
           return;
         }
-        setPendingAdoptions((queue) => [
-          ...queue,
-          { backendSessionIds: [backendSessionId], activate: true, attemptGenerations: {}, attempts: 0, origin: "supervisor" },
-        ]);
-        selectActivityMode("worktrees");
-        // The adoption runs asynchronously over the daemon, so without this the click looks like
-        // a no-op until the tab appears (or until the miss toast fires).
-        toast.info("Opening this session…");
+        if (place.kind === "switch") {
+          adopt(place.workspaceId);
+          return;
+        }
+        adopt();
         return;
       }
       toast.info("That session is not open on this computer");
@@ -4497,11 +4526,11 @@ function WorkspaceApp({
     selectActivityMode("worktrees");
     handleNotificationTarget(target);
     flashPane(target.sessionId);
-  }, [handleNotificationTarget, selectActivityMode]);
+  }, [handleNotificationTarget, handleRegisteredProject, selectActivityMode]);
 
   // A pane the supervisor opened on this computer for the owner (a continued History chat).
   useEffect(
-    () => onOpenPaneRequest(({ sessionId }) => handleFocusSupervisorSession(`local:${sessionId}`)),
+    () => onOpenPaneRequest(({ sessionId, cwd }) => handleFocusSupervisorSession(`local:${sessionId}`, cwd ?? null)),
     [handleFocusSupervisorSession],
   );
 

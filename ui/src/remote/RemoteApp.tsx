@@ -18,7 +18,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
-import { onOpenPaneRequest } from "../lib/openPaneRequest";
+import { usePaneToOpen } from "./usePaneToOpen";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
 import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
 import {
@@ -5497,11 +5497,11 @@ export const RemoteHostConnection: React.FC<{
   /* A pane the supervisor's computer opened for the owner (a continued History chat) opens once
      its computer lists it. */
   const openListedPaneRef = useRef<(sessionId: string) => boolean>(() => false);
-  const [paneToOpen, setPaneToOpen] = useState<string | null>(null);
-  useEffect(() => onOpenPaneRequest(({ sessionId }) => setPaneToOpen(sessionId)), []);
-  useEffect(() => {
-    if (paneToOpen && openListedPaneRef.current(paneToOpen)) setPaneToOpen(null);
-  }, [paneToOpen, accountDiscovery.accountOptions]);
+  usePaneToOpen(
+    accountDiscovery.accountOptions,
+    (sessionId) => openListedPaneRef.current(sessionId),
+    () => toast.info("The pane opened on its computer but is not in its list yet. Open it from that computer's sessions."),
+  );
   const phoneSessionLost = phoneHome && phoneNav.screen.kind === "session" && !token && !initialAccountTarget && phoneOpening === null;
   // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
   // show, so the screen returns to the home it came from.

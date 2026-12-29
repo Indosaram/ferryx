@@ -23,13 +23,18 @@
 //!   then fails, the batch's text goes to its session through the report gate as received
 //!   ([`report_unhandled`]), so an owner-urgent event is never lost to an engine fault.
 //!
+//! - With the supervisor's message route installed, a batch goes to the pane session as an
+//!   internal message whose answer is reported the same way (`messages::Reply::Report`): the
+//!   reply through [`report`], a turn that does not finish through [`report_unhandled`], in the
+//!   transaction that stores the turn's result, so a restart neither loses nor repeats it.
+//!
 //! Nothing here depends on `hub-slack`.
 pub use super::lane_origin::{is_cron_lane, CRON_SOURCE_PREFIX, SYSTEM_CHANNEL};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
 use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
@@ -38,6 +43,7 @@ use crate::chat::owner_turn::Conversation;
 use crate::chat::session::SessionKey;
 use crate::report_gate::{self, Decision, Report, Salience};
 use crate::supervisor::scope::ConversationScope;
+use crate::storage::WriteTx;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
@@ -237,12 +243,14 @@ impl SystemTurns {
         // Lane events go to the wake service of the generation whose work tools the engine runs.
         let runtime = self.supervisor.runtime();
         if let Some(route) = crate::supervisor::messages::installed() {
-            // The supervisor's pane session takes them as internal messages: after every owner
-            // message, never interrupting a turn, and posted nowhere unless the supervisor asks
-            // the owner for a decision.
+            // The supervisor's pane session takes them as internal messages, after every owner
+            // message and never interrupting a turn. What it answers is reported to the session
+            // the events were addressed to through the report gate (`Reply::Report`), as a system
+            // turn's reply was; a turn that fails reports the events as received.
             return crate::lanes::dispatch::dispatch_tick(&self.pool, &runtime, now, |key, text| {
                 let route = Arc::clone(&route);
-                async move { submit_events(&route, &key, text).await }
+                let urgent = key.storage_key() == self.lead;
+                async move { submit_events(&route, key, urgent, text).await }
             })
             .await;
         }
@@ -282,15 +290,19 @@ impl SystemTurns {
             match reply {
                 Ok(reply) => {
                     let reply = crate::supervisor::project_record::strip_record_blocks(&reply);
-                    if let Err(error) = report(&pool, &key, &text, &reply, urgent).await {
+                    let queued = async {
+                        let mut tx = pool.begin_write().await?;
+                        report(&mut tx, &key, &text, &reply, urgent).await?;
+                        tx.commit().await?;
+                        crate::Result::Ok(())
+                    };
+                    if let Err(error) = queued.await {
                         tracing::warn!(%error, "the system turn's reply was not queued");
                     }
                 }
                 Err(fault) => {
                     tracing::warn!(%fault, "the system turn failed; its events go to the owner as received");
-                    if let Err(error) =
-                        report_unhandled(&pool, &key, &text, urgent, ENGINE_FAILED).await
-                    {
+                    if let Err(error) = unhandled(&pool, &key, &text, urgent, ENGINE_FAILED).await {
                         tracing::warn!(%error, "the events of a failed system turn were not queued");
                     }
                 }
@@ -306,13 +318,16 @@ impl SystemTurns {
     }
 }
 
-/// Hands the lane events `text` addressed to `key` to the pane session as one internal message.
-/// False leaves them queued for the next tick.
+/// Hands the lane events `text` addressed to `key` to the pane session as one internal message
+/// whose answer is reported to `key` (`urgent` for the owner DM lead). False leaves them queued
+/// for the next tick.
 async fn submit_events(
     route: &crate::supervisor::messages::Messages,
-    key: &SessionKey,
+    key: SessionKey,
+    urgent: bool,
     text: String,
 ) -> bool {
+    let lead = key.storage_key();
     use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
     let submission = Submission {
         request_id: format!("lane-events:{}", uuid::Uuid::new_v4()),
@@ -323,7 +338,10 @@ async fn submit_events(
         origin: Origin {
             surface: ChannelProvider::SYSTEM,
             place: Place::Private,
-            reply: Reply::Silent,
+            reply: Reply::Report {
+                session: key,
+                urgent,
+            },
         },
         text,
         session: None,
@@ -332,62 +350,53 @@ async fn submit_events(
     match route.submit(submission).await {
         Ok(_) => true,
         Err(error) => {
-            tracing::warn!(lead = %key.storage_key(), %error, "lane events were not handed to the supervisor's session; they stay queued");
+            tracing::warn!(%lead, %error, "lane events were not handed to the supervisor's session; they stay queued");
             false
         }
     }
 }
 
-/// Queues a system turn's `reply` to the session `key` it was addressed to: nothing for a
-/// silence token, an Action report for the owner DM lead (`urgent`), an FYI for the digest
-/// otherwise. `event` is the batch text, the report's topic identity.
-async fn report(
-    pool: &SqlitePool,
+/// Queues a system turn's `reply` to the session `key` it was addressed to, in the caller's
+/// transaction: nothing for a reply that says nothing (`[SILENT]`, empty, only scaffolding), an
+/// Action report for the owner DM lead (`urgent`), an FYI for the digest otherwise. `event` is
+/// the batch text, the report's topic identity. The reply passes the shared outgoing filter
+/// ([`crate::chat::reply::outgoing_text`]) like every other reply that enters the outbox.
+pub async fn report(
+    conn: &mut SqliteConnection,
     key: &SessionKey,
     event: &str,
     reply: &str,
     urgent: bool,
-) -> crate::Result<Option<Decision>> {
-    if crate::chat::reply::is_explicit_silence(reply) {
+) -> crate::Result<Option<(Decision, Option<i64>)>> {
+    let Some(reply) = crate::chat::reply::outgoing_text(reply) else {
         return Ok(None);
-    }
-    let target = key.storage_key();
-    let salience = if urgent {
-        Salience::Action
-    } else {
-        Salience::Fyi
     };
+    let target = key.storage_key();
     let event_hash = report_gate::state_hash(event);
     let report = Report::new(
         uuid::Uuid::new_v4().to_string(),
         SYSTEM_TURN_SOURCE,
         format!("{SYSTEM_TURN_SOURCE}:{target}:{}", &event_hash[..16]),
-        salience,
+        salience(urgent),
         reply.trim(),
     );
-    let (decision, _) = report_gate::queue(pool, &target, &report, false).await?;
-    Ok(Some(decision))
+    Ok(Some(report_gate::queue_in(conn, &target, &report, false).await?))
 }
 
-/// Queues the `event` batch of a failed system turn to the session `key` it was addressed to,
-/// as received: an Action report for the owner DM lead (`urgent`), an FYI for the digest
-/// otherwise, the same salience a reply would have had. `dispatch_tick` receipted the batch
-/// when the turn was admitted, so it is never dispatched again: one failure is one report,
-/// whatever the engine's health. The event text is quoted, so the leak filter reads only the
-/// hub's own line.
-async fn report_unhandled(
-    pool: &SqlitePool,
+/// Queues the `event` batch of a system turn that failed, was stopped or whose outcome is not
+/// known to the session `key` it was addressed to, as received, in the caller's transaction: an
+/// Action report for the owner DM lead (`urgent`), an FYI for the digest otherwise, the same
+/// salience a reply would have had. The batch was receipted when it was handed over, so it is
+/// never dispatched again: one failure is one report, whatever the engine's health. The event
+/// text is quoted, so the leak filter reads only the hub's own line.
+pub async fn report_unhandled(
+    conn: &mut SqliteConnection,
     key: &SessionKey,
     event: &str,
     urgent: bool,
     why: (&'static str, &'static str),
-) -> crate::Result<Decision> {
+) -> crate::Result<(Decision, Option<i64>)> {
     let target = key.storage_key();
-    let salience = if urgent {
-        Salience::Action
-    } else {
-        Salience::Fyi
-    };
     let event_hash = report_gate::state_hash(event);
     let line = crate::locale::text(why.0, why.1);
     // Each failed batch is its own state: `dispatch_tick` already withholds a repeated fact, and
@@ -400,19 +409,40 @@ async fn report_unhandled(
             "{SYSTEM_TURN_SOURCE}_unhandled:{target}:{}",
             &event_hash[..16]
         ),
-        salience,
+        salience(urgent),
         line,
     )
     .with_state(&id)
     .with_quote(event);
     let text = format!("{}\n{event}", report.body);
-    let (decision, _) =
-        report_gate::queue_delivery(pool, &target, &report, false, &text, None).await?;
+    Ok(report_gate::queue_delivery_in(conn, &target, &report, false, &text, None).await?)
+}
+
+/// [`report_unhandled`] in a transaction of its own.
+async fn unhandled(
+    pool: &SqlitePool,
+    key: &SessionKey,
+    event: &str,
+    urgent: bool,
+    why: (&'static str, &'static str),
+) -> crate::Result<Decision> {
+    let mut tx = pool.begin_write().await?;
+    let (decision, _) = report_unhandled(&mut tx, key, event, urgent, why).await?;
+    tx.commit().await?;
     Ok(decision)
 }
 
+/// The salience of a hub event's report: an Action for the owner DM lead, an FYI otherwise.
+fn salience(urgent: bool) -> Salience {
+    if urgent {
+        Salience::Action
+    } else {
+        Salience::Fyi
+    }
+}
+
 /// Why a batch went to the owner as received: the engine's turn failed.
-const ENGINE_FAILED: (&str, &str) = (
+pub const ENGINE_FAILED: (&str, &str) = (
     "엔진이 허브 이벤트를 처리하지 못해 받은 그대로 전달합니다.",
     "The supervisor engine could not handle these hub events; here they are as received.",
 );
@@ -435,7 +465,7 @@ pub async fn relay_without_engine(
 ) -> crate::Result<usize> {
     crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text| async move {
         let urgent = key.storage_key() == lead;
-        match report_unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
+        match unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
             Ok(_) => true,
             Err(error) => {
                 tracing::warn!(%error, "a hub event batch was not queued for the owner; it stays queued");

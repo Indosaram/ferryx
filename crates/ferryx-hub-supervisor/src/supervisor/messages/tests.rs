@@ -192,8 +192,10 @@ async fn a_settled_app_message_is_delivered_once_with_its_reply() {
     assert_eq!(delivered[0].reply, "hi there");
 }
 
+/// An internal question whose asker reads the answer itself (the project brief) is posted
+/// nowhere; hub events are reported instead (`Reply::Report`, tests below).
 #[tokio::test]
-async fn an_internal_message_is_never_posted() {
+async fn a_silent_internal_question_is_never_posted() {
     let rig = rig(true).await;
     let route = route_of(&rig);
     let mut events = route.subscribe();
@@ -209,7 +211,7 @@ async fn an_internal_message_is_never_posted() {
     while let Ok(event) = events.try_recv() {
         assert!(
             !matches!(event, MessageEvent::Delivered(_)),
-            "silence without an owner decision"
+            "the asker reads the answer by its request id"
         );
     }
 }
@@ -752,4 +754,218 @@ async fn a_held_prompt_in_a_channel_pane_waits_for_the_owner_and_no_member_answe
     assert!(rig.host.state().steered.is_empty());
     assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
     assert_eq!(outbox().await, before + 1, "the channel is told once that it waits for the owner");
+}
+
+/// The owner's direct messages with the bot, where owner-urgent hub events go.
+fn owner_dm() -> SessionKey {
+    SessionKey::new("slack", None::<String>, "D0DM", None::<String>, "U0OWNER")
+}
+
+/// The app conversation work ordered from the app reports to.
+fn app_lead() -> SessionKey {
+    SessionKey::new("desktop", None::<String>, "owner", None::<String>, "owner")
+}
+
+/// The thread of a shared channel work was ordered in.
+fn channel_thread() -> SessionKey {
+    SessionKey::new("slack", Some("T1"), "C1", Some("1.1"), "")
+}
+
+const EVENTS: &str = "[LANE_EVENT]\n- done_claimed: the build lane finished";
+
+fn hub_events(request_id: &str, key: SessionKey, urgent: bool) -> Submission {
+    from(
+        SenderIn::Internal {
+            source: crate::supervisor::system_work::SYSTEM_TURN_SOURCE.to_owned(),
+            goal: None,
+        },
+        request_id,
+        EVENTS,
+        Origin {
+            surface: ChannelProvider::SYSTEM,
+            place: Place::Private,
+            reply: Reply::Report {
+                session: key,
+                urgent,
+            },
+        },
+    )
+}
+
+/// The system-turn reports the gate decided: (topic, salience, decision), oldest first.
+async fn reports(pool: &SqlitePool) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT topic_key, salience, decision FROM report_suppressions
+          WHERE source = 'system_turn' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The queued chat posts: (session key, text), oldest first.
+async fn outbox(pool: &SqlitePool) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT session_key, text FROM chat_outbox ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Runs one batch of hub events addressed to `key` to the end `outcome`.
+async fn run_events(key: SessionKey, urgent: bool, outcome: TurnOutcome) -> Rig {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(hub_events("e1", key, urgent)).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["e1".to_owned()]);
+    settle(&route, &rig.host, "e1", outcome).await;
+    rig
+}
+
+#[tokio::test]
+async fn finished_failed_and_blocked_work_is_reported_where_it_was_ordered() {
+    let failed = || TurnOutcome::Failed {
+        code: "AGENT_EXITED".to_owned(),
+        message: "the agent exited".to_owned(),
+    };
+    for (key, urgent) in [(owner_dm(), true), (app_lead(), false), (channel_thread(), false)] {
+        let target = key.storage_key();
+        let salience = if urgent { "action" } else { "fyi" };
+        for (case, outcome, topic) in [
+            ("finished", finished("빌드가 끝났고 테스트 120개가 통과했습니다."), "system_turn"),
+            ("blocked", finished("배포하려면 승인이 필요합니다. 승인해 주세요."), "system_turn"),
+            ("failed", failed(), "system_turn_unhandled"),
+        ] {
+            let rig = run_events(key.clone(), urgent, outcome).await;
+            let decided = reports(&rig.pool).await;
+            assert_eq!(decided.len(), 1, "{case} for {target}: {decided:?}");
+            assert!(
+                decided[0].0.starts_with(&format!("{topic}:{target}:")),
+                "{case} for {target}: {decided:?}"
+            );
+            assert_eq!(decided[0].1, salience, "{case} for {target}");
+            let queued = outbox(&rig.pool).await;
+            if urgent {
+                assert_eq!(queued.len(), 1, "{case}: the owner hears it at once");
+                assert_eq!(queued[0].0, target);
+                if case == "failed" {
+                    assert!(queued[0].1.contains("done_claimed"), "the events as received");
+                }
+            } else {
+                assert!(queued.is_empty(), "{case} for {target} waits for the digest");
+                assert_eq!(decided[0].2, "digest", "{case} for {target}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_silent_answer_to_hub_events_reports_nothing() {
+    let rig = run_events(owner_dm(), true, finished("[SILENT]")).await;
+    assert!(reports(&rig.pool).await.is_empty());
+    assert!(outbox(&rig.pool).await.is_empty());
+    let post_state: String =
+        sqlx::query_scalar("SELECT post_state FROM supervisor_messages WHERE request_id = 'e1'")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+    assert_eq!(post_state, "none");
+}
+
+#[tokio::test]
+async fn hub_events_of_a_stopped_or_unknown_turn_are_reported_as_received() {
+    for outcome in [
+        TurnOutcome::Stopped,
+        TurnOutcome::Unknown {
+            reason: Some("the daemon restarted".to_owned()),
+        },
+    ] {
+        let rig = run_events(owner_dm(), true, outcome).await;
+        let decided = reports(&rig.pool).await;
+        assert_eq!(decided.len(), 1, "{decided:?}");
+        assert!(decided[0]
+            .0
+            .starts_with(&format!("system_turn_unhandled:{}:", owner_dm().storage_key())));
+        let queued = outbox(&rig.pool).await;
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].1.contains("done_claimed"));
+    }
+}
+
+#[tokio::test]
+async fn an_urgent_event_reaches_the_owner_dm_at_once() {
+    let rig = run_events(owner_dm(), true, finished("결제 승인 요청이 왔습니다. 오늘 마감입니다.")).await;
+    let decided = reports(&rig.pool).await;
+    assert_eq!(
+        decided
+            .iter()
+            .map(|(_, salience, decision)| (salience.as_str(), decision.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("action", "sent")]
+    );
+    let queued = outbox(&rig.pool).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].0, owner_dm().storage_key());
+    assert!(queued[0].1.contains("결제 승인"));
+}
+
+#[tokio::test]
+async fn a_restart_between_the_turns_end_and_its_report_reports_once() {
+    let rig = rig(true).await;
+    let before = route_of(&rig);
+    before.submit(hub_events("e1", owner_dm(), true)).await.unwrap();
+    before.tick().await.unwrap();
+    assert_eq!(state_of(&before, "e1").await, MessageState::Typed);
+    // The turn ends while the hub is down: nothing was reported yet.
+    drop(before);
+
+    let after = route_of(&rig);
+    after.reconcile().await.unwrap();
+    settle(&after, &rig.host, "e1", finished("빌드가 끝났습니다.")).await;
+    assert_eq!(reports(&rig.pool).await.len(), 1);
+    drop(after);
+
+    // Another restart after the report was queued and before the delivery loop posted it.
+    let again = route_of(&rig);
+    again.reconcile().await.unwrap();
+    again.tick().await.unwrap();
+    assert_eq!(reports(&rig.pool).await.len(), 1, "never reported twice");
+    let queued = outbox(&rig.pool).await;
+    assert_eq!(queued.len(), 1, "the outbox posts it once");
+    assert_eq!(handed_ids(&rig.host), vec!["e1".to_owned()], "never rerun");
+}
+
+#[tokio::test]
+async fn hub_events_for_a_shared_channel_run_in_that_channels_session() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let address = SessionKey::new("slack", Some("T1"), "C1", None::<String>, "").storage_key();
+    let member = route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m1",
+            "please look",
+            Origin {
+                surface: ChannelProvider::messenger("slack"),
+                place: Place::Channel { address },
+                reply: Reply::Messenger {
+                    session: channel_thread(),
+                },
+            },
+        ))
+        .await
+        .unwrap();
+
+    let events = route
+        .submit(hub_events("e1", channel_thread(), false))
+        .await
+        .unwrap();
+    let owners = route
+        .submit(hub_events("e2", owner_dm(), true))
+        .await
+        .unwrap();
+
+    assert_eq!(events.session, member.session, "the owner's session never writes there");
+    assert_ne!(events.session, DEFAULT_SESSION);
+    assert_eq!(owners.session, DEFAULT_SESSION);
 }

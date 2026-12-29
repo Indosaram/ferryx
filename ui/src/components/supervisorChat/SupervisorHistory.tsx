@@ -263,7 +263,7 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
     }
     setContinuing({ threadId: id, state: "opened", pane: result.value });
     // A pane on another computer is not one this app can show.
-    if (!client.computer) requestOpenPane({ sessionId: result.value.sessionId });
+    if (!client.computer) requestOpenPane({ sessionId: result.value.sessionId, cwd: result.value.cwd });
   };
   const shownContinue = selected && continuing?.threadId === selected.threadId ? continuing : null;
   const continueBar = selected?.continuable ? (
