@@ -27,6 +27,8 @@ pub struct PaneEnvInputs {
     pub real_git_path: Option<PathBuf>,
     pub git_hooks_dir: Option<PathBuf>,
     pub attribution_bin: Option<PathBuf>,
+    /// A folder put first on `PATH`, in front of every other: the hub's command guard.
+    pub path_prefix: Option<PathBuf>,
 }
 
 /// Names removed even when no replacement integration is enabled.
@@ -109,41 +111,11 @@ pub fn compose_pane_env(
                 git == dir || git.starts_with(&format!("{dir}/"))
             });
             if !shim_rejected_self_referential {
-                let path_key = env
-                    .keys()
-                    .find(|key| {
-                        if windows_path_sep {
-                            key.eq_ignore_ascii_case("PATH")
-                        } else {
-                            *key == "PATH"
-                        }
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| "PATH".into());
-                let inherited_path = env.remove(&path_key).unwrap_or_default();
-                let shim_text = shim.to_string_lossy();
-                let path = if inherited_path.is_empty() {
-                    Some(shim_text.into_owned())
-                } else if windows_path_sep == cfg!(windows) {
-                    std::env::join_paths(
-                        std::iter::once(shim.clone()).chain(std::env::split_paths(&inherited_path)),
-                    )
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned())
-                } else {
-                    Some(format!(
-                        "{shim_text}{}{inherited_path}",
-                        if windows_path_sep { ';' } else { ':' }
-                    ))
-                };
-                if let Some(path) = path {
-                    env.insert(path_key, path);
+                if prepend_path(&mut env, shim, windows_path_sep) {
                     env.insert(
                         "FERRYX_GIT_SHIM_DIR".into(),
                         shim.to_string_lossy().into_owned(),
                     );
-                } else {
-                    env.insert(path_key, inherited_path);
                 }
                 if env.contains_key("FERRYX_GIT_SHIM_DIR") {
                     if let Some(git) = &inputs.real_git_path {
@@ -234,15 +206,88 @@ pub fn compose_pane_env(
             snapshot.to_string_lossy().into_owned(),
         );
     }
+    // Last, so that it stays in front of every other folder, the Git shim's included.
+    if let Some(prefix) = &inputs.path_prefix {
+        prepend_path(&mut env, prefix, windows_path_sep);
+    }
     ComposedPaneEnv {
         env: env.into_iter().collect(),
         shim_rejected_self_referential,
     }
 }
 
+/// Puts `dir` in front of `env`'s `PATH` (its name as `env` spells it). Returns whether it did:
+/// a folder that cannot be joined into a path list leaves `PATH` as it was.
+fn prepend_path(env: &mut BTreeMap<String, String>, dir: &Path, windows_path_sep: bool) -> bool {
+    let path_key = env
+        .keys()
+        .find(|key| {
+            if windows_path_sep {
+                key.eq_ignore_ascii_case("PATH")
+            } else {
+                *key == "PATH"
+            }
+        })
+        .cloned()
+        .unwrap_or_else(|| "PATH".into());
+    let inherited_path = env.remove(&path_key).unwrap_or_default();
+    let dir_text = dir.to_string_lossy();
+    let path = if inherited_path.is_empty() {
+        Some(dir_text.into_owned())
+    } else if windows_path_sep == cfg!(windows) {
+        std::env::join_paths(
+            std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&inherited_path)),
+        )
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+    } else {
+        Some(format!(
+            "{dir_text}{}{inherited_path}",
+            if windows_path_sep { ';' } else { ':' }
+        ))
+    };
+    match path {
+        Some(path) => {
+            env.insert(path_key, path);
+            true
+        }
+        None => {
+            env.insert(path_key, inherited_path);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hub's guard folder stays first, in front of the Git shim the agent integration adds.
+    #[test]
+    fn the_path_prefix_stays_in_front_of_the_git_shim() {
+        let inputs = PaneEnvInputs {
+            agent_integration_enabled: true,
+            git_shim_dir: Some("/shim".into()),
+            real_git_path: Some("/usr/bin/git".into()),
+            path_prefix: Some("/guards".into()),
+            ..Default::default()
+        };
+        let result: BTreeMap<_, _> =
+            compose_pane_env(&pairs(&[("PATH", "/chosen")]), &inputs, false)
+                .env
+                .into_iter()
+                .collect();
+        assert_eq!(result["PATH"], "/guards:/shim:/chosen");
+        let alone = PaneEnvInputs {
+            path_prefix: Some("/guards".into()),
+            ..Default::default()
+        };
+        let result: BTreeMap<_, _> = compose_pane_env(&[], &alone, false)
+            .env
+            .into_iter()
+            .collect();
+        assert_eq!(result["PATH"], "/guards");
+    }
 
     fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         values

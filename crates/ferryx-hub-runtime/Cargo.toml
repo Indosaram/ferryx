@@ -126,6 +126,8 @@ ferryx-browser-host = { path = "../ferryx-browser-host", features = ["test-suppo
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
 ferryx-hub = { path = "../ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
+ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor", features = ["test-support"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite"] }
 ferryx-notify = { path = "../ferryx-notify", features = ["test-support"] }
 ferryx-paired-host = { path = "../ferryx-paired-host", features = ["test-support"] }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime", features = ["test-support"] }
@@ -148,6 +150,11 @@ required-features = ["test-support"]
 
 [[test]]
 name = "pane_guard"
+harness = false
+required-features = ["test-support"]
+
+[[test]]
+name = "pane_restart_guard"
 harness = false
 required-features = ["test-support"]
 

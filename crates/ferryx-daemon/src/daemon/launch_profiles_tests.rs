@@ -9,9 +9,11 @@ use crate::terminal::launch_startup::AgentCapabilityEntry;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// A worker's profile: a role conversation resumes only through the hub (see
+/// [`a_role_conversation_resumes_only_with_the_hubs_guard`]).
 fn profile() -> LaunchProfile {
     LaunchProfile {
-        role: LaunchRole::Supervisor,
+        role: LaunchRole::Worker,
         instructions_file: None,
         mcp_servers: vec![LaunchMcpServer {
             name: "core".into(),
@@ -21,6 +23,7 @@ fn profile() -> LaunchProfile {
         }],
         permission: None,
         env: BTreeMap::from([("MODE".into(), "env-secret".into())]),
+        hub_env: Default::default(),
         vault: true,
     }
 }
@@ -82,6 +85,58 @@ fn a_resume_gets_the_same_profile_and_argv_after_the_session_ended() {
         .expect("resume");
     assert_eq!(again.args[0], launch_flag);
     assert_eq!(again.args.len(), 2);
+}
+
+#[test]
+fn a_role_conversation_resumes_only_with_the_hubs_guard() {
+    for role in [LaunchRole::Supervisor, LaunchRole::Channel, LaunchRole::Job] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store(&dir);
+        let started = LaunchProfile { role, ..profile() };
+        let stored = store
+            .prepare("claude", started.clone(), Some(&record()))
+            .expect("launch")
+            .commit(None)
+            .expect("commit");
+        store
+            .bind(&stored.record, "claude", "conversation-1")
+            .expect("bind");
+        store.end(&stored.record, None);
+
+        // The owner's app, a phone or a restored layout: no profile, so no guard and no memory.
+        let refusal = store
+            .effective(Some(&resume("claude", None)))
+            .expect_err("never resumed unguarded");
+        assert_eq!(
+            refusal.code,
+            IpcErrorCode::Custom(LAUNCH_PROFILE_HUB_ONLY.into()),
+            "{role:?}"
+        );
+        // The same profile without the hub's variables is refused just the same.
+        assert!(store
+            .effective(Some(&resume("claude", Some(started.clone()))))
+            .is_err());
+
+        // The hub's resume brings its new guard and the pane's own memory.
+        let hub_env = ferryx_agent_control_proto::HubPaneEnv {
+            path_prefix: Some("/hub/command-guards".into()),
+            guard_run: Some("pane-0123abcd".into()),
+            memory_home: Some("/hub/agent-memory/sessions/0123".into()),
+            ..Default::default()
+        };
+        let resumed = store
+            .effective(Some(&resume(
+                "claude",
+                Some(LaunchProfile {
+                    hub_env: hub_env.clone(),
+                    ..started.clone()
+                }),
+            )))
+            .expect("the hub resumes it")
+            .expect("its profile");
+        assert_eq!(resumed.hub_env, hub_env);
+        assert_eq!(resumed.role, role);
+    }
 }
 
 #[test]
@@ -481,5 +536,10 @@ fn a_handover_that_fails_midway_leaves_every_pane_record_for_the_successor() {
     ));
     assert!(queue.get("r-queued").expect("read").is_some());
     let turns = TurnResultStore::open(turns_path).expect("turn store");
-    assert_eq!(turns.get("r-typed").map(|record| record.session_id.as_str()), Some("pane"));
+    assert_eq!(
+        turns
+            .get("r-typed")
+            .map(|record| record.session_id.as_str()),
+        Some("pane")
+    );
 }
