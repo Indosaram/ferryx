@@ -429,5 +429,7 @@ impl WorkerPane {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod agent_panes;
 #[cfg(test)]
 mod tests;
