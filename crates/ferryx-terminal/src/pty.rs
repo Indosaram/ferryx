@@ -532,6 +532,9 @@ mod vault_env_tests {
     #[tokio::test]
     async fn natural_exit_revokes_the_minted_session_capability_once() {
         let manager = PtyManager::new();
+        // Subscribed before the spawn: the exit notice is what releases the pane's agent and
+        // removes its session, so the capability must be gone by the time it arrives.
+        let mut exits = manager.subscribe_exits();
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
         cmd.arg("exit 0");
@@ -557,13 +560,12 @@ mod vault_env_tests {
             "capability-on-exit".to_owned(),
         );
         while rx.recv().await.is_some() {}
-        timeout(Duration::from_secs(5), async {
-            while manager.vault_revocations().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("natural exit revokes the capability");
+        let exited = timeout(Duration::from_secs(5), exits.recv())
+            .await
+            .expect("the exit is announced")
+            .expect("exit notice");
+        assert_eq!(exited, session_id);
+        // Revoked before the exit was announced, and only once.
         assert_eq!(manager.vault_revocations(), vec![expected]);
     }
 

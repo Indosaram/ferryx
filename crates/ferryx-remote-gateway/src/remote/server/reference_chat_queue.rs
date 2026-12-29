@@ -289,8 +289,7 @@ async fn apply(
             let sent_before = match &existing {
                 Some(_) => false,
                 None => {
-                    match agent_control_service::turns::recorded_message(state, &request_id)
-                        .await?
+                    match agent_control_service::turns::recorded_message(state, &request_id).await?
                     {
                         Some((pane, sent)) if pane != session || sent != text => {
                             return Err(queue_error(SendQueueError::RequestConflict));

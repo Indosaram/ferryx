@@ -2887,20 +2887,24 @@ mod tests {
             }
         );
 
-        *fx.fake.occupant.lock() = delivery::PaneOccupant::Shell;
-        fx.read(AgentControlState::Working);
-        fx.worker.drain().await;
-        assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
-        assert!(fx.deliveries().is_empty());
-
-        *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
-            registry: "claude".into(),
-            reported: true,
-        };
+        // The prompt closes and the same agent works on: now the key may go.
         fx.read(AgentControlState::Working);
         fx.worker.drain().await;
         assert_eq!(fx.fake.interrupts.load(SeqCst), 1);
         assert_eq!(fx.deliveries(), ["r-int"]);
+
+        // A pane whose agent returned to its shell gets no interrupt key at all. (An agent that
+        // starts there afterwards is a new run, which a row queued for the old one never reaches.)
+        let mut fx = Fixture::at(&clock());
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Shell;
+        fx.read(AgentControlState::Working);
+        fx.worker
+            .submit(send("r-shell", SendMode::Interrupt), None)
+            .await
+            .unwrap();
+        fx.worker.drain().await;
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
+        assert!(fx.deliveries().is_empty());
     }
 
     #[tokio::test]

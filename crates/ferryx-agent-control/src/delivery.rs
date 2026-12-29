@@ -855,7 +855,10 @@ mod tests {
                 (PaneVerdict::Exited, GateRefusal::Exited),
                 (PaneVerdict::Suspended, GateRefusal::Suspended),
                 (PaneVerdict::Shell, GateRefusal::Shell),
-                (PaneVerdict::Booting { registry: None }, GateRefusal::Booting),
+                (
+                    PaneVerdict::Booting { registry: None },
+                    GateRefusal::Booting,
+                ),
                 // An open prompt stops typing whether the agent reads working or idle.
                 (agent(true, Some("p")), GateRefusal::PromptOpen("p".into())),
                 (agent(false, Some("p")), GateRefusal::PromptOpen("p".into())),
@@ -866,13 +869,19 @@ mod tests {
         }
         // Only a queued or automatic delivery waits for idle.
         assert_eq!(agent(false, None).refusal(Explicit), None);
-        assert_eq!(agent(false, None).refusal(WhenIdle), Some(GateRefusal::Busy));
+        assert_eq!(
+            agent(false, None).refusal(WhenIdle),
+            Some(GateRefusal::Busy)
+        );
         // A suspended pane is never typed into: the send is refused with how to resume it, and
         // a queued row waits for it rather than failing.
         let suspended = GateRefusal::Suspended;
         assert!(suspended.message().contains("resume it first"));
         assert!(suspended.waits());
-        assert_eq!(GateRefusal::of_error(&suspended.scope_error()), Some(PANE_SUSPENDED));
+        assert_eq!(
+            GateRefusal::of_error(&suspended.scope_error()),
+            Some(PANE_SUSPENDED)
+        );
     }
 
     #[test]

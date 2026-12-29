@@ -414,3 +414,72 @@ fn an_inherited_bar_needs_no_capability_record_and_survives_resume() {
 
     assert_eq!(looked_up(&store, "claude"), Some(vault_off()));
 }
+
+/// A handover keeps every record of a pane - its launch profile, its vault bar, its queued
+/// messages and its typed turns - in the data directory the successor opens, written before the
+/// handover begins. So a handover that dies at any point after these writes loses none of them,
+/// and one that dies before them aborts with the old daemon still holding everything: there is
+/// no half-moved state to roll back.
+#[test]
+fn a_handover_that_fails_midway_leaves_every_pane_record_for_the_successor() {
+    use ferryx_agent_control::send_queue::SendQueueStore;
+    use ferryx_agent_control::turn_result::{TurnRecord, TurnResultStore};
+    use ferryx_agent_control::{ScheduledSendPayload, SendMode};
+    use ferryx_remote_core::companion_state::CompanionStateStore;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let queue_path = dir.path().join("team-machine-state.v1.json");
+    let turns_path = dir.path().join("turn-results.v1.json");
+
+    // The old daemon's pane: a profiled conversation, barred from the vault, with one message
+    // queued and one typed.
+    let old = store(&dir);
+    let stored = launch(&old).commit(None).expect("commit");
+    old.bind(&stored.record, "claude", "conversation-1")
+        .expect("bind");
+    old.bar("pane", std::process::id()).expect("bar");
+    let queue = SendQueueStore::new(std::sync::Arc::new(
+        CompanionStateStore::open(queue_path.clone()).expect("queue state"),
+    ));
+    queue
+        .enqueue(
+            &ScheduledSendPayload {
+                request_id: "r-queued".into(),
+                session_id: "pane".into(),
+                text: "after this turn".into(),
+                mode: SendMode::AfterTurn,
+                expected_conversation_id: None,
+            },
+            None,
+            0,
+            1,
+        )
+        .expect("queued");
+    let mut turns = TurnResultStore::open(turns_path.clone()).expect("turn store");
+    turns
+        .record(TurnRecord {
+            request_id: "r-typed".into(),
+            session_id: "pane".into(),
+            agent: "claude".into(),
+            text: "go".into(),
+            recorded_by: "old-run".into(),
+            typed: None,
+            settled: None,
+            alias: None,
+            published: false,
+            created_at_ms: 1,
+        })
+        .expect("turn recorded");
+    // The handover dies here: the old daemon's handles go away with no further step.
+    drop((old, queue, turns));
+
+    let successor = store(&dir);
+    assert!(successor.is_barred("pane"));
+    assert_eq!(looked_up(&successor, "claude"), Some(profile()));
+    let queue = SendQueueStore::new(std::sync::Arc::new(
+        CompanionStateStore::open(queue_path).expect("queue state"),
+    ));
+    assert!(queue.get("r-queued").expect("read").is_some());
+    let turns = TurnResultStore::open(turns_path).expect("turn store");
+    assert_eq!(turns.get("r-typed").map(|record| record.session_id.as_str()), Some("pane"));
+}

@@ -430,19 +430,20 @@ async fn an_ssh_project_refuses_a_vault_off_callers_spawn() {
     let root = tempfile::tempdir().unwrap();
     let server = server(root.path()).await;
 
-    let refused = ferryx_daemon::daemon::session_service::as_vault_barred_caller(server.handle_spawn(
-        "remote-barred",
-        "ssh:abcd",
-        SpawnOptions {
-            worktree: None,
-            cwd: None,
-            cols: 80,
-            rows: 24,
-            shell: None,
-        },
-        Some(resume("conversation-1", None)),
-    ))
-    .await;
+    let refused =
+        ferryx_daemon::daemon::session_service::as_vault_barred_caller(server.handle_spawn(
+            "remote-barred",
+            "ssh:abcd",
+            SpawnOptions {
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+            Some(resume("conversation-1", None)),
+        ))
+        .await;
 
     assert!(
         matches!(

@@ -5073,15 +5073,14 @@ impl DaemonSessionService {
         // sent there: a profiled or vault-off spawn on an SSH project is refused, and an SSH
         // conversation never has a stored profile for a resume to look up.
         if crate::ssh::projects::is_remote(workspace_id) {
-            let refusal = if crate::daemon::launch_profiles::requested_profile(startup.as_ref())
-                .is_some()
-            {
-                Some("a launch profile cannot be used on an SSH project")
-            } else if VAULT_BARRED_CALLER.try_with(|()| ()).is_ok() {
-                Some("a pane whose vault is off cannot open a pane on an SSH project")
-            } else {
-                None
-            };
+            let refusal =
+                if crate::daemon::launch_profiles::requested_profile(startup.as_ref()).is_some() {
+                    Some("a launch profile cannot be used on an SSH project")
+                } else if VAULT_BARRED_CALLER.try_with(|()| ()).is_ok() {
+                    Some("a pane whose vault is off cannot open a pane on an SSH project")
+                } else {
+                    None
+                };
             if let Some(refusal) = refusal {
                 return Err(SpawnError::Structured(
                     crate::daemon::launch_profiles::refused(refusal.into()),
