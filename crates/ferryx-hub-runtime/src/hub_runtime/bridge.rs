@@ -134,6 +134,19 @@ impl DaemonBridge {
             gateway,
             host: None,
             generation: None,
+            sender: crate::agent_control::fence::Sender::Supervisor,
+        }
+    }
+
+    /// This bridge as the scheduler's for its agent jobs: their pane requests go out without the
+    /// supervisor fence, so a job assigned to this computer runs whether or not it holds the lease.
+    pub fn for_jobs(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            gateway: self.gateway.clone(),
+            host: self.host.clone(),
+            generation: None,
+            sender: crate::agent_control::fence::Sender::ScheduledJob,
         }
     }
 
@@ -158,6 +171,7 @@ impl DaemonBridge {
                 revocations: Arc::clone(runtime.revocations()),
                 pool,
             }),
+            sender: self.sender,
         }
     }
 }
@@ -937,8 +951,8 @@ pub fn hub_spawn_request_id() -> String {
 }
 
 impl DaemonBridge {
-    /// One agent-control request to this machine's daemon, stamped with the supervisor's lease
-    /// fence, for the pane sessions.
+    /// One agent-control request to this machine's daemon for the pane sessions, stamped as its
+    /// sender is ([`crate::agent_control::fence::stamp_as`]).
     async fn pane_control(
         &self,
         request: AgentControlOp,
@@ -946,7 +960,7 @@ impl DaemonBridge {
         use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
         let (supervisor_fence, supervisor_account, supervisor_id) =
             ferryx_agent_control_proto::fence::wire(
-                crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                crate::agent_control::fence::stamp_as(self.sender, &request).map_err(|refusal| {
                     PaneError::new(refusal.code(), refusal.message().to_string())
                 })?,
             );
@@ -1218,7 +1232,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         Vec<ferryx_hub::supervisor::orchestration::HarnessInfo>,
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
-        use ferryx_hub::supervisor::pane_host::{PaneError, PaneHost as _, PANE_HOST_FAILED};
+        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
         let installed = tokio::task::spawn_blocking(installed_agents)
             .await
             .map_err(|error| {
@@ -1252,6 +1266,18 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
         use ferryx_hub::supervisor::pane_host::{LaunchedPane, PaneError, AGENT_UNSUPPORTED, PANE_HOST_FAILED};
+        // The scheduler's bridge opens only job panes, and those without the vault or the
+        // supervisor's tools: it sends without the supervisor's lease.
+        if self.sender == crate::agent_control::fence::Sender::ScheduledJob
+            && (launch.role != ferryx_hub::supervisor::pane_host::PaneRole::Job
+                || launch.vault
+                || !launch.mcp_servers.is_empty())
+        {
+            return Err(PaneError::new(
+                PANE_HOST_FAILED,
+                "the scheduler opens only job panes without the vault or the supervisor's tools",
+            ));
+        }
         let spec = crate::agent_detect::registry::by_id(&launch.agent).ok_or_else(|| {
             PaneError::new(AGENT_UNSUPPORTED, format!("{} is not an agent Ferryx knows", launch.agent))
         })?;

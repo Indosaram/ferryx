@@ -188,6 +188,55 @@ async fn a_computer_handing_the_supervisor_on_starts_no_role_pane() {
 }
 
 #[tokio::test]
+async fn off_the_lease_only_this_daemons_job_pane_starts() {
+    let _alone = ADMIT.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let panes = panes(&dir);
+    pause_role_spawns();
+    // The scheduler inside this daemon opens the pane of a job assigned to this computer.
+    let job =
+        from_this_daemon(hub_launch(panes.admit(Some(&fresh()), Some(LaunchRole::Job)))).await;
+    // Every other role pane is the supervisor's, even when this daemon asks for it.
+    let mut others = Vec::new();
+    for role in [LaunchRole::Supervisor, LaunchRole::Channel] {
+        others.push(
+            from_this_daemon(hub_launch(panes.admit(Some(&fresh()), Some(role))))
+                .await
+                .err(),
+        );
+    }
+    // A request that names the job role from outside this daemon is not the scheduler's.
+    let outside = hub_launch(panes.admit(Some(&fresh()), Some(LaunchRole::Job)))
+        .await
+        .err();
+    let late = job
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(RoleSpawn::check_lease);
+    resume_role_spawns();
+    assert!(job.expect("the job pane is admitted").is_some());
+    assert!(matches!(late, Some(Ok(()))), "a job pane does not depend on the lease");
+    for refused in others {
+        assert_eq!(code(&refused.expect("refused")), ROLE_PANE_STANDBY);
+    }
+    assert_eq!(code(&outside.expect("refused")), ROLE_PANE_STANDBY);
+}
+
+#[test]
+fn only_this_daemons_own_process_is_this_daemon() {
+    use crate::daemon::supervisor_peer::{PeerOrigin, PeerProcess};
+    let own = std::process::id();
+    assert!(is_this_daemon(PeerOrigin::Process(PeerProcess { pid: own, start: 0 })));
+    assert!(!is_this_daemon(PeerOrigin::Process(PeerProcess {
+        pid: own.wrapping_add(1),
+        start: 0,
+    })));
+    assert!(!is_this_daemon(PeerOrigin::Unknown));
+    assert!(!is_this_daemon(PeerOrigin::TokenAuthenticated));
+}
+
+#[tokio::test]
 async fn a_resume_takes_the_session_of_the_pane_it_replaces() {
     let _alone = ADMIT.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");

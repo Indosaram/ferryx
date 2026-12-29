@@ -27,6 +27,12 @@ struct Table {
     /// How the model names of a harness that lists none begin.
     #[serde(rename = "unlistedModels")]
     unlisted_models: HashMap<String, Vec<String>>,
+    /// The pane agent each harness id of the earlier agent host now runs as.
+    #[serde(rename = "paneAgents")]
+    pane_agents: HashMap<String, String>,
+    /// The harness id the earlier agent host knows a pane agent by, where it differs.
+    #[serde(rename = "hostHarnesses")]
+    host_harnesses: HashMap<String, String>,
 }
 
 /// The presets under which a harness keeps its own asking policy and has everything it still
@@ -88,6 +94,29 @@ pub fn unattended_preset(
     who: Unattendee,
 ) -> std::result::Result<&'static str, String> {
     TABLE.unattended_preset(harness, who)
+}
+
+/// The pane agent id `harness` names. Requests, limits and saved choices written for the earlier
+/// agent host hold its harness ids (`claude-acp`, `omo-compatible`); each is read as the agent
+/// that runs in a pane now. An id that is already an agent's is returned as it is.
+pub fn pane_agent(harness: &str) -> String {
+    let harness = harness.trim();
+    TABLE
+        .pane_agents
+        .get(harness)
+        .cloned()
+        .unwrap_or_else(|| harness.to_owned())
+}
+
+/// The harness id the earlier agent host (which still runs one-shot judgment and the model
+/// catalog) knows the pane agent `agent` by: the inverse of [`pane_agent`] where they differ.
+pub fn host_harness(agent: &str) -> String {
+    let agent = agent.trim();
+    TABLE
+        .host_harnesses
+        .get(agent)
+        .cloned()
+        .unwrap_or_else(|| agent.to_owned())
 }
 
 /// Whether `harness`, which lists the models `listed`, is known to take `model`.
@@ -348,6 +377,37 @@ impl From<HarnessKind> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_earlier_harness_id_reads_as_the_pane_agent_it_runs_as() {
+        for (harness, agent) in [
+            ("claude-acp", "claude"),
+            ("omo-compatible", "maho"),
+            ("codex-app", "codex"),
+            ("agy-acp", "antigravity"),
+            (" claude ", "claude"),
+            ("maho", "maho"),
+            ("opencode", "opencode"),
+        ] {
+            assert_eq!(pane_agent(harness), agent, "{harness}");
+        }
+        // A job saved on the earlier id runs under the same permission facts as before.
+        for who in [Unattendee::Guest, Unattendee::Job] {
+            assert_eq!(
+                unattended_preset(&pane_agent("omo-compatible"), who),
+                unattended_preset("omo-compatible", who)
+            );
+        }
+        let read = ["read".to_owned()];
+        assert_eq!(
+            tool_args(&pane_agent("omo-compatible"), &read),
+            tool_args("omo-compatible", &read)
+        );
+        // The earlier host is handed back the id it knows.
+        for harness in ["omo-compatible", "agy", "claude", "codex", "omp"] {
+            assert_eq!(host_harness(&pane_agent(harness)), harness, "{harness}");
+        }
+    }
 
     #[test]
     fn a_harness_without_a_proven_mode_is_refused() {

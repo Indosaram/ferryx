@@ -347,6 +347,21 @@ pub fn launcher() -> Option<Arc<PaneLauncher>> {
     installed()
 }
 
+static JOBS: Mutex<Option<Arc<PaneLauncher>>> = Mutex::new(None);
+
+/// Makes `launcher` the one scheduled agent jobs run through (`None` when the scheduler stops).
+/// The scheduler installs it on every lease role, over a host that sends as a scheduled job.
+pub fn install_jobs(launcher: Option<Arc<PaneLauncher>>) {
+    *JOBS.lock().unwrap_or_else(PoisonError::into_inner) = launcher;
+}
+
+/// The launcher of this computer's scheduled agent jobs. Unlike [`launcher`] it does not
+/// depend on the supervisor lease: an agent job assigned to this computer runs here whether or
+/// not it holds the lease (the daemon admits only the job role this way).
+pub fn job_launcher() -> Option<Arc<PaneLauncher>> {
+    JOBS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// What the launcher arms a pane's guard with.
 #[derive(Clone)]
 pub struct GuardContext {

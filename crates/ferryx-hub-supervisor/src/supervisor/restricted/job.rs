@@ -38,10 +38,42 @@ impl JobModel {
 const NO_AGENT: &str = "no supervisor agent is configured on this computer";
 
 /// The agent scheduled jobs run: the supervisor's.
+/// The pane agent jobs run on: the saved core choice, read as the agent it names when an earlier
+/// build saved the agent host's harness id.
 async fn job_agent(pool: &SqlitePool) -> Result<Option<String>> {
     Ok(core_agent::load_settings(pool)
         .await?
-        .map(|settings| settings.core.harness))
+        .map(|settings| ferryx_hub_proto::harness::pane_agent(&settings.core.harness)))
+}
+
+/// The harness id and program of the agent jobs run on, for a script that calls an agent: the
+/// owner's program for it (or the bundled runtime) when one is registered, else the agent's
+/// command on the hub's PATH. It reads only the saved choice and the registered programs, so it
+/// does not wait for any agent host. The harness id is the one scripts were written against
+/// ([`ferryx_hub_proto::harness::host_harness`]).
+pub async fn job_program(pool: &SqlitePool) -> Option<(String, String)> {
+    let agent = match job_agent(pool).await {
+        Ok(agent) => agent?,
+        Err(error) => {
+            tracing::debug!(%error, "the agent of scripted jobs was not read");
+            return None;
+        }
+    };
+    let harness = ferryx_hub_proto::harness::host_harness(&agent);
+    let registered = match crate::supervisor::fap_host::current_bins(pool).await {
+        Ok(bins) => bins.get(&harness).cloned(),
+        Err(error) => {
+            tracing::warn!(%error, "the registered agent programs were not read");
+            None
+        }
+    };
+    let program = registered.or_else(|| {
+        [agent.as_str(), harness.as_str()]
+            .into_iter()
+            .find_map(crate::child_env::which)
+            .map(|path| path.to_string_lossy().into_owned())
+    })?;
+    Some((harness, program))
 }
 
 /// Why a job on `agent` may not run now (a stop, a limit, a pinned model it lacks), else the
@@ -75,7 +107,7 @@ impl crate::lanes::kibitzer::ModelTurn for JobModel {
         let Some(agent) = job_agent(&self.pool).await? else {
             return Ok(Some(NO_AGENT.to_owned()));
         };
-        let Some(launcher) = crate::supervisor::pane_host::launcher() else {
+        let Some(launcher) = crate::supervisor::pane_host::job_launcher() else {
             return Ok(Some(NO_PANES.to_owned()));
         };
         if let Err(refusal) = launcher.host().check_agent(&agent, None, None) {
@@ -103,7 +135,7 @@ impl crate::lanes::kibitzer::ModelTurn for JobModel {
     }
 
     async fn complete_job(&self, job: &JobTurn<'_>) -> Result<String> {
-        let launcher = crate::supervisor::pane_host::launcher()
+        let launcher = crate::supervisor::pane_host::job_launcher()
             .ok_or_else(|| HubError::message(format!("{JOB_HELD}{NO_PANES}")))?;
         let ceiling = job.timeout.unwrap_or_else(|| {
             cron_total_timeout(

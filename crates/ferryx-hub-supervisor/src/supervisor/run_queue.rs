@@ -41,6 +41,7 @@ use super::{
 };
 use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
 use crate::storage::{now_rfc3339, WriteTx};
+use ferryx_hub_proto::harness::pane_agent;
 
 /// The goal is waiting for a run slot; the reason follows the code.
 pub const RUN_QUEUED: &str = "RUN_QUEUED";
@@ -347,7 +348,7 @@ impl RunQueue {
 
     /// The harness of goals that name none; otherwise the first available one.
     pub fn with_default_harness(mut self, harness_id: impl Into<String>) -> Self {
-        self.default_harness = Some(harness_id.into());
+        self.default_harness = Some(pane_agent(&harness_id.into()));
         self
     }
 
@@ -536,6 +537,12 @@ impl RunQueue {
         .await?;
         let mut history = History::default();
         for (state, harness, account, failure) in rows {
+            // A run an earlier build queued names the earlier host's harness id.
+            let harness = if harness.is_empty() {
+                harness
+            } else {
+                pane_agent(&harness)
+            };
             if state == "queued" {
                 history.requested =
                     Some((harness, account)).filter(|(harness, _)| !harness.is_empty());
@@ -597,24 +604,30 @@ impl RunQueue {
         harness: &str,
         account: &str,
     ) -> Result<Option<String>, SupervisorError> {
-        let limits: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT account_id, max_running FROM supervisor_harness_limits
-              WHERE harness_id = ? AND account_id IN ('', ?)",
+        // Limits and runs saved under the earlier host's harness ids count as the agent they
+        // name ([`pane_agent`]).
+        let limits: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT harness_id, account_id, max_running FROM supervisor_harness_limits
+              WHERE account_id IN ('', ?)",
         )
-        .bind(harness)
         .bind(account)
         .fetch_all(&self.pool)
         .await?;
-        for (scope, max) in limits {
-            let running: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM supervisor_goal_runs
-                  WHERE harness_id = ? AND state = 'running' AND (? = '' OR account_id = ?)",
-            )
-            .bind(harness)
-            .bind(&scope)
-            .bind(&scope)
-            .fetch_one(&self.pool)
-            .await?;
+        let running: Vec<(String, String)> = sqlx::query_as(
+            "SELECT harness_id, account_id FROM supervisor_goal_runs WHERE state = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (_, scope, max) in limits
+            .into_iter()
+            .filter(|(limited, _, _)| pane_agent(limited) == harness)
+        {
+            let running = running
+                .iter()
+                .filter(|(ran, ran_account)| {
+                    pane_agent(ran) == harness && (scope.is_empty() || *ran_account == scope)
+                })
+                .count() as i64;
             if running >= max {
                 let account = if scope.is_empty() {
                     String::new()
@@ -1386,7 +1399,7 @@ impl RunQueue {
                 .fetch_one(&self.pool)
                 .await?;
         let mut failed = history.failed;
-        failed.push((harness, cannot_work(cause)));
+        failed.push((pane_agent(&harness), cannot_work(cause)));
         let harnesses = self.workers.agents().await.unwrap_or_else(|error| {
             tracing::warn!(%error, "no other harness can be named for the next attempt");
             Vec::new()
