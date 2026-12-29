@@ -612,51 +612,6 @@ pub mod tests {
             sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
         }
 
-        #[tokio::test]
-        async fn a_lane_event_runs_one_system_turn_in_the_engine() {
-            let pool = owner_pool().await;
-            queue_event(&pool, &dm(), "action_loop", "WORK on the failing build").await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            let prompts = host.messages();
-            assert_eq!(prompts.len(), 1, "{prompts:?}");
-            assert!(
-                prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
-                "{prompts:?}"
-            );
-            let reason: String = sqlx::query_scalar("SELECT delivery_reason FROM lane_events")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(reason, "lead_turn");
-        }
-
-        #[tokio::test]
-        async fn an_upgraded_hub_with_legacy_history_runs_lane_events_in_the_engine() {
-            // Legacy history (an omo import) once kept lane events on the legacy Slack loop. That loop
-            // is gone: the engine is the one dispatcher whatever the history.
-            let pool = owner_pool().await;
-            crate::supervisor::cutover::note_import(&pool)
-                .await
-                .unwrap();
-            queue_event(&pool, &dm(), "action_loop", "item").await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(host.messages().len(), 1);
-            assert_eq!(
-                count(
-                    &pool,
-                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
-                )
-                .await,
-                0
-            );
-        }
-
         /// A hub without an engine strands no lane event: each batch reaches its session through the
         /// report gate as received (the owner-urgent one now, the routine one in the digest), is
         /// receipted once, and no model runs.
@@ -724,84 +679,6 @@ pub mod tests {
         }
 
         #[tokio::test]
-        async fn a_failed_engine_turn_hands_its_batch_to_the_owner_once_as_received() {
-            let pool = owner_pool().await;
-            let urgent = "Ada가 보낸 메일: 오늘 마감 계약서 서명 대기";
-            let routine = "nightly 빌드 재시도 완료";
-            queue_event(&pool, &dm(), "inbox_urgent", urgent).await;
-            queue_event(&pool, &home(), "action_loop", routine).await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            host.fail_runs();
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            // A failed launch ends its turn at once; the next batch still waits for the next tick.
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert!(host.messages().is_empty());
-            let decided: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-            let of = |target: &str| {
-                decided
-                    .iter()
-                    .find(|(topic, _, _)| {
-                        topic.starts_with(&format!("system_turn_unhandled:{target}:"))
-                    })
-                    .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
-            };
-            // The owner-urgent batch reaches the owner DM now, its text as received.
-            assert_eq!(
-                of(&dm()),
-                Some(("action".into(), "sent".into())),
-                "{decided:?}"
-            );
-            let outbox: Vec<(String, String)> =
-                sqlx::query_as("SELECT session_key, text FROM chat_outbox")
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(outbox.len(), 1, "{outbox:?}");
-            assert_eq!(outbox[0].0, dm());
-            assert!(
-                outbox[0].1.contains(urgent) && outbox[0].1.contains("inbox_urgent"),
-                "{outbox:?}"
-            );
-            // The routine batch goes to the digest, its text as received.
-            assert_eq!(
-                of(&home()),
-                Some(("fyi".into(), "digest".into())),
-                "{decided:?}"
-            );
-            let digested: Vec<String> = sqlx::query_scalar(
-                "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-            assert_eq!(digested.len(), 1, "{digested:?}");
-            assert!(digested[0].contains(routine), "{digested:?}");
-            // Both batches were receipted at admission and are never dispatched again.
-            assert_eq!(
-                count(
-                    &pool,
-                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
-                )
-                .await,
-                0
-            );
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 0);
-            turns.settled().await;
-            assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
-                2
-            );
-        }
-
-        #[tokio::test]
         async fn a_system_submit_beyond_the_baseline_waits_for_the_owner() {
             let pool = owner_pool().await;
             let work = SubmitWork {
@@ -853,34 +730,18 @@ pub mod tests {
         }
 
         #[tokio::test]
-        async fn a_no_reply_answer_queues_nothing() {
-            let pool = owner_pool().await;
-            queue_event(&pool, &dm(), "inbox_urgent", "SAY_NOTHING").await;
-            let (core, host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(host.messages().len(), 1);
-            assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
-            assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
-                0
-            );
-        }
-
-        #[tokio::test]
         async fn an_owner_urgent_reply_is_an_action_report_and_a_routine_one_a_digest_topic() {
             let pool = owner_pool().await;
             let body = "결제 승인 요청 확인 필요 오늘 마감 계약서 서명 대기";
             queue_event(&pool, &dm(), "inbox_urgent", body).await;
             queue_event(&pool, &home(), "action_loop", body).await;
-            let (core, _host, _data) = fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, dm());
-            // One system turn at a time: the second batch waits for the next tick.
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
+            // The pane route reports each answered batch through `report`, as a system turn did.
+            for (lead, urgent) in [(dm(), true), (home(), false)] {
+                let key = SessionKey::from_storage_key(&lead).expect("a session key");
+                let mut tx = pool.begin_write().await.unwrap();
+                report(&mut tx, &key, body, "결제 승인 확인했습니다", urgent).await.unwrap();
+                tx.commit().await.unwrap();
+            }
             let decided: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT topic_key, salience, decision FROM report_suppressions WHERE source = 'system_turn' ORDER BY id",
         )

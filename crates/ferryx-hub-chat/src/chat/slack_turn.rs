@@ -1444,39 +1444,6 @@ mod tests {
         assert!(admit(&c, &dm, "UBOT", false).is_some());
     }
 
-    #[tokio::test]
-    async fn a_queued_action_loop_event_reaches_the_engine_on_any_hub() {
-        use crate::supervisor::system_work::{tests as system, SystemTurns};
-        for upgraded in [false, true] {
-            let pool = system::owner_pool().await;
-            if upgraded {
-                crate::supervisor::cutover::note_import(&pool)
-                    .await
-                    .unwrap();
-            }
-            system::queue_event(
-                &pool,
-                &system::dm(),
-                "action_loop",
-                "a routine bot-handled item",
-            )
-            .await;
-            let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
-            let turns = SystemTurns::new(pool.clone(), core, system::dm());
-            assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
-            turns.settled().await;
-            let engine = host.messages();
-            assert_eq!(engine.len(), 1, "{engine:?}");
-            assert!(engine[0].contains("action_loop"), "{engine:?}");
-            let open: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(open, 0, "the engine admitted the event");
-        }
-    }
-
     /// The Slack delivery tick never takes a lane event as a model turn: it sweeps and drains
     /// the outbox only. Lane events belong to the engine loop or, on a hub without an engine,
     /// to `system_work::relay_without_engine`.
