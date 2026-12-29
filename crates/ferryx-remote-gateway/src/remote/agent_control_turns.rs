@@ -10,8 +10,9 @@ use super::*;
 use crate::agent_control::delivery::pane_ready;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
-    exit_result, judge_turn, locate_turn, LocatedTurn, TurnAnchor, TurnEnd, TurnEvidence,
-    TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn, SLASH_COMMAND,
+    exit_result, judge_turn, locate_turn, work_entries, LocatedTurn, TurnAnchor, TurnEnd,
+    TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn, WorkEntry,
+    SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
 use ferryx_agent_control_proto::{
@@ -362,6 +363,8 @@ struct Transcript {
     page: Option<reference_types::ReferenceHistoryPage>,
     end: Option<TurnEnd>,
     fault: Option<(&'static str, String)>,
+    /// The records background work shows in, for an agent whose transcript has them.
+    work: Option<Vec<WorkEntry>>,
     /// Why this pane's transcript cannot be read, and whether no later read can either.
     unreadable: Option<(String, bool)>,
 }
@@ -391,6 +394,7 @@ fn snapshot(
         page,
         end: turn_end(stream.kind, bytes),
         fault: turn_fault(stream.kind, bytes).map(|fault| fault_wire(fault.health)),
+        work: work_entries(stream.kind, bytes),
         unreadable: None,
     }
 }
@@ -640,6 +644,8 @@ async fn evaluate(
         working,
         slash_command: is_claude_slash_command(&record.agent, &record.text),
         agent_gone: gone,
+        work: transcript.work.as_deref(),
+        now_ms: u64::try_from(state.agent_events.lease_deadline(0)).unwrap_or_default(),
     };
     if typed_but_never_taken(state, &record, &typed, located.as_ref(), working, gone) {
         let result = TurnResult::Failed {
