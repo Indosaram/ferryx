@@ -449,17 +449,14 @@ fn a_replacement_is_found_by_its_origin_or_by_the_id_the_target_named() {
 
 #[test]
 fn a_replacement_that_is_not_running_is_waited_for_or_reported_gone() {
-    let continuity = |state: &str, owned: bool| {
-        serde_json::json!({"state": state, "owned": owned, "recoveredFrom": "old", "reason": "spawnFailed"})
-    };
+    let continuity = |state: &str, owned: bool| serde_json::json!({"state": state, "owned": owned, "recoveredFrom": "old", "reason": "spawnFailed"});
     let classify = |state: &str, owned: bool| {
         let sessions = listed(vec![pane_row("new", false, continuity(state, owned))]);
         classify_replacement(&sessions, "old", None)
     };
     // The reason goes along, so the pane can say why it was not restored.
-    let reported = |state: &str, owned: bool| {
-        Some(serde_json::from_value(continuity(state, owned)).unwrap())
-    };
+    let reported =
+        |state: &str, owned: bool| Some(serde_json::from_value(continuity(state, owned)).unwrap());
     assert_eq!(classify("restoring", true), Some(LostSession::Pending));
     assert_eq!(
         classify("failed", true),
