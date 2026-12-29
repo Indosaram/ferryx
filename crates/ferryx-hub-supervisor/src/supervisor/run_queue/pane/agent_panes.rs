@@ -137,6 +137,10 @@ impl PaneHost for AgentPanes {
         Ok(())
     }
 
+    fn check_read_only(&self, _agent: &str) -> Result<(), PaneError> {
+        Ok(())
+    }
+
     async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError> {
         let mut state = self.state();
         state.launches.push(launch.clone());
@@ -176,6 +180,7 @@ impl PaneHost for AgentPanes {
             },
             conversation: pane.thread.clone(),
             prompt_open: pane.prompt_open,
+            prompt_id: None,
             compaction: None,
         }))
     }

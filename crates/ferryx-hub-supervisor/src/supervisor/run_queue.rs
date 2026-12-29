@@ -1599,7 +1599,9 @@ impl RunQueue {
                     tracing::warn!(%error, run_id, "a run left by an earlier process was not stopped");
                     return self.unconfirmed_left(run_id, goal_id).await;
                 }
-                record_turn(&self.pool, request, Some(goal_id), harness, None).await?;
+                record_turn(&self.pool, request, Some(goal_id), harness, None)
+                    .await
+                    .map_err(guard_error)?;
                 self.pane_closed(session).await?;
                 return self
                     .interrupt(run_id, goal_id, request_id, "the hub restarted during the run")
@@ -1617,7 +1619,9 @@ impl RunQueue {
                 reason.as_deref().unwrap_or("no reason given")
             )),
         };
-        record_turn(&self.pool, request, Some(goal_id), harness, usage).await?;
+        record_turn(&self.pool, request, Some(goal_id), harness, usage)
+            .await
+            .map_err(guard_error)?;
         let close = matches!(ended, Outcome::Succeeded(_) | Outcome::Stopped(_));
         let dispatch = {
             let mut conn = self.pool.acquire().await?;
