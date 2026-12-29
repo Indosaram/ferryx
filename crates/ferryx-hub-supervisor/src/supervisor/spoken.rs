@@ -267,6 +267,76 @@ mod tests {
         assert_eq!(done["reply"]["text"], "All green.", "{done}");
     }
 
+    /// b-m1: the holder's converse future is dropped while its turn runs (a standby's handover
+    /// gate ended the forwarded converse and dropped its connection). The turn goes on, so no
+    /// "did not finish, send again" line is written; the same request id collects the one reply.
+    /// On the old code the drop wrote that line under `failed:<id>` while the turn still ran.
+    #[tokio::test]
+    async fn a_dropped_wait_on_a_running_turn_writes_no_failure_line() {
+        let hub = hub().await;
+        let (typed_tx, mut typed) = tokio::sync::mpsc::unbounded_channel();
+        hub.host.state().scripted = Some(Arc::new(move |_: &str| {
+            let _ = typed_tx.send(());
+            None
+        }));
+        let running = tokio::spawn(Arc::clone(&hub.messages).run());
+        let input = ConverseInput {
+            text: "is the build green?".to_owned(),
+            mentions: Vec::new(),
+            request_id: "app-d1".to_owned(),
+            question_id: None,
+        };
+        let engine = RouteAppTurn {
+            messages: Arc::clone(&hub.messages),
+            pool: hub.pool.clone(),
+            input: input.clone(),
+            adapter: ChannelProvider::DESKTOP,
+        };
+        let flights = Flights::default();
+        let ctx = Converse {
+            pool: &hub.pool,
+            engine: &engine,
+            adapter: ChannelProvider::DESKTOP,
+            rules: None,
+            flights: &flights,
+            now: &|| 7_i64,
+            changed: &|| {},
+            learning: None,
+        };
+        let bound = std::time::Duration::from_secs(10);
+
+        {
+            let asking = converse(&ctx, &input);
+            tokio::pin!(asking);
+            tokio::time::timeout(bound, async {
+                tokio::select! {
+                    biased;
+                    answer = &mut asking => panic!("answered before its turn ended: {answer:?}"),
+                    Some(()) = typed.recv() => {}
+                }
+            })
+            .await
+            .expect("the message is typed into the supervisor's pane");
+        }
+        flights.settle().await;
+        let marked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id = 'failed:app-d1'",
+        )
+        .fetch_one(&hub.pool)
+        .await
+        .unwrap();
+        assert_eq!(marked, 0, "the turn still runs: nothing failed");
+
+        hub.host.set_result("app-d1", finished("All green."));
+        let again = tokio::time::timeout(bound, converse(&ctx, &input))
+            .await
+            .expect("the same request id collects the reply")
+            .unwrap();
+        running.abort();
+        assert_eq!(again["reply"]["text"], "All green.", "{again}");
+        assert_eq!(hub.host.state().handed.len(), 1, "typed once");
+    }
+
     /// D-1: a daemon handover ends the app's wait for the reply at once, not the turn. The
     /// answer is typed and leaves no failure in the transcript; asked again with the same
     /// request id, the caller gets the reply of the one turn, never a second one.
