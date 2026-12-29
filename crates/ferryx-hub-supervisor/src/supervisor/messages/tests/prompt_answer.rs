@@ -238,3 +238,49 @@ async fn one_typed_in_the_app_or_on_the_phone_answers_the_open_question() {
         ]
     );
 }
+
+/// M4: a member's words never answer a question of the owner's turn in a shared channel; the
+/// member is told, and the words stay a message.
+#[tokio::test]
+async fn a_member_cannot_answer_a_question_of_the_owners_turn() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(owner_in(in_channel("C1"), "o1", "ask me"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "o1", question("p1", false)).await;
+    route.tick().await.unwrap();
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m1",
+            "2",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    assert!(answers(&rig).is_empty(), "a member speaks into no owner turn");
+    let refused = route.message("m1").await.unwrap().unwrap();
+    assert_eq!(refused.state, MessageState::Accepted);
+    assert!(refused.detail.is_some(), "the member is told why");
+}
+
+/// MINOR 6: the question changed before the answer reached it. The reply is not run later as an
+/// order of its own; its sender is told.
+#[tokio::test]
+async fn an_answer_to_a_question_that_changed_is_told_and_never_run() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("q1", "ask me")).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "q1", question("p1", false)).await;
+    rig.host.state().prompt_changes_on_answer = true;
+    route.submit(owner_says("a1", "1")).await.unwrap();
+    let missed = route.message("a1").await.unwrap().unwrap();
+    assert_eq!(missed.state, MessageState::Cancelled);
+    assert!(missed.detail.is_some());
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "a1").await, MessageState::Cancelled, "never run as a turn");
+}

@@ -47,6 +47,8 @@ pub struct FakeState {
     pub interrupt_ignored: bool,
     /// The interrupt call itself fails (a control conflict, a menu the observer cannot read).
     pub interrupt_fails: bool,
+    /// The open question changes just before an answer reaches it, so the answer is refused.
+    pub prompt_changes_on_answer: bool,
 }
 
 /// A scripted pane agent: the outcome of one handed message's text.
@@ -277,6 +279,12 @@ impl PaneHost for FakeHost {
         request_id: &str,
     ) -> Result<(), PaneError> {
         let mut state = self.state();
+        if state.prompt_changes_on_answer {
+            // The agent replaced its question between the read and the answer.
+            if let Some(open) = state.panes.get_mut(session_id).and_then(|reading| reading.prompt.as_mut()) {
+                open.id = format!("{}-next", open.id);
+            }
+        }
         let reading = state
             .panes
             .get_mut(session_id)

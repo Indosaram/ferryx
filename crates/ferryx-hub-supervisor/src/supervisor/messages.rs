@@ -492,6 +492,19 @@ enum PromptReply {
 
 /// How many rights a requester has: a turn of more rights never starts in a pane that last ran a
 /// turn of fewer without a restart.
+/// Whether `row` may speak into the running turn of `leader` (steer it or answer its question):
+/// the same rights as the turn, never a webhook. Fewer rights must not speak into the turn; more
+/// rights would be cut to the turn's.
+fn speaks_into(row: &Row, leader: &Row, owner: Option<&str>) -> bool {
+    if matches!(row.sender(), Sender::Webhook(_)) {
+        return false;
+    }
+    match (row.requester(owner), leader.requester(owner)) {
+        (Some(speaker), Some(running)) => rank(&speaker, owner) == rank(&running, owner),
+        _ => false,
+    }
+}
+
 fn rank(requester: &Requester, owner: Option<&str>) -> u8 {
     match requester {
         Requester::Person(principal) if Some(principal.as_str()) == owner => 3,
@@ -904,6 +917,10 @@ impl Messages {
     ) -> Result<Accepted, MessageError> {
         let (row, repeated) = self.store_replacing(&submission, None, quoted).await?;
         if !repeated && !quoted {
+            // Under the step lock, as a steer: the leader cannot settle between the answer and
+            // the join, which would leave this row joined to a finished turn.
+            let lock = self.step_lock(&row.session);
+            let _held = lock.lock().await;
             self.answer_open_prompt(&row).await?;
         }
         let row = self.row(&row.request_id).await?.unwrap_or(row);
@@ -1259,14 +1276,7 @@ impl Messages {
             return Ok(());
         }
         let owner = self.owner().await?;
-        let (Some(steerer), Some(running)) = (
-            row.requester(owner.as_deref()),
-            leader.requester(owner.as_deref()),
-        ) else {
-            return Ok(());
-        };
-        // Fewer rights must not speak into the turn; more rights would be cut to the turn's.
-        if rank(&steerer, owner.as_deref()) != rank(&running, owner.as_deref()) {
+        if !speaks_into(row, &leader, owner.as_deref()) {
             return Ok(());
         }
         let session = self.sessions.load(&row.session).await?;
@@ -1308,39 +1318,65 @@ impl Messages {
             return Ok(PromptReply::NoPrompt);
         };
         let origin = row.origin()?;
+        // A messenger reply answers only a card posted to that same conversation.
         let shown = match &origin.reply {
-            Reply::Messenger { .. } => leader.owner_wait.as_deref() == Some(prompt.id.as_str()),
+            Reply::Messenger { .. } => {
+                leader.owner_wait.as_deref() == Some(prompt.id.as_str())
+                    && origin.address() == leader.origin()?.address()
+            }
             _ => true,
         };
-        let owner = self.owner().await?;
-        let allowed = match row.requester(owner.as_deref()) {
-            Some(requester) => !prompt.approval || rank(&requester, owner.as_deref()) == 3,
-            None => false,
-        };
-        if !shown || !allowed {
+        if !shown {
             return Ok(PromptReply::Unanswered);
         }
+        let owner = self.owner().await?;
         let Some(answer) = super::pane_prompt::answer_of(&prompt, &row.text) else {
-            let open = crate::locale::text(
+            self.tell_sender(row, &origin, &crate::locale::text(
                 "질문이 열려 있습니다. 번호나 선택지 이름으로 답해 주세요. 이 메시지는 그 다음에 처리합니다.",
                 "A question is open. Answer it with the number or the option's name; this message is taken up after it.",
-            );
-            self.note(&row.request_id, &open).await?;
-            if let Reply::Messenger { session } = &origin.reply {
-                let mut conn = self.pool.acquire().await?;
-                let queued = crate::chat::reply::enqueue_reply(&mut conn, session, &open)
-                    .await
-                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
-                drop(conn);
-                if let Some(id) = queued {
-                    crate::chat::reply::post_queued(&self.pool, id, session).await;
-                }
-            }
+            ))
+            .await?;
             return Ok(PromptReply::Unanswered);
         };
-        if let Err(error) = host.answer(&pane, &prompt, answer, &row.request_id).await {
-            tracing::warn!(%error, request = %row.request_id, "a reply to an open prompt was not given to it; it waits as a message");
+        // An approval is the owner's alone. Any other answer follows the rule steering uses: only
+        // someone with the turn's rights speaks into it, never a webhook. The sender is told.
+        let allowed = if prompt.approval {
+            row.requester(owner.as_deref())
+                .is_some_and(|requester| rank(&requester, owner.as_deref()) == 3)
+        } else {
+            speaks_into(row, &leader, owner.as_deref())
+        };
+        if !allowed {
+            let refused = if prompt.approval {
+                crate::locale::text(
+                    "이 질문은 소유자만 승인할 수 있습니다. 이 메시지는 답으로 쓰지 않았습니다.",
+                    "Only the owner can approve this; your message was not taken as the answer.",
+                )
+            } else {
+                crate::locale::text(
+                    "이 작업은 다른 권한으로 실행 중이라 그 질문에 답할 수 없습니다. 이 메시지는 답으로 쓰지 않았습니다.",
+                    "This turn runs with other rights, so you cannot answer its question; your message was not taken as the answer.",
+                )
+            };
+            self.tell_sender(row, &origin, &refused).await?;
             return Ok(PromptReply::Unanswered);
+        }
+        if let Err(error) = host.answer(&pane, &prompt, answer, &row.request_id).await {
+            // The prompt changed or closed before the answer reached it: the reply is not run
+            // later as an order of its own; its sender is told.
+            tracing::warn!(%error, request = %row.request_id, "a reply to an open prompt was not given to it");
+            let missed = crate::locale::text(
+                "답이 닿기 전에 질문이 바뀌었거나 닫혔습니다. 이 답은 실행하지 않았습니다. 지금 열린 질문을 보고 다시 답해 주세요.",
+                "The question changed or closed before your answer reached it; the answer was not run. Look at the open question and answer again.",
+            );
+            self.tell_sender(row, &origin, &missed).await?;
+            sqlx::query(
+                "UPDATE supervisor_messages SET state = 'cancelled' WHERE request_id = ? AND state = 'accepted'",
+            )
+            .bind(&row.request_id)
+            .execute(&self.pool)
+            .await?;
+            return Ok(PromptReply::Answered);
         }
         // Typed, not handed: the agent took it as the prompt's answer, so it settles with the
         // turn rather than as a steered message the pane never took. No handed text: it was
@@ -1356,6 +1392,22 @@ impl Messages {
         .await?;
         self.obligation_question(&leader, false).await;
         Ok(PromptReply::Answered)
+    }
+
+    /// Notes `words` on `row` and posts them to its messenger conversation, if it came from one.
+    async fn tell_sender(&self, row: &Row, origin: &Origin, words: &str) -> Result<(), MessageError> {
+        self.note(&row.request_id, words).await?;
+        if let Reply::Messenger { session } = &origin.reply {
+            let mut conn = self.pool.acquire().await?;
+            let queued = crate::chat::reply::enqueue_reply(&mut conn, session, words)
+                .await
+                .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+            drop(conn);
+            if let Some(id) = queued {
+                crate::chat::reply::post_queued(&self.pool, id, session).await;
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::join_running`] once `row` may start. It is composed like every turn (the hub's

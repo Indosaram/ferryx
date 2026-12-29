@@ -790,7 +790,7 @@ pub async fn reconstruct_pending_obligations(
     notifier: Arc<dyn ObligationNotifier>,
 ) -> crate::error::Result<tokio::task::JoinSet<()>> {
     let now = Utc::now();
-    let obligations: Vec<Obligation> = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE answered_at IS NULL AND turn_status IN ('queued', 'running', 'unanswered') AND reminded_count < ? ORDER BY admitted_at")
+    let obligations: Vec<Obligation> = sqlx::query_as("SELECT * FROM owner_answer_obligations WHERE answered_at IS NULL AND turn_status IN ('queued', 'running', 'question', 'unanswered') AND reminded_count < ? ORDER BY admitted_at")
         .bind(REMINDER_LIMIT).fetch_all(pool).await?;
     let mut pending: Vec<Obligation> = obligations
         .into_iter()
