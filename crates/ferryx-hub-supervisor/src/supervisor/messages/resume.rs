@@ -225,13 +225,20 @@ pub(super) fn rung_words(rung: Rung) -> Option<String> {
     }
 }
 
-/// The text of resume `attempt` of the message `first` that failed with `failure`.
-fn resume_text(first: &Row, failure: &str) -> String {
+/// The text of a resume of the message `first` that failed with `failure`, with what was steered
+/// into its turns in order. Files travel inside the text, so they come along. A steer joins only a
+/// turn of its own rank and never a quoted one ([`Messages::steer`]), so none gains authority here.
+fn resume_text(first: &Row, steered: &[String], failure: &str) -> String {
     let error: String = failure.chars().take(120).collect();
-    format!(
+    let mut text = format!(
         "{RESUME_MARKER} The hub could not answer the message below ({error}). Answer it now in this conversation, continuing any work already done. Message: {}",
         first.text
-    )
+    );
+    for added in steered {
+        text.push_str("\n\nSent while it was being answered, apply it too: ");
+        text.push_str(added);
+    }
+    text
 }
 
 impl Messages {
@@ -248,35 +255,109 @@ impl Messages {
         .fetch_all(&self.pool)
         .await?;
         for (first_id, session, attempt, failure) in due {
-            let Some(first) = self.row(&first_id).await? else {
-                continue;
-            };
-            let principal = match first.sender() {
-                Sender::Owner(principal) | Sender::Person(principal) => principal,
-                Sender::Webhook(_) | Sender::Internal(_) => continue,
-            };
-            let submission = Submission {
-                request_id: format!("{first_id}{RESUME_SUFFIX}{attempt}"),
-                sender: SenderIn::Person(principal),
-                origin: first.origin()?,
-                text: resume_text(&first, failure.as_deref().unwrap_or_default()),
-                session: (first.sender_kind == "owner").then(|| session.clone()),
-                cwd: None,
-            };
-            if first.quoted {
-                self.submit_quoted(submission).await?;
-            } else {
-                self.submit(submission).await?;
+            let failure = failure.unwrap_or_default();
+            // One message that cannot be resumed never holds back the others.
+            if let Err(error) = self.release(&first_id, &session, attempt, &failure).await {
+                tracing::warn!(session, request = %first_id, %error, "a failed message was not resumed");
+                if error.code != MESSAGE_STORE {
+                    self.give_up(&first_id, &session, &error).await?;
+                }
             }
-            sqlx::query(
-                "UPDATE owner_turn_attempts SET next_at = NULL
-                  WHERE session_key = ? AND owner_turn = ? AND attempt = ? AND state = 'pending'",
-            )
-            .bind(&session)
-            .bind(&first_id)
-            .bind(attempt)
-            .execute(&self.pool)
-            .await?;
+        }
+        Ok(())
+    }
+
+    async fn release(
+        &self,
+        first_id: &str,
+        session: &str,
+        attempt: i64,
+        failure: &str,
+    ) -> Result<(), MessageError> {
+        let Some(first) = self.row(first_id).await? else {
+            return Ok(());
+        };
+        let principal = match first.sender() {
+            Sender::Owner(principal) | Sender::Person(principal) => principal,
+            Sender::Webhook(_) | Sender::Internal(_) => return Ok(()),
+        };
+        let steered: Vec<String> = sqlx::query_scalar(
+            "SELECT text FROM supervisor_messages
+              WHERE session = ?1 AND sender_kind != 'internal'
+                AND (joined = ?2 OR substr(joined, 1, length(?2) + length(?3)) = ?2 || ?3)
+              ORDER BY seq",
+        )
+        .bind(session)
+        .bind(first_id)
+        .bind(RESUME_SUFFIX)
+        .fetch_all(&self.pool)
+        .await?;
+        let submission = Submission {
+            request_id: format!("{first_id}{RESUME_SUFFIX}{attempt}"),
+            sender: SenderIn::Person(principal),
+            origin: first.origin()?,
+            text: resume_text(&first, &steered, failure),
+            session: (first.sender_kind == "owner").then(|| session.to_owned()),
+            cwd: None,
+        };
+        // The same id and text again (a stop between these two writes) is the stored message.
+        if first.quoted {
+            self.submit_quoted(submission).await?;
+        } else {
+            self.submit(submission).await?;
+        }
+        sqlx::query(
+            "UPDATE owner_turn_attempts SET next_at = NULL
+              WHERE session_key = ? AND owner_turn = ? AND attempt = ? AND state = 'pending'",
+        )
+        .bind(session)
+        .bind(first_id)
+        .bind(attempt)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Ends the ladder of a message that can never be resumed and tells its chat why.
+    async fn give_up(
+        &self,
+        first_id: &str,
+        session: &str,
+        why: &MessageError,
+    ) -> Result<(), MessageError> {
+        let chat = match self.row(first_id).await? {
+            Some(first) => match first.origin()?.reply {
+                Reply::Messenger { session } => Some(session),
+                _ => None,
+            },
+            None => None,
+        };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE owner_turn_attempts SET state = 'exhausted', failure = ?, next_at = NULL
+              WHERE session_key = ? AND owner_turn = ? AND state = 'pending'",
+        )
+        .bind(why.to_string())
+        .bind(session)
+        .bind(first_id)
+        .execute(&mut *tx)
+        .await?;
+        let queued = match &chat {
+            Some(chat) => {
+                let notice = crate::locale::text(
+                    &format!("이 메시지는 다시 시도할 수 없어 그만둡니다 ({why}). 다시 보내 주세요."),
+                    &format!("This message cannot be tried again ({why}). Please send it again."),
+                );
+                crate::chat::reply::enqueue_reply(&mut *tx, chat, &notice)
+                    .await
+                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?
+                    .map(|id| (id, chat))
+            }
+            None => None,
+        };
+        tx.commit().await?;
+        if let Some((id, chat)) = queued {
+            crate::chat::reply::post_queued(&self.pool, id, chat).await;
         }
         Ok(())
     }

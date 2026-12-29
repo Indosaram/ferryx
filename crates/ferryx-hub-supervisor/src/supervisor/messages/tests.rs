@@ -1543,3 +1543,77 @@ async fn a_turn_whose_agent_keeps_reporting_is_not_cut() {
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o1").await, MessageState::Uncertain);
 }
+
+async fn make_due(pool: &SqlitePool) {
+    sqlx::query("UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z' WHERE state = 'pending'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+fn broke() -> TurnOutcome {
+    TurnOutcome::Failed {
+        code: "AGENT_FAILED".to_owned(),
+        message: "upstream 500".to_owned(),
+    }
+}
+
+/// A resume repeats the whole order: what was steered into the failed turn (the correction), and
+/// the files its text names. A stop between the submit and the ladder's write adds no second one.
+#[tokio::test]
+async fn a_resume_carries_the_steered_corrections_and_is_released_once() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(in_thread_from(OWNER, "o1", "build /tmp/shot.png")).await.unwrap();
+    route.tick().await.unwrap();
+    let steer = route.steer(in_thread_from(OWNER, "o2", "but do not push")).await.unwrap();
+    assert_eq!(steer.joined.as_deref(), Some("o1"));
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o2", broke()).await;
+
+    make_due(&rig.pool).await;
+    route.tick().await.unwrap();
+    let resumed = route.message("o1:resume:1").await.unwrap().expect("a resume");
+    let order = resumed.text.find("build /tmp/shot.png").expect("the order and its file");
+    let correction = resumed.text.find("but do not push").expect("the correction");
+    assert!(order < correction);
+
+    sqlx::query("UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    let resumes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_messages WHERE request_id LIKE 'o1:resume:%'",
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(resumes, 1);
+}
+
+#[tokio::test]
+async fn a_resume_that_can_never_be_submitted_is_given_up_and_the_others_still_run() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    for id in ["o1", "o3"] {
+        route.submit(in_thread_from(OWNER, id, "build it")).await.unwrap();
+        route.tick().await.unwrap();
+        settle(&route, &rig.host, id, broke()).await;
+    }
+    // Its resume's id is taken by another message, so submitting it always conflicts.
+    route.submit(in_thread_from(OWNER, "o1:resume:1", "something else")).await.unwrap();
+
+    make_due(&rig.pool).await;
+    route.tick().await.unwrap();
+
+    assert!(route.message("o3:resume:1").await.unwrap().is_some());
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM owner_turn_attempts WHERE owner_turn = 'o1'")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "exhausted");
+    let told = outbox(&rig.pool).await;
+    assert!(told.iter().any(|(_, text)| text.contains("something") || text.contains("o1:resume:1")), "{told:?}");
+}

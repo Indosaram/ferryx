@@ -1484,23 +1484,9 @@ impl Messages {
         let Some(next) = steered.first() else {
             return Ok(());
         };
-        sqlx::query(
-            "UPDATE supervisor_messages SET joined = NULL
-              WHERE joined = ? AND sender_kind != 'internal'",
-        )
-        .bind(&leader.request_id)
-        .execute(&self.pool)
-        .await?;
         let end = end_of(&outcome);
-        self.settle(leader, outcome, end, Some(&session.current.agent))
+        self.settle_promoting(leader, outcome, end, Some(&session.current.agent), steered)
             .await?;
-        for row in &steered[1..] {
-            sqlx::query("UPDATE supervisor_messages SET joined = ? WHERE request_id = ?")
-                .bind(&next.request_id)
-                .bind(&row.request_id)
-                .execute(&self.pool)
-                .await?;
-        }
         if next.state() == MessageState::Typed {
             let owner = self.owner().await?;
             if let Some(requester) = next.requester(owner.as_deref()) {
@@ -2580,6 +2566,19 @@ impl Messages {
         end: TurnEnd,
         harness: Option<&str>,
     ) -> Result<(), MessageError> {
+        self.settle_promoting(leader, outcome, end, harness, &[]).await
+    }
+
+    /// [`Self::settle`] that, in the same transaction, takes `promoted` (steered messages the
+    /// turn never took) out of it: the first becomes the next turn's message, the rest join it.
+    async fn settle_promoting(
+        &self,
+        leader: &Row,
+        outcome: TurnOutcome,
+        end: TurnEnd,
+        harness: Option<&str>,
+        promoted: &[Row],
+    ) -> Result<(), MessageError> {
         self.tools().close_turn(&leader.request_id, end).await?;
         self.progress
             .lock()
@@ -2609,6 +2608,19 @@ impl Messages {
             (None, None) => String::new(),
         };
         let mut tx = self.pool.begin().await?;
+        if let Some((next, rest)) = promoted.split_first() {
+            sqlx::query("UPDATE supervisor_messages SET joined = NULL WHERE request_id = ?")
+                .bind(&next.request_id)
+                .execute(&mut *tx)
+                .await?;
+            for row in rest {
+                sqlx::query("UPDATE supervisor_messages SET joined = ? WHERE request_id = ?")
+                    .bind(&next.request_id)
+                    .bind(&row.request_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         let rows: Vec<Row> = sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM supervisor_messages
               WHERE (request_id = ? OR joined = ?) AND state IN ('accepted', 'handed', 'typed')
