@@ -298,6 +298,23 @@ impl DecisionGate {
         screen: &str,
     ) -> Result<AnswerDecision> {
         let learned = self.decide_learned(session, prompt).await?;
+        // The supervisor's own pane is never answered by a rule, the judge or the supervisor
+        // itself: its prompts go to the owner, with what would have been picked as the advice.
+        if super::pane_session::is_supervisor_pane(&self.pool, &session.session_ref).await? {
+            let recommended_index = match &learned {
+                AnswerDecision::Answer { option_index, .. } => *option_index,
+                AnswerDecision::Escalate {
+                    recommended_index, ..
+                } => *recommended_index,
+            };
+            return Ok(AnswerDecision::Escalate {
+                recommended_index,
+                reason: crate::locale::text(
+                    "수퍼바이저 자신의 pane이 묻는 것이라 소유자만 답할 수 있습니다.",
+                    "The supervisor's own pane asks this, so only the owner answers it.",
+                ),
+            });
+        }
         let AnswerDecision::Escalate {
             recommended_index,
             reason,
