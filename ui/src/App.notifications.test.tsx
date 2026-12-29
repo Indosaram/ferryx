@@ -128,8 +128,6 @@ const native = vi.hoisted(() => ({
   onRemoteSelectionRequested: vi.fn(),
   onWorktreeChanged: vi.fn(),
   reportDesktopWindowFocus: vi.fn(),
-  toIpcError: (error: unknown) => error,
-  isStructuredIpcError: (_error: unknown) => false,
   observeAttention: vi.fn(),
   dispatchAttentionAction: vi.fn(),
   getAttentionSnapshot: vi.fn(),
@@ -255,8 +253,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
     activeExecutable: "/Applications/Ferryx.app/Contents/MacOS/ferryx",
     isSupported: true,
   })),
-  toIpcError: (error: unknown) => error,
-  isStructuredIpcError: (_error: unknown) => false,
+  // The real error mapping: a rejected call reaches App as the structured error it really gets.
   observeAttention: native.observeAttention,
   dispatchAttentionAction: native.dispatchAttentionAction,
   getAttentionSnapshot: native.getAttentionSnapshot,

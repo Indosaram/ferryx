@@ -1326,6 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn a_person_s_interrupt_key_stops_the_message_and_other_keys_do_not() {
         let host = Host::new(vec![user("go")]);
+        start(&host.state).await;
         let mut events = host.state.event_tx.subscribe();
         host.send("r-interrupted").await;
         // An arrow key starts with the Escape byte and interrupts nothing.

@@ -4812,10 +4812,12 @@ fn with_worker_profile(mut op: AgentControlOp) -> AgentControlOp {
 #[tokio::test]
 async fn a_profile_for_an_agent_without_a_record_is_refused_before_a_pane_exists() {
     let (_root, server, cwd) = spawn_fixture().await;
+    // aider has no capability record. The profile asks for a permission, which only a record can
+    // translate; a profile that only turns the vault off needs none and would start anywhere.
     let binary = std::path::Path::new(&cwd).join(if cfg!(windows) {
-        "claude.exe"
+        "aider.exe"
     } else {
-        "claude"
+        "aider"
     });
     std::fs::write(&binary, b"").expect("stand-in agent");
     #[cfg(unix)]
@@ -4824,9 +4826,20 @@ async fn a_profile_for_an_agent_without_a_record_is_refused_before_a_pane_exists
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
     let mut op = with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "no-record"));
-    if let AgentControlOp::Spawn { command, args, .. } = &mut op {
+    if let AgentControlOp::Spawn {
+        agent,
+        command,
+        args,
+        profile,
+        ..
+    } = &mut op
+    {
+        *agent = "aider".into();
         *command = Some(binary.to_string_lossy().into_owned());
         args.clear();
+        if let Some(profile) = profile {
+            profile.permission = Some(ferryx_agent_control_proto::LaunchPermission::Supervised);
+        }
     }
 
     let error = handle(server.remote_state(), op)

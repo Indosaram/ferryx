@@ -3960,29 +3960,33 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 IpcErrorCode::DaemonAccessDenied,
                 EXISTING_ONLY_UNREACHABLE_MESSAGE,
             ),
-            ProbeOutcome::Present => match Self::connect_socket(&self.socket_path).await {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    IpcError::new(
-                        IpcErrorCode::HostUnavailable,
-                        EXISTING_ONLY_NO_DAEMON_MESSAGE,
-                    )
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    IpcError::new(
-                        IpcErrorCode::DaemonAccessDenied,
-                        EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
-                    )
-                }
-                _ => IpcError::new(
+            ProbeOutcome::Present => Self::existing_only_connect_outcome(
+                Self::connect_socket(&self.socket_path)
+                    .await
+                    .err()
+                    .map(|error| error.kind()),
+            ),
+        }
+    }
+
+    /// What an existing-only client reports for a socket that exists, from how connecting to it
+    /// failed (`None`: it connected, yet the daemon did not answer as one).
+    pub fn existing_only_connect_outcome(failure: Option<std::io::ErrorKind>) -> IpcError {
+        match failure {
+            Some(std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
+                IpcError::new(
                     IpcErrorCode::HostUnavailable,
-                    EXISTING_ONLY_UNREACHABLE_MESSAGE,
-                ),
-            },
+                    EXISTING_ONLY_NO_DAEMON_MESSAGE,
+                )
+            }
+            Some(std::io::ErrorKind::PermissionDenied) => IpcError::new(
+                IpcErrorCode::DaemonAccessDenied,
+                EXISTING_ONLY_ACCESS_DENIED_MESSAGE,
+            ),
+            _ => IpcError::new(
+                IpcErrorCode::HostUnavailable,
+                EXISTING_ONLY_UNREACHABLE_MESSAGE,
+            ),
         }
     }
 

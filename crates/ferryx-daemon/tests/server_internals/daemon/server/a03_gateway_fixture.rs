@@ -144,6 +144,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
     #[cfg(feature = "hub")]
     {
         capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
@@ -171,6 +172,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_PROFILE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY);
     #[cfg(feature = "hub")]
     capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY);
@@ -355,6 +357,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
@@ -371,6 +374,9 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                capabilities.push(
+                    crate::remote::server::agent_control_service::SUPERVISOR_DECISION_REPLY_CAPABILITY,
+                );
             }
             // get_capabilities appends these after the named set, for a machine Control device,
             // on the same predicates.

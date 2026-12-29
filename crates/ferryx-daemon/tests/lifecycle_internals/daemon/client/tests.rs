@@ -409,13 +409,23 @@ async fn existing_only_reports_no_daemon_only_for_an_absent_or_refusing_socket()
         EXISTING_ONLY_NO_DAEMON_MESSAGE
     );
 
-    // A live listener this client may not connect to belongs to an owner it cannot reach.
+    // A live listener this client may not connect to belongs to an owner it cannot reach. File
+    // modes deny nothing to root, so the refusal itself is judged here, whoever runs the test.
+    let denied =
+        DaemonClient::existing_only_connect_outcome(Some(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(denied.code, IpcErrorCode::DaemonAccessDenied);
+    assert_eq!(denied.message, EXISTING_ONLY_ACCESS_DENIED_MESSAGE);
+    // Under a user the mode does deny, the real socket says the same.
     std::fs::remove_file(&socket).unwrap();
     let _listener = UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let denied = client.existing_only_absence().await;
-    assert_eq!(denied.code, IpcErrorCode::DaemonAccessDenied);
-    assert_eq!(denied.message, EXISTING_ONLY_ACCESS_DENIED_MESSAGE);
+    let refused = std::os::unix::net::UnixStream::connect(&socket)
+        .err()
+        .map(|error| error.kind());
+    assert_eq!(
+        client.existing_only_absence().await,
+        DaemonClient::existing_only_connect_outcome(refused)
+    );
 }
 
 /// `remote ssh-grant` on a target whose daemon is down must get the code it exits with

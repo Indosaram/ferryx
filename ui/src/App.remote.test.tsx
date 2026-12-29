@@ -746,8 +746,10 @@ describe("App SSH project lifecycle", () => {
       registration.reject({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
       await registration.promise.catch(() => undefined);
     });
+    // The local project finishes loading on its own schedule (its registration and worktree list
+    // resolve after the switch), so wait for its view instead of assuming it already rendered.
+    expect(await screen.findByTestId("empty-workspace-view")).toBeInTheDocument();
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
-    expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
   });
 
   it("focuses the existing SSH terminal addressed by its backend identity", async () => {
