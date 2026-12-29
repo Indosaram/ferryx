@@ -372,8 +372,8 @@ describe("opening a worktree with the store and the layout sync together", () =>
   function openDesktop() {
     const spawnTerminal = vi.fn(async () => `${PROXY_PREFIX}mine`);
     const services: WorkspaceServices = {
-      ensureTerminalEvents: async () => undefined, listWorktrees: async () => [checkout], onWorktreeChanged: async () => () => undefined,
-      isTauriRuntime: () => true, spawnTerminal, closeTerminal: async () => undefined, waitForTerminalExit: async () => undefined,
+      ensureTerminalEvents: async () => undefined, getTerminalCwd: async () => null,
+      spawnTerminal, closeTerminal: async () => undefined, waitForTerminalExit: async () => undefined,
       readSharedLayout,
     };
     const { result } = renderHook(() => {
