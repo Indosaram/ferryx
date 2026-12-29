@@ -423,6 +423,37 @@ async fn an_ssh_project_refuses_a_launch_profile() {
     );
 }
 
+/// D31: an SSH target cannot hold a vault-off bar, so a vault-off pane opens nothing there, and
+/// no profile is ever stored for an SSH conversation's resume to miss.
+#[tokio::test]
+async fn an_ssh_project_refuses_a_vault_off_callers_spawn() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+
+    let refused = ferryx_daemon::daemon::session_service::as_vault_barred_caller(server.handle_spawn(
+        "remote-barred",
+        "ssh:abcd",
+        SpawnOptions {
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+        },
+        Some(resume("conversation-1", None)),
+    ))
+    .await;
+
+    assert!(
+        matches!(
+            &refused,
+            Err(SpawnError::Structured(error)) if error.message.contains("vault is off")
+        ),
+        "{:?}",
+        refused.map_err(|error| error.to_string())
+    );
+}
+
 async fn spawn_on(
     server: &DaemonServer,
     workspace: &str,

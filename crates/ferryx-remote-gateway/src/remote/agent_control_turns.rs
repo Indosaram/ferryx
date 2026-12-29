@@ -866,6 +866,26 @@ fn new_record(
     }
 }
 
+/// The pane and text a request id was recorded for, if a record of it is kept: one request id
+/// is one message, even after its queue row is gone.
+pub(crate) async fn recorded_message(
+    state: &Arc<RemoteGatewayState>,
+    request_id: &str,
+) -> Result<Option<(String, String)>, ScopeError> {
+    let Some(tracker) = tracker_or_log(state).await else {
+        return Ok(None);
+    };
+    let id = request_id.to_string();
+    tracker
+        .read(move |store| {
+            store
+                .get(&id)
+                .map(|record| (record.session_id.clone(), record.text.clone()))
+        })
+        .await
+        .map_err(store_error)
+}
+
 /// Records a message that will be typed later (a queued send, a spawn's first prompt, inbox
 /// mail). `alias` is another request id that asks for this message.
 pub(super) async fn record_queued(
@@ -1201,6 +1221,22 @@ mod tests {
             state
                 .agent_events
                 .set_provider_session_id(PANE, Some(CONVERSATION));
+            // The pane's agent has started and reads idle: the typing gate lets a message in.
+            state
+                .agent_events
+                .publish(crate::agent_control::events::ObservationDraft {
+                    session_id: PANE.to_string(),
+                    state: AgentControlState::Idle,
+                    state_source: AgentStateSource::Screen,
+                    tier: AgentTier::Screen,
+                    prompt_id: None,
+                    kind: None,
+                    screen_revision: None,
+                    workspace_id: None,
+                    outcome: None,
+                    interrupted: false,
+                    lease_expires_at_ms: None,
+                });
             Self { dir, state }
         }
 

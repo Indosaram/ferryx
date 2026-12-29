@@ -940,6 +940,13 @@ mod tests {
             unread.anchor = TurnAnchor::Unread;
             assert_eq!(
                 judge_turn("ping", &unread, &evidence(&after)),
+                TurnVerdict::Pending(TurnResult::unknown()),
+                "{kind:?}"
+            );
+            // Once the turn has ended nothing can attribute it any more.
+            unread.ended = true;
+            assert_eq!(
+                judge_turn("ping", &unread, &evidence(&after)),
                 unknown(),
                 "{kind:?}"
             );

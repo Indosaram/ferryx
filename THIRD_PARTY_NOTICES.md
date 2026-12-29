@@ -91,6 +91,15 @@ SOFTWARE.
 The same text is in `crates/ferryx-rd/LICENSE`.
 
 
+## keyferryx (agent vault broker)
+
+`crates/keyferryx-core` and `crates/keyferryx` are absorbed from keyferryx
+(https://github.com/Indosaram/keyferryx) under Apache-2.0 OR MIT, at the licensee's choice. The
+copies in this repository are now the source of truth for Ferryx; they are not published as
+crates. Both license texts are in each crate directory (`LICENSE-APACHE`, `LICENSE-MIT`); the
+MIT text begins "Copyright (c) 2026 Indo".
+
+
 ## WebRTC AudioProcessing (Remote Desktop viewer echo cancellation)
 
 Builds with the `voice-processing` feature of `ferryx-rd-render` (the Remote Desktop viewer

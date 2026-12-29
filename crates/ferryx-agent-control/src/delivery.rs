@@ -473,17 +473,23 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
             None
         }
     };
-    let prompt = bus.latest(session_id).and_then(|reading| {
-        reading.prompt_id.or_else(|| {
-            (reading.state == AgentControlState::Blocked).then(|| "blocked".to_string())
-        })
-    });
     PaneVerdict::Agent {
         registry,
         conversation: bus.provider_session_id(session_id),
         idle: pane_ready(bus, session_id),
-        prompt,
+        prompt: open_prompt(bus, session_id),
     }
+}
+
+/// The prompt open in `session_id`, whether its agent reads working or idle: the one question
+/// the typing gate asks about prompts. Backed by the observer's newest reading (its prompt id, or
+/// a blocked state with no card).
+pub fn open_prompt(bus: &AgentEventBus, session_id: &str) -> Option<String> {
+    bus.latest(session_id).and_then(|reading| {
+        reading.prompt_id.or_else(|| {
+            (reading.state == AgentControlState::Blocked).then(|| "blocked".to_string())
+        })
+    })
 }
 
 /// Waits up to `deadline` for `session_id` to be observed ready. It subscribes before it reads
@@ -831,6 +837,41 @@ mod tests {
             code: ferryx_hub_proto::agent_control::PANE_NOT_READY.into(),
             message: message.map(str::to_string),
         }
+    }
+
+    /// Decisions 1, 11 and 14: what each pane verdict lets a send type, per mode.
+    #[test]
+    fn the_typing_gate_admits_only_an_agent_without_an_open_prompt() {
+        use TypingMode::{Explicit, WhenIdle};
+        let agent = |idle, prompt: Option<&str>| PaneVerdict::Agent {
+            registry: Some("claude".into()),
+            conversation: None,
+            idle,
+            prompt: prompt.map(str::to_string),
+        };
+        for mode in [Explicit, WhenIdle] {
+            for (verdict, refusal) in [
+                (PaneVerdict::Exited, GateRefusal::Exited),
+                (PaneVerdict::Suspended, GateRefusal::Suspended),
+                (PaneVerdict::Shell, GateRefusal::Shell),
+                (PaneVerdict::Booting { registry: None }, GateRefusal::Booting),
+                // An open prompt stops typing whether the agent reads working or idle.
+                (agent(true, Some("p")), GateRefusal::PromptOpen("p".into())),
+                (agent(false, Some("p")), GateRefusal::PromptOpen("p".into())),
+            ] {
+                assert_eq!(verdict.refusal(mode), Some(refusal), "{verdict:?} {mode:?}");
+            }
+            assert_eq!(agent(true, None).refusal(mode), None);
+        }
+        // Only a queued or automatic delivery waits for idle.
+        assert_eq!(agent(false, None).refusal(Explicit), None);
+        assert_eq!(agent(false, None).refusal(WhenIdle), Some(GateRefusal::Busy));
+        // A suspended pane is never typed into: the send is refused with how to resume it, and
+        // a queued row waits for it rather than failing.
+        let suspended = GateRefusal::Suspended;
+        assert!(suspended.message().contains("resume it first"));
+        assert!(suspended.waits());
+        assert_eq!(GateRefusal::of_error(&suspended.scope_error()), Some(PANE_SUSPENDED));
     }
 
     #[test]

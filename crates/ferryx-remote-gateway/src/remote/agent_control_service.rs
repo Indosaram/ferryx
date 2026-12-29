@@ -416,7 +416,10 @@ fn with_conversation_guard_authorize(
     expected: Option<String>,
     inner: Option<AsyncAuthorizer>,
 ) -> Option<AsyncAuthorizer> {
-    let expected = expected?;
+    // Without a conversation to guard, the caller's own authorizer still runs before every byte.
+    let Some(expected) = expected else {
+        return inner;
+    };
     let state = Arc::clone(state);
     Some(Arc::new(reference_input::AsyncReferenceAuthorizer(
         move || {
@@ -5348,7 +5351,9 @@ pub async fn http_wait_multi(
             )
         }
     };
-    if let Err(response) = http_sees(&state, &device, body.session_ids.iter().map(String::as_str)).await {
+    if let Err(response) =
+        http_sees(&state, &device, body.session_ids.iter().map(String::as_str)).await
+    {
         return response;
     }
     control_finish(

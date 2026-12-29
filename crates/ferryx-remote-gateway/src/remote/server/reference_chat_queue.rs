@@ -284,9 +284,27 @@ async fn apply(
                 .filter(|value| !value.is_empty());
             let id = request_id.clone();
             let existing = stored(queue, move |queue| queue.get(&id)).await?;
+            // A message already sent keeps its record after its row is gone: asking again for it
+            // returns its outcome and never queues it a second time.
+            let sent_before = match &existing {
+                Some(_) => false,
+                None => {
+                    match agent_control_service::turns::recorded_message(state, &request_id)
+                        .await?
+                    {
+                        Some((pane, sent)) if pane != session || sent != text => {
+                            return Err(queue_error(SendQueueError::RequestConflict));
+                        }
+                        Some(_) => true,
+                        None => false,
+                    }
+                }
+            };
             // A repeat of a queued request changes nothing and holds nothing more. The same id with
             // other text (or for another pane) goes on to be refused as a conflict.
-            if existing.is_none_or(|row| row.session_id != session || row.text != text) {
+            if !sent_before
+                && existing.is_none_or(|row| row.session_id != session || row.text != text)
+            {
                 if !unconfirmed {
                     agent_control_service::typing_gate::refuse_no_agent(
                         state, session_id, registry,

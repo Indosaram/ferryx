@@ -126,7 +126,9 @@ import { referenceQueues, type HeldMessage } from "./chat/referenceQueue";
 import {
   SEND_QUEUE_CAPABILITY,
   SEND_QUEUE_UNSUPPORTED,
-  newSendQueueRequestId,
+  legacyFollowUpTargets,
+  pendingEnqueue,
+  queuedNothing,
   useLegacyFollowUpMigration,
   useSendQueue,
   type SendQueueCall,
@@ -5696,24 +5698,19 @@ export const RemoteHostConnection: React.FC<{
   const { rows: chatQueued, run: runChatQueue } = useSendQueue({
     target: chatReferenceTarget,
     call: chatQueueCall,
-    enabled: viewMode === "chat" && chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
+    // Also outside the chat view and on an exited pane: an unknown or failed row must stay shown.
+    enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
     pollMs: CHAT_QUEUE_POLL_MS,
     onMigrationRefused: (_at, message) => setChatWarnings((prev) => withChatWarning(prev, message)),
   });
-  // Every pane this host lists has its on-device queue moved on connect, opened or not.
+  // Every pane of this host with an on-device queue has it moved on connect, shown or not.
   const chatMigrationTargets: ReferenceTargetRef[] =
     chatGateway?.referenceOwnerId && chatGateway.daemonEpoch
-      ? (model.context.terminalTabs ?? []).flatMap((tab) =>
-          tab.sessionId
-            ? [{
-                target: {
-                  hostId: chatGateway.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
-                  ownerId: chatGateway.referenceOwnerId!,
-                  epoch: chatGateway.daemonEpoch!,
-                  backendSessionId: tab.sessionId,
-                },
-              }]
-            : [])
+      ? legacyFollowUpTargets({
+          hostId: chatGateway.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
+          ownerId: chatGateway.referenceOwnerId,
+          epoch: chatGateway.daemonEpoch,
+        })
       : [];
   // Rows of the open pane move through the lane above; this covers all the others.
   useLegacyFollowUpMigration({
@@ -5755,8 +5752,10 @@ export const RemoteHostConnection: React.FC<{
       return;
     }
     launchAgentsRef.current.set(target.target.backendSessionId, agentType);
+    // Back in the composer only when the host certainly queued nothing: after an unknown
+    // outcome the message may be queued, and sending it again would type it twice.
     void requestChatQueue(target, { action: "enqueue", text }).then((reply) => {
-      if (!reply.ok) keepInComposer();
+      if (queuedNothing(reply)) keepInComposer();
     });
   }, [requestChatQueue]);
   const chatSessionIdRef = useRef<string | null>(null);
@@ -7315,8 +7314,8 @@ export const RemoteHostConnection: React.FC<{
     },
     [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, sendChatMessage],
   );
-  /** The id of a message whose enqueue was not confirmed, so queuing it again cannot double it. */
-  const pendingEnqueueRef = useRef<{ readonly key: string; readonly text: string; readonly id: string } | null>(null);
+  /** The ids of messages whose enqueue was not confirmed, so queuing one again cannot double it. */
+  const pendingEnqueues = useRef(new Map<string, string>());
   const queueChatFollowUp = useCallback((text: string): boolean => {
     const target = chatTargetRef.current;
     const trimmed = text.trim();
@@ -7332,14 +7331,11 @@ export const RemoteHostConnection: React.FC<{
       return false;
     }
     if (!referenceDrafts.begin(target, trimmed)) return false;
-    const key = referenceTargetKey(target);
-    const held = pendingEnqueueRef.current;
-    const id = held?.key === key && held.text === trimmed ? held.id : newSendQueueRequestId();
-    pendingEnqueueRef.current = { key, text: trimmed, id };
-    void requestChatQueue(target, { action: "enqueue", text: trimmed }, id).then((reply) => {
+    const pending = pendingEnqueue(pendingEnqueues.current, referenceTargetKey(target), trimmed);
+    void requestChatQueue(target, { action: "enqueue", text: trimmed }, pending.id).then((reply) => {
       // The text leaves the composer only once the host holds the row.
       if (reply.ok) {
-        pendingEnqueueRef.current = null;
+        pending.settle();
         const settled = referenceDrafts.settle(target, trimmed);
         if (chatTargetIsCurrent(target)) {
           const mentioned = (entry: ReferenceFileReceipt) => trimmed.includes(entry.mentionText.trimEnd());

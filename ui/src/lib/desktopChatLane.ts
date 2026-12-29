@@ -7,7 +7,7 @@ import { classifyReferenceControlResponse } from "../remote/chat/referenceContro
 import { referenceDrafts } from "../remote/chat/referenceDraft";
 import {
   SEND_QUEUE_UNSUPPORTED,
-  newSendQueueRequestId,
+  pendingEnqueue,
   useSendQueue,
   type ScheduledSendRow,
   type SendQueueCall,
@@ -893,6 +893,12 @@ export function useDesktopChat({
     }));
   }, [patch]);
 
+  // A host that offered the queue for this pane keeps it after the pane exits, when its page no
+  // longer offers a composer.
+  const queueHosts = useRef(new Set<string>());
+  if (targetKey !== null && live.page?.composer?.followUp.queue === true) queueHosts.current.add(targetKey);
+  const queueKnown = targetKey !== null && queueHosts.current.has(targetKey);
+
   const queueCall = useCallback<SendQueueCall>(
     (at, params, requestId) =>
       transportRef.current(
@@ -904,7 +910,8 @@ export function useDesktopChat({
   const { rows: queuedMessages, run: runQueue } = useSendQueue({
     target,
     call: queueCall,
-    enabled: visible && !exited && live.page?.composer?.followUp.queue === true,
+    // An exited pane keeps showing its rows: an unknown or failed one must stay visible.
+    enabled: visible && queueKnown,
     pollMs,
     onMigrationRefused: (at, message) =>
       patch(referenceTargetKey(at), (prev) => ({ ...prev, warnings: withWarning(prev.warnings, message) })),
@@ -934,8 +941,8 @@ export function useDesktopChat({
     return reply;
   }, [patch, runQueue]);
 
-  /** The id of a message whose enqueue was not confirmed, so queuing it again cannot double it. */
-  const pendingEnqueueRef = useRef<{ key: string; text: string; id: string } | null>(null);
+  /** The ids of messages whose enqueue was not confirmed, so queuing one again cannot double it. */
+  const pendingEnqueues = useRef(new Map<string, string>());
 
   const queueMessage = useCallback((text: string): boolean => {
     const t = targetRef.current;
@@ -950,13 +957,11 @@ export function useDesktopChat({
     if (!isRunningRef.current || stateRef.current.prompt !== null) return false;
     if (attachingKeys.current.has(key) || stateRef.current.attachError !== null) return false;
     if (!referenceDrafts.begin(t, trimmed)) return false;
-    const held = pendingEnqueueRef.current;
-    const id = held?.key === key && held.text === trimmed ? held.id : newSendQueueRequestId();
-    pendingEnqueueRef.current = { key, text: trimmed, id };
-    void requestQueue(t, { action: "enqueue", text: trimmed }, id).then((reply) => {
+    const pending = pendingEnqueue(pendingEnqueues.current, key, trimmed);
+    void requestQueue(t, { action: "enqueue", text: trimmed }, pending.id).then((reply) => {
       // The text leaves the composer only once the host holds the row.
       if (reply.ok) {
-        pendingEnqueueRef.current = null;
+        pending.settle();
         referenceDrafts.settle(t, trimmed);
         patch(key, (prev) => ({
           ...prev,

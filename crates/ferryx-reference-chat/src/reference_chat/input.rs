@@ -197,6 +197,24 @@ pub enum ReferencePromptProbe {
     Refused(ScopeError),
 }
 
+/// The refusal a probe reading makes, or `None` when the pane may be typed into.
+fn probe_refusal(seen: ReferencePromptProbe) -> Option<ReferenceInputOutcome> {
+    match seen {
+        ReferencePromptProbe::Clear => None,
+        ReferencePromptProbe::Blocked(prompt) => Some(ReferenceInputOutcome::not_typed(
+            ScopeErrorCode::ControlConflict,
+            false,
+            format!("{REFERENCE_BLOCKED_PROMPT_MESSAGE} ({prompt})"),
+        )),
+        ReferencePromptProbe::Unknown(why) => Some(ReferenceInputOutcome::not_typed(
+            ScopeErrorCode::ControlConflict,
+            true,
+            format!("{REFERENCE_SCREEN_UNKNOWN_MESSAGE} ({why})"),
+        )),
+        ReferencePromptProbe::Refused(error) => Some(ReferenceInputOutcome::NotTyped { error }),
+    }
+}
+
 /// Shape one composer message into the bytes a pane's own program expects.
 ///
 /// Normative from the pinned compose.ts:
@@ -938,25 +956,8 @@ impl ReferenceInputQueue {
                     format!("{REFERENCE_BLOCKED_PROMPT_MESSAGE} ({prompt})"),
                 );
             }
-            match probe().await {
-                ReferencePromptProbe::Clear => {}
-                ReferencePromptProbe::Blocked(prompt) => {
-                    return ReferenceInputOutcome::not_typed(
-                        ScopeErrorCode::ControlConflict,
-                        false,
-                        format!("{REFERENCE_BLOCKED_PROMPT_MESSAGE} ({prompt})"),
-                    );
-                }
-                ReferencePromptProbe::Unknown(why) => {
-                    return ReferenceInputOutcome::not_typed(
-                        ScopeErrorCode::ControlConflict,
-                        true,
-                        format!("{REFERENCE_SCREEN_UNKNOWN_MESSAGE} ({why})"),
-                    );
-                }
-                ReferencePromptProbe::Refused(error) => {
-                    return ReferenceInputOutcome::NotTyped { error };
-                }
+            if let Some(refused) = probe_refusal(probe().await) {
+                return refused;
             }
         }
 

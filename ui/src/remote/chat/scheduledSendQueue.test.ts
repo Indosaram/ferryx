@@ -3,6 +3,9 @@ import { referenceDraftKey, type ReferenceTargetRef } from "./referenceTypes";
 import {
   LEGACY_FOLLOW_UP_STORAGE_PREFIX,
   migrateLegacyFollowUpQueue,
+  legacyFollowUpTargets,
+  pendingEnqueue,
+  queuedNothing,
   type SendQueueCall,
   type SendQueueReply,
 } from "./scheduledSendQueue";
@@ -59,26 +62,21 @@ describe("migrateLegacyFollowUpQueue", () => {
     expect(storage.getItem(key)).toBeNull();
   });
 
-  it("sends a row whose answer was lost again only as unconfirmed", async () => {
-    const storage = legacy([row("a"), row("b")]);
-    const first = recorder((id) => (id === "a" ? { ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "lost" } : ok));
-    expect(await migrateLegacyFollowUpQueue(target, first.call, storage)).toBe("lost");
+  // The host answers a repeat of a request id with what it holds, so a lost answer is asked for
+  // again as it was: the row is not stranded as one the person has to send.
+  for (const code of ["OPERATION_OUTCOME_UNKNOWN", "INVENTORY_INCOMPLETE", "TIMEOUT"]) {
+    it(`asks again for a row whose answer was ${code}, under its own id and as it was`, async () => {
+      const storage = legacy([row("a"), row("b")]);
+      const first = recorder((id) => (id === "a" ? { ok: false, code, message: "lost" } : ok));
+      expect(await migrateLegacyFollowUpQueue(target, first.call, storage)).toBe("lost");
+      expect(JSON.parse(storage.getItem(key)!).messages).toEqual([row("a")]);
 
-    const second = recorder();
-    await migrateLegacyFollowUpQueue(target, second.call, storage);
-    expect(second.sent).toEqual([{ id: "a", unconfirmed: true, conversation: "conv-1" }]);
-    expect(storage.getItem(key)).toBeNull();
-  });
-
-  it("marks a row before asking the host, so a crash mid-request cannot send it twice", async () => {
-    const storage = legacy([row("a")]);
-    const marked: unknown[] = [];
-    await migrateLegacyFollowUpQueue(target, async () => {
-      marked.push(JSON.parse(storage.getItem(key)!).messages[0].phase);
-      return ok;
-    }, storage);
-    expect(marked).toEqual(["unknown"]);
-  });
+      const second = recorder();
+      await migrateLegacyFollowUpQueue(target, second.call, storage);
+      expect(second.sent).toEqual([{ id: "a", unconfirmed: false, conversation: "conv-1" }]);
+      expect(storage.getItem(key)).toBeNull();
+    });
+  }
 
   it("keeps a refused row without blocking the rows behind it", async () => {
     const storage = legacy([row("a"), row("b")]);
@@ -102,5 +100,47 @@ describe("migrateLegacyFollowUpQueue", () => {
     const { sent, call } = recorder();
     await migrateLegacyFollowUpQueue(target, call, storage);
     expect(sent.map((item) => item.unconfirmed)).toEqual([true, true, true]);
+  });
+});
+
+describe("pendingEnqueue", () => {
+  it("keeps each unconfirmed message's id, whatever else is queued meanwhile", () => {
+    const pending = new Map<string, string>();
+    const first = pendingEnqueue(pending, "pane", "one");
+    const second = pendingEnqueue(pending, "pane", "two");
+    expect(second.id).not.toBe(first.id);
+    // Queuing the first again before the host confirmed it reuses its id.
+    expect(pendingEnqueue(pending, "pane", "one").id).toBe(first.id);
+    expect(pendingEnqueue(pending, "other pane", "one").id).not.toBe(first.id);
+    first.settle();
+    expect(pendingEnqueue(pending, "pane", "one").id).not.toBe(first.id);
+    expect(pendingEnqueue(pending, "pane", "two").id).toBe(second.id);
+  });
+});
+
+describe("legacyFollowUpTargets", () => {
+  it("finds every stored pane of the host, shown or not, as a target of the connected daemon", () => {
+    const names = [
+      `${LEGACY_FOLLOW_UP_STORAGE_PREFIX}local|sess-1`,
+      `${LEGACY_FOLLOW_UP_STORAGE_PREFIX}local|sess-hidden`,
+      `${LEGACY_FOLLOW_UP_STORAGE_PREFIX}other|sess-2`,
+      "ferryx.unrelated",
+    ];
+    const storage = { length: names.length, key: (index: number) => names[index] ?? null };
+    const host = { hostId: "local", ownerId: "owner-2", epoch: "7" };
+    expect(legacyFollowUpTargets(host, storage).map((at) => at.target)).toEqual([
+      { ...host, backendSessionId: "sess-1" },
+      { ...host, backendSessionId: "sess-hidden" },
+    ]);
+  });
+});
+
+describe("queuedNothing", () => {
+  it("is true only for a refusal that proves nothing was queued", () => {
+    expect(queuedNothing({ ok: false, code: "UNSUPPORTED", message: "no queue" })).toBe(true);
+    // A launch prompt whose outcome is unknown is not put back, so it is not sent twice.
+    expect(queuedNothing({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "lost" })).toBe(false);
+    expect(queuedNothing({ ok: false, code: "TIMEOUT", message: "slow" })).toBe(false);
+    expect(queuedNothing({ ok: true, data: { rows: [] } })).toBe(false);
   });
 });

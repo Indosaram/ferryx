@@ -44,6 +44,21 @@ export type SendQueueCall = (
 export const newSendQueueRequestId = (): string =>
   globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
+/**
+ * The request id of queuing `text` on the pane `key`: the same one for as long as the host has
+ * not confirmed it, so queuing that message again cannot double it, whatever else was queued
+ * meanwhile. `settle` forgets it once the host holds the row.
+ */
+export function pendingEnqueue(pending: Map<string, string>, key: string, text: string) {
+  const slot = `${key}\n${text}`;
+  let id = pending.get(slot);
+  if (id === undefined) {
+    id = newSendQueueRequestId();
+    pending.set(slot, id);
+  }
+  return { id, settle: () => void pending.delete(slot) };
+}
+
 export function parseSendQueueRows(data: unknown): readonly ScheduledSendRow[] | null {
   const rows = (data as { rows?: unknown } | null)?.rows;
   if (!Array.isArray(rows)) return null;
@@ -96,6 +111,9 @@ const NOTHING_QUEUED = new Set([
   "DAEMON_UPGRADE_REQUIRED",
 ]);
 
+/** Whether a failed queue request is known to have queued nothing. */
+export const queuedNothing = (reply: SendQueueReply): boolean => !reply.ok && NOTHING_QUEUED.has(reply.code);
+
 /** Rewrites one stored row (`null` removes it), reading again in case another window wrote. */
 function rewriteLegacyRow(storage: LegacyStorage, key: string, id: string, next: LegacyRow | null): void {
   const rows = legacyRows(storage.getItem(key)) ?? [];
@@ -121,11 +139,11 @@ async function moveLegacyRows(
     const unconfirmed =
       row.phase !== "queued" || row.ownerId !== target.target.ownerId || row.epoch !== target.target.epoch;
     const requestId = typeof row.requestId === "string" ? row.requestId : row.id;
+    // Asking again under the same request id is safe: the host answers a repeat with the row it
+    // holds, or with the record of the message it already sent, and never queues it twice. So a
+    // lost answer, a timeout or a closed window leaves the row as it was, to be asked for again.
     const enqueue = (held: boolean) =>
       call(target, { action: "enqueue", text: row.text, unconfirmed: held, migrated: true }, requestId);
-    // Marked before the host is asked: if this client dies in between, the row comes back as
-    // unconfirmed and is never sent by itself a second time.
-    rewriteLegacyRow(storage, key, row.id, { ...row, phase: "unknown" });
     let reply = await enqueue(unconfirmed);
     if (!reply.ok && reply.code === "UNSUPPORTED" && !unconfirmed) {
       // A pane with no agent takes the message only as one the person has to send.
@@ -133,10 +151,7 @@ async function moveLegacyRows(
       reply = await enqueue(true);
     }
     if (reply.ok) rewriteLegacyRow(storage, key, row.id, null);
-    else {
-      refusal ??= reply.message;
-      if (NOTHING_QUEUED.has(reply.code)) rewriteLegacyRow(storage, key, row.id, row);
-    }
+    else refusal ??= reply.message;
   }
   return refusal;
 }
@@ -156,6 +171,26 @@ export function migrateLegacyFollowUpQueue(
   const run = moveLegacyRows(target, call, storage).finally(() => migrations.delete(key));
   migrations.set(key, run);
   return run;
+}
+
+/**
+ * Every pane of `host` that still has an on-device queue, whether or not it is shown now, as a
+ * target of the connected daemon.
+ */
+export function legacyFollowUpTargets(
+  host: { readonly hostId: string; readonly ownerId: string; readonly epoch: string },
+  storage: Pick<Storage, "key" | "length"> = window.localStorage,
+): ReferenceTargetRef[] {
+  const prefix = `${LEGACY_FOLLOW_UP_STORAGE_PREFIX}${host.hostId}|`;
+  const targets: ReferenceTargetRef[] = [];
+  for (let index = 0; index < storage.length; index += 1) {
+    const name = storage.key(index);
+    const backendSessionId = name?.startsWith(prefix) ? name.slice(prefix.length) : "";
+    if (backendSessionId && !backendSessionId.includes("|")) {
+      targets.push({ target: { ...host, backendSessionId } });
+    }
+  }
+  return targets;
 }
 
 /** Moves the on-device queue of every pane of a connected host, opened or not. */
@@ -253,18 +288,20 @@ export function useSendQueue({
       if (timer !== null) clearTimeout(timer);
       timer = null;
       if (stopped || document.hidden) return;
+      // A host that came back (a reconnect keeps the daemon epoch) gets the rows that stayed.
+      await migrate();
       await run(targetRef.current ?? at, { action: "list" });
       if (!stopped && pollMs > 0 && !document.hidden) timer = setTimeout(() => void read(), pollMs);
     };
-    const visibility = () => void read();
-    void migrateLegacyFollowUpQueue(at, callRef.current)
-      .then(
+    const migrate = () =>
+      migrateLegacyFollowUpQueue(targetRef.current ?? at, callRef.current).then(
         (refusal) => {
           if (refusal !== null) refusedRef.current(at, refusal);
         },
         (error: unknown) => console.warn("queued messages were not moved yet", error),
-      )
-      .then(read);
+      );
+    const visibility = () => void read();
+    void read();
     document.addEventListener("visibilitychange", visibility);
     return () => {
       stopped = true;

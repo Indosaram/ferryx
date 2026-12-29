@@ -200,6 +200,12 @@ tokio::task_local! { static REQUESTED_SESSION_ID: Option<String>; }
 // Set around a spawn asked for by a vault-off pane: the new pane is vault-off too.
 tokio::task_local! { pub(crate) static VAULT_BARRED_CALLER: (); }
 
+/// Runs `work` as a request from a vault-off pane, as the request dispatch does.
+#[cfg(feature = "test-support")]
+pub async fn as_vault_barred_caller<F: std::future::Future>(work: F) -> F::Output {
+    VAULT_BARRED_CALLER.scope((), work).await
+}
+
 #[cfg(feature = "test-support")]
 pub struct SettlementTestBarrier {
     pub reached: tokio::sync::mpsc::UnboundedSender<&'static str>,
@@ -5063,14 +5069,24 @@ impl DaemonSessionService {
         }
         self.refuse_unsafe_continue(startup.as_ref())?;
 
-        if crate::ssh::projects::is_remote(workspace_id)
-            && crate::daemon::launch_profiles::requested_profile(startup.as_ref()).is_some()
-        {
-            return Err(SpawnError::Structured(
-                crate::daemon::launch_profiles::refused(
-                    "a launch profile cannot be used on an SSH project".into(),
-                ),
-            ));
+        // The SSH target's own daemon cannot hold a profile or a vault-off bar, so neither is
+        // sent there: a profiled or vault-off spawn on an SSH project is refused, and an SSH
+        // conversation never has a stored profile for a resume to look up.
+        if crate::ssh::projects::is_remote(workspace_id) {
+            let refusal = if crate::daemon::launch_profiles::requested_profile(startup.as_ref())
+                .is_some()
+            {
+                Some("a launch profile cannot be used on an SSH project")
+            } else if VAULT_BARRED_CALLER.try_with(|()| ()).is_ok() {
+                Some("a pane whose vault is off cannot open a pane on an SSH project")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return Err(SpawnError::Structured(
+                    crate::daemon::launch_profiles::refused(refusal.into()),
+                ));
+            }
         }
 
         let remote = match (

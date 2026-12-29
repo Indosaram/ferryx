@@ -319,10 +319,18 @@ fn conversation_changed(row: &QueuedSend, current: Option<&str>, agent: Option<&
     let rebound =
         row.late_bound && current.is_some() && row.expected_conversation_id.as_deref() != current;
     let new_agent = row.expected_conversation_id.is_none()
-        && agent.is_some()
-        && row.agent_mark.is_some()
-        && row.agent_mark.as_deref() != agent;
+        && match (row.agent_mark.as_deref(), agent) {
+            (Some(queued), Some(now)) => same_run(queued, now) && queued != now,
+            _ => false,
+        };
     rebound || new_agent
+}
+
+/// Whether two agent marks (`instance:arrival`) were counted by the same daemon run. Arrivals
+/// of different runs cannot be compared: a row queued before a restart or handover is not held
+/// for an agent that merely is the same one counted again.
+fn same_run(queued: &str, now: &str) -> bool {
+    queued.rsplit_once(':').map(|(run, _)| run) == now.rsplit_once(':').map(|(run, _)| run)
 }
 
 /// Whether a row that is no longer waiting on anything may lose its files.
@@ -2856,6 +2864,45 @@ mod tests {
         assert_eq!(fx.deliveries(), ["c-1"]);
     }
 
+    /// D13: the interrupt key goes only to an agent that can take it, and the message after it
+    /// only into the pane once that agent reads idle.
+    #[tokio::test]
+    async fn an_interrupt_row_never_keys_a_shell_or_an_open_prompt() {
+        let mut fx = Fixture::at(&clock());
+        let mut blocked = reading(SESSION, AgentControlState::Blocked);
+        blocked.prompt_id = Some("permission".into());
+        let observation = fx.bus.publish(blocked);
+        fx.worker.observe(&observation);
+        let row = fx
+            .worker
+            .submit(send("r-int", SendMode::Interrupt), None)
+            .await
+            .unwrap();
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
+        assert!(row.interrupt_dispatched_at_ms.is_none());
+        assert_eq!(
+            row.status,
+            SendStatus::Queued {
+                reason: QueueReason::PromptOpen
+            }
+        );
+
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Shell;
+        fx.read(AgentControlState::Working);
+        fx.worker.drain().await;
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
+        assert!(fx.deliveries().is_empty());
+
+        *fx.fake.occupant.lock() = delivery::PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: true,
+        };
+        fx.read(AgentControlState::Working);
+        fx.worker.drain().await;
+        assert_eq!(fx.fake.interrupts.load(SeqCst), 1);
+        assert_eq!(fx.deliveries(), ["r-int"]);
+    }
+
     #[tokio::test]
     async fn launch_prompt_waits_for_explicit_idle_after_boot() {
         let mut fx = Fixture::at(&clock());
@@ -2911,6 +2958,22 @@ mod tests {
                 reason: QueueReason::ConversationChanged
             }
         );
+    }
+
+    /// I8: a row queued before a restart or handover is not held for the agent of the new run.
+    #[tokio::test]
+    async fn a_row_queued_by_an_earlier_daemon_run_is_not_held_for_a_new_agent() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let mut send = chat("c-1", "queued before the update");
+        send.agent_mark = Some("earlier-run:1".into());
+        queue.enqueue_chat(send, None, 10).unwrap();
+        fx.bus.note_agent(SESSION, true, true);
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
     }
 
     #[test]
