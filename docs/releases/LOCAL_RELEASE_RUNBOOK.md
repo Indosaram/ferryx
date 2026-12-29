@@ -1049,11 +1049,13 @@ updater manifest; stores update the app.
 
 ## Browser engine (Chromium) release
 
-The Chromium engine that browser tabs use (`crates/ferryx-browser-engine`) is not inside
-Ferryx: the app downloads it on demand from Settings > Browser > Chromium Engine. It ships as
-its own GitHub release, `browser-engine-<ENGINE_VERSION>`, separate from the app tags (it does
-not use the `vYYYY.MMDD.N` scheme and never becomes "latest"). Like every release it is built,
-signed and published locally with `scripts/browser-engine/release-engine.mjs`; no hosted
+The Chromium engine that browser tabs use (`crates/ferryx-browser-engine`) is built apart from
+Ferryx. Each release app bundles the published engine of its own platform
+(`scripts/browser-engine/stage-engine.mjs`); a build without it downloads the engine on demand
+from Settings > Browser > Chromium Engine. The engine ships as its own GitHub release,
+`browser-engine-<ENGINE_VERSION>`, separate from the app tags (it does not use the
+`vYYYY.MMDD.N` scheme and never becomes "latest"). Like every release it is built, signed and
+published locally with `scripts/browser-engine/release-engine.mjs`; no hosted
 workflow may run it.
 
 What the app checks before it installs an engine (`src-tauri/src/browser/engine_install.rs`):

@@ -714,6 +714,10 @@ test("remote builders: generated scripts enforce exact isolated build and artifa
   assert.match(windows, /cargo build --manifest-path \(Join-Path \$sourceDir 'src-tauri\/Cargo\.toml'\) --release --no-default-features --features cli-full --bin ferryx-cli; if \(\$LASTEXITCODE -ne 0\)/);
   assert.ok(windows.indexOf("--bundles nsis") < windows.indexOf("--no-default-features --features cli-full --bin ferryx-cli"), "the CLI builds after the NSIS bundle");
   assert.match(windows, /\$cliOut = Join-Path \$outDir 'ferryx-cli-windows-amd64\.exe'/);
+  // An app reads only its own platform's engine, and not every platform has a published one.
+  const engineTargets = (script) => [...script.matchAll(/stage-engine\.mjs['"]\)? --target ([\w-]+)/g)].map((match) => match[1]);
+  assert.deepEqual(engineTargets(linux), ["linux-x86_64"]);
+  assert.deepEqual(engineTargets(windows), ["windows-x86_64"]);
 });
 
 test("buildHost: fails closed when a custom runner returns no result", async () => {
