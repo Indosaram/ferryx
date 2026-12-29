@@ -37,8 +37,11 @@ const LOCK_MAX_DELAY: Duration = Duration::from_secs(1);
 /// What a provider entry is, for sharing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Entry {
-    /// An API key: shared from the owner as it is.
+    /// An API key stored in the file: shared from the owner as it is.
     Key,
+    /// An API key the file only names the environment variable of: a pane for someone else gets
+    /// none of the owner's environment, so it is not shared.
+    EnvKey,
     /// A rotating login refreshed until `expires` (the latest expiry of the entry and its accounts).
     Login(f64),
     /// Not comparable: kept out of the pane's file.
@@ -56,7 +59,9 @@ fn classify(entry: &Value) -> Entry {
             .filter(|at| at.is_finite())
     };
     match object.get("type").and_then(Value::as_str) {
-        Some("api_key") => Entry::Key,
+        Some("api_key") if object.get("key").and_then(Value::as_str).is_some() => Entry::Key,
+        Some("api_key") if object.get("env").is_some() => Entry::EnvKey,
+        Some("api_key") => Entry::Unknown,
         Some("oauth") => {
             let Some(mut latest) = expires(entry) else {
                 return Entry::Unknown;
@@ -86,6 +91,8 @@ pub struct SyncReport {
     /// Providers of the owner's file not shared with the pane, because their login cannot be
     /// compared.
     pub withheld: Vec<String>,
+    /// Providers of the owner's file whose API key lives only in his environment.
+    pub from_env: Vec<String>,
     /// Providers the pane holds a login of after the pass.
     pub shared: Vec<String>,
     pub owner_changed: bool,
@@ -113,6 +120,10 @@ fn merge(
                 let winner = newer.unwrap_or(mine).clone();
                 next_owner.insert(provider.clone(), winner.clone());
                 next_pane.insert(provider.clone(), winner);
+            }
+            Entry::EnvKey => {
+                report.from_env.push(provider.clone());
+                continue;
             }
             Entry::Unknown => {
                 report.withheld.push(provider.clone());
@@ -242,12 +253,25 @@ pub fn no_login(report: &SyncReport) -> Option<String> {
     if !report.shared.is_empty() {
         return None;
     }
-    let withheld = report.withheld.join(", ");
-    Some(if withheld.is_empty() {
-        "the owner's agent has no login to share with a pane for someone else; sign in to maho on this computer first".to_owned()
+    let mut reasons = Vec::new();
+    if !report.withheld.is_empty() {
+        reasons.push(format!(
+            "the owner's login ({}) is in a form Ferryx cannot keep in step between his own agent and a pane for someone else, and sharing it could sign him out",
+            report.withheld.join(", ")
+        ));
+    }
+    if !report.from_env.is_empty() {
+        reasons.push(format!(
+            "the owner's API key ({}) comes from an environment variable, and a pane for someone else gets none of his environment",
+            report.from_env.join(", ")
+        ));
+    }
+    Some(if reasons.is_empty() {
+        "the owner's agent has no login stored to share with a pane for someone else (an API key given only by an environment variable is not passed on); sign in to maho or store an API key in it on this computer first".to_owned()
     } else {
         format!(
-            "the owner's login ({withheld}) is in a form Ferryx cannot keep in step between his own agent and a pane for someone else, and sharing it could sign him out; add an API key login to maho on this computer to let such panes answer"
+            "{}; store an API key login in maho on this computer to let such panes answer",
+            reasons.join("; ")
         )
     })
 }
@@ -430,6 +454,28 @@ mod tests {
         let report = sync(&owner, &pane).unwrap();
         assert_eq!(report.shared, ["openai"]);
         assert_eq!(no_login(&report), None);
+    }
+
+    /// An API key the owner's file only names the environment variable of is not passed to a pane
+    /// for someone else (it gets none of his environment); when it is his only login the pane is
+    /// refused saying so, instead of starting without a login.
+    #[test]
+    fn an_api_key_from_the_environment_is_refused_with_the_reason() {
+        let (_root, owner, pane) = folders();
+        put(
+            &owner,
+            json!({"anthropic": {"type": "api_key", "env": "ANTHROPIC_API_KEY"}}),
+        );
+        let report = sync(&owner, &pane).unwrap();
+        assert_eq!(report.from_env, ["anthropic"]);
+        assert!(report.shared.is_empty());
+        let reason = no_login(&report).expect("no login to start on");
+        assert!(reason.contains("anthropic") && reason.contains("environment variable"), "{reason}");
+
+        // No stored login at all (maho then reads only its environment): refused, and said so.
+        let empty = tempfile::tempdir().unwrap();
+        let none = sync(empty.path(), &pane).unwrap();
+        assert!(no_login(&none).unwrap().contains("environment variable"));
     }
 
     /// Passes run while maho holds its lock wait for it, and passes from several threads at once

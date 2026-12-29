@@ -224,7 +224,9 @@ pub fn apply_profile_env(
 /// still gets: where programs and temporary files are, the locale, and on Windows the system's own
 /// folders. Everything else of the owner's stays out (his ssh agent, git and GitHub credentials,
 /// API keys, cloud and session bus access, display); what the pane needs beyond this the daemon
-/// and the hub set on it themselves.
+/// and the hub set on it themselves. `XDG_RUNTIME_DIR` stays out on purpose: it is where the owner's
+/// ssh and gpg agents, keyring and session bus listen. Provider API keys stay out too: a pane's
+/// login comes from its private agent folder (`hub_runtime::agent_login`).
 const NEUTRAL_OWNER_ENV: &[&str] = &[
     "PATH",
     "LANG",
@@ -237,6 +239,22 @@ const NEUTRAL_OWNER_ENV: &[&str] = &[
     "USER",
     "LOGNAME",
     "USERNAME",
+    // The terminal the pane is: the daemon sets `TERM` itself only when its own is missing or
+    // `dumb`, so a kept one must survive, with where its description is found.
+    "TERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    // How this computer reaches the network: its proxy and the certificates it trusts. Without
+    // them an agent behind a proxy or a TLS-inspecting firewall cannot reach its provider.
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
     // Windows: the system's folders and what every process expects to find.
     "SYSTEMROOT",
     "SYSTEMDRIVE",
@@ -267,10 +285,14 @@ const NEUTRAL_OWNER_ENV: &[&str] = &[
 /// variables the daemon itself was started with, only [`NEUTRAL_OWNER_ENV`] and `LC_*` are passed
 /// on. Variables the daemon or the hub set on `cmd` stay.
 pub fn keep_only_neutral_owner_env(cmd: &mut CommandBuilder) {
-    cmd.retain_base_env(|key| {
-        let key = key.to_string_lossy().to_ascii_uppercase();
-        key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
-    });
+    cmd.retain_base_env(|key| is_neutral_owner_env(&key.to_string_lossy()));
+}
+
+/// Whether the daemon's variable `key` is one [`keep_only_neutral_owner_env`] passes on (any
+/// case: proxies are often lowercase).
+fn is_neutral_owner_env(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
 }
 
 /// The name every vault-off pane's cgroup starts with (Linux). A process in such a cgroup, or below
@@ -662,17 +684,47 @@ mod vault_env_tests {
         let mut profile = std::collections::BTreeMap::new();
         profile.insert("HOME".to_owned(), "/private/home".to_owned());
         apply_profile_env(&mut cmd, true, &profile);
-        let neutral = |key: &str| {
-            let key = key.to_ascii_uppercase();
-            key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
-        };
-        for key in inherited.iter().filter(|key| !neutral(key) && *key != "HOME") {
+        for key in inherited
+            .iter()
+            .filter(|key| !is_neutral_owner_env(key) && *key != "HOME")
+        {
             assert!(cmd.get_env(key).is_none(), "{key} reached the pane");
         }
         assert_eq!(cmd.get_env("HOME").unwrap(), "/private/home");
         assert_eq!(cmd.get_env("FERRYX_GUARD_RUN").unwrap(), "guard-1");
         if std::env::var_os("PATH").is_some() {
             assert!(cmd.get_env("PATH").is_some(), "PATH is neutral");
+        }
+    }
+
+    /// What an agent needs to start and reach its provider passes on; the owner's agents, keys
+    /// and settings folders do not.
+    #[test]
+    fn the_terminal_proxy_and_certificates_pass_and_owner_access_does_not() {
+        for key in [
+            "TERM",
+            "https_proxy",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "SystemRoot",
+            "ComSpec",
+            "PATHEXT",
+            "TEMP",
+        ] {
+            assert!(is_neutral_owner_env(key), "{key}");
+        }
+        for key in [
+            "XDG_RUNTIME_DIR",
+            "SSH_AUTH_SOCK",
+            "ANTHROPIC_API_KEY",
+            "GH_TOKEN",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "HOMEPATH",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            assert!(!is_neutral_owner_env(key), "{key}");
         }
     }
 
