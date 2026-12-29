@@ -695,6 +695,9 @@ fn pick_agent(
         .map(|agent| (agent.0, agent.3))
 }
 
+#[cfg(any(unix, windows))]
+pub mod tree;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

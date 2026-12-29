@@ -408,7 +408,7 @@ impl RunQueue {
             .await
             .map_err(|error| error.to_string())?;
         launcher
-            .close(session)
+            .stop(session)
             .await
             .map_err(|error| error.to_string())?;
         self.pane_closed(session)
@@ -1791,7 +1791,7 @@ impl RunQueue {
                     .interrupt(session, &format!("{request}:stop"))
                     .await
                 {
-                    Ok(()) => launcher.close(session).await,
+                    Ok(()) => launcher.stop(session).await,
                     Err(error) => Err(error),
                 };
                 if let Err(error) = stopped {

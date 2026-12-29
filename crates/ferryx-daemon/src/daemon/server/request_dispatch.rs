@@ -119,7 +119,7 @@ pub(super) fn request_session_id(request: &DaemonRequest) -> Option<&str> {
         | DaemonRequest::CancelPaste { session_id, .. }
         | DaemonRequest::Resize { session_id, .. }
         | DaemonRequest::Signal { session_id, .. }
-        | DaemonRequest::Close { session_id }
+        | DaemonRequest::Close { session_id, .. }
         | DaemonRequest::Hibernate { session_id }
         | DaemonRequest::Suspend { session_id, .. }
         | DaemonRequest::Resume { session_id, .. }
@@ -145,7 +145,7 @@ pub(super) fn legacy_routed_request_session_id(request: &DaemonRequest) -> Optio
         | DaemonRequest::PasteWrite { session_id, .. }
         | DaemonRequest::Resize { session_id, .. }
         | DaemonRequest::Signal { session_id, .. }
-        | DaemonRequest::Close { session_id }
+        | DaemonRequest::Close { session_id, .. }
         | DaemonRequest::DescribeSession { session_id }
         | DaemonRequest::DetectManualSsh { session_id }
         | DaemonRequest::DiscoverAgentSession { session_id, .. }
@@ -1648,12 +1648,12 @@ impl DaemonServer {
                         daemon_session_not_found(&session_id, "daemon_signal")
                     }
                 }
-                Ok(DaemonRequest::Close { session_id }) => {
+                Ok(DaemonRequest::Close { session_id, purpose }) => {
                     self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = crate::daemon::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
                     if self.session_router.is_local_session(&session_id) {
-                        match self.handle_close(&session_id).await {
+                        match self.handle_close_for(&session_id, purpose).await {
                             Ok(()) => {
                                 #[cfg(feature = "local-split-qa")]
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "close", &tok);

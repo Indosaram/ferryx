@@ -1795,10 +1795,16 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
     async fn close(
         &self,
         session_id: &str,
+        how: ferryx_hub::supervisor::pane_host::PaneClose,
     ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
-        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
+        use ferryx_daemon_client::terminal::ClosePurpose;
+        use ferryx_hub::supervisor::pane_host::{PaneClose, PaneError, PANE_HOST_FAILED};
+        let purpose = match how {
+            PaneClose::Done => ClosePurpose::Pane,
+            PaneClose::Stop => ClosePurpose::Stop,
+        };
         self.client
-            .close_terminal(session_id)
+            .close_terminal_for(session_id, purpose)
             .await
             .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
         // A login a pane for others refreshed in its last moments reaches the owner.

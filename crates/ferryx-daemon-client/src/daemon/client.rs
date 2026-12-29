@@ -6751,6 +6751,16 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     pub async fn close_terminal(&self, session_id: &str) -> Result<(), IpcError> {
+        self.close_terminal_for(session_id, crate::terminal::ClosePurpose::Pane)
+            .await
+    }
+
+    /// [`Self::close_terminal`] for `purpose`: a stop of the pane's work also ends its process tree.
+    pub async fn close_terminal_for(
+        &self,
+        session_id: &str,
+        purpose: crate::terminal::ClosePurpose,
+    ) -> Result<(), IpcError> {
         if session_id.starts_with("daemon-session:") {
             // P12 (round 2): a failed descriptor lookup must not silently skip
             // the remote close — local close is then not proof that the remote
@@ -6878,6 +6888,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         let resp = self
             .send_request(DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                purpose,
             })
             .await?;
 

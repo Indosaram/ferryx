@@ -291,6 +291,8 @@ pub struct Message {
     pub state: MessageState,
     pub joined: Option<String>,
     pub detail: Option<String>,
+    /// Stop reached its turn and the turn has not ended yet: surfaces show "stopping".
+    pub stopping: bool,
     pub result: Option<TurnOutcome>,
     /// The reply as its origin shows it, once the message settled.
     pub reply: Option<String>,
@@ -421,10 +423,12 @@ struct Row {
     accepted_at: String,
     /// Carries words someone else wrote ([`Messages::submit_quoted`]).
     quoted: bool,
+    /// When Stop reached its running turn.
+    stopping_at: Option<String>,
 }
 
 const COLUMNS: &str = "request_id, session, sender_kind, sender, origin_json, origin_address, \
-    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, owner_wait, accepted_at, quoted";
+    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, owner_wait, accepted_at, quoted, stopping_at";
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
@@ -562,10 +566,6 @@ fn detail_words(detail: &str) -> String {
 
 /// Why a message did not start (`spend_guard::hold`'s reason), in the owner's language.
 /// What a stopped turn whose agent goes on working tells its sender.
-fn stopping_words() -> String {
-    crate::locale::text("멈추는 중입니다…", "Stopping…")
-}
-
 fn held_words(why: &str) -> String {
     if why == super::usage_limits::STOPPED {
         crate::locale::text(
@@ -861,6 +861,7 @@ impl Messages {
             state,
             joined: row.joined.clone(),
             detail: row.detail.clone(),
+            stopping: row.stopping_at.is_some() && !state.is_final(),
             result,
             reply,
             accepted_at: row.accepted_at.clone(),
@@ -1636,7 +1637,12 @@ impl Messages {
             let host = self.sessions.launcher().host();
             host.interrupt(pane, &leader.request_id).await?;
             if !pane_closes {
-                self.note(&leader.request_id, &stopping_words()).await?;
+                sqlx::query(&format!(
+                    "UPDATE supervisor_messages SET stopping_at = {NOW} WHERE request_id = ?"
+                ))
+                .bind(&leader.request_id)
+                .execute(&self.pool)
+                .await?;
                 outcome = host
                     .wait_result(pane, &leader.request_id, STOP_SETTLE_WAIT)
                     .await?;
@@ -1646,6 +1652,7 @@ impl Messages {
                         idle: true,
                         fresh_process: true,
                         start: false,
+                        stop: true,
                     };
                     self.sessions.ensure(session, restart).await?;
                     outcome = TurnOutcome::Stopped;
@@ -1683,6 +1690,39 @@ impl Messages {
         self.stop_locked(session, by, true).await?;
         self.sessions.stop(session).await?;
         Ok(())
+    }
+
+    /// The owner's "stop everything" for the supervisor sessions: every running turn gets the
+    /// single Stop ([`Self::stop`]), so its pane ends what the turn started. Returns how many it
+    /// stopped and what it could not stop.
+    pub async fn stop_every_turn(&self) -> (usize, Vec<String>) {
+        let sessions: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT DISTINCT session FROM supervisor_messages
+              WHERE state = 'typed' AND joined IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await;
+        let sessions = match sessions {
+            Ok(sessions) => sessions,
+            Err(error) => return (0, vec![format!("supervisor sessions: {error}")]),
+        };
+        let owner = match self.owner().await {
+            Ok(Some(owner)) => owner,
+            Ok(None) if sessions.is_empty() => return (0, Vec::new()),
+            Ok(None) => return (0, vec!["supervisor sessions: no owner to stop them as".to_owned()]),
+            Err(error) => return (0, vec![format!("supervisor sessions: {}", error.message)]),
+        };
+        let by = SenderIn::Person(owner);
+        let mut stopped = 0;
+        let mut failed = Vec::new();
+        for session in sessions {
+            match self.stop(&session, &by).await {
+                Ok(Some(_)) => stopped += 1,
+                Ok(None) => {}
+                Err(error) => failed.push(format!("session {session}: {}", error.message)),
+            }
+        }
+        (stopped, failed)
     }
 
     /// The owner's start of a session he stopped.
@@ -2039,6 +2079,7 @@ impl Messages {
                     idle: true,
                     fresh_process,
                     start: next.sender_kind == "owner",
+                    stop: false,
                 },
             )
             .await
@@ -2666,6 +2707,7 @@ impl Messages {
                     idle: true,
                     fresh_process: false,
                     start: false,
+                    stop: false,
                 },
             )
             .await;

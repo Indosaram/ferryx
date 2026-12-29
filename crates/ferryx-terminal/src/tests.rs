@@ -438,6 +438,78 @@ async fn explicit_close_kills_reaps_and_removes_session() {
     assert!(session.is_reaped(), "explicit close must reap the child");
 }
 
+/// Starts a shell whose child ignores hangup and TERM (as `nohup job &` does) and returns the
+/// session and the child's pid once it runs.
+#[cfg(unix)]
+async fn pane_with_a_child_that_ignores_hangup(manager: &PtyManager) -> (String, i32) {
+    let mut cmd = test_shell();
+    cmd.arg("-c");
+    cmd.arg("(trap '' HUP TERM; exec sleep 300) & echo \"child:$!:\"; wait");
+    let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn");
+    let mut seen = Vec::new();
+    let child: i32 = timeout(Duration::from_secs(5), async {
+        loop {
+            let chunk = rx.recv().await.expect("output before the child pid");
+            seen.extend_from_slice(&chunk);
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            if let Some(rest) = text.split("child:").nth(1) {
+                if let Some((pid, _)) = rest.split_once(':') {
+                    return pid.trim().parse().expect("child pid");
+                }
+            }
+        }
+    })
+    .await
+    .expect("child pid printed");
+    // SAFETY: signal 0 only checks that the pid exists.
+    assert_eq!(unsafe { libc::kill(child, 0) }, 0, "the child runs before the close");
+    (session_id, child)
+}
+
+// A pane the owner closes keeps the work he detached from it, as a terminal emulator does.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ordinary_close_keeps_a_child_that_ignores_hangup() {
+    let manager = PtyManager::new();
+    let (session_id, child) = pane_with_a_child_that_ignores_hangup(&manager).await;
+
+    manager.close_session(&session_id).await.expect("close");
+
+    // SAFETY: signal 0 only checks that the pid exists; the child is ended here afterwards.
+    let alive = unsafe { libc::kill(child, 0) } == 0;
+    unsafe { libc::kill(child, libc::SIGKILL) };
+    assert!(alive, "an ordinary close must not end detached work");
+}
+
+// A stop of the pane's work ends what it started, also a child that ignores hangup and TERM and
+// outlives the shell (which exits on SIGHUP, so the close's KILL phase never runs).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_close_ends_a_child_that_ignores_hangup_and_outlives_the_shell() {
+    let manager = PtyManager::new();
+    let (session_id, child) = pane_with_a_child_that_ignores_hangup(&manager).await;
+
+    manager
+        .close_session_for(&session_id, ClosePurpose::Stop)
+        .await
+        .expect("close");
+
+    // A killed child stays a zombie until its new parent reaps it, so its pid is gone only after
+    // that; a child the close left running is still there at the bound.
+    let gone = timeout(Duration::from_secs(5), async {
+        // SAFETY: signal 0 only checks that the pid exists.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !gone {
+        unsafe { libc::kill(child, libc::SIGKILL) };
+    }
+    assert!(gone, "a stop must end the child the pane started");
+}
+
 #[tokio::test]
 async fn close_session_is_idempotent() {
     let manager = PtyManager::new();

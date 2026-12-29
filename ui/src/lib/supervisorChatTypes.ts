@@ -441,6 +441,8 @@ export type SupervisorMessageRecord = {
   readonly origin: { readonly surface: string };
   readonly state: "accepted" | "handed" | "typed" | "finished" | "failed" | "uncertain" | "cancelled";
   readonly detail: string | null;
+  /** Stop reached its running turn and the holder has not confirmed the turn ended; absent from an older holder. */
+  readonly stopping?: boolean;
   /** When the holder took it (ISO 8601); absent from an older holder. */
   readonly acceptedAt?: string;
 };

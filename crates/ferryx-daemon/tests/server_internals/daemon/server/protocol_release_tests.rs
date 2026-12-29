@@ -1272,6 +1272,7 @@ async fn unified_status_inbox_badge_e2e_body() {
     let close_resp = client
         .send_request(DaemonRequest::Close {
             session_id: id.clone(),
+            purpose: Default::default(),
         })
         .await
         .unwrap();

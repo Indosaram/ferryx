@@ -10,7 +10,8 @@ use async_trait::async_trait;
 
 use super::super::super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::super::super::pane_host::{
-    Handover, LaunchedPane, PaneActivity, PaneError, PaneHost, PaneLaunch, PaneReading, TurnOutcome,
+    Handover, LaunchedPane, PaneActivity, PaneClose, PaneError, PaneHost, PaneLaunch, PaneReading,
+    TurnOutcome,
 };
 
 #[derive(Default)]
@@ -398,7 +399,7 @@ impl PaneHost for AgentPanes {
         Ok(())
     }
 
-    async fn close(&self, session_id: &str) -> Result<(), PaneError> {
+    async fn close(&self, session_id: &str, _how: PaneClose) -> Result<(), PaneError> {
         let thread = {
             let mut state = self.state();
             state.closed.push(session_id.to_owned());

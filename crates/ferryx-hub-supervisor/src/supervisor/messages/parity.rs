@@ -604,6 +604,7 @@ impl Messages {
             state,
             joined: row.joined.clone(),
             detail: note.map(str::to_owned).or_else(|| answer.detail.clone()),
+            stopping: row.stopping_at.is_some() && !state.is_final(),
             result,
             reply,
             accepted_at: row.accepted_at.clone(),

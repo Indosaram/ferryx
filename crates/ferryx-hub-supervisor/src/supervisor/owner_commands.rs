@@ -380,6 +380,12 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     if let Some(core) = super::core_agent::installed() {
         outcome.failed.extend(core.stop_running_turns().await);
     }
+    // The supervisor sessions' turns get the same stop as the single Stop.
+    if let Some(messages) = super::messages::installed() {
+        let (stopped, failed) = messages.stop_every_turn().await;
+        outcome.stopped += stopped;
+        outcome.failed.extend(failed);
+    }
     let queue = QUEUE.get();
     for (run_id, thread, in_pane) in runs {
         // A run without a session never reached its agent; marking it stopped is all. A worker

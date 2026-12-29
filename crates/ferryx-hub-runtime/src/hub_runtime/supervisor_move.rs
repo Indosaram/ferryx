@@ -167,6 +167,7 @@ pub async fn resume_role_panes(sessions: Arc<ferryx_hub::supervisor::pane_sessio
                     idle: false,
                     fresh_process: false,
                     start: false,
+                    stop: false,
                 },
             )
             .await;

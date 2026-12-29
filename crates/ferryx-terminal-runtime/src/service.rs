@@ -2,7 +2,7 @@ use ferryx_terminal::output_hub::{
     HistoryRange, OutputChunk, SessionAttachment, TerminalOutputHub,
 };
 use ferryx_terminal::session_lifecycle::{SessionLifecycleRegistry, SessionProcessState};
-use ferryx_terminal::{PtyError, PtyManager, PtySession, TerminalSignal};
+use ferryx_terminal::{ClosePurpose, PtyError, PtyManager, PtySession, TerminalSignal};
 use ferryx_worktree::manager::WorktreeManager;
 use parking_lot::Mutex;
 use portable_pty::CommandBuilder;
@@ -1653,6 +1653,15 @@ impl TerminalService {
     }
 
     pub async fn close_session(&self, session_id: &str) -> Result<(), PtyError> {
+        self.close_session_for(session_id, ClosePurpose::Pane).await
+    }
+
+    /// [`Self::close_session`] for `purpose`; a stop also ends a local pane's process tree.
+    pub async fn close_session_for(
+        &self,
+        session_id: &str,
+        purpose: ClosePurpose,
+    ) -> Result<(), PtyError> {
         self.pastes.forget_session(session_id);
         if super::paired_runtime::Runtime::owns(session_id) {
             self.paired
@@ -1679,7 +1688,7 @@ impl TerminalService {
                 .close_keeper_session(keeper, session_id, Arc::new(|| Ok(())))
                 .await;
         }
-        let result = self.pty_manager.close_session(session_id).await;
+        let result = self.pty_manager.close_session_for(session_id, purpose).await;
         if result.is_ok() {
             self.output_hub.remove_session(session_id);
             self.lifecycle.lock().remove(session_id);
@@ -1844,7 +1853,12 @@ impl TerminalService {
                 .await;
         }
         self.pty_manager
-            .close_authorized(session_id, std::time::Duration::from_secs(5), authorize)
+            .close_authorized(
+                session_id,
+                std::time::Duration::from_secs(5),
+                authorize,
+                ClosePurpose::Pane,
+            )
             .await?;
         self.output_hub.remove_session(session_id);
         self.lifecycle.lock().remove(session_id);

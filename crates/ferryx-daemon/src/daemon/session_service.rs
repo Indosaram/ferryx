@@ -6717,6 +6717,16 @@ impl DaemonSessionService {
     }
 
     pub async fn handle_close(&self, session_id: &str) -> Result<(), crate::terminal::PtyError> {
+        self.handle_close_for(session_id, crate::terminal::session::ClosePurpose::Pane)
+            .await
+    }
+
+    /// [`Self::handle_close`] for `purpose`: a stop of the pane's work also ends its process tree.
+    pub async fn handle_close_for(
+        &self,
+        session_id: &str,
+        purpose: crate::terminal::session::ClosePurpose,
+    ) -> Result<(), crate::terminal::PtyError> {
         let remote = self.terminal_service.remote().contains(session_id);
         // A pane on an SSH target's own daemon is a paired proxy. Closing it must end the PTY
         // on the target too, whatever asked for the close (pane close, Remove Project, split
@@ -6725,7 +6735,10 @@ impl DaemonSessionService {
         let descriptor = self.paired_ssh_descriptor(session_id).await;
         let paired_ssh = descriptor.is_some();
         self.forget_role_pane_before_close(session_id).await;
-        let closed = self.terminal_service.close_session(session_id).await;
+        let closed = self
+            .terminal_service
+            .close_session_for(session_id, purpose)
+            .await;
         let target_closed = match descriptor {
             Some(descriptor) => self.close_paired_ssh_target(session_id, descriptor).await,
             // No descriptor: nothing on a target to stop, so a durable record has nothing to keep.

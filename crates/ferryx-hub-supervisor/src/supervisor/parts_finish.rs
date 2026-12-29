@@ -821,7 +821,7 @@ impl Finisher {
             .interrupt(&session, &format!("{run_id}:stop"))
             .await
         {
-            Ok(()) => launcher.close(&session).await,
+            Ok(()) => launcher.stop(&session).await,
             Err(error) => Err(error),
         };
         Ok(match stopped {

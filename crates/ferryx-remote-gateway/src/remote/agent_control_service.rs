@@ -1892,21 +1892,51 @@ async fn stop_pane(
     };
     let authorize = mutation_authorize(session_id.clone(), authorize);
     let alive = || true;
-    let stop = reference_input::ReferenceStopRequest {
-        target: &target,
-        request_id: &request_id,
-        payload: &payload,
-        authorize: authorize.as_ref(),
-        alive: &alive,
-    };
-    let writer = reference_input::ReferenceSessionWriter::new(
-        state.session_backend.as_ref(),
-        &state.agent_events,
-        &request_id,
-    );
-    let reply = outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)?;
+    let agent = provider_report(state, &session_id).and_then(|report| report.agent);
+    let presses = stop_presses(agent.as_deref());
+    let mut reply = serde_json::Value::Null;
+    for press in 0..presses {
+        if press > 0 {
+            tokio::time::sleep(STOP_PRESS_GAP).await;
+        }
+        // Each press is its own Stop record, so a retried request does not press twice more.
+        let press_id = if press == 0 {
+            request_id.clone()
+        } else {
+            format!("{request_id}:press-{}", press + 1)
+        };
+        let stop = reference_input::ReferenceStopRequest {
+            target: &target,
+            request_id: &press_id,
+            payload: &payload,
+            authorize: authorize.as_ref(),
+            alive: &alive,
+        };
+        let writer = reference_input::ReferenceSessionWriter::new(
+            state.session_backend.as_ref(),
+            &state.agent_events,
+            &press_id,
+        );
+        let pressed = outcome_result(reference_chat_runtime().input.stop(&stop, &writer).await)?;
+        if press == 0 {
+            reply = pressed;
+        }
+    }
     turns::stopped(state, &session_id).await;
     Ok(reply)
+}
+
+/// The pause between two presses of the interrupt key.
+const STOP_PRESS_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How many times the interrupt key is pressed to end `agent`'s turn. Measured on omarchy
+/// (2026-12-29, mhc 2026.12.25): maho's first Escape only pauses its display ("Paused"), a further
+/// one aborts the turn ("assistant: (aborted)"). Every other agent ends its turn on one press.
+fn stop_presses(agent: Option<&str>) -> usize {
+    match agent {
+        Some(agent) if ferryx_terminal::foreground::same_agent_family(agent, "maho") => 2,
+        _ => 1,
+    }
 }
 
 fn refused_launch_profile() -> ScopeError {
@@ -6076,6 +6106,19 @@ pub async fn http_decision_answer(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+mod stop_press_tests {
+    use super::stop_presses;
+
+    #[test]
+    fn maho_gets_a_second_escape_and_other_agents_one() {
+        assert_eq!(stop_presses(Some("maho")), 2);
+        assert_eq!(stop_presses(Some("omo")), 2);
+        assert_eq!(stop_presses(Some("claude")), 1);
+        assert_eq!(stop_presses(None), 1);
+    }
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use super::super::command_guard::LiveRequest;
 use super::super::pane_host::{
-    AgentMemory, Handover, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
+    AgentMemory, Handover, PaneClose, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
     TurnOutcome, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
 };
 
@@ -446,23 +446,30 @@ impl WorkerPane {
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Stops the work: the agent's interrupt, then the pane's exit.
+    /// Stops the work: the agent's interrupt, then the pane's exit with what the agent started.
     pub async fn stop(&self) -> Result<(), PaneError> {
         self.end_turn();
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
         self.interrupt().await?;
-        self.close().await
+        self.end(PaneClose::Stop).await
     }
 
     /// Closes the pane once the work's result is stored. Closing it again does nothing.
     pub async fn close(&self) -> Result<(), PaneError> {
+        self.end(PaneClose::Done).await
+    }
+
+    async fn end(&self, how: PaneClose) -> Result<(), PaneError> {
         self.end_turn();
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.launcher.close(&self.session_id).await?;
+        match how {
+            PaneClose::Done => self.launcher.close(&self.session_id).await?,
+            PaneClose::Stop => self.launcher.stop(&self.session_id).await?,
+        }
         self.closed.store(true, Ordering::SeqCst);
         Ok(())
     }
