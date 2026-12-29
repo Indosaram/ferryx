@@ -90,7 +90,6 @@ use sqlx::SqlitePool;
 
 use super::admission::{goal_grant, OperationClass};
 use super::dispatcher::{LANE_PAUSED, OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
-use super::orchestration::AgentHost;
 use super::run_queue::Workers;
 use super::parts_finish::{self, Finisher, Integration, Review, REVIEW_MARKER};
 use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn, STALE_SETTLE};
@@ -284,11 +283,6 @@ impl CompletionDriver {
             local_host_id: local_host_id.into(),
             finisher: None,
         }
-    }
-
-    /// The host that runs the independent review of split goals.
-    pub fn with_agent_host(self, host: Arc<dyn AgentHost>) -> Self {
-        self.with_workers(Workers::new(host))
     }
 
     /// The harnesses and worker panes that run the independent review of split goals.

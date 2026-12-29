@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::super::super::orchestration::{AgentHost, RunEnd, RunEvent, RunRequest};
+use super::super::super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::super::super::pane_host::{
     Handover, LaunchedPane, PaneActivity, PaneError, PaneHost, PaneLaunch, PaneReading,
     TurnOutcome,
@@ -139,6 +139,25 @@ impl PaneHost for AgentPanes {
 
     fn check_read_only(&self, _agent: &str) -> Result<(), PaneError> {
         Ok(())
+    }
+
+    /// The scripted host's harnesses stand for the installed agents.
+    async fn agents(&self) -> Result<Vec<HarnessInfo>, PaneError> {
+        self.host
+            .harnesses()
+            .await
+            .map_err(|error| PaneError::new("AGENTS_UNLISTED", error.to_string()))
+    }
+
+    async fn account_env(
+        &self,
+        agent: &str,
+        account: &str,
+    ) -> Result<Vec<(String, String)>, PaneError> {
+        self.host
+            .account_env(agent, account)
+            .await
+            .map_err(|error| PaneError::new("ACCOUNT_REFUSED", error.to_string()))
     }
 
     async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError> {
@@ -350,7 +369,7 @@ pub fn workers(
     pool: &sqlx::SqlitePool,
     state_dir: &std::path::Path,
 ) -> (super::super::Workers, Arc<AgentPanes>) {
-    let panes = Arc::new(AgentPanes::new(Arc::clone(&host)));
+    let panes = Arc::new(AgentPanes::new(host));
     let launcher = super::super::super::pane_host::PaneLauncher::new(
         Arc::clone(&panes) as Arc<dyn PaneHost>,
         super::super::super::pane_host::GuardContext {
@@ -359,6 +378,6 @@ pub fn workers(
             search_path: std::env::var_os("PATH").unwrap_or_default(),
         },
     );
-    let workers = super::super::Workers::new(host).with_panes(Arc::new(launcher));
+    let workers = super::super::Workers::default().with_panes(Arc::new(launcher));
     (workers, panes)
 }

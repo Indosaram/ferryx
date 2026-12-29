@@ -773,12 +773,8 @@ async fn a_repair_goal_checks_the_admitted_script_of_the_goal_it_repairs() {
 async fn fail_repair(split: &Split, repair_id: &str) {
     let (ended_tx, mut ended) = mpsc::unbounded_channel();
     let workers = split.workers(Arc::new(BrokenHost));
-    let mut queue = RunQueue::new(
-        split.pool.clone(),
-        Arc::clone(&split.rt),
-        Arc::clone(&workers.host),
-    )
-    .with_panes(workers.launcher().expect("the split's panes"));
+    let mut queue = RunQueue::new(split.pool.clone(), Arc::clone(&split.rt))
+        .with_panes(workers.launcher().expect("the split's panes"));
     queue.ended = Some(ended_tx);
     let dispatcher = Dispatcher::new(
         split.pool.clone(),

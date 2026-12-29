@@ -28,6 +28,7 @@ use sqlx::SqlitePool;
 use super::command_guard::pane::{self as guard, GuardLaunch, PaneSpec};
 use super::command_guard::LiveRequest;
 use super::fap_host::McpServer;
+use super::orchestration::HarnessInfo;
 
 /// A launch refused because the pane's command guard could not be armed.
 pub const GUARD_UNAVAILABLE: &str = "GUARD_UNAVAILABLE";
@@ -260,6 +261,16 @@ pub trait PaneHost: Send + Sync {
 
     /// Refuses an agent whose read-only launch was never proven (webhook sessions run read-only).
     fn check_read_only(&self, agent: &str) -> Result<(), PaneError>;
+
+    /// The agents installed on this computer, as the app's agent list finds them, each
+    /// unavailable with the reason [`Self::check_agent`] gives when it cannot run in a pane.
+    /// Delegated work and reviews choose among these.
+    async fn agents(&self) -> Result<Vec<HarnessInfo>, PaneError>;
+
+    /// What a pane of `agent` is given so that it signs in as the owner's account `account`; the
+    /// error says why it cannot and names the accounts there are.
+    async fn account_env(&self, agent: &str, account: &str)
+        -> Result<Vec<(String, String)>, PaneError>;
 
     /// Opens the pane. The same `launch_request` again answers with the same pane.
     async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError>;

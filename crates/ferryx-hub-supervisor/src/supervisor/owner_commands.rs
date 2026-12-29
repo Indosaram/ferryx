@@ -61,6 +61,15 @@ pub fn install_agent_host(host: Arc<dyn AgentHost>) {
     HOST.set(host);
 }
 
+/// Stops the harness thread of a run an earlier build started before work moved to panes. Only
+/// the old harness host can stop one; without it the run is named, never guessed stopped.
+pub(super) async fn stop_harness_thread(thread: &str) -> std::result::Result<(), String> {
+    match HOST.get() {
+        Some(host) => host.stop(thread).await.map_err(|error| error.to_string()),
+        None => Err("no agent host is running".to_owned()),
+    }
+}
+
 /// Gives "stop everything" the control that stops workers running in terminal panes.
 pub fn install_agent_control(control: Arc<dyn AgentControl>) {
     CONTROL.set(control);
@@ -371,20 +380,16 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     if let Some(core) = super::core_agent::installed() {
         outcome.failed.extend(core.stop_running_turns().await);
     }
-    let host = HOST.get();
     let queue = QUEUE.get();
     for (run_id, thread, in_pane) in runs {
         // A run without a session never reached its agent; marking it stopped is all. A worker
         // pane gets its interrupt and then exits; a thread of an earlier build is stopped on its
         // harness.
-        let result = match (thread, in_pane, &host, &queue) {
+        let result = match (thread, in_pane, &queue) {
             (None, ..) => Ok(()),
-            (Some(session), true, _, Some(queue)) => queue.stop_pane(&session).await,
-            (Some(_), true, _, None) => Err("no run queue is running".to_owned()),
-            (Some(thread), false, Some(host), _) => {
-                host.stop(&thread).await.map_err(|e| e.to_string())
-            }
-            (Some(_), false, None, _) => Err("no agent host is running".to_owned()),
+            (Some(session), true, Some(queue)) => queue.stop_pane(&session).await,
+            (Some(_), true, None) => Err("no run queue is running".to_owned()),
+            (Some(thread), false, _) => stop_harness_thread(&thread).await,
         };
         match result {
             Ok(()) => outcome.stopped += 1,

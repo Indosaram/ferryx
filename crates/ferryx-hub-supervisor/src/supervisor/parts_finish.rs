@@ -650,8 +650,7 @@ impl Finisher {
         };
         let listed = self
             .workers
-            .host
-            .harnesses()
+            .agents()
             .await
             .map_err(storage)?
             .into_iter()
@@ -983,12 +982,12 @@ impl Finisher {
             runs.iter()
                 .any(|(harness, _, why)| harness == id && why.as_deref().is_some_and(unusable))
         };
-        let available: Vec<HarnessInfo> = match self.workers.host.harnesses().await {
+        let available: Vec<HarnessInfo> = match self.workers.agents().await {
             Ok(harnesses) => harnesses
                 .into_iter()
                 .filter(|info| info.available && !broken(&info.id))
                 .collect(),
-            Err(error) => return Ok(Err(error.to_string())),
+            Err(error) => return Ok(Err(error)),
         };
         let mut choices = Vec::new();
         for info in available {

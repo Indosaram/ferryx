@@ -1,6 +1,7 @@
 //! Runs a goal's worker in a visible `worker` pane of its own work tree ([`pane`]), one row of
-//! `supervisor_goal_runs` per attempt. [`AgentHost`] only names the registered harnesses (the
-//! pane's agent) and their accounts.
+//! `supervisor_goal_runs` per attempt. The pane host ([`super::pane_host::PaneHost::agents`])
+//! names the agents installed here, the same list the app shows and
+//! [`super::pane_host::PaneHost::check_agent`] admits, and signs them in to the owner's accounts.
 //!
 //! The dispatcher hands a ready intent to [`RunQueue::admit`] after its own checks (grant, lane
 //! pause, build lanes, free memory and disk). A goal that cannot start now (stop in force,
@@ -29,7 +30,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{broadcast, Mutex};
 
 use super::changes::Change;
-use super::orchestration::{AgentHost, HarnessInfo};
+use super::orchestration::HarnessInfo;
 use super::pane_host::{AgentMemory, Handover, PaneLauncher, PaneRole, TurnOutcome};
 use super::receipts::PAIRED_SETTLE_UNOBSERVED;
 use super::usage_limits::record_turn;
@@ -227,19 +228,14 @@ enum Outcome {
     Uncertain(String),
 }
 
-/// The harness listing and the panes delegated work runs in, shared by the queue and the
-/// reviews of finished work.
-#[derive(Clone)]
+/// The agents delegated work can run on and the panes it runs in, shared by the queue and the
+/// reviews of finished work. Both come from the pane host, so work needs no other agent host.
+#[derive(Clone, Default)]
 pub struct Workers {
-    pub host: Arc<dyn AgentHost>,
     panes: Option<Arc<PaneLauncher>>,
 }
 
 impl Workers {
-    pub fn new(host: Arc<dyn AgentHost>) -> Self {
-        Self { host, panes: None }
-    }
-
     /// Runs work through `launcher` instead of the hub's installed one.
     pub fn with_panes(mut self, launcher: Arc<PaneLauncher>) -> Self {
         self.panes = Some(launcher);
@@ -249,6 +245,12 @@ impl Workers {
     /// The launcher of worker panes; `None` before the pane host started.
     pub fn launcher(&self) -> Option<Arc<PaneLauncher>> {
         self.panes.clone().or_else(super::pane_host::launcher)
+    }
+
+    /// The agents installed on this computer, or why none can be listed now.
+    pub async fn agents(&self) -> Result<Vec<HarnessInfo>, String> {
+        let launcher = self.launcher().ok_or_else(|| NO_PANES.to_owned())?;
+        launcher.host().agents().await.map_err(|error| error.to_string())
     }
 }
 
@@ -283,15 +285,11 @@ pub struct RunQueue {
 }
 
 impl RunQueue {
-    pub fn new(
-        pool: SqlitePool,
-        runtime: Arc<SupervisorRuntime>,
-        host: Arc<dyn AgentHost>,
-    ) -> Self {
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>) -> Self {
         Self {
             pool,
             runtime,
-            workers: Workers::new(host),
+            workers: Workers::default(),
             default_harness: None,
             admission: Arc::new(Mutex::new(())),
             commands: question::Commands::default(),
@@ -400,11 +398,14 @@ impl RunQueue {
         binding: &ExecutionBinding,
         dispatch: &Dispatch,
     ) -> Result<RunAdmission, SupervisorError> {
-        let harnesses = match self.workers.host.harnesses().await {
+        let Some(launcher) = self.workers.launcher() else {
+            return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {NO_PANES}")));
+        };
+        let harnesses = match launcher.host().agents().await {
             Ok(harnesses) => harnesses,
             Err(error) => {
                 return Ok(RunAdmission::Waiting(format!(
-                    "{RUN_QUEUED}: the agent host did not list its harnesses: {error}"
+                    "{RUN_QUEUED}: the installed agents could not be listed: {error}"
                 )))
             }
         };
@@ -436,9 +437,6 @@ impl RunQueue {
         crate::spend_guard::harness_available(&self.pool)
             .await
             .map_err(guard_error)?;
-        let Some(launcher) = self.workers.launcher() else {
-            return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {NO_PANES}")));
-        };
         if let Err(refusal) = launcher.host().check_agent(&harness_id, None, None) {
             return held(&format!(
                 "harness {harness_id} cannot run in a pane: {refusal}"
@@ -447,7 +445,7 @@ impl RunQueue {
         let account_env = if account.is_empty() {
             Vec::new()
         } else {
-            match self.workers.host.account_env(&harness_id, &account).await {
+            match launcher.host().account_env(&harness_id, &account).await {
                 Ok(env) => env,
                 Err(error) => {
                     return held(&format!("harness {harness_id} cannot sign in: {error}"));
@@ -1389,7 +1387,7 @@ impl RunQueue {
                 .await?;
         let mut failed = history.failed;
         failed.push((harness, cannot_work(cause)));
-        let harnesses = self.workers.host.harnesses().await.unwrap_or_else(|error| {
+        let harnesses = self.workers.agents().await.unwrap_or_else(|error| {
             tracing::warn!(%error, "no other harness can be named for the next attempt");
             Vec::new()
         });
@@ -1681,7 +1679,7 @@ impl RunQueue {
 
     /// Stops the thread of a run an earlier build started on a harness. True once stopped.
     async fn stop_thread(&self, thread: &str) -> bool {
-        match self.workers.host.stop(thread).await {
+        match super::owner_commands::stop_harness_thread(thread).await {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, thread, "a run was not stopped");
@@ -1808,8 +1806,8 @@ fn why_none(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> String {
     }
     if lines.is_empty() {
         return crate::locale::text(
-            "에이전트 호스트에 등록된 에이전트가 없음",
-            "the agent host lists no harness",
+            "이 컴퓨터에 설치된 에이전트가 없음",
+            "no agent is installed on this computer",
         );
     }
     lines.join("; ")
