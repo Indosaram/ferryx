@@ -478,13 +478,13 @@ mod spawned {
     use ferryx_daemon::daemon::pane_continuity::records::RestoreSpawn;
     use ferryx_daemon::daemon::pane_continuity::store::PaneKind;
     use ferryx_daemon::daemon::protocol::DaemonResponse;
-    use ferryx_daemon::remote::machine_protocol::SessionOpener;
     use ferryx_daemon::daemon::protocol::{
         AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
     };
     use ferryx_daemon::daemon::session_service::{
         SpawnOptions, SpawnRequestFingerprint, StoredSessionMeta,
     };
+    use ferryx_daemon::remote::machine_protocol::SessionOpener;
     use ferryx_daemon_client::remote::machine_protocol::{SharedPane, SharedTab};
     use ferryx_foundation::scoped_contracts::Epoch;
 
@@ -626,10 +626,7 @@ mod spawned {
             SessionOpener::Supervisor,
             "a worker's own agent is a worker"
         );
-        assert_eq!(
-            recorder.opener_below(Some("person")),
-            SessionOpener::Viewer
-        );
+        assert_eq!(recorder.opener_below(Some("person")), SessionOpener::Viewer);
 
         // A pane from before the marker was kept says nothing, also once it is restored.
         daemon.seed(pane("older")).await;
