@@ -2892,7 +2892,7 @@ mod tests {
     /// LiveA2: an agent that takes 25 s (or 90 s) to start names its conversation only once it
     /// runs. The message waits through the whole start, then up to the bound for the name, and
     /// is typed once; a ready agent that never names it gets CONVERSATION_IDENTITY_UNKNOWN.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_start_holds_a_message_for_its_conversation_name_then_types_it_once() {
         for start_ms in [25_000_u64, 90_000] {
             let now = clock();
@@ -2914,6 +2914,7 @@ mod tests {
                 "held while the agent starts"
             );
             now.fetch_add(start_ms, SeqCst);
+            tokio::time::advance(Duration::from_millis(start_ms)).await;
             fx.read(AgentControlState::Idle);
             fx.worker
                 .drain_sessions([SESSION.to_string()].into_iter().collect())
@@ -2921,6 +2922,7 @@ mod tests {
             assert!(fx.deliveries().is_empty(), "ready, but its conversation is not named yet");
             assert!(matches!(fx.row("slow").status, SendStatus::Queued { .. }));
             now.fetch_add(5_000, SeqCst);
+            tokio::time::advance(Duration::from_secs(5)).await;
             fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
             fx.read(AgentControlState::Idle);
             fx.worker
@@ -2948,6 +2950,7 @@ mod tests {
                 .await;
         assert!(matches!(fx.row("never").status, SendStatus::Queued { .. }));
         now.fetch_add(delivery::REDERIVE_BOUND.as_millis() as u64, SeqCst);
+        tokio::time::advance(delivery::REDERIVE_BOUND).await;
         fx.worker
                 .drain_sessions([SESSION.to_string()].into_iter().collect())
                 .await;
