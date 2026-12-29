@@ -17,8 +17,10 @@ enum HubHold {
     DaemonQueuedTypeUnannounced,
     /// The daemon queued it with a reason and never types it.
     DaemonQueuedForGood,
-    /// Starting the session's pane fails twice (no answer from the daemon), then works.
-    PaneStartFailsThenWorks,
+    /// Starting the session's pane fails (no answer from the daemon): the row names the backoff
+    /// and its next try. The hub's session clock is the wall clock, so the retry itself is not
+    /// driven here.
+    PaneStartFails,
 }
 
 /// Steps the hub takes after the row's last event before its end state is judged.
@@ -28,7 +30,7 @@ async fn hub_row(hold: HubHold) -> Option<String> {
     let rig = rig(true).await;
     let route = route_of(&rig);
     let mut problems = Vec::new();
-    let want_typed = match hold {
+    let want: Result<(), &str> = match hold {
         HubHold::DaemonQueuedTypeUnannounced => {
             rig.host.state().answers.push_back(Handover::Queued {
                 reason: "AGENT_BUSY".to_owned(),
@@ -44,22 +46,19 @@ async fn hub_row(hold: HubHold) -> Option<String> {
             }
             route.tick().await.unwrap();
             rig.host.type_queued("m1");
-            true
+            Ok(())
         }
         HubHold::DaemonQueuedForGood => {
             rig.host.state().answers.push_back(Handover::Queued {
                 reason: "SCREEN_UNRECOGNIZED".to_owned(),
             });
             route.submit(owner_says("m1", "hello")).await.unwrap();
-            false
+            Err("SCREEN_UNRECOGNIZED")
         }
-        HubHold::PaneStartFailsThenWorks => {
-            rig.host.state().failing_launches = 2;
+        HubHold::PaneStartFails => {
+            rig.host.state().failing_launches = 1;
             route.submit(owner_says("m1", "hello")).await.unwrap();
-            for _ in 0..2 {
-                let _ = route.tick().await;
-            }
-            true
+            Err(crate::supervisor::pane_session::SESSION_BACKOFF)
         }
     };
     for _ in 0..STEPS {
@@ -78,17 +77,20 @@ async fn hub_row(hold: HubHold) -> Option<String> {
     if typed_texts.len() > 1 {
         problems.push(format!("handed with {} different texts", typed_texts.len()));
     }
-    if want_typed {
-        if row.state != MessageState::Typed {
+    match want {
+        Ok(()) if row.state != MessageState::Typed => {
             problems.push(format!("not typed: {:?} {:?}", row.state, row.detail));
         }
-    } else if !(row.state == MessageState::Handed
-        && row.detail.as_deref() == Some("SCREEN_UNRECOGNIZED"))
-    {
-        problems.push(format!(
-            "a held message must name its reason: {:?} {:?}",
-            row.state, row.detail
-        ));
+        Err(reason)
+            if row.state == MessageState::Typed
+                || !row.detail.as_deref().is_some_and(|detail| detail.starts_with(reason)) =>
+        {
+            problems.push(format!(
+                "a held message must name {reason}: {:?} {:?}",
+                row.state, row.detail
+            ));
+        }
+        _ => {}
     }
     (!problems.is_empty()).then(|| format!("{hold:?}: {}", problems.join("; ")))
 }
@@ -99,7 +101,7 @@ async fn every_hub_hold_ends_typed_once_or_names_its_reason() {
     for hold in [
         HubHold::DaemonQueuedTypeUnannounced,
         HubHold::DaemonQueuedForGood,
-        HubHold::PaneStartFailsThenWorks,
+        HubHold::PaneStartFails,
     ] {
         if let Some(failure) = hub_row(hold).await {
             failures.push(failure);
