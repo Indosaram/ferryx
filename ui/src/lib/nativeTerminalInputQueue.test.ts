@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import * as switchDebugModule from "./switchDebug";
 import {
+  NativeTerminalInputDiscardedError,
   NativeTerminalInputQueueManager,
   NativeTerminalQueueOverflowError,
   NativeTerminalStaleGenerationError,
@@ -283,6 +284,29 @@ describe("NativeTerminalInputQueueManager", () => {
     recovery.resolve(true);
     await Promise.all([a, b, c]);
     expect(writes).toEqual(["A", "B", "C"]);
+  });
+
+  it("gives up what is queued behind an item whose recovery failed, in either lane", async () => {
+    const recovery = createDeferred<boolean>();
+    const later = vi.fn(async () => undefined);
+    const head = queue.enqueue("session-1", null, 1, async () => { throw new Error("not written"); }, undefined, "input", undefined, {
+      recover: () => recovery.promise,
+    });
+    const text = queue.enqueue("session-1", null, 1, later);
+    const control = queue.enqueue("session-1", null, 1, later, undefined, "input", undefined, { lane: "control" });
+    const settled = Promise.allSettled([head, text, control]);
+
+    recovery.reject(new Error("still detached"));
+
+    const [first, ...rest] = await settled;
+    expect(first).toMatchObject({ status: "rejected", reason: new Error("still detached") });
+    for (const result of rest) {
+      expect(result).toMatchObject({ status: "rejected", reason: expect.any(NativeTerminalInputDiscardedError) });
+    }
+    expect(later).not.toHaveBeenCalled();
+    expect(queue.getQueuedCount("session-1")).toBe(0);
+    await queue.enqueue("session-1", null, 1, later);
+    expect(later).toHaveBeenCalledOnce();
   });
 
   it("bounds wheel/mouse items separately so they never evict keystrokes", async () => {

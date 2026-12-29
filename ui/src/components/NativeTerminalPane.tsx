@@ -71,7 +71,7 @@ import {
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import { findListedProject } from "../lib/effectiveProjects";
 import { isUnadoptedPane } from "../lib/pairedPaneRebind";
-import { recoveryReasonCopy } from "../lib/recoveryReasonCopy";
+import { isOpenElsewhere, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
@@ -84,6 +84,7 @@ import { clipboardTextToPaste } from "../lib/clipboardPaste";
 import { useSleepingSessionIds } from "../lib/sessionLifecycle";
 import { extractIpcErrorMessage } from "../lib/sshHosts";
 import {
+  NativeTerminalInputDiscardedError,
   terminalInputQueue,
   NativeTerminalStaleGenerationError,
   NativeTerminalQueueOverflowError,
@@ -626,6 +627,18 @@ const UNPRESENTED_MAX_RETRIES = 10;
 const COMPOSITION_TAIL_WINDOW_MS = 30;
 /** How long input typed into a pane that is still attaching waits for it before it is reported as not sent. */
 const HELD_INPUT_MAX_WAIT_MS = 10_000;
+const DISCARDED_INPUT_NOTICE_MS = 10_000;
+
+/** The pane's machine refused it, or another device controls it. */
+function isInputRefused(session: TerminalSession | null | undefined): boolean {
+  return !!session && (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session));
+}
+
+function isInterruptInput(input: NativeTerminalInput): boolean {
+  if ("text" in input) return input.text === "\u0003";
+  const { action, key, modifiers } = input.keyEvent;
+  return action === "Press" && key.toLowerCase() === "c" && modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
+}
 
 export function nativeScrollbarThumb(metrics: ScrollbarMetrics | null): {
   visible: boolean;
@@ -1030,26 +1043,26 @@ export function NativeTerminalPane({
   }, [bindingKey, targetSessionId, visible]);
   /** Set while the pane's own attach is still being retried, so an unsent key can wait for it. */
   const attachPendingRef = useRef(false);
-  const heldInputWaitersRef = useRef(new Set<(attached: boolean) => void>());
-  const settleAttachPending = useCallback((attached: boolean) => {
-    attachPendingRef.current = false;
-    for (const settle of [...heldInputWaitersRef.current]) settle(attached);
+  /** The input waiting for the pane. Everything typed after it is queued behind it. */
+  const heldInputRef = useRef<{ readonly attached: () => void; readonly discard: () => void } | null>(null);
+  /** Counts the discards, so input in flight during one is not held afterwards. */
+  const heldInputEpochRef = useRef(0);
+  /** Held input ran out of time: what is typed on would run without it, until the pane is attached. */
+  const heldInputExpiredRef = useRef(false);
+  /** Counts the input given up, for the notice; 0 shows none. */
+  const [discardedInput, setDiscardedInput] = useState(0);
+  const discardHeldInput = useCallback((backendSessionId: string) => {
+    if (!heldInputRef.current && !attachPendingRef.current) return;
+    heldInputEpochRef.current += 1;
+    terminalInputQueue.discardQueued(backendSessionId);
+    heldInputRef.current?.discard();
   }, []);
-  /** Whether the pane is attached in time; false at once when nothing is going to attach it. */
-  const waitForPendingAttach = useCallback(() => new Promise<boolean>((resolve) => {
-    if (!attachPendingRef.current) {
-      resolve(false);
-      return;
-    }
-    const waiters = heldInputWaitersRef.current;
-    const settle = (attached: boolean) => {
-      clearTimeout(timer);
-      waiters.delete(settle);
-      resolve(attached);
-    };
-    const timer = setTimeout(() => settle(false), HELD_INPUT_MAX_WAIT_MS);
-    waiters.add(settle);
-  }), []);
+  const settleAttachPending = useCallback((backendSessionId: string, attached: boolean) => {
+    if (attached) heldInputRef.current?.attached();
+    else discardHeldInput(backendSessionId);
+    attachPendingRef.current = false;
+    heldInputExpiredRef.current = false;
+  }, [discardHeldInput]);
   // Unlike the surface owner this outlives a new binding of the same session, which is how a
   // refused attach is repaired. Hiding the pane or giving it another session ends it.
   const heldInputOwnerRef = useRef<object | null>(null);
@@ -1057,9 +1070,19 @@ export function NativeTerminalPane({
     heldInputOwnerRef.current = visible && targetSessionId ? {} : null;
     return () => {
       heldInputOwnerRef.current = null;
-      settleAttachPending(false);
+      if (targetSessionId) settleAttachPending(targetSessionId, false);
     };
   }, [settleAttachPending, targetSessionId, visible]);
+  // A refusal ends the held input at once: taking the pane back later must not send it.
+  const refused = isInputRefused(session);
+  useLayoutEffect(() => {
+    if (refused && targetSessionId) discardHeldInput(targetSessionId);
+  }, [discardHeldInput, refused, targetSessionId]);
+  useEffect(() => {
+    if (discardedInput === 0 || !visible) return;
+    const timer = setTimeout(() => setDiscardedInput(0), DISCARDED_INPUT_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [discardedInput, visible]);
   const previousTargetSessionIdRef = useRef(targetSessionId);
   const isBackendRebind = previousTargetSessionIdRef.current === null && targetSessionId !== null;
   // Attach completes asynchronously, so the focus decision reads the pane's active state at
@@ -1923,13 +1946,16 @@ export function NativeTerminalPane({
     const isCurrentOwner = () => owner !== null && owner.sessionId === currentSessionId && surfaceOwnerRef.current === owner;
     const heldOwner = heldInputOwnerRef.current;
     const typedIncarnation = sessionRef.current?.incarnation ?? null;
-    /** Whether the pane is still the one the input was typed into, and nobody refused it since. */
-    const mayDeliverHeld = () => {
-      const current = sessionRef.current;
-      return heldOwner !== null && heldInputOwnerRef.current === heldOwner &&
-        quarantinedBindingRef.current?.sessionId !== currentSessionId && current?.recoveryState?.phase !== "blocked" &&
-        (typedIncarnation === null || (current?.incarnation ?? null) === typedIncarnation);
-    };
+    const typedAt = Date.now();
+    const typedWhileAttaching = attachPendingRef.current;
+    // An interrupt typed while text waits for the pane takes that text back.
+    if (isInterruptInput(input)) discardHeldInput(currentSessionId);
+    const typedEpoch = heldInputEpochRef.current;
+    /** Whether the pane is still the one the input was typed into, in time, and nobody refused it. */
+    const mayDeliverHeld = () => heldOwner !== null && heldInputOwnerRef.current === heldOwner &&
+      Date.now() - typedAt < HELD_INPUT_MAX_WAIT_MS && !isInputRefused(sessionRef.current) &&
+      quarantinedBindingRef.current?.sessionId !== currentSessionId &&
+      (typedIncarnation === null || (sessionRef.current?.incarnation ?? null) === typedIncarnation);
     const generation = isRemote ? session?.remoteGeneration ?? null : null;
     const payloadBytes = estimateInputBytes(input);
     const controlInput = "text" in input
@@ -1944,40 +1970,78 @@ export function NativeTerminalPane({
       attempted: false,
       failure: null,
     };
+    const giveUp = () => {
+      terminalInputQueue.discardQueued(currentSessionId);
+      return new NativeTerminalInputDiscardedError();
+    };
     const recoverInput = async (error: unknown): Promise<boolean> => {
-      if (recovery.attempted || !isCurrentOwner()) return false;
+      if (recovery.attempted) return false;
       if (!isStructuredIpcError(error) || error.code !== "SESSION_NOT_FOUND" ||
           error.details?.inputWritten !== false || error.details?.kind === "busy") {
         return false;
       }
+      // Discarded while it was in flight; what was queued behind it went at that moment.
+      if (heldInputEpochRef.current !== typedEpoch) throw new NativeTerminalInputDiscardedError();
+      if (!isCurrentOwner() && !typedWhileAttaching) {
+        terminalInputQueue.discardQueued(currentSessionId);
+        return false;
+      }
+      if (heldInputExpiredRef.current || !mayDeliverHeld()) throw giveUp();
       recovery.attempted = true;
       switchDebug("terminal.surface.input.error.recovering", {
         backendSessionId: currentSessionId,
         error: String(error),
       });
-      let shared = sessionInputRecoveries.get(currentSessionId);
-      if (!shared) {
-        shared = performAttach(currentSessionId, true, (tuple) => {
-          capturedInputTuple = tuple;
-        }).finally(() => {
-          sessionInputRecoveries.delete(currentSessionId);
-        });
-        sessionInputRecoveries.set(currentSessionId, shared);
-      }
+      let discard!: () => void;
+      let markAttached!: () => void;
+      const discarded = new Promise<false>((resolve) => { discard = () => resolve(false); });
+      const attached = new Promise<true>((resolve) => { markAttached = () => resolve(true); });
+      const held = { attached: markAttached, discard };
+      heldInputRef.current = held;
+      // One deadline, from the moment the first input was typed, for it and all that is queued behind it.
+      const timer = setTimeout(() => {
+        heldInputExpiredRef.current = attachPendingRef.current;
+        discardHeldInput(currentSessionId);
+      }, Math.min(HELD_INPUT_MAX_WAIT_MS, Math.max(0, typedAt + HELD_INPUT_MAX_WAIT_MS - Date.now())));
       try {
-        await shared;
-      } catch (recoveryError: unknown) {
-        // The pane may still be getting a binding its daemon accepts. The input keeps its place at
-        // the head of the queue until then; attaching again for every key would lose each of them.
-        if (await waitForPendingAttach() && mayDeliverHeld()) return true;
-        recovery.failure = { error: recoveryError };
-        throw recoveryError;
+        // While the pane is being attached that attach is waited for; another one would use the same binding.
+        if (!attachPendingRef.current) {
+          let shared = sessionInputRecoveries.get(currentSessionId);
+          if (!shared) {
+            shared = performAttach(currentSessionId, true, (tuple) => {
+              capturedInputTuple = tuple;
+            }).finally(() => {
+              sessionInputRecoveries.delete(currentSessionId);
+            });
+            sessionInputRecoveries.set(currentSessionId, shared);
+          }
+          try {
+            if (!await Promise.race([shared.then(() => true), discarded])) throw new NativeTerminalInputDiscardedError();
+          } catch (recoveryError: unknown) {
+            if (recoveryError instanceof NativeTerminalInputDiscardedError) throw recoveryError;
+            if (!attachPendingRef.current) {
+              recovery.failure = { error: recoveryError };
+              throw recoveryError;
+            }
+          }
+          if (quarantinedBindingRef.current?.sessionId === currentSessionId) {
+            terminalInputQueue.discardQueued(currentSessionId);
+            return false;
+          }
+          if (isCurrentOwner() && !attachPendingRef.current) {
+            if (!mayDeliverHeld()) throw giveUp();
+            restoreFocusRef.current();
+            return true;
+          }
+          if (!attachPendingRef.current) throw giveUp();
+        }
+        if (!await Promise.race([attached, discarded])) throw new NativeTerminalInputDiscardedError();
+        if (!mayDeliverHeld()) throw giveUp();
+        return true;
+      } finally {
+        clearTimeout(timer);
+        if (heldInputRef.current === held) heldInputRef.current = null;
       }
-      // The attach above was given up because the pane was bound anew meanwhile.
-      if (!isCurrentOwner() && await waitForPendingAttach()) return mayDeliverHeld();
-      if (!isCurrentOwner() || quarantinedBindingRef.current?.sessionId === currentSessionId) return false;
-      restoreFocusRef.current();
-      return true;
     };
 
     const executeInput = async (): Promise<void> => {
@@ -2048,6 +2112,13 @@ export function NativeTerminalPane({
         });
         setError(null);
       } catch (error: unknown) {
+        // Held input can lose its place to a newer connection too; either way none of it was sent.
+        if (error instanceof NativeTerminalInputDiscardedError ||
+            (recovery.attempted && error instanceof NativeTerminalStaleGenerationError)) {
+          recordTerminalInputDrop("dropped");
+          setDiscardedInput((count) => count + 1);
+          return;
+        }
         if (!isCurrentOwner()) return;
         if (recovery.attempted && recovery.failure === null &&
             quarantinedBindingRef.current?.sessionId === currentSessionId) {
@@ -2155,7 +2226,7 @@ export function NativeTerminalPane({
     };
 
     void executeInput();
-  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, targetSessionId, visible, waitForPendingAttach]);
+  }, [bindingKey, paneIdentity, performAttach, remoteConnectionState, remoteGeneration, targetSessionId, visible, discardHeldInput]);
 
   const sendCtrlC = useCallback(() => {
     sendInput({
@@ -2237,6 +2308,11 @@ export function NativeTerminalPane({
             return;
           }
           if (isStructuredIpcError(error) && error.details?.inputWritten === true) {
+            return;
+          }
+          if (error instanceof NativeTerminalInputDiscardedError) {
+            recordTerminalInputDrop("dropped");
+            setDiscardedInput((count) => count + 1);
             return;
           }
           if (error instanceof NativeTerminalStaleGenerationError) {
@@ -3718,7 +3794,7 @@ export function NativeTerminalPane({
             // Blocked and exited are final for this attachment, so the pane must say so with
             // a clickable error instead of sitting blank.
             refreshBlocked = true;
-            settleAttachPending(false);
+            settleAttachPending(targetSessionId, false);
             refreshBlockedReason =
               result.kind === "blocked"
                 ? (result.reason === "identity_conflict" ? "identity_conflict" : "blocked")
@@ -3739,7 +3815,7 @@ export function NativeTerminalPane({
           if (retained.incarnation != null && refreshed.incarnation !== retained.incarnation) {
             refreshBlocked = true;
             refreshBlockedReason = "identity_conflict";
-            settleAttachPending(false);
+            settleAttachPending(targetSessionId, false);
             setError("Native terminal identity conflict");
             return false;
           }
@@ -3814,7 +3890,7 @@ export function NativeTerminalPane({
           if (quarantinedBindingRef.current?.sessionId === targetSessionId) return;
 
           isAttached = true;
-          settleAttachPending(true);
+          settleAttachPending(targetSessionId, true);
           forceReattachOnWake = false;
           pendingConnectedWake = false;
           setStreamEndCause(null);
@@ -3873,7 +3949,7 @@ export function NativeTerminalPane({
           // No GPU adapter: retrying can never present. Hand the pane to the DOM renderer.
           if (isStructuredIpcError(error) && error.code === NATIVE_RENDERER_UNAVAILABLE) {
             cancelRetry();
-            settleAttachPending(false);
+            settleAttachPending(targetSessionId, false);
             markNativeRendererUnavailable();
             return;
           }
@@ -3924,7 +4000,7 @@ export function NativeTerminalPane({
               if (bindingKey) {
                 quarantinedBindingRef.current = { sessionId: targetSessionId, bindingKey };
               }
-              settleAttachPending(false);
+              settleAttachPending(targetSessionId, false);
               cancelRetry();
               setError(null);
               void appendNativeRecoveryEvent({
@@ -5202,18 +5278,20 @@ export function NativeTerminalPane({
           {STREAM_END_LABEL[streamEndCause]}
         </div>
       ) : null}
-      {error ? (
+      {discardedInput > 0 || error ? (
         <button
           type="button"
           role="alert"
           onClick={(event) => {
             event.stopPropagation();
-            retryAttach();
+            // The passing notice goes first: a lasting error is still there once it is gone.
+            if (discardedInput > 0) setDiscardedInput(0);
+            else retryAttach();
           }}
-          title="Click to retry connecting terminal"
+          title={discardedInput > 0 ? "Click to dismiss" : "Click to retry connecting terminal"}
           className="pointer-events-auto cursor-pointer absolute bottom-3 right-3 z-50 max-w-error rounded-md border border-destructive/30 bg-popover px-2 py-1 text-[11px] text-destructive shadow-sm hover:bg-accent transition-colors"
         >
-          {error}
+          {discardedInput > 0 ? "Your last input was not sent. Type it again." : error}
         </button>
       ) : null}
     </div>

@@ -17,6 +17,14 @@ export class NativeTerminalStaleGenerationError extends Error {
   }
 }
 
+/** Input given up together with earlier input that could not be sent; none of it was written. */
+export class NativeTerminalInputDiscardedError extends NativeTerminalStaleGenerationError {
+  constructor(message = "Terminal input was discarded before it was sent") {
+    super(message);
+    this.name = "NativeTerminalInputDiscardedError";
+  }
+}
+
 export type TerminalInputDropReason =
   | "dropped"
   | "outage"
@@ -162,7 +170,9 @@ export interface NativeTerminalEnqueueOptions {
   readonly lane?: NativeTerminalInputLane;
   /**
    * Called when the operation fails. Resolving true re-executes the same item once while it
-   * still holds the session lane, so later items cannot overtake it.
+   * still holds the session lane, so later items cannot overtake it. Rejecting, or failing again
+   * after that, gives up the queued items behind it too: what follows lost input must not run
+   * without it. A NativeTerminalInputDiscardedError says the caller has discarded those already.
    */
   readonly recover?: (error: unknown) => Promise<boolean>;
   /**
@@ -370,6 +380,20 @@ export class NativeTerminalInputQueueManager {
     if (state.controlItems.length > 0) state.controlItems = keepCurrent(state.controlItems);
     // Dropping stale items may unblock a queued item of the other lane.
     this.pump(sessionId);
+  }
+
+  /** Rejects everything still queued for the session; an item in flight is left to its own end. */
+  public discardQueued(sessionId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    const items = [...state.items, ...state.controlItems];
+    state.items = [];
+    state.controlItems = [];
+    for (const item of items) {
+      releaseItem(state, item);
+      item.reject(new NativeTerminalInputDiscardedError());
+      notifySuperseded(item.supersededResolvers, undefined);
+    }
   }
 
   public clear(sessionId: string): void {
@@ -766,7 +790,7 @@ export class NativeTerminalInputQueueManager {
           notifySuperseded(item.supersededResolvers, undefined);
         } else {
           try {
-            const result = await this.executeWithRecovery(item, state);
+            const result = await this.executeWithRecovery(sessionId, item, state);
             item.resolve(result);
             notifySuperseded(item.supersededResolvers, result);
           } catch (error: unknown) {
@@ -811,21 +835,31 @@ export class NativeTerminalInputQueueManager {
     })();
   }
 
-  private async executeWithRecovery(item: QueuedItem, state: SessionQueueState): Promise<unknown> {
+  private async executeWithRecovery(sessionId: string, item: QueuedItem, state: SessionQueueState): Promise<unknown> {
     const run = () =>
       item.coalesce ? item.coalesce.send(item.coalesce.text, item.requestId) : item.execute(item.requestId);
     try {
       return await run();
     } catch (error: unknown) {
-      if (!item.recover || !(await item.recover(error))) throw error;
-      if (
-        item.generation !== null &&
-        state.activeGeneration !== null &&
-        item.generation < state.activeGeneration
-      ) {
-        throw new NativeTerminalStaleGenerationError();
+      if (!item.recover) throw error;
+      let recovered = false;
+      try {
+        recovered = await item.recover(error);
+        if (recovered) {
+          if (
+            item.generation !== null &&
+            state.activeGeneration !== null &&
+            item.generation < state.activeGeneration
+          ) {
+            throw new NativeTerminalStaleGenerationError();
+          }
+          return await run();
+        }
+      } catch (recoveryError: unknown) {
+        if (!(recoveryError instanceof NativeTerminalInputDiscardedError)) this.discardQueued(sessionId);
+        throw recoveryError;
       }
-      return run();
+      throw error;
     }
   }
 }
