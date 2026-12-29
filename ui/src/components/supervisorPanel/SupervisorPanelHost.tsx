@@ -23,6 +23,7 @@ import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
+import { useHeldMessageCount } from '../../lib/supervisorPaneChat';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
@@ -149,10 +150,12 @@ export function watchClientHolderFailures(
 }
 
 /**
- * Sends queued in this machine's chat outbox while `enabled` (the holder is out of reach): read
- * once, then again whenever an `outboxChanged` event says an outbox changed. Null while unknown.
+ * Messages that wait on this machine while `enabled` (the holder is out of reach): those the
+ * supervisor chat holds for the holder, and older sends in this machine's chat outbox, read once and
+ * again whenever an `outboxChanged` event says an outbox changed. Null while neither is known.
  */
 function useQueuedOutboxCount(client: SupervisorChatClient, enabled: boolean): number | null {
+  const held = useHeldMessageCount(client.botId);
   const [count, setCount] = useState<number | null>(null);
   useEffect(() => {
     if (!enabled) {
@@ -175,7 +178,8 @@ function useQueuedOutboxCount(client: SupervisorChatClient, enabled: boolean): n
       stop();
     };
   }, [client, enabled]);
-  return count;
+  if (!enabled) return null;
+  return count === null && held === 0 ? null : (count ?? 0) + held;
 }
 
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {

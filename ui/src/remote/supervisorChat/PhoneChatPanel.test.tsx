@@ -1,8 +1,10 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { PhoneChatPanel } from "./PhoneChatPanel";
+import { usePhoneChatPresence } from "./phoneChatPresence";
 import { chatInputs, fakeMachine, json } from "./phoneChatTestUtils";
 
 const surface = vi.hoisted(() => ({ props: [] as SupervisorChatSurfaceProps[] }));
@@ -23,6 +25,7 @@ const lastSurface = () => surface.props[surface.props.length - 1];
 afterEach(() => {
   cleanup();
   surface.props.length = 0;
+  window.localStorage.clear();
 });
 
 const DETAIL = "GET /api/v1/supervisor/chat/threads/thr-123";
@@ -74,5 +77,42 @@ describe("PhoneChatPanel", () => {
     expect(row).toHaveTextContent("Claude Code");
     expect(row).toHaveTextContent("ANTHROPIC_API_KEY set");
     expect(within(screen.getByTestId("phone-chat-harness-sheet")).queryByRole("textbox")).toBeNull();
+  });
+
+  it("opens the pane session a notification names, on the holder it names", () => {
+    const voicePort = {} as VoiceCallPort;
+    render(
+      <PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")} threadId="pane:release/r1" variant="phone" voicePort={voicePort} />,
+    );
+    expect(lastSurface()).toMatchObject({ threadId: "pane:release/r1", variant: "mobile", compact: false, hostId: "mach-holder", voicePort, readOnly: false });
+    expect(lastSurface().holderUnavailableReason).toBeNull();
+    expect(screen.getByTestId("phone-chat-route")).toHaveAttribute("data-reachable", "true");
+    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio");
+  });
+
+  it("draws the desktop chat, compact, on a wide screen", () => {
+    render(<PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")} variant="wide" />);
+    expect(lastSurface()).toMatchObject({ variant: "desktop", compact: true });
+  });
+
+  it("reads memory on the standby while the holder has no tunnel", async () => {
+    const memories = "GET /api/v1/supervisor/memories";
+    const standby = fakeMachine("mach-standby", "Laptop", { [memories]: () => json(200, { memories: [] }) });
+    render(<PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", null), standby], "mach-holder")} variant="phone" />);
+    let read: Awaited<ReturnType<ReturnType<typeof lastSurface>["client"]["queryMemories"]>> | undefined;
+    await act(async () => {
+      read = await lastSurface().client.queryMemories({});
+    });
+    expect(read?.ok && read.value.answeredOn).toBe("Laptop");
+    expect(standby.requests).toEqual([memories]);
+  });
+
+  it("counts the messages held on this device with the standby's queue", async () => {
+    const held = { session: "default", text: "ship it", request: { kind: "submit", requestId: "h1", params: { text: "ship it" } } };
+    window.localStorage.setItem("ferryx.supervisorPane.outbox.default", JSON.stringify([held]));
+    const holder = fakeMachine("mach-holder", "Studio", { "GET /api/v1/supervisor/chat/outbox": () => "throw" });
+    const presence = renderHook(() => usePhoneChatPresence());
+    render(<PhoneChatPanel chat={chatInputs([holder], "mach-holder")} variant="phone" />);
+    await waitFor(() => expect(presence.result.current).toMatchObject({ queued: 1, queueMachineLabel: null }));
   });
 });

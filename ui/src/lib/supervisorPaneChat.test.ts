@@ -1,9 +1,18 @@
+import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport, SupervisorMessageRecord } from "./supervisorChatTypes";
 import { revokeDrafts } from "../remote/chat/composer/draftStorage";
-import { carryOldDrafts, flushHeldMessages, recordsByRow, supervisorPaneIdentity, supervisorPaneTransport } from "./supervisorPaneChat";
+import {
+  carryOldDrafts,
+  flushHeldMessages,
+  heldMessageCount,
+  recordsByRow,
+  supervisorPaneIdentity,
+  supervisorPaneTransport,
+  useHeldMessageCount,
+} from "./supervisorPaneChat";
 
 const record = (requestId: string, text: string, surface: string): SupervisorMessageRecord => ({
   requestId,
@@ -60,6 +69,45 @@ describe("supervisor pane chat", () => {
     revokeDrafts(window.localStorage, "mac-a");
     expect(window.localStorage.getItem("ferryx.supervisorPane.outbox.work")).toBeNull();
     expect(window.localStorage.getItem(draft)).toBeNull();
+  });
+
+  it("counts the messages held for one bot, redrawn as they are held, refused and sent", async () => {
+    window.localStorage.clear();
+    // Away until the holder returns; then it refuses the first message it is handed and takes the rest.
+    let away = true;
+    let handed = 0;
+    const client = {
+      ...createSupervisorChatClient({
+        kind: "desktop",
+        async run() {
+          if (away) return { ok: false, error: { code: "AWAY", message: "away", status: null } };
+          handed += 1;
+          if (handed === 1) return { ok: true, value: { status: 409, body: { error: { code: "NO", message: "no" } } } };
+          return { ok: true, value: { status: 200, body: { ok: true, data: null } } };
+        },
+      } as unknown as SupervisorChatTransport),
+      botId: "work",
+    };
+    const submit = (requestId: string) =>
+      act(async () => {
+        await supervisorPaneTransport(client, "default")(
+          { kind: "submit", requestId, target: {} as never, registryId: null, params: { text: requestId } as never },
+          new AbortController().signal,
+        );
+      });
+    const { result } = renderHook(() => useHeldMessageCount("work"));
+    expect(result.current).toBe(0);
+    await submit("r1");
+    await submit("r2");
+    expect(result.current).toBe(2);
+    expect(heldMessageCount("default")).toBe(0);
+
+    // The refused one stays on this device as failed, which no longer waits; the taken one is gone.
+    away = false;
+    await act(async () => flushHeldMessages(client));
+    expect(handed).toBe(2);
+    expect(result.current).toBe(0);
+    expect(JSON.parse(window.localStorage.getItem("ferryx.supervisorPane.outbox.work") ?? "[]")).toHaveLength(1);
   });
 
   it("edits and removes a held message, which survives a reload", async () => {

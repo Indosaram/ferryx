@@ -20,7 +20,7 @@ export type PaneHolderOptions = {
   /** What the holder takes as files; none (an older holder) when absent. */
   readonly files?: SupervisorPaneFileLimits;
   /** Answers one pane request; the ordinary answer of its kind when it returns undefined. */
-  readonly pane?: (session: string, request: PaneRequest) => PaneAnswer | undefined;
+  readonly pane?: (session: string, request: PaneRequest) => PaneAnswer | Promise<PaneAnswer> | undefined;
   readonly base?: FakeChatTransport;
 };
 

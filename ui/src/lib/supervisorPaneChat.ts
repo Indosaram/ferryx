@@ -1,5 +1,7 @@
 // The ordinary pane chat over one of the supervisor's pane sessions: its requests go to the holder
 // by session name, and its transcript says where each message came from.
+import { useCallback, useSyncExternalStore } from "react";
+
 import {
   desktopChatTargetFor,
   desktopChatTransportFrom,
@@ -58,11 +60,29 @@ export function supervisorPaneSession(session: string, agent: string | null): Te
 
 type Held = { readonly session: string; readonly text: string; readonly request: DesktopChatRequest; readonly reason?: string };
 
-const heldKey = (client: SupervisorChatClient) => `${SUPERVISOR_HELD}${client.botId ?? "default"}`;
-const heldRows = (client: SupervisorChatClient): readonly Held[] =>
-  JSON.parse(window.localStorage.getItem(heldKey(client)) ?? "[]") as Held[];
-const hold = (client: SupervisorChatClient, rows: readonly Held[]) =>
-  window.localStorage.setItem(heldKey(client), JSON.stringify(rows));
+const heldKey = (botId: string | undefined) => `${SUPERVISOR_HELD}${botId ?? "default"}`;
+const heldRowsOf = (botId: string | undefined): readonly Held[] =>
+  JSON.parse(window.localStorage.getItem(heldKey(botId)) ?? "[]") as Held[];
+const heldRows = (client: SupervisorChatClient) => heldRowsOf(client.botId);
+const heldListeners = new Set<() => void>();
+const hold = (client: SupervisorChatClient, rows: readonly Held[]) => {
+  window.localStorage.setItem(heldKey(client.botId), JSON.stringify(rows));
+  for (const listener of [...heldListeners]) listener();
+};
+
+/** How many messages for `botId` wait on this device for the holder; failed ones are not counted. */
+export function heldMessageCount(botId: string | undefined): number {
+  return heldRowsOf(botId).filter((row) => row.reason === undefined).length;
+}
+
+/** The held message count, redrawn whenever a message is held, sent or removed here. */
+export function useHeldMessageCount(botId: string | undefined): number {
+  const subscribe = useCallback((listener: () => void) => {
+    heldListeners.add(listener);
+    return () => void heldListeners.delete(listener);
+  }, []);
+  return useSyncExternalStore(subscribe, () => heldMessageCount(botId));
+}
 /** No answer from the holder: the message may be sent again under the same request id. */
 const unanswered = (status: number | null) => status === null || status >= 500;
 

@@ -165,9 +165,9 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     if (layout === "sidebar") {
       expect(composer()).toBeDisabled();
     } else {
-      // Sends in open chats queue here; only a new chat waits for the holder.
-      expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
-      expect(screen.getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
+      // Sends in open sessions are held here; only a new session waits for the holder.
+      expect(screen.getByTestId("chat-new-session")).toBeDisabled();
+      expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
     }
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));
@@ -185,6 +185,21 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     transport.state.outbox = [...transport.state.outbox, outboxEntry("req-4")];
     await act(async () => transport.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 3, failed: 1 }));
     await waitFor(() => expect(within(banner()).getByTestId("supervisor-holder-outbox")).toHaveTextContent("3 messages are queued here."));
+  });
+
+  it.each(LAYOUTS)("counts the supervisor chat's held messages with the queued sends while the holder is unreachable (%s)", async (layout) => {
+    setHub(standbyHub({ holderView: UNREACHABLE }));
+    const held = { session: "default", text: "ship it", request: { kind: "submit", requestId: "h1", params: { text: "ship it" } } };
+    window.localStorage.setItem("ferryx.supervisorPane.outbox.default", JSON.stringify([held, { ...held, request: { ...held.request, requestId: "h2" }, reason: "refused" }]));
+    const transport = createFakeChatTransport();
+    transport.state.outbox = [outboxEntry("req-1")];
+    try {
+      renderHost(layout, { chatClient: createSupervisorChatClient(transport) });
+      const outbox = await within(await screen.findByTestId("supervisor-holder-banner")).findByTestId("supervisor-holder-outbox");
+      await waitFor(() => expect(outbox.dataset.count).toBe("2"));
+    } finally {
+      window.localStorage.removeItem("ferryx.supervisorPane.outbox.default");
+    }
   });
 
   it("shows no holder outbox count while the holder answers in sidebar chat", async () => {
@@ -307,13 +322,13 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     const { refreshHub } = renderHost("workspace", {}, { setPaused });
     await openWorkspaceDetails();
     expect(banner().dataset.state).toBe("live");
-    expect(screen.getByTestId("chat-new-thread")).toBeEnabled();
+    expect(screen.getByTestId("chat-new-session")).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
     await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
     expect(setPaused).toHaveBeenCalledWith(true);
     expect(banner().dataset.state).toBe("offline");
     expect(refreshHub).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+    expect(screen.getByTestId("chat-new-session")).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
   });
 

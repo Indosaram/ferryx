@@ -13,6 +13,7 @@ import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../componen
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import { useHeldMessageCount } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
@@ -70,17 +71,23 @@ const SHEET_BUTTON =
 const WIDE_HEADER_BUTTON =
   "inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 
-/** The pill's sentence: where chat runs, or where sends wait while the holder is unreachable. */
-export function chatRouteText(route: PhoneChatRoute): string {
+/**
+ * The pill's sentence: where chat runs, or where sends wait while the holder is unreachable;
+ * `held` messages wait on this device.
+ */
+export function chatRouteText(route: PhoneChatRoute, held = 0): string {
   const ko = resolveMailLanguage() === "ko";
   const holder = route.holder?.label ?? (ko ? "수퍼바이저 컴퓨터" : "Your supervisor's computer");
   if (route.holderReachable && route.holder) return ko ? `${holder}에서 실행 중` : `Running on ${holder}`;
-  if (route.queueMachine) {
-    return ko
+  const away = route.queueMachine
+    ? ko
       ? `${holder} 연결 안 됨 · ${route.queueMachine.label}에 ${route.queued}개 대기`
-      : `${holder} unreachable · ${route.queued} queued on ${route.queueMachine.label}`;
-  }
-  return ko ? `${holder} 연결 안 됨` : `${holder} unreachable`;
+      : `${holder} unreachable · ${route.queued} queued on ${route.queueMachine.label}`
+    : ko
+      ? `${holder} 연결 안 됨`
+      : `${holder} unreachable`;
+  if (held === 0) return away;
+  return ko ? `${away} · 이 기기에 ${held}개 대기` : `${away} · ${held} waiting here`;
 }
 
 export function PhoneChatPanel(props: PhoneChatPanelProps) {
@@ -119,6 +126,7 @@ function PhoneChatView({
   routing,
 }: Omit<PhoneChatPanelProps, "chat"> & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
+  const held = useHeldMessageCount(client.botId);
   const wide = variant === "wide";
   const surfaceVariant = wide ? "desktop" : "mobile";
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
@@ -139,11 +147,12 @@ function PhoneChatView({
     }
   }, [threadId]);
 
-  // The Session screen's strip names this session and the queue after the panel is gone.
-  const queueMachineLabel = routing.queueMachine?.label ?? null;
+  // The Session screen's strip names this session and the queue after the panel is gone. A
+  // standby is named only when every waiting message is in its queue.
+  const queueMachineLabel = held === 0 ? (routing.queueMachine?.label ?? null) : null;
   useEffect(() => {
-    publishPhoneChatPresence({ threadTitle: sessionTitle, queued: routing.queued, queueMachineLabel });
-  }, [sessionTitle, routing.queued, queueMachineLabel]);
+    publishPhoneChatPresence({ threadTitle: sessionTitle, queued: routing.queued + held, queueMachineLabel });
+  }, [sessionTitle, routing.queued, held, queueMachineLabel]);
 
   const closeSheet = (open: boolean) => {
     if (!open) setSheet(null);
@@ -184,9 +193,9 @@ function PhoneChatView({
   const ko = resolveMailLanguage() === "ko";
   const stillQueued = routing.queueMachine && routing.queued > 0 ? routing.queueMachine.label : null;
   const routeMessage = ko
-    ? `지금 ${holderLabel}에 연결할 수 없습니다. 보낸 메시지는 보관했다가 연결되면 보냅니다.${stillQueued ? ` ${stillQueued}에 ${routing.queued}개가 대기 중입니다.` : ""}`
-    : `I can't reach ${holderLabel} right now. What you send is kept and goes when it's back.${stillQueued ? ` ${routing.queued} queued on ${stillQueued} still wait.` : ""}`;
-  const routeText = chatRouteText(routing);
+    ? `지금 ${holderLabel}에 연결할 수 없습니다. 보낸 메시지는 보관했다가 연결되면 보냅니다.${stillQueued ? ` ${stillQueued}에 ${routing.queued}개가 대기 중입니다.` : ""}${held > 0 ? ` 이 기기에 ${held}개가 대기 중입니다.` : ""}`
+    : `I can't reach ${holderLabel} right now. What you send is kept and goes when it's back.${stillQueued ? ` ${routing.queued} queued on ${stillQueued} still wait.` : ""}${held > 0 ? ` ${held} waiting here.` : ""}`;
+  const routeText = chatRouteText(routing, held);
   const [routeSeen, setRouteSeen] = useState<{ text: string; atMs: number } | null>(() =>
     !wide && fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,
   );
