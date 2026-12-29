@@ -423,3 +423,55 @@ async fn parking_leaves_the_owner_session_and_a_stopped_session_as_they_are() {
         SessionState::Live
     );
 }
+
+#[tokio::test]
+async fn a_message_for_a_stopped_session_waits_and_its_sender_is_told_once() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let messenger = Origin {
+        surface: ChannelProvider::DESKTOP,
+        place: Place::Private,
+        reply: Reply::Messenger {
+            session: SessionKey::new("slack", Some("T1"), "D1", None::<String>, ""),
+        },
+    };
+    let person = |request_id: &str| {
+        from(
+            SenderIn::Person(MEMBER.to_owned()),
+            request_id,
+            "please look",
+            messenger.clone(),
+        )
+    };
+    route.submit(person("m1")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "m1", finished("looked")).await;
+    let session = route.message("m1").await.unwrap().unwrap().session;
+    rig.sessions.stop(&session).await.unwrap();
+    let outbox = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap()
+    };
+    let before = outbox().await;
+
+    route.submit(person("m2")).await.unwrap();
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+
+    assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
+    assert_eq!(outbox().await, before + 1, "the sender is told once");
+    assert_eq!(
+        rig.sessions.load(&session).await.unwrap().state,
+        SessionState::Stopped
+    );
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned()]);
+
+    route
+        .start_session(&session, &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned(), "m2".to_owned()]);
+}

@@ -42,7 +42,7 @@ use super::pane_context::{self, Compaction, PaneMessage};
 use super::pane_host::{Handover, TurnOutcome};
 use super::pane_session::{
     Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
-    SessionRow, DEFAULT_SESSION, SESSION_RETIRED,
+    SessionRow, DEFAULT_SESSION, SESSION_RETIRED, SESSION_STOPPED,
 };
 use super::pane_tools::{self, OpenTurn, PaneTools, TurnEnd, PANE_TURN_OPEN, PANE_TURN_SEEN};
 use super::questions::{self, TurnEnded};
@@ -66,6 +66,8 @@ pub const MESSAGE_TIMEOUT: &str = "SUPERVISOR_MESSAGE_TIMEOUT";
 
 /// How often the hand-over loop looks at the open messages when nothing wakes it.
 const TICK: Duration = Duration::from_secs(5);
+/// The `owner_wait` marker of a message whose sender was told its session is stopped.
+const STOPPED_TOLD: &str = "session-stopped";
 /// A channel, person or webhook pane with no message for this long is closed; its next message
 /// resumes its conversation.
 pub const IDLE_PARK: Duration = Duration::from_secs(30 * 60);
@@ -1356,6 +1358,13 @@ impl Messages {
             .await
         {
             Ok(live) => live,
+            Err(error) if error.code == SESSION_STOPPED => {
+                // Only the owner's Start or his own message starts a stopped session: anyone
+                // else's message waits, and its sender is told once.
+                self.note(&next.request_id, &error.to_string()).await?;
+                self.tell_stopped(next).await?;
+                return Ok(());
+            }
             Err(error) if error.is_transient() => {
                 self.note(&next.request_id, &error.to_string()).await?;
                 return Ok(());
@@ -1672,6 +1681,42 @@ impl Messages {
                 self.follow_steers(leader, &pane, &session).await
             }
         }
+    }
+
+    /// Tells the messenger origin of a message that waits for a session the owner stopped, once,
+    /// that the supervisor is stopped. The claim shares `owner_wait` with [`Self::tell_owner_wait`]
+    /// under its own marker, so a prompt the restarted pane opens later is still told.
+    async fn tell_stopped(&self, next: &Row) -> Result<(), MessageError> {
+        if next.owner_wait.as_deref() == Some(STOPPED_TOLD) {
+            return Ok(());
+        }
+        let origin = next.origin()?;
+        let Reply::Messenger { session } = &origin.reply else {
+            return Ok(());
+        };
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE supervisor_messages SET owner_wait = ?
+              WHERE request_id = ? AND owner_wait IS NOT ?",
+        )
+        .bind(STOPPED_TOLD)
+        .bind(&next.request_id)
+        .bind(STOPPED_TOLD)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
+        let notice = crate::locale::text(
+            "소유자가 슈퍼바이저를 멈춰 두었습니다. 소유자가 다시 시작하면 이 메시지를 이어서 처리합니다.",
+            "The owner stopped the supervisor. This message is taken up once the owner starts it again.",
+        );
+        let id = crate::chat::reply::enqueue(&mut *tx, session, &notice, true)
+            .await
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+        tx.commit().await?;
+        crate::chat::reply::post_queued(&self.pool, id, session).await;
+        Ok(())
     }
 
     /// Tells the origin of a channel's, person's or webhook's running turn, once per prompt, that
