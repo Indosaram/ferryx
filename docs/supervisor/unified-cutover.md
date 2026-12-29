@@ -6,6 +6,10 @@ installation that still carries legacy supervision work is converted. It is sepa
 
 ## The one intake
 
+Which session answers a message, what happens while it is busy, and how work advances without you
+are described in [supervisor-chat.md](supervisor-chat.md). Where this page says the engine answers
+an owner conversation turn, that page is current: the turn runs in a supervisor pane session.
+
 The unified supervisor is the only intake. Supervisor admission (`submit`, `adopt`, `message`)
 takes the request. The dispatcher starts the worker. The wake scheduler resumes, grades and
 closes goals.

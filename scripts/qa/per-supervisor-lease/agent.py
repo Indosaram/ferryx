@@ -603,6 +603,10 @@ def handle(request):
         if op == "prepare":
             one.prepare()
             return {"dir": one.dir, "sockets": [len(one.at("run", "daemon.sock")), len(one.at("home", ".ferryx", "hubs", "work", "control.sock"))]}
+        if op == "seed":
+            # A prepared agent home (its sign-in and settings) becomes this instance's home.
+            shutil.copytree(os.path.expanduser(request["from"]), one.home, dirs_exist_ok=True, symlinks=True)
+            return {}
         if op == "start":
             return one.daemon_start(procs, request.get("timeout", 90))
         if op == "stop":
