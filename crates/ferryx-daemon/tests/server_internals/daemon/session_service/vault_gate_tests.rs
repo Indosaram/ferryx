@@ -562,7 +562,11 @@ async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without
         BufReader::new(read).read_line(&mut line).await.unwrap();
         let pid: u32 = line.trim().parse().unwrap();
         let info = ferryx_daemon::daemon::supervisor_peer::proc_info(pid).unwrap();
-        assert_eq!(info.tty.is_some(), terminal, "{name}: the case this run exercises");
+        assert_eq!(
+            info.tty.is_some(),
+            terminal,
+            "{name}: the case this run exercises"
+        );
 
         let placement = vault.placement(pid).await;
         assert!(placement.restricted(), "{name}: {placement:?}");
@@ -616,7 +620,10 @@ async fn the_hubs_own_helper_and_the_owners_terminal_keep_their_requests() {
     let placement = vault.placement(helper.id()).await;
     assert!(!placement.restricted(), "the hub's helper: {placement:?}");
     let code = vault.request_as(helper.id(), read(&other)).await;
-    assert!(code != "denied" && code != "FORBIDDEN", "the hub's helper: {code}");
+    assert!(
+        code != "denied" && code != "FORBIDDEN",
+        "the hub's helper: {code}"
+    );
     let _ = helper.kill();
     let _ = helper.wait();
 
@@ -665,7 +672,11 @@ fn owner_terminal() -> Option<OwnerProcess> {
     }
     let program = std::ffi::CString::new("/bin/sleep").unwrap();
     let seconds = std::ffi::CString::new("60").unwrap();
-    let argv = [program.as_ptr() as *mut libc::c_char, seconds.as_ptr() as *mut _, std::ptr::null_mut()];
+    let argv = [
+        program.as_ptr() as *mut libc::c_char,
+        seconds.as_ptr() as *mut _,
+        std::ptr::null_mut(),
+    ];
     let mut pid: libc::pid_t = 0;
     // SAFETY: the attribute object is initialised before use and destroyed after; argv is a
     // NUL-terminated array of C strings that outlive the call.
@@ -699,19 +710,22 @@ fn owner_terminal() -> Option<OwnerProcess> {
     if !available {
         return None;
     }
-    // `systemd-run --scope` moves itself into the new scope and becomes the command.
-    let child = std::process::Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "sleep", "60"])
+    // `systemd-run --scope` moves itself into the new scope and execs the command, which says
+    // so on its first line once it runs there.
+    let mut child = std::process::Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "sh", "-c", "echo ready; exec sleep 60"])
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .ok()?;
+    let mut ready = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().expect("piped")),
+        &mut ready,
+    )
+    .expect("systemd-run started the command");
+    assert_eq!(ready.trim(), "ready");
     let pid = child.id();
     std::mem::forget(child);
-    // The scope is in place once systemd-run has exec'd the command.
-    let deadline = std::time::Instant::now() + WAIT;
-    while std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim() != "sleep") {
-        assert!(std::time::Instant::now() < deadline, "systemd-run did not start the command");
-        std::thread::yield_now();
-    }
     Some(OwnerProcess(pid))
 }
 
