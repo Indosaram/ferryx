@@ -25,34 +25,34 @@ pub struct OpenPrompt {
 }
 
 impl OpenPrompt {
-    /// The prompt in a read of agent control (`{"session": {...}}` or the session itself).
-    pub fn of(read: &Value) -> Option<Self> {
-        let session = read.get("session").unwrap_or(read);
-        let blocked = session.get("blocked").filter(|value| value.is_object())?;
-        let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-        let screen_revision = text(blocked, "screenRevision")
-            .or_else(|| text(session, "screenRevision"))
-            .or_else(|| session.pointer("/screen/revision").and_then(Value::as_str).map(str::to_owned))?;
-        let kind = text(blocked, "kind").unwrap_or_default();
-        Some(Self {
-            id: text(blocked, "id").or_else(|| text(blocked, "promptId"))?,
+    /// The prompt in agent control's Read result `{"session": {..., "pending": <ReferencePrompt>,
+    /// "screenRevision": ...}}` (ferryx-remote-gateway `agent_control_service`). `Ok(None)`: no
+    /// prompt is open. A result that does not have that shape is an error, never "no prompt".
+    pub fn of(read: &Value) -> Result<Option<Self>, String> {
+        use ferryx_remote_chat::types::{ReferencePrompt, ReferencePromptKind};
+        let session = read
+            .get("session")
+            .ok_or("the read carries no session")?;
+        let pending = match session.get("pending") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(pending) => pending,
+        };
+        let prompt: ReferencePrompt = serde_json::from_value(pending.clone())
+            .map_err(|error| format!("the open prompt has another shape: {error}"))?;
+        let screen_revision = session
+            .get("screenRevision")
+            .and_then(Value::as_str)
+            .ok_or("the read carries no screen revision for its open prompt")?
+            .to_owned();
+        Ok(Some(Self {
+            id: prompt.id,
             screen_revision,
-            title: text(blocked, "title"),
-            question: text(blocked, "question").unwrap_or_default(),
-            options: blocked
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|option| option.get("label").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect(),
-            custom: blocked
-                .get("customOptionIndex")
-                .and_then(Value::as_u64)
-                .and_then(|index| u32::try_from(index).ok()),
-            approval: matches!(kind.as_str(), "approval" | "permission"),
-        })
+            title: Some(prompt.title),
+            question: prompt.question,
+            options: prompt.options.into_iter().map(|option| option.label).collect(),
+            custom: prompt.custom_option_index,
+            approval: prompt.kind == ReferencePromptKind::Approval,
+        }))
     }
 
     /// The card a conversation is shown: the question and its numbered options.
@@ -122,6 +122,8 @@ pub async fn read(pane: &str) -> Option<OpenPrompt> {
         .map_err(|error| tracing::warn!(%error, %pane, "a pane's open prompt was not read"))
         .ok()?;
     OpenPrompt::of(&read)
+        .map_err(|error| tracing::error!(%error, %pane, "a pane's open prompt could not be read; a reply to it waits as a message"))
+        .ok()?
 }
 
 /// Answers `prompt` in `pane` with `answer` for the message `request_id`.
@@ -157,13 +159,21 @@ mod tests {
     fn choice() -> OpenPrompt {
         OpenPrompt::of(&json!({"session": {
             "screenRevision": "r7",
-            "blocked": {"id": "1317f6a0f966", "agent": "omo", "kind": "question", "title": "Choice",
+            "pending": {"id": "1317f6a0f966", "agent": "omo", "kind": "question", "title": "Choice",
                 "question": "Which option do you choose between ALPHA and BETA?",
                 "options": [{"label": "ALPHA", "description": "Choose ALPHA."},
                             {"label": "BETA", "description": "Choose BETA."}],
                 "multiSelect": false}
         }}))
         .expect("the live prompt reads")
+        .expect("a prompt is open")
+    }
+
+    #[test]
+    fn no_prompt_is_none_and_another_shape_is_an_error() {
+        assert_eq!(OpenPrompt::of(&json!({"session": {"pending": null}})), Ok(None));
+        assert!(OpenPrompt::of(&json!({"session": {"pending": {"id": 3}}})).is_err());
+        assert!(OpenPrompt::of(&json!({"pending": {}})).is_err());
     }
 
     #[test]

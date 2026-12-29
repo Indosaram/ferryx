@@ -90,8 +90,9 @@ pub const IDLE_PARK: Duration = Duration::from_secs(30 * 60);
 pub const TURN_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How long a stop waits for the pane to say what became of the interrupted turn.
 const STOP_SETTLE_WAIT: Duration = Duration::from_secs(5);
-/// How long one wait for a turn result lasts before it is asked again.
-const WAIT_SLICE: Duration = Duration::from_secs(10 * 60);
+/// How long one wait for a running turn lasts before the hand-over looks at its pane again, so a
+/// question the agent opens meanwhile reaches its conversation within seconds (Q-1).
+const PROMPT_LOOK: Duration = Duration::from_secs(3);
 /// Results kept for a subscriber that falls behind.
 const RESULT_BACKLOG: usize = 256;
 
@@ -472,6 +473,17 @@ impl Row {
             .as_deref()
             .and_then(|json| serde_json::from_str(json).ok())
     }
+}
+
+/// What [`Messages::answer_open_prompt`] did with a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptReply {
+    /// No prompt waits in its session's running turn.
+    NoPrompt,
+    /// It answered the open prompt and joined that turn.
+    Answered,
+    /// A prompt is open but this message did not answer it: it waits as a message.
+    Unanswered,
 }
 
 /// How many rights a requester has: a turn of more rights never starts in a pane that last ran a
@@ -893,6 +905,7 @@ impl Messages {
         if !repeated && !quoted {
             self.answer_open_prompt(&row).await?;
         }
+        let row = self.row(&row.request_id).await?.unwrap_or(row);
         if !repeated {
             self.progress(&submission.request_id).await?;
         }
@@ -1189,7 +1202,10 @@ impl Messages {
         }
         let lock = self.step_lock(&row.session);
         let _held = lock.lock().await;
-        self.join_running(&row).await?;
+        // While a prompt is open, a reply answers it or waits; it is never typed into the prompt.
+        if !row.quoted && self.answer_open_prompt(&row).await? == PromptReply::NoPrompt {
+            self.join_running(&row).await?;
+        }
         self.wake.notify_one();
         let row = self.row(&row.request_id).await?.unwrap_or(row);
         Ok(Accepted {
@@ -1275,19 +1291,19 @@ impl Messages {
     /// and `row` joins that turn, settling with it, instead of queueing behind it. An approval
     /// takes only the owner's answer; words that answer nothing stay a message and its sender is
     /// told a question is open.
-    async fn answer_open_prompt(&self, row: &Row) -> Result<bool, MessageError> {
+    async fn answer_open_prompt(&self, row: &Row) -> Result<PromptReply, MessageError> {
         let Some(leader) = self.leader(&row.session).await? else {
-            return Ok(false);
+            return Ok(PromptReply::NoPrompt);
         };
         if leader.state() != MessageState::Typed || leader.request_id == row.request_id {
-            return Ok(false);
+            return Ok(PromptReply::NoPrompt);
         }
         let session = self.sessions.load(&row.session).await?;
         let Some(pane) = session.pane.clone() else {
-            return Ok(false);
+            return Ok(PromptReply::NoPrompt);
         };
         let Some(prompt) = super::pane_prompt::read(&pane).await else {
-            return Ok(false);
+            return Ok(PromptReply::NoPrompt);
         };
         let origin = row.origin()?;
         let shown = match &origin.reply {
@@ -1300,7 +1316,7 @@ impl Messages {
             None => false,
         };
         if !shown || !allowed {
-            return Ok(false);
+            return Ok(PromptReply::Unanswered);
         }
         let Some(answer) = super::pane_prompt::answer_of(&prompt, &row.text) else {
             let open = crate::locale::text(
@@ -1318,13 +1334,13 @@ impl Messages {
                     crate::chat::reply::post_queued(&self.pool, id, session).await;
                 }
             }
-            return Ok(false);
+            return Ok(PromptReply::Unanswered);
         };
         if let Err(error) =
             super::pane_prompt::answer(&pane, &prompt, answer, &row.request_id).await
         {
             tracing::warn!(%error, request = %row.request_id, "a reply to an open prompt was not given to it; it waits as a message");
-            return Ok(false);
+            return Ok(PromptReply::Unanswered);
         }
         sqlx::query(
             "UPDATE supervisor_messages SET joined = ?, state = 'handed', handed_text = ?, detail = NULL
@@ -1335,7 +1351,7 @@ impl Messages {
         .bind(&row.request_id)
         .execute(&self.pool)
         .await?;
-        Ok(true)
+        Ok(PromptReply::Answered)
     }
 
     /// [`Self::join_running`] once `row` may start. It is composed like every turn (the hub's
@@ -2546,8 +2562,9 @@ impl Messages {
         let (pane, request_id) = (pane.to_owned(), request_id.to_owned());
         crate::running_bot::spawn(async move {
             loop {
-                match host.wait_result(&pane, &request_id, WAIT_SLICE).await {
-                    Ok(TurnOutcome::Running) => {}
+                match host.wait_result(&pane, &request_id, PROMPT_LOOK).await {
+                    // A prompt may have opened meanwhile: the next step shows it (Q-1).
+                    Ok(TurnOutcome::Running) => wake.notify_one(),
                     Ok(outcome) => {
                         outcomes
                             .lock()
