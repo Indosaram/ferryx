@@ -1194,6 +1194,36 @@ async fn a_steer_joins_the_running_turn_and_both_get_its_reply_once() {
     assert!(!replies.is_empty());
 }
 
+/// Send now (C3-1): a message waiting in the queue joins the running turn as itself, the same
+/// request id and no copy, and nobody but its sender or the owner may do that.
+#[tokio::test]
+async fn send_now_joins_the_queued_message_itself_to_the_running_turn() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    let queued = route.submit(owner_says("o2", "also run the linter")).await.unwrap();
+    assert_eq!(queued.state, MessageState::Accepted);
+
+    let refused = route
+        .steer_queued("o2", &SenderIn::Person(MEMBER.to_owned()))
+        .await
+        .unwrap_err();
+    assert_eq!(state_of(&route, "o2").await, MessageState::Accepted, "{refused:?}");
+
+    let sent = route
+        .steer_queued("o2", &SenderIn::Person(OWNER.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!((sent.request_id.as_str(), sent.joined.as_deref()), ("o2", Some("o1")));
+    assert_eq!(sent.state, MessageState::Typed);
+    assert!(rig.host.state().interrupts.is_empty(), "send now never interrupts");
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
+    let typed = rig.host.state().steered[0].2.clone();
+    assert!(typed.contains("request: o2") && typed.contains("also run the linter"), "{typed}");
+}
+
 /// A turn that ended before the agent took the steer keeps its own answer; the steered message
 /// is the next turn.
 #[tokio::test]

@@ -356,9 +356,11 @@ async fn pane_request(
                     )
                     .await?;
                 }
+                // The queued message itself joins the running turn (its files stay with it), or
+                // starts at once when nothing runs; it is never cancelled and stored again.
                 "sendNow" => {
                     let id = text("id")?;
-                    let queued = messages
+                    messages
                         .message(id)
                         .await
                         .map_err(refused)?
@@ -367,11 +369,9 @@ async fn pane_request(
                             RequestFailure::new("NOT_FOUND", "that message is no longer queued")
                         })?;
                     messages
-                        .cancel(id, &surface.sender())
+                        .steer_queued(id, &surface.sender())
                         .await
                         .map_err(refused)?;
-                    store(messages, surface, session, &pane.request_id, &queued.text, Store::Steer)
-                        .await?;
                 }
                 other => {
                     return Err(RequestFailure::new(
