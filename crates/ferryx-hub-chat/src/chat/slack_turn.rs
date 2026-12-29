@@ -390,53 +390,6 @@ pub async fn react(channel: &str, ts: &str, name: &str, add: bool) {
     }
 }
 
-/// One Slack session turn as the replay tool (`report_replay`) judges a reply of it: the report
-/// gate and the commitment ledger.
-#[derive(Debug, Clone)]
-pub struct SessionTurn {
-    pub key: SessionKey,
-    /// Slack channel the replies go to; `None` for a dashboard-only (web) session.
-    pub reply_channel: Option<String>,
-    pub reply_thread: Option<String>,
-    /// Slack message that gets the 👀/✅/❌ status reactions.
-    pub status_ts: Option<String>,
-    pub text: String,
-}
-
-/// What the commitment ledger did with a reply before it is gated.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Commitments {
-    /// The reply delivered or abandoned an open promise.
-    pub fulfils: bool,
-    /// The reply opened a promise the ledger now follows up.
-    pub opens: bool,
-}
-
-impl From<&crate::commitments::Tracked> for Commitments {
-    fn from(tracked: &crate::commitments::Tracked) -> Self {
-        Self {
-            fulfils: !tracked.fulfilled.is_empty() || !tracked.abandoned.is_empty(),
-            opens: tracked.recorded.is_some(),
-        }
-    }
-}
-
-/// Binds the ledger's verdict to the report the gate will judge: a delivered promise is a
-/// result, and a reply that opens a promise is marked so that promise-only text stays internal.
-pub fn apply_commitments(report: &mut crate::report_gate::Report, commitments: Commitments) {
-    // A lane report keeps its event identity (inbox item, open-items state): fulfilling a promise
-    // must not hide that the same event was already reported.
-    if commitments.fulfils && report.source == "slack_turn" {
-        report.source = "slack_turn".into();
-        report.topic_key = format!("commitment-result:{}", report.id);
-        report.salience = crate::report_gate::Salience::Result;
-        // The commitment judge already found the promised result in this text.
-        report.turn = None;
-    } else if let Some(context) = report.turn.as_mut() {
-        context.opens_commitment = commitments.opens;
-    }
-}
-
 /// Where the answer to a Slack message goes: its channel, in its thread.
 pub fn reply_session(channel: &str, thread: Option<&str>) -> SessionKey {
     SessionKey::new(PLATFORM, None::<String>, channel, thread, "owner")
@@ -450,177 +403,12 @@ pub async fn say(pool: &SqlitePool, channel: &str, thread: Option<&str>, text: &
     }
 }
 
-/// How often overdue owner commitments are swept (docs/design/hub-owner-reporting.md section 5).
-const COMMITMENT_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The commitment thread of a Slack reply: `channel` or `channel:thread_ts`.
 fn commitment_thread_ref(channel: &str, thread: Option<&str>) -> String {
     match thread.filter(|thread| !thread.is_empty()) {
         Some(thread) => format!("{channel}:{thread}"),
         None => channel.to_owned(),
-    }
-}
-
-/// The Slack channel and thread a [`commitment_thread_ref`] names.
-fn split_commitment_thread_ref(thread_ref: &str) -> (&str, Option<&str>) {
-    match thread_ref.split_once(':') {
-        Some((channel, thread)) => (channel, Some(thread)),
-        None => (thread_ref, None),
-    }
-}
-
-pub async fn delivery_report(
-    pool: &SqlitePool,
-    turn: &SessionTurn,
-    text: &str,
-    final_answer: bool,
-) -> crate::Result<crate::report_gate::Report> {
-    let mut report = turn_report(turn, text);
-    // Routing identity: only the final message answers the owner's message. Its importance is
-    // judged later from the content, with the phase and the request as inputs.
-    report.reply_to_owner &= final_answer;
-    report.turn = Some(crate::report_gate::TurnContext {
-        final_answer,
-        request: turn.text.clone(),
-        salience_judged: false,
-        delivered_in_turn: false,
-        opens_commitment: false,
-    });
-    if report.source == "inbox" {
-        if let Some(item) = report.topic_key.strip_prefix("inbox:") {
-            let source: Option<(String, Option<String>)> =
-                sqlx::query_as("SELECT source,author FROM inbox_items WHERE id=?")
-                    .bind(item)
-                    .fetch_optional(pool)
-                    .await?;
-            if let Some((source, author)) = source {
-                report.source = source;
-                report.sender = author;
-            } else {
-                return Err(crate::HubError::message(
-                    "urgent inbox report has no source item",
-                ));
-            }
-        }
-    }
-    Ok(report)
-}
-
-pub fn turn_report(turn: &SessionTurn, text: &str) -> crate::report_gate::Report {
-    use crate::report_gate::{Report, Salience};
-    let id = uuid::Uuid::new_v4().to_string();
-    let mut report = Report::new(
-        id,
-        "slack_turn",
-        format!(
-            "turn:{}:{}",
-            turn.key.storage_key(),
-            turn.status_ts.as_deref().unwrap_or(&turn.text)
-        ),
-        Salience::Result,
-        text,
-    );
-    // The hub's resume of an owner turn is a lane event that answers the owner's own message.
-    if !turn.text.starts_with("[LANE_EVENT]") || turn.text.contains(RESUME_MARKER) {
-        // Any turn that is not a hub-started lane event is the owner's own message (Slack or the
-        // dashboard), so its answer is a reply the owner is waiting for.
-        report.reply_to_owner = true;
-        return report;
-    }
-    // Event identity, not model phrasing, shares a topic with the original inbox alert.
-    if let Some((_, event)) = turn.text.split_once("inbox_urgent: inbox:") {
-        if let Some(item) = event.split_whitespace().next() {
-            report.source = "inbox".into();
-            report.topic_key = format!("inbox:{item}");
-            report = report.with_state(&format!("open:{item}"));
-        }
-    } else if let Some((_, event)) = turn.text.split_once("- kibitzer: ") {
-        // Every kibitzer wake reminds the owner of the same open items: one topic per lead, so a
-        // reminder is compared with the last one delivered. The factual open-items state, when
-        // the lane supplies it, decides an unchanged repeat without a judgment.
-        report.source = "kibitzer".into();
-        report.topic_key = format!("kibitzer:open-items:{}", turn.key.storage_key());
-        if let Some((state, _)) = event
-            .strip_prefix("[report_state=")
-            .and_then(|rest| rest.split_once(']'))
-        {
-            report = report.with_state(state);
-        }
-    } else if turn.text.contains("action_loop:") {
-        report.source = "action_loop".into();
-        report.salience = Salience::Action;
-    }
-    report
-}
-
-/// Sentinel of a hub resume of a failed turn, which answers the owner's own message.
-pub const RESUME_MARKER: &str = "[hub resume]";
-
-/// The commitment ledger step of an owner-conversation reply, shared by the live turn and the
-/// report replay so both gate the same verdict.
-pub async fn track_reply_commitments(
-    pool: &SqlitePool,
-    judge: &crate::judge::Judge,
-    owner: &str,
-    turn: &SessionTurn,
-    text: &str,
-    at: chrono::DateTime<chrono::Utc>,
-) -> crate::Result<Commitments> {
-    let Some(channel) = turn.reply_channel.as_deref() else {
-        return Ok(Commitments::default());
-    };
-    // A reply to a person's own message is owed wherever it was asked (`status_ts` names that
-    // admitted message); unprompted turns are tracked only in the owner's lead conversations.
-    if turn.status_ts.is_none() && !super::turn_status::is_owner_lead(&turn.key, owner) {
-        return Ok(Commitments::default());
-    }
-    let thread_ref = commitment_thread_ref(channel, turn.reply_thread.as_deref());
-    // The post path returns no ts: the answered owner message names the reply, else a fresh id.
-    let message_ref = match &turn.status_ts {
-        Some(ts) => format!("{channel}:{ts}:reply"),
-        None => format!("{channel}:{}", uuid::Uuid::new_v4()),
-    };
-    let tracked =
-        crate::commitments::track(pool, judge, channel, &thread_ref, &message_ref, text, at)
-            .await?;
-    Ok(Commitments::from(&tracked))
-}
-
-/// Report lessons injected into reports nobody objected to for a week count as helped.
-async fn sweep_report_lessons(pool: &SqlitePool) {
-    match crate::supervisor::lessons::sweep_report_outcomes(pool, chrono::Utc::now()).await {
-        Ok(0) => {}
-        Ok(settled) => tracing::info!(settled, "report lessons settled helped"),
-        Err(error) => tracing::warn!(%error, "report lesson sweep failed"),
-    }
-}
-
-/// Posts one follow-up reply per overdue commitment in its thread.
-async fn sweep_commitments(pool: &SqlitePool) {
-    match crate::commitments::sweep(pool, chrono::Utc::now()).await {
-        Ok(follow_ups) => {
-            for follow_up in follow_ups {
-                let Some(outbox_id) = follow_up.outbox_id else {
-                    continue;
-                };
-                // The message route keys a promise by its conversation; older rows by Slack thread.
-                let session = SessionKey::from_storage_key(&follow_up.thread_ref).unwrap_or_else(|_| {
-                    let (channel, thread) = split_commitment_thread_ref(&follow_up.thread_ref);
-                    SessionKey::new("slack", None::<String>, channel, thread, "owner")
-                });
-                if let Err(error) = crate::owner_alert::post_queued(
-                    pool,
-                    outbox_id,
-                    &session.storage_key(),
-                    &follow_up.body_ko,
-                )
-                .await
-                {
-                    tracing::warn!(%error, "commitment follow-up remains in the delivery outbox");
-                }
-            }
-        }
-        Err(error) => tracing::warn!(%error, "commitment sweep failed"),
     }
 }
 
@@ -1216,27 +1004,22 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
     }
 }
 
-/// The Slack side of the hub's delivery: every 5s it sweeps reply commitments and report
-/// lessons, and posts the owner alerts queued in `chat_outbox` to their session's channel. Lane
+/// The Slack side of the hub's delivery: every 5s it posts the owner alerts queued in
+/// `chat_outbox` to their session's channel. Commitment and report-lesson sweeps run in the
+/// hub's own loop ([`crate::owner_alert::serve_delivery`]), whatever messenger is on. Lane
 /// events are not dispatched here: the supervisor engine (`supervisor::system_work::serve`)
 /// runs them, and without an engine `system_work::serve_without_engine` relays them as received.
 pub async fn serve_slack_delivery(pool: SqlitePool) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_sweep: Option<std::time::Instant> = None;
     loop {
         ticks.tick().await;
-        delivery_tick(&pool, &mut last_sweep).await;
+        delivery_tick(&pool).await;
     }
 }
 
 /// One tick of [`serve_slack_delivery`].
-async fn delivery_tick(pool: &SqlitePool, last_sweep: &mut Option<std::time::Instant>) {
-    if last_sweep.is_none_or(|at| at.elapsed() >= COMMITMENT_SWEEP_EVERY) {
-        *last_sweep = Some(std::time::Instant::now());
-        sweep_commitments(pool).await;
-        sweep_report_lessons(pool).await;
-    }
+async fn delivery_tick(pool: &SqlitePool) {
     if let Err(error) = super::reply::drain(
         pool,
         Some(PLATFORM),
@@ -1704,9 +1487,7 @@ mod tests {
         use crate::supervisor::system_work::tests as system;
         let pool = system::owner_pool().await;
         system::queue_event(&pool, &system::dm(), "cron_problem", "a cron job failed").await;
-        let mut last_sweep = None;
-        delivery_tick(&pool, &mut last_sweep).await;
-        assert!(last_sweep.is_some(), "the sweeps ran");
+        delivery_tick(&pool).await;
         let open: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
                 .fetch_one(&pool)
