@@ -278,7 +278,8 @@ fn typing_hint_re() -> &'static Regex {
 fn hint_end_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\besc(?:/ctrl\+c)? (?:cancel|back|discard)$").expect("the pinned hint end is valid")
+        Regex::new(r"\besc(?:/ctrl\+c)? (?:cancel|back|discard)$")
+            .expect("the pinned hint end is valid")
     })
 }
 
@@ -2162,7 +2163,11 @@ fn approval_subject(jsonl: &str, shown: &str, tool: &str) -> Option<String> {
                     .filter_map(|part| {
                         let id = part.get("id").and_then(Value::as_str)?;
                         let name = part.get("name").and_then(Value::as_str)?;
-                        Some((id.to_string(), name.to_string(), part.get("arguments")?.clone()))
+                        Some((
+                            id.to_string(),
+                            name.to_string(),
+                            part.get("arguments")?.clone(),
+                        ))
                     }),
             ),
             Some("toolResult") => {
@@ -2173,7 +2178,9 @@ fn approval_subject(jsonl: &str, shown: &str, tool: &str) -> Option<String> {
             _ => {}
         }
     }
-    let generic = shown.lines().any(|line| line.strip_prefix("Tool: ") == Some(tool));
+    let generic = shown
+        .lines()
+        .any(|line| line.strip_prefix("Tool: ") == Some(tool));
     let shown: String = shown.split_whitespace().collect();
     open.iter().rev().find_map(|(_, name, arguments)| {
         ["command", "filePath", "file_path", "path", "code"]
@@ -2428,9 +2435,21 @@ mod tests {
         let card = omo_approval_card(MAHO_APPROVAL, None).expect("an approval card");
         assert_eq!(card.prompt.kind, ReferencePromptKind::Approval);
         assert_eq!(card.prompt.question, "Permission required: todo");
-        assert!(card.prompt.body.as_deref().is_some_and(|body| body.contains("Tool: todo")));
-        let labels: Vec<&str> = card.prompt.options.iter().map(|option| option.label.as_str()).collect();
-        assert_eq!(labels, ["Allow once", "Allow always", "Deny", "Deny with feedback"]);
+        assert!(card
+            .prompt
+            .body
+            .as_deref()
+            .is_some_and(|body| body.contains("Tool: todo")));
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Allow once", "Allow always", "Deny", "Deny with feedback"]
+        );
         assert_eq!(card.prompt.custom_option_index, Some(3));
         assert!(omo_dialog_on_screen(MAHO_APPROVAL));
     }
@@ -2442,14 +2461,20 @@ mod tests {
         let card = omo_approval_card(screen, Some(session)).expect("an approval card");
         let body = card.prompt.body.expect("what is approved");
         assert!(body.contains("Tool: eval"), "{body}");
-        assert!(body.contains(r#"await tool.bash({ command: "touch approved-marker.txt" })"#), "{body}");
+        assert!(
+            body.contains(r#"await tool.bash({ command: "touch approved-marker.txt" })"#),
+            "{body}"
+        );
     }
 
     #[test]
     fn a_turning_spinner_above_an_open_dialog_does_not_change_the_screen_revision() {
         let revision = |screen: &str| crate::screen::reference_screen_revision(120, 32, screen);
         let turned = MAHO_APPROVAL.replace('⠹', "⠼").replace('⠏', "⠼");
-        assert_ne!(turned, MAHO_APPROVAL, "the recording carries a spinner frame");
+        assert_ne!(
+            turned, MAHO_APPROVAL,
+            "the recording carries a spinner frame"
+        );
         assert_eq!(revision(&turned), revision(MAHO_APPROVAL));
         assert_ne!(revision("⠹ Working"), revision("⠼ Working"));
     }
@@ -2458,7 +2483,10 @@ mod tests {
     fn a_recorded_maho_question_takes_typed_text() {
         let card = card_for("maho", MAHO_ASK, MAHO_ASK_SESSION).expect("a question card");
         assert_eq!(card.prompt.kind, ReferencePromptKind::Question);
-        assert_eq!(card.prompt.question, "Which database would you like to use?");
+        assert_eq!(
+            card.prompt.question,
+            "Which database would you like to use?"
+        );
         assert_eq!(card.prompt.custom_option_index, Some(2));
         assert!(omo_dialog_on_screen(MAHO_ASK));
         assert!(omo_approval_card(MAHO_ASK, Some(MAHO_ASK_SESSION)).is_none());
