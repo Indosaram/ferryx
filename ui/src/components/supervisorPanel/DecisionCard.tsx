@@ -1,5 +1,6 @@
 import { Check, ChevronRight, Copy } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 
 import { cn } from "../../lib/cn";
 import type { PromptOrigin } from "../../lib/supervisorPanel/contract";
@@ -435,7 +436,7 @@ export function DecisionCard({
       {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
       <p className={cn("leading-snug", touch ? "text-phone-body text-chat-foreground-secondary" : inShelf ? "text-xs text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
         <span className={cn("font-medium", touch || inShelf ? "text-chat-foreground" : "text-foreground")}>
-          {recommendation.index === null ? "No recommendation. " : `Recommended: ${recommendation.index + 1}. `}
+          {recommendation.index === null ? (resolveMailLanguage() === "ko" ? "추천 없음. " : "No recommendation. ") : `Recommended: ${recommendation.index + 1}. `}
         </span>
         {recommendation.reason}
       </p>
