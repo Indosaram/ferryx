@@ -1317,6 +1317,13 @@ pub trait SendDispatcher: Send + Sync {
     fn rederive_busy(&self, _session_id: String) -> BoxFuture<'static, delivery::Rederived> {
         Box::pin(async { delivery::Rederived::Held })
     }
+    /// Whether the pane's agent transcript shows a turn still open (something typed or a
+    /// background notice after its newest final text). Asked right before waiting text is typed
+    /// into a pane that reads ready: a duplicated or adopted idle reading is not believed over
+    /// it. `false` when the transcript says nothing either way.
+    fn turn_open(&self, _session_id: String) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
 }
 
 #[derive(Default)]
@@ -1833,6 +1840,15 @@ impl SendQueueWorker {
                 delivery::Rederived::Ready => self.hold_reason(row, now),
                 delivery::Rederived::Unreadable => Some(QueueReason::ScreenUnrecognized),
             };
+        }
+        // A ready reading is checked against the transcript before waiting text goes in: a
+        // duplicated idle or one adopted over a handover must not type into a running turn.
+        if held.is_none()
+            && !row.immediate
+            && row.mode != SendMode::Interrupt
+            && self.dispatcher.turn_open(session_id.to_string()).await
+        {
+            held = Some(QueueReason::AgentBusy);
         }
         if let Some(reason) = held {
             let id = row.request_id.clone();
