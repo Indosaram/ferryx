@@ -278,7 +278,7 @@ fn typing_hint_re() -> &'static Regex {
 fn hint_end_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\besc (?:cancel|back|discard)$").expect("the pinned hint end is valid")
+        Regex::new(r"\besc(?:/ctrl\+c)? (?:cancel|back|discard)$").expect("the pinned hint end is valid")
     })
 }
 
@@ -2413,6 +2413,33 @@ mod tests {
     const ASKS_AMBIGUOUS: &str = include_str!("fixtures/prompt-omo/asks-ambiguous.jsonl");
     const ASKS_NONE: &str = include_str!("fixtures/prompt-omo/asks-none.jsonl");
     const ASKS_LIFECYCLE: &str = include_str!("fixtures/prompt-omo/asks-lifecycle.jsonl");
+
+    // Recorded from maho 2026.12.25 panes (see MANIFEST.md).
+    const MAHO_APPROVAL: &str = include_str!("fixtures/prompt-omo/maho-approval.screen");
+    const MAHO_ASK: &str = include_str!("fixtures/prompt-omo/maho-ask.screen");
+    const MAHO_ASK_SESSION: &str = include_str!("fixtures/prompt-omo/maho-ask.jsonl");
+
+    #[test]
+    fn a_recorded_maho_permission_dialog_is_an_approval_that_says_what_it_allows() {
+        let card = omo_approval_card(MAHO_APPROVAL, None).expect("an approval card");
+        assert_eq!(card.prompt.kind, ReferencePromptKind::Approval);
+        assert_eq!(card.prompt.question, "Permission required: todo");
+        assert!(card.prompt.body.as_deref().is_some_and(|body| body.contains("Tool: todo")));
+        let labels: Vec<&str> = card.prompt.options.iter().map(|option| option.label.as_str()).collect();
+        assert_eq!(labels, ["Allow once", "Allow always", "Deny", "Deny with feedback"]);
+        assert_eq!(card.prompt.custom_option_index, Some(3));
+        assert!(omo_dialog_on_screen(MAHO_APPROVAL));
+    }
+
+    #[test]
+    fn a_recorded_maho_question_takes_typed_text() {
+        let card = card_for("maho", MAHO_ASK, MAHO_ASK_SESSION).expect("a question card");
+        assert_eq!(card.prompt.kind, ReferencePromptKind::Question);
+        assert_eq!(card.prompt.question, "Which database would you like to use?");
+        assert_eq!(card.prompt.custom_option_index, Some(2));
+        assert!(omo_dialog_on_screen(MAHO_ASK));
+        assert!(omo_approval_card(MAHO_ASK, Some(MAHO_ASK_SESSION)).is_none());
+    }
 
     /// The route's own shape: the newest open call and every open call, as the reference passes
     /// them to the chain.

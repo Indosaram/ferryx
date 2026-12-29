@@ -2743,8 +2743,9 @@ pub fn classify_screen(
         provider.and_then(|report| report.agent.as_deref()),
         detection.as_ref().map(|found| found.manifest_id.as_str()),
     );
-    let pending = agent.as_ref().and_then(|agent| {
-        ferryx_remote_chat::prompts_core::detect_reference_prompt_in_session(
+    // An open dialog blocks the pane whatever the agent reports, whether or not a card can be read.
+    let open = agent.as_ref().and_then(|agent| {
+        ferryx_remote_chat::prompts_core::reference_open_prompt(
             agent,
             text,
             &ferryx_remote_chat::prompts_core::ReferencePromptSession::default(),
@@ -2753,11 +2754,11 @@ pub fn classify_screen(
     let mut status = derive_status(
         provider,
         detection.as_ref().map(|found| found.state),
-        pending.is_some(),
+        open.is_some(),
     );
     if quiet_elapsed
         && status.source != AgentStateSource::Provider
-        && pending.is_none()
+        && open.is_none()
         && !detection
             .as_ref()
             .is_some_and(|found| found.state == ferryx_agent_detect::AgentActivity::Working)
@@ -2770,6 +2771,10 @@ pub fn classify_screen(
         status.source = AgentStateSource::Screen;
     }
     let revision = ferryx_remote_chat::screen::reference_screen_revision(cols, rows, text);
+    let pending = match open {
+        Some(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::Card(card)) => Some(*card),
+        Some(ferryx_remote_chat::prompts_core::ReferenceOpenPrompt::Unreadable) | None => None,
+    };
     ObservationDraft {
         session_id: String::new(),
         state: status.state,
@@ -3177,6 +3182,23 @@ mod tests {
         let reading = classify_screen(None, 100, 30, screen, "", true);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert!(reading.prompt_id.is_some(), "the approval card has an id");
+        assert_eq!(reading.kind.as_deref(), Some("approval"));
+    }
+
+    #[test]
+    fn an_open_maho_permission_menu_is_blocked_even_while_the_agent_reports_working() {
+        let provider = ProviderReport {
+            agent: Some("maho".into()),
+            state: "working".into(),
+            self_reported: true,
+            detail: None,
+            outcome: None,
+        };
+        let screen = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/maho-approval.screen"
+        );
+        let reading = classify_screen(Some(&provider), 120, 32, screen, "", false);
+        assert_eq!(reading.state, AgentControlState::Blocked);
         assert_eq!(reading.kind.as_deref(), Some("approval"));
     }
 
