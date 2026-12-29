@@ -1079,6 +1079,7 @@ function windowOn(
     readLocal: () => shown.tabs,
     applyRemote: (doc) => { shown.tabs = doc.tabs; },
     onError: options.onError,
+    start: options.start,
   });
   return { loop, shown, edit: (tabs: SharedTab[]) => { shown.tabs = tabs; loop.localChanged(); } };
 }
@@ -1908,6 +1909,81 @@ describe("a window that starts with panes against an existing document", () => {
     expect(owner.stored().tabs.find((tab) => tab.id === "tab-b")).toEqual(paneTab("b", split(pane("b"), file)));
     expect(one.shown.tabs).toEqual(owner.stored().tabs);
     one.loop.stop();
+  });
+
+  const start = [paneTab("a"), paneTab("b"), paneTab("c")];
+  const shownIn = (tabId: string, sessionId: string): SharedTab =>
+    paneTab(tabId, { type: "leaf", leafId: `leaf-${tabId}`, backendSessionId: sessionId });
+  /** A window whose first read of `owner` waits for `answer`. */
+  function waitingWindow(owner: ReturnType<typeof ownerMock>, isPaired: boolean, options: Partial<LayoutSyncLoopOptions> = {}, tabs = start) {
+    const first = deferred<void>();
+    const transport = owner.transport();
+    const window = windowOn(owner, tabs, undefined, {
+      isPaired, ...options,
+      transport: { ...transport, get: async (after) => { await first.promise; return transport.get(after); } },
+    });
+    void window.loop.start();
+    return { ...window, answer: () => first.resolve() };
+  }
+  const settle = () => vi.advanceTimersByTimeAsync(5_000);
+
+  const edits: [string, SharedTab[]][] = [
+    ["a replaced session", [shownIn("a", "near"), paneTab("b"), paneTab("c")]],
+    ["a new tab", [...start, paneTab("mine")]],
+    ["a closed tab", [paneTab("a"), paneTab("c")]],
+    ["a split", [paneTab("a", split(pane("a"), pane("near"))), paneTab("b"), paneTab("c")]],
+    ["a rename", [paneTab("a"), { ...paneTab("b"), label: "renamed" }, paneTab("c")]],
+    ["a move", [paneTab("c"), paneTab("a"), paneTab("b")]],
+  ];
+  describe.each([["an SSH", false], ["a paired", true]])("%s project edited before its first document came", (_kind, isPaired) => {
+    it.each(edits)("keeps and publishes %s", async (_edit, edited) => {
+      for (const isPublishDue of [false, true]) {
+        const owner = ownerMock({ ...emptyDoc(4), tabs: start });
+        const one = waitingWindow(owner, isPaired);
+        one.edit(edited);
+        if (isPublishDue) await settle();
+        one.answer();
+        await settle();
+        expect(one.shown.tabs).toEqual(edited);
+        expect(owner.stored().tabs).toEqual(edited);
+        one.loop.stop();
+      }
+    });
+
+    it("keeps what another desktop changed since", async () => {
+      const theirs = [shownIn("a", "other"), shownIn("b", "mine"), { ...paneTab("c"), label: "theirs" }];
+      const owner = ownerMock({ ...emptyDoc(4), tabs: theirs });
+      const one = waitingWindow(owner, isPaired);
+      one.edit([shownIn("a", "near"), { ...paneTab("c"), label: "ours" }]);
+      one.answer();
+      await settle();
+      expect(one.shown.tabs).toEqual(theirs);
+      expect(owner.stored()).toEqual({ ...emptyDoc(4), tabs: theirs });
+      one.loop.stop();
+    });
+
+    it("writes nothing for an old layout that nobody edited", async () => {
+      const theirs = [paneTab("c"), shownIn("a", "other")];
+      const owner = ownerMock({ ...emptyDoc(4), tabs: theirs });
+      owner.running.delete("b");
+      const one = waitingWindow(owner, isPaired);
+      one.answer();
+      await settle();
+      expect(one.shown.tabs).toEqual(theirs);
+      expect(owner.stored()).toEqual({ ...emptyDoc(4), tabs: theirs });
+      one.loop.stop();
+    });
+
+    it("counts an edit made before the loop began", async () => {
+      const owner = ownerMock({ ...emptyDoc(4), tabs: start });
+      const edited = [shownIn("a", "near"), paneTab("c")];
+      const one = waitingWindow(owner, isPaired, { start }, edited);
+      one.answer();
+      await settle();
+      expect(one.shown.tabs).toEqual(edited);
+      expect(owner.stored().tabs).toEqual(edited);
+      one.loop.stop();
+    });
   });
 });
 

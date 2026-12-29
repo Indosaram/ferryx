@@ -12,6 +12,7 @@ import {
   type RecoveryOutcome,
 } from "./sessionRecovery";
 import { noteRecovery } from "./recoveryPerf";
+import { isPendingSshSessionId } from "./remoteProject";
 
 /** Whether the pane is over for good: closed on its target, or ended in a way its target never takes back. */
 export function endedForGood(paired: PairedSessionStatus): boolean {
@@ -52,7 +53,8 @@ export const SSH_PAUSED_PROBE_INTERVAL_MS = 30_000;
  * every handover route (serialized against retained-session drain), and each attempt already
  * re-probes after a retry. A daemon that forgot the session (closed elsewhere, lost record) can
  * never reattach it, so waiting on it only leaves the pane dead; once confirmed, the pane takes the
- * same standby path as a remote exit and its agent resumes on the same host.
+ * same standby path as a remote exit and its agent resumes on the same host. A pending pane has no
+ * session here to miss: its document, not this daemon, says what became of it.
  */
 export const SSH_MISSING_CONFIRMATIONS = 2;
 
@@ -371,7 +373,7 @@ export function startSshRecovery(options: {
         await reconcile(probedStatus, undefined, probedStatus);
         return;
       }
-      if (probedStatus.state === "missing") {
+      if (probedStatus.state === "missing" && !isPendingSshSessionId(backendId)) {
         const streak = (missingStreaks.get(backendId) ?? 0) + 1;
         missingStreaks.set(backendId, streak);
         if (streak >= SSH_MISSING_CONFIRMATIONS) {
@@ -664,7 +666,7 @@ export function startSshRecovery(options: {
             return { kind: "retryable", reason: "transport" };
           }
 
-          if (probedStatus.state !== "missing") {
+          if (probedStatus.state !== "missing" || isPendingSshSessionId(backendId)) {
             missingStreaks.delete(backendId);
             return { kind: "retryable", reason: "transport" };
           }
