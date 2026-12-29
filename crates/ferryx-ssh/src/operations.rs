@@ -156,7 +156,10 @@ pub fn shell_plan(
                     .into(),
             };
             let script = format!(
-                "{state} $env:FERRYX_AGENT_STATE_SOCKET=$null; $env:FERRYX_SESSION_ID={}; Set-Location -LiteralPath {}",
+                "if (-not $env:COLORTERM) {{ $env:COLORTERM='truecolor' }}; \
+                 if (-not $env:TERM_PROGRAM) {{ $env:TERM_PROGRAM='ghostty' }}; \
+                 if (-not $env:PI_IMAGE_PROTOCOL) {{ $env:PI_IMAGE_PROTOCOL='kitty' }}; \
+                 {state} $env:FERRYX_AGENT_STATE_SOCKET=$null; $env:FERRYX_SESSION_ID={}; Set-Location -LiteralPath {}",
                 powershell_data(session_id), powershell_data(root)
             );
             direct::ssh_plan(host, environment.executor.command_mode(&script, true), true)
@@ -1053,6 +1056,18 @@ mod forwarding_tests {
         );
         assert!(
             script.contains("$env:FERRYX_AGENT_STATE_TOKEN=$null"),
+            "{script}"
+        );
+        assert!(
+            script.contains("if (-not $env:COLORTERM) { $env:COLORTERM='truecolor' }"),
+            "{script}"
+        );
+        assert!(
+            script.contains("if (-not $env:TERM_PROGRAM) { $env:TERM_PROGRAM='ghostty' }"),
+            "{script}"
+        );
+        assert!(
+            script.contains("if (-not $env:PI_IMAGE_PROTOCOL) { $env:PI_IMAGE_PROTOCOL='kitty' }"),
             "{script}"
         );
         assert!(

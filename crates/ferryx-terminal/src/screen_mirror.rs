@@ -301,6 +301,10 @@ impl ScreenMirror {
         // Direct PTY writes stay suppressed; captured replies are returned out-of-band by
         // `take_program_status` only when explicitly enabled for live chunks.
         terminal.set_pty_writes_suppressed(true);
+        if let Err(error) = terminal.resize(cols, rows, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
+            tracing::warn!(%error, cols, rows, "screen mirror initial cell metrics rejected");
+            return None;
+        }
         if let Err(error) = terminal.set_scrollback_limit_lines(Some(MIRROR_SCROLLBACK_LINES)) {
             tracing::warn!(%error, "screen mirror scrollback limit rejected");
             return None;
@@ -1147,6 +1151,32 @@ mod tests {
             mirror.take_program_status().replies.is_empty(),
             "disabling capture stops daemon VT query replies"
         );
+    }
+
+    #[test]
+    fn screen_mirror_answers_xtversion_kitty_graphics_and_cell_size_for_paired_hosts() {
+        let mut mirror = ScreenMirror::new(80, 24).expect("screen mirror");
+        mirror.set_vt_query_reply_capture(true);
+
+        // Live queries from a paired-host TUI (XTVERSION, Kitty graphics support, CSI 16 t).
+        mirror.feed(b"\x1b[>0q\x1b_Ga=q,f=32,s=1,v=1,i=31;AAAAAA==\x1b\\\x1b[16t");
+        let expected_xtversion = format!(
+            "\x1bP>|{}\x1b\\",
+            ferryx_native_vt::bell::TERMINAL_XTVERSION
+        )
+        .into_bytes();
+        assert_eq!(
+            mirror.take_program_status().replies,
+            vec![
+                expected_xtversion,
+                b"\x1b_Gi=31;OK\x1b\\".to_vec(),
+                format!("\x1b[6;{CELL_HEIGHT_PX};{CELL_WIDTH_PX}t").into_bytes(),
+            ]
+        );
+
+        // Replay must never emit synthetic replies.
+        mirror.feed_replay(b"\x1b[>0q\x1b_Ga=q,f=32,s=1,v=1,i=31;AAAAAA==\x1b\\\x1b[16t");
+        assert!(mirror.take_program_status().replies.is_empty());
     }
 
     #[test]

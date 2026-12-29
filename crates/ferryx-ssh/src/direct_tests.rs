@@ -387,7 +387,10 @@ fn startup_plan_honors_saved_options_and_quotes_remote_root() {
     assert_eq!(plan.args[plan.args.len() - 2], "user@example.test");
     assert_eq!(
         plan.args.last().unwrap(),
-        "cd '/srv/project'\\''s space' && exec \"${SHELL:-/bin/sh}\" -l"
+        "[ -n \"${COLORTERM:-}\" ] || export COLORTERM=truecolor; \
+         [ -n \"${TERM_PROGRAM:-}\" ] || export TERM_PROGRAM=ghostty; \
+         [ -n \"${PI_IMAGE_PROTOCOL:-}\" ] || export PI_IMAGE_PROTOCOL=kitty; \
+         cd '/srv/project'\\''s space' && exec \"${SHELL:-/bin/sh}\" -l"
     );
 }
 
@@ -767,6 +770,70 @@ fn forwarded_remote_shell_gets_herdr_env_unless_real_herdr_owns_it() {
     assert!(
         env.lines().any(|l| l == "HERDR_PANE_ID=herdr-pane-3"),
         "{env}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_ssh_shell_exports_terminal_capabilities_unless_already_set() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().to_str().unwrap().to_string();
+    std::fs::write(fixture.path().join(".profile"), "env\nexit 0\n").unwrap();
+    let plan = shell_plan_with_session(&host(), &root, Some("session-123"), None).expect("plan");
+    let remote_cmd = plan.args.last().unwrap().clone();
+    let env_of = |overrides: &[(&str, &str)]| {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", &remote_cmd])
+            .env("HOME", fixture.path())
+            .env("SHELL", "/bin/sh")
+            .env_remove("ENV")
+            .stdin(std::process::Stdio::null())
+            .env_remove("COLORTERM")
+            .env_remove("TERM_PROGRAM")
+            .env_remove("PI_IMAGE_PROTOCOL");
+        for (key, value) in overrides {
+            command.env(*key, *value);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let defaults = env_of(&[]);
+    assert!(
+        defaults.lines().any(|l| l == "COLORTERM=truecolor"),
+        "{defaults}"
+    );
+    assert!(
+        defaults.lines().any(|l| l == "TERM_PROGRAM=ghostty"),
+        "{defaults}"
+    );
+    assert!(
+        defaults.lines().any(|l| l == "PI_IMAGE_PROTOCOL=kitty"),
+        "{defaults}"
+    );
+
+    let preserved = env_of(&[
+        ("COLORTERM", "24bit"),
+        ("TERM_PROGRAM", "custom-term"),
+        ("PI_IMAGE_PROTOCOL", "none"),
+    ]);
+    assert!(
+        preserved.lines().any(|l| l == "COLORTERM=24bit"),
+        "{preserved}"
+    );
+    assert!(
+        preserved.lines().any(|l| l == "TERM_PROGRAM=custom-term"),
+        "{preserved}"
+    );
+    assert!(
+        preserved.lines().any(|l| l == "PI_IMAGE_PROTOCOL=none"),
+        "{preserved}"
     );
 }
 

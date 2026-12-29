@@ -591,3 +591,54 @@ async fn spawned_pty_advertises_truecolor_support() {
         "a PTY must advertise truecolor so agent TUIs keep their full palette"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawned_pty_advertises_ghostty_and_kitty_without_desktop_features() {
+    async fn capture(overrides: &[(&str, &str)]) -> String {
+        let manager = PtyManager::new();
+        let mut cmd = test_shell();
+        cmd.args([
+            "-c",
+            "printf 'TP<%s>PIP<%s>END' \"$TERM_PROGRAM\" \"$PI_IMAGE_PROTOCOL\"",
+        ]);
+        cmd.env_remove("TERM_PROGRAM");
+        cmd.env_remove("PI_IMAGE_PROTOCOL");
+        for (key, value) in overrides {
+            cmd.env(*key, *value);
+        }
+        let (_session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn");
+
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    seen.push_str(&String::from_utf8_lossy(&chunk));
+                    if seen.contains("END") {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        seen
+    }
+
+    let default_env = capture(&[]).await;
+    assert!(
+        default_env.contains("TP<ghostty>PIP<kitty>END"),
+        "expected default Ghostty/Kitty env on headless daemon PTY, got {default_env:?}"
+    );
+
+    let custom_env = capture(&[
+        ("TERM_PROGRAM", "custom-term"),
+        ("PI_IMAGE_PROTOCOL", "none"),
+    ])
+    .await;
+    assert!(
+        custom_env.contains("TP<custom-term>PIP<none>END"),
+        "expected explicit overrides to be preserved, got {custom_env:?}"
+    );
+}
