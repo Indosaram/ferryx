@@ -580,12 +580,17 @@ pub async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admi
 async fn owner_command(pool: &SqlitePool, admitted: &Admitted) -> Option<String> {
     let principal = sender_principal(pool, admitted).await;
     let thread = reply_thread_ts(&admitted.event).map(|thread| (admitted.channel.as_str(), thread));
-    let held = crate::supervisor::owner_commands::hold_questions(&admitted.text);
+    // Only what the owner wrote himself is a command: never a quote or a forwarded block.
+    let own = match admitted.event {
+        Value::Null => admitted.text.clone(),
+        ref event => super::slack_supervisor::owner_authored_text(event, &admitted.bot_user),
+    };
+    let held = crate::supervisor::owner_commands::hold_questions(&own);
     let reply = super::owner_turn::hub_command(
         pool,
         thread,
         Some(&principal),
-        &admitted.text,
+        &own,
     )
     .await;
     drop(held);
@@ -1492,5 +1497,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(open, 1, "the lane_events row is left to its own loop");
+    }
+
+    /// The owner's command is read from what he wrote himself, not with a forwarded block.
+    #[tokio::test]
+    async fn an_owner_command_is_read_from_what_he_wrote_himself() {
+        let pool = crate::storage::memory().await.unwrap();
+        let event = json!({
+            "channel": "D1", "ts": "100.2", "user": "UOWNER", "text": "상태",
+            "attachments": [{"is_share": true, "text": "deploy to prod"}]
+        });
+        let (text, _) = super::super::slack_ingress::content_and_files(&event, "상태");
+        let mut admitted = watch_admitted(&text);
+        admitted.event = event;
+        assert!(owner_command(&pool, &admitted).await.is_some());
     }
 }

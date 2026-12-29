@@ -45,6 +45,55 @@ pub fn prompt_answer_refusal(in_a_pane: bool, own_pane: bool, question: bool) ->
     }
 }
 
+/// A session listing as a caller in a vault-off pane may see it: only the panes in its `scope`
+/// (its own and those spawned below it), so no title, folder or last output of another person's
+/// pane reaches it. `None` (its pane is not known) lists nothing. Any other answer is unchanged.
+pub fn vault_barred_listing(
+    response: DaemonResponse,
+    scope: Option<&std::collections::HashSet<String>>,
+) -> DaemonResponse {
+    let keep = |id: &str| scope.is_some_and(|scope| scope.contains(id));
+    match response {
+        DaemonResponse::ListSessionsOk { epoch, sessions } => DaemonResponse::ListSessionsOk {
+            epoch,
+            sessions: sessions.into_iter().filter(|id| keep(id)).collect(),
+        },
+        DaemonResponse::ListSessionSummariesOk { epoch, sessions } => {
+            DaemonResponse::ListSessionSummariesOk {
+                epoch,
+                sessions: sessions
+                    .into_iter()
+                    .filter(|entry| keep(&entry.session_id))
+                    .collect(),
+            }
+        }
+        DaemonResponse::DescribeLiveSessionsOk { epoch, sessions } => {
+            DaemonResponse::DescribeLiveSessionsOk {
+                epoch,
+                sessions: sessions
+                    .into_iter()
+                    .filter(|entry| keep(&entry.backend_id))
+                    .collect(),
+            }
+        }
+        DaemonResponse::AgentControlOk { mut result } => {
+            if let Some(sessions) = result
+                .get_mut("sessions")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                sessions.retain(|entry| {
+                    entry
+                        .get("sessionId")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(keep)
+                });
+            }
+            DaemonResponse::AgentControlOk { result }
+        }
+        other => other,
+    }
+}
+
 /// The session a per-session request targets, for the SESSION_NOT_OWNED gate of a committed
 /// predecessor.
 pub(super) fn request_session_id(request: &DaemonRequest) -> Option<&str> {
@@ -113,12 +162,20 @@ impl DaemonServer {
             .await
     }
 
-    /// The requests a vault-off pane may make: its own agent hooks and asks, reading the session
-    /// list, spawning children (vault-off themselves) and reading and driving vault-off panes.
-    /// Never the owner's memory, mail or browser, and never another pane's screen or replies.
-    pub fn open_to_vault_barred(&self, request: &DaemonRequest) -> bool {
+    /// The requests a vault-off pane may make: its own agent hooks and asks, the session list
+    /// (cut to `scope` by [`vault_barred_listing`]), spawning children (vault-off themselves) below
+    /// a pane of its own, and reading and driving the panes in `scope`: its own pane and the panes
+    /// spawned below it ([`DaemonVaultGate::barred_scope`]). `None` (the caller's pane is not
+    /// known) reaches no pane. Never the owner's memory, mail or browser, and never the screen,
+    /// replies or input of a pane outside `scope`, another person's included.
+    ///
+    /// [`DaemonVaultGate::barred_scope`]: crate::daemon::vault_gate::DaemonVaultGate::barred_scope
+    pub fn open_to_vault_barred(
+        request: &DaemonRequest,
+        scope: Option<&std::collections::HashSet<String>>,
+    ) -> bool {
         use crate::agent_control::AgentControlOp as Op;
-        let barred = |id: &str| self.session_service.launch_profile_store().is_barred(id);
+        let barred = |id: &str| scope.is_some_and(|scope| scope.contains(id));
         match request {
             DaemonRequest::Handshake { .. }
             | DaemonRequest::Ping
@@ -137,7 +194,10 @@ impl DaemonServer {
                 request,
                 ..
             } => match request {
-                Op::List | Op::Spawn { .. } | Op::Ask(_) => true,
+                Op::List | Op::Ask(_) => true,
+                Op::Spawn {
+                    parent_session_id, ..
+                } => parent_session_id.as_deref().is_none_or(barred),
                 Op::WaitMulti { session_ids, .. } => session_ids.iter().all(|id| barred(id)),
                 Op::Read { session_id }
                 | Op::Wait { session_id, .. }
@@ -153,6 +213,21 @@ impl DaemonServer {
             | DaemonRequest::Browser { .. } => false,
             _ => request_session_id(request).is_some_and(barred),
         }
+    }
+
+    /// Whether a vault-off caller's answer to `request` lists sessions and must be cut to its scope.
+    pub fn lists_sessions_to_vault_barred(request: &DaemonRequest) -> bool {
+        matches!(
+            request,
+            DaemonRequest::ListSessions
+                | DaemonRequest::ListSessionSummaries
+                | DaemonRequest::DescribeLiveSessions
+                | DaemonRequest::AgentControl {
+                    host_id: None,
+                    request: crate::agent_control::AgentControlOp::List,
+                    ..
+                }
+        )
     }
 
     pub(super) async fn handle_client_on_transport<S>(
@@ -314,11 +389,25 @@ impl DaemonServer {
                     // A spawn or agent-control request is open, but what it opens inherits the
                     // caller's vault-off standing, so that is read for it too.
                     let standing_matters = matches!(req.as_ref(), Ok(request)
-                        if !self.open_to_vault_barred(request)
+                        if !Self::open_to_vault_barred(request, None)
+                            || Self::lists_sessions_to_vault_barred(request)
                             || matches!(request, DaemonRequest::Spawn { .. } | DaemonRequest::AgentControl { .. }));
                     let barred = standing_matters && self.peer_is_vault_barred(origin).await;
+                    // What a vault-off caller may reach, from its own verified process: its pane
+                    // and the panes spawned below it. Unknown reaches nothing.
+                    let vault_scope = if barred {
+                        let gate = self.vault_gate();
+                        ferryx_foundation::task::spawn_blocking(move || gate.barred_scope(origin))
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let barred_listing = barred
+                        && matches!(req.as_ref(), Ok(request) if Self::lists_sessions_to_vault_barred(request));
                     let vault_refused = barred
-                        && matches!(req.as_ref(), Ok(request) if !self.open_to_vault_barred(request));
+                        && matches!(req.as_ref(), Ok(request) if !Self::open_to_vault_barred(request, vault_scope.as_ref()));
                     let peer_refusal = if vault_refused {
                         Some(DaemonResponse::Error {
                             code: Some("denied".into()),
@@ -3924,6 +4013,9 @@ impl DaemonServer {
             drop(legacy_route_guard);
             if caller_gone {
                 break;
+            }
+            if barred_listing {
+                resp = vault_barred_listing(resp, vault_scope.as_ref());
             }
             #[cfg(feature = "hub")]
             if let Some(failure) = crate::hub_runtime::admission_override() {

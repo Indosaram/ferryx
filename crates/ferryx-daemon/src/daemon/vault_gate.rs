@@ -55,7 +55,70 @@ impl PeerGate for DaemonVaultGate {
     }
 }
 
+/// `own` and every pane spawned below it, directly or through its children, from each pane's
+/// spawn parent.
+pub fn pane_and_descendants<'a>(
+    own: &str,
+    parents: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> HashSet<String> {
+    let parents: Vec<(&str, &str)> = parents.into_iter().collect();
+    let mut scope = HashSet::from([own.to_string()]);
+    loop {
+        let before = scope.len();
+        for (child, parent) in &parents {
+            if scope.contains(*parent) {
+                scope.insert((*child).to_string());
+            }
+        }
+        if scope.len() == before {
+            return scope;
+        }
+    }
+}
+
 impl DaemonVaultGate {
+    /// The panes a caller in a vault-off pane may reach: the one pane its process runs in and the
+    /// panes spawned below it. `None` when the daemon cannot tell which vault-off pane that is (the
+    /// process cannot be read, or it sits in none or in more than one), which refuses. Judged from
+    /// the connection's kernel-verified process, never from anything the request names. Blocking.
+    pub fn barred_scope(&self, origin: PeerOrigin) -> Option<HashSet<String>> {
+        if !matches!(origin, PeerOrigin::Process(_)) {
+            return None;
+        }
+        #[cfg(windows)]
+        let table = super::supervisor_peer_win::sys::SystemWinProcs::snapshot()?;
+        #[cfg(not(windows))]
+        let table = supervisor_peer::SystemProcs;
+        // A process that cannot be read, or whose pid was reused, is placed in no pane.
+        if supervisor_peer::refusal(origin, &PaneSet::default(), &table).is_some() {
+            return None;
+        }
+        let mut inside = self
+            .terminal_service
+            .list_sessions()
+            .into_iter()
+            .filter(|id| self.launch_profiles.is_barred(id))
+            .filter(|id| {
+                self.terminal_service
+                    .get_session(id)
+                    .and_then(|session| session.pid())
+                    .is_some_and(|pid| {
+                        supervisor_peer::refusal(origin, &PaneSet::of([pid], &table), &table)
+                            .is_some()
+                    })
+            });
+        let (Some(own), None) = (inside.next(), inside.next()) else {
+            return None;
+        };
+        let recorded = self.session_metadata.read();
+        Some(pane_and_descendants(
+            &own,
+            recorded.iter().filter_map(|(id, meta)| {
+                Some((id.as_str(), meta.lineage.as_ref()?.parent.as_str()))
+            }),
+        ))
+    }
+
     /// Where `origin` stands for the vault, from the panes as they are now. Blocking.
     pub fn standing(&self, origin: PeerOrigin, principal: Option<&str>) -> PeerStanding {
         let PeerOrigin::Process(peer) = origin else {
