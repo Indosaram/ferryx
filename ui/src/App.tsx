@@ -270,7 +270,7 @@ import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLi
 import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
-import { followUnattachedPanes, isUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
+import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
 import { isOwnerManagedPane } from "./lib/paneContinuity";
 import { beginConversationAttempt, reconnectAgentSession, type ConversationAttempt } from "./lib/agentReconnect";
 import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
@@ -1790,8 +1790,8 @@ function WorkspaceApp({
   /** The paired project whose last listing failed. */
   const failedPairedListingRef = useRef<string | null>(null);
   const [slowConnect, setSlowConnect] = useState(false);
-  /** The paired project whose worktree listing is taking long. */
-  const [slowPairedListing, setSlowPairedListing] = useState<string | null>(null);
+  /** Worktree listings of paired projects that are taking long; several can overlap. */
+  const [slowPairedListings, setSlowPairedListings] = useState<readonly { workspaceId: string }[]>([]);
   const triggerManualRegistrationRetry = useCallback(() => {
     registrationRetryStateRef.current = null;
     setRegistrationError(null);
@@ -2117,9 +2117,9 @@ function WorkspaceApp({
       ? {
           ensureTerminalEvents,
           listWorktrees: async () => {
-            const { workspaceId } = activeProject;
+            const listing = { workspaceId: activeProject.workspaceId };
             // The project can already be open with its saved tabs, so a long wait is explained here.
-            const slow = setTimeout(() => setSlowPairedListing(workspaceId), SLOW_CONNECT_NOTICE_MS);
+            const slow = setTimeout(() => setSlowPairedListings((current) => [...current, listing]), SLOW_CONNECT_NOTICE_MS);
             return listPairedProjectWorktrees(activeProject).then((listed) => {
               // Whatever asked again, an answer ends the failure.
               if (listed && failedPairedListingRef.current === activeProject.workspaceId) {
@@ -2144,7 +2144,7 @@ function WorkspaceApp({
               throw error;
             }).finally(() => {
               clearTimeout(slow);
-              setSlowPairedListing((current) => current === workspaceId ? null : current);
+              setSlowPairedListings((current) => current.includes(listing) ? current.filter((other) => other !== listing) : current);
             });
           },
           onWorktreeChanged,
@@ -3242,19 +3242,10 @@ function WorkspaceApp({
           return () => {};
         }
         if (project.target?.kind === "pairedDaemon" && isUnadoptedPane(session)) {
-          let waiting = true;
-          onResult({ kind: "pending" });
-          void followUnattachedPanes(
+          return retryUnadoptedPane(
             { getState: workspaceStateFor, dispatch: dispatchToWorkspace },
-            project.target.hostId,
-            () => projectsRef.current,
-          ).catch((error: unknown) => console.warn("Could not adopt a paired pane:", error)).then(() => {
-            if (!waiting) return;
-            const latest = sessionsOf()[sessionId];
-            onResult({ kind: !latest || latest.lifecycle === "exited" ? "exited"
-              : latest.backendSessionId === session.backendSessionId ? "cancelled" : "rebound" });
-          });
-          return () => { waiting = false; };
+            project.target.hostId, () => projectsRef.current, session, onResult,
+          );
         }
         const captured = {
           workspaceId: project.workspaceId,
@@ -8059,7 +8050,8 @@ function WorkspaceApp({
   const activeRegistrationError = registrationError?.workspaceId === activeProject.workspaceId
     ? projectConnectFailureCopy(registrationError, activeMachineLabel)
     : undefined;
-  const slowConnectNotice = (slowConnect && connectingToMachine) || slowPairedListing === activeProject.workspaceId
+  const slowConnectNotice = (slowConnect && connectingToMachine) ||
+    slowPairedListings.some((listing) => listing.workspaceId === activeProject.workspaceId)
     ? `${activeMachineLabel} isn't answering yet. Ferryx is still trying.`
     : undefined;
   const permissionsSummary = useMemo(() => {

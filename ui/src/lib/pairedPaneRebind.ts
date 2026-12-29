@@ -3,7 +3,7 @@
  * one loss, so they all come through here and share one answer. Nothing is ever spawned.
  */
 import { remoteHostStore } from "../state/remoteHostStore";
-import type { WorkspaceAction, WorkspaceState } from "../state/workspaceStore";
+import type { LocalRecoveryAdmissionResult, WorkspaceAction, WorkspaceState } from "../state/workspaceStore";
 import { getInPlaceRestartStartup } from "./agentResumeAffordance";
 import {
   findReplacementRow,
@@ -290,6 +290,27 @@ export function followUnattachedPanes(
     } while (read.again);
   })().finally(() => ownerReads.delete(hostId));
   return read.done;
+}
+
+/** The user's Retry of a pane without a proxy: asks its owner again. Returns how to stop listening. */
+export function retryUnadoptedPane(
+  context: PairedPaneContext,
+  hostId: string,
+  listProjects: () => readonly PairedPaneProject[],
+  session: TerminalSession,
+  onResult: (result: LocalRecoveryAdmissionResult) => void,
+): () => void {
+  let waiting = true;
+  onResult({ kind: "pending" });
+  void followUnattachedPanes(context, hostId, listProjects)
+    .catch((error: unknown) => console.warn("Could not adopt a paired pane:", error))
+    .then(() => {
+      if (!waiting) return;
+      const latest = context.getState(session.workspaceId)?.sessions[session.id];
+      onResult({ kind: !latest || latest.lifecycle === "exited" ? "exited"
+        : latest.backendSessionId === session.backendSessionId ? "cancelled" : "rebound" });
+    });
+  return () => { waiting = false; };
 }
 
 async function readUnattachedPanes(

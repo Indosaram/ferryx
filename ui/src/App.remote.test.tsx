@@ -1055,6 +1055,39 @@ describe("App SSH project lifecycle", () => {
       expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
     });
 
+    it("keeps explaining a listing that still waits when an older one ends first", async () => {
+      savePanes();
+      native.listPairedProjectWorktrees.mockResolvedValue(null);
+      setHost(true);
+      seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, paired], paired.workspaceId);
+      await mount();
+      await waitFor(() => expect(screen.getByTestId("active-tab")).toHaveTextContent("tab-root"));
+
+      vi.useFakeTimers();
+      const select = (workspaceId: string) => act(async () => {
+        native.remoteSelection!({ workspaceId });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const listAgain = () => act(async () => { fireEvent.focus(window); await vi.advanceTimersByTimeAsync(0); });
+      const older = deferred<Worktree[] | null>();
+      native.listPairedProjectWorktrees.mockReturnValue(older.promise);
+      await listAgain();
+      // Leaving the project and coming back lists it anew while the older listing still waits.
+      await select("local");
+      native.listPairedProjectWorktrees.mockResolvedValue(null);
+      await select(paired.workspaceId);
+      const newer = deferred<Worktree[] | null>();
+      native.listPairedProjectWorktrees.mockReturnValue(newer.promise);
+      await listAgain();
+      await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+      expect(screen.getByTestId("remote-registration-error")).toHaveTextContent("host-a isn't answering yet");
+
+      await act(async () => { older.resolve(null); await vi.advanceTimersByTimeAsync(1_000); });
+      expect(screen.getByTestId("remote-registration-error")).toHaveTextContent("host-a isn't answering yet");
+      await act(async () => { newer.resolve(null); await vi.advanceTimersByTimeAsync(1_000); });
+      expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+    });
+
     it("keeps the paired bootstraps behind the restore of a local project", async () => {
       const saved = deferred<null>();
       native.loadSession.mockReturnValueOnce(saved.promise);
