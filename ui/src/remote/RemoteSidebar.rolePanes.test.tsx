@@ -1,5 +1,5 @@
 // The phone home pins the supervisor's pane on top and names the role panes the hub launched.
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RolePane } from "../lib/rolePanes";
@@ -7,6 +7,7 @@ import { pinnedSupervisor, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
+import type { RemoteWorktreeRowActions } from "./useRemoteWorktreeActions";
 
 const ROWS = [{ workspaceId: "ws-ferryx", slug: "main", label: "main", projectLabel: "ferryx" }];
 
@@ -79,5 +80,31 @@ describe("phone home role panes", () => {
       onSelectSession={() => undefined} view="worktrees" rolePanes={{ supervisorMachineId: "hub-mac" }} />);
     expect(screen.getByTestId("remote-sidebar-session-row")).toHaveTextContent("nightly digest · other-pc");
     expect(screen.queryByTestId("remote-sidebar-stop-supervisor")).toBeNull();
+  });
+
+  it("keeps the worktree and project actions beside the pinned supervisor, and a worktree reset leaves the supervisor alone", () => {
+    const onResetAgentState = vi.fn();
+    const actions: RemoteWorktreeRowActions = {
+      capabilitiesOf: () => ["agentStateResetV1", "machineWorkspaceV1"],
+      onLaneAction: vi.fn(),
+      onResetAgentState,
+      onProjectMenuAction: vi.fn(),
+    };
+    const hub = machine("hub-mac", [
+      session("hub-mac", "sup", { role: "supervisor" }),
+      session("hub-mac", "chan", { role: "channel", name: "slack:#ops" }),
+    ]);
+    render(<RemoteSidebar sections={[hub]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees" worktreeActions={actions}
+      rolePanes={{ supervisorMachineId: "hub-mac", onStopSupervisor: vi.fn() }} />);
+
+    expect(screen.getByTestId("remote-sidebar-pinned-supervisor")).toHaveTextContent("Supervisor");
+    expect(screen.getByRole("button", { name: "Project actions for ferryx" })).toBeInTheDocument();
+
+    const row = screen.getAllByTestId("remote-sidebar-row").find((candidate) => candidate.textContent?.includes("slack:#ops"))!;
+    fireEvent.contextMenu(row);
+    const sheet = screen.getByTestId("remote-worktree-actions-sheet");
+    fireEvent.click(within(sheet).getByTestId("remote-worktree-action-reset-agent-state"));
+    expect(onResetAgentState).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ machineId: "hub-mac" }), ["chan"]);
   });
 });

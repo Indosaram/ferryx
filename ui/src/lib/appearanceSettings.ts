@@ -27,10 +27,6 @@ import { loadThemeBackgroundUrl, subscribeThemeBackgrounds } from "./themeBackgr
 export type AppearanceTheme = "charcoal" | "dark" | "light" | "system";
 export type AppearanceMode = "system" | "light" | "dark";
 
-export const MIN_GLASS_OPACITY = 40;
-export const MAX_GLASS_OPACITY = 100;
-export const DEFAULT_GLASS_OPACITY = 80;
-
 export const MIN_APPEARANCE_CONTRAST = 50;
 export const MAX_APPEARANCE_CONTRAST = 200;
 export const DEFAULT_APPEARANCE_CONTRAST = 100;
@@ -40,7 +36,6 @@ export type AppearanceSettingsState = {
   customThemes: ThemeDocumentV1[];
   activeCustomThemeId: string | null;
   themeHalves?: ThemeHalves;
-  glassOpacity?: number;
   appearanceContrast?: number;
   appearanceSource?: "user" | "environment";
   legacyCssDropped?: boolean;
@@ -70,7 +65,6 @@ const APPEARANCE_OWNERSHIP_FIELDS = [
   "activeCustomThemeId",
   "themeHalves",
   "customThemes",
-  "glassOpacity",
   "appearanceContrast",
 ] as const;
 export type AppearanceSettingsLoadResult = {
@@ -226,12 +220,6 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
     } else invalidThemes.push({ raw: row, errors: [{ path: "invalidThemes", message: "Malformed saved theme diagnostic." }] });
   }
   const themeHalves = normalizeThemeHalves(source.themeHalves);
-  const glassOpacity = normalizeBoundedInt(
-    source.glassOpacity,
-    MIN_GLASS_OPACITY,
-    MAX_GLASS_OPACITY,
-    DEFAULT_GLASS_OPACITY,
-  );
   const appearanceContrast = normalizeBoundedInt(
     source.appearanceContrast,
     MIN_APPEARANCE_CONTRAST,
@@ -250,7 +238,6 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
     activeCustomThemeId: activeId,
     syncSystemAccent: source.syncSystemAccent === true,
     ...(themeHalves ? { themeHalves } : {}),
-    ...(glassOpacity !== undefined ? { glassOpacity } : {}),
     ...(appearanceContrast !== undefined ? { appearanceContrast } : {}),
     ...(source.appearanceSource === "user" || source.appearanceSource === "environment" ? { appearanceSource: source.appearanceSource } : {}),
     ...(legacyCssDropped ? { legacyCssDropped: true } : {}),
@@ -603,9 +590,7 @@ export function applyAppearanceSettings(
   root.style.colorScheme = isLight ? "light" : "dark";
   root.classList.toggle("dark", !isLight);
 
-  const glassOpacity = settings.glassOpacity ?? DEFAULT_GLASS_OPACITY;
   const contrast = settings.appearanceContrast ?? DEFAULT_APPEARANCE_CONTRAST;
-  root.style.setProperty("--glass-opacity", `${glassOpacity}%`);
   root.style.setProperty("--glass-blur", isLight ? "12px" : "16px");
   root.style.setProperty("--glass-saturation", isLight ? "1.14" : "1.08");
   root.style.setProperty("--appearance-contrast-base", `${Math.min(contrast, 100)}%`);

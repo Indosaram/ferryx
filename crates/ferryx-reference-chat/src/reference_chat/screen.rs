@@ -276,6 +276,8 @@ mod tests {
             rows,
             cursor: cursor(),
             lines,
+            bracketed_paste: None,
+            search: None,
         }
     }
 
@@ -368,6 +370,7 @@ mod tests {
             vec![RemoteGridLine {
                 index: 1,
                 runs: vec![run("second", 6), run("   ", 3)],
+                wrapped: false,
             }],
         );
         // Row 0 was not named, so it stays blank instead of shifting "second" upward.
@@ -378,6 +381,7 @@ mod tests {
             vec![RemoteGridLine {
                 index: 0,
                 runs: vec![run("only", 4)],
+                wrapped: false,
             }],
         );
         assert_eq!(render_reference_screen_text(&trailing_blank_rows), "only");

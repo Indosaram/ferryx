@@ -43,7 +43,6 @@ const readyState: FilePreviewState = {
   source: { leafId: "preview-1", sessionId: "preview-1", backendSessionId: "back-1", workspaceId: null },
   request: { path: "a.txt", backendSessionId: "back-1", line: null, col: null },
   payload: readyPayload,
-  remainingChildHandles: 32,
   notice: null,
 };
 

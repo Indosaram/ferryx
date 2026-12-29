@@ -168,11 +168,6 @@ fn tm_golden_wire_fixture_round_trips_and_omits_unset_optional_fields() {
     let full: MutationFailedEvent =
         assert_golden_round_trip(&golden["mutationFailedEvent"]["full"]);
     assert_eq!(full.rollback_revision, Some(41));
-    let receipt: GitWriteReceipt = assert_golden_round_trip(&golden["gitWriteReceipt"]);
-    assert_eq!(
-        (receipt.op, receipt.status),
-        (GitWriteOp::Push, GitWriteStatus::Applied)
-    );
 
     let states = golden["canonicalDeliveryStates"]
         .as_array()
@@ -196,9 +191,6 @@ fn tm_payloads_missing_a_request_id_are_refused_without_panicking() {
         json!({"requestId": " ", "kind": "layoutPut", "code": "X", "message": "m"})
     )
     .is_err());
-    let mut receipt = tm_golden()["gitWriteReceipt"].clone();
-    receipt.as_object_mut().unwrap().remove("requestId");
-    assert!(serde_json::from_value::<GitWriteReceipt>(receipt).is_err());
     assert!(
         serde_json::from_value::<ferryx_daemon_client::daemon::protocol::CommitOwnerResolveReq>(
             json!({"repoId": "repo-1", "commitSha": "abc"})

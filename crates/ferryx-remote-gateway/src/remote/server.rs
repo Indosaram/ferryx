@@ -9,7 +9,9 @@ use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteB
 use crate::remote::browser_protocol::ServerMessage;
 use crate::remote::browser_security::sanitize_public_string;
 use crate::remote::browser_ws::BrowserWsSession;
-use crate::remote::mirror::{GridSource, RemoteTerminalMirror, SharedGridMirror};
+use crate::remote::mirror::{
+    search_result_text, search_view_text, GridSource, RemoteTerminalMirror, SharedGridMirror,
+};
 use crate::remote::protocol::RemoteGridFrame;
 pub use crate::remote::protocol::RemoteTerminalTabInfo as RemoteTerminalTab;
 use crate::remote::protocol::{
@@ -555,6 +557,26 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/workspace/worktrees/status",
             get(worktree_status_boundary),
         )
+        .route(
+            "/api/v1/workspace/worktrees/restore",
+            post(super::workspace_api::worktrees::restore_worktree),
+        )
+        .route(
+            "/api/v1/workspace/worktrees/lane",
+            post(super::workspace_api::worktrees::lane_action),
+        )
+        .route(
+            "/api/v1/workspace/ssh-worktrees",
+            axum::routing::delete(super::workspace_api::ssh_worktrees::delete),
+        )
+        .route(
+            "/api/v1/workspace/ssh-worktrees/status",
+            get(super::workspace_api::ssh_worktrees::delete_status),
+        )
+        .route(
+            "/api/v1/workspace/sessions/{sessionId}/agent-state/reset",
+            post(super::workspace_api::worktrees::reset_agent_state),
+        )
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}/revoke", post(revoke_device))
         .route(
@@ -680,30 +702,13 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/agent-history/search",
             get(agent_history_search_route),
         )
-        .route(
-            "/api/v1/worktrees/commit",
-            post(worktree_commit_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/v1/worktrees/push",
-            post(worktree_push_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/v1/worktrees/land",
-            post(worktree_land_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/v1/github/pr/create",
-            post(github_pr_create_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/v1/github/pr/merge",
-            post(github_pr_merge_route).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/v1/approvals/issue",
-            post(approval_issue_route).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
-        )
+        .route("/api/v1/agent-history/read", get(agent_history_read_route))
+        .route("/api/v1/worktrees/commit", post(removed_git_write_route))
+        .route("/api/v1/worktrees/push", post(removed_git_write_route))
+        .route("/api/v1/worktrees/land", post(removed_git_write_route))
+        .route("/api/v1/github/pr/create", post(removed_git_write_route))
+        .route("/api/v1/github/pr/merge", post(removed_git_write_route))
+        .route("/api/v1/approvals/issue", post(removed_approval_route))
         .route("/api/v1/agent-accounts", get(agent_accounts_list_route))
         .route(
             "/api/v1/agent-accounts/toggle",

@@ -13,6 +13,7 @@ pub mod ipc_error;
 pub mod logging;
 pub mod paste_storage;
 pub mod perf_counters;
+pub mod preview_assets;
 pub mod private_file;
 #[cfg(feature = "local-split-qa")]
 pub mod qa_barrier;
@@ -22,6 +23,7 @@ pub mod role_pane_codes;
 pub mod runtime_config;
 pub mod runtime_paths;
 pub mod scoped_contracts;
+pub mod sensitive_path;
 pub mod ssh_prefix;
 pub mod task;
 pub mod util;

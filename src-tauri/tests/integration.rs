@@ -184,7 +184,6 @@ mod terminal_throughput_regression;
 #[cfg(unix)]
 mod tm_fault_injection;
 mod tm_security_privacy;
-mod tm_worktree_land_races;
 mod updater_config_contract;
 #[cfg(desktop)]
 mod updater_endpoint_contract;

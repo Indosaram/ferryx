@@ -1,10 +1,9 @@
 import { useEffect, useRef } from "react";
 import { X } from "lucide-react";
 import type { Components } from "react-markdown";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { handleExternalLinkClick } from "../../lib/externalLinks";
 
+import { MarkdownDocument } from "../markdown/MarkdownDocument";
 import { Button } from "../ui/button";
 import { IconButton } from "../ui/IconButton";
 
@@ -39,7 +38,6 @@ const markdownComponents: Components = {
       {children}
     </ol>
   ),
-  li: ({ children }) => <li className="leading-relaxed">{children}</li>,
   a: ({ href, children }) => (
     <a
       href={href}
@@ -138,9 +136,7 @@ export function WhatsNewDialog(props: {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-          <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-            {notes}
-          </Markdown>
+          <MarkdownDocument text={notes} components={markdownComponents} />
         </div>
 
         <div className="flex justify-end border-t border-border px-6 py-3">

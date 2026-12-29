@@ -172,6 +172,7 @@ pub const DEVICE_LOGS_V1: &str = "deviceLogsV1";
 
 /// History search across providers ([`HistorySearchCrossProviderReq`]).
 pub const HISTORY_SEARCH_V1: &str = "historySearchV1";
+pub const HISTORY_READ_V1: &str = "historyReadV1";
 
 /// Commit attribution ([`CommitOwnerResolveReq`]).
 pub const COMMIT_ATTRIBUTION_V1: &str = "commitAttributionV1";
@@ -181,9 +182,6 @@ pub const ACCOUNT_PROFILES_V1: &str = "accountProfilesV1";
 
 /// Worktree custody: who holds a managed worktree.
 pub const WORKTREE_CUSTODY_V1: &str = "worktreeCustodyV1";
-
-/// Worktree landing (merge back into the base branch).
-pub const WORKTREE_LAND_V1: &str = "worktreeLandV1";
 
 /// Loopback previews of a host's dev servers.
 pub const PREVIEW_LOOPBACK_V1: &str = "previewLoopbackV1";
@@ -199,11 +197,11 @@ pub const TEAM_MACHINE_CAPABILITIES: [&str; 15] = [
     SCHEMA_GATE_V1,
     DEVICE_LOGS_V1,
     HISTORY_SEARCH_V1,
+    HISTORY_READ_V1,
     COMMIT_ATTRIBUTION_V1,
     ACCOUNT_PROFILES_V1,
     RESOURCE_PRESSURE_V1,
     WORKTREE_CUSTODY_V1,
-    WORKTREE_LAND_V1,
     PREVIEW_LOOPBACK_V1,
 ];
 
@@ -1251,7 +1249,7 @@ pub struct CommitOwnerResolveReq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CommitOwnerConfidence {
-    /// The commit was written through a receipted git write of this session.
+    /// The commit itself names this session (its trailer or note).
     Recorded,
     /// Inferred from the session's working tree and timing.
     Inferred,

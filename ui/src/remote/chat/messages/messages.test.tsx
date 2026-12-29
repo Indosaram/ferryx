@@ -2,7 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MobileChatMessage } from "../MobileChatMessage";
-import { AttachmentList, chatTextHasMath } from "../MobileChatComponents";
+import { markdownTextHasMath } from "../../../components/markdown/remarkSyntax";
+import { AttachmentList } from "../MobileChatComponents";
 import { ANNOUNCE_MESSAGE_MAX_CHARS, announcementText, shouldAnnounce } from "./announcer";
 import { referenceActionCategoryOfTool, referenceWorkActivitySummary, type ReferenceWorkMember, type ReferenceWorkNesting } from "../referenceWorkGroup";
 import { highlightLinesSync, isCodeBlockTooLarge, loadHighlight } from "./codeHighlight";
@@ -153,11 +154,11 @@ describe("announcements", () => {
 
 describe("math detection", () => {
   it("reads a formula but not a price or a pair of shell variables", () => {
-    expect(chatTextHasMath("Result: $x^2$")).toBe(true);
-    expect(chatTextHasMath("$$\\int_0^1 x$$")).toBe(true);
-    expect(chatTextHasMath("It costs $5 and $10 total.")).toBe(false);
-    expect(chatTextHasMath("echo $PATH and $HOME")).toBe(false);
-    expect(chatTextHasMath("no math here")).toBe(false);
+    expect(markdownTextHasMath("Result: $x^2$")).toBe(true);
+    expect(markdownTextHasMath("$$\\int_0^1 x$$")).toBe(true);
+    expect(markdownTextHasMath("It costs $5 and $10 total.")).toBe(false);
+    expect(markdownTextHasMath("echo $PATH and $HOME")).toBe(false);
+    expect(markdownTextHasMath("no math here")).toBe(false);
   });
 });
 

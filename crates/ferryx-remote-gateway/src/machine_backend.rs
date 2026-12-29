@@ -350,6 +350,10 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn agent_state_hub(&self) -> Arc<AgentStateHub>;
 
+    /// Releases the daemon's observed agent state for a terminal, as the desktop's reset does.
+    /// `true` when the terminal is this daemon's own, whose provider session id is cleared too.
+    fn reset_agent_state<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+
     fn subscribe_agent_states(&self, session_id: &str) -> AgentStateSubscription;
 
     fn agent_control_report(&self, session_id: &str) -> Option<ProviderReport>;

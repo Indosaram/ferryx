@@ -51,6 +51,8 @@ export type WidePanelProps = {
   readonly chat?: PhoneChatInputs | null;
   /** A chat deep link's thread, opened in the chat panel. */
   readonly chatThreadId?: string | null;
+  /** Project-decision switches and automations of the panel host, shown with the rules. */
+  readonly settings?: ReactNode;
 };
 
 export function WidePanel({
@@ -64,6 +66,7 @@ export function WidePanel({
   orchestration,
   chat,
   chatThreadId,
+  settings,
 }: WidePanelProps) {
   const view = useMemo(
     () => (state.kind === "ready" ? buildPanelView(state.snapshot, { nowMs: now }) : null),
@@ -156,6 +159,7 @@ export function WidePanel({
           </div>
           <SupervisorRulesList rules={state.snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
         </section>
+        {settings}
         {transcript && transcript.messages.length > 0 ? (
           <TranscriptSection messages={transcript.messages} onExport={transcript.exportFile} />
         ) : null}
@@ -200,6 +204,7 @@ export function WidePanel({
           transcript={transcript}
         />
         {state.snapshot.setupRequired ? null : parts}
+        {state.snapshot.setupRequired ? null : settings}
       </>
     );
   }

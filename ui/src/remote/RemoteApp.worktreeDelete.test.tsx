@@ -45,7 +45,7 @@ class IdleSocket implements TunnelWebSocket {
 }
 
 /** One machine whose worktree routes answer from `status` and `remove`; a 2xx delete drops the row. */
-function mountMachine(options: { status: Reply; remove?: Reply; feature?: FixtureWorktree }) {
+function mountMachine(options: { status: Reply; remove?: Reply; feature?: FixtureWorktree; capabilities?: readonly string[] }) {
   const feature = options.feature ?? FEATURE;
   let rows: FixtureWorktree[] = [ROOT, feature];
   const requests: Request[] = [];
@@ -60,6 +60,10 @@ function mountMachine(options: { status: Reply; remove?: Reply; feature?: Fixtur
       }
       if (path === SIDEBAR_PATH) {
         return { status: 200, headers: { "content-type": "application/json" }, body: new TextEncoder().encode(sidebarBody(rows)) };
+      }
+      if (path === "/api/v1/capabilities" && options.capabilities) return respond({ capabilities: options.capabilities });
+      if (path === "/api/v1/workspace/worktrees/lane" && method === "POST") {
+        return respond({ row: { worktreeKey: `w:${WS}/feat`, effectiveState: "settled", revision: 1, pinnedTabs: [] }, stale: false });
       }
       if (path.startsWith("/api/v1/workspace/worktrees/status?")) return respond(options.status.body, options.status.status);
       if (path === "/api/v1/workspace/worktrees" && method === "DELETE") {
@@ -130,6 +134,7 @@ async function openDeleteSheet(): Promise<HTMLElement> {
     // The phone list keeps rows free of inline actions: delete is the row's long-press (context) menu.
     fireEvent.contextMenu(rowElement("feat"));
   });
+  fireEvent.click(await screen.findByTestId("remote-worktree-action-delete"));
   return screen.findByTestId("delete-worktree-sheet");
 }
 
@@ -154,14 +159,44 @@ describe("phone worktree delete", () => {
     mountMachine({ status: { status: 200, body: READY } });
     const picker = await openWorkspacePicker({ timeout: 5000 });
     await waitFor(() => requireSidebarRow(WS, "feat", picker), { timeout: 5000 });
-    // Long-pressing the main checkout keeps the native menu and never opens the delete sheet.
-    expect(fireEvent.contextMenu(rowElement(null))).toBe(true);
-    expect(screen.queryByTestId("delete-worktree-sheet")).toBeNull();
-    // A managed worktree takes over the long-press and offers Delete.
     await act(async () => {
-      expect(fireEvent.contextMenu(rowElement("feat"))).toBe(false);
+      fireEvent.contextMenu(rowElement(null));
     });
-    expect(await screen.findByTestId("delete-worktree-sheet")).toBeInTheDocument();
+    const main = await screen.findByTestId("remote-worktree-actions-sheet");
+    expect(within(main).queryByTestId("remote-worktree-action-delete")).toBeNull();
+    cleanup();
+    mountMachine({ status: { status: 200, body: READY } });
+    expect(await openDeleteSheet()).toBeInTheDocument();
+  }, 20000);
+
+  it("offers no lane or reset actions on a computer that does not advertise them", async () => {
+    mountMachine({ status: { status: 200, body: READY } });
+    const picker = await openWorkspacePicker({ timeout: 5000 });
+    await waitFor(() => requireSidebarRow(WS, "feat", picker), { timeout: 5000 });
+    await act(async () => {
+      fireEvent.contextMenu(rowElement("feat"));
+    });
+    const actions = await screen.findByTestId("remote-worktree-actions-sheet");
+    expect(within(actions).queryByTestId("remote-worktree-action-lane-settle")).toBeNull();
+    expect(within(actions).queryByTestId("remote-worktree-action-reset-agent-state")).toBeNull();
+  }, 20000);
+
+  it("settles a row through the lane route and hides it from the list", async () => {
+    const machine = mountMachine({ status: { status: 200, body: READY }, capabilities: ["worktreeLaneActionsV1"] });
+    const picker = await openWorkspacePicker({ timeout: 5000 });
+    await waitFor(() => requireSidebarRow(WS, "feat", picker), { timeout: 5000 });
+    await act(async () => {
+      fireEvent.contextMenu(rowElement("feat"));
+    });
+    fireEvent.click(await screen.findByTestId("remote-worktree-action-lane-settle"));
+    await waitFor(() => expect(querySidebarRow(WS, "feat")).toBeNull());
+    expect(machine.requests.some((request) => request.path === "/api/v1/workspace/worktrees/lane")).toBe(false);
+    // A backgrounded phone writes what is waiting instead of trusting its timer.
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    fireEvent(document, new Event("visibilitychange"));
+    await waitFor(() => expect(machine.requests.some((request) => request.path === "/api/v1/workspace/worktrees/lane")).toBe(true));
+    const write = machine.requests.find((request) => request.path === "/api/v1/workspace/worktrees/lane");
+    expect(JSON.parse(write?.body ?? "null")).toMatchObject({ worktreeKey: `w:${WS}/feat`, workspaceId: WS, action: "settle" });
   }, 20000);
 
   it("deletes a clean worktree with the branch kept by default and refreshes the list", async () => {

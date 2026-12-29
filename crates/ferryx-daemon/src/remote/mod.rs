@@ -13,10 +13,10 @@ pub use ferryx_foundation::attach_identity;
 pub use ferryx_power::activity_lease;
 pub use ferryx_reference_chat::{mirror, protocol};
 pub use ferryx_remote_core::{
-    account_grants, account_protocol, approval_receipts, attach_client, attach_crypto, auth,
-    browser_security, companion_state, design_mode, device_key, direct_lease, local_hostname,
-    relay_mux, resume_pipe, sealed_offer, security_settings, session_transport, sync_gate,
-    tcp_keepalive, terminal_wire, viewer_outbox,
+    account_grants, account_protocol, attach_client, attach_crypto, auth, browser_security,
+    companion_state, design_mode, device_key, direct_lease, local_hostname, relay_mux, resume_pipe,
+    sealed_offer, security_settings, session_transport, sync_gate, tcp_keepalive, terminal_wire,
+    viewer_outbox,
 };
 pub use ferryx_remote_direct::discovery;
 #[cfg(feature = "remote-desktop")]

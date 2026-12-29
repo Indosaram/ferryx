@@ -130,15 +130,15 @@ pub async fn worktree_file_read_boundary(
                     .worktree_path
                     .ok_or_else(|| Refusal::from(E::WorktreeNotFound))?;
                 let raw_cwd = cwd.clone();
+                let session_cwd = cwd.clone();
                 let roots = SessionRoots::of(&state);
                 let workspace_id = details.workspace_id;
                 let root = ferryx_foundation::blocking::run_blocking(move || {
                     Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
                 })
                 .await
-                .map_err(|_| Refusal::from(E::Unavailable))?
-                .ok_or_else(|| Refusal::from(E::WorktreeNotFound))?;
-                Ok::<_, Refusal>((root, vec![raw_cwd], Some(id)))
+                .map_err(|_| Refusal::from(E::Unavailable))?;
+                Ok::<_, Refusal>((root, vec![raw_cwd], Some(id), Some(session_cwd)))
             }
             ReadRoot::Worktree { workspace_id, slug } => {
                 if workspace_runs_off_host(&workspace_id) {
@@ -164,11 +164,11 @@ pub async fn worktree_file_read_boundary(
                 } else {
                     resolved.ok_or_else(|| Refusal::from(E::WorktreeNotFound))?
                 };
-                Ok::<_, Refusal>((root, Vec::new(), None))
+                Ok::<_, Refusal>((Some(root), Vec::new(), None, None))
             }
         }
     };
-    let (root, aliases, session_id) = tokio::select! {
+    let (root, aliases, session_id, session_cwd) = tokio::select! {
         biased;
         _ = revoked.wait_for(|revoked| *revoked) => {
             return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
@@ -177,61 +177,99 @@ pub async fn worktree_file_read_boundary(
             resolved.map_err(|_| gateway_timeout())??
         }
     };
-    let live_cwd = match session_id
-        .as_deref()
-        .filter(|_| wfr::is_pure_relative(&req.path))
-    {
-        Some(id) => {
-            let cwd_fut = state.session_backend.live_cwd(id);
-            tokio::select! {
-                biased;
-                _ = revoked.wait_for(|revoked| *revoked) => {
-                    return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
-                }
-                cwd = tokio::time::timeout_at(deadline, cwd_fut) => {
-                    cwd.map_err(|_| gateway_timeout())?
-                }
-            }
-        }
-        None => None,
+    let home = reference_chat_history_home(&state);
+    // `~` is the host user's home for every device; the root jail below still applies.
+    let requested = crate::remote::shown_path::expand_tilde(&req.path, home.as_deref())
+        .to_string_lossy()
+        .into_owned();
+    // For an asset request `path` is the document: it is authorized and read as text first.
+    let options = if req.asset_refs.is_empty() {
+        req.options()
+    } else {
+        wfr::ReadOptions::default()
     };
-    let read_root = root.clone();
-    let read_aliases = aliases.clone();
-    let read_path = req.path.clone();
-    let read_line = req.line;
-    let read = ferryx_foundation::blocking::run_blocking(move || {
-        // When a session's shell has cd'd into a subdirectory inside the registered root, prefer
-        // resolving relative paths from that jailed live cwd first (so e.g. `package.json` under
-        // `cd ui` opens `ui/package.json` instead of being shadowed by the repo root), and fall
-        // back to the registered root only on `NotFound` (preserving 403 escaping-symlink refusals
-        // at either anchor).
-        if let Some(live_cwd) = live_cwd {
-            if let (Ok(canonical_root), Ok(canonical_live)) = (
-                std::fs::canonicalize(&read_root),
-                std::fs::canonicalize(live_cwd),
-            ) {
-                if canonical_live != canonical_root
-                    && wfr::path_starts_with(&canonical_live, &canonical_root)
-                {
-                    let from_cwd = wfr::read_in_root_with_options(
-                        &read_root,
-                        &read_aliases,
-                        Some(&canonical_live),
-                        &read_path,
-                        read_line,
-                    );
-                    if !matches!(from_cwd, Err(E::NotFound)) {
-                        return Ok(from_cwd);
-                    }
-                }
+    // Only a Control device reading through a session may leave the worktree.
+    let outside_session = session_id
+        .as_deref()
+        .filter(|_| device.permission == DevicePermission::Control);
+    let read = async {
+        let live_cwd = match session_id
+            .as_deref()
+            .filter(|_| wfr::is_pure_relative(&requested))
+        {
+            Some(id) => state.session_backend.live_cwd(id).await,
+            None => None,
+        };
+        let in_root = match root.clone() {
+            Some(root) => {
+                let (path, aliases, options) =
+                    (requested.clone(), aliases.clone(), options.clone());
+                ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(read_under_root(&root, &aliases, live_cwd, &path, &options))
+                })
+                .await
+                .map_err(|_| E::Unavailable)
+                .and_then(|read| read)
+            }
+            // A session outside every workspace has no jail to read under.
+            None if outside_session.is_some() => Err(E::OutsideWorktree),
+            None => Err(E::WorktreeNotFound),
+        };
+        let (error, sid) = match (in_root, outside_session) {
+            (Err(error @ (E::OutsideWorktree | E::NotFound)), Some(sid)) => (error, sid),
+            (result, _) => return result,
+        };
+        // A relative path that is missing under the root can still be a file next to a session
+        // whose shell left the root.
+        if error == E::NotFound && !wfr::is_pure_relative(&requested) {
+            return Err(error);
+        }
+        let cwd = state
+            .session_backend
+            .live_cwd(sid)
+            .await
+            .or_else(|| session_cwd.clone());
+        if error == E::NotFound {
+            let (root, cwd) = (root.clone(), cwd.clone());
+            let inside = ferryx_foundation::blocking::run_blocking(move || {
+                Ok(match (root, cwd) {
+                    (Some(root), Some(cwd)) => std::fs::canonicalize(root)
+                        .and_then(|root| Ok((root, std::fs::canonicalize(cwd)?)))
+                        .is_ok_and(|(root, cwd)| wfr::path_starts_with(&cwd, &root)),
+                    _ => false,
+                })
+            })
+            .await
+            .map_err(|_| E::Unavailable)?;
+            if inside {
+                return Err(error);
             }
         }
-        Ok(if read_aliases.is_empty() {
-            wfr::read_in_root(&read_root, &read_path, read_line)
+        // The same path on this disk is a different file from the one a remote session showed.
+        if reference_chat_session_is_remote(&state, sid).await {
+            return Err(E::UnsupportedRemote);
+        }
+        let not_shown = if error == E::NotFound {
+            E::NotFound
         } else {
-            wfr::read_in_root_with_options(&read_root, &read_aliases, None, &read_path, read_line)
+            E::NotShownInSession
+        };
+        let Some(shown) =
+            crate::remote::shown_path::ShownPath::new(&requested, home.as_deref(), cwd.as_deref())
+        else {
+            return Err(not_shown);
+        };
+        let target = shown.target().to_path_buf();
+        if !session_shown_path(&state, sid, req.registry_id.as_deref(), shown).await? {
+            return Err(not_shown);
+        }
+        let options = options.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            Ok(wfr::read_outside_worktree_shown(&target, &options))
         })
-    });
+        .await
+        .map_err(|_| E::Unavailable)?
+    };
     let outcome = tokio::select! {
         biased;
         _ = revoked.wait_for(|revoked| *revoked) => {
@@ -239,9 +277,27 @@ pub async fn worktree_file_read_boundary(
         }
         outcome = tokio::time::timeout_at(deadline, read) => outcome,
     };
-    let file = outcome
-        .map_err(|_| gateway_timeout())?
-        .map_err(|_| E::Unavailable)??;
+    let mut file = outcome.map_err(|_| gateway_timeout())??;
+    if !req.asset_refs.is_empty() {
+        let (root, chain, options) = (root.clone(), req.asset_refs.clone(), req.options());
+        let asset = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(wfr::read_document_asset(
+                root.as_deref(),
+                &file,
+                &chain,
+                &options,
+            ))
+        });
+        file = tokio::select! {
+            biased;
+            _ = revoked.wait_for(|revoked| *revoked) => {
+                return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+            }
+            asset = tokio::time::timeout_at(deadline, asset) => {
+                asset.map_err(|_| gateway_timeout())?.map_err(|_| E::Unavailable)??
+            }
+        };
+    }
     if *revoked.borrow() {
         return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
     }
@@ -601,4 +657,198 @@ pub fn apply_file_read_session_base(
     if base.is_some() {
         req.cwd = None;
     }
+}
+
+/// The in-root read. When a session's shell has cd'd into a subdirectory inside the registered
+/// root, relative paths resolve from that jailed live cwd first (so e.g. `package.json` under
+/// `cd ui` opens `ui/package.json` instead of being shadowed by the repo root), and fall back to
+/// the registered root only on `NotFound` (preserving 403 escaping-symlink refusals at either
+/// anchor). Blocking.
+fn read_under_root(
+    root: &Path,
+    aliases: &[PathBuf],
+    live_cwd: Option<PathBuf>,
+    path: &str,
+    options: &crate::remote::worktree_file_read::ReadOptions,
+) -> Result<
+    crate::remote::worktree_file_read::WorktreeFileRead,
+    crate::remote::worktree_file_read::WorktreeFileReadError,
+> {
+    use crate::remote::worktree_file_read as wfr;
+    if let Some(live_cwd) = live_cwd {
+        if let (Ok(canonical_root), Ok(canonical_live)) =
+            (std::fs::canonicalize(root), std::fs::canonicalize(live_cwd))
+        {
+            if canonical_live != canonical_root
+                && wfr::path_starts_with(&canonical_live, &canonical_root)
+            {
+                let from_cwd =
+                    wfr::read_in_root_ranged(root, aliases, Some(&canonical_live), path, options);
+                if !matches!(from_cwd, Err(wfr::WorktreeFileReadError::NotFound)) {
+                    return from_cwd;
+                }
+            }
+        }
+    }
+    wfr::read_in_root_ranged(root, aliases, None, path, options)
+}
+
+/// How much of a transcript or provider log the shown-path scan reads from its end.
+const SHOWN_SCAN_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether this session's server-held output shows the path: its terminal ring and screen, the
+/// transcript page the chat history route serves, or the agent transcript the agent-history
+/// route reads. Nothing the client sends counts, and no other session is consulted.
+async fn session_shown_path(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    registry_id: Option<&str>,
+    shown: crate::remote::shown_path::ShownPath,
+) -> Result<bool, crate::remote::worktree_file_read::WorktreeFileReadError> {
+    use crate::remote::worktree_file_read::WorktreeFileReadError as E;
+    let shown = Arc::new(shown);
+    if let Some(hub) = state.session_backend.grid_hub(session_id) {
+        let (shown, id) = (Arc::clone(&shown), session_id.to_string());
+        let in_terminal = ferryx_foundation::blocking::run_blocking(move || {
+            let ring = hub.export_session_state(&id).is_some_and(|snapshot| {
+                let bytes: Vec<u8> = snapshot
+                    .chunks
+                    .iter()
+                    .flat_map(|chunk| chunk.bytes.iter().copied())
+                    .collect();
+                shown.in_terminal(&bytes)
+            });
+            // A full-screen program repaints with cursor moves; the mirrored screen holds the
+            // result. Rows that fill the width are also read joined, as the terminal wrapped them.
+            Ok(ring
+                || hub.visible_screen_text(&id).is_some_and(|screen| {
+                    let mut joined = String::new();
+                    for row in screen.text.split('\n') {
+                        joined.push_str(row);
+                        if row.chars().count() < usize::from(screen.cols) {
+                            joined.push('\n');
+                        }
+                    }
+                    shown.in_text(&screen.text) || shown.in_text(&joined)
+                }))
+        })
+        .await
+        .map_err(|_| E::Unavailable)?;
+        if in_terminal {
+            return Ok(true);
+        }
+    }
+    let Some(home) = reference_chat_history_home(state) else {
+        return Ok(false);
+    };
+    if let Some(registry_id) = registry_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if shown_in_chat_history(state, session_id, registry_id, home.clone(), &shown).await? {
+            return Ok(true);
+        }
+    }
+    let provider = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.sessions.session_shown_provider_session(session_id));
+    let session_id = session_id.to_string();
+    ferryx_foundation::blocking::run_blocking(move || {
+        let transcript = provider
+            .as_ref()
+            .and_then(|provider| {
+                provider
+                    .transcript_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_file())
+                    .or_else(|| {
+                        crate::agent_transcript::transcript_path_for_session(&home, &provider.id)
+                    })
+            })
+            .or_else(|| crate::agent_transcript::transcript_path_for_session(&home, &session_id));
+        let Some(transcript) = transcript else {
+            return Ok(false);
+        };
+        let tail = read_tail(&transcript, SHOWN_SCAN_TRANSCRIPT_BYTES)
+            .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
+        let (messages, _) =
+            crate::agent_transcript::read_conversation_from_bytes(&tail, 1000, None);
+        serde_json::to_value(messages)
+            .map(|value| shown.in_json(&value))
+            .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+    })
+    .await
+    .map_err(|error| {
+        tracing::warn!(%error, "shown-path transcript scan failed");
+        E::Unavailable
+    })
+}
+
+fn read_tail(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(limit)))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The newest page of the conversation, through the reader of the chat history route.
+async fn shown_in_chat_history(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    registry_id: &str,
+    home: PathBuf,
+    shown: &Arc<crate::remote::shown_path::ShownPath>,
+) -> Result<bool, crate::remote::worktree_file_read::WorktreeFileReadError> {
+    use crate::remote::worktree_file_read::WorktreeFileReadError as E;
+    let epoch = state
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let target = reference_chat_target(
+        session_id,
+        None,
+        Some(state.reference_owner_id.as_str()),
+        Some(&epoch.to_string()),
+        None,
+        state.reference_owner_id.as_str(),
+        epoch,
+    )
+    .map_err(|_| E::Unavailable)?;
+    let identity = reference_chat_identity(state, &target, Some(registry_id)).await;
+    let siblings = reference_chat_siblings(state, session_id).await;
+    // A reader that cannot resolve or read this pane simply has shown nothing; the other
+    // sources still decide.
+    let page = async {
+        let stream = reference_chat_resolve_history(
+            home,
+            identity.clone(),
+            siblings,
+            reference_history::resolve_reference_history_stream,
+        )
+        .await?;
+        reference_history::read_reference_history_page(
+            &stream,
+            &identity,
+            reference_history::REFERENCE_HISTORY_MAX_LIMIT,
+            None,
+        )
+        .await
+    }
+    .await;
+    let page = match page {
+        Ok(page) => page,
+        Err(error) => {
+            tracing::debug!(code = ?error.code, "shown-path history read refused");
+            return Ok(false);
+        }
+    };
+    let shown = Arc::clone(shown);
+    ferryx_foundation::blocking::run_blocking(move || {
+        serde_json::to_value(page)
+            .map(|value| shown.in_json(&value))
+            .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+    })
+    .await
+    .map_err(|_| E::Unavailable)
 }

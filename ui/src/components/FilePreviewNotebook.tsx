@@ -1,9 +1,10 @@
 import { useMemo } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import type { Components } from "react-markdown";
 
 import { openExternalUrl } from "../lib/browserTauri";
 import { parseNotebook, type NotebookCell, type NotebookOutput } from "../lib/ipynbParse";
+import { chatMarkdownUrlTransform } from "./markdown/chatComponents";
+import { MarkdownDocument } from "./markdown/MarkdownDocument";
 
 function isHttpUrl(value: string): boolean {
   try {
@@ -59,17 +60,6 @@ const NOTEBOOK_MARKDOWN_COMPONENTS: Components = {
   p: ({ children }) => <p className="my-2">{children}</p>,
   ul: ({ children }) => <ul className="my-2 list-disc space-y-1 pl-6">{children}</ul>,
   ol: ({ children }) => <ol className="my-2 list-decimal space-y-1 pl-6">{children}</ol>,
-  li: ({ children }) => <li className="pl-1">{children}</li>,
-  pre: ({ children }) => (
-    <pre className="my-2 overflow-x-auto rounded bg-muted p-2 font-mono text-xs text-foreground [&>code]:bg-transparent [&>code]:p-0">
-      {children}
-    </pre>
-  ),
-  code: ({ className, children }) => (
-    <code className={`rounded bg-muted px-1 py-0.5 font-mono text-[0.85em] text-foreground${className ? ` ${className}` : ""}`}>
-      {children}
-    </code>
-  ),
 };
 
 function OutputItem({ output }: { output: NotebookOutput }) {
@@ -115,9 +105,12 @@ function MarkdownCell({ cell }: { cell: NotebookCell }) {
       data-kind="markdown"
       className="max-w-none text-foreground leading-relaxed px-4 py-2"
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={NOTEBOOK_MARKDOWN_COMPONENTS}>
-        {cell.source}
-      </ReactMarkdown>
+      {/* The chat transform keeps the data: image sources the img override draws. */}
+      <MarkdownDocument
+        text={cell.source}
+        components={NOTEBOOK_MARKDOWN_COMPONENTS}
+        urlTransform={chatMarkdownUrlTransform}
+      />
     </div>
   );
 }

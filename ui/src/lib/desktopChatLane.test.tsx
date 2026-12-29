@@ -3,6 +3,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
+  describeFileRefusal,
   useDesktopChat,
   type DesktopChatFileStaging,
 } from "./desktopChatLane";
@@ -365,5 +366,26 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
       { id: "src/index.ts", kind: "file", label: "src/index.ts" },
       { id: "src/App.tsx", kind: "file", label: "src/App.tsx" },
     ]);
+  });
+});
+
+describe("desktopChatLane file refusal wording", () => {
+  it("shows the shared limit sentence on an ordinary pane and keeps the code and details", () => {
+    const refusal = new ReferenceFileError("PAYLOAD_TOO_LARGE", "413 from host", false, { hostId: "h1" });
+    const shown = describeFileRefusal({}, refusal);
+    expect(shown.message).toBe("That file is over the size limit for one message, so it wasn't attached.");
+    expect(shown.code).toBe("PAYLOAD_TOO_LARGE");
+    expect(shown.details).toEqual({ hostId: "h1" });
+  });
+
+  it("keeps a surface's own wording, so the supervisor pane's localized limits are not replaced", () => {
+    const own = new ReferenceFileError("PAYLOAD_TOO_LARGE", "파일은 최대 8개, 각 10MB까지 보낼 수 있습니다.");
+    const shown = describeFileRefusal({ describe: () => own }, new ReferenceFileError("PAYLOAD_TOO_LARGE", "413"));
+    expect(shown).toBe(own);
+  });
+
+  it("passes any other refusal through unchanged", () => {
+    const refusal = new ReferenceFileError("NOT_FOUND", "gone");
+    expect(describeFileRefusal({}, refusal)).toBe(refusal);
   });
 });

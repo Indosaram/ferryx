@@ -31,6 +31,7 @@ import {
   parseReferenceStagedFileList,
   referenceSha256Hex,
   referenceStagedFileName,
+  referenceFileLimitMessage,
   stageReferenceChatFile,
   validateReferenceFileName,
   validateReferenceFileSize,
@@ -693,5 +694,13 @@ describe("reference staged file list (rs-files-routes-r3-2)", () => {
   it("reads an unreadable list as empty", () => {
     expect(parseReferenceStagedFileList(null, target())).toEqual([]);
     expect(parseReferenceStagedFileList({ files: "nope" }, target())).toEqual([]);
+  });
+});
+
+describe("referenceFileLimitMessage", () => {
+  it("speaks for the limit and media-type codes only", () => {
+    expect(referenceFileLimitMessage("PAYLOAD_TOO_LARGE")).not.toBeNull();
+    expect(referenceFileLimitMessage("UNSUPPORTED_MEDIA_TYPE")).not.toBeNull();
+    expect(referenceFileLimitMessage("TIMEOUT")).toBeNull();
   });
 });

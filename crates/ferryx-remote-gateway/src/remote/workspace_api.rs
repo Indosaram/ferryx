@@ -1,5 +1,6 @@
 //! Machine-only project routes. Blocking transactions share the daemon admission gate.
 pub mod layout;
+pub mod ssh_worktrees;
 pub mod worktrees;
 use super::{
     auth::{DeviceAccessScope, DevicePermission},

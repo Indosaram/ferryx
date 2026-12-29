@@ -1278,3 +1278,199 @@ async fn interrupted_fixture(active: bool) {
     eprintln!("A08 interrupted Git transaction private_root_removed=true");
     outcome.unwrap();
 }
+
+#[tokio::test]
+async fn destructive_delete_archives_dirty_work_and_restore_takes_only_receipt_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("data/config");
+    let auth = root.path().join("data/auth");
+    let (owner, workspace, token, view) = tokio::task::spawn_blocking({
+        let repo = root.path().join("repo");
+        move || {
+            std::fs::create_dir(&repo).unwrap();
+            crate::worktree::run_git(&repo, &["init", "--quiet"]).unwrap();
+            crate::worktree::run_git(&repo, &["config", "gc.auto", "0"]).unwrap();
+            crate::worktree::run_git(&repo, &["config", "maintenance.auto", "0"]).unwrap();
+            crate::worktree::run_git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ],
+            )
+            .unwrap();
+            let owner = DaemonServer::new_with_paths(Some(config), Some(auth));
+            let state = owner.remote_state();
+            let workspace = state
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .workspaces
+                .register_machine(repo.to_str().unwrap())
+                .unwrap();
+            let token = |permission, scope, name: &str| {
+                let pin = state
+                    .auth_manager
+                    .issue_test_grant(permission, scope)
+                    .unwrap();
+                state
+                    .auth_manager
+                    .exchange_pairing_code(&pin, name)
+                    .unwrap()
+                    .0
+            };
+            let control = token(
+                DevicePermission::Control,
+                DeviceAccessScope::Machine,
+                "control",
+            );
+            let view = token(DevicePermission::View, DeviceAccessScope::Mirror, "view");
+            (owner, workspace, control, view)
+        }
+    })
+    .await
+    .unwrap();
+    let state = owner.remote_state().clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = crate::remote::server::create_remote_router(state.clone());
+    let gateway = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(40))
+        .build()
+        .unwrap();
+    let endpoint = format!("http://{address}/api/v1/workspace/worktrees");
+    let identity = serde_json::json!({"wsId":workspace,"slug":"doomed"});
+    let created = client
+        .post(&endpoint)
+        .bearer_auth(&token)
+        .body(serde_json::json!({"requestId":uuid::Uuid::new_v4().to_string(),"workspaceId":workspace,"worktree":identity}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+    let checkout = root
+        .path()
+        .join("repo/.ferryx-worktrees")
+        .join(&workspace)
+        .join("doomed");
+    tokio::fs::write(checkout.join("unsaved.txt"), "keep me")
+        .await
+        .unwrap();
+
+    // As the phone does: read the status first, and delete against the revision it answered.
+    let status = client
+        .get(format!(
+            "{endpoint}/status?workspaceId={workspace}&wsId={workspace}&slug=doomed"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status().as_u16(), 200);
+    let status: serde_json::Value = serde_json::from_str(&status.text().await.unwrap()).unwrap();
+    let revision = status["revision"].clone();
+    let delete = |bearer: &str, destructive: bool| {
+        let mut body = serde_json::json!({"requestId":uuid::Uuid::new_v4().to_string(),"workspaceId":workspace,"worktree":identity,"deleteBranch":true,"expectedRevision":revision});
+        if destructive {
+            body["destructive"] = true.into();
+            body["receipt"] = true.into();
+        }
+        client
+            .delete(&endpoint)
+            .bearer_auth(bearer)
+            .body(body.to_string())
+            .send()
+    };
+    assert_eq!(delete(&view, true).await.unwrap().status().as_u16(), 403);
+    let refused = delete(&token, false).await.unwrap();
+    assert_eq!(refused.status().as_u16(), 409);
+    let refused: serde_json::Value = serde_json::from_str(&refused.text().await.unwrap()).unwrap();
+    assert_eq!(refused["error"]["code"], "DIRTY_WORKTREE");
+    assert!(checkout.join("unsaved.txt").exists());
+
+    let removed = delete(&token, true).await.unwrap();
+    assert_eq!(removed.status().as_u16(), 200);
+    let removed: serde_json::Value = serde_json::from_str(&removed.text().await.unwrap()).unwrap();
+    assert_eq!(removed["receipt"]["tier"], "Archive");
+    assert!(!checkout.exists());
+
+    let restore = |bearer: &str, receipt: &str| {
+        client
+            .post(format!("{endpoint}/restore"))
+            .bearer_auth(bearer)
+            .body(serde_json::json!({"workspaceId":workspace,"receiptId":receipt}).to_string())
+            .send()
+    };
+    let receipt = removed["receipt"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        restore(&view, &receipt).await.unwrap().status().as_u16(),
+        403
+    );
+    assert_eq!(
+        restore(&token, "../../doomed")
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert!(!checkout.exists());
+    assert_eq!(
+        restore(&token, &receipt).await.unwrap().status().as_u16(),
+        200
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(checkout.join("unsaved.txt"))
+            .await
+            .unwrap(),
+        "keep me"
+    );
+
+    let ssh = format!("http://{address}/api/v1/workspace/ssh-worktrees");
+    let ssh_delete = |bearer: &str, body: serde_json::Value| {
+        client
+            .delete(&ssh)
+            .bearer_auth(bearer)
+            .body(body.to_string())
+            .send()
+    };
+    let target = serde_json::json!({"workspaceId":"ssh:0123456789ab","wsId":"ssh-0123456789ab","slug":"feat","destructive":true});
+    assert_eq!(
+        ssh_delete(&view, target.clone())
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    let mut with_path = target.clone();
+    with_path["path"] = "/etc".into();
+    assert_eq!(
+        ssh_delete(&token, with_path)
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
+    // A project the host never registered cannot be listed, so nothing is removed.
+    assert!(!ssh_delete(&token, target)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+
+    gateway.abort();
+    drop(owner);
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
+        .await
+        .unwrap();
+}
