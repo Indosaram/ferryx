@@ -2,6 +2,7 @@
 // daemon names them in its session listings (`rolePane`). Such a pane belongs to the hub: a client
 // shows it, and closing its tab only hides it; only the hub, or the owner's "Stop supervisor",
 // ends its process.
+import { resolveMailLanguage, type MailLanguage } from "../mail/app/i18n/language";
 import { ROLE_PANES_HIDDEN_STORAGE_KEY } from "./storageKeys";
 
 export type PaneRole = "supervisor" | "channel" | "worker" | "job";
@@ -23,19 +24,18 @@ export function parseRolePane(value: unknown): RolePane | null {
   return trimmed ? { role: role as PaneRole, name: trimmed } : { role: role as PaneRole };
 }
 
-const ROLE_FALLBACK: Record<PaneRole, string> = {
-  supervisor: "Supervisor",
-  channel: "Channel",
-  worker: "Worker",
-  job: "Job",
+const ROLE_FALLBACK: Record<MailLanguage, Record<PaneRole, string>> = {
+  en: { supervisor: "Supervisor", channel: "Channel", worker: "Worker", job: "Job" },
+  ko: { supervisor: "수퍼바이저", channel: "채널", worker: "워커", job: "작업" },
 };
 
 /**
  * The row and tab name: "Supervisor" for the supervisor, else the name it was launched with (a
  * channel by its address). `computer` names the machine of a role pane another computer runs.
  */
-export function rolePaneLabel(pane: RolePane, computer?: string | null): string {
-  const own = pane.role === "supervisor" ? ROLE_FALLBACK.supervisor : (pane.name ?? ROLE_FALLBACK[pane.role]);
+export function rolePaneLabel(pane: RolePane, computer?: string | null, language: MailLanguage = resolveMailLanguage()): string {
+  const fallback = ROLE_FALLBACK[language];
+  const own = pane.role === "supervisor" ? fallback.supervisor : (pane.name ?? fallback[pane.role]);
   const where = computer?.trim();
   return where ? `${own} · ${where}` : own;
 }
@@ -87,15 +87,17 @@ function named(labels: readonly string[]): { readonly names: string; readonly on
  * Told when a worktree is archived, settled or snoozed while role panes run in it: nothing
  * stops them, and what they finish still reaches the owner. Null without one.
  */
-export function rolePanesKeepWorking(labels: readonly string[]): string | null {
+export function rolePanesKeepWorking(labels: readonly string[], language: MailLanguage = resolveMailLanguage()): string | null {
   if (labels.length === 0) return null;
   const { names, one } = named(labels);
+  if (language === "ko") return `${names}: 아직 여기서 작업 중이며 계속 실행됩니다. 결과는 그대로 전달됩니다.`;
   return `${names} ${one ? "is" : "are"} still working here and ${one ? "keeps" : "keep"} running; the result still reaches you.`;
 }
 
 /** Why a worktree with role panes running in it cannot be deleted. Null without one. */
-export function rolePanesBlockDelete(labels: readonly string[]): string | null {
+export function rolePanesBlockDelete(labels: readonly string[], language: MailLanguage = resolveMailLanguage()): string | null {
   if (labels.length === 0) return null;
   const { names, one } = named(labels);
+  if (language === "ko") return `${names}: 수퍼바이저를 위해 이 워크트리에서 아직 작업 중입니다. 작업이 끝난 뒤 삭제하세요.`;
   return `${names} ${one ? "is" : "are"} still working in this worktree for the supervisor. Delete it once that work has ended.`;
 }

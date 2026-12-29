@@ -73,4 +73,11 @@ describe("role panes in a worktree that is filed away or deleted", () => {
     expect(rolePanesKeepWorking(["Worker: a", "Job: b"])).toContain("Worker: a, Job: b are still working");
     expect(rolePanesBlockDelete(["Worker: fix login"])).toContain("Worker: fix login is still working in this worktree");
   });
+
+  it("says it in Korean in a Korean app", () => {
+    expect(rolePanesKeepWorking(["Worker: a"], "ko")).toContain("계속 실행됩니다");
+    expect(rolePanesBlockDelete(["Worker: a"], "ko")).toContain("작업이 끝난 뒤 삭제하세요");
+    expect(rolePaneLabel({ role: "supervisor" }, null, "ko")).toBe("수퍼바이저");
+    expect(rolePaneLabel({ role: "worker" }, "Studio", "ko")).toBe("워커 · Studio");
+  });
 });

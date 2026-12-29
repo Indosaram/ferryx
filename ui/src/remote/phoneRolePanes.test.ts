@@ -49,6 +49,13 @@ describe("stoppedSupervisor", () => {
     expect(stoppedSupervisor([own("stopped")])?.reason).toBeTruthy();
     expect(stoppedSupervisor([own("failing", "claude exited 1")])?.reason).toContain("claude exited 1");
   });
+
+  it("words it in the app's language and keeps the full error and the next try", () => {
+    expect(stoppedSupervisor([own("stopped")], "ko")?.reason).toBe("중지됨");
+    const failing = stoppedSupervisor([{ ...own("failing", "maho exited with status 1: a long reason"), retryAt: "2026-12-29T10:00:00Z" }], "en");
+    expect(failing).toMatchObject({ detail: "maho exited with status 1: a long reason", retryAt: "2026-12-29T10:00:00Z" });
+    expect(stoppedSupervisor([own("stopped", "old error")], "en")).toMatchObject({ detail: null, retryAt: null });
+  });
 });
 
 describe("readStoppedSupervisor", () => {

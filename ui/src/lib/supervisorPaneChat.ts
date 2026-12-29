@@ -1,6 +1,6 @@
 // The ordinary pane chat over one of the supervisor's pane sessions: its requests go to the holder
 // by session name, and its transcript says where each message came from.
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 import {
   desktopChatTargetFor,
@@ -11,7 +11,7 @@ import {
   type DesktopChatTransport,
 } from "./desktopChat";
 import { DRAFT_KEY_PREFIX, SUPERVISOR_HELD } from "../remote/chat/composer/draftStorage";
-import { referenceDrafts } from "../remote/chat/referenceDraft";
+import { REFERENCE_DRAFT_STORAGE_PREFIX, referenceDrafts } from "../remote/chat/referenceDraft";
 import { REFERENCE_ALLOWED_MEDIA_TYPES, ReferenceFileError, referenceMediaTypeLabel } from "../remote/chat/referenceFiles";
 import type { ReferenceFileReceipt, ReferenceFileStagePayload } from "../remote/chat/referenceTypes";
 import { desktopChatReply } from "./desktopChatIpc";
@@ -44,6 +44,37 @@ export function carryOldDrafts(storage: Storage, botId: string | undefined): voi
     if (text) referenceDrafts.set(target, (current) => (current ? `${current}\n${text}` : text));
     storage.removeItem(key);
   }
+}
+
+/**
+ * Gives every draft written for bot `from` to bot `to`, by session: what was typed while the bot
+ * list could not say which bot this computer hosts belongs to the bot it turns out to be. A draft
+ * still being sent stays until its send settles; a refused one comes back to `from` and is moved then.
+ */
+export function carryBotDrafts(from: string, to: string, storage: Storage = window.localStorage): void {
+  const prefix = `${REFERENCE_DRAFT_STORAGE_PREFIX}${supervisorPaneIdentity(from).hostId}|`;
+  const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+  for (const key of keys) {
+    if (!key?.startsWith(prefix)) continue;
+    const backendSessionId = key.slice(prefix.length);
+    const session: TerminalSession = { ...supervisorPaneSession(DEFAULT_PANE_SESSION, null), id: backendSessionId, backendSessionId };
+    const source = desktopChatTargetFor(session, supervisorPaneIdentity(from));
+    const target = desktopChatTargetFor(session, supervisorPaneIdentity(to));
+    if (!source || !target) continue;
+    const draft = referenceDrafts.read(source);
+    if (draft.sending || draft.text === "") continue;
+    referenceDrafts.set(target, (current) => (current ? `${current}\n${draft.text}` : draft.text));
+    referenceDrafts.set(source, "");
+  }
+}
+
+/** While `to` is shown, drafts of `from` move to it as they appear (see `carryBotDrafts`). */
+export function useBotDraftCarry(from: string, to: string | null): void {
+  useEffect(() => {
+    if (to === null) return;
+    carryBotDrafts(from, to);
+    return referenceDrafts.subscribe(() => carryBotDrafts(from, to));
+  }, [from, to]);
 }
 
 export function supervisorPaneSession(session: string, agent: string | null): TerminalSession {
@@ -106,6 +137,11 @@ const FILE_COPY = {
     reattach: (names: string) =>
       `The supervisor moved to another computer and ${names} stayed behind. Attach it again; your text is kept.`,
     leftBehind: "Not run: its files stayed on the computer the supervisor moved from. Attach them again and resend.",
+    chatOutdated:
+      "The supervisor's computer runs an older Ferryx that can't hold this chat. Update Ferryx on that computer; trying again here won't help.",
+    chatAway:
+      "The supervisor's computer is unreachable, so new sessions can't open. Messages you send are kept here and delivered when it returns.",
+    chatWaiting: "Waiting for the supervisor's computer.",
   },
   ko: {
     away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
@@ -122,10 +158,39 @@ const FILE_COPY = {
     reattach: (names: string) =>
       `수퍼바이저가 다른 컴퓨터로 옮겨져 ${names} 파일이 이전 컴퓨터에 남았습니다. 다시 첨부하세요. 입력한 글은 그대로 있습니다.`,
     leftBehind: "실행하지 않았습니다. 첨부 파일이 수퍼바이저가 옮겨지기 전 컴퓨터에 남아 있습니다. 파일을 다시 첨부해 보내세요.",
+    chatOutdated:
+      "수퍼바이저 컴퓨터의 Ferryx가 오래된 버전이라 이 채팅을 받을 수 없습니다. 그 컴퓨터의 Ferryx를 업데이트하세요. 여기서 다시 시도해도 해결되지 않습니다.",
+    chatAway:
+      "수퍼바이저 컴퓨터에 연결할 수 없어 새 세션을 열 수 없습니다. 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
+    chatWaiting: "수퍼바이저 컴퓨터를 기다리는 중입니다.",
   },
 } as const;
 
 type Language = keyof typeof FILE_COPY;
+
+/**
+ * A holder from before pane sessions has no pane route: its device route answers 404 with no
+ * refusal of its own (`httpChatError` names it `HTTP_404`), and a forwarding daemon says so by code.
+ */
+export function holderLacksPaneChat(error: Pick<ChatError, "code" | "status">): boolean {
+  return error.code === "SUPERVISOR_HOLDER_OUTDATED" || (error.status === 404 && error.code === "HTTP_404");
+}
+
+/** The same missing route, answered through the desktop's relay as a bare 404 with no refusal. */
+function bareMissingRoute(reply: { readonly status: number; readonly body: unknown }): boolean {
+  const body = reply.body;
+  return reply.status === 404 && !(typeof body === "object" && body !== null && "error" in body);
+}
+
+/** What the chat says while the holder runs a Ferryx too old for it. */
+export function supervisorHolderOutdatedText(language: Language): string {
+  return FILE_COPY[language].chatOutdated;
+}
+
+/** What the chat says while the holder cannot be reached: sends are held here. */
+export function supervisorHolderAwayText(language: Language): string {
+  return FILE_COPY[language].chatAway;
+}
 
 /** The types an agent reads as they are: what a holder that names none takes. */
 const AGENT_READS: readonly AttachmentMediaType[] = REFERENCE_ALLOWED_MEDIA_TYPES;
@@ -144,7 +209,13 @@ export const SUPERVISOR_FILES_LEFT_BEHIND = "its files stayed on the computer th
 
 /** The note a sent message's failure shows, in the person's language, when the holder gave one. */
 export function supervisorPaneFailureNote(detail: string | null, language: Language): string | null {
-  return detail === SUPERVISOR_FILES_LEFT_BEHIND ? FILE_COPY[language].leftBehind : null;
+  if (detail === null) return null;
+  if (detail === SUPERVISOR_FILES_LEFT_BEHIND) return FILE_COPY[language].leftBehind;
+  // A failed turn stores `{code}: {message}` (messages.rs settle); the holder already words the
+  // message for the owner (`held_words`), so only the code is dropped.
+  const coded = /^[A-Z][A-Z0-9_]*: ([\s\S]+)$/.exec(detail);
+  const words = (coded ? coded[1]! : detail).trim();
+  return words === "" ? null : words;
 }
 
 /** What this client staged while the page lives, by attachment id: a holder that lacks it gets it again. */
@@ -224,7 +295,8 @@ export function supervisorPaneFileStaging(
   const limits = typeof files === "object" ? files : null;
   const refusal = (code: string, mediaType?: string) => fileRefusal(language, code, limits, mediaType);
   // Only a request that got no answer at all means the holder is away; a refusal says why.
-  const failedCall = (error: ChatError) => refusal(error.status === null ? "SUPERVISOR_UNAVAILABLE" : error.code);
+  const failedCall = (error: ChatError) =>
+    refusal(error.status === null ? "SUPERVISOR_UNAVAILABLE" : holderLacksPaneChat(error) ? "SUPERVISOR_HOLDER_OUTDATED" : error.code);
   const call = async (kind: "fileStage" | "fileRemove" | "fileKeep", params: unknown, mediaType?: string): Promise<unknown> => {
     if (files === "away") throw refusal("SUPERVISOR_UNAVAILABLE");
     if (files === "older") throw refusal("SUPERVISOR_HOLDER_OUTDATED");
@@ -336,16 +408,52 @@ export function supervisorPaneFileStaging(
   };
 }
 
-/** Sends what waited for the holder. It dedupes by request id, so a repeat after a reload is safe. */
-export async function flushHeldMessages(client: SupervisorChatClient): Promise<void> {
-  for (const item of heldRows(client)) {
-    if (item.reason !== undefined) continue;
-    const answer = await client.supervisorPane(item.session, item.request);
-    if (!answer.ok && unanswered(answer.error.status)) return;
-    const reply = answer.ok ? desktopChatReply<unknown>(item.request, answer.value) : { ok: false as const, message: answer.error.message };
-    const rest = heldRows(client).filter((row) => row.request.requestId !== item.request.requestId);
-    hold(client, reply.ok ? rest : [...rest, { ...item, reason: reply.message }]);
+/** Bots whose held messages are being sent now: a second sender waits for the next round. */
+const flushing = new Set<string>();
+
+/**
+ * Sends what waited for the holder. The holder dedupes by request id, so a repeat after a reload
+ * is safe; one sender per bot at a time keeps two callers from settling the same row twice.
+ */
+export async function flushHeldMessages(client: SupervisorChatClient, language: Language = "en"): Promise<void> {
+  const bot = client.botId ?? "default";
+  if (flushing.has(bot)) return;
+  flushing.add(bot);
+  try {
+    for (const item of heldRows(client)) {
+      if (item.reason !== undefined) continue;
+      const answer = await client.supervisorPane(item.session, item.request);
+      if (!answer.ok && unanswered(answer.error.status)) return;
+      const outdated = answer.ok ? bareMissingRoute(answer.value) : holderLacksPaneChat(answer.error);
+      const reply = outdated
+        ? { ok: false as const, message: FILE_COPY[language].chatOutdated }
+        : answer.ok
+          ? desktopChatReply<unknown>(item.request, answer.value)
+          : { ok: false as const, message: answer.error.message };
+      const rest = heldRows(client).filter((row) => row.request.requestId !== item.request.requestId);
+      hold(client, reply.ok ? rest : [...rest, { ...item, reason: reply.message }]);
+    }
+  } finally {
+    flushing.delete(bot);
   }
+}
+
+/** How often messages held on this device are offered to the holder again. */
+const HELD_RETRY_MS = 15_000;
+
+/**
+ * The held message count of `client`'s bot; while any wait, they are offered to the holder again
+ * on a timer, whether or not a chat surface is open. Mount it where the supervisor panel lives.
+ */
+export function useHeldMessageDelivery(client: SupervisorChatClient, language: Language): number {
+  const held = useHeldMessageCount(client.botId);
+  const waiting = held > 0;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setInterval(() => void flushHeldMessages(client, language), HELD_RETRY_MS);
+    return () => clearInterval(timer);
+  }, [client, language, waiting]);
+  return held;
 }
 
 /** The holder's refusals of a message because of the files it names. */
@@ -367,7 +475,7 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
         id: row.request.requestId,
         text: row.text,
         state: row.reason === undefined ? "queued" : "failed",
-        reason: row.reason ?? "Waiting for the supervisor's computer.",
+        reason: row.reason ?? FILE_COPY[language].chatWaiting,
       }));
     const data = (value: unknown): DesktopChatResult<T> => ({ ok: true, data: value as T });
     // A held message is edited or removed here: the holder has never seen it.
@@ -392,7 +500,13 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
         }
         if (input.kind === "queue") return data({ rows: rows() });
       }
+      if (holderLacksPaneChat(answer.error)) {
+        return { ok: false, code: "SUPERVISOR_HOLDER_OUTDATED", message: FILE_COPY[language].chatOutdated };
+      }
       return worded({ ok: false, code: answer.error.code, message: answer.error.message });
+    }
+    if (bareMissingRoute(answer.value)) {
+      return { ok: false, code: "SUPERVISOR_HOLDER_OUTDATED", message: FILE_COPY[language].chatOutdated };
     }
     const reply = desktopChatReply<T>(input, answer.value);
     if (!reply.ok) return worded(reply);

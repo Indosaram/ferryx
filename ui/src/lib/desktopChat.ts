@@ -33,7 +33,7 @@ import type { TerminalSession } from "./types";
 export interface DesktopChatPromptRead {
   readonly prompt: ReferencePrompt | null;
   readonly screenRevision: string | null;
-  readonly answerStatus?: "outcomeUnknown" | null;
+  readonly answerStatus?: "outcomeUnknown" | "terminalOnly" | null;
 }
 
 export interface DesktopChatControlParams {

@@ -3106,7 +3106,12 @@ function useWorkspaceStoreCore({
     async (tabId: string) => {
       const snapshot = stateRef.current;
       const closingTab = snapshot.layout.tabs.find((tab) => tab.id === tabId);
-      if (!closingTab || closingTab.pinned) return;
+      if (!closingTab) return;
+      // A pinned tab stays, except a role pane's: closing it only hides it, and adoption pins it.
+      if (closingTab.pinned) {
+        const sessions = getDisposableSessionsForTab(snapshot, tabId);
+        if (sessions.length === 0 || !sessions.every((session) => session.rolePane)) return;
+      }
 
       // A tab owns every browser its pane tree renders, whatever the tab's own kind is: a browser
       // tab can host terminal panes, and a terminal tab can host browser panes. Both sides of the

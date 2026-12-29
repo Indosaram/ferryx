@@ -4510,6 +4510,11 @@ function WorkspaceApp({
           adopt(place.workspaceId);
           return;
         }
+        // A tab needs a worktree of the open project; without one the adoption would wait forever.
+        if (stateRef.current.worktrees.length === 0) {
+          toast.info("Open a project to show this session");
+          return;
+        }
         adopt();
         return;
       }

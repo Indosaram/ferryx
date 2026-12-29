@@ -12,6 +12,7 @@ import {
   DEFAULT_PANE_SESSION,
   carryOldDrafts,
   flushHeldMessages,
+  holderLacksPaneChat,
   originLabel,
   recordsByRow,
   sessionStatusText,
@@ -20,6 +21,7 @@ import {
   supervisorPaneIdentity,
   supervisorPaneSession,
   supervisorPaneTransport,
+  supervisorHolderOutdatedText,
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
@@ -50,12 +52,14 @@ const LABELS = {
     history: "History", memory: "Synced memory", model: "Agent and model", close: "Close",
     readOnly: "Read-only view: sending is disabled.", uncertain: "Not confirmed: it may have run",
     failed: "Failed", via: "from",
+    awayEmpty: "Nothing to show until the supervisor's computer answers. What you send now is kept on this device and delivered when it returns.",
   },
   ko: {
     supervisor: "수퍼바이저", sessions: "세션", newSession: "새 세션", sessionName: "세션",
     history: "이전 대화", memory: "동기화된 메모리", model: "에이전트와 모델", close: "닫기",
     readOnly: "읽기 전용입니다. 보낼 수 없습니다.", uncertain: "확인되지 않음: 실행됐을 수 있습니다",
     failed: "실패", via: "출처",
+    awayEmpty: "수퍼바이저 컴퓨터가 응답할 때까지 표시할 내용이 없습니다. 지금 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
   },
 } as const;
 
@@ -169,16 +173,18 @@ export function SupervisorChatSurface({
     const read = async () => {
       const [list, sent] = await Promise.all([client.supervisorSessions(), client.supervisorMessages(selected)]);
       if (!live) return;
+      // A holder older than pane sessions has no route for them: retrying cannot help, updating it does.
+      const outdated = !list.ok && holderLacksPaneChat(list.error);
       if (list.ok) {
         setSessions(list.value.sessions);
         const next = list.value.files ?? "older";
         setFiles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-        await flushHeldMessages(client);
+        await flushHeldMessages(client, language);
       } else {
-        setFiles("away");
+        setFiles(outdated ? "older" : "away");
       }
       if (sent.ok) setRecords(sent.value.messages);
-      setError(!list.ok ? list.error.message : !sent.ok ? sent.error.message : null);
+      setError(outdated ? supervisorHolderOutdatedText(language) : !list.ok ? list.error.message : !sent.ok ? sent.error.message : null);
     };
     setRecords([]);
     void read();
@@ -187,7 +193,7 @@ export function SupervisorChatSurface({
       live = false;
       clearInterval(timer);
     };
-  }, [active, client, refresh, selected]);
+  }, [active, client, language, refresh, selected]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -224,35 +230,51 @@ export function SupervisorChatSurface({
       rows: readonly Row[],
     ) => {
       const sent = recordsByRow(rows, records);
+      const origin = (record: SupervisorMessageRecord) => {
+        const why = record.state === "failed" ? supervisorPaneFailureNote(record.detail, language) : null;
+        const note = record.state === "failed" ? (why ? `${labels.failed} · ${why}` : labels.failed) : record.state === "uncertain" ? labels.uncertain : null;
+        return (
+          <span
+            key={record.requestId}
+            data-testid="chat-message-origin"
+            ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined}
+          >
+            {labels.via} {originLabel(record.origin.surface)}
+            {note ? ` · ${note}` : ""}
+          </span>
+        );
+      };
       const labelled = rows.map((row) => {
         const mine = sent.get(row.id);
         if (!mine) return row;
         return {
           ...row,
-          footerSlot: (
-            <span className="flex flex-col self-end px-1 text-[11px] text-chat-foreground-secondary">
-              {mine.map((record) => {
-                const why = record.state === "failed" ? supervisorPaneFailureNote(record.detail, language) : null;
-                const note = record.state === "failed" ? (why ? `${labels.failed} · ${why}` : labels.failed) : record.state === "uncertain" ? labels.uncertain : null;
-                return (
-                  <span
-                    key={record.requestId}
-                    data-testid="chat-message-origin"
-                    ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined}
-                  >
-                    {labels.via} {originLabel(record.origin.surface)}
-                    {note ? ` · ${note}` : ""}
-                  </span>
-                );
-              })}
-            </span>
-          ),
+          footerSlot: <span className="flex flex-col self-end px-1 text-[11px] text-chat-foreground-secondary">{mine.map(origin)}</span>,
         };
       });
-      if (feed.length === 0) return labelled;
+      // A message that failed (or may have run) before the pane typed it has no row of its own:
+      // it is drawn here with its reason, so it never just disappears.
+      const shown = new Set([...sent.values()].flat().map((record) => record.requestId));
+      const unsent: ChatFeedEntry[] = records
+        .filter((record) => (record.state === "failed" || record.state === "uncertain") && !shown.has(record.requestId))
+        .map((record) => ({
+          key: `unsent:${record.requestId}`,
+          atMs: record.acceptedAt ? Date.parse(record.acceptedAt) : Number.MAX_SAFE_INTEGER,
+          open: true,
+          node: (
+            <div data-testid="chat-message-unsent" className="flex flex-col items-end gap-1 px-1">
+              <p className="line-clamp-3 max-w-[80%] whitespace-pre-wrap rounded-2xl bg-chat-surface-raised px-3 py-2 text-[13px] text-chat-foreground-secondary">
+                {record.text}
+              </p>
+              <span className="text-[11px] text-chat-foreground-secondary">{origin(record)}</span>
+            </div>
+          ),
+        }));
+      const entries = unsent.length === 0 ? feed : [...feed, ...unsent];
+      if (entries.length === 0) return labelled;
       const at = (value: number | string | undefined) => (typeof value === "string" ? Date.parse(value) : (value ?? Number.MAX_SAFE_INTEGER));
       const since = at(rows[0]?.timestamp);
-      const events = feed
+      const events = entries
         .filter((entry) => entry.open || entry.atMs >= since)
         .sort((a, b) => a.atMs - b.atMs);
       const merged: (Row | { id: string; role: "system"; content: string; customContent: ReactNode })[] = [];
@@ -477,6 +499,17 @@ export function SupervisorChatSurface({
             activityState={current?.activity === "working" ? "working" : null}
             headerActions={paneActions}
             banner={notes}
+            emptyState={
+              // While the holder is away an empty transcript means "not read", not "a new chat":
+              // the hero would ask what to build under a note that the last messages are shown.
+              holderUnavailableReason !== null ? (
+                <div data-testid="chat-empty-state" className="flex flex-1 items-center justify-center px-6">
+                  <p data-testid="chat-away-empty" role="status" className="max-w-md text-center text-sm text-chat-foreground-secondary">
+                    {labels.awayEmpty}
+                  </p>
+                </div>
+              ) : undefined
+            }
             decisionCards={decisionItems}
             decorateMessages={decorate}
             readOnly={readOnly || (current !== null && current.kind !== "owner")}

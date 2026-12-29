@@ -13,7 +13,7 @@ import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../componen
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import { useHeldMessageCount } from "../../lib/supervisorPaneChat";
+import { useHeldMessageDelivery } from "../../lib/supervisorPaneChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
@@ -115,7 +115,8 @@ function PhoneChatView({
   routing,
 }: Omit<PhoneChatPanelProps, "chat"> & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
-  const held = useHeldMessageCount(client.botId);
+  // Held messages go out on a timer while any wait, not only when the chat reads the holder.
+  const held = useHeldMessageDelivery(client, resolveMailLanguage());
   const wide = variant === "wide";
   const surfaceVariant = wide ? "desktop" : "mobile";
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);

@@ -64,6 +64,20 @@ describe("supervisor history", () => {
     expect(opened).toEqual([{ sessionId: "pane-7", cwd: "/work/app" }]);
     expect(note.textContent).toContain("claude");
     expect(note.textContent).toContain("3");
+    expect(note.textContent).not.toContain("cut short");
+  });
+
+  it("says how many long messages the pane was given only in part", async () => {
+    render(
+      <SupervisorHistory
+        client={clientFor([], { ...thread, continuable: true }, { ok: true, value: { ...pane, cut: 2 } })}
+        variant="desktop"
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("chat-history-row"));
+    fireEvent.click(await screen.findByTestId("chat-history-continue"));
+    expect((await screen.findByTestId("chat-history-continued")).textContent).toContain("2 long messages were cut short.");
   });
 
   it("shows a refusal in place and opens nothing", async () => {

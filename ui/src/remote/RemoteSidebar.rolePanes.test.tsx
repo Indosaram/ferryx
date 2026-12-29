@@ -127,6 +127,17 @@ describe("a stopped supervisor on the phone", () => {
     expect(onStartSupervisor).toHaveBeenCalledOnce();
   });
 
+  it("opens to the whole start error and the next try of a failing supervisor", () => {
+    const failing = { reason: "Failed to start, will retry: maho exited", detail: "maho exited with status 1: the model is not available", retryAt: "2026-12-29T10:05:00Z" };
+    render(<RemoteSidebar sections={[machine("hub-mac", [])]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees" rolePanes={{ supervisorMachineId: "hub-mac", stoppedSupervisor: failing }} />);
+    expect(screen.queryByTestId("remote-sidebar-stopped-supervisor-detail")).toBeNull();
+    fireEvent.click(screen.getByTestId("remote-sidebar-stopped-supervisor-toggle"));
+    const detail = screen.getByTestId("remote-sidebar-stopped-supervisor-detail");
+    expect(detail).toHaveTextContent("the model is not available");
+    expect(detail).toHaveTextContent("Next try at");
+  });
+
   it("offers no Start without the owner's action, and shows nothing once its pane runs again", () => {
     const stopped = machine("hub-mac", []);
     const { rerender } = render(<RemoteSidebar sections={[stopped]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
@@ -189,6 +200,20 @@ describe("hiding a role pane on the phone", () => {
 });
 
 describe("role panes in the wide phone sidebar", () => {
+  it("offers the owner's Stop on the supervisor's row, which has no pinned row here", () => {
+    const onStopSupervisor = vi.fn();
+    const hub = machine("hub-mac", [session("hub-mac", "sup", { role: "supervisor" }), session("hub-mac", "chan", { role: "channel", name: "slack:#ops" })]);
+    render(<RemoteSidebar sections={[hub]} density="touch" pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees" rolePanes={{ supervisorMachineId: "hub-mac", onStopSupervisor }} />);
+    const stops = screen.getAllByTestId("remote-sidebar-stop-supervisor");
+    expect(stops).toHaveLength(1);
+    // A full 44 px touch target.
+    expect(stops[0]!.className).toMatch(/min-h-11/);
+    expect(stops[0]!.className).toMatch(/min-w-11/);
+    fireEvent.click(stops[0]!);
+    expect(onStopSupervisor).toHaveBeenCalledOnce();
+  });
+
   it("lists each running role pane under its worktree with the home rows' names", () => {
     const onSelectSession = vi.fn();
     const hub = machine("hub-mac", [

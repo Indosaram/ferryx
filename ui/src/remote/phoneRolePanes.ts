@@ -7,6 +7,7 @@ import { rolePaneKey, type RolePane } from "../lib/rolePanes";
 import type { SupervisorSession } from "../lib/supervisorChatTypes";
 import { DEFAULT_PANE_SESSION, sessionStatusText } from "../lib/supervisorPaneChat";
 import { REMOTE_ROLE_PANES_HIDDEN_STORAGE_KEY } from "../lib/storageKeys";
+import { resolveMailLanguage, type MailLanguage } from "../mail/app/i18n/language";
 import type { SupervisorFetch } from "./remoteSupervisor";
 
 /** One role pane on one computer: the same pane on two computers is hidden apart. */
@@ -61,17 +62,28 @@ export function usePhoneHiddenRolePanes(): {
 export type PhoneStoppedSupervisor = {
   /** "Stopped", "Failed to start, will retry: …", as the session list words it. */
   readonly reason: string;
+  /** The holder's last start error in full, for a failing or refused session. */
+  readonly detail?: string | null;
+  /** When a failing session is started again (ISO 8601), from a holder that sends it. */
+  readonly retryAt?: string | null;
 };
 
 const NOT_RUNNING: ReadonlySet<SupervisorSession["state"]> = new Set(["stopped", "failing", "refused"]);
 
 /** The stopped or failing default session in a `supervisorSessions` answer; null when it runs. */
-export function stoppedSupervisor(sessions: readonly SupervisorSession[]): PhoneStoppedSupervisor | null {
+export function stoppedSupervisor(
+  sessions: readonly SupervisorSession[],
+  language: MailLanguage = resolveMailLanguage(),
+): PhoneStoppedSupervisor | null {
   const own = sessions.find((session) => session.session === DEFAULT_PANE_SESSION);
   if (!own || !NOT_RUNNING.has(own.state)) return null;
-  const status = sessionStatusText(own, "en");
-  const detail = own.lastError?.trim();
-  return { reason: detail && own.state !== "stopped" ? `${status}: ${detail}` : status };
+  const status = sessionStatusText(own, language);
+  const detail = own.state !== "stopped" ? own.lastError?.trim() || null : null;
+  return {
+    reason: detail ? `${status}: ${detail}` : status,
+    detail,
+    retryAt: own.state === "failing" ? (own.retryAt ?? null) : null,
+  };
 }
 
 /** Reads the hub's session list on the computer that hosts the bot; null when it cannot tell. */

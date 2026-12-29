@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport, SupervisorMessageRecord } from "./supervisorChatTypes";
@@ -12,6 +12,7 @@ import {
   supervisorPaneIdentity,
   supervisorPaneTransport,
   useHeldMessageCount,
+  useHeldMessageDelivery,
 } from "./supervisorPaneChat";
 
 const record = (requestId: string, text: string, surface: string): SupervisorMessageRecord => ({
@@ -108,6 +109,62 @@ describe("supervisor pane chat", () => {
     expect(handed).toBe(2);
     expect(result.current).toBe(0);
     expect(JSON.parse(window.localStorage.getItem("ferryx.supervisorPane.outbox.work") ?? "[]")).toHaveLength(1);
+  });
+
+  it("offers held messages to the holder again on a timer, with no chat open", async () => {
+    window.localStorage.clear();
+    vi.useFakeTimers();
+    try {
+      let away = true;
+      const sent: ChatOp[] = [];
+      const client = {
+        ...createSupervisorChatClient({
+          kind: "desktop",
+          async run(op: ChatOp) {
+            if (away) return { ok: false, error: { code: "AWAY", message: "away", status: null } };
+            sent.push(op);
+            return { ok: true, value: { status: 200, body: { ok: true, data: null } } };
+          },
+        } as unknown as SupervisorChatTransport),
+        botId: "timer",
+      };
+      await supervisorPaneTransport(client, "default")(
+        { kind: "submit", requestId: "t1", target: {} as never, registryId: null, params: { text: "later" } as never },
+        new AbortController().signal,
+      );
+      const { result } = renderHook(() => useHeldMessageDelivery(client, "en"));
+      expect(result.current).toBe(1);
+      away = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(sent).toHaveLength(1);
+      expect(result.current).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says a holder without pane sessions needs an update instead of a retry", async () => {
+    window.localStorage.clear();
+    const client = createSupervisorChatClient({
+      kind: "desktop",
+      async run(op: ChatOp) {
+        // The phone's device route names a bare 404 HTTP_404; the desktop relay hands it back as is.
+        if ((op as { request?: { requestId?: string } }).request?.requestId === "o1") {
+          return { ok: false, error: { code: "HTTP_404", message: "missing", status: 404 } };
+        }
+        return { ok: true, value: { status: 404, body: null } };
+      },
+    } as unknown as SupervisorChatTransport);
+    for (const requestId of ["o1", "o2"]) {
+      const answer = await supervisorPaneTransport(client, "default", "ko")(
+        { kind: "submit", requestId, target: {} as never, registryId: null, params: { text: "hi" } as never },
+        new AbortController().signal,
+      );
+      expect(answer).toMatchObject({ ok: false, code: "SUPERVISOR_HOLDER_OUTDATED" });
+      expect(JSON.stringify(answer)).toContain("업데이트");
+    }
   });
 
   it("edits and removes a held message, which survives a reload", async () => {

@@ -260,8 +260,11 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                     className="size-full object-cover"
                   />
                 ) : isImage ? (
-                  <div className="flex size-full items-center justify-center px-1 text-center text-xs text-chat-foreground-secondary">
-                    {att.displayName}
+                  // The name sits below the remove button and is cut at its end, never at its start.
+                  <div className="flex size-full min-w-0 items-end px-1 pb-1 pt-6 text-[11px] leading-tight text-chat-foreground-secondary">
+                    <span className="block w-full truncate" title={att.displayName}>
+                      {att.displayName}
+                    </span>
                   </div>
                 ) : (
                   <>
