@@ -7,7 +7,7 @@ afterEach(cleanup);
 
 const harnesses: readonly PickerHarness[] = [
   {
-    id: "omo", label: "omo", logo: "omo", available: true, unavailableReason: null, defaultModel: "a/one", permissionModes: [],
+    id: "omo", label: "omo", logo: "omo", available: true, unavailableReason: null, defaultModel: "a/one", permissionModes: [], images: true,
     models: [{ id: "a/one", name: "a/one", images: true, efforts: ["low", "high"] }, { id: "b/two", name: "b/two", images: true }],
   },
   { id: "codex", label: "Codex", logo: "codex", available: false, unavailableReason: "Codex is not installed", defaultModel: null, models: [], permissionModes: [] },

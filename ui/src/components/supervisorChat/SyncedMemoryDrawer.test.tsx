@@ -3,12 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
-import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
-import type { VoiceCallPort } from "../../lib/voiceCall";
+import type { MemorySync, MemorySyncHarness, MemorySyncIdentity, SyncedMemory } from "../../lib/supervisorChatTypes";
+import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
-const drawn = vi.hoisted(() => ({ stamps: 0 }));
 
 const AT = "2026-12-16T00:00:00Z";
 
