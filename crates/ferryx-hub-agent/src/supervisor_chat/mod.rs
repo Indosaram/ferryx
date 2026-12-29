@@ -14,8 +14,6 @@ use crate::error::{HubError, Result};
 use crate::harness::{self, PermissionMode, RuntimeStamp};
 use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::questions::{self, TurnEnded};
-use crate::supervisor::request::RequestFailure;
-use ops::hub_failure;
 
 pub use crate::chat_stream::{chat_bus, ChatStreamEvent};
 

@@ -1093,11 +1093,24 @@ async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
 
 #[tokio::test]
 async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
+    use ferryx_hub::supervisor::scope::ConversationScope;
     use ferryx_hub::supervisor::transcript::{
-        converse, page, Converse, ConverseInput, CoreAppTurn, Flights,
+        converse, page, AppConversation, Converse, ConverseInput, Flights,
     };
     use ferryx_hub::supervisor::ChannelProvider;
-    // The scripted core answers NO_REPLY to a message that needs no answer.
+    /// The supervisor's session answering a message that needs no answer: the message route
+    /// gives an empty reply back as the silence marker.
+    struct SaysNothing;
+    #[async_trait]
+    impl AppConversation for SaysNothing {
+        async fn converse(
+            &self,
+            _scope: &ConversationScope,
+            _message: &str,
+        ) -> Result<String, ferryx_hub::supervisor::fault::SupervisorFault> {
+            Ok("[SILENT]".to_owned())
+        }
+    }
     // The app conversation stores the owner's message and no reply.
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let flights = Flights::default();
@@ -1109,12 +1122,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         request_id: "app-silent-1".into(),
         question_id: None,
     };
-    let (core, _, _data) = fake_core_host::core(&pool).await;
-    let app_turn = CoreAppTurn {
-        core,
-        pool: pool.clone(),
-        input: input.clone(),
-    };
+    let app_turn = SaysNothing;
     let done = converse(
         &Converse {
             pool: &pool,

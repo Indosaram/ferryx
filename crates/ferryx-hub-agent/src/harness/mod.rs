@@ -14,7 +14,7 @@ use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 use crate::storage::{now_rfc3339, WriteTx};
-use crate::supervisor::core_agent;
+use crate::supervisor::core_agent::{self, SupervisorCore};
 use crate::supervisor::fap_host::ListedModel;
 use crate::supervisor::memory_import::looks_like_secret;
 use crate::supervisor::orchestration::HarnessInfo;
