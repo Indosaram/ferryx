@@ -59,6 +59,17 @@ pub const MEMBER_TOOLS: &[&str] = &[
     "supervisor_cancel",
 ];
 
+/// What a turn answering hub events (lane events, worker and job results, wakes, notices) may
+/// call: reads and status, and a submit that admission holds for the owner (origin/main's
+/// `hub_event_tool`). Its text is never the owner's words, whoever ordered the work.
+pub const HUB_EVENT_TOOLS: &[&str] = &[
+    "supervisor_submit",
+    "supervisor_submit_plan",
+    "supervisor_status",
+    "supervisor_list_sessions",
+    "supervisor_read_session",
+];
+
 /// A call between turns, or of a turn that is not this session's.
 pub const PANE_NO_TURN: &str = "SUPERVISOR_WORK_SCOPE";
 /// The session has no credential.
@@ -144,6 +155,13 @@ pub struct OpenTurn<'a> {
     /// The daemon's request-id registry reports this message still running in the pane: a turn
     /// closed as unknown (by a hub restart) for the same session and person is reopened.
     pub resumes: bool,
+    /// The message is the hub's own (lane events, worker and job results, wakes): the turn gets
+    /// at most [`HUB_EVENT_TOOLS`] of its requester's tools and its text is not owner-authored,
+    /// so a submit waits for the owner.
+    pub hub_event: bool,
+    /// The binding of the messenger chat and thread the message came from: the goals the turn
+    /// submits report back there (R-2). `None` for an app origin.
+    pub binding_id: Option<String>,
 }
 
 /// A closed turn: what the reply is rendered from.
@@ -179,6 +197,8 @@ struct Live {
     requester: Requester,
     /// Never the owner's rights, even for his own work: an internal event in a shared channel.
     member_only: bool,
+    /// A turn answering hub events ([`OpenTurn::hub_event`]).
+    hub_event: bool,
     guard: AppTurnGuard,
 }
 
@@ -416,7 +436,7 @@ impl PaneTools {
         let channel = OwnerChannel {
             channel_key: std::borrow::Cow::Owned(scope.channel_key.clone()),
             adapter: turn.adapter,
-            owner_authored: matches!(turn.requester, Requester::Person(_)),
+            owner_authored: matches!(turn.requester, Requester::Person(_)) && !turn.hub_event,
         };
         let reference = self.reference(&turn).await;
         let guard = AppTurnGuard::begin_requested(
@@ -426,6 +446,7 @@ impl PaneTools {
             turn.text,
             turn.requester.clone(),
             reference,
+            turn.binding_id.clone(),
         );
         let token = guard.token();
         self.registry.begin_turn(&scope, token, Grants::Requester);
@@ -436,6 +457,7 @@ impl PaneTools {
                 scope,
                 requester: turn.requester,
                 member_only,
+                hub_event: turn.hub_event,
                 guard,
             },
         );
@@ -589,22 +611,36 @@ impl PaneTools {
             Err(AdmissionError::Unauthorized(_)) => None,
             Err(error) => return Err(WorkToolRejection::new(error.code(), &error.to_string())),
         };
-        let member_only = session_of(scope)
-            .and_then(|session| self.open().get(session).map(|live| live.member_only))
-            .unwrap_or(false);
-        if owner.as_deref() == Some(principal.as_str()) && !member_only {
-            return Ok(Grants::All);
+        let (member_only, hub_event) = session_of(scope)
+            .and_then(|session| {
+                self.open()
+                    .get(session)
+                    .map(|live| (live.member_only, live.hub_event))
+            })
+            .unwrap_or((false, false));
+        let is_owner = owner.as_deref() == Some(principal.as_str());
+        let grants = if is_owner && !member_only {
+            Grants::All
+        } else if is_owner || (self.admits)(&principal) {
+            Grants::Only(MEMBER_TOOLS.to_vec())
+        } else {
+            return Err(WorkToolRejection::new(
+                PANE_NOT_ADMITTED,
+                "the person this turn answers is not admitted to the supervisor",
+            ));
+        };
+        if !hub_event {
+            return Ok(grants);
         }
-        if owner.as_deref() == Some(principal.as_str()) {
-            return Ok(Grants::Only(MEMBER_TOOLS.to_vec()));
-        }
-        if (self.admits)(&principal) {
-            return Ok(Grants::Only(MEMBER_TOOLS.to_vec()));
-        }
-        Err(WorkToolRejection::new(
-            PANE_NOT_ADMITTED,
-            "the person this turn answers is not admitted to the supervisor",
-        ))
+        // A hub event never acts with more than reads and a held submit, and never with more than
+        // its requester has: a shared channel's event reads no session of the owner.
+        Ok(Grants::Only(match grants {
+            Grants::Only(tools) => tools
+                .into_iter()
+                .filter(|tool| HUB_EVENT_TOOLS.contains(tool))
+                .collect(),
+            _ => HUB_EVENT_TOOLS.to_vec(),
+        }))
     }
 
     /// The end of the hub generation these tools belong to: every open turn ends as unknown
@@ -771,6 +807,69 @@ impl PaneWorkTools {
         }
     }
 
+    /// Whether `session` is one of the owner's own sessions. Every other session (a shared
+    /// channel, another person, a webhook) reaches only the panes of work it ordered itself.
+    async fn is_owner_session(&self, session: &str) -> Result<bool, WorkToolRejection> {
+        let kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM supervisor_pane_sessions WHERE session = ?")
+                .bind(session)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(store)?;
+        Ok(kind.as_deref() == Some("owner"))
+    }
+
+    /// The worker panes of the work `session` ordered, its plan parts included. A role pane of a
+    /// session (supervisor or channel) is never one of them.
+    async fn ordered_panes(&self, session: &str) -> Result<Vec<SessionRef>, WorkToolRejection> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "WITH RECURSIVE work(goal_id) AS (
+                 SELECT goal_id FROM supervisor_pane_work WHERE session = ?1
+                 UNION
+                 SELECT p.child_goal_id FROM supervisor_goal_parts p
+                   JOIN work w ON p.parent_goal_id = w.goal_id)
+             SELECT ?2, r.fap_thread FROM supervisor_goal_runs r
+               JOIN work w ON w.goal_id = r.goal_id
+              WHERE r.fap_thread IS NOT NULL AND r.pane_state IS NOT NULL
+             UNION
+             SELECT b.host_id, b.provider_session_id FROM supervisor_execution_bindings b
+               JOIN work w ON w.goal_id = b.goal_id
+              WHERE b.kind = 'pty' AND b.provider_session_id IS NOT NULL",
+        )
+        .bind(session)
+        .bind(crate::agent_control::LOCAL_HOST_ID)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store)?;
+        let roles: Vec<String> = sqlx::query_scalar(
+            "SELECT pane FROM supervisor_pane_sessions WHERE pane IS NOT NULL
+             UNION SELECT pane FROM supervisor_pane_credentials WHERE pane IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store)?;
+        Ok(rows
+            .into_iter()
+            .map(|(host, pane)| SessionRef::new(&host, &pane))
+            .filter(|pane| {
+                !roles
+                    .iter()
+                    .any(|role| role == pane.as_str() || role == pane.backend_session_id())
+            })
+            .collect())
+    }
+
+    /// Refuses a session tool call of a non-owner session on a pane it did not order work in.
+    async fn reachable(&self, session: &str, target: &SessionRef) -> Result<(), WorkToolRejection> {
+        if self.ordered_panes(session).await?.contains(target) {
+            return Ok(());
+        }
+        Err(WorkToolRejection::new(
+            PANE_NOT_THIS_SESSION,
+            "this session may reach only the panes of work it ordered itself",
+        ))
+    }
+
     /// The turn's own outcomes and the open work of this session.
     async fn status(&self, session: &str, turn: Option<u64>) -> Result<Value, WorkToolRejection> {
         let turns = self.runtime.turns();
@@ -848,12 +947,51 @@ impl WorkToolHandler for PaneWorkTools {
         let channel = live_turn_channel(self.runtime.turns(), request.turn)
             .filter(|channel| channel.channel_key == request.scope.channel_key)
             .ok_or_else(no_turn)?;
+        // A shared channel, another person or a webhook never reaches the owner's panes or
+        // another session's: only the workers of the work it ordered itself (E2E-13).
+        if !self.is_owner_session(session).await? {
+            match &request.call {
+                WorkToolCall::ReadSession { session_ref, .. }
+                | WorkToolCall::SendToSession { session_ref, .. }
+                | WorkToolCall::StopSession { session_ref }
+                | WorkToolCall::AnswerPrompt { session_ref, .. } => {
+                    self.reachable(session, session_ref).await?;
+                }
+                WorkToolCall::ListSessions => {
+                    let sessions = self.sessions.as_ref().ok_or_else(|| {
+                        WorkToolRejection::new(
+                            "SUPERVISOR_SESSION_FAILED",
+                            "the session tools are not installed",
+                        )
+                    })?;
+                    let ordered = self.ordered_panes(session).await?;
+                    let fleet = sessions.fleet().await.map_err(|error| {
+                        WorkToolRejection::new("SUPERVISOR_SESSION_FAILED", &error.to_string())
+                    })?;
+                    let visible: Vec<_> = fleet
+                        .into_iter()
+                        .filter(|listed| ordered.contains(&listed.session_ref))
+                        .collect();
+                    return Ok(json!({ "sessions": visible }));
+                }
+                _ => {}
+            }
+        }
         match &request.call {
-            WorkToolCall::AnswerPrompt { session_ref, .. } => {
-                if self.own_pane(session).await?.as_deref() == Some(session_ref.as_str()) {
+            WorkToolCall::AnswerPrompt { session_ref, .. }
+            | WorkToolCall::SendToSession { session_ref, .. }
+            | WorkToolCall::StopSession { session_ref } => {
+                // Any spelling of the pane's ref names the same daemon session.
+                let own = self.own_pane(session).await?;
+                let own = own.as_deref().map(|own| {
+                    SessionRef::parse(own)
+                        .map(|own| own.backend_session_id().to_owned())
+                        .unwrap_or_else(|_| own.to_owned())
+                });
+                if own.as_deref() == Some(session_ref.backend_session_id()) {
                     return Err(WorkToolRejection::new(
                         PANE_SELF_APPROVAL,
-                        "the supervisor never answers its own pane's prompts; the owner does",
+                        "the supervisor never answers, types into or stops its own pane; the owner does",
                     ));
                 }
             }

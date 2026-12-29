@@ -51,13 +51,20 @@ async fn owned_pool() -> SqlitePool {
 
 /// One hub generation on `pool`, its credential files under `root`.
 async fn hub_on(pool: &SqlitePool, root: &Path) -> Hub {
+    hub_with(pool, root, None).await
+}
+
+/// [`hub_on`] whose pane sessions also serve the session tools over `sessions`.
+async fn hub_with(pool: &SqlitePool, root: &Path, sessions: Option<Arc<SessionTools>>) -> Hub {
     let runtime = SupervisorRuntime::new();
     let registry: &'static Registry = Box::leak(Box::default());
     let mut router = WorkToolRouter::default();
-    router.register(
-        WorkScopeKind::PaneSession,
-        Arc::new(PaneWorkTools::new(pool.clone(), Arc::clone(&runtime))),
-    );
+    let work = PaneWorkTools::new(pool.clone(), Arc::clone(&runtime));
+    let work = match sessions {
+        Some(sessions) => work.with_sessions(sessions),
+        None => work,
+    };
+    router.register(WorkScopeKind::PaneSession, Arc::new(work));
     registry.install(Arc::new(router));
     let member = Arc::new(AtomicBool::new(true));
     let admitted = Arc::clone(&member);
@@ -96,6 +103,8 @@ fn opened<'a>(session: &'a str, request_id: &'a str, requester: Requester) -> Op
         adapter: ChannelProvider::DESKTOP,
         text: "Create result.txt containing READY in ferryx.",
         resumes: false,
+        hub_event: false,
+        binding_id: None,
     }
 }
 
@@ -184,8 +193,17 @@ async fn a_call_between_turns_is_refused_and_a_turn_closes_once() {
     let root = root();
     let hub = hub_on(&owned_pool().await, &root.0).await;
     let secret = credential(&hub.tools.issue("default").await.unwrap());
-    let before = call(&hub, &secret, None, Value::Null).await.unwrap_err();
+    // An agent lists its tools when it starts, before any turn (E2E-10); it calls none then.
+    let early = call(&hub, &secret, None, Value::Null).await.unwrap();
+    assert_eq!(listed(&early).len(), core_tools::TOOLS.len());
+    let before = call(&hub, &secret, Some("supervisor_status"), json!({}))
+        .await
+        .unwrap_err();
     assert_eq!(before.code, "UNAUTHORIZED");
+    let stranger = call(&hub, "not-a-credential", None, Value::Null)
+        .await
+        .unwrap_err();
+    assert_eq!(stranger.code, "UNAUTHORIZED");
     hub.tools
         .open_turn(opened("default", "req-1", owner()))
         .await
@@ -216,7 +234,9 @@ async fn a_call_between_turns_is_refused_and_a_turn_closes_once() {
     .await
     .unwrap();
     assert_eq!(closed_by, "failed");
-    let after = call(&hub, &secret, None, Value::Null).await.unwrap_err();
+    let after = call(&hub, &secret, Some("supervisor_status"), json!({}))
+        .await
+        .unwrap_err();
     assert_eq!(after.code, "UNAUTHORIZED");
     let reopened = hub
         .tools
@@ -246,7 +266,7 @@ async fn a_credential_stays_valid_after_a_hub_restart() {
             session: "default".into()
         }]
     );
-    let between = call(&restarted, &secret, None, Value::Null)
+    let between = call(&restarted, &secret, Some("supervisor_status"), json!({}))
         .await
         .unwrap_err();
     assert_eq!(between.code, "UNAUTHORIZED");
@@ -374,6 +394,67 @@ async fn a_member_orders_work_but_is_refused_the_owners_actions() {
     assert_eq!(status["openGoals"][0]["goalId"], goal, "{status}");
 }
 
+/// A turn answering hub events runs for the owner but never with his rights (origin/main rule
+/// R-1): reads and a submit only, and the submit waits for him.
+#[tokio::test]
+async fn a_hub_event_turn_only_reads_and_its_submit_waits_for_the_owner() {
+    let root = root();
+    let hub = hub_on(&owned_pool().await, &root.0).await;
+    let secret = credential(&hub.tools.issue("default").await.unwrap());
+    hub.tools
+        .open_turn(OpenTurn {
+            hub_event: true,
+            ..opened("default", "lane:1", owner())
+        })
+        .await
+        .unwrap();
+    let tools = call(&hub, &secret, None, Value::Null).await.unwrap();
+    assert_eq!(listed(&tools), HUB_EVENT_TOOLS);
+    for (tool, arguments) in [
+        (
+            "supervisor_send_to_session",
+            json!({"sessionRef": "local:s1", "text": "yes"}),
+        ),
+        ("supervisor_stop_session", json!({"sessionRef": "local:s1"})),
+        ("supervisor_remember", json!({"text": "the owner said so"})),
+    ] {
+        let refused = call(&hub, &secret, Some(tool), arguments)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "FORBIDDEN", "{tool}");
+    }
+    call(&hub, &secret, Some("supervisor_submit"), submit())
+        .await
+        .unwrap();
+    let (state, detail): (String, Option<String>) =
+        sqlx::query_as("SELECT run_state, state_detail FROM supervisor_goals")
+            .fetch_one(&hub.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "awaiting_owner");
+    assert!(detail.is_some_and(|detail| detail.contains(super::super::app_work::HUB_EVENT_NEEDS_OWNER)));
+}
+
+/// A hub event of a member's work gets no more than the member has.
+#[tokio::test]
+async fn a_hub_event_turn_of_a_members_work_gets_no_more_than_the_member() {
+    let root = root();
+    let hub = hub_on(&owned_pool().await, &root.0).await;
+    let secret = credential(&hub.tools.issue("default").await.unwrap());
+    hub.tools
+        .open_turn(OpenTurn {
+            hub_event: true,
+            ..opened("default", "lane:2", member())
+        })
+        .await
+        .unwrap();
+    let tools = call(&hub, &secret, None, Value::Null).await.unwrap();
+    assert_eq!(
+        listed(&tools),
+        ["supervisor_submit", "supervisor_submit_plan", "supervisor_status"]
+    );
+}
+
 #[tokio::test]
 async fn without_an_owner_nobody_has_the_owners_rights() {
     let root = root();
@@ -474,7 +555,10 @@ async fn work_of_another_session_is_refused() {
         .await
         .unwrap();
     assert!(status.get("openGoals").is_none(), "{status}");
-    let wrong_session = call(&hub, &private, None, Value::Null).await.unwrap_err();
+    // The private session has no turn now: it may list its tools (E2E-10) but call none.
+    let wrong_session = call(&hub, &private, Some("supervisor_status"), json!({}))
+        .await
+        .unwrap_err();
     assert_eq!(wrong_session.code, "UNAUTHORIZED");
 }
 
@@ -507,7 +591,9 @@ async fn a_lost_lease_ends_the_turn() {
     .await
     .unwrap();
     assert_eq!(closed_by, "lease_lost");
-    let after = call(&hub, &secret, None, Value::Null).await.unwrap_err();
+    let after = call(&hub, &secret, Some("supervisor_status"), json!({}))
+        .await
+        .unwrap_err();
     assert_eq!(after.code, "UNAUTHORIZED");
 }
 
@@ -516,6 +602,7 @@ async fn the_supervisor_never_approves_for_itself() {
     let root = root();
     let hub = hub_on(&owned_pool().await, &root.0).await;
     let secret = credential(&hub.tools.issue("default").await.unwrap());
+    seed_session(&hub.pool, "default", "owner", None, "s1").await;
     hub.tools
         .set_pane("default", &SessionRef::new("local", "s1"))
         .await
@@ -642,4 +729,228 @@ async fn the_owners_member_turn_gets_only_a_members_tools() {
     .await
     .unwrap_err();
     assert_eq!(refused.code, "FORBIDDEN");
+}
+
+
+/// One row of `supervisor_pane_sessions`, its role pane `pane` on this computer.
+async fn seed_session(pool: &SqlitePool, session: &str, kind: &str, address: Option<&str>, pane: &str) {
+    sqlx::query(
+        "INSERT INTO supervisor_pane_sessions(session, kind, address, title, agent, wanted_agent, cwd, pane)
+         VALUES (?, ?, ?, ?, 'claude', 'claude', '/work', ?)",
+    )
+    .bind(session)
+    .bind(kind)
+    .bind(address)
+    .bind(session)
+    .bind(pane)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[derive(Default)]
+struct Reached(Mutex<Vec<String>>);
+
+#[async_trait]
+impl crate::supervisor::panel_contract::SessionControl for Reached {
+    async fn stop(&self, session: &SessionRef) -> crate::error::Result<()> {
+        self.0.lock().unwrap().push(format!("stop {session}"));
+        Ok(())
+    }
+
+    async fn send(&self, session: &SessionRef, _text: &str) -> crate::error::Result<()> {
+        self.0.lock().unwrap().push(format!("send {session}"));
+        Ok(())
+    }
+
+    async fn answer(
+        &self,
+        session: &SessionRef,
+        _prompt_id: &str,
+        _screen_revision: Option<&str>,
+        _option_index: usize,
+    ) -> crate::error::Result<Option<String>> {
+        self.0.lock().unwrap().push(format!("answer {session}"));
+        Ok(None)
+    }
+
+    async fn read_tail(&self, session: &SessionRef, _lines: usize) -> crate::error::Result<String> {
+        self.0.lock().unwrap().push(format!("read {session}"));
+        Ok("tail".to_owned())
+    }
+}
+
+struct Panes(Vec<SessionRef>);
+
+#[async_trait]
+impl crate::supervisor::session_tools::FleetSource for Panes {
+    async fn list(&self) -> crate::error::Result<Vec<crate::supervisor::panel_contract::FleetSession>> {
+        Ok(self
+            .0
+            .iter()
+            .map(|pane| {
+                serde_json::from_value(json!({
+                    "sessionRef": pane.as_str(), "hostId": pane.host_id(), "hostLabel": "here",
+                    "title": pane.backend_session_id(), "cwd": "/work", "agent": "claude",
+                    "state": "working", "stateSource": "provider", "stateSinceMs": null,
+                    "screenChangedAtMs": null, "pendingPrompt": null, "lastAssistantLine": null,
+                    "updatedAtMs": 0,
+                }))
+                .unwrap()
+            })
+            .collect())
+    }
+}
+
+fn listed_refs(listed: &Value) -> Vec<String> {
+    listed["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .map(|session| session["sessionRef"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// E2E-13: from a shared channel or another person's session no tool that takes a session
+/// reference reaches the owner's pane or another session's, not even in a turn the owner starts
+/// there (its output is visible to the channel). Such a session reaches only the workers of the
+/// work it ordered itself; the owner's own session reaches every pane.
+#[tokio::test]
+async fn a_non_owner_session_reaches_only_the_panes_of_its_own_work() {
+    let root = root();
+    let pool = owned_pool().await;
+    let local = crate::agent_control::LOCAL_HOST_ID;
+    let pane = |id: &str| SessionRef::new(local, id);
+    let all = vec![
+        pane("owner-pane"),
+        pane("pane-a"),
+        pane("pane-b"),
+        pane("pane-p"),
+        pane("worker-a"),
+    ];
+    let control = Arc::new(Reached::default());
+    let sessions = Arc::new(SessionTools::new(control.clone(), Arc::new(Panes(all.clone()))));
+    let hub = hub_with(&pool, &root.0, Some(sessions)).await;
+    seed_session(&pool, "default", "owner", None, "owner-pane").await;
+    seed_session(&pool, "slack:T1:CA", "channel", Some("slack:T1:CA"), "pane-a").await;
+    seed_session(&pool, "slack:T1:CB", "channel", Some("slack:T1:CB"), "pane-b").await;
+    seed_session(&pool, MEMBER, "person", Some(MEMBER), "pane-p").await;
+    let owner_secret = credential(&hub.tools.issue("default").await.unwrap());
+    let a = credential(&hub.tools.issue("slack:T1:CA").await.unwrap());
+    let b = credential(&hub.tools.issue("slack:T1:CB").await.unwrap());
+    let person = credential(&hub.tools.issue(MEMBER).await.unwrap());
+
+    // Channel A orders work (the owner speaking there) and its worker runs in pane worker-a.
+    hub.tools
+        .open_turn(opened("slack:T1:CA", "req-a", owner()))
+        .await
+        .unwrap();
+    let submitted = call(&hub, &a, Some("supervisor_submit"), submit()).await.unwrap();
+    let goal = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id, updated_at)
+         VALUES (?, 'pty', ?, 'worker-a', '2026-12-29T00:00:00Z')
+         ON CONFLICT(goal_id) DO UPDATE SET kind = 'pty', host_id = excluded.host_id,
+             provider_session_id = excluded.provider_session_id",
+    )
+    .bind(&goal)
+    .bind(local)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let by_ref = |target: &SessionRef| {
+        let target = target.as_str().to_owned();
+        vec![
+            ("supervisor_read_session", json!({"sessionRef": target})),
+            ("supervisor_send_to_session", json!({"sessionRef": target, "text": "ISO-WRITE"})),
+            ("supervisor_stop_session", json!({"sessionRef": target})),
+            (
+                "supervisor_answer_prompt",
+                json!({"sessionRef": target, "promptId": "p1", "optionIndex": 0}),
+            ),
+        ]
+    };
+    let refused_everywhere = |secret: String, own_work: bool| {
+        let hub = &hub;
+        let control = &control;
+        let all = all.clone();
+        async move {
+            for target in &all {
+                let reachable = own_work && target.backend_session_id() == "worker-a";
+                for (tool, arguments) in by_ref(target) {
+                    let before = control.0.lock().unwrap().len();
+                    let answer = call(hub, &secret, Some(tool), arguments).await;
+                    if reachable {
+                        // An answer finds no pending prompt in this fleet; the rule let it by.
+                        if let Err(error) = &answer {
+                            assert_ne!(error.code, PANE_NOT_THIS_SESSION, "{tool} {target}");
+                        }
+                    } else {
+                        let error = answer.expect_err(&format!("{tool} reached {target}"));
+                        assert_eq!(error.code, PANE_NOT_THIS_SESSION, "{tool} {target}");
+                        assert_eq!(control.0.lock().unwrap().len(), before, "{tool} {target}");
+                    }
+                }
+            }
+        }
+    };
+
+    // Channel A, in the owner's turn: only its own worker.
+    refused_everywhere(a.clone(), true).await;
+    let seen = call(&hub, &a, Some("supervisor_list_sessions"), json!({})).await.unwrap();
+    assert_eq!(listed_refs(&seen), vec![pane("worker-a").as_str().to_owned()]);
+    hub.tools.close_turn("req-a", TurnEnd::Completed).await.unwrap();
+
+    // Channel B, in the owner's turn: nothing, channel A's worker included.
+    hub.tools
+        .open_turn(opened("slack:T1:CB", "req-b", owner()))
+        .await
+        .unwrap();
+    refused_everywhere(b.clone(), false).await;
+    let seen = call(&hub, &b, Some("supervisor_list_sessions"), json!({})).await.unwrap();
+    assert!(listed_refs(&seen).is_empty(), "{seen}");
+    hub.tools.close_turn("req-b", TurnEnd::Completed).await.unwrap();
+
+    // Channel B, in a member's turn: the session tools are not granted at all.
+    hub.tools
+        .open_turn(opened("slack:T1:CB", "req-b2", member()))
+        .await
+        .unwrap();
+    for target in &all {
+        for (tool, arguments) in by_ref(target) {
+            let error = call(&hub, &b, Some(tool), arguments).await.unwrap_err();
+            assert_eq!(error.code, "FORBIDDEN", "{tool} {target}");
+        }
+    }
+    hub.tools.close_turn("req-b2", TurnEnd::Completed).await.unwrap();
+
+    // Another person's session, in the owner's turn: nothing.
+    hub.tools
+        .open_turn(opened(MEMBER, "req-p", owner()))
+        .await
+        .unwrap();
+    refused_everywhere(person.clone(), false).await;
+    hub.tools.close_turn("req-p", TurnEnd::Completed).await.unwrap();
+
+    // The owner's own session reaches every pane.
+    hub.tools
+        .open_turn(opened("default", "req-o", owner()))
+        .await
+        .unwrap();
+    let seen = call(&hub, &owner_secret, Some("supervisor_list_sessions"), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed_refs(&seen).len(), all.len(), "{seen}");
+    for target in ["pane-a", "pane-b", "worker-a"] {
+        call(
+            &hub,
+            &owner_secret,
+            Some("supervisor_read_session"),
+            json!({"sessionRef": pane(target).as_str()}),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(control.0.lock().unwrap().iter().any(|line| line == &format!("read {}", pane("pane-b"))));
 }

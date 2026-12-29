@@ -80,7 +80,9 @@ mod tests {
     use super::*;
     use crate::supervisor::core_tools::Registry;
     use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
-    use crate::supervisor::messages::{Place, Reply, SenderIn, SessionDefaults, Submission};
+    use crate::supervisor::messages::{
+        MessageState, Place, Reply, SenderIn, SessionDefaults, Submission,
+    };
     use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
     use crate::supervisor::pane_host::TurnOutcome;
     use crate::supervisor::pane_session::{PaneSessions, SessionChoice};
@@ -164,8 +166,10 @@ mod tests {
         }
     }
 
+    /// Speech during a running turn never interrupts it (C1-09): it waits in the pane right
+    /// behind that turn, runs as its own turn and its own reply is spoken, once.
     #[tokio::test]
-    async fn speech_during_a_turn_is_steered_and_its_reply_is_spoken_once() {
+    async fn speech_during_a_turn_waits_behind_it_and_its_reply_is_spoken_once() {
         let hub = hub().await;
         let first = said("voice:1", "run the tests");
         let origin = first.origin.clone();
@@ -186,27 +190,27 @@ mod tests {
             hub.messages.message("voice:1").await.unwrap().unwrap()
         };
         assert!(!dropped.state.is_final());
-        assert!(hub.host.state().interrupts.is_empty());
 
         let results = hub.messages.subscribe();
         let second = hub.messages.steer(said("voice:2", "and lint")).await.unwrap();
-        assert_eq!(second.joined.as_deref(), Some("voice:1"));
+        assert_eq!(second.joined, None);
+        assert_eq!(second.state, MessageState::Handed, "queued in the pane behind the turn");
+        assert!(hub.host.state().interrupts.is_empty(), "a steer never interrupts");
+        assert!(hub.host.state().steered.is_empty());
         let later = hub.messages.subscribe();
-        let third = hub.messages.steer(said("voice:3", "quickly")).await.unwrap();
-        hub.host
-            .state()
-            .results
-            .insert("voice:1".to_owned(), finished("All green."));
-        let drive = async {
-            hub.messages.tick().await.unwrap();
-        };
-        let (spoken, again, ()) = tokio::join!(
+        hub.host.set_result("voice:1", finished("All green."));
+        hub.host.set_result("voice:2", finished("Lint is clean."));
+        let running = tokio::spawn(Arc::clone(&hub.messages).run());
+        let (spoken, again) = tokio::join!(
             reply(&hub.messages, results, &second, &origin),
-            reply(&hub.messages, later, &third, &origin),
-            drive
+            reply(&hub.messages, later, &second, &origin),
         );
-        assert_eq!(spoken.unwrap().unwrap().reply.as_deref(), Some("All green."));
+        running.abort();
+        assert_eq!(spoken.unwrap().unwrap().reply.as_deref(), Some("Lint is clean."));
         assert!(again.unwrap().is_none(), "one reply is spoken once");
+        let first = hub.messages.message("voice:1").await.unwrap().unwrap();
+        assert_eq!(first.reply.as_deref(), Some("All green."));
+        assert!(hub.host.state().interrupts.is_empty());
     }
 
     #[tokio::test]

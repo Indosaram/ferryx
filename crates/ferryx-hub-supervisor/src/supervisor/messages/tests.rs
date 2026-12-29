@@ -1117,3 +1117,291 @@ fn a_known_failure_detail_is_worded_in_the_owner_s_language() {
     let text = reply_text(MessageState::Failed, None, Some(FILES_LEFT_BEHIND));
     assert!(!text.contains(FILES_LEFT_BEHIND));
 }
+
+
+fn in_thread_from(principal: &str, request_id: &str, text: &str) -> Submission {
+    from(
+        SenderIn::Person(principal.to_owned()),
+        request_id,
+        text,
+        in_thread("1.1"),
+    )
+}
+
+async fn delivered(events: &mut broadcast::Receiver<MessageEvent>) -> Vec<Delivery> {
+    let mut delivered = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let MessageEvent::Delivered(delivery) = event {
+            delivered.push(delivery);
+        }
+    }
+    delivered
+}
+
+/// C1-09/C1-02: a steer never interrupts the running turn. It is queued in the pane behind it,
+/// becomes the next turn, and each message gets its own reply once.
+#[tokio::test]
+async fn a_steer_waits_behind_the_running_turn_and_both_are_answered() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let mut events = route.subscribe();
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+
+    let steered = route.steer(owner_says("o2", "also run the linter")).await.unwrap();
+    assert_eq!(steered.joined, None);
+    assert_eq!(steered.state, MessageState::Handed);
+    assert!(rig.host.state().interrupts.is_empty(), "a steer never interrupts");
+    assert!(rig.host.state().steered.is_empty(), "nothing is typed into the running turn");
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned(), "o2".to_owned()]);
+    let queued = rig.host.state().handed[1].2.clone();
+    assert!(queued.contains("request: o2") && queued.contains("[Owner local time:"), "{queued}");
+
+    settle(&route, &rig.host, "o1", finished("work done")).await;
+    assert_eq!(state_of(&route, "o1").await, MessageState::Finished);
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
+    settle(&route, &rig.host, "o2", finished("lint clean")).await;
+    assert_eq!(state_of(&route, "o2").await, MessageState::Finished);
+    route.tick().await.unwrap();
+
+    let replies: Vec<(String, String)> = delivered(&mut events)
+        .await
+        .into_iter()
+        .map(|delivery| (delivery.request_id, delivery.reply))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![
+            ("o1".to_owned(), "work done".to_owned()),
+            ("o2".to_owned(), "lint clean".to_owned())
+        ]
+    );
+}
+
+/// C1-02: a steer is held to its sender's limits like any message: under a used-up limit it is
+/// refused with the reason and nothing reaches the pane.
+#[tokio::test]
+async fn a_steer_is_refused_by_a_used_up_limit() {
+    use super::super::usage_limits::use_up_today;
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    use_up_today(&rig.pool).await;
+
+    route.steer(owner_says("o2", "and this too")).await.unwrap();
+
+    assert_eq!(state_of(&route, "o2").await, MessageState::Failed);
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
+    assert!(rig.host.state().interrupts.is_empty());
+}
+
+/// C1-13: every turn the pane took counts against the limits, whatever its end; its tokens are
+/// unknown, never zero. C1-03: a failure naming a used-up quota fences the agent, as on
+/// origin/main.
+#[tokio::test]
+async fn failed_and_stopped_turns_are_counted_and_a_quota_failure_fences_the_agent() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "first")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(
+        &route,
+        &rig.host,
+        "o1",
+        TurnOutcome::Failed {
+            code: "AGENT_FAILED".to_owned(),
+            message: "429 quota exceeded".to_owned(),
+        },
+    )
+    .await;
+    route.submit(owner_says("o2", "second")).await.unwrap();
+    route.tick().await.unwrap();
+    let session = route.message("o2").await.unwrap().unwrap().session;
+    if state_of(&route, "o2").await == MessageState::Typed {
+        route
+            .stop(&session, &SenderIn::Person(OWNER.to_owned()))
+            .await
+            .unwrap();
+    }
+
+    let counted: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT run_id, tokens FROM supervisor_run_usage ORDER BY run_id")
+            .fetch_all(&rig.pool)
+            .await
+            .unwrap();
+    assert!(counted.contains(&("o1".to_owned(), None)), "{counted:?}");
+    let agent = rig.sessions.load(&session).await.unwrap().current.agent;
+    let fenced = !crate::spend_guard::guard_request(
+        &rig.pool,
+        &crate::spend_guard::harness_session(&agent),
+    )
+    .await
+    .allow();
+    assert!(fenced, "a used-up quota fences {agent}");
+    if state_of(&route, "o2").await == MessageState::Cancelled {
+        assert!(counted.contains(&("o2".to_owned(), None)), "{counted:?}");
+    }
+}
+
+/// C1-08: a turn whose pane shows no progress for the deadline is ended, its person told why,
+/// and the pane restarted; a pane that keeps changing is never cut by time alone.
+#[tokio::test]
+async fn a_turn_without_progress_past_its_deadline_is_ended_and_its_pane_restarted() {
+    use crate::supervisor::pane_host::tests::FakeHost as Host;
+    use crate::supervisor::pane_host::PaneActivity;
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.set_turn_deadline(Duration::ZERO);
+    let mut events = route.subscribe();
+    route.submit(owner_says("o1", "long work")).await.unwrap();
+    route.tick().await.unwrap();
+    let session = route.message("o1").await.unwrap().unwrap().session;
+    let pane = rig.sessions.load(&session).await.unwrap().pane.unwrap();
+
+    // Changing readings are progress: the turn runs on.
+    for conversation in ["c1", "c2", "c3"] {
+        let mut reading = Host::live_reading(Some(conversation));
+        reading.activity = PaneActivity::Working;
+        rig.host.set_reading(&pane, Some(reading));
+        route.tick().await.unwrap();
+        assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    }
+    // The same reading twice past a zero deadline is a stall.
+    route.tick().await.unwrap();
+
+    assert_eq!(state_of(&route, "o1").await, MessageState::Uncertain);
+    assert!(rig.host.state().interrupts.iter().any(|(_, request)| request == "o1"));
+    route.tick().await.unwrap();
+    let told = delivered(&mut events).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(!told[0].reply.is_empty());
+}
+
+/// C1-07/C3-15: a settled reply is delivered once, with how long its turn ran.
+#[tokio::test]
+async fn a_reply_is_delivered_once_with_its_turn_time() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let mut events = route.subscribe();
+    route.submit(owner_says("o1", "hello")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1", finished("hi")).await;
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+    let once = delivered(&mut events).await;
+    assert_eq!(once.len(), 1, "{once:?}");
+    assert!(once[0].turn_ms.is_some());
+    let posted: String = sqlx::query_scalar("SELECT post_state FROM supervisor_messages WHERE request_id = 'o1'")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    assert_ne!(posted, "pending");
+}
+
+/// C2-3: a messenger chat a turn comes from is bound to the owner's supervisor once, so the work
+/// ordered there reports back to that chat and thread (rule R-2, Decision O).
+#[tokio::test]
+async fn a_messenger_thread_is_bound_once_for_the_work_ordered_there() {
+    let rig = rig(true).await;
+    let key = SessionKey::new("slack", Some("T1"), "C1", Some("1.1"), "");
+    let first = bind_origin(&rig.pool, ChannelProvider::messenger("slack"), &key)
+        .await
+        .expect("the thread is bound");
+    let again = bind_origin(&rig.pool, ChannelProvider::messenger("slack"), &key).await;
+    assert_eq!(again.as_deref(), Some(first.as_str()));
+    let (channel, thread): (String, String) = sqlx::query_as(
+        "SELECT channel_id, thread_id FROM supervisor_channel_bindings WHERE binding_id = ?",
+    )
+    .bind(&first)
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!((channel.as_str(), thread.as_str()), ("C1", "1.1"));
+    assert_eq!(bind_origin(&rig.pool, ChannelProvider::DESKTOP, &key).await, None);
+}
+
+/// Decision 10 (corrected): a messenger turn that definitely failed climbs origin/main's resume
+/// ladder: its person is told the reason and that it is tried again, and once due it is sent
+/// again from the same sender in the same place.
+#[tokio::test]
+async fn a_failed_messenger_turn_is_told_and_resumed_on_the_ladder() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(in_thread_from(OWNER, "o1", "build it")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(
+        &route,
+        &rig.host,
+        "o1",
+        TurnOutcome::Failed {
+            code: "AGENT_FAILED".to_owned(),
+            message: "upstream 500".to_owned(),
+        },
+    )
+    .await;
+    let (state, next_at): (String, Option<String>) = sqlx::query_as(
+        "SELECT state, next_at FROM owner_turn_attempts WHERE owner_turn = 'o1'",
+    )
+    .fetch_one(&rig.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "pending");
+    assert!(next_at.is_some());
+    let told = outbox(&rig.pool).await;
+    assert!(told.iter().any(|(_, text)| text.contains("upstream 500")), "{told:?}");
+
+    sqlx::query("UPDATE owner_turn_attempts SET next_at = '2000-01-01T00:00:00Z' WHERE owner_turn = 'o1'")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    let resumed = route.message("o1:resume:1").await.unwrap().expect("the resume is queued");
+    assert!(resumed.text.contains(resume::RESUME_MARKER));
+    assert_eq!(resumed.origin, in_thread("1.1"));
+}
+
+/// C3-8: the report claims of a reply queued for a chat are handed on to be re-measured.
+#[tokio::test]
+async fn the_report_claims_of_a_chat_reply_are_passed_on() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let mut events = route.subscribe();
+    route.submit(in_thread_from(OWNER, "o1", "is it up?")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(
+        &route,
+        &rig.host,
+        "o1",
+        finished("It is up. [[measure [\"uptime\"] expect~\"up\"]]"),
+    )
+    .await;
+    let mut claims = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let MessageEvent::Claims(found) = event {
+            claims.push(found);
+        }
+    }
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    assert_eq!(claims[0].claims[0].argv, vec!["uptime".to_owned()]);
+    let posted = outbox(&rig.pool).await;
+    assert!(posted.iter().all(|(_, text)| !text.contains("[[measure")), "{posted:?}");
+}
+
+#[test]
+fn a_channel_session_is_titled_by_its_messenger_and_channel() {
+    let channel = SessionKey::new("slack", Some("T1"), "C1", None::<String>, "").storage_key();
+    assert_eq!(channel_title(&channel), "Slack #C1");
+    let thread = SessionKey::new("slack", Some("T1"), "C1", Some("1.1"), "").storage_key();
+    assert_eq!(channel_title(&thread), "Slack #C1 (1.1)");
+    assert_eq!(channel_title("not a key"), "not a key");
+}
+
+#[test]
+fn every_turn_starts_with_the_owner_s_clock() {
+    let line = owner_clock_line(chrono::Utc::now());
+    assert!(line.starts_with("[Owner local time: "), "{line}");
+}
