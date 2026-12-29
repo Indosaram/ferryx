@@ -390,6 +390,142 @@ pub async fn react(channel: &str, ts: &str, name: &str, add: bool) {
     }
 }
 
+/// One Slack session turn as the replay tool (`report_replay`) judges a reply of it: the report
+/// gate and the commitment ledger.
+#[derive(Debug, Clone)]
+pub struct SessionTurn {
+    pub key: SessionKey,
+    /// Slack channel the replies go to; `None` for a dashboard-only (web) session.
+    pub reply_channel: Option<String>,
+    pub reply_thread: Option<String>,
+    /// Slack message that gets the 👀/✅/❌ status reactions.
+    pub status_ts: Option<String>,
+    pub text: String,
+}
+
+/// What the commitment ledger did with a reply before it is gated.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Commitments {
+    /// The reply delivered or abandoned an open promise.
+    pub fulfils: bool,
+    /// The reply opened a promise the ledger now follows up.
+    pub opens: bool,
+}
+
+impl From<&crate::commitments::Tracked> for Commitments {
+    fn from(tracked: &crate::commitments::Tracked) -> Self {
+        Self {
+            fulfils: !tracked.fulfilled.is_empty() || !tracked.abandoned.is_empty(),
+            opens: tracked.recorded.is_some(),
+        }
+    }
+}
+
+/// Binds the ledger's verdict to the report the gate will judge: a delivered promise is a
+/// result, and a reply that opens a promise is marked so that promise-only text stays internal.
+pub fn apply_commitments(report: &mut crate::report_gate::Report, commitments: Commitments) {
+    // A lane report keeps its event identity (inbox item, open-items state): fulfilling a promise
+    // must not hide that the same event was already reported.
+    if commitments.fulfils && report.source == "slack_turn" {
+        report.source = "slack_turn".into();
+        report.topic_key = format!("commitment-result:{}", report.id);
+        report.salience = crate::report_gate::Salience::Result;
+        // The commitment judge already found the promised result in this text.
+        report.turn = None;
+    } else if let Some(context) = report.turn.as_mut() {
+        context.opens_commitment = commitments.opens;
+    }
+}
+
+/// The one notice of a turn the hub truly cannot deliver: no resume lane could be queued, so
+/// the message will not be answered unless the owner sends it again. States what happened and
+/// what the owner should do, with no internal name in it. A `failure` that carries
+/// [`turn_outcome::REFLECTION_BUSY`] also names that cause: the bot's memory reflection run held
+/// the engine, which the owner can wait out instead of suspecting the message itself.
+fn undeliverable_notice(failure: &str) -> String {
+    if failure.contains(turn_outcome::REFLECTION_BUSY) {
+        let reason = turn_outcome::owner_failure_reason(failure);
+        let text = crate::locale::text(
+            &format!("메시지를 엔진에 전달하지 못했고 자동 재시도도 걸지 못했어요 ({reason}). 잠시 뒤 다시 보내 주세요."),
+            &format!("I couldn't hand the message to the engine or schedule an automatic retry ({reason}). Please send it again in a moment."),
+        );
+        return format!("\u{26a0}\u{fe0f} {text}");
+    }
+    format!("\u{26a0}\u{fe0f} {}", crate::locale::text(
+        "메시지를 엔진에 전달하지 못했고 자동 재시도도 걸지 못했어요. 잠시 뒤 다시 보내 주세요.",
+        "I couldn't hand the message to the engine or schedule an automatic retry. Please send it again in a moment.",
+    ))
+}
+
+/// The one closing notice of an owner turn the hub resumed [`RESUME_LADDER_MINUTES`]`.len()`
+/// times without an answer: how often it tried, and what the owner can do.
+fn exhausted_notice(attempts: i64) -> String {
+    format!("\u{26a0}\u{fe0f} {}", crate::locale::text(
+        &format!("메시지에 답하지 못했어요. hub가 자동으로 {attempts}번 다시 시도했지만 모두 실패했어요. 잠시 뒤 다시 보내 주세요."),
+        &format!("I couldn't answer the message. The hub retried it automatically {attempts} times and every attempt failed. Please send it again in a moment."),
+    ))
+}
+
+/// The one notice of an owner turn whose attempt ended with an unknown outcome, shown on the
+/// card that offers the retry the hub will not take by itself.
+fn ambiguous_notice() -> String {
+    format!("\u{26a0}\u{fe0f} {}", crate::locale::text(
+        "응답이 끝까지 처리됐는지 확인하지 못했어요. 이미 일부 작업이 실행됐을 수 있어서 자동으로 다시 시도하지 않았어요. 다시 시도하려면 아래 버튼을 눌러 주세요.",
+        "I couldn't confirm the answer finished. Some work may already have run, so the hub did not retry it by itself. Press the button below to retry.",
+    ))
+}
+
+/// Settles a turn that failed after its in-turn retry: puts it on its owner turn's resume
+/// ladder and tells the owner at most once before the ladder ends - one line when the first
+/// resume is queued, one closing notice when the last one failed, or one retry card for an
+/// outcome the hub will not replay.
+async fn settle_failure(
+    pool: &SqlitePool,
+    turn: &SessionTurn,
+    failure: &str,
+    owner_turn: &str,
+    result: &Result<turn_outcome::TurnOutcome>,
+) {
+    let storage_key = turn.key.storage_key();
+    let thread = turn.reply_thread.as_deref();
+    let notice = match schedule_resume_for(pool, turn, failure, owner_turn).await {
+        Resume::Queued {
+            attempt: 1,
+            minutes,
+        } => turn_outcome::owner_resume_text(failure, minutes),
+        // Later rungs are the hub's own retries: the owner already has the one line.
+        Resume::Queued { attempt, minutes } => {
+            tracing::info!(session = %storage_key, attempt, minutes, "failed resume queued again");
+            return;
+        }
+        Resume::Settled => return,
+        Resume::Exhausted { attempts } => exhausted_notice(attempts),
+        Resume::Ambiguous => {
+            if let Some(channel) = turn.reply_channel.as_deref() {
+                if let Err(error) = super::turn_approval::post_retry_card(
+                    channel,
+                    thread,
+                    &ambiguous_notice(),
+                    &storage_key,
+                    owner_turn,
+                )
+                .await
+                {
+                    tracing::error!(%error, session = %storage_key, "retry card for an ambiguous turn was not posted");
+                }
+            }
+            return;
+        }
+        Resume::NotQueued => {
+            notify_unqueued(pool, turn, failure, owner_turn, result).await;
+            return;
+        }
+    };
+    if let Some(channel) = turn.reply_channel.as_deref() {
+        say(pool, channel, thread, &notice).await;
+    }
+}
+
 /// Where the answer to a Slack message goes: its channel, in its thread.
 pub fn reply_session(channel: &str, thread: Option<&str>) -> SessionKey {
     SessionKey::new(PLATFORM, None::<String>, channel, thread, "owner")
@@ -420,6 +556,123 @@ fn split_commitment_thread_ref(thread_ref: &str) -> (&str, Option<&str>) {
         Some((channel, thread)) => (channel, Some(thread)),
         None => (thread_ref, None),
     }
+}
+
+pub async fn delivery_report(
+    pool: &SqlitePool,
+    turn: &SessionTurn,
+    text: &str,
+    final_answer: bool,
+) -> crate::Result<crate::report_gate::Report> {
+    let mut report = turn_report(turn, text);
+    // Routing identity: only the final message answers the owner's message. Its importance is
+    // judged later from the content, with the phase and the request as inputs.
+    report.reply_to_owner &= final_answer;
+    report.turn = Some(crate::report_gate::TurnContext {
+        final_answer,
+        request: turn.text.clone(),
+        salience_judged: false,
+        delivered_in_turn: false,
+        opens_commitment: false,
+    });
+    if report.source == "inbox" {
+        if let Some(item) = report.topic_key.strip_prefix("inbox:") {
+            let source: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT source,author FROM inbox_items WHERE id=?")
+                    .bind(item)
+                    .fetch_optional(pool)
+                    .await?;
+            if let Some((source, author)) = source {
+                report.source = source;
+                report.sender = author;
+            } else {
+                return Err(crate::HubError::message(
+                    "urgent inbox report has no source item",
+                ));
+            }
+        }
+    }
+    Ok(report)
+}
+
+pub fn turn_report(turn: &SessionTurn, text: &str) -> crate::report_gate::Report {
+    use crate::report_gate::{Report, Salience};
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut report = Report::new(
+        id,
+        "slack_turn",
+        format!(
+            "turn:{}:{}",
+            turn.key.storage_key(),
+            turn.status_ts.as_deref().unwrap_or(&turn.text)
+        ),
+        Salience::Result,
+        text,
+    );
+    // The hub's resume of an owner turn is a lane event that answers the owner's own message.
+    if !turn.text.starts_with("[LANE_EVENT]") || turn.text.contains(RESUME_MARKER) {
+        // Any turn that is not a hub-started lane event is the owner's own message (Slack or the
+        // dashboard), so its answer is a reply the owner is waiting for.
+        report.reply_to_owner = true;
+        return report;
+    }
+    // Event identity, not model phrasing, shares a topic with the original inbox alert.
+    if let Some((_, event)) = turn.text.split_once("inbox_urgent: inbox:") {
+        if let Some(item) = event.split_whitespace().next() {
+            report.source = "inbox".into();
+            report.topic_key = format!("inbox:{item}");
+            report = report.with_state(&format!("open:{item}"));
+        }
+    } else if let Some((_, event)) = turn.text.split_once("- kibitzer: ") {
+        // Every kibitzer wake reminds the owner of the same open items: one topic per lead, so a
+        // reminder is compared with the last one delivered. The factual open-items state, when
+        // the lane supplies it, decides an unchanged repeat without a judgment.
+        report.source = "kibitzer".into();
+        report.topic_key = format!("kibitzer:open-items:{}", turn.key.storage_key());
+        if let Some((state, _)) = event
+            .strip_prefix("[report_state=")
+            .and_then(|rest| rest.split_once(']'))
+        {
+            report = report.with_state(state);
+        }
+    } else if turn.text.contains("action_loop:") {
+        report.source = "action_loop".into();
+        report.salience = Salience::Action;
+    }
+    report
+}
+
+/// Sentinel of a hub resume of a failed turn, which answers the owner's own message.
+pub const RESUME_MARKER: &str = "[hub resume]";
+
+/// The commitment ledger step of an owner-conversation reply, shared by the live turn and the
+/// report replay so both gate the same verdict.
+pub async fn track_reply_commitments(
+    pool: &SqlitePool,
+    judge: &crate::judge::Judge,
+    owner: &str,
+    turn: &SessionTurn,
+    text: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::Result<Commitments> {
+    let Some(channel) = turn.reply_channel.as_deref() else {
+        return Ok(Commitments::default());
+    };
+    // A reply to a person's own message is owed wherever it was asked (`status_ts` names that
+    // admitted message); unprompted turns are tracked only in the owner's lead conversations.
+    if turn.status_ts.is_none() && !super::turn_status::is_owner_lead(&turn.key, owner) {
+        return Ok(Commitments::default());
+    }
+    let thread_ref = commitment_thread_ref(channel, turn.reply_thread.as_deref());
+    // The post path returns no ts: the answered owner message names the reply, else a fresh id.
+    let message_ref = match &turn.status_ts {
+        Some(ts) => format!("{channel}:{ts}:reply"),
+        None => format!("{channel}:{}", uuid::Uuid::new_v4()),
+    };
+    let tracked =
+        crate::commitments::track(pool, judge, channel, &thread_ref, &message_ref, text, at)
+            .await?;
+    Ok(Commitments::from(&tracked))
 }
 
 /// Report lessons injected into reports nobody objected to for a week count as helped.

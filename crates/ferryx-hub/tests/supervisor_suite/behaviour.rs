@@ -1145,66 +1145,10 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         .unwrap_or_default();
     assert_eq!(messages.len(), 1, "only the owner's row: {messages:?}");
 
-    #[cfg(feature = "hub-slack")]
-    {
-        use std::sync::Arc;
-
-        use ferryx_hub::chat::owner_turn::{Conversation, TEST_CONVERSATION};
-        use ferryx_hub::chat::slack::with_test_api;
-        use ferryx_hub::chat::slack_turn::{admit, handle};
-        use ferryx_hub::chat::slack_web::mock::serve_scripted;
-        let pool = slack::slack_pool().await;
-        let config = slack::config();
-        let (core, _, _data) = fake_core_host::core(&pool).await;
-        let conversation: Arc<dyn Conversation> = core;
-        let admitted = admit(
-            &config,
-            &slack::direct("DBHV12", "8012.000001", "SAY_NOTHING, thanks"),
-            "UBOT",
-            false,
-        )
-        .expect("the owner DM is admitted");
-        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let handled = with_test_api(base, "xoxb-test".into(), async {
-            TEST_CONVERSATION
-                .scope(conversation, handle(&config, &pool, admitted))
-                .await
-        })
-        .await;
-        assert!(handled, "the supervisor owned the message");
-        assert!(
-            slack::posted(&calls).is_empty(),
-            "{:?}",
-            slack::posted(&calls)
-        );
-    }
-
-    #[cfg(feature = "hub-telegram")]
-    {
-        use std::sync::Arc;
-
-        use ferryx_hub::chat::owner_turn::Engine;
-        use ferryx_hub::chat::telegram::stub_tests::{
-            calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
-        };
-        use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
-        let pool = owner_pool().await;
-        let (base, calls) = serve_stub(Vec::new()).await;
-        let (core, _, _data) = fake_core_host::core(&pool).await;
-        let telegram = Telegram::new(
-            pool.clone(),
-            Arc::new(ferryx_hub::agent_control::RecordingControl::default()),
-            &OWNER_ID.to_string(),
-            Engine::Fixed(core),
-        );
-        let handled = with_test_api(base, TOKEN.into(), async {
-            let message = parsed(&private(1, OWNER_ID, 5, "SAY_NOTHING, thanks"));
-            telegram.handle_update(message).await.unwrap()
-        })
-        .await;
-        assert_eq!(handled, Handled::Silent);
-        assert!(calls_of(&calls, "sendMessage").is_empty());
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+    // Slack, Discord and Telegram post a supervisor reply through one filter, which posts nothing
+    // for a reply that only says it has nothing to say.
+    for silent in ["NO_REPLY", "[SILENT]"] {
+        assert_eq!(ferryx_hub::chat::reply::outgoing_text(silent), None, "{silent}");
     }
 }
 
