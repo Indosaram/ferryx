@@ -236,7 +236,9 @@ process.exit(1);
 
 const publishArgs = (runDir, gh, extra = {}) => ({
   runDir, approvePublish: true, ghCommand: gh, env: { FERRYX_APPROVE_PUBLISH: "1" },
-  lsRemoteFn: () => `${COMMIT}\trefs/tags/v2026.1024.1\n`, ...extra,
+  lsRemoteFn: () => `${COMMIT}\trefs/tags/v2026.1024.1\n`,
+  gitFn: (_cmd, args) => ({ exit: 0, out: args[0] === "show" ? JSON.stringify({ version: "2026.1024.1" }) : "" }),
+  ...extra,
 });
 
 /**

@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { inflateRawSync } from "node:zlib";
 
 import { assembleRelease } from "./build-latest-json.mjs";
-import { appendSurvivalReport, generateChangelog } from "./lib/release-changelog.mjs";
+import { appendSurvivalReport, generateChangelog, updaterNotes } from "./lib/release-changelog.mjs";
 import { parsePlan, parseReceipt } from "./lib/release-contract.mjs";
 import { loadHostConfig, redactProcessOutput } from "./lib/release-hosts.mjs";
 import { buildHost, preflightAll } from "./lib/release-platforms.mjs";
@@ -460,8 +460,9 @@ export function prepareRelease({
       commitSha,
     });
     writeFileSync(join(resolvedOutDir, "RELEASE_NOTES.md"), notes);
-  } catch {
-    // Fail-open: changelog generation failure never aborts prepare
+  } catch (error) {
+    // `assemble` refuses to run without the notes, so they can be written by hand until then.
+    console.warn(`RELEASE_NOTES.md was not generated: ${error.message}`);
   }
 
   return { plan, outDir: resolvedOutDir, planDigest, configDigest };
@@ -1048,6 +1049,13 @@ export function assertKeeperFloorDurable({
   return { entries: onDisk.keeperReleases.length, uncommitted: [] };
 }
 
+/** The notes the app shows for this run, from its RELEASE_NOTES.md; throws when there is nothing to show. */
+function runUpdaterNotes(runDir, plan) {
+  const path = join(runDir, "RELEASE_NOTES.md");
+  if (!existsSync(path)) throw new Error(`${path} is missing; write the release notes before assembling`);
+  return updaterNotes({ notes: readFileSync(path, "utf8"), tag: plan.tag, repo: plan.repo });
+}
+
 /**
  * Assembles and verifies release manifest, deterministic aliases, and SHA256SUMS.txt, then
  * renders the Homebrew cask and formula from SHA256SUMS.txt, then attaches provenance:
@@ -1093,6 +1101,7 @@ export function assembleReleaseRun({
     outDir,
     publicKey: pubkey,
     keeperLedgerPath,
+    updaterNotes: runUpdaterNotes(resolvedRunDir, plan),
   });
   try {
     writeHomebrewPackages({ sumsPath: join(outDir, "SHA256SUMS.txt"), outDir, tag: plan.tag, repo: plan.repo });
@@ -1197,6 +1206,7 @@ export async function verifyReleaseRun({ runDir, pubkey = null, keeperLedgerPath
       outDir: tempPublish,
       publicKey: pubkey,
       keeperLedgerPath,
+      updaterNotes: runUpdaterNotes(resolvedRunDir, plan),
     });
     writeHomebrewPackages({
       sumsPath: join(tempPublish, "SHA256SUMS.txt"),
@@ -1425,22 +1435,8 @@ export async function publishRelease({
     }
   }
 
-  // 2.5 Resolve or generate release notes
+  // 2.5 Add the survival report to the release notes
   const notesPath = join(resolvedRunDir, "RELEASE_NOTES.md");
-  if (!existsSync(notesPath)) {
-    try {
-      const generated = generateChangelog({
-        repo: plan.repo,
-        tag: plan.tag,
-        commitSha: plan.commitSha,
-        ghCommand,
-      });
-      writeFileSync(notesPath, generated, "utf8");
-    } catch {
-      // Fail-open: write basic fallback notes
-      writeFileSync(notesPath, `Ferryx release ${plan.tag}\n`, "utf8");
-    }
-  }
   writeFileSync(notesPath, appendSurvivalReport(readFileSync(notesPath, "utf8"), survival.report), "utf8");
 
   // 3. Create Draft Release (skipped when resuming an existing draft).
@@ -1716,6 +1712,9 @@ export async function verifyRemoteRelease({ runDir, baseUrl = null }) {
   const manifest = await fetchRes.json();
   if (manifest.version !== plan.appVersion) {
     throw new Error(`Remote manifest version mismatch: expected ${plan.appVersion}, got ${manifest.version}`);
+  }
+  if (manifest.notes !== runUpdaterNotes(resolvedRunDir, plan)) {
+    throw new Error("Remote latest.json does not carry the notes of this run's RELEASE_NOTES.md");
   }
 
   const sumsRes = await fetch(sumsUrl);

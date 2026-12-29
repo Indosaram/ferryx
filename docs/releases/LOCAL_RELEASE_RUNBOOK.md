@@ -680,7 +680,10 @@ After separately approved publication, run:
 bun scripts/release-local.mjs verify-remote --run "$RUN"
 ```
 
-This verifies public `latest.json` version and availability of `SHA256SUMS.txt`. Final validation
+This verifies the public `latest.json` version and notes and the availability of `SHA256SUMS.txt`.
+The notes are what the app shows after an update: `assemble` takes the "Before you update" section
+and the first features (or fixes) from `$RUN/RELEASE_NOTES.md`, and refuses when there are none or
+the file is too long for GitHub. Edit that file before `assemble`, not after. Final validation
 must also establish exact remote inventory/byte checking if not already guaranteed by the
 published implementation.
 

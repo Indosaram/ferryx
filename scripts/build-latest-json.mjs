@@ -108,6 +108,7 @@ export function assembleRelease(options) {
     outDir,
     publicKey,
     keeperLedgerPath = DEFAULT_KEEPER_LEDGER_PATH,
+    updaterNotes = "",
     spawnProcess = spawnSync,
   } = options;
 
@@ -347,7 +348,7 @@ export function assembleRelease(options) {
   const pubDateEpoch = plan.sourceDateEpoch > 1e11 ? plan.sourceDateEpoch : plan.sourceDateEpoch * 1000;
   const manifest = {
     version: plan.appVersion,
-    notes: `Ferryx ${plan.appVersion}`,
+    notes: updaterNotes,
     pub_date: new Date(pubDateEpoch).toISOString(),
     platforms,
     [KEEPER_MANIFEST_KEY]: keeperManifest({

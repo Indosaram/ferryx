@@ -292,6 +292,7 @@ function writeRun(tmp, key) {
   const p = plan();
   const planBytes = JSON.stringify(p, null, 2) + "\n";
   writeFileSync(join(runDir, "plan.json"), planBytes);
+  writeFileSync(join(runDir, "RELEASE_NOTES.md"), "## Features\n\n- fixture feature\n");
   const configPath = join(tmp, "hosts.json");
   writeFileSync(configPath, "{}\n");
   writeFileSync(join(runDir, "prepare-state.json"), JSON.stringify({
@@ -413,6 +414,14 @@ test("release-local assemble leaves no publish directory when signing fails", ()
         ...emptyKeeperLedger(tmp),
       }),
       /TAURI_SIGNING_PRIVATE_KEY/,
+    );
+    writeFileSync(join(runDir, "RELEASE_NOTES.md"), "Ferryx release\n");
+    assert.throws(
+      () => assembleReleaseRun({
+        runDir, pubkey: key.publicKey, env: key.env, sbomGenerator: fakeSbomGenerator, sourceRepo: REPO_ROOT,
+        ...emptyKeeperLedger(tmp),
+      }),
+      /to show in the app/,
     );
     assert.equal(existsSync(join(runDir, "publish")), false);
     assert.equal(existsSync(join(runDir, "assembly-state.json")), false);

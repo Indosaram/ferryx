@@ -9,6 +9,7 @@ import {
   fetchGitHubReleaseNotes,
   generateChangelog,
   runChangelogCli,
+  updaterNotes,
 } from "./lib/release-changelog.mjs";
 
 test("parseConventionalCommits: groups commits by type and strips scopes", () => {
@@ -75,6 +76,18 @@ def5678\tfix(terminal): repair input deadlocks
   assert.match(changelog, /\*\*Full Changelog\*\*: https:\/\/github\.com\/Indosaram\/ferryx\/compare\/v2026\.09\.11\.1\.\.\.v2026\.09\.17\.1/);
 });
 
+test("generateChangelog: lists the first 100 entries of a section and counts the rest", () => {
+  const changelog = generateChangelog({
+    repo: "o/r",
+    tag: "v2026.1229.1",
+    prevTag: "v2026.1216.2",
+    execGitFn: () => Array.from({ length: 130 }, (_, i) => `abc${i}\tfix: repair ${i}`).join("\n"),
+    execGhFn: () => null,
+  });
+  assert.equal(changelog.match(/^- repair /gm).length, 100);
+  assert.match(changelog, /^30 more are in the full changelog\.$/m);
+});
+
 test("generateChangelog: seamlessly incorporates GitHub PR notes when available", () => {
   const mockGitFn = () => "abc1234\tfix(core): quick fix";
   const mockGhFn = () => `
@@ -114,6 +127,30 @@ function runCli(argv) {
   });
   return { code, out: out.join(""), err: err.join("") };
 }
+
+test("updaterNotes: keeps the update warnings and the first features, and links the rest", () => {
+  const features = Array.from({ length: 20 }, (_, i) => `- feature ${i + 1}`);
+  const link = "[Full release notes for v2026.1229.1](https://github.com/o/r/releases/tag/v2026.1229.1)";
+  const notes = [
+    "# Ferryx release v2026.1229.1",
+    "## Before you update\n\n- warning\n\n<!-- generated -->",
+    `## Features\n\n${features.join("\n")}`,
+    "## Bug Fixes\n\n- fix",
+    "## Session survival\n\nreport",
+  ].join("\n\n");
+  const input = { tag: "v2026.1229.1", repo: "o/r" };
+  assert.equal(
+    updaterNotes({ ...input, notes }),
+    `## Before you update\n\n- warning\n\n## Features\n\n${features.slice(0, 15).join("\n")}\n\n${link}`,
+  );
+  assert.equal(updaterNotes({ ...input, notes: "## Bug Fixes\n\n- fix\n" }), `## Bug Fixes\n\n- fix\n\n${link}`);
+});
+
+test("updaterNotes: refuses notes with nothing to show or too long for GitHub", () => {
+  const input = { tag: "v2026.1229.1", repo: "o/r" };
+  assert.throws(() => updaterNotes({ ...input, notes: "# Ferryx release v2026.1229.1\n" }), /to show in the app/);
+  assert.throws(() => updaterNotes({ ...input, notes: `## Features\n\n- ${"x".repeat(125_000)}\n` }), /shorten it/);
+});
 
 test("--write-changelog: prepends only missing tag sections, newest first", () => {
   const file = join(mkdtempSync(join(tmpdir(), "ferryx-changelog-")), "CHANGELOG.md");
