@@ -3,7 +3,9 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
+import { DESKTOP_CHAT_STOP_FAILED } from "../../lib/desktopChat";
 import type { ChatAnswer, ChatOp, ChatResult, SupervisorChatTransport } from "../../lib/supervisorChatTypes";
+import { paneAnswer, paneHolder, paneRefusal, paneSession } from "../../lib/supervisorPaneFake";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
@@ -29,29 +31,7 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-/** The fake with a running default session whose pane takes messages. */
-function paneHolder() {
-  const fake = createFakeChatTransport();
-  const submitted: ChatOp[] = [];
-  const transport: SupervisorChatTransport = {
-    ...fake,
-    async run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> {
-      if (op.op !== "supervisorPane") return fake.run(op);
-      const { kind } = op.request as { readonly kind: string };
-      if (kind === "submit") submitted.push(op);
-      const data =
-        kind === "history"
-          ? { source: "omp-transcript", availability: "native", generation: "g", turns: [], hasMore: false }
-          : kind === "queue"
-            ? { rows: [] }
-            : { prompt: null, screenRevision: null };
-      return { ok: true, value: { status: 200, body: { ok: true, data } } } as ChatResult<ChatAnswer<O>>;
-    },
-  };
-  return { transport, submitted };
-}
-
-const input = () => screen.findByTestId<HTMLTextAreaElement>("chat-composer-input");
+const input = () => screen.findByTestId<HTMLTextAreaElement>("chat-composer-textarea");
 
 it("keeps the draft on screen when the bot moves to another computer", async () => {
   const client = { ...createSupervisorChatClient(paneHolder().transport), botId: "work" };
@@ -63,11 +43,14 @@ it("keeps the draft on screen when the bot moves to another computer", async () 
 });
 
 it("returns to the session left open after a tab switch", async () => {
-  const client = { ...createSupervisorChatClient(paneHolder().transport), botId: "tabs" };
+  const holder = paneHolder({ sessions: [paneSession(), paneSession({ session: "release", title: "Release" })] });
+  const client = { ...createSupervisorChatClient(holder.transport), botId: "tabs" };
   const first = render(<SupervisorChatSurface client={client} variant="mobile" threadId="pane:release/" />);
   first.unmount();
   render(<SupervisorChatSurface client={client} variant="mobile" />);
-  expect(screen.getAllByTestId("chat-session-row").find((row) => row.getAttribute("aria-current"))).toHaveAttribute("data-session", "release");
+  await waitFor(() =>
+    expect(screen.getAllByTestId("chat-session-row").find((row) => row.getAttribute("aria-current"))).toHaveAttribute("data-session", "release"),
+  );
 });
 
 it("shows lease news in the conversation", async () => {
@@ -81,7 +64,7 @@ it("shows lease news in the conversation", async () => {
   expect(await screen.findByText("The supervisor moved to Studio.")).toBeInTheDocument();
 });
 
-it("sends what Live voice hears to the open session", async () => {
+it.each(["desktop", "mobile"] as const)("sends what Live voice hears to the open session (%s)", async (variant) => {
   const holder = paneHolder();
   const port: VoiceCallPort = {
     status: vi.fn(async () => ({
@@ -96,9 +79,9 @@ it("sends what Live voice hears to the open session", async () => {
     play: vi.fn(async () => undefined),
     stopPlayback: vi.fn(),
   };
-  render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" voicePort={port} />);
+  render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant={variant} voicePort={port} />);
   fireEvent.click(await screen.findByRole("button", { name: /live|voice/i }));
-  await waitFor(() => expect(holder.submitted[0]).toMatchObject({ session: "default" }), { timeout: 3000 });
+  await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default" }), { timeout: 3000 });
 });
 
 it("blocks a new session with the reason while the holder is away, and keeps memory open", async () => {
@@ -161,4 +144,71 @@ it("does not carry a draft from one bot to another", async () => {
   first.unmount();
   render(<SupervisorChatSurface client={{ ...client, botId: "two" }} variant="desktop" />);
   expect(await input()).toHaveValue("");
+});
+
+it("stops the open session's turn, and a refused stop shows only in that session", async () => {
+  const holder = paneHolder({
+    sessions: [paneSession({ activity: "working" }), paneSession({ session: "owner-2", title: "Second", activity: "working" })],
+    pane: (session, request) =>
+      request.kind === "stop" && session === "default" ? paneRefusal("SUPERVISOR_STOP_NOT_ALLOWED", "only the owner may stop it") : undefined,
+  });
+  render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" />);
+  const warning = () => screen.queryByTestId("chat-history-warning")?.textContent ?? "";
+
+  fireEvent.click(await screen.findByTestId("stop-button"));
+  await waitFor(() => expect(holder.of("stop").map((op) => op.session)).toEqual(["default"]));
+  await waitFor(() => expect(warning()).toContain(DESKTOP_CHAT_STOP_FAILED));
+
+  fireEvent.click(screen.getAllByTestId("chat-session-row").find((row) => row.dataset.session === "owner-2")!);
+  await waitFor(() => expect(screen.getByTestId("desktop-chat-pane")).toHaveAttribute("data-session-id", "supervisor:owner-2"));
+  expect(warning()).not.toContain(DESKTOP_CHAT_STOP_FAILED);
+  fireEvent.click(await screen.findByTestId("stop-button"));
+  await waitFor(() => expect(holder.of("stop").map((op) => op.session)).toEqual(["default", "owner-2"]));
+  expect(warning()).not.toContain(DESKTOP_CHAT_STOP_FAILED);
+});
+
+const FILE_LIMITS = { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxMessageBytes: 80 * 1024 * 1024 };
+const image = () => new File(["png"], "shot.png", { type: "image/png" });
+
+it("stages an image on the holder through the session, sends its mention and clears it", async () => {
+  const mention = "@.ferryx-reference-chat-files/0f8fad5b-d9cb-469f-a165-70867728950e/shot.png ";
+  const holder = paneHolder({
+    sessions: [paneSession()],
+    files: FILE_LIMITS,
+    pane: (_session, request) =>
+      request.kind === "fileStage"
+        ? paneAnswer({
+            receipt: { hostId: "holder", attachmentId: "0f8fad5b-d9cb-469f-a165-70867728950e", sha256: "x", sizeBytes: 3, mediaType: "image/png" },
+            displayName: "shot.png",
+            mentionText: mention,
+          })
+        : undefined,
+  });
+  render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" />);
+  // The session list's answer, which names what the holder takes as files, is drawn as the row's state.
+  await waitFor(() => expect(screen.getAllByTestId("chat-session-row")[0]!.childElementCount).toBe(2));
+  fireEvent.change(await input(), { target: { value: "look" } });
+  fireEvent.change(await screen.findByTestId("file-upload-input"), { target: { files: [image()] } });
+
+  expect(await screen.findByTestId("attachment-preview-0f8fad5b-d9cb-469f-a165-70867728950e")).toBeInTheDocument();
+  expect(holder.of("fileStage")).toHaveLength(1);
+  expect(holder.of("fileStage")[0]).toMatchObject({ session: "default" });
+  fireEvent.click(screen.getByTestId("send-button"));
+  await waitFor(() => expect(holder.of("submit")).toHaveLength(1));
+  expect(JSON.stringify(holder.of("submit")[0]!.request)).toContain(mention.trim());
+  await waitFor(() => expect(screen.queryByTestId("chat-composer-attachments")).toBeNull());
+});
+
+it("refuses a file while the holder is away and keeps what was typed", async () => {
+  const holder = paneHolder({ sessions: [paneSession()], files: FILE_LIMITS });
+  render(
+    <SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="mobile" holderUnavailableReason="Studio cannot be reached" />,
+  );
+  fireEvent.change(await input(), { target: { value: "keep me" } });
+  fireEvent.change(await screen.findByTestId("file-upload-input"), { target: { files: [image()] } });
+
+  expect(await screen.findByTestId("chat-composer-attach-error")).toBeInTheDocument();
+  expect(await input()).toHaveValue("keep me");
+  expect(holder.of("fileStage")).toHaveLength(0);
+  expect(screen.queryByTestId("chat-composer-attachments")).toBeNull();
 });
