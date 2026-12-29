@@ -31,6 +31,7 @@ function spawned(overrides: Partial<AgentSpawnedEvent> = {}): AgentSpawnedEvent 
     agent: "claude",
     name: "helper",
     daemonEpoch: "7",
+    role: null,
     ...overrides,
   };
 }

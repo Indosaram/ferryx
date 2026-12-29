@@ -250,6 +250,22 @@ pub struct StoredSessionMeta {
     /// Optional launch profile for this pane, stored and reapplied on resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_profile: Option<crate::daemon::launch_profiles::StoredLaunchProfile>,
+    /// The name agent control launched a pane without a parent with (a child's is in its
+    /// lineage). Older records have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_name: Option<String>,
+}
+
+/// See [`SessionService::role_pane`].
+pub fn role_pane_of(meta: &StoredSessionMeta) -> Option<ferryx_agent_control_proto::RolePane> {
+    if meta.lineage.is_some() || meta.spawned_agent.is_none() {
+        return None;
+    }
+    let profile = &meta.launch_profile.as_ref()?.profile;
+    Some(ferryx_agent_control_proto::RolePane {
+        role: profile.role,
+        name: meta.pane_name.clone(),
+    })
 }
 
 /// Session ownership records keyed by session id, with an index by `client_request_id` for the
@@ -2651,6 +2667,7 @@ impl DaemonSessionService {
             args,
             profile,
             lineage,
+            name,
         } = request;
         // A child of a vault-off pane is vault-off, whoever asked for it.
         let parent_barred = lineage
@@ -2682,6 +2699,9 @@ impl DaemonSessionService {
         .map_err(classify_spawn_failure)?;
         if let Some(meta) = self.session_metadata.write().get_mut(&session_id) {
             meta.spawned_agent.get_or_insert_with(|| agent.to_string());
+            if lineage.is_none() {
+                meta.pane_name = meta.pane_name.take().or(name);
+            }
             if let Some(lineage) = lineage {
                 meta.lineage.get_or_insert(lineage);
                 self.lineage_generation
@@ -2689,6 +2709,14 @@ impl DaemonSessionService {
             }
         }
         Ok(session_id)
+    }
+
+    /// The supervisor role of a pane its hub launched: one agent control spawned without a parent
+    /// and with a launch profile. A child of a vault-off pane also gets a profile, but it has a
+    /// parent, and a pane any client spawned has neither, so neither is a role pane.
+    pub fn role_pane(&self, session_id: &str) -> Option<ferryx_agent_control_proto::RolePane> {
+        let metadata = self.session_metadata.read();
+        role_pane_of(metadata.get(session_id)?)
     }
 
     /// The agent extension's last report for this PTY, for the agent-control surface.
@@ -2748,6 +2776,7 @@ impl DaemonSessionService {
         let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
         for session in sessions.iter_mut().filter(|session| session.running) {
             let id = session.target.session_id.clone();
+            session.role_pane = self.role_pane(&id);
             if session.provider_session.is_none() {
                 session.launch_provider_session = self.session_launch_provider_session(&id);
             }
@@ -3148,6 +3177,7 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
+                role_pane: None,
             });
         }
 
@@ -3180,6 +3210,7 @@ impl DaemonSessionService {
                 thread_title: None,
                 foreground: None,
                 launch_provider_session: None,
+                role_pane: None,
             });
         }
 
@@ -3278,6 +3309,7 @@ impl DaemonSessionService {
                     thread_title: None,
                     foreground: None,
                     launch_provider_session: None,
+                    role_pane: None,
                 });
             }
         };
@@ -3303,6 +3335,7 @@ impl DaemonSessionService {
             thread_title: None,
             foreground: None,
             launch_provider_session: None,
+            role_pane: None,
         })
     }
 
@@ -4824,6 +4857,7 @@ impl DaemonSessionService {
             id.clone(),
             StoredSessionMeta {
                 launch_profile: None,
+                pane_name: None,
                 lineage: None,
                 spawned_agent: None,
                 client_request_id: request.into(),
@@ -4938,7 +4972,9 @@ impl DaemonSessionService {
             .session_metadata
             .read()
             .iter()
-            .filter(|(_, meta)| meta.workspace_id == workspace_id)
+            // A role pane belongs to the supervisor's hub, not to the project it runs in: removing
+            // the project leaves it running, and only the hub (or the owner's Stop) ends it.
+            .filter(|(_, meta)| meta.workspace_id == workspace_id && role_pane_of(meta).is_none())
             .map(|(session_id, _)| session_id.clone())
             .collect();
         // Every session gets its close even when an earlier one fails; the first failure is
@@ -6046,6 +6082,7 @@ impl DaemonSessionService {
                             thread_title: None,
                             foreground: None,
                             launch_provider_session: None,
+                            role_pane: None,
                         },
                         exit: None,
                         agent_stamps: None,
@@ -6072,6 +6109,7 @@ impl DaemonSessionService {
                     session_id.clone(),
                     StoredSessionMeta {
                         launch_profile,
+                        pane_name: None,
                         lineage: None,
                         spawned_agent: launched_agent,
                         client_request_id: client_request_id.to_string(),
@@ -6750,6 +6788,7 @@ impl DaemonSessionService {
             id.into(),
             StoredSessionMeta {
                 launch_profile: None,
+                pane_name: None,
                 lineage: None,
                 spawned_agent: None,
                 client_request_id: uuid::Uuid::new_v4().to_string(),
@@ -6836,6 +6875,7 @@ impl DaemonSessionService {
             session_id.to_string(),
             StoredSessionMeta {
                 launch_profile: None,
+                pane_name: None,
                 lineage: None,
                 spawned_agent: None,
                 client_request_id: client_request_id.to_string(),

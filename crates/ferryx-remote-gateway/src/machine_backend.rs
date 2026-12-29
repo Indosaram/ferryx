@@ -157,6 +157,8 @@ pub struct AgentPaneRequest<'a> {
     pub args: Vec<String>,
     pub profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     pub lineage: Option<Lineage>,
+    /// The name a pane without a parent was launched with; a child's is in its lineage.
+    pub name: Option<String>,
 }
 
 /// What an earlier agent-control spawn with one request id asked for, read back for a retry.

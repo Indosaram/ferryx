@@ -1,0 +1,63 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { hideRolePane, parseRolePane, readHiddenRolePanes, rolePaneKey, rolePaneLabel, showRolePane } from "./rolePanes";
+import { ROLE_PANES_HIDDEN_STORAGE_KEY } from "./storageKeys";
+
+describe("parseRolePane", () => {
+  it("reads the wire role and trims its name", () => {
+    expect(parseRolePane({ role: "worker", name: "  fix login " })).toEqual({ role: "worker", name: "fix login" });
+    expect(parseRolePane({ role: "supervisor", name: "" })).toEqual({ role: "supervisor" });
+  });
+
+  it("is none for an older host, an unknown role or a malformed value", () => {
+    expect(parseRolePane(undefined)).toBeNull();
+    expect(parseRolePane(null)).toBeNull();
+    expect(parseRolePane({ role: "janitor" })).toBeNull();
+    expect(parseRolePane([{ role: "worker" }])).toBeNull();
+    expect(parseRolePane({ name: "x" })).toBeNull();
+  });
+});
+
+describe("rolePaneLabel", () => {
+  it("labels the supervisor Supervisor whatever it was launched with", () => {
+    expect(rolePaneLabel({ role: "supervisor", name: "omon" })).toBe("Supervisor");
+  });
+
+  it("labels a channel pane with its channel and other panes with their name", () => {
+    expect(rolePaneLabel({ role: "channel", name: "slack:#ops" })).toBe("slack:#ops");
+    expect(rolePaneLabel({ role: "job", name: "nightly digest" })).toBe("nightly digest");
+    expect(rolePaneLabel({ role: "worker" })).toBe("Worker");
+  });
+
+  it("names the computer of a pane another computer runs", () => {
+    expect(rolePaneLabel({ role: "supervisor" }, "maho-mac")).toBe("Supervisor · maho-mac");
+    expect(rolePaneLabel({ role: "worker", name: "w" }, "  ")).toBe("w");
+  });
+});
+
+describe("rolePaneKey", () => {
+  it("keeps one key for the supervisor however often it restarts, and one per named pane", () => {
+    expect(rolePaneKey({ role: "supervisor", name: "a" })).toBe(rolePaneKey({ role: "supervisor", name: "b" }));
+    expect(rolePaneKey({ role: "channel", name: "a" })).not.toBe(rolePaneKey({ role: "channel", name: "b" }));
+    expect(rolePaneKey({ role: "worker", name: "a" })).not.toBe(rolePaneKey({ role: "job", name: "a" }));
+  });
+});
+
+describe("hidden role panes", () => {
+  beforeEach(() => window.localStorage.removeItem(ROLE_PANES_HIDDEN_STORAGE_KEY));
+
+  it("stays hidden after a close until it is shown again", () => {
+    hideRolePane({ role: "supervisor" });
+    hideRolePane({ role: "channel", name: "slack:#ops" });
+    expect(readHiddenRolePanes()).toEqual(new Set(["supervisor", "channel:slack:#ops"]));
+    showRolePane({ role: "supervisor" });
+    expect(readHiddenRolePanes()).toEqual(new Set(["channel:slack:#ops"]));
+  });
+
+  it("reads a damaged store as nothing hidden", () => {
+    window.localStorage.setItem(ROLE_PANES_HIDDEN_STORAGE_KEY, "{not json");
+    expect(readHiddenRolePanes().size).toBe(0);
+    window.localStorage.setItem(ROLE_PANES_HIDDEN_STORAGE_KEY, JSON.stringify(["supervisor", 3]));
+    expect(readHiddenRolePanes()).toEqual(new Set(["supervisor"]));
+  });
+});

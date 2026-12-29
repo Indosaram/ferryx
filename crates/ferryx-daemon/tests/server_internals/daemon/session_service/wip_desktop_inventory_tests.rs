@@ -158,6 +158,7 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
                 requested_session_id: None,
             },
             launch_profile: None,
+            pane_name: None,
         },
     );
     let inventory_after = service.machine_sessions_routed(epoch).await.unwrap();
@@ -249,6 +250,7 @@ async fn desktop_gui_session_managed_worktree_projection() {
                 requested_session_id: None,
             },
             launch_profile: None,
+            pane_name: None,
         },
     );
 
@@ -319,6 +321,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
                 requested_session_id: None,
             },
             launch_profile: None,
+            pane_name: None,
         },
     );
     let target = RemoteTerminalTarget {
@@ -356,6 +359,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
                 requested_session_id: None,
             },
             launch_profile: None,
+            pane_name: None,
         },
     );
     let target_missing = RemoteTerminalTarget {

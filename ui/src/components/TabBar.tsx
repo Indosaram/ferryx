@@ -20,6 +20,10 @@ import {
   useBrowserSettings,
 } from "../lib/browserSettings";
 import { copyTextToClipboard } from "../lib/clipboard";
+import type { RolePane } from "../lib/rolePanes";
+import type { SupervisorSessionOutcome } from "../lib/supervisorSession";
+import type { RolePaneMenu } from "../state/useRolePanes";
+import { toast } from "./ui/sonner";
 import { openContextMenu, type NativeMenuCommand, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { disambiguateFileTabLabels } from "../lib/fileTabLabels";
 import { chatSupportedAgents, loadLastChatAgentId, orderChatAgents } from "../lib/paneChatPreferences";
@@ -37,6 +41,11 @@ import type { TabDropEdge } from "./tab-dnd/tabDragTypes";
 import { IconButton } from "./ui/IconButton";
 import { fileManagerActionLabel } from "./WorktreeList";
 
+/** A refused Stop or start says why; a stop the owner did not confirm says nothing. */
+function reportSupervisorRefusal(outcome: SupervisorSessionOutcome | null): void {
+  if (outcome && !outcome.ok) toast.error(outcome.error.message);
+}
+
 type TabBarProps = {
   groupId?: string;
   tabs: WorkspaceTab[];
@@ -48,6 +57,10 @@ type TabBarProps = {
   onCloseToLeft?: (id: string) => void;
   onRenameTab?: (id: string, newLabel: string) => void;
   onTogglePin?: (id: string, pinned: boolean) => void;
+  /** The pane the supervisor's hub launched that a tab shows, and whether its process runs. */
+  rolePaneOfTab?: (tab: WorkspaceTab) => { readonly pane: RolePane; readonly running: boolean } | null;
+  /** Hidden role panes to show again, and the owner's Stop and start of the supervisor. */
+  rolePanes?: RolePaneMenu;
   onResetAgentState?: (tabId: string) => void;
   /** Restart the tab's pane process in place instead of tearing the session down. */
   onRestartPane?: (sessionId: string) => void;
@@ -171,6 +184,8 @@ export function TabBar({
   onCloseToLeft,
   onRenameTab,
   onTogglePin,
+  rolePaneOfTab,
+  rolePanes,
   onResetAgentState,
   onRestartPane,
   onMoveTabToWindow,
@@ -518,6 +533,16 @@ export function TabBar({
         }
       }
     }
+    if (rolePanes && rolePanes.hidden.length > 0) {
+      items.push({ kind: "separator" });
+      for (const hidden of rolePanes.hidden) {
+        const id = `show-role-pane:${hidden.key}`;
+        items.push({ kind: "item", id, label: `Show ${hidden.label}`, icon: "terminal" });
+        actions[id] = () => {
+          void rolePanes.reopen(hidden.key);
+        };
+      }
+    }
     if (onOpenSettings) {
       items.push({ kind: "separator" });
       items.push({
@@ -528,7 +553,7 @@ export function TabBar({
       });
     }
     openMenu("cmd_native_new_tab_menu", items, position, actions, onError, "New tab actions");
-  }, [accountLaunchAvailable, advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, effectiveAccountProfiles, isMac, isWindows, offerBrowser, onAdd, onAddBrowser, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
+  }, [rolePanes, accountLaunchAvailable, advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, effectiveAccountProfiles, isMac, isWindows, offerBrowser, onAdd, onAddBrowser, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
 
   const handleNewTabClick = () => {
     const rect = addButtonRef.current?.getBoundingClientRect();
@@ -727,7 +752,23 @@ export function TabBar({
       items.push({ kind: "item", id: "reset-agent-state", label: "Reset Agent State", icon: "refresh" });
       actions["reset-agent-state"] = () => onResetAgentState(tab.id);
     }
-    if (isTerminalTab(tab)) {
+    const rolePane = rolePaneOfTab?.(tab) ?? null;
+    if (rolePane?.pane.role === "supervisor" && rolePanes) {
+      items.push({ kind: "separator" });
+      if (rolePane.running) {
+        items.push({ kind: "item", id: "stop-supervisor", label: "Stop Supervisor…", destructive: true });
+        actions["stop-supervisor"] = () => {
+          void rolePanes.stopSupervisor().then(reportSupervisorRefusal);
+        };
+      } else {
+        items.push({ kind: "item", id: "start-supervisor", label: "Start Supervisor" });
+        actions["start-supervisor"] = () => {
+          void rolePanes.startSupervisor().then(reportSupervisorRefusal);
+        };
+      }
+    }
+    // The hub restarts its own panes; a restart from here would end the process it runs.
+    if (isTerminalTab(tab) && !rolePane) {
       const lifecycleSessionId = sessionIdForLifecycle?.(tab) ?? tab.sessionId;
       items.push({ kind: "separator" });
       items.push({ kind: "item", id: "restart-session", label: onRestartPane ? "Restart Pane" : "Restart Session" });
@@ -739,7 +780,8 @@ export function TabBar({
       };
     }
     items.push({ kind: "separator" });
-    items.push({ kind: "item", id: "close", label: "Close Tab", enabled: !tab.pinned, destructive: true });
+    // A role pane's tab only hides: its process keeps running and it opens again from "+".
+    items.push({ kind: "item", id: "close", label: rolePane ? "Hide Tab" : "Close Tab", enabled: !tab.pinned, destructive: !rolePane });
     actions["close"] = () => {
       if (!tab.pinned) onClose(tab.id);
     };
@@ -788,7 +830,7 @@ export function TabBar({
       return;
     }
     void listOtherWindows().catch(() => [] as string[]).then(openWithWindows);
-  }, [advancedFeatures, browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, openMenu, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
+  }, [advancedFeatures, browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, rolePaneOfTab, rolePanes, openMenu, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
 
   const handleContextMenu = useCallback((event: React.MouseEvent, tab: WorkspaceTab) => {
     event.preventDefault();
