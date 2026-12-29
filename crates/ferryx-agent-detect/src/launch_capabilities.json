@@ -214,18 +214,16 @@
     "isolated": {
       "supported": true,
       "argv": [
-        "--no-approve",
-        "--no-mcp",
-        "--no-extensions",
-        "--no-skills",
-        "--no-prompt-templates"
+        "--no-approve"
       ],
-      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): with a test server in the agent dir's global mcp.json, a pane launched with --mcp-config alone started and called the owner's global server (marker 'started started called'; also with --no-extensions); with --no-mcp no global server started and no project-folder dialog came up"
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): run by the hub with its agent folder variables pointed at a private folder holding only auth.json, models.json, filtered settings.json and Ferryx's agent-state extension (crates/ferryx-hub-runtime/src/hub_runtime/agent_home.rs); with --no-approve it ignores the pane folder's project files and shows no folder question. The owner's global mcp.json, extensions, skills and prompts are not in that folder, so the flag alone isolates only together with the hub's private agent folder"
     },
     "isolatedWithMcp": {
-      "supported": false,
-      "argv": [],
-      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): --no-mcp also removes the --mcp-config flag ('Error: Unknown option: --mcp-config'), and no other launch flag keeps the launch MCP servers while dropping the global mcp.json; a private agent dir would split the login, whose auth.json is replaced by rename on every token refresh"
+      "supported": true,
+      "argv": [
+        "--no-approve"
+      ],
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): with MAHO/SENPI/PI_CODING_AGENT_DIR on the hub's private agent folder, --no-approve --mcp-config <hub file> listed and called the hub's test server (hubtools OK, launch marker 'started started called') while the owner's global test server in his own mcp.json was not started (no global marker); the copied login answered (rc 0) and the conversation file was written to the owner's sessions/<folder> through MAHO_CODING_AGENT_SESSION_DIR. Without the private folder --mcp-config alone also starts the owner's global servers"
     }
   }
 }

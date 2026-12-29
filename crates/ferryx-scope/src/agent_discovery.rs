@@ -1339,6 +1339,12 @@ pub fn parse_opencode_session_list_json(json_str: &str, cwd: &str) -> Option<Str
     None
 }
 
+/// The folder maho (and pi) keep `cwd`'s conversations in under the agent folder `agent_dir`,
+/// `<agent_dir>/sessions/--<cwd with separators as dashes>--`.
+pub fn pi_session_dir(agent_dir: &Path, cwd: &str) -> PathBuf {
+    agent_dir.join("sessions").join(encode_pi_safe_path(cwd))
+}
+
 fn encode_pi_safe_path(cwd: &str) -> String {
     let trimmed = cwd.trim_matches(|c| c == '/' || c == '\\');
     let clean = trimmed.replace(['/', '\\', ':'], "-");

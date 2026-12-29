@@ -1146,6 +1146,14 @@ fn hub_folder_root(
         .filter(|root| std::path::Path::new(&launch.cwd).starts_with(root))
 }
 
+/// The private agent folder of `launch` (B2-2), when it runs maho for someone else.
+fn private_agent(
+    launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
+) -> Option<super::agent_home::PrivateAgent> {
+    let role_root = ferryx_hub::supervisor::pane_host::installed()?.role_root();
+    super::agent_home::PrivateAgent::of(launch, &role_root)
+}
+
 /// The launch profile the daemon applies to a pane, from the hub's launch.
 pub fn pane_profile(
     launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
@@ -1154,12 +1162,16 @@ pub fn pane_profile(
         LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole,
     };
     use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
-    let (env, mut hub_env) = split_hub_env(&launch.env);
+    let (mut env, mut hub_env) = split_hub_env(&launch.env);
     // LV-1: a folder the hub made starts its agent without the first-run question, trusted for
     // this run only; any other folder keeps the agent's own question.
     hub_env.trust_folder = hub_folder_root(launch).is_some();
-    // B2-2: a pane run for someone other than the owner gets none of his own agent configuration.
+    // B2-2: a pane run for someone other than the owner gets none of his own agent configuration:
+    // its launch flags, and for maho a private agent folder (`agent_home`).
     hub_env.isolated = launch.memory.runs_for_others();
+    if let Some(private) = private_agent(launch) {
+        env.extend(private.variables(&launch.cwd));
+    }
     Some(LaunchProfile {
         role: match launch.role {
             PaneRole::Supervisor => LaunchRole::Supervisor,
@@ -1450,6 +1462,32 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 ferryx_hub::supervisor::pane_host::AGENT_NOT_INSTALLED,
                 format!("{} is not installed on this computer", spec.display_name),
             ));
+        }
+        if launch.memory.runs_for_others()
+            && launch.agent == ferryx_hub::supervisor::pane_host::MEMORY_AGENT
+        {
+            // Never started on the owner's own agent folder: without its private one it does
+            // not start at all.
+            let private = private_agent(launch).ok_or_else(|| {
+                PaneError::new(
+                    PANE_HOST_FAILED,
+                    "the pane's private agent folder has no place: the hub's role-pane folder or the owner's agent folder is unknown",
+                )
+            })?;
+            let cwd = launch.cwd.clone();
+            let resume = launch.resume.clone();
+            ferryx_foundation::blocking::run_blocking(move || {
+                private
+                    .prepare(&cwd, resume.as_deref())
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            })
+            .await
+            .map_err(|error| {
+                PaneError::new(
+                    PANE_HOST_FAILED,
+                    format!("the pane's private agent folder could not be made: {error}"),
+                )
+            })?;
         }
         let workspace = self
             .lane_workspace(&pane_workspace_root(launch))
