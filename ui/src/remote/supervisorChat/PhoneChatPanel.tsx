@@ -98,7 +98,6 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
 }
 
 function PhoneChatView({
-  chat,
   threadId,
   onThreadChange,
   variant,
@@ -112,7 +111,7 @@ function PhoneChatView({
   activityContent,
   nowMs,
   routing,
-}: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
+}: Omit<PhoneChatPanelProps, "chat"> & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
   const wide = variant === "wide";
   const surfaceVariant = wide ? "desktop" : "mobile";

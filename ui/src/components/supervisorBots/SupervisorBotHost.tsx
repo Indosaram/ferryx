@@ -68,12 +68,9 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
   }, [failures, reload]);
   const shown = view ? shownBot(view, selected) : null;
   const idle = view !== null && shown !== null && (shown.deleted || (!shown.hostedHere && servedElsewhere(view, shown) === null));
-  // A list that could not be read does not tell that nobody serves the bot.
-  const nobody = idle && (shown?.deleted || !view?.registryError);
   // Which bot this computer hosts is the list's to say. Until it answers nothing is shown; when it
   // cannot be read the hosted bot's panel is, under a stand-in id.
   const unlisted = view === null && (overdue || failures > 0);
-  const hostedBot = view ? view.hostedBot : loading || unlisted ? null : DEFAULT_BOT_ID;
   if (!view || !shown || !directory) {
     if (unlisted) return <UnlistedPanel key="unlisted" panel={props} />;
     return loading ? (
