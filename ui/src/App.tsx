@@ -2249,7 +2249,7 @@ function WorkspaceApp({
         return;
       }
       const ipcError = toIpcError(error);
-      setSshTabOperation({ workspaceId: project.workspaceId, error: formatIpcErrorSummary(ipcError), retry });
+      setSshTabOperation({ workspaceId: project.workspaceId, error: spawnFailureReason(ipcError), retry });
       reportRuntimeError(error);
     });
   }, [reportRuntimeError]);
@@ -2350,14 +2350,14 @@ function WorkspaceApp({
     ) {
       return;
     }
-    const text = formatIpcErrorSummary(runtimeError);
+    // The code and the details are for a report: only Copy carries them.
+    const summary = formatIpcErrorSummary(runtimeError);
     const details =
       runtimeError.details && Object.keys(runtimeError.details).length > 0
         ? JSON.stringify(runtimeError.details, null, 2)
         : undefined;
-    const clipboardText = details ? `${text}\n${details}` : text;
-    toast.error(text, {
-      description: details,
+    const clipboardText = details ? `${summary}\n${details}` : summary;
+    toast.error(spawnFailureReason(runtimeError), {
       duration: Infinity,
       action: {
         label: "Copy",

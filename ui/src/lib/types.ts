@@ -1256,6 +1256,8 @@ export interface PersistedTerminalSession {
   providerSession?: AgentProviderSession | null;
   /** The owner's session id behind a paired proxy. */
   ownerSessionId?: string | null;
+  /** Why the pane has no terminal: its first start failed with this. */
+  startFailure?: string;
   /** Saved only for a pane its owner saw end. */
   continuity?: PaneContinuity | null;
 }

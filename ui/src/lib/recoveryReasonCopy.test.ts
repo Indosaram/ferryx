@@ -46,6 +46,7 @@ describe("recoveryReasonCopy", () => {
     expect(new Set(staged).size).toBe(staged.length);
     expect(staged).not.toContain("raw");
     expect(reason({ stage: "install", stderrTail: "progress\nError: no space left\n    hint" })).toContain("no space left");
+    expect(reason({ stage: "install", exitCode: 126, stderrTail: "refused by the server\n" })).toContain("refused by the server");
     expect(reason({ stage: "install", stderrTail: "" })).not.toContain("raw");
   });
 

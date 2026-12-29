@@ -219,6 +219,20 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(fromLegacy?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
   });
 
+  it("restores an SSH pane whose terminal never started with its reason and Retry", () => {
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"],
+      backendSessionId: null, lifecycle: "exited", recoveryState: { phase: "startFailed", reason: "The server refused the install." } };
+    const saved = serializeWorkspaceState("ssh:plain", "/workspace/main", state);
+    expect(deserializeWorkspaceState("ssh:plain", saved, [])?.sessions["sess-1"]).toMatchObject({
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "startFailed", reason: "The server refused the install." },
+    });
+    delete saved.workspaces["ssh:plain"].terminalSessions["sess-1"].startFailure;
+    expect(deserializeWorkspaceState("ssh:plain", saved, [])?.sessions["sess-1"].recoveryState)
+      .toEqual({ phase: "startFailed", reason: "No terminal was started here." });
+  });
+
   it("round trips all seven durable native binding fields", () => {
     const state = workspaceState();
     const attachTuple = {
