@@ -671,10 +671,8 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(restored.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId["tab-1"]).toBeUndefined();
   });
 
-  it("round-trips multi-worktree workspace state with active and parked worktree layouts without session leakage", () => {
-    saveBrowserSettings({ restoreTabsOnLaunch: true });
-
-    const state: WorkspaceState = {
+  const stateWithParkedWorktree = (): WorkspaceState => {
+    return {
       worktrees: [
         {
           path: "/workspace/main",
@@ -783,8 +781,12 @@ describe("sessionPersistence v3 serialization and migration", () => {
         },
       },
     };
+  };
 
-    const serialized = serializeWorkspaceState("default", "/workspace/main", state);
+  it("round-trips multi-worktree workspace state with active and parked worktree layouts without session leakage", () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+
+    const serialized = serializeWorkspaceState("default", "/workspace/main", stateWithParkedWorktree());
 
     expect(serialized.workspaces.default.worktreeLayouts).toBeDefined();
     expect(serialized.workspaces.default.worktreeLayouts?.["/workspace/feature"]).toBeDefined();
@@ -864,8 +866,12 @@ describe("sessionPersistence v3 serialization and migration", () => {
       lifecycle: "working",
       worktree: { wsId: "default", slug: "feature-x" },
     });
+  });
 
-    // The pane outlived its worktree's row: both come back, and a layout without a pane does not.
+  it("brings back a parked pane together with its worktree when the worktree list lacks it, but no worktree without a pane", () => {
+    saveBrowserSettings({ restoreTabsOnLaunch: true });
+
+    const serialized = serializeWorkspaceState("default", "/workspace/main", stateWithParkedWorktree());
     const saved = serialized.workspaces.default;
     const unlisted = { ...saved, worktrees: saved.worktrees.filter((row) => row.path !== "/workspace/feature"),
       worktreeLayouts: { ...saved.worktreeLayouts, "/workspace/empty": saved.layout } };

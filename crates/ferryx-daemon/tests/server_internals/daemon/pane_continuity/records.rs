@@ -769,14 +769,14 @@ mod spawned {
         recorder.stage(record);
         assert!(row("orphan").unclaimed);
         recorder.stage_spawned(pane("orphan"), None);
-        let mut ahead = recorder.get("orphan").unwrap();
-        ahead.awaited_since_ms = Some(u64::MAX);
-        recorder.stage(ahead);
-        assert!(row("orphan").unclaimed, "the clock was set back");
         assert!(
             row("orphan").unclaimed,
             "a restore does not start its time again"
         );
+        let mut ahead = recorder.get("orphan").unwrap();
+        ahead.awaited_since_ms = Some(u64::MAX);
+        recorder.stage(ahead);
+        assert!(row("orphan").unclaimed, "the clock was set back");
     }
 
     #[tokio::test]
