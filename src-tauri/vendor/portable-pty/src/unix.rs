@@ -423,32 +423,32 @@ mod mark {
             static LIBRARY: std::sync::OnceLock<Option<Library>> = std::sync::OnceLock::new();
             LIBRARY
                 .get_or_init(|| {
-                    // SAFETY: dlopen and dlsym with NUL-terminated names; the handle is never
+                    // SAFETY: dlopen and dlsym with NUL-terminated byte strings; the handle is never
                     // closed, so the resolved functions stay valid for the process lifetime.
                     unsafe {
                         let handle = libc::dlopen(
-                            c"/usr/lib/libsandbox.1.dylib".as_ptr(),
+                            b"/usr/lib/libsandbox.1.dylib\0".as_ptr().cast(),
                             libc::RTLD_NOW | libc::RTLD_LOCAL,
                         );
                         if handle.is_null() {
                             return None;
                         }
-                        let symbol = |name: &std::ffi::CStr| {
-                            let found = libc::dlsym(handle, name.as_ptr());
+                        let symbol = |name: &[u8]| {
+                            let found = libc::dlsym(handle, name.as_ptr().cast());
                             (!found.is_null()).then_some(found)
                         };
                         Some(Library {
                             create_params: std::mem::transmute::<*mut libc::c_void, CreateParams>(
-                                symbol(c"sandbox_create_params")?,
+                                symbol(b"sandbox_create_params\0")?,
                             ),
                             compile: std::mem::transmute::<*mut libc::c_void, Compile>(symbol(
-                                c"sandbox_compile_string",
+                                b"sandbox_compile_string\0",
                             )?),
                             apply: std::mem::transmute::<*mut libc::c_void, Apply>(symbol(
-                                c"sandbox_apply",
+                                b"sandbox_apply\0",
                             )?),
                             free_profile: std::mem::transmute::<*mut libc::c_void, FreeProfile>(
-                                symbol(c"sandbox_free_profile")?,
+                                symbol(b"sandbox_free_profile\0")?,
                             ),
                         })
                     }
