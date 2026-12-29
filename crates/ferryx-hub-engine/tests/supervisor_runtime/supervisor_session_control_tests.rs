@@ -143,6 +143,7 @@ impl ferryx_hub_engine::supervisor::session_tools::FleetSource for OneFleet {
                 screen_changed_at_ms: None,
                 pending_prompt: Some(
                     ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+                        custom_option_index: None,
                         origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
                         replace_key: None,
                         blocking: false,

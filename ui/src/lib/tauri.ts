@@ -953,7 +953,10 @@ export async function undoSupervisorAction(actionId: number, supervisorId?: stri
 }
 
 export async function supervisorAnswer(
-  request: { sessionRef: string; promptId: string; screenRevision: string; optionIndex: number },
+  request: { sessionRef: string; promptId: string; screenRevision: string } & (
+    | { optionIndex: number }
+    | { customText: string }
+  ),
   supervisorId?: string,
 ): Promise<Record<string, unknown> | null> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
@@ -961,7 +964,7 @@ export async function supervisorAnswer(
     sessionRef: request.sessionRef,
     promptId: request.promptId,
     screenRevision: request.screenRevision,
-    optionIndex: request.optionIndex,
+    ...("optionIndex" in request ? { optionIndex: request.optionIndex } : { customText: request.customText }),
     ...botArg(supervisorId),
   });
 }

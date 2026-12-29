@@ -97,8 +97,9 @@ use super::prompt_codex::{
     ReferenceCodexAnswerStep, ReferenceCodexPrompt, ReferenceCodexResponder,
 };
 use super::prompt_omo::{
-    omo_answer_plan, omo_card_for_screen, omo_form_is_trusted, omo_form_on_screen, omo_reads_forms,
-    open_omo_asks, pending_omo_ask, OmoCard, OmoResponder,
+    omo_answer_plan, omo_approval_card, omo_card_for_screen, omo_dialog_on_screen,
+    omo_form_is_trusted, omo_form_on_screen, omo_reads_forms, omo_runtime_agent, open_omo_asks,
+    pending_omo_ask, OmoCard, OmoResponder,
 };
 use super::prompt_omp::{detect_omp_prompt_card, remember_omp_prompt, OmpPromptCard};
 use super::prompt_pi::{
@@ -1015,7 +1016,7 @@ pub fn detect_card(
         _ if agent == PI_AGENT => parse_pi_prompt(agent, screen)
             .map(ReferencePromptCard::Pi)
             .or_else(|| omo_card(agent, screen, session).map(ReferencePromptCard::Omo)),
-        _ if agent == REFERENCE_OMO_AGENT || agent.is_empty() => {
+        _ if omo_runtime_agent(agent) => {
             omo_card(agent, screen, session).map(ReferencePromptCard::Omo)
         }
         // Ferryx's own screen readers: each runs only for the registry id it names.
@@ -1035,6 +1036,12 @@ pub fn omo_card(
     if !omo_reads_forms(agent) {
         return None;
     }
+    // claude draws its own permission menu, so its pane is never read as OmO's.
+    if agent != super::prompt_claude::REFERENCE_CLAUDE_AGENT {
+        if let Some(card) = omo_approval_card(screen, session.session_jsonl) {
+            return Some(card);
+        }
+    }
     // Upstream reads the pane's session only when the screen carries the form marker
     // (`readKnownPrompt`: `OMO_FORM_RE.test(screen)`), so a pane whose screen shows no form is
     // never answered from a call that has since been settled.
@@ -1049,6 +1056,32 @@ pub fn omo_card(
         omo_form_is_trusted(agent, session.agent_status),
         &open,
     )
+}
+
+/// A prompt waiting on a pane.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReferenceOpenPrompt {
+    /// A prompt that can be answered through its card.
+    Card(Box<ReferencePrompt>),
+    /// A dialog is on screen that no card can be read from, so only the terminal can answer it.
+    Unreadable,
+}
+
+/// Is a prompt open on this pane? The typing gate's one question.
+///
+/// Read from the screen (and the session where the caller has it), never from the agent's
+/// working or idle report: a permission menu can be open while the agent reports either. Text
+/// typed while this is `Some` would answer or dismiss the dialog.
+pub fn reference_open_prompt(
+    agent: &str,
+    screen: &str,
+    session: &ReferencePromptSession<'_>,
+) -> Option<ReferenceOpenPrompt> {
+    if let Some(prompt) = detect_reference_prompt_in_session(agent, screen, session) {
+        return Some(ReferenceOpenPrompt::Card(Box::new(prompt)));
+    }
+    (omo_runtime_agent(agent) && omo_dialog_on_screen(screen))
+        .then_some(ReferenceOpenPrompt::Unreadable)
 }
 
 // ---------------------------------------------------------------------------------------------

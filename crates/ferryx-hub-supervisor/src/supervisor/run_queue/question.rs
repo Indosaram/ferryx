@@ -100,6 +100,7 @@ fn pending_prompt(request_id: &str, prompt: &Value, options: &[(String, String)]
         _ => "question",
     };
     PendingPrompt {
+        custom_option_index: None,
         prompt_id: request_id.to_owned(),
         kind: kind.to_owned(),
         question,

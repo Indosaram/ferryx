@@ -177,6 +177,25 @@ describe("ferryx-agent-state extension", () => {
     expect(captured.at(-1)?.detail).toBeUndefined();
   });
 
+  it("an open permission dialog publishes blocked with what it asks to run, until answered", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+
+    h.emit("session_start", h.tuiCtx);
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.length >= 1);
+
+    h.bus("permission_asked", { id: "per-1", permission: "bash", metadata: { command: "rm -rf build" } });
+
+    await waitFor(() => captured.at(-1)?.state === "blocked");
+    expect(captured.at(-1)?.detail).toBe("Allow bash: rm -rf build");
+
+    h.bus("permission_replied", { requestID: "per-1", reply: "once" });
+
+    await waitFor(() => captured.at(-1)?.state === "working");
+  });
+
   it("a question the agent keeps working through never publishes blocked", async () => {
     const load = await loadExtension();
     const h = makeHarness();

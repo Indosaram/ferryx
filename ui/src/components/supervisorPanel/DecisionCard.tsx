@@ -82,9 +82,11 @@ export interface DecisionCardExtraProps {
   readonly origin?: PromptOrigin;
   /** How many times the agent asked the same thing; a badge shows when above one. */
   readonly repeatCount?: number;
-  /** An inbox ask that takes a free-text reply besides its options. */
+  /** The card takes a typed answer besides its options. */
   readonly allowFreeText?: boolean;
   readonly onReply?: (text: string) => void;
+  /** What a typed answer does on this prompt, e.g. "Deny with feedback". */
+  readonly replyLabel?: string;
   /** A blocked guard disables every answer; a warning only says why to look twice. */
   readonly guard?: DecisionGuard | null;
   /** The secret request card (Todo 23's `SecretRequestCard`) for an `inboxSecret` prompt. */
@@ -120,6 +122,52 @@ function RepeatBadge({ count, touch }: { count: number; touch?: boolean }) {
     >
       {`×${count}`}
     </span>
+  );
+}
+
+/** The typed answer of a card that takes one. `label` names what sending does, when it is not a plain reply. */
+function ReplyForm({
+  sessionName,
+  label,
+  touch,
+  locked,
+  value,
+  onChange,
+  onSubmit,
+}: {
+  sessionName: string;
+  label?: string;
+  touch?: boolean;
+  locked: boolean;
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: (event: FormEvent) => void;
+}) {
+  return (
+    <form onSubmit={onSubmit} className="flex items-center gap-2">
+      <input
+        type="text"
+        aria-label={`${label ?? "Reply to"} ${sessionName}`}
+        value={value}
+        disabled={locked}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={label ?? "Write a reply"}
+        className={cn(
+          "min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+          touch ? "min-h-11 text-phone-input" : "h-8 text-[13px]",
+        )}
+      />
+      <button
+        type="submit"
+        disabled={locked || value.trim() === ""}
+        className={cn(
+          "inline-flex items-center rounded-md bg-primary font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+          touch ? "min-h-11 px-3.5 text-sm" : "h-8 px-3 text-xs",
+        )}
+      >
+        {label ? "Send" : "Reply"}
+      </button>
+    </form>
   );
 }
 
@@ -237,30 +285,14 @@ function InboxAskCard({
         </div>
       ) : null}
       {allowFreeText && onReply ? (
-        <form onSubmit={submitReply} className="flex items-center gap-2">
-          <input
-            type="text"
-            aria-label={`Reply to ${sessionName}`}
-            value={reply}
-            disabled={locked}
-            onChange={(event) => setReply(event.target.value)}
-            placeholder="Write a reply"
-            className={cn(
-              "min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-              touch ? "min-h-11 text-phone-input" : "h-8 text-[13px]",
-            )}
-          />
-          <button
-            type="submit"
-            disabled={locked || reply.trim() === ""}
-            className={cn(
-              "inline-flex items-center rounded-md bg-primary font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-              touch ? "min-h-11 px-3.5 text-sm" : "h-8 px-3 text-xs",
-            )}
-          >
-            Reply
-          </button>
-        </form>
+        <ReplyForm
+          sessionName={sessionName}
+          touch={touch}
+          locked={locked}
+          value={reply}
+          onChange={setReply}
+          onSubmit={submitReply}
+        />
       ) : null}
       {answered ? (
         <p role="status" className={cn(touch ? "text-sm text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
@@ -302,7 +334,8 @@ export function DecisionCard({
 }: DecisionCardProps & DecisionCardExtraProps) {
   const shelfChrome = useDecisionCardChrome();
   const inShelf = shelfChrome !== null;
-  const { origin, guard, repeatCount, renderSecretRequest } = extra;
+  const { origin, guard, repeatCount, renderSecretRequest, allowFreeText, onReply, replyLabel } = extra;
+  const [reply, setReply] = useState("");
   if (origin === "inboxSecret") return renderSecretRequest ? <>{renderSecretRequest()}</> : null;
   if (origin === "inboxAsk") {
     return (
@@ -325,6 +358,8 @@ export function DecisionCard({
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (touch || event.defaultPrevented || event.nativeEvent.isComposing) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
+    // Digits and Enter typed into the reply field are text, not a choice.
+    if (event.target instanceof HTMLInputElement) return;
     if (event.key === "Escape" && queued && onCancelQueued) {
       event.preventDefault();
       onCancelQueued();
@@ -465,6 +500,21 @@ export function DecisionCard({
           })}
         </div>
       )}
+      {allowFreeText && onReply && !queued ? (
+        <ReplyForm
+          sessionName={sessionName}
+          label={replyLabel}
+          touch={touch}
+          locked={locked}
+          value={reply}
+          onChange={setReply}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const text = reply.trim();
+            if (!locked && text) onReply(text);
+          }}
+        />
+      ) : null}
       {showShortcuts && !touch && !queued ? (
         // Always takes its line: a hint that appeared on focus moved the buttons out from under the pointer mid-click.
         <p aria-hidden className="invisible text-xs text-muted-foreground group-focus-within:visible">

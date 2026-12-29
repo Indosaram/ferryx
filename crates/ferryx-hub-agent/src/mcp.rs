@@ -750,6 +750,10 @@ async fn call_standard_tool(
             let prompt_id = required(args, "promptId")?;
             let screen_revision = required(args, "screenRevision")?;
             let request_id = required(args, "requestId")?;
+            ferryx_foundation::scoped_contracts::refuse_own_prompt(
+                &session_id,
+                std::env::var("FERRYX_SESSION_ID").ok().as_deref(),
+            )?;
             let answer = args
                 .get("answer")
                 .filter(|answer| answer.is_object())
@@ -2133,8 +2137,8 @@ mod tests {
         // 23 with `message_context` (todo 22) and `apply_directive` (todo 23);
         // 28 with `browser.navigate`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
         // and `browser.upload`;
-        // 29 with `deliver_output`.
-        assert_eq!(tools.len(), 29);
+        // 29 with `deliver_output`; 30 with `ferryx_agent_accounts_quota`.
+        assert_eq!(tools.len(), 30);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(

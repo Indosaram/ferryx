@@ -254,6 +254,7 @@ async fn judged(judge: Arc<FakeJudge>, health: Arc<Health>) -> Fixture {
 
 fn question(id: &str, text: &str, command: Option<&str>) -> PendingPrompt {
     PendingPrompt {
+        custom_option_index: None,
         origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
         replace_key: None,
         blocking: false,
@@ -1032,6 +1033,7 @@ fn recovery_escalation(session_ref: &SessionRef) -> Escalation {
     Escalation {
         session_ref: session_ref.clone(),
         prompt: PendingPrompt {
+            custom_option_index: None,
             origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,

@@ -808,6 +808,7 @@ impl Terminal {
                 expected_conversation_id: None,
                 session_id: self.session_id.clone(),
                 data: command.into_bytes(),
+                expected_conversation_id: None,
             },
         )
         .await;

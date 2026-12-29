@@ -110,3 +110,10 @@ fn epoch_rejects_noncanonical_or_out_of_range_wire_values() {
         );
     }
 }
+
+#[test]
+fn a_pane_cannot_answer_its_own_prompt() {
+    assert!(refuse_own_prompt("pane-1", Some("pane-1")).is_err());
+    assert!(refuse_own_prompt("pane-2", Some("pane-1")).is_ok());
+    assert!(refuse_own_prompt("pane-1", None).is_ok());
+}

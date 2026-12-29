@@ -137,3 +137,12 @@ No named omo branch is silently skipped.
 Must be run by the post-merge verification wave together with the module registration of
 pub mod prompt_omo; in src-tauri/src/remote/reference_chat/mod.rs (integration owner).
 
+
+## Recorded fixtures (maho 2026.12.25, isolated Ferryx pane on Linux, 2026-12-29)
+
+| File | What it pins |
+|---|---|
+| maho-ask.screen | the ask_user_question form of a real maho pane |
+| maho-ask.jsonl | the session line that holds that call |
+| maho-approval.screen | the permission menu (`--permission-preset ask`) with the `esc/ctrl+c cancel` hint |
+| maho-approval-eval.screen / .jsonl | a permission menu that names only its tool, and the session line of the waiting call |

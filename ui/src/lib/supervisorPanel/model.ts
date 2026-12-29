@@ -55,6 +55,8 @@ export interface DecisionView {
   screenRevision: string | null;
   question: string;
   command: string | null;
+  /** The option a typed answer goes to, when the prompt takes one. */
+  customOptionIndex?: number;
   reason: string;
   /** Recommended option first, the rest in their original order. */
   options: DecisionOptionView[];
@@ -652,6 +654,7 @@ export function buildPanelView(
       screenRevision: escalation.prompt.screenRevision,
       question: escalation.prompt.question,
       command: escalation.prompt.command,
+      ...(escalation.prompt.customOptionIndex != null ? { customOptionIndex: escalation.prompt.customOptionIndex } : {}),
       reason: plainReason(escalation.reason),
       options: orderedOptions(escalation.prompt, escalation.recommendedIndex),
       createdAtMs: escalation.createdAtMs,

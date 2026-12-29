@@ -164,9 +164,17 @@ export default function (pi): void {
     publishState(false, ctx);
   });
 
+  // An aborted turn dismisses its permission dialog without a reply.
+  function dropPermissions(): void {
+    for (const key of blockingQuestions.keys()) {
+      if (key.startsWith("permission:")) blockingQuestions.delete(key);
+    }
+  }
+
   pi.on("agent_settled", (_event, ctx) => {
     if (!rootSession || ctx?.isIdle?.() !== true) return;
     agentActive = false;
+    dropPermissions();
     publishState(false, ctx);
   });
 
@@ -177,6 +185,7 @@ export default function (pi): void {
   pi.on("agent_end", (event, ctx) => {
     if (!rootSession || event?.willContinue !== false) return;
     agentActive = false;
+    dropPermissions();
     publishState(false, ctx);
   });
 
@@ -196,6 +205,28 @@ export default function (pi): void {
     const callId = typeof event?.toolCallId === "string" ? event.toolCallId : undefined;
     if (callId === undefined) return;
     if (blockingQuestions.delete(`tool-approval:${callId}`)) publishState(false, ctx);
+  });
+
+  // senpi's permission system (omo, maho) emits these instead of the omp events above. Its dialog
+  // is open while the agent loop still counts as running, so without them the pane reads working.
+  pi.events?.on?.("permission_asked", (data) => {
+    if (!rootSession) return;
+    const request = data as { id?: unknown; permission?: unknown; metadata?: { command?: unknown; filepath?: unknown } } | undefined;
+    if (typeof request?.id !== "string") return;
+    const permission = typeof request.permission === "string" ? request.permission : "tool";
+    const subject = request.metadata?.command ?? request.metadata?.filepath;
+    blockingQuestions.set(
+      `permission:${request.id}`,
+      typeof subject === "string" ? `Allow ${permission}: ${subject}` : `Allow ${permission}`,
+    );
+    publishState();
+  });
+
+  pi.events?.on?.("permission_replied", (data) => {
+    if (!rootSession) return;
+    const id = (data as { requestID?: unknown } | undefined)?.requestID;
+    if (typeof id !== "string") return;
+    if (blockingQuestions.delete(`permission:${id}`)) publishState();
   });
 
   pi.events?.on?.("ask-user:asked", (data) => {

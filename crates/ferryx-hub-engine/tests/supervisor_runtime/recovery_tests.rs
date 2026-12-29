@@ -1916,6 +1916,7 @@ async fn a_working_probe_is_not_resumed_while_another_pane_asks() {
     let (s1, s2) = (rig.refs[0].clone(), rig.refs[1].clone());
     rig.world.push(&s1, "carrying on with the task");
     let asking = ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+        custom_option_index: None,
         origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
         replace_key: None,
         blocking: false,
@@ -2426,6 +2427,7 @@ async fn an_ordinary_prompt_after_the_probe_send_is_progress_and_sweeps_the_rest
         let s = fleet.iter_mut().find(|s| s.session_ref == s1).unwrap();
         s.pending_prompt = Some(
             ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+                custom_option_index: None,
                 origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
@@ -2472,6 +2474,7 @@ async fn a_restarted_stall_that_asks_a_prompt_closes_instead_of_escalating() {
     let mut asking = provider_working(T0 - 10 * MIN);
     asking.pending_prompt = Some(
         ferryx_hub_engine::supervisor::panel_contract::PendingPrompt {
+            custom_option_index: None,
             origin: ferryx_hub_engine::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,

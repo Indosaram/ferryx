@@ -358,6 +358,7 @@ fn omarchy_blocked() -> ferryx_hub::supervisor::panel_contract::FleetSession {
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: Some(PendingPrompt {
+            custom_option_index: None,
             origin: ferryx_hub::supervisor::panel_contract::PromptOrigin::Screen,
             replace_key: None,
             blocking: false,

@@ -124,6 +124,8 @@ pub enum OmoResponder {
     Review,
     /// The folded widget for a question asked without waiting.
     Pending,
+    /// The permission dialog of a tool call that waits for approval.
+    Approval,
 }
 
 impl OmoResponder {
@@ -134,6 +136,7 @@ impl OmoResponder {
             Self::Typing => "omo-typing",
             Self::Review => "omo-review",
             Self::Pending => "omo-pending",
+            Self::Approval => "omo-approval",
         }
     }
 }
@@ -275,7 +278,8 @@ fn typing_hint_re() -> &'static Regex {
 fn hint_end_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\besc (?:cancel|back|discard)$").expect("the pinned hint end is valid")
+        Regex::new(r"\besc(?:/ctrl\+c)? (?:cancel|back|discard)$")
+            .expect("the pinned hint end is valid")
     })
 }
 
@@ -312,11 +316,29 @@ fn solid_rule_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[─━]{8,}$").expect("the pinned solid rule is valid"))
 }
 
+/// The last line of senpi's select dialog (`extension-selector`), which its permission prompt uses.
+fn approval_hint_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^↑↓ navigate\s+enter select\s+esc(?:/ctrl\+c)? cancel\b")
+            .expect("the approval hint is a valid pattern")
+    })
+}
+
+/// The last line of senpi's text dialog (`extension-input`), which asks why a call was denied.
+fn input_hint_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^enter submit\s+esc(?:/ctrl\+c)? cancel\b")
+            .expect("the input hint is a valid pattern")
+    })
+}
+
 fn form_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\b1-9 select\b|enter save and next|\btab next question\b|\bor just type your reply\b",
+            r"\b1-9 select\b|enter save and next|\btab next question\b|\bor just type your reply\b|↑↓ navigate\s+enter select",
         )
         .expect("the pinned form marker is valid")
     })
@@ -651,7 +673,13 @@ pub fn omo_form_is_trusted(agent: &str, agent_status: Option<&str>) -> bool {
 /// claude-sdk child runs). Any other agent never reaches this family. Upstream `parsePrompt`
 /// `:1937-1951`.
 pub fn omo_reads_forms(agent: &str) -> bool {
-    matches!(agent, "omo" | "" | "pi" | "claude")
+    omo_runtime_agent(agent) || matches!(agent, "pi" | "claude")
+}
+
+/// Is this a pane whose dialogs are drawn by OmO's own runtime? maho (`mhc`) runs the same
+/// senpi TUI as omo, and a pane with no agent is read as omo, as the reference does.
+pub fn omo_runtime_agent(agent: &str) -> bool {
+    matches!(agent, "omo" | "" | "maho" | "mhc")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2023,6 +2051,7 @@ fn prompt_tail_is_active(responder: OmoResponder, screen: &str) -> bool {
         OmoResponder::Question => Some(options_hint_re()),
         OmoResponder::Review => Some(review_hint_re()),
         OmoResponder::Typing => Some(typing_hint_re()),
+        OmoResponder::Approval => Some(approval_hint_re()),
         OmoResponder::Pending => None,
     };
     if let Some(hint) = form_hint {
@@ -2090,6 +2119,179 @@ fn footer_is_omo(lines: &[String]) -> bool {
         }
     }
     rules == 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// The permission dialog (senpi's permission-system `prompt.js`).
+// ---------------------------------------------------------------------------------------------
+
+/// The first option of every permission dialog.
+const APPROVAL_FIRST_OPTION: &str = "Allow once";
+
+/// The option that opens a text field, so a typed answer denies the call with that reason.
+const APPROVAL_FEEDBACK_OPTION: &str = "Deny with feedback";
+
+/// The line the dialog's title starts with, followed by the permission asked for.
+const APPROVAL_TITLE: &str = "Permission required: ";
+
+/// How far above its options a permission dialog's title is looked for.
+const APPROVAL_BODY_MAX_LINES: usize = 60;
+
+/// What the dialog asks about, in full, from the session's newest unanswered tool call: the call
+/// whose argument the dialog shows (the screen wraps and clips a long command), or the call of the
+/// tool a dialog names without showing any argument (`Tool: eval`).
+fn approval_subject(jsonl: &str, shown: &str, tool: &str) -> Option<String> {
+    let mut open: Vec<(String, String, Value)> = Vec::new();
+    for line in jsonl.split('\n') {
+        if !ask_record_re().is_match(line) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        match message.get("role").and_then(Value::as_str) {
+            Some("assistant") => open.extend(
+                message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("toolCall"))
+                    .filter_map(|part| {
+                        let id = part.get("id").and_then(Value::as_str)?;
+                        let name = part.get("name").and_then(Value::as_str)?;
+                        Some((
+                            id.to_string(),
+                            name.to_string(),
+                            part.get("arguments")?.clone(),
+                        ))
+                    }),
+            ),
+            Some("toolResult") => {
+                if let Some(id) = message.get("toolCallId").and_then(Value::as_str) {
+                    open.retain(|(call, _, _)| call != id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let generic = shown
+        .lines()
+        .any(|line| line.strip_prefix("Tool: ") == Some(tool));
+    let shown: String = shown.split_whitespace().collect();
+    open.iter().rev().find_map(|(_, name, arguments)| {
+        ["command", "filePath", "file_path", "path", "code"]
+            .iter()
+            .filter_map(|key| arguments.get(key).and_then(Value::as_str))
+            .find(|value| {
+                let start: String = value.split_whitespace().collect::<String>();
+                let start: String = start.chars().take(48).collect();
+                !start.is_empty() && (shown.contains(&start) || (generic && name == tool))
+            })
+            .map(str::to_string)
+    })
+}
+
+/// The card a permission dialog makes: what is being approved, its own options, and a typed
+/// reason that denies the call. `session_jsonl` only completes the text of what is approved, so
+/// the card's id is the same with and without it.
+pub fn omo_approval_card(screen: &str, session_jsonl: Option<&str>) -> Option<OmoCard> {
+    let lines: Vec<String> = screen_lines(screen)
+        .iter()
+        .map(|line| clean_line(line))
+        .collect();
+    let hint = find_last_index(&lines, |line, _| approval_hint_re().is_match(line))?;
+    let first = find_last_index(&lines[..hint], |line, _| {
+        strip_current_marker(line) == APPROVAL_FIRST_OPTION
+    })?;
+    let rows: Vec<&String> = lines[first..hint]
+        .iter()
+        .filter(|line| !line.is_empty())
+        .collect();
+    let labels: Vec<String> = rows.iter().map(|line| strip_current_marker(line)).collect();
+    let feedback = labels
+        .iter()
+        .position(|label| label == APPROVAL_FEEDBACK_OPTION)?;
+    if feedback + 1 != labels.len() || !labels.iter().any(|label| label == "Deny") {
+        return None;
+    }
+    let selected_index = rows.iter().position(|line| line.starts_with('→'))?;
+    let title = find_last_index(&lines[..first], |line, index| {
+        first - index <= APPROVAL_BODY_MAX_LINES && line.starts_with(APPROVAL_TITLE)
+    })?;
+    let body = lines[title + 1..first].join("\n").trim().to_string();
+    let count = labels.len();
+    let walk = |to: usize| {
+        let mut keys = omo_walk(to, Some(selected_index), count);
+        keys.push("enter");
+        key_steps(&keys)
+    };
+    let mut card = finish_omo_card(OmoCardParts {
+        agent: "omo",
+        kind: ReferencePromptKind::Approval,
+        title: lines[title].clone(),
+        question: lines[title].clone(),
+        body: Some(body.clone()),
+        options: labels
+            .iter()
+            .map(|label| ReferencePromptOption {
+                label: label.clone(),
+                description: None,
+            })
+            .collect(),
+        multi_select: false,
+        custom_option_index: Some(feedback as u32),
+        steps: Vec::new(),
+        responder: OmoResponder::Approval,
+        call: None,
+        option_plans: (0..count).map(walk).collect(),
+        custom_plan: Some(OmoCustomPlan {
+            lead: walk(feedback),
+            tail: key_steps(&["enter"]),
+        }),
+        multi_plan: None,
+        reject_with_escape_index: None,
+        selected_index: Some(selected_index),
+    });
+    if !prompt_tail_is_active(card.responder, screen) {
+        return None;
+    }
+    let tool = lines[title].trim_start_matches(APPROVAL_TITLE);
+    if let Some(subject) = session_jsonl.and_then(|jsonl| approval_subject(jsonl, &body, tool)) {
+        if !body.contains(&subject) {
+            let full = format!("{body}\n\nIn full:\n{subject}");
+            card.prompt.body = Some(full.chars().take(OMO_PROMPT_BODY_MAX_CHARS).collect());
+            card = register_omo_card(card);
+        }
+    }
+    Some(card)
+}
+
+/// Does the screen end in one of OmO's own dialogs, whether or not a card can be read from it?
+pub fn omo_dialog_on_screen(screen: &str) -> bool {
+    let lines: Vec<String> = screen_lines(screen)
+        .iter()
+        .map(|line| clean_line(line))
+        .collect();
+    let hints = [
+        options_hint_re(),
+        review_hint_re(),
+        typing_hint_re(),
+        approval_hint_re(),
+        input_hint_re(),
+    ];
+    let Some(at) = find_last_index(&lines, |line, index| {
+        !line.is_empty()
+            && hints
+                .iter()
+                .any(|hint| hint.is_match(&wrapped_lines(&lines, index, OMO_HINT_LINES)))
+    }) else {
+        return false;
+    };
+    (at..lines.len().min(at + OMO_HINT_LINES)).any(|end| footer_is_omo(&lines[end + 1..]))
 }
 
 /// The keys that answer the prompt on the original pane. Upstream `answerKeys`.
@@ -2222,6 +2424,73 @@ mod tests {
     const ASKS_AMBIGUOUS: &str = include_str!("fixtures/prompt-omo/asks-ambiguous.jsonl");
     const ASKS_NONE: &str = include_str!("fixtures/prompt-omo/asks-none.jsonl");
     const ASKS_LIFECYCLE: &str = include_str!("fixtures/prompt-omo/asks-lifecycle.jsonl");
+
+    // Recorded from maho 2026.12.25 panes (see MANIFEST.md).
+    const MAHO_APPROVAL: &str = include_str!("fixtures/prompt-omo/maho-approval.screen");
+    const MAHO_ASK: &str = include_str!("fixtures/prompt-omo/maho-ask.screen");
+    const MAHO_ASK_SESSION: &str = include_str!("fixtures/prompt-omo/maho-ask.jsonl");
+
+    #[test]
+    fn a_recorded_maho_permission_dialog_is_an_approval_that_says_what_it_allows() {
+        let card = omo_approval_card(MAHO_APPROVAL, None).expect("an approval card");
+        assert_eq!(card.prompt.kind, ReferencePromptKind::Approval);
+        assert_eq!(card.prompt.question, "Permission required: todo");
+        assert!(card
+            .prompt
+            .body
+            .as_deref()
+            .is_some_and(|body| body.contains("Tool: todo")));
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Allow once", "Allow always", "Deny", "Deny with feedback"]
+        );
+        assert_eq!(card.prompt.custom_option_index, Some(3));
+        assert!(omo_dialog_on_screen(MAHO_APPROVAL));
+    }
+
+    #[test]
+    fn an_approval_that_only_names_its_tool_shows_the_call_waiting_in_the_session() {
+        let screen = include_str!("fixtures/prompt-omo/maho-approval-eval.screen");
+        let session = include_str!("fixtures/prompt-omo/maho-approval-eval.jsonl");
+        let card = omo_approval_card(screen, Some(session)).expect("an approval card");
+        let body = card.prompt.body.expect("what is approved");
+        assert!(body.contains("Tool: eval"), "{body}");
+        assert!(
+            body.contains(r#"await tool.bash({ command: "touch approved-marker.txt" })"#),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_turning_spinner_above_an_open_dialog_does_not_change_the_screen_revision() {
+        let revision = |screen: &str| crate::screen::reference_screen_revision(120, 32, screen);
+        let turned = MAHO_APPROVAL.replace('⠹', "⠼").replace('⠏', "⠼");
+        assert_ne!(
+            turned, MAHO_APPROVAL,
+            "the recording carries a spinner frame"
+        );
+        assert_eq!(revision(&turned), revision(MAHO_APPROVAL));
+        assert_ne!(revision("⠹ Working"), revision("⠼ Working"));
+    }
+
+    #[test]
+    fn a_recorded_maho_question_takes_typed_text() {
+        let card = card_for("maho", MAHO_ASK, MAHO_ASK_SESSION).expect("a question card");
+        assert_eq!(card.prompt.kind, ReferencePromptKind::Question);
+        assert_eq!(
+            card.prompt.question,
+            "Which database would you like to use?"
+        );
+        assert_eq!(card.prompt.custom_option_index, Some(2));
+        assert!(omo_dialog_on_screen(MAHO_ASK));
+        assert!(omo_approval_card(MAHO_ASK, Some(MAHO_ASK_SESSION)).is_none());
+    }
 
     /// The route's own shape: the newest open call and every open call, as the reference passes
     /// them to the chain.

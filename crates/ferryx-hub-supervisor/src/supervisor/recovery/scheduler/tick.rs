@@ -579,6 +579,7 @@ impl RecoveryScheduler {
         self.deps.escalations.open(Escalation {
             session_ref: inc.primary.clone(),
             prompt: PendingPrompt {
+                custom_option_index: None,
                 origin: crate::supervisor::panel_contract::PromptOrigin::Screen,
                 replace_key: None,
                 blocking: false,
