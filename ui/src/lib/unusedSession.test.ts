@@ -7,7 +7,7 @@ import type { WorkspaceState } from "../state/workspaceStore";
 import { setEffectiveProjects } from "./effectiveProjects";
 import { layoutGetCurrent, type RegisteredProject } from "./tauri";
 import { resetPaneContinuitySupport } from "./paneContinuity";
-import { closeUnusedSession, readSharedLayout, sharedLayoutShows } from "./unusedSession";
+import { askSshMachineAgain, closeUnusedSession, readSharedLayout, sharedLayoutShows } from "./unusedSession";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
@@ -36,6 +36,20 @@ function layout(backendSessionId: string | null): SharedLayout {
     }],
   };
 }
+
+describe("askSshMachineAgain", () => {
+  afterEach(() => setEffectiveProjects([]));
+
+  it("asks for the current layout of one project of the machine", async () => {
+    vi.mocked(layoutGetCurrent).mockReset().mockResolvedValue(null);
+    const project = (workspaceId: string, hostId: string): RegisteredProject =>
+      ({ workspaceId, repoRoot: "/repo", target: { kind: "ssh", hostId } });
+    setEffectiveProjects([project("ssh:other", "other"), project("ssh:one", "server"), project("ssh:two", "server")]);
+    await askSshMachineAgain("server");
+    await askSshMachineAgain("unknown");
+    expect(vi.mocked(layoutGetCurrent).mock.calls).toEqual([["ssh:one"]]);
+  });
+});
 
 describe("closeUnusedSession", () => {
   const close = vi.fn(async () => undefined);

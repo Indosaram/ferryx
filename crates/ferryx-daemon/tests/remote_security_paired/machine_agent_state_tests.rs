@@ -4085,6 +4085,11 @@ fn ssh_desktop(fixture: &Fixture, root: &Path, repo_root: &Path) -> (DaemonServe
         .unwrap(),
     )
     .unwrap();
+    let workspace_id = add_ssh_project(&store, repo_root);
+    (desktop, workspace_id)
+}
+
+fn add_ssh_project(store: &Path, repo_root: &Path) -> String {
     // A project is stored as the probe of its host reports it: on Windows a drive path, never the
     // `\\?\` form `canonicalize` returns, and marked with its platform.
     let repo_root = repo_root.to_string_lossy();
@@ -4099,8 +4104,8 @@ fn ssh_desktop(fixture: &Fixture, root: &Path, repo_root: &Path) -> (DaemonServe
         "gitRemote": null,
     }))
     .unwrap();
-    crate::ssh::projects::persist(&store, project).unwrap();
-    (desktop, workspace_id)
+    crate::ssh::projects::persist(store, project).unwrap();
+    workspace_id
 }
 
 /// Desktops not linked to their SSH machine yet, each with an old document of its own at the
@@ -4311,6 +4316,139 @@ async fn ssh_documents_of_a_target_without_ferryx_are_kept_here_until_it_gets_on
         let shown = sessions.read_layout(&ssh_id, None).await;
         assert_eq!(shown.expect("a linked machine").tabs.len(), 1);
         assert_eq!(target.layout_for(&remote_id, None).tabs.len(), 1);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// Two projects of one SSH host that refuses every connection with `text`.
+#[cfg(unix)]
+struct RefusingHost {
+    desktop: DaemonServer,
+    projects: [String; 2],
+    says: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl RefusingHost {
+    fn new(fixture: &Fixture, root: &Path, name: &str, text: &str) -> anyhow::Result<Self> {
+        let hostname = format!("{name}.{LOCAL_SSH_HOSTNAME}");
+        let says = run_ssh_commands_here().join(format!("{hostname}.says"));
+        std::fs::write(&says, text)?;
+        let first = ssh_target_project(root);
+        let second = root.join("second-project");
+        std::fs::create_dir_all(&second)?;
+        let (desktop, project) = ssh_desktop(fixture, &root.join("viewer"), &first);
+        let store = desktop.session_service().ssh_store_path_for_test();
+        let other = add_ssh_project(&store, &second);
+        let refusing = Self {
+            desktop,
+            projects: [project, other],
+            says,
+        };
+        refusing.change_host("hostname", hostname.into())?;
+        Ok(refusing)
+    }
+
+    fn change_host(&self, setting: &str, value: serde_json::Value) -> anyhow::Result<()> {
+        let store = self.desktop.session_service().ssh_store_path_for_test();
+        let mut hosts: serde_json::Value = serde_json::from_slice(&std::fs::read(&store)?)?;
+        hosts["hosts"][0][setting] = value;
+        std::fs::write(&store, serde_json::to_vec(&hosts)?)?;
+        Ok(())
+    }
+
+    /// Every read a window or a phone repeats, for both projects, and what they set off.
+    async fn read(&self) {
+        let sessions = self.desktop.session_service();
+        for project in &self.projects {
+            assert_eq!(sessions.read_layout(project, None).await, None);
+            assert_eq!(sessions.read_view(project).await, None);
+        }
+        sessions.ssh_probe_settled_for_test(SSH_HOST).await;
+    }
+
+    fn logins(&self) -> usize {
+        std::fs::read_to_string(self.says.with_extension("logins"))
+            .map_or(0, |logins| logins.lines().count())
+    }
+}
+
+/// A server that refuses the login can lock the person out: however often clients read, it is asked
+/// once for all projects on it, and again only after a changed connection or an action of the person.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_reads_do_not_repeat_a_refused_login() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let refusal = "Permission denied (publickey).\n";
+        let host = RefusingHost::new(&fixture, root.path(), "refusing", refusal)?;
+        let sessions = host.desktop.session_service();
+        host.read().await;
+        assert_eq!(host.logins(), 1, "two projects, one login");
+        assert_eq!(sessions.ssh_probe_for_test(SSH_HOST), Some((0, None)));
+        sessions.end_ssh_probe_pause_for_test(SSH_HOST);
+        host.read().await;
+        assert_eq!(host.logins(), 1);
+
+        host.change_host("port", 2222.into())?;
+        host.read().await;
+        assert_eq!(host.logins(), 2, "a changed connection is tried once");
+        host.read().await;
+        assert_eq!(host.logins(), 2);
+
+        // A new password, or a terminal that got through.
+        sessions.forget_failed_ssh_logins(SSH_HOST);
+        host.read().await;
+        assert_eq!(host.logins(), 3);
+
+        // Opening a worktree in both projects at once.
+        let (first, second) = tokio::join!(
+            sessions.read_current_layout(&host.projects[0], None),
+            sessions.read_current_layout(&host.projects[1], None),
+        );
+        assert_eq!((first, second), (None, None));
+        assert!((4..=5).contains(&host.logins()), "{}", host.logins());
+        let refused = host.logins();
+        host.read().await;
+        assert_eq!(host.logins(), refused);
+
+        std::fs::remove_file(&host.says)?;
+        let opened = sessions.read_current_layout(&host.projects[0], None).await;
+        assert_eq!(opened.expect("the machine answers").revision, 0);
+        let other = sessions.read_layout(&host.projects[1], None).await;
+        assert_eq!(other.expect("one answer serves both projects").revision, 0);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// A machine that is only off is asked again by reads, less and less often.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_reads_ask_a_silent_machine_less_and_less_often() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let silence = "ssh: connect to host h port 22: No route to host\n";
+        let host = RefusingHost::new(&fixture, root.path(), "silent", silence)?;
+        let sessions = host.desktop.session_service();
+        for (index, minutes) in [2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            host.read().await;
+            host.read().await;
+            assert_eq!(host.logins(), index + 1);
+            let pause = Duration::from_secs(minutes * 60);
+            let expected = Some((index as u32 + 1, Some(pause)));
+            assert_eq!(sessions.ssh_probe_for_test(SSH_HOST), expected);
+            sessions.end_ssh_probe_pause_for_test(SSH_HOST);
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -4917,10 +5055,12 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
 #[cfg(unix)]
 const LOCAL_SSH_HOSTNAME: &str = "ssh-worktree-target.invalid";
 
+/// Returns the folder of the script. A host `<name>.LOCAL_SSH_HOSTNAME` refuses every connection with
+/// the text of a file `<host>.says` there, one line in `<host>.logins` each, until that file is gone.
 #[cfg(unix)]
-fn run_ssh_commands_here() {
+fn run_ssh_commands_here() -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    ferryx_ssh::exec::SSH_PROGRAM_FOR_TEST.get_or_init(|| {
+    let program = ferryx_ssh::exec::SSH_PROGRAM_FOR_TEST.get_or_init(|| {
         // Every test of the process shares the script, so it is never removed.
         let script = tempfile::tempdir().unwrap().keep().join("ssh");
         let text = r#"#!/bin/sh
@@ -4933,7 +5073,13 @@ case "$1" in
   -O) exit 0 ;;
 esac
 while [ $# -gt 2 ]; do shift; done
-[ "$1" = "HOST" ] || exit 255
+says="${0%/*}/$1.says"
+if [ -f "$says" ]; then
+  echo login >> "${0%/*}/$1.logins"
+  cat "$says" >&2
+  exit 255
+fi
+case "$1" in HOST|*.HOST) ;; *) exit 255 ;; esac
 # A Ferryx installed on the machine that runs the test is none of the test host's.
 exec sh -c "$(printf '%s' "$2" | sed 's/ferryx-cli/ferryx-cli-of-no-test/g')"
 "#;
@@ -4941,6 +5087,7 @@ exec sh -c "$(printf '%s' "$2" | sed 's/ferryx-cli/ferryx-cli-of-no-test/g')"
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script.to_string_lossy().into_owned()
     });
+    Path::new(program).parent().unwrap().to_path_buf()
 }
 
 /// The worktree `feat` of an SSH project, and the phone's route on the desktop that shows it.
