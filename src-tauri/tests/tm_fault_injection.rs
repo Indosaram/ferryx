@@ -10,7 +10,7 @@
 //! 3. Concurrent inbox responders and the blocking-CLI versus idle-mailbox channel race.
 //! 4. Human draft versus injected input under the per-pane step and the send-queue worker.
 //! 5. Schema major gate and workload-window serialization.
-//! 6. Multi-device triage, `mutation.failed`, send-queue CAS and receipted git writes.
+//! 6. Multi-device triage, `mutation.failed` and send-queue CAS.
 #[allow(unused_imports)]
 use crate::support::hermetic_home;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -47,8 +47,8 @@ use ferryx_lib::remote::input_ack::{
 };
 use ferryx_lib::remote::machine_operation_journal::{classify_replay_kind, Record, ReplayClass};
 use ferryx_lib::remote::machine_protocol::{
-    classify_schema_compatibility, GitWriteOp, GitWriteStatus, MutationFailedEvent, Operation,
-    SchemaCompatibility, SchemaGate, SCHEMA_MAJOR,
+    classify_schema_compatibility, MutationFailedEvent, Operation, SchemaCompatibility, SchemaGate,
+    SCHEMA_MAJOR,
 };
 use ferryx_lib::remote::protocol::ClientControlMessage;
 use ferryx_lib::remote::reference_chat::human_draft::{DraftDisposition, DraftUnknownReason};
@@ -60,11 +60,6 @@ use ferryx_lib::remote::reference_chat::{
     ReferenceSubmitOrigin, ReferenceSubmitPayload, ReferenceTargetRef,
 };
 use ferryx_lib::scoped_contracts::{Epoch, ScopeError, TargetRef};
-use ferryx_lib::worktree::changes::{
-    git_commit_with_receipt, git_push_with_receipt, CommitOptions, GitChangeError, GitWriteLedger,
-    PushOptions,
-};
-use ferryx_lib::worktree::run_git;
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1702,7 +1697,7 @@ async fn dropping_a_heavy_guard_wakes_the_waiting_holder() {
 }
 
 // -------------------------------------------------------------------------------------------
-// (6) Multi-device triage, mutation.failed, send-queue CAS and receipted git writes
+// (6) Multi-device triage, mutation.failed and send-queue CAS
 // -------------------------------------------------------------------------------------------
 
 fn change(
@@ -1960,164 +1955,4 @@ fn concurrent_enqueue_and_dispatch_claims_never_double_dispatch() {
         .expect("row");
     assert!(matches!(resolved.status, SendStatus::Cancelled));
     assert_eq!(resolved.attempts, 1);
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    run_git(dir, args)
-        .unwrap_or_else(|error| panic!("git {args:?}: {error}"))
-        .trim()
-        .to_string()
-}
-
-fn setup_repo() -> TempDir {
-    let repo = TempDir::new().expect("repo tempdir");
-    git(repo.path(), &["init", "-q"]);
-    git(repo.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    git(repo.path(), &["config", "user.name", "Ferryx Test"]);
-    git(repo.path(), &["config", "user.email", "test@ferryx.dev"]);
-    git(repo.path(), &["config", "commit.gpgsign", "false"]);
-    std::fs::write(repo.path().join("README.md"), "# base\n").unwrap();
-    git(repo.path(), &["add", "README.md"]);
-    git(repo.path(), &["commit", "-q", "-m", "base"]);
-    repo
-}
-
-fn stage(repo: &Path, name: &str) {
-    std::fs::write(repo.join(name), format!("{name}\n")).unwrap();
-    git(repo, &["add", name]);
-}
-
-/// Rewrites a completed receipt row into the state a daemon leaves when it dies after the git
-/// write was dispatched and before its receipt was recorded.
-fn crash_before_receipt(store: &CompanionStateStore, request_id: &str, now_ms: u64) {
-    store
-        .update(now_ms, |state| {
-            let row = state
-                .git_write_receipts
-                .get_mut(request_id)
-                .expect("receipt row");
-            let mut payload: serde_json::Value =
-                serde_json::from_str(&row.worktree_id).map_err(|_| CompanionStateError::Corrupt)?;
-            payload["receipt"] = serde_json::Value::Null;
-            row.worktree_id = payload.to_string();
-            row.completed_at_ms = None;
-            row.outcome_unknown = false;
-            Ok(())
-        })
-        .expect("simulate crash");
-}
-
-#[test]
-fn receipted_commit_crashed_in_flight_stays_terminal_outcome_unknown() {
-    let repo = setup_repo();
-    let dir = TempDir::new().expect("tempdir");
-    let store = open_store(&companion_path(&dir));
-    let ledger = GitWriteLedger {
-        store: &store,
-        repo_id: "repo-1".into(),
-        now_ms: 50_000,
-    };
-    let base = git(repo.path(), &["rev-parse", "HEAD"]);
-    stage(repo.path(), "a.txt");
-    let options = CommitOptions {
-        request_id: Some("req-commit".into()),
-        expected_head: Some(base.clone()),
-        expected_branch: Some("main".into()),
-        message: "add a".into(),
-        ..CommitOptions::default()
-    };
-    let applied = git_commit_with_receipt(repo.path(), &options, &ledger).expect("commit");
-    assert_eq!(applied.status, GitWriteStatus::Applied);
-    assert_eq!(applied.op, GitWriteOp::Commit);
-    let head = git(repo.path(), &["rev-parse", "HEAD"]);
-    assert_eq!(applied.resulting_head.as_deref(), Some(head.as_str()));
-
-    // A replay returns the stored receipt and runs nothing.
-    stage(repo.path(), "b.txt");
-    assert_eq!(
-        git_commit_with_receipt(repo.path(), &options, &ledger).expect("replay"),
-        applied
-    );
-    assert_eq!(git(repo.path(), &["rev-list", "--count", "HEAD"]), "2");
-    // The same request id with a mutated intent is a conflict.
-    let mutated = CommitOptions {
-        message: "add a, differently".into(),
-        ..options.clone()
-    };
-    assert!(matches!(
-        git_commit_with_receipt(repo.path(), &mutated, &ledger),
-        Err(GitChangeError::RequestConflict { .. })
-    ));
-
-    crash_before_receipt(&store, "req-commit", 60_000);
-    for attempt in 0..2 {
-        let retried = git_commit_with_receipt(repo.path(), &options, &ledger);
-        assert!(
-            matches!(retried, Err(GitChangeError::OutcomeUnknown { ref request_id }) if request_id == "req-commit"),
-            "attempt {attempt}"
-        );
-    }
-    assert_eq!(
-        git(repo.path(), &["rev-list", "--count", "HEAD"]),
-        "2",
-        "never committed again"
-    );
-    assert_eq!(
-        git(repo.path(), &["diff", "--cached", "--name-only"]),
-        "b.txt"
-    );
-    let row = store.snapshot().unwrap().git_write_receipts["req-commit"].clone();
-    assert!(row.outcome_unknown, "the unknown outcome is durable");
-    store.prune(60_000 + RETENTION_MS * 3).unwrap();
-    assert!(store
-        .snapshot()
-        .unwrap()
-        .git_write_receipts
-        .contains_key("req-commit"));
-}
-
-#[test]
-fn receipted_push_crashed_in_flight_stays_terminal_outcome_unknown() {
-    let repo = setup_repo();
-    let remote = TempDir::new().expect("remote tempdir");
-    git(remote.path(), &["init", "-q", "--bare"]);
-    let remote_path = remote.path().to_str().expect("utf-8 path").to_string();
-    git(repo.path(), &["remote", "add", "origin", &remote_path]);
-    let dir = TempDir::new().expect("tempdir");
-    let store = open_store(&companion_path(&dir));
-    let ledger = GitWriteLedger {
-        store: &store,
-        repo_id: "repo-push".into(),
-        now_ms: 70_000,
-    };
-    let options = PushOptions {
-        request_id: Some("req-push".into()),
-        expected_branch: Some("main".into()),
-        ..PushOptions::default()
-    };
-    let pushed = git_push_with_receipt(repo.path(), &options, &ledger).expect("push");
-    assert_eq!(pushed.receipt.status, GitWriteStatus::Applied);
-    assert!(pushed.set_upstream);
-    let pushed_head = git(repo.path(), &["rev-parse", "HEAD"]);
-    assert_eq!(
-        git(remote.path(), &["rev-parse", "refs/heads/main"]),
-        pushed_head
-    );
-
-    crash_before_receipt(&store, "req-push", 80_000);
-    stage(repo.path(), "c.txt");
-    git(repo.path(), &["commit", "-q", "-m", "local only"]);
-    for attempt in 0..2 {
-        let retried = git_push_with_receipt(repo.path(), &options, &ledger);
-        assert!(
-            matches!(retried, Err(GitChangeError::OutcomeUnknown { .. })),
-            "attempt {attempt}"
-        );
-    }
-    assert_eq!(
-        git(remote.path(), &["rev-parse", "refs/heads/main"]),
-        pushed_head,
-        "the remote never received a second push"
-    );
-    assert!(store.snapshot().unwrap().git_write_receipts["req-push"].outcome_unknown);
 }

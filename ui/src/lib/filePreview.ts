@@ -20,10 +20,8 @@ import { previewServiceFailureHeadline } from "./filePreviewFailureCopy";
 import { resolveMarkdownDocumentPath } from "./markdownDocLink";
 import {
   FILE_PREVIEW_COMMANDS,
-  FILE_PREVIEW_LIMITS,
   filePreviewErrorReason,
   isFilePreviewErrorReason,
-  type FilePreviewChildAsset,
   type FilePreviewErrorDetails,
   type FilePreviewFailure,
   type FilePreviewHandle,
@@ -78,7 +76,6 @@ export type FilePreviewState =
       readonly source: FilePreviewSource;
       readonly request: FilePreviewOpenRequest;
       readonly payload: FilePreviewPayload;
-      readonly remainingChildHandles: number;
       readonly notice: FilePreviewNotice | null;
       readonly refreshing?: boolean;
       readonly refreshFailure?: FilePreviewFailure;
@@ -198,7 +195,6 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
 
   /** Handles acquired for the CURRENT generation, plus the set already released. */
   let mainHandle: FilePreviewHandle | null = null;
-  let childHandles: FilePreviewHandle[] = [];
   const released = new Set<FilePreviewHandle>();
 
   function emit(): void {
@@ -227,9 +223,8 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
   function beginGeneration(): number {
     cachedCapability = null;
     generation += 1;
-    const stale = [...(mainHandle ? [mainHandle] : []), ...childHandles];
+    const stale = [...(mainHandle ? [mainHandle] : [])];
     mainHandle = null;
-    childHandles = [];
     for (const handle of stale) release(handle);
     return generation;
   }
@@ -274,7 +269,6 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
         source,
         request,
         payload,
-        remainingChildHandles: FILE_PREVIEW_LIMITS.maxChildHandles,
         notice: null,
       });
     } catch (error) {
@@ -319,45 +313,6 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
     }
 
     const capability: FilePreviewMarkdownCapability = {
-      get remainingChildHandles(): number {
-        const live = state;
-        return live.status === "ready" ? live.remainingChildHandles : 0;
-      },
-      requestImage: async (relativePath: string): Promise<FilePreviewChildAsset> => {
-        if (capabilityGeneration !== generation) {
-          throw new FilePreviewCapabilityError({
-            reason: "ExpiredHandle",
-            message: "This preview was replaced before the image could load.",
-            details: null,
-          });
-        }
-        const live = state;
-        if (live.status !== "ready" || live.remainingChildHandles <= 0) {
-          throw new FilePreviewCapabilityError({
-            reason: null,
-            message: `This document already used its ${FILE_PREVIEW_LIMITS.maxChildHandles} image capabilities.`,
-            details: null,
-          });
-        }
-        const asset = await invoke<FilePreviewChildAsset>(FILE_PREVIEW_COMMANDS.openChild, {
-          parentHandle,
-          relativePath,
-        });
-        if (capabilityGeneration !== generation) {
-          release(asset.handle);
-          throw new FilePreviewCapabilityError({
-            reason: "ExpiredHandle",
-            message: "This preview was replaced before the image could load.",
-            details: null,
-          });
-        }
-        childHandles = [...childHandles, asset.handle];
-        const after = state;
-        if (after.status === "ready" && after.generation === capabilityGeneration) {
-          setState({ ...after, remainingChildHandles: after.remainingChildHandles - 1 });
-        }
-        return asset;
-      },
       requestDocument: (relativePath: string): void => {
         if (capabilityGeneration !== generation) return;
         const live = state;

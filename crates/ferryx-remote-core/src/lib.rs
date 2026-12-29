@@ -4,7 +4,6 @@
 
 pub mod account_grants;
 pub mod account_protocol;
-pub mod approval_receipts;
 pub mod attach_client;
 pub mod attach_crypto;
 pub mod attached_via;

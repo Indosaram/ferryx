@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { ComponentProps, KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ChevronDown, ExternalLink, FileDown, RotateCcw } from "lucide-react";
 import { toast } from "./ui/sonner";
 
 import { FilePreviewAudio } from "./FilePreviewAudio";
 import { FilePreviewCsv } from "./FilePreviewCsv";
 import { FilePreviewHtml } from "./FilePreviewHtml";
+import { desktopAssetReader } from "../lib/previewAssetsDesktop";
 import { FilePreviewImage } from "./FilePreviewImage";
 import { FilePreviewNotebook } from "./FilePreviewNotebook";
 import { FilePreviewPdf } from "./FilePreviewPdf";
@@ -612,7 +613,7 @@ function ReadyPreview({
   }
   if (payload.kind === "html") {
     return (
-      <FilePreviewHtml
+      <DesktopHtmlPreview
         {...rendererProps}
         payload={payload}
         sourceMode={sourceMode}
@@ -624,4 +625,10 @@ function ReadyPreview({
   if (payload.kind === "audio") return <FilePreviewAudio {...rendererProps} payload={payload} />;
   if (payload.kind === "pdf") return <FilePreviewPdf {...rendererProps} payload={payload} />;
   return <FilePreviewVideo {...rendererProps} payload={payload} />;
+}
+
+function DesktopHtmlPreview(props: Omit<ComponentProps<typeof FilePreviewHtml>, "readAsset">) {
+  const { handle } = props.payload;
+  const readAsset = useMemo(() => desktopAssetReader(handle), [handle]);
+  return <FilePreviewHtml {...props} readAsset={readAsset} />;
 }

@@ -523,7 +523,10 @@ pub async fn handle_terminal_socket(
                                 }
                             }
                             ClientControlMessage::Ping => {}
-                            ClientControlMessage::Scroll { .. } => {}
+                            // Raw-byte viewers hold their own history: these are grid-only.
+                            ClientControlMessage::Scroll { .. }
+                            | ClientControlMessage::Search { .. }
+                            | ClientControlMessage::SearchJump { .. } => {}
                         }
                     }
                 }

@@ -872,6 +872,20 @@ describe("MobileChatWorkspace", () => {
     expect(applyToolCallVisibility("hide-successful", failedOnly)).toBe(failedOnly);
   });
 
+  it("shows the branch and pull request on a phone, whose top bar replaces the header", () => {
+    render(
+      <MobileChatWorkspace
+        messages={[]}
+        onSendMessage={vi.fn()}
+        showHeader={false}
+        headerBranch="feat/chat-parity"
+        headerPr={{ number: 99, state: "open", url: "https://github.com/org/repo/pull/99" }}
+      />,
+    );
+    expect(screen.getByTestId("chat-checkout-row")).toContainElement(screen.getByTestId("chat-header-branch"));
+    expect(screen.getByTestId("chat-header-pr")).toHaveAttribute("href", "https://github.com/org/repo/pull/99");
+  });
+
   it("renders desktop header branch/PR pills, opens external PR links, and mounts find bar inside workspace", () => {
     const onOpenExternal = vi.fn();
     const { rerender } = render(

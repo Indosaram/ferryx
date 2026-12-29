@@ -1,20 +1,15 @@
 // Phone wiring for the paired computer's tools: the Fleet destination's resource reads and
-// account switches, the dev-server preview ticket, and the git confirmation sheet's HEAD read.
-// Every request rides an authenticated machine route; nothing here names a filesystem path
-// except the worktree path the computer itself listed, which only the approval request carries.
-import { useCallback, useEffect, useState } from "react";
+// account switches, and the dev-server preview ticket.
+// Every request rides an authenticated machine route; nothing here names a filesystem path.
+import { useEffect, useState } from "react";
 
-import type { GitHeadState, GitLandingAction } from "../lib/gitWriteTypes";
 import type { AgentAccountProfile, HostAccountToggle } from "../lib/agentAccounts";
 import type { UndoHandle } from "../lib/supervisorPanel/contract";
 import { AGENT_CONTROL_API, parseMutationFailedEvent, type AgentControlRequest } from "../lib/supervisorPanel/model";
 import type { AgentControlSendResult, SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
 import type { PairedInvoke } from "../lib/systemResources";
-import { MobileSheet } from "./chat/MobileSheet";
 import type { SupervisorFrameBus } from "./home/machineSupervisorSources";
 import { PREVIEW_FORWARD_TARGET } from "./MobileDevPreviewSheet";
-import { RemoteGitConfirmSheet } from "./RemoteGitConfirmSheet";
-import { remoteFetchE2E } from "./relayE2E";
 import { remoteFetch } from "./remoteClient";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
 import { userFacingError } from "./userFacingError";
@@ -22,7 +17,6 @@ import { userFacingError } from "./userFacingError";
 export const RESOURCES_PATH = "/api/v1/resources";
 export const ACCOUNT_LIST_PATH = "/api/v1/agent-accounts";
 export const ACCOUNT_TOGGLE_PATH = "/api/v1/agent-accounts/toggle";
-export const WORKTREE_LIST_PATH = "/api/v1/workspace/worktrees";
 export const SOCKET_TICKET_PATH = "/api/v1/socket-ticket";
 
 type MachineFetchFor = (machineId: string) => SupervisorFetch | null;
@@ -200,108 +194,4 @@ export async function mintPreviewSocketTicket(baseUrl: string, token: string): P
   const ticket = ((await res.json().catch(() => null)) as { ticket?: unknown } | null)?.ticket;
   if (typeof ticket !== "string" || ticket === "") throw coded("PREVIEW_TICKET_UNAVAILABLE", "The computer answered without a ticket.");
   return ticket;
-}
-
-export interface RemoteWorktreeHead {
-  readonly head: GitHeadState;
-  readonly worktreePath: string;
-}
-
-/**
- * Reads one managed worktree's HEAD, short branch and checkout path from the computer's own
- * listing, over the paired end-to-end channel only.
- */
-export async function readRemoteWorktreeHead(
-  baseUrl: string,
-  token: string,
-  workspaceId: string,
-  slug: string | null,
-): Promise<RemoteWorktreeHead> {
-  const res = await remoteFetchE2E(baseUrl, `${WORKTREE_LIST_PATH}?workspaceId=${encodeURIComponent(workspaceId)}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const data = (await res.json().catch(() => null)) as { worktrees?: unknown } | null;
-  if (!res.ok) throw { ...coded(refusalCode(data, res.status), "The worktree could not be read."), status: res.status };
-  const listed = data?.worktrees;
-  const rows: unknown[] = Array.isArray(listed) ? listed : [];
-  for (const raw of rows) {
-    const row = raw as { identity?: { wsId?: unknown; slug?: unknown } | null; root?: unknown; head?: unknown; branch?: unknown; path?: unknown };
-    // The root checkout is the row the host marks `root: true` (hosts advertising
-    // `gitRootCheckout`); a managed worktree is matched by its identity.
-    const matches = slug === null
-      ? row.root === true
-      : row.identity?.wsId === workspaceId && row.identity?.slug === slug;
-    if (!matches) continue;
-    if (typeof row.head !== "string" || typeof row.path !== "string") break;
-    const branch = typeof row.branch === "string" ? row.branch.replace(/^refs\/heads\//, "") : null;
-    return { head: { head: row.head, branch }, worktreePath: row.path };
-  }
-  throw coded("NOT_FOUND", "This worktree is not on the computer anymore.");
-}
-
-export interface PhoneGitActionSheetProps {
-  readonly baseUrl: string;
-  readonly token: string;
-  readonly workspaceId: string;
-  /** Null for the repository root checkout. */
-  readonly slug: string | null;
-  readonly action: GitLandingAction;
-  /** The computer accepts `stageAll` on a commit (`COMMIT_STAGE_ALL_CAPABILITY`). */
-  readonly commitStageAllSupported?: boolean;
-  readonly onClose: () => void;
-}
-
-/**
- * Reads the worktree first, then shows the confirmation sheet with that HEAD and checkout path,
- * so a PR write, merge or Land asks the computer for its approval receipt before it is sent.
- */
-export function PhoneGitActionSheet({ baseUrl, token, workspaceId, slug, action, commitStageAllSupported = false, onClose }: PhoneGitActionSheetProps) {
-  const [state, setState] = useState<
-    { kind: "reading" } | { kind: "ready"; worktree: RemoteWorktreeHead } | { kind: "failed"; message: string }
-  >({ kind: "reading" });
-  const refreshGitState = useCallback(
-    async () => (await readRemoteWorktreeHead(baseUrl, token, workspaceId, slug)).head,
-    [baseUrl, slug, token, workspaceId],
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    setState({ kind: "reading" });
-    readRemoteWorktreeHead(baseUrl, token, workspaceId, slug).then(
-      (worktree) => {
-        if (!cancelled) setState({ kind: "ready", worktree });
-      },
-      (error: unknown) => {
-        console.warn("git sheet: the worktree could not be read", error);
-        if (!cancelled) setState({ kind: "failed", message: userFacingError(error, { action: "read the worktree" }) });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [baseUrl, slug, token, workspaceId]);
-
-  if (state.kind === "ready") {
-    return (
-      <RemoteGitConfirmSheet
-        baseUrl={baseUrl}
-        token={token}
-        workspaceId={workspaceId}
-        slug={slug}
-        action={action}
-        commitStageAllSupported={commitStageAllSupported}
-        head={state.worktree.head}
-        worktreePath={state.worktree.worktreePath}
-        refreshGitState={refreshGitState}
-        onClose={onClose}
-      />
-    );
-  }
-  return (
-    <MobileSheet open onOpenChange={(open) => (open ? undefined : onClose())} title="Git" ariaLabel="Git" testId="phone-git-action-loading">
-      <p role={state.kind === "failed" ? "alert" : "status"} className="px-3 pb-4 text-sm text-chat-foreground-secondary">
-        {state.kind === "failed" ? state.message : "Reading the worktree..."}
-      </p>
-    </MobileSheet>
-  );
 }

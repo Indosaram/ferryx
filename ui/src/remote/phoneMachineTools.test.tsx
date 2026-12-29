@@ -1,13 +1,11 @@
-// The phone's wiring to the paired computer: the panel's session triage port, the Fleet
-// destination's resource reads and account switches, and the worktree HEAD read the git
-// confirmation sheet starts from.
+// The phone's wiring to the paired computer: the panel's session triage port, and the Fleet
+// destination's resource reads and account switches.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { FleetSession, PanelSnapshot } from "../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
 import { useSessionTriage, type SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
-import type { FetchLikeInit, TunnelResponse } from "./attachTunnel";
 import { createSupervisorFrameBus } from "./home/machineSupervisorSources";
 import { PhoneFleetView } from "./home/PhoneFleetView";
 import {
@@ -15,11 +13,8 @@ import {
   createSessionTriagePort,
   phoneAccountToggle,
   phoneFleetInvoke,
-  PhoneGitActionSheet,
-  readRemoteWorktreeHead,
   RESOURCES_PATH,
 } from "./phoneMachineTools";
-import { registerRelayE2E } from "./relayE2E";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
 
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), info: vi.fn() }));
@@ -124,60 +119,5 @@ describe("phone fleet", () => {
     });
     const refused = phoneAccountToggle(() => async () => reply(403, { error: { code: "MACHINE_ACCESS_REQUIRED" } }));
     await expect(refused("mach-1", "codex", "work", true)).rejects.toMatchObject({ code: "MACHINE_ACCESS_REQUIRED" });
-  });
-});
-
-describe("readRemoteWorktreeHead", () => {
-  it("reads HEAD, the short branch and the listed checkout path over the paired channel only", async () => {
-    const base = "https://relay.example.test/host/machine-1";
-    const paths: string[] = [];
-    const fetchLike = vi.fn(async (path: string, _init?: FetchLikeInit): Promise<TunnelResponse> => {
-      paths.push(path);
-      const body = {
-        revision: 1,
-        worktrees: [
-          { workspaceId: "ws-1", identity: null, root: true, path: "/repo", head: "c".repeat(40), branch: "refs/heads/main" },
-          { workspaceId: "ws-1", identity: { wsId: "ws-1", slug: "feature" }, path: "/repo/.ferryx-worktrees/ws-1/feature", head: "a".repeat(40), branch: "refs/heads/ferryx/ws-1/feature" },
-        ],
-      };
-      return { status: 200, headers: { "Content-Type": "application/json" }, body: new TextEncoder().encode(JSON.stringify(body)) };
-    });
-    await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", "feature")).rejects.toMatchObject({ code: "E2E_CHANNEL_REQUIRED" });
-
-    const unregister = registerRelayE2E(base, { fetchLike, openWebSocket: vi.fn() });
-    try {
-      await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", "feature")).resolves.toEqual({
-        head: { head: "a".repeat(40), branch: "ferryx/ws-1/feature" },
-        worktreePath: "/repo/.ferryx-worktrees/ws-1/feature",
-      });
-      expect(paths).toEqual(["/api/v1/workspace/worktrees?workspaceId=ws-1"]);
-      await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", "gone")).rejects.toMatchObject({ code: "NOT_FOUND" });
-      // The root checkout is the row the host marks root, not a guess from a missing slug.
-      await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", null)).resolves.toEqual({
-        head: { head: "c".repeat(40), branch: "main" },
-        worktreePath: "/repo",
-      });
-    } finally {
-      unregister();
-    }
-  });
-
-  it("tells a computer the relay no longer knows in one plain sentence, with no raw relay text", async () => {
-    const base = "https://relay.example.test/host/machine-gone";
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const unregister = registerRelayE2E(base, {
-      fetchLike: vi.fn(() => Promise.reject(new Error("HTTP 400: unknown host: machine-gone"))),
-      openWebSocket: vi.fn(),
-    });
-    try {
-      render(<PhoneGitActionSheet baseUrl={base} token="device-token" workspaceId="ws-1" slug="feature" action="commit" onClose={vi.fn()} />);
-      const alert = await screen.findByRole("alert");
-      expect(alert).toHaveTextContent("This computer is no longer connected to your account.");
-      expect(alert.textContent).not.toMatch(/HTTP|unknown host/i);
-      expect(warn).toHaveBeenCalled();
-    } finally {
-      unregister();
-      warn.mockRestore();
-    }
   });
 });

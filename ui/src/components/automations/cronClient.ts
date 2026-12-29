@@ -114,7 +114,7 @@ export interface ListCronRunsQuery {
 
 export type HubCronMethod = "GET" | "POST" | "PUT" | "DELETE";
 
-interface HubCronIpcReply<T = unknown> {
+export interface HubCronIpcReply<T = unknown> {
   readonly status: number;
   readonly value: T;
 }
@@ -160,17 +160,18 @@ function extractErrorMessage(value: unknown, method: HubCronMethod, path: string
   return `Cron ${method} ${path} failed (${status})`;
 }
 
-async function requestHubCron<T>(method: HubCronMethod, path: string, body?: unknown): Promise<T> {
+/** One hub cron request over some transport, answering the hub's HTTP status and decoded body. */
+export type HubCronSend = (method: HubCronMethod, path: string, body?: unknown) => Promise<HubCronIpcReply>;
+
+/** This app's own transport: the desktop IPC proxy, else same-origin `fetch`. */
+const sendHubCron: HubCronSend = async (method, path, body) => {
   if (isTauriDesktopRuntime()) {
     const payload = body === undefined ? { method, path } : { method, path, body };
-    const reply = await invoke<HubCronIpcReply<T>>("cmd_hub_cron", payload);
+    const reply = await invoke<HubCronIpcReply>("cmd_hub_cron", payload);
     if (!reply || typeof reply.status !== "number") {
       throw new Error(`Invalid hub cron IPC response for ${method} ${path}`);
     }
-    if (reply.status < 200 || reply.status >= 300) {
-      throw new Error(extractErrorMessage(reply.value, method, path, reply.status));
-    }
-    return reply.value;
+    return reply;
   }
 
   const init: RequestInit = { method };
@@ -180,7 +181,7 @@ async function requestHubCron<T>(method: HubCronMethod, path: string, body?: unk
   }
   const response = await fetch(path, init);
   if (response.status === 204) {
-    return undefined as T;
+    return { status: response.status, value: undefined };
   }
   const text = await response.text();
   let parsed: unknown = null;
@@ -191,13 +192,18 @@ async function requestHubCron<T>(method: HubCronMethod, path: string, body?: unk
       parsed = text;
     }
   }
-  if (!response.ok) {
-    throw new Error(extractErrorMessage(parsed, method, path, response.status));
-  }
-  return parsed as T;
-}
+  return { status: response.status, value: parsed };
+};
 
-export function createCronClient(): CronClient {
+export function createCronClient(send: HubCronSend = sendHubCron): CronClient {
+  async function requestHubCron<T>(method: HubCronMethod, path: string, body?: unknown): Promise<T> {
+    const reply = await send(method, path, body);
+    if (reply.status < 200 || reply.status >= 300) {
+      throw new Error(extractErrorMessage(reply.value, method, path, reply.status));
+    }
+    return reply.value as T;
+  }
+
   return {
     async listPresets(): Promise<CronPreset[]> {
       const data = await requestHubCron<CronPresetsResponse>("GET", "/api/cron/presets");

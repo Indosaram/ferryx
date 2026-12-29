@@ -2,5 +2,4 @@
 
 pub mod agent_history;
 pub mod github_pr;
-pub mod github_pr_write;
 pub mod worktree;

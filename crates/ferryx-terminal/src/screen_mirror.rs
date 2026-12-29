@@ -89,6 +89,35 @@ pub struct MirrorFrame {
     pub rows: u16,
     pub cursor: ferryx_native_vt::CursorSnapshot,
     pub lines: Vec<Arc<Vec<ferryx_native_vt::CellSnapshot>>>,
+    /// Per row of `lines`: whether the terminal soft-wrapped it into the next row.
+    pub wrapped: Vec<bool>,
+    pub bracketed_paste: bool,
+}
+
+/// Longest search query a viewer may send, in characters.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 256;
+/// Newest matches one search returns.
+pub const MAX_SEARCH_MATCHES: usize = 200;
+/// Characters of a matched row carried with a match, so a viewer can tell the row still holds it.
+pub const MAX_SEARCH_ROW_CHARS: usize = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSearchMatch {
+    /// Screen row (scrollback first) the match starts on.
+    pub row: u32,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSearch {
+    /// Oldest first.
+    pub matches: Vec<MirrorSearchMatch>,
+    /// Older matches were dropped, or history reached the mirror's depth and older rows are gone.
+    pub truncated: bool,
 }
 
 /// Longest title kept, in bytes: libghostty's own cap for OSC 0/2, so the title a reader sees
@@ -582,11 +611,20 @@ impl ScreenMirror {
         }
         // Rows the terminal reports clean are shared from its previous capture.
         let snapshot = self.terminal.shared_grid_snapshot();
+        let first = top.saturating_sub(back);
+        let wrapped: Result<Vec<bool>, _> = match &snapshot {
+            Ok(snapshot) => (first..first + usize::from(snapshot.rows))
+                .map(|row| self.terminal.screen_row_wraps(row))
+                .collect(),
+            Err(_) => Ok(Vec::new()),
+        };
         if back > 0 {
             self.terminal
                 .scroll_viewport(ferryx_native_vt::ScrollViewport::Bottom)?;
         }
         let snapshot = snapshot?;
+        let wrapped = wrapped?;
+        let bracketed_paste = self.terminal.bracketed_paste_enabled()?;
         let frame = MirrorFrame {
             generation: self.generation,
             epoch: self.epoch,
@@ -594,11 +632,82 @@ impl ScreenMirror {
             rows: snapshot.rows,
             cursor: snapshot.cursor,
             lines: snapshot.grid,
+            wrapped,
+            bracketed_paste,
         };
         if back == 0 {
             self.grid_cache = Some(frame.clone());
         }
         Ok(frame)
+    }
+
+    pub fn bracketed_paste_enabled(&self) -> Result<bool, NativeTerminalError> {
+        self.terminal.bracketed_paste_enabled()
+    }
+
+    /// Searches the active screen and its scrollback with the desktop search's matching rules
+    /// (case folding, soft wraps, wide glyphs). Reading history decompresses it, so idle
+    /// compression is re-armed.
+    pub fn search(
+        &mut self,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Result<MirrorSearch, NativeTerminalError> {
+        if query.is_empty() || query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            return Ok(MirrorSearch::default());
+        }
+        let found = if ferryx_native_vt::ghostty_search_eligible(query, case_sensitive) {
+            self.terminal.search_with_ghostty(query, case_sensitive)?
+        } else {
+            self.terminal.search_grid(query, case_sensitive)?
+        };
+        let seam: String = GAP_SEAM_TEXT.split_whitespace().collect();
+        let mut result = MirrorSearch {
+            matches: Vec::new(),
+            truncated: self.terminal.scrollback_rows()? >= MIRROR_SCROLLBACK_LINES,
+        };
+        // Newest first until the cap, then restored to screen order.
+        for &(row, start_col, end_col) in found.iter().rev() {
+            let text = self.search_row_text(usize::from(row))?;
+            if text.split_whitespace().collect::<String>() == seam {
+                continue;
+            }
+            if result.matches.len() == MAX_SEARCH_MATCHES {
+                result.truncated = true;
+                break;
+            }
+            result.matches.push(MirrorSearchMatch {
+                row: u32::from(row),
+                start_col,
+                end_col,
+                text,
+            });
+        }
+        result.matches.reverse();
+        self.mark_activity();
+        Ok(result)
+    }
+
+    fn search_row_text(&self, row: usize) -> Result<String, NativeTerminalError> {
+        let text = self.terminal.screen_row_text(row)?;
+        Ok(text.trim_end().chars().take(MAX_SEARCH_ROW_CHARS).collect())
+    }
+
+    /// Where the row a search reported as `row` with `text` is now. Eviction only moves rows toward
+    /// the top, so earlier rows are tried before later ones. `None` once the row is gone.
+    pub fn locate_search_row(
+        &self,
+        row: u32,
+        text: &str,
+    ) -> Result<Option<usize>, NativeTerminalError> {
+        let total = self.terminal.scrollback_rows()? + usize::from(self.terminal.rows()?);
+        let start = usize::try_from(row).unwrap_or(usize::MAX).min(total);
+        for candidate in (0..total.min(start + 1)).rev().chain(start + 1..total) {
+            if self.search_row_text(candidate)? == text {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
     }
 
     /// Copies the visible screen's rows plus a few scrollback rows above them (see

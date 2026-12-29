@@ -86,17 +86,13 @@ describe("AppearanceSection T3Code themes", () => {
     expect(screen.getByText("Environment themes")).toBeTruthy();
     expect(screen.getByRole("list", { name: "Installed themes" })).toBeTruthy();
   });
-  it("adjusts glass opacity and contrast controls and resets them", () => {
+  it("adjusts contrast control and resets it", () => {
     render(<AppearanceSection />);
-    const glass = screen.getByRole("slider", { name: "Glass opacity" });
+    expect(screen.queryByRole("slider", { name: "Glass opacity" })).toBeNull();
     const contrast = screen.getByRole("slider", { name: "Contrast" });
-    fireEvent.change(glass, { target: { value: "65" } });
     fireEvent.change(contrast, { target: { value: "140" } });
-    expect(loadAppearanceSettings().glassOpacity).toBe(65);
     expect(loadAppearanceSettings().appearanceContrast).toBe(140);
-    fireEvent.click(screen.getByRole("button", { name: "Reset glass opacity" }));
     fireEvent.click(screen.getByRole("button", { name: "Reset contrast" }));
-    expect(loadAppearanceSettings().glassOpacity).toBeUndefined();
     expect(loadAppearanceSettings().appearanceContrast).toBeUndefined();
   });
   it("offers wallpaper export for an inactive theme whose image is only on disk", async () => {

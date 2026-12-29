@@ -33,6 +33,7 @@ import {
   type AgentHistorySnippet,
 } from "../lib/agentHistory";
 import { cn } from "../lib/cn";
+import { normalizeDesktopHistoryHit, normalizeHistoryQuery } from "../lib/historySearchShared";
 import { toIpcError } from "../lib/tauri";
 import { type StructuredIpcError } from "../lib/types";
 
@@ -64,7 +65,7 @@ function createDefaultServices(): AgentHistoryServices {
 }
 
 function hitKey(hit: AgentHistorySearchHit): string {
-  return `${hit.entryKey}:${hit.messageId}:${hit.rowid}`;
+  return normalizeDesktopHistoryHit(hit).key;
 }
 
 function HighlightedSnippet({ snippet }: { snippet: AgentHistorySnippet }) {
@@ -246,7 +247,7 @@ export function AgentHistoryDialog({
         const page = await servicesRef.current.search({
           provider,
           cwd,
-          query: query.trim(),
+          query: normalizeHistoryQuery(query),
           cursor: resetCursor ? null : nextEntryCursor,
           limit: DEFAULT_PAGE_LIMIT,
           humanOnly,

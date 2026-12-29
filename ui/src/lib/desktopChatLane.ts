@@ -46,6 +46,7 @@ import {
   DESKTOP_CHAT_AMBIGUOUS,
   DESKTOP_CHAT_EXITED,
   DESKTOP_CHAT_HELD,
+  CHAT_ALLOW_RESEND_LABEL,
   DESKTOP_CHAT_NO_TARGET,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_PROMPT_CHANGED,
@@ -1392,7 +1393,7 @@ export function useDesktopChat({
         : unknownHeld
           ? DESKTOP_CHAT_OUTCOME_UNKNOWN
           : null,
-    composerWarningAction: unknownHeld && !exited ? { label: "Allow sending again", onAction: releaseUnknown } : null,
+    composerWarningAction: unknownHeld && !exited ? { label: CHAT_ALLOW_RESEND_LABEL, onAction: releaseUnknown } : null,
     hostRefusal: live.hostRefusal ?? chatHostRefusalOf(live.attachError),
     historyLoaded: live.page !== null,
     retryHost,

@@ -195,7 +195,7 @@ pub fn serve_host_read(
 }
 
 /// Stamp for one file's content identity: size, mtime nanos and (on unix) device/inode.
-fn content_version(meta: &std::fs::Metadata) -> String {
+pub fn content_version(meta: &std::fs::Metadata) -> String {
     let mtime = meta
         .modified()
         .ok()

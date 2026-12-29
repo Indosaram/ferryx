@@ -8,12 +8,21 @@
 //! regular text file within the desktop preview's text bounds, and the answer carries only the
 //! root-relative path, never a host path. Nothing here writes or lists.
 use super::server::{machine_error, Refusal};
+use crate::paired_host::file_read::content_version;
 use axum::http::StatusCode;
+use base64::Engine as _;
 use ferryx_foundation::file_preview_text::{count_lines, decode_text, limits};
+use ferryx_foundation::preview_assets::{resolve_asset_chain, AssetError};
+pub use ferryx_foundation::sensitive_path::is_sensitive_path;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+
+pub const WORKTREE_FILE_READ_V2_CAPABILITY: &str = "worktreeFileReadV2";
+pub const MAX_BINARY_CHUNK_BYTES: u64 = 512 * 1024;
+/// Audio, video and PDF share the desktop's ceiling for a file fetched from another machine.
+pub const MEDIA_MAX_BYTES: u64 = ferryx_foundation::remote_file_cache::REMOTE_FILE_MAX_BYTES as u64;
 
 const MAX_PATH_CHARS: usize = 4096;
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -33,6 +42,41 @@ pub struct WorktreeFileReadRequest {
     /// 1-based line the viewer jumps to; answered clamped to the document.
     #[serde(default)]
     pub line: Option<u32>,
+    /// When true (v2 capability), binary previews (image/audio/video/pdf) are returned with
+    /// mediaType, size, and bounded chunk data instead of refusing with `FILE_BINARY`.
+    #[serde(default)]
+    pub include_binary: bool,
+    /// Byte offset for bounded binary range/chunk reads.
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Maximum bytes to read for a binary chunk (clamped to `MAX_BINARY_CHUNK_BYTES`).
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    /// The `version` the first chunk answered. Required past offset 0; a file that no longer
+    /// matches it is refused with `FILE_CHANGED`.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Which agent's transcript reader checks that a path outside the worktree was shown in
+    /// this session. It selects a reader only; the evidence is always read from this host.
+    #[serde(default)]
+    pub registry_id: Option<String>,
+    /// Reads an asset of the document at `path` instead of the document: each entry is a
+    /// reference, as written, in the file before it (`style.css`, then its `bg.png`). The server
+    /// parses those files itself.
+    #[serde(default)]
+    pub asset_refs: Vec<String>,
+}
+
+/// How one admitted file is read.
+#[derive(Debug, Default, Clone)]
+pub struct ReadOptions {
+    pub line: Option<u32>,
+    pub include_binary: bool,
+    pub offset: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub version: Option<String>,
+    /// Set for a verified document asset, which is served in chunks under this type.
+    pub asset_type: Option<&'static str>,
 }
 
 /// The root a request reads under.
@@ -43,6 +87,17 @@ pub enum ReadRoot {
 }
 
 impl WorktreeFileReadRequest {
+    pub fn options(&self) -> ReadOptions {
+        ReadOptions {
+            line: self.line,
+            include_binary: self.include_binary,
+            offset: self.offset,
+            max_bytes: self.max_bytes,
+            version: self.version.clone(),
+            asset_type: None,
+        }
+    }
+
     pub fn root(&self) -> Result<ReadRoot, WorktreeFileReadError> {
         fn present(value: &Option<String>) -> Option<&str> {
             value.as_deref().filter(|v| !v.is_empty())
@@ -76,6 +131,23 @@ pub struct WorktreeFileRead {
     pub language: Option<String>,
     pub truncated: bool,
     pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_read: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eof: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// Content stamp of a binary file; every chunk of one download carries the same value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Typed refusal; `code()` is the machine error code put on the wire.
@@ -84,10 +156,16 @@ pub enum WorktreeFileReadError {
     InvalidRequest,
     /// Lexically or canonically outside the root, including a symlink that leaves it.
     OutsideWorktree,
+    /// Outside the worktree and not established as shown in the session's chat or terminal output.
+    NotShownInSession,
     /// Nothing readable as a file at the path: missing, a directory or another non-regular file.
     NotFound,
     Binary,
     TooLarge,
+    /// The file no longer matches the version the download started with.
+    Changed,
+    /// Not referenced by the document, outside its tree, a cycle, or not an asset type.
+    AssetRefused,
     /// The session or worktree lives on an SSH remote or another paired host.
     UnsupportedRemote,
     SessionNotFound,
@@ -101,9 +179,12 @@ impl WorktreeFileReadError {
         match self {
             Self::InvalidRequest => "INVALID_REQUEST",
             Self::OutsideWorktree => "FILE_OUTSIDE_WORKTREE",
+            Self::NotShownInSession => "FILE_NOT_SHOWN_IN_SESSION",
             Self::NotFound => "FILE_NOT_FOUND",
             Self::Binary => "FILE_BINARY",
             Self::TooLarge => "FILE_TOO_LARGE",
+            Self::Changed => "FILE_CHANGED",
+            Self::AssetRefused => "FILE_ASSET_REFUSED",
             Self::UnsupportedRemote => "UNSUPPORTED_REMOTE_FILE",
             Self::SessionNotFound => "SESSION_NOT_FOUND",
             Self::WorktreeNotFound => "WORKTREE_NOT_FOUND",
@@ -115,13 +196,30 @@ impl WorktreeFileReadError {
     pub fn status(self) -> StatusCode {
         match self {
             Self::InvalidRequest | Self::UnsupportedRemote => StatusCode::BAD_REQUEST,
-            Self::OutsideWorktree | Self::Denied => StatusCode::FORBIDDEN,
+            Self::OutsideWorktree | Self::NotShownInSession | Self::AssetRefused | Self::Denied => {
+                StatusCode::FORBIDDEN
+            }
             Self::NotFound | Self::SessionNotFound | Self::WorktreeNotFound => {
                 StatusCode::NOT_FOUND
             }
             Self::Binary => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Changed => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
+impl From<AssetError> for WorktreeFileReadError {
+    fn from(error: AssetError) -> Self {
+        match error {
+            AssetError::Unreferenced
+            | AssetError::Outside
+            | AssetError::Type
+            | AssetError::Cycle => Self::AssetRefused,
+            AssetError::Sensitive => Self::Denied,
+            AssetError::Missing => Self::NotFound,
+            AssetError::TooLarge => Self::TooLarge,
         }
     }
 }
@@ -144,7 +242,7 @@ fn io_error(error: std::io::Error) -> WorktreeFileReadError {
 
 /// Removes `.` and resolves `..` without touching the filesystem; `..` never climbs past the
 /// filesystem root.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -452,7 +550,7 @@ pub fn ensure_opened_inside(
     }
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
     path_starts_with(a, b) && path_starts_with(b, a)
 }
 
@@ -664,6 +762,21 @@ pub fn read_in_root_with_options(
     input: &str,
     line: Option<u32>,
 ) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+    let options = ReadOptions {
+        line,
+        ..ReadOptions::default()
+    };
+    read_in_root_ranged(root, root_aliases, relative_base, input, &options)
+}
+
+/// [`read_in_root_with_options`] that can also answer one bounded chunk of a binary preview.
+pub fn read_in_root_ranged(
+    root: &Path,
+    root_aliases: &[PathBuf],
+    relative_base: Option<&Path>,
+    input: &str,
+    options: &ReadOptions,
+) -> Result<WorktreeFileRead, WorktreeFileReadError> {
     if input.is_empty() || input.len() > MAX_PATH_CHARS || input.chars().any(char::is_control) {
         return Err(WorktreeFileReadError::InvalidRequest);
     }
@@ -732,16 +845,115 @@ pub fn read_in_root_with_options(
     }
     let file = open_read_only(&canonical)?;
     ensure_opened_inside(opened_path(&file).as_deref(), &canonical_root)?;
+    let rel_path = relative_slash_path(&canonical, &canonical_root)
+        .ok_or(WorktreeFileReadError::OutsideWorktree)?;
+    read_file_with_options(file, &canonical, rel_path, options)
+}
+
+pub fn detect_binary_kind_and_mime(path: &Path) -> Option<(&'static str, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(("image", "image/png")),
+        "jpg" | "jpeg" => Some(("image", "image/jpeg")),
+        "gif" => Some(("image", "image/gif")),
+        "webp" => Some(("image", "image/webp")),
+        "bmp" => Some(("image", "image/bmp")),
+        "ico" => Some(("image", "image/x-icon")),
+        "svg" => Some(("image", "image/svg+xml")),
+        "mp3" => Some(("audio", "audio/mpeg")),
+        "wav" => Some(("audio", "audio/wav")),
+        "ogg" | "oga" => Some(("audio", "audio/ogg")),
+        "m4a" => Some(("audio", "audio/mp4")),
+        "aac" => Some(("audio", "audio/aac")),
+        "flac" => Some(("audio", "audio/flac")),
+        "opus" => Some(("audio", "audio/opus")),
+        "mp4" | "m4v" => Some(("video", "video/mp4")),
+        "mov" => Some(("video", "video/quicktime")),
+        "webm" => Some(("video", "video/webm")),
+        "ogv" => Some(("video", "video/ogg")),
+        "pdf" => Some(("pdf", "application/pdf")),
+        _ => None,
+    }
+}
+
+fn read_file_with_options(
+    mut file: std::fs::File,
+    canonical: &Path,
+    rel_path: String,
+    options: &ReadOptions,
+) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+    let line = options.line;
     let metadata = file.metadata().map_err(io_error)?;
     if !metadata.is_file() {
         return Err(WorktreeFileReadError::NotFound);
     }
-    if metadata.len() > limits::TEXT_MAX_BYTES {
+    let total_size = metadata.len();
+    if options.include_binary {
+        let detected = match options.asset_type {
+            Some(mime) if mime.starts_with("image/") => Some(("image", mime)),
+            Some(mime) => Some(("asset", mime)),
+            None => detect_binary_kind_and_mime(canonical),
+        };
+        if let Some((kind, mime)) = detected {
+            let start = options.offset.unwrap_or(0);
+            let version = content_version(&metadata);
+            match options.version.as_deref() {
+                Some(expected) if expected != version => {
+                    return Err(WorktreeFileReadError::Changed)
+                }
+                None if start > 0 => return Err(WorktreeFileReadError::InvalidRequest),
+                _ => {}
+            }
+            let ceiling = if kind == "image" {
+                limits::IMAGE_MAX_BYTES
+            } else {
+                MEDIA_MAX_BYTES
+            };
+            if total_size > ceiling {
+                return Err(WorktreeFileReadError::TooLarge);
+            }
+            if start > total_size {
+                return Err(WorktreeFileReadError::InvalidRequest);
+            }
+            let chunk_limit = options
+                .max_bytes
+                .unwrap_or(MAX_BINARY_CHUNK_BYTES)
+                .clamp(1, MAX_BINARY_CHUNK_BYTES);
+            file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+            let mut buf = Vec::with_capacity(chunk_limit.min(total_size - start) as usize);
+            (&mut file)
+                .take(chunk_limit)
+                .read_to_end(&mut buf)
+                .map_err(io_error)?;
+            // A write that lands while the chunk is read must not be served under the old stamp.
+            if content_version(&file.metadata().map_err(io_error)?) != version {
+                return Err(WorktreeFileReadError::Changed);
+            }
+            let bytes_read = buf.len() as u64;
+            let eof = start.saturating_add(bytes_read) >= total_size;
+            return Ok(WorktreeFileRead {
+                rel_path,
+                text: String::new(),
+                language: None,
+                truncated: false,
+                line: None,
+                kind: Some(kind.to_string()),
+                media_type: Some(mime.to_string()),
+                size: Some(total_size),
+                offset: Some(start),
+                bytes_read: Some(bytes_read),
+                eof: Some(eof),
+                data_base64: Some(base64::engine::general_purpose::STANDARD.encode(&buf)),
+                version: Some(version),
+            });
+        }
+    }
+    if total_size > limits::TEXT_MAX_BYTES {
         return Err(WorktreeFileReadError::TooLarge);
     }
     // Capped at the ceiling plus one byte, so a file that grows after the stat cannot drive an
     // unbounded allocation; the surplus byte proves overflow.
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut bytes = Vec::with_capacity(total_size as usize);
     file.take(limits::TEXT_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
@@ -753,10 +965,8 @@ pub fn read_in_root_with_options(
     if lines > limits::MAX_RENDERED_LINES {
         return Err(WorktreeFileReadError::TooLarge);
     }
-    let rel_path = relative_slash_path(&canonical, &canonical_root)
-        .ok_or(WorktreeFileReadError::OutsideWorktree)?;
     Ok(WorktreeFileRead {
-        language: language_of(&canonical),
+        language: language_of(canonical),
         rel_path,
         text,
         truncated: false,
@@ -765,5 +975,92 @@ pub fn read_in_root_with_options(
         } else {
             line.map(|line| line.clamp(1, lines as u32))
         },
+        kind: None,
+        media_type: None,
+        size: None,
+        offset: None,
+        bytes_read: None,
+        eof: None,
+        data_base64: None,
+        version: None,
     })
+}
+
+/// Opens `path`, an absolute host path outside every worktree, for a Control device after the
+/// server verified that the session showed it. A final symlink is refused, a symlinked parent is
+/// resolved and the sensitive-path rule applies to where it leads, and the descriptor actually
+/// opened must be that resolved file. Blocking: call only on a blocking worker.
+pub fn read_outside_worktree_shown(
+    path: &Path,
+    options: &ReadOptions,
+) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+    let candidate = lexical(path);
+    let text = candidate
+        .to_str()
+        .ok_or(WorktreeFileReadError::InvalidRequest)?;
+    if !candidate.is_absolute()
+        || text.chars().count() > MAX_PATH_CHARS
+        || text.chars().any(char::is_control)
+    {
+        return Err(WorktreeFileReadError::InvalidRequest);
+    }
+    if is_sensitive_path(&candidate) {
+        return Err(WorktreeFileReadError::Denied);
+    }
+    let meta = std::fs::symlink_metadata(&candidate).map_err(io_error)?;
+    if meta.file_type().is_symlink() {
+        return Err(WorktreeFileReadError::OutsideWorktree);
+    }
+    if !meta.is_file() {
+        return Err(WorktreeFileReadError::NotFound);
+    }
+    let canonical = std::fs::canonicalize(&candidate).map_err(io_error)?;
+    if is_sensitive_path(&comparable(&canonical)) {
+        return Err(WorktreeFileReadError::Denied);
+    }
+    let file = open_read_only(&canonical)?;
+    let opened = opened_path(&file).ok_or(WorktreeFileReadError::OutsideWorktree)?;
+    if !paths_equal(&comparable(&opened), &comparable(&canonical)) {
+        return Err(WorktreeFileReadError::OutsideWorktree);
+    }
+    let rel_path = comparable(&canonical).to_string_lossy().replace('\\', "/");
+    read_file_with_options(file, &canonical, rel_path, options)
+}
+
+/// Reads the asset `chain` names from an already authorized `document`. A document inside
+/// `root` keeps the worktree rule; one outside it keeps its own tree and the sensitive-path
+/// rule. Blocking: call only on a blocking worker.
+pub fn read_document_asset(
+    root: Option<&Path>,
+    document: &WorktreeFileRead,
+    chain: &[String],
+    options: &ReadOptions,
+) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+    let served = Path::new(&document.rel_path);
+    // An in-root read answers a root-relative path, an outside read an absolute one.
+    let (path, root) = match root {
+        Some(root) if served.is_relative() => {
+            let root = std::fs::canonicalize(root).map_err(io_error)?;
+            (root.join(served), Some(root))
+        }
+        _ => (served.to_path_buf(), None),
+    };
+    let tree = match &root {
+        Some(root) => root.as_path(),
+        None => path.parent().ok_or(WorktreeFileReadError::AssetRefused)?,
+    };
+    let asset = resolve_asset_chain(&path, tree, root.is_none(), chain)?;
+    let options = ReadOptions {
+        include_binary: true,
+        asset_type: Some(asset.media_type),
+        line: None,
+        ..options.clone()
+    };
+    match &root {
+        Some(root) => {
+            let asset = asset.path.to_str().ok_or(WorktreeFileReadError::NotFound)?;
+            read_in_root_ranged(root, &[], None, asset, &options)
+        }
+        None => read_outside_worktree_shown(&asset.path, &options),
+    }
 }

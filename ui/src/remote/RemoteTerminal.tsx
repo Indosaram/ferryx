@@ -1,7 +1,7 @@
 import type { CSSProperties } from "react";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ClipboardCopy, EllipsisVertical, Keyboard, SendHorizontal, Sun, Type } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, EllipsisVertical, Keyboard, Search, SendHorizontal, Sun, Type, X } from "lucide-react";
 
 import {
   hasActiveModifier,
@@ -16,6 +16,7 @@ import {
 import {
   getMigratedItem,
   REMOTE_KEEP_SCREEN_ON_STORAGE_KEY,
+  REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY,
   REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY,
 } from "../lib/storageKeys";
 import { MobileSheet } from "./chat/MobileSheet";
@@ -52,10 +53,20 @@ import {
   type TwoFingerIntent,
   type TwoFingerPair,
 } from "./touchGestureClassifier";
-import { fileLinkAtCell, parseFileLinkToken } from "./terminalFileLinks";
+import { openHttpUrl } from "../lib/externalLinks";
+import {
+  charRangeAtCells,
+  joinWrappedRow,
+  parseFileLinkToken,
+  resolveTokenAtCol,
+  tokenAtCell,
+  type TerminalParsedToken,
+} from "../lib/terminalLinkParser";
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
 import { userFacingError } from "./userFacingError";
+import { TerminalImagePasteError } from "./terminalImagePaste";
+import { clipboardTextToPaste } from "../lib/clipboardPaste";
 import { parseMachineAgentStateFrame } from "./remoteSessionInventory";
 import { MAX_OUTBOUND_BUFFER_BYTES } from "../lib/terminalTransport/remoteTransport";
 import { buildAttachSocketUrl, getOrCreateAttachKey, type AttachKeyPair } from "./accountAttach";
@@ -64,11 +75,13 @@ import {
   decodeGridAttrs,
   estimateCellWidth,
   parseGridFrame,
+  parseSearchMessage,
   type GridColor,
   type GridCursor,
   type GridLine,
   type GridRun,
   type TerminalGridState,
+  type TerminalSearchMessage,
 } from "./terminalGridProtocol";
 
 export type WebSocketLike = {
@@ -96,7 +109,7 @@ type RemoteTerminalProps = {
   readonly onEpochUnknown?: (sessionId: string) => void;
   readonly onBack?: () => void;
   /** Opens a file path tapped in the terminal in the read-only viewer, read under this session's root. */
-  readonly onOpenFile?: (path: string, line?: number) => void;
+  readonly onOpenFile?: (path: string, line?: number, col?: number) => void;
   readonly embedded?: boolean;
   readonly activeTabId?: string | null;
   readonly onSwipeNextTab?: () => void;
@@ -148,6 +161,8 @@ type RemoteTerminalProps = {
   readonly pendingQuestionCount?: number;
   /** Jumps directly to the stacked agent question card without leaving mobile workflow context. */
   readonly onJumpToPendingQuestions?: () => void;
+  /** Stages a pasted image on the pane's host and answers the path to paste. */
+  readonly uploadPastedImage?: (image: Blob) => Promise<string>;
 };
 
 export const MIN_TERMINAL_FONT_SIZE = 10;
@@ -158,6 +173,17 @@ export const SWIPE_THRESHOLD_PX = 40;
 
 export const MIN_FONT_SIZE = MIN_TERMINAL_FONT_SIZE;
 export const MAX_FONT_SIZE = MAX_TERMINAL_FONT_SIZE;
+
+function loadStoredPhoneTerminalFontSize(): number | null {
+  try {
+    const raw = getMigratedItem(REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = Number.parseFloat(raw);
+    return Number.isFinite(parsed) ? clampTerminalFontSize(parsed) : null;
+  } catch {
+    return null;
+  }
+}
 
 export function clampTerminalFontSize(fontSize: number): number {
   return Math.min(MAX_TERMINAL_FONT_SIZE, Math.max(MIN_TERMINAL_FONT_SIZE, Math.round(fontSize)));
@@ -797,6 +823,9 @@ export function terminalOutcomeCopy(
   return "The terminal is reconnecting.";
 }
 
+/** The host cuts each searched row's text here (`MAX_SEARCH_ROW_CHARS`). */
+const MAX_SEARCH_ROW_CHARS = 160;
+
 /** Visible text of the grid, one line per row, trailing blanks dropped. */
 export function gridScreenText(grid: TerminalGridState): string {
   return grid.lines
@@ -812,10 +841,12 @@ type GridLineViewProps = {
   readonly cellHeight: number;
   readonly fg: string;
   readonly bg: string;
+  readonly lineMatches?: readonly { startChar: number; endChar: number; active: boolean }[];
 };
 
 // Unchanged rows keep their line object across grid diffs, so memoizing skips re-rendering them.
-const GridLineView = memo(function GridLineView({ line, cols, cellWidth, cellHeight, fg, bg }: GridLineViewProps) {
+const GridLineView = memo(function GridLineView({ line, cols, cellWidth, cellHeight, fg, bg, lineMatches }: GridLineViewProps) {
+  let charOffset = 0;
   return (
     <span
       data-grid-line={line.index}
@@ -825,14 +856,51 @@ const GridLineView = memo(function GridLineView({ line, cols, cellWidth, cellHei
         height: cellHeight > 0 ? `${cellHeight}px` : "1em",
       }}
     >
-      {line.runs.map((run, runIndex) => (
-        <span
-          key={runIndex}
-          style={runStyle(run, fg, bg, cellWidth > 0 ? cellWidth : null)}
-        >
-          {run.text}
-        </span>
-      ))}
+      {line.runs.map((run, runIndex) => {
+        const runStart = charOffset;
+        const runEnd = runStart + run.text.length;
+        charOffset = runEnd;
+        const baseStyle = runStyle(run, fg, bg, cellWidth > 0 ? cellWidth : null);
+        if (!lineMatches || lineMatches.length === 0) {
+          return (
+            <span key={runIndex} style={baseStyle}>
+              {run.text}
+            </span>
+          );
+        }
+        const overlapping = lineMatches.filter((m) => m.endChar > runStart && m.startChar < runEnd);
+        if (overlapping.length === 0) {
+          return (
+            <span key={runIndex} style={baseStyle}>
+              {run.text}
+            </span>
+          );
+        }
+        const parts: React.ReactNode[] = [];
+        let cursor = 0;
+        for (const m of overlapping) {
+          const localStart = Math.max(0, m.startChar - runStart);
+          const localEnd = Math.min(run.text.length, m.endChar - runStart);
+          if (localStart > cursor) parts.push(run.text.slice(cursor, localStart));
+          parts.push(
+            <mark
+              key={`${runIndex}-${localStart}`}
+              data-search-match="true"
+              data-search-active={m.active ? "true" : undefined}
+              className={m.active ? "bg-status-warning/60 text-inherit" : "bg-status-warning/30 text-inherit"}
+            >
+              {run.text.slice(localStart, localEnd)}
+            </mark>,
+          );
+          cursor = Math.max(cursor, localEnd);
+        }
+        if (cursor < run.text.length) parts.push(run.text.slice(cursor));
+        return (
+          <span key={runIndex} style={baseStyle}>
+            {parts}
+          </span>
+        );
+      })}
     </span>
   );
 });
@@ -930,7 +998,16 @@ export function RemoteTerminal({
   attachRoutes,
   pendingQuestionCount = 0,
   onJumpToPendingQuestions,
+  uploadPastedImage,
 }: RemoteTerminalProps) {
+  const [imagePasteStatus, setImagePasteStatus] = useState<string | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const pendingQuestionCountRef = useRef(pendingQuestionCount);
   pendingQuestionCountRef.current = pendingQuestionCount;
   const onJumpToPendingQuestionsRef = useRef(onJumpToPendingQuestions);
@@ -1038,6 +1115,15 @@ export function RemoteTerminal({
   const isTerminalReadyRef = useRef(false);
   const [socketRequest, setSocketRequest] = useState<SocketRequest | null>(null);
   const [connected, setConnected] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [linkOpenError, setLinkOpenError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMatchIndex, setSearchMatchIndex] = useState(0);
+  const [serverResult, setServerResult] = useState<Extract<TerminalSearchMessage, { type: "searchResult" }> | null>(null);
+  const [searchView, setSearchView] = useState<Extract<TerminalSearchMessage, { type: "searchView" }> | null>(null);
+  /** Only the answer to the newest request is shown; a new query abandons the older one. */
+  const searchRequestRef = useRef(0);
+  const searchJumpedRef = useRef(false);
   const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcomeFrame | null>(null);
   const [grid, setGrid] = useState<TerminalGridState | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
@@ -1263,7 +1349,29 @@ export function RemoteTerminal({
     sendPayload(JSON.stringify({ type: "scroll", rows }));
   };
 
-  const [userFontSize, setUserFontSize] = useState<number | null>(null);
+  /// Machine sockets fence every control with the attached generation.
+  const sendSearchControl = (control: Record<string, unknown>) => {
+    if (!machineTransport) {
+      sendPayload(JSON.stringify(control));
+      return;
+    }
+    const generation = machineGenerationRef.current;
+    if (generation !== null) sendPayload(JSON.stringify({ ...control, generation }));
+  };
+
+  const [userFontSize, setUserFontSize] = useState<number | null>(() => loadStoredPhoneTerminalFontSize());
+  useEffect(() => {
+    try {
+      if (typeof localStorage === "undefined") return;
+      if (userFontSize === null) {
+        localStorage.removeItem(REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY);
+      } else {
+        localStorage.setItem(REMOTE_TERMINAL_FONT_SIZE_STORAGE_KEY, String(userFontSize));
+      }
+    } catch {
+      // Storage may be unavailable in private browsing or restricted embeds.
+    }
+  }, [userFontSize]);
   const activeFontSize = clampTerminalFontSize(userFontSize ?? settings.fontSize);
   const keyboardOpen = useSoftKeyboardOpen();
   const [lineFocused, setLineFocused] = useState(false);
@@ -1336,7 +1444,7 @@ export function RemoteTerminal({
   /** Opens the file path printed under a viewport point; false when there is none to open. */
   const openFileLinkAt = (clientX: number, clientY: number, target?: EventTarget | null): boolean => {
     const surface = surfaceRef.current;
-    if (!onOpenFile || !surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return false;
+    if (!surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return false;
     if (elementOf(target)?.closest('button, a, [role="status"]')) return false;
     const rect = surface.getBoundingClientRect();
     const hitEl =
@@ -1356,22 +1464,41 @@ export function RemoteTerminal({
     if (!line) return false;
     const originLeft = lineEl ? lineEl.getBoundingClientRect().left : rect.left - surface.scrollLeft;
     const col = Math.floor((clientX - originLeft) / cellMetrics.width);
-    let link =
-      fileLinkAtCell(line.runs, col) ??
-      fileLinkAtCell(line.runs, col - 1) ??
-      fileLinkAtCell(line.runs, col + 1);
-    if (!link && hitEl && lineEl && hitEl !== lineEl && hitEl.textContent) {
-      for (const token of hitEl.textContent.split(/[\s"'`()[\]{}<>|,;]+/u)) {
-        if (!token) continue;
-        const parsed = parseFileLinkToken(token);
-        if (parsed) {
-          link = parsed;
-          break;
+    const logical = joinWrappedRow(grid.lines, grid.lines.indexOf(line), grid.cols, col);
+    let token: TerminalParsedToken | null =
+      tokenAtCell(logical.runs, logical.col) ??
+      tokenAtCell(logical.runs, logical.col - 1) ??
+      tokenAtCell(logical.runs, logical.col + 1);
+    if (!token && hitEl && lineEl && hitEl !== lineEl && hitEl.textContent) {
+      const textToken = resolveTokenAtCol(hitEl.textContent, 0);
+      if (textToken) {
+        token = textToken;
+      } else {
+        for (const piece of hitEl.textContent.split(/[\s"'`()[\]{}<>|,;]+/u)) {
+          if (!piece) continue;
+          const parsed = parseFileLinkToken(piece);
+          if (parsed) {
+            token = { type: "file", path: parsed.path, line: parsed.line, col: parsed.col, raw: piece };
+            break;
+          }
         }
       }
     }
-    if (!link) return false;
-    onOpenFile(link.path, link.line);
+    if (!token) return false;
+    if (token.type === "url") {
+      void openHttpUrl(token.target).then((opened) => {
+        if (!opened) {
+          setLinkOpenError("Could not open link.");
+        } else {
+          setLinkOpenError(null);
+        }
+      }).catch(() => {
+        setLinkOpenError("Could not open link.");
+      });
+      return true;
+    }
+    if (!onOpenFile) return false;
+    onOpenFile(token.path, token.line, token.col);
     return true;
   };
 
@@ -2135,6 +2262,19 @@ export function RemoteTerminal({
           if (!data.startsWith('{"type":"grid')) {
             try {
               const parsed = JSON.parse(data);
+              const searchMessage = parseSearchMessage(parsed);
+              if (searchMessage?.type === "searchResult") {
+                if (searchMessage.id === searchRequestRef.current) {
+                  setServerResult(searchMessage);
+                  // Start at the newest match, the one nearest the live screen.
+                  setSearchMatchIndex(Math.max(0, searchMessage.matches.length - 1));
+                }
+                return;
+              }
+              if (searchMessage?.type === "searchView") {
+                setSearchView(searchMessage);
+                return;
+              }
               const inputControl = parseInputControlMessage(parsed);
               if (inputControl !== null) {
                 applyInputControl(inputControl);
@@ -3227,15 +3367,144 @@ export function RemoteTerminal({
 
   /// Clipboard text from a paste event or the dock's Paste key. Always verbatim UTF-8: routing it
   /// through sendKey would let literal text like "up", "ctrl-c", or "toString" become key commands.
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const serverSearch = grid?.search === true;
+
+  /// Hosts without the capability only give the phone the rows it has loaded.
+  const loadedMatches = useMemo(() => {
+    if (serverSearch || !searchOpen || !searchQuery || !grid) return [];
+    const needle = searchQuery.toLowerCase();
+    const matches: { lineIndex: number; startChar: number; endChar: number }[] = [];
+    for (const line of grid.lines) {
+      const rawText = line.runs.map((r) => r.text).join("");
+      const lowerChars: string[] = [];
+      const lowerToRaw: number[] = [];
+      for (let i = 0; i < rawText.length; i++) {
+        const lower = rawText[i].toLowerCase();
+        for (let j = 0; j < lower.length; j++) {
+          lowerChars.push(lower[j]);
+          lowerToRaw.push(i);
+        }
+      }
+      const lowerText = lowerChars.join("");
+      let from = 0;
+      while (from <= lowerText.length - needle.length) {
+        const idx = lowerText.indexOf(needle, from);
+        if (idx < 0) break;
+        const startChar = lowerToRaw[idx] ?? 0;
+        const endIdx = idx + needle.length - 1;
+        const endChar = (lowerToRaw[endIdx] ?? startChar) + 1;
+        matches.push({ lineIndex: line.index, startChar, endChar });
+        from = idx + Math.max(1, needle.length);
+      }
+    }
+    return matches;
+  }, [serverSearch, searchOpen, searchQuery, grid]);
+
+  const matchCount = serverSearch ? (serverResult?.matches.length ?? 0) : loadedMatches.length;
+  const activeIndex = Math.min(searchMatchIndex, matchCount - 1);
+  const activeServerMatch = serverResult?.matches[activeIndex] ?? null;
+  const stepSearchMatch = (step: 1 | -1) => {
+    if (matchCount > 0) setSearchMatchIndex((activeIndex + step + matchCount) % matchCount);
+  };
+
+  /// Matches to mark in the visible rows. A host match is marked only on a row that still reads
+  /// as it did when searched, so later output cannot move a highlight onto other text.
+  const visibleMatches = useMemo(() => {
+    if (!serverSearch) {
+      const active = loadedMatches[activeIndex];
+      return loadedMatches.map((match) => ({ ...match, active: match === active }));
+    }
+    if (!serverResult || !grid) return [];
+    const active = serverResult.matches[activeIndex];
+    const activeRow = active && searchView?.row === active.row ? searchView.viewportRow : null;
+    return grid.lines.flatMap((line) => {
+      const text = Array.from(line.runs.map((run) => run.text).join("").trimEnd())
+        .slice(0, MAX_SEARCH_ROW_CHARS)
+        .join("");
+      const marks = new Map<number, { lineIndex: number; startChar: number; endChar: number; active: boolean }>();
+      for (const match of serverResult.matches) {
+        if (match.text !== text) continue;
+        const range = charRangeAtCells(line.runs, match.startCol, match.endCol);
+        if (!range) continue;
+        const isActive =
+          line.index === activeRow && match.startCol === active.startCol && match.text === active.text;
+        if (isActive || !marks.has(match.startCol)) {
+          marks.set(match.startCol, { lineIndex: line.index, ...range, active: isActive });
+        }
+      }
+      return [...marks.values()];
+    });
+  }, [serverSearch, loadedMatches, serverResult, searchView, activeIndex, grid]);
+  const activeSearchMatch = visibleMatches.find((match) => match.active) ?? null;
+
+  useEffect(() => {
+    searchRequestRef.current += 1;
+    setServerResult(null);
+    setSearchView(null);
+    if (!serverSearch || !searchOpen || !searchQuery || !connected) return;
+    sendSearchControl({ type: "search", id: searchRequestRef.current, query: searchQuery, caseSensitive: false });
+  }, [serverSearch, searchOpen, searchQuery, connected]);
+
+  useEffect(() => {
+    if (!activeServerMatch || !connected) return;
+    searchJumpedRef.current = true;
+    sendSearchControl({ type: "searchJump", row: activeServerMatch.row, text: activeServerMatch.text });
+  }, [activeServerMatch, connected]);
+
+  useEffect(() => {
+    // Closing find returns this viewer to the live bottom it left.
+    if (searchOpen || !searchJumpedRef.current) return;
+    searchJumpedRef.current = false;
+    sendSearchControl({ type: "searchJump", row: null, text: "" });
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    searchInputRef.current?.focus();
+    searchInputRef.current?.select();
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!activeSearchMatch) return;
+    const surface = surfaceRef.current;
+    const rowEl = surface?.querySelector(`[data-grid-line="${activeSearchMatch.lineIndex}"]`);
+    if (rowEl && typeof (rowEl as HTMLElement).scrollIntoView === "function") {
+      (rowEl as HTMLElement).scrollIntoView({ block: "nearest" });
+    }
+  }, [activeSearchMatch?.lineIndex, activeSearchMatch?.startChar]);
+
   const pasteText = (text: string) => {
     // Text typed before the paste must not be overtaken by it.
     flushSinkText();
     if (!text) return;
-    const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    if (normalized.includes("\n")) {
+    const normalized = text
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      // The bytes libghostty's paste encoder replaces with a space. Without ESC, nested or split
+      // terminators like `\x1b[20\x1b[201~1~` can never re-form a bracketed-paste end.
+      .replace(/[\u0000\u0003-\u0005\u0008\u000f\u0011-\u0013\u0015-\u0017\u001a-\u001c\u007f]/g, " ")
+      // C1 controls go too, as in the desktop's sanitized paste: U+009B is a one-character CSI.
+      .replace(/[\u0080-\u009f]/g, "");
+    if (!normalized) return;
+    if ((grid?.bracketedPaste ?? false) || normalized.includes("\n")) {
       sendText(`\x1b[200~${normalized}\x1b[201~`);
     } else {
       sendText(normalized);
+    }
+  };
+
+  /** An image goes to the host first; its path is pasted only while this pane is still shown. */
+  const pasteImage = async (image: Blob, upload: (image: Blob) => Promise<string>) => {
+    setImagePasteStatus("Sending the image to your computer...");
+    try {
+      const path = await upload(image);
+      if (!mountedRef.current) return;
+      setImagePasteStatus(null);
+      pasteText(path);
+    } catch (error) {
+      console.warn("terminal image paste failed", redactError(error));
+      setImagePasteStatus(error instanceof TerminalImagePasteError ? error.message : userFacingError(error, { action: "paste that image" }));
     }
   };
 
@@ -3303,6 +3572,23 @@ export function RemoteTerminal({
 
   const terminalOptions = (
     <>
+        <button
+          type="button"
+          data-testid="remote-terminal-find"
+          disabled={!grid}
+          onClick={() => {
+            setTerminalMenuOpen(false);
+            onOptionsClose?.();
+            setSearchOpen(true);
+          }}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        >
+          <Search className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Find in terminal</span>
+            <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">{grid?.search ? "Search screen and history" : "Search loaded lines"}</span>
+          </span>
+        </button>
         <button
           type="button"
           data-testid="remote-terminal-copy-screen"
@@ -3461,8 +3747,86 @@ export function RemoteTerminal({
           ) : null}
         </span>
       </div>
-      {(inputOverflow || inputAckBackpressure || pendingInputBytes > 0 || replayGap) ? (
+      {searchOpen ? (
+        <div
+          data-testid="remote-terminal-search-bar"
+          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-chat-border bg-chat-surface px-2.5 py-1.5"
+        >
+          <Search className="size-4 shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            data-testid="remote-terminal-search-input"
+            aria-label="Find in terminal"
+            placeholder={serverSearch ? "Find in terminal…" : "Find in loaded lines…"}
+            value={searchQuery}
+            onChange={(event) => {
+              setSearchQuery(event.target.value);
+              setSearchMatchIndex(0);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                setSearchOpen(false);
+              } else if (event.key === "Enter" && matchCount > 0) {
+                event.preventDefault();
+                stepSearchMatch(event.shiftKey ? -1 : 1);
+              }
+            }}
+            className="min-w-0 flex-1 bg-transparent text-sm text-chat-foreground placeholder:text-chat-foreground-secondary focus:outline-none [@media(pointer:coarse)]:min-h-11"
+          />
+          <span data-testid="remote-terminal-search-count" className="shrink-0 text-xs text-chat-foreground-secondary">
+            {!searchQuery
+              ? null
+              : serverSearch && !serverResult
+                ? "Searching…"
+                : matchCount === 0
+                  ? "No matches"
+                  : searchView?.row === activeServerMatch?.row && searchView?.viewportRow === null
+                    ? "No longer in history"
+                    : `${activeIndex + 1} of ${matchCount}`}
+          </span>
+          <span data-testid="remote-terminal-search-scope" className="shrink-0 text-[11px] text-chat-foreground-secondary">
+            {!serverSearch ? "Loaded lines only" : serverResult?.truncated ? "Recent history only" : "Screen and history"}
+          </span>
+          <button
+            type="button"
+            data-testid="remote-terminal-search-prev"
+            aria-label="Previous match"
+            disabled={matchCount === 0}
+            onClick={() => stepSearchMatch(-1)}
+            className="inline-flex size-8 items-center justify-center rounded text-chat-foreground-secondary hover:bg-chat-surface-hover disabled:opacity-40 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+          >
+            <ChevronUp className="size-4" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            data-testid="remote-terminal-search-next"
+            aria-label="Next match"
+            disabled={matchCount === 0}
+            onClick={() => stepSearchMatch(1)}
+            className="inline-flex size-8 items-center justify-center rounded text-chat-foreground-secondary hover:bg-chat-surface-hover disabled:opacity-40 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+          >
+            <ChevronDown className="size-4" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            data-testid="remote-terminal-search-close"
+            aria-label="Close find"
+            onClick={() => setSearchOpen(false)}
+            className="inline-flex size-8 items-center justify-center rounded text-chat-foreground-secondary hover:bg-chat-surface-hover [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+      {(inputOverflow || inputAckBackpressure || pendingInputBytes > 0 || replayGap || linkOpenError) ? (
         <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-chat-border bg-chat-surface px-2.5 py-1">
+          {linkOpenError ? (
+            <span data-testid="remote-terminal-link-error" role="status" className={`${chip} text-chat-danger`}>
+              <span>{linkOpenError}</span>
+            </span>
+          ) : null}
           {inputOverflow ? (
             <span data-testid="remote-terminal-overflow-indicator" role="status" className={`${chip} text-chat-danger`}>
               <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
@@ -3766,11 +4130,15 @@ export function RemoteTerminal({
         }}
         onPaste={(event) => {
           event.preventDefault();
-          pasteText(
-            event.clipboardData?.getData("text/plain") ||
-            event.clipboardData?.getData("text") ||
-            "",
-          );
+          const text = clipboardTextToPaste(event.clipboardData);
+          if (text) {
+            pasteText(text);
+            return;
+          }
+          const image = Array.from(event.clipboardData?.items ?? [])
+            .find((item) => item.kind === "file" && item.type.startsWith("image/"))
+            ?.getAsFile();
+          if (image && uploadPastedImage) void pasteImage(image, uploadPastedImage);
         }}
         className={`relative min-h-0 flex-1 ${allowHorizontalScroll ? "overflow-x-auto overflow-y-hidden" : "overflow-hidden"} bg-terminal outline-none motion-reduce:transition-none`}
         style={{
@@ -3783,6 +4151,18 @@ export function RemoteTerminal({
           touchAction: allowHorizontalScroll ? "pan-x" : "none",
         }}
       >
+        {imagePasteStatus !== null ? (
+          <button
+            type="button"
+            role="status"
+            data-testid="remote-terminal-image-paste-status"
+            title="Dismiss"
+            onClick={() => setImagePasteStatus(null)}
+            className="absolute inset-x-2 top-2 z-10 min-h-11 whitespace-normal rounded-lg border border-chat-border bg-chat-surface px-3 py-2 font-sans text-sm leading-5 text-chat-foreground"
+          >
+            {imagePasteStatus}
+          </button>
+        ) : null}
         {outcomeVisible ? (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-terminal/80 p-4">
             <div
@@ -4045,17 +4425,21 @@ export function RemoteTerminal({
             clearPendingCompositionInput();
           }}
         />
-        {grid?.lines.map((line) => (
-          <GridLineView
-            key={line.index}
-            line={line}
-            cols={grid.cols}
-            cellWidth={cellMetrics.width}
-            cellHeight={cellMetrics.height}
-            fg={settings.theme.foreground}
-            bg={settings.theme.background}
-          />
-        ))}
+        {grid?.lines.map((line) => {
+          const lineMatches = visibleMatches.filter((match) => match.lineIndex === line.index);
+          return (
+            <GridLineView
+              key={line.index}
+              line={line}
+              cols={grid.cols}
+              cellWidth={cellMetrics.width}
+              cellHeight={cellMetrics.height}
+              fg={settings.theme.foreground}
+              bg={settings.theme.background}
+              lineMatches={lineMatches.length > 0 ? lineMatches : undefined}
+            />
+          );
+        })}
         {grid?.cursor.visible && cellMetrics.width > 0 && cellMetrics.height > 0 ? (
           <span
             aria-hidden="true"

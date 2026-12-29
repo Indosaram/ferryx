@@ -72,10 +72,7 @@ fn ipc_refusal(error: ferryx_foundation::ipc_error::IpcError) -> Response {
         | Code::WorkspaceNotFound
         | Code::WorktreeNotFound
         | Code::SessionNotFound => StatusCode::NOT_FOUND,
-        Code::RequestConflict
-        | Code::GitNothingToCommit
-        | Code::GitPushRejected
-        | Code::DirtyWorktree => StatusCode::CONFLICT,
+        Code::RequestConflict | Code::DirtyWorktree => StatusCode::CONFLICT,
         Code::Timeout | Code::OperationOutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
         Code::Custom(code)
             if code == crate::mail_service::MAIL_OWNER_ONLY || code == "MAIL_REMOTE_FORBIDDEN" =>

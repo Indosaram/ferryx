@@ -21,6 +21,29 @@ function hasTauriInternals(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export function safeHttpUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch (err) {
+    if (err instanceof TypeError) return null;
+    throw err;
+  }
+  return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+}
+
+export async function openHttpUrl(url: string): Promise<boolean> {
+  const safe = safeHttpUrl(url);
+  if (!safe) return false;
+  if (isMobileCompanion() && hasTauriInternals()) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(safe);
+    return true;
+  }
+  window.open(safe, "_blank", "noopener,noreferrer");
+  return true;
+}
+
 /** Opens `url` outside the app. Resolves false when the URL is refused. */
 export async function openExternal(url: string): Promise<boolean> {
   const safe = safeExternalUrl(url);

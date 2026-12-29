@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  classifyPreviewImage,
   classifyPreviewLink,
   clampPreviewTarget,
   findPreviewMatches,
@@ -83,47 +82,6 @@ describe("classifyPreviewLink", () => {
     expect(classifyPreviewLink("docs/notes.md")).toEqual({
       kind: "document",
       relativePath: "docs/notes.md",
-    });
-  });
-});
-
-describe("classifyPreviewImage", () => {
-  it("accepts only relative local paths", () => {
-    expect(classifyPreviewImage("./img/logo.png")).toEqual({
-      kind: "local",
-      relativePath: "./img/logo.png",
-    });
-    expect(classifyPreviewImage("img/logo.png")).toEqual({
-      kind: "local",
-      relativePath: "img/logo.png",
-    });
-  });
-
-  it("rejects remote images, data URLs and escapes", () => {
-    expect(classifyPreviewImage("https://tracker.example/p.png")).toEqual({
-      kind: "rejected",
-      reason: "remote",
-      raw: "https://tracker.example/p.png",
-    });
-    expect(classifyPreviewImage("//tracker.example/p.png")).toEqual({
-      kind: "rejected",
-      reason: "remote",
-      raw: "//tracker.example/p.png",
-    });
-    expect(classifyPreviewImage("data:image/png;base64,AAAA")).toEqual({
-      kind: "rejected",
-      reason: "unsafe-scheme",
-      raw: "data:image/png;base64,AAAA",
-    });
-    expect(classifyPreviewImage("/etc/shadow.png")).toEqual({
-      kind: "rejected",
-      reason: "absolute-path",
-      raw: "/etc/shadow.png",
-    });
-    expect(classifyPreviewImage("../../secret.png")).toEqual({
-      kind: "rejected",
-      reason: "traversal",
-      raw: "../../secret.png",
     });
   });
 });

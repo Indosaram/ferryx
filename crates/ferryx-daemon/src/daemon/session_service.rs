@@ -1036,6 +1036,35 @@ pub struct DaemonSessionService {
     pub local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
 }
 
+impl DaemonSessionService {
+    /// Releases a terminal's observed agent state, on the legacy peer that still owns it when
+    /// there is one. Returns whether the terminal is this daemon's own.
+    pub(super) async fn reset_agent_state(&self, session_id: &str) -> Result<bool, String> {
+        let local = self.session_router.is_local_session(session_id)
+            || self.agent_states.current(session_id).is_some();
+        if !local {
+            if let Some(peer) = self.session_router.find_legacy_peer_for_session(session_id) {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    peer.reset_agent_state(session_id),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        tracing::warn!(
+                            session_id,
+                            "peer reset_agent_state timed out; releasing locally"
+                        )
+                    }
+                }
+            }
+        }
+        self.agent_states.release_manual(session_id);
+        Ok(local)
+    }
+}
+
 /// Thin `Arc<DaemonSessionService>` adapter implementing `ferryx_remote_gateway::machine_backend::MachineDaemonBackend`.
 pub struct DaemonSessionBackend(pub Arc<DaemonSessionService>);
 
@@ -1187,6 +1216,13 @@ impl crate::remote::backend::RemoteSessionBackend for DaemonSessionBackend {
 }
 
 impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSessionBackend {
+    fn reset_agent_state<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, String>> {
+        Box::pin(self.0.reset_agent_state(session_id))
+    }
+
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
         self
     }

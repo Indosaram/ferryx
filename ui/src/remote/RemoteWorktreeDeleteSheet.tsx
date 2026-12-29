@@ -6,6 +6,8 @@ import { MobileSheet } from "./chat/MobileSheet";
 import { userFacingError } from "./userFacingError";
 
 export const WORKTREES_ROUTE = "/api/v1/workspace/worktrees";
+/** An SSH project's checkouts are deleted permanently on the SSH host, never retired. */
+export const SSH_WORKTREES_ROUTE = "/api/v1/workspace/ssh-worktrees";
 
 /** One managed worktree row the phone can delete. The main checkout never becomes one. */
 export type WorktreeDeleteTarget = {
@@ -85,33 +87,68 @@ function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
+export type WorktreeRetirementReceipt = {
+  readonly id: string;
+  readonly tier: "Archive" | "Trash";
+  readonly autoPurgeAtMs: number | null;
+};
+
 export type RemoteWorktreeDeleteSheetProps = {
   readonly target: WorktreeDeleteTarget | null;
   readonly send: WorktreeSend;
+  readonly retireCapable?: boolean;
   readonly onClose: () => void;
   /** The worktree is gone; `note` names what was left behind by a partial removal. */
-  readonly onDeleted: (target: WorktreeDeleteTarget, note: string | null) => void;
+  readonly onDeleted: (
+    target: WorktreeDeleteTarget,
+    note: string | null,
+    receipt?: WorktreeRetirementReceipt | null,
+  ) => void;
   /** A refusal that means the list is out of date (the row is already gone, or it moved). */
   readonly onListStale?: (target: WorktreeDeleteTarget) => void;
 };
 
-export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, onListStale }: RemoteWorktreeDeleteSheetProps) {
+function parseReceipt(body: string): WorktreeRetirementReceipt | null {
+  try {
+    const parsed = JSON.parse(body) as { receipt?: { id?: unknown; tier?: unknown; autoPurgeAtMs?: unknown } } | null;
+    const r = parsed?.receipt;
+    if (!r || typeof r.id !== "string" || !r.id) return null;
+    const tier = r.tier === "Archive" || r.tier === "Trash" ? r.tier : "Trash";
+    const autoPurgeAtMs = typeof r.autoPurgeAtMs === "number" ? r.autoPurgeAtMs : null;
+    return { id: r.id, tier, autoPurgeAtMs };
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+export function RemoteWorktreeDeleteSheet({
+  target,
+  send,
+  retireCapable = false,
+  onClose,
+  onDeleted,
+  onListStale,
+}: RemoteWorktreeDeleteSheetProps) {
   const [preview, setPreview] = useState<PreviewState>({ kind: "loading" });
-  const [deleteBranch, setDeleteBranch] = useState(false);
+  const [deleteBranch, setDeleteBranch] = useState(retireCapable);
+  const [archiveConfirm, setArchiveConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const sendRef = useRef(send);
   sendRef.current = send;
 
   useEffect(() => {
-    setDeleteBranch(false);
+    setDeleteBranch(retireCapable);
+    setArchiveConfirm(false);
     setBusy(false);
     setError(null);
     if (!target) return;
     setPreview({ kind: "loading" });
     let alive = true;
     const query = new URLSearchParams({ workspaceId: target.workspaceId, wsId: target.wsId, slug: target.slug });
-    sendRef.current(target.machineId, `${WORKTREES_ROUTE}/status?${query.toString()}`, { method: "GET" })
+    const route = target.workspaceId.startsWith("ssh:") ? SSH_WORKTREES_ROUTE : WORKTREES_ROUTE;
+    sendRef.current(target.machineId, `${route}/status?${query.toString()}`, { method: "GET" })
       .then((response) => {
         if (!alive) return;
         const parsed = response && response.status === 200 ? parsePreview(response.body) : null;
@@ -124,28 +161,41 @@ export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, on
     return () => {
       alive = false;
     };
-  }, [target]);
+  }, [target, retireCapable]);
 
   const ready = preview.kind === "ready" ? preview.preview : null;
   const dirty = ready?.dirtyCount ?? 0;
   const live = ready?.liveSessions ?? 0;
   const branchUnmerged = ready?.branchMerged === false;
-  // The computer never deletes uncommitted work or a worktree with open terminals in the normal
-  // flow, so the phone does not offer a delete it knows will be refused.
-  const blocked = dirty > 0 || live > 0;
+  const ssh = target?.workspaceId.startsWith("ssh:") ?? false;
+  const needsArchive = ssh ? dirty > 0 : retireCapable && (dirty > 0 || (deleteBranch && branchUnmerged));
+  // Like the desktop, an SSH delete waits for the host's report of what would be lost.
+  const blocked = ssh ? preview.kind !== "ready" : live > 0 || (!retireCapable && dirty > 0);
 
   const submit = async () => {
     if (!target || busy || blocked) return;
+    if (needsArchive && !archiveConfirm) {
+      setArchiveConfirm(true);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const response = await send(target.machineId, WORKTREES_ROUTE, {
+      const response = await send(target.machineId, ssh ? SSH_WORKTREES_ROUTE : WORKTREES_ROUTE, {
         method: "DELETE",
-        body: JSON.stringify({
+        body: JSON.stringify(ssh ? {
+          workspaceId: target.workspaceId,
+          wsId: target.wsId,
+          slug: target.slug,
+          destructive: archiveConfirm,
+        } : {
           requestId: crypto.randomUUID(),
           workspaceId: target.workspaceId,
           worktree: { wsId: target.wsId, slug: target.slug },
           deleteBranch,
+          ...(archiveConfirm ? { destructive: true } : {}),
+          // Old computers refuse unknown fields, so both flags need the advertised capability.
+          ...(retireCapable ? { receipt: true } : {}),
           ...(ready && ready.revision !== null ? { expectedRevision: ready.revision } : {}),
         }),
       });
@@ -154,13 +204,17 @@ export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, on
         return;
       }
       if (response.status >= 200 && response.status < 300) {
-        onDeleted(target, null);
+        onDeleted(target, null, parseReceipt(response.body));
         return;
       }
       const code = errorCode(response.body);
+      if ((ssh || retireCapable) && (code === "DIRTY_WORKTREE" || code === "UNMERGED_BRANCH") && !archiveConfirm) {
+        setArchiveConfirm(true);
+        return;
+      }
       const partial = code ? PARTIAL_NOTES[code] : undefined;
       if (partial) {
-        onDeleted(target, partial);
+        onDeleted(target, partial, parseReceipt(response.body));
         return;
       }
       console.warn("Worktree delete refused", response.status, code);
@@ -186,14 +240,24 @@ export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, on
     >
       <div className="space-y-3 px-2 pb-3">
         <p className="text-sm text-chat-foreground">
-          Delete <span className="font-medium">{target?.label}</span> from your computer? Its files are removed.
+          Delete <span className="font-medium">{target?.label}</span> from {ssh ? "the SSH host" : "your computer"}? Its files are removed.
+          {ssh ? " This removes the worktree directory on the SSH host. The Git branch is kept." : ""}
         </p>
         {preview.kind === "loading" ? (
           <p role="status" className="text-sm text-chat-foreground-secondary">Checking for uncommitted changes…</p>
         ) : null}
         {dirty > 0 ? (
           <p data-testid="delete-worktree-dirty" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
-            {plural(dirty, "file has", "files have")} uncommitted changes. Commit or discard them before deleting this worktree.
+            {ssh
+              ? `${plural(dirty, "file has", "files have")} uncommitted changes. Deletion discards uncommitted changes on the SSH host.`
+              : retireCapable
+              ? `${plural(dirty, "file has", "files have")} uncommitted changes. Archiving keeps them until you explicitly purge the retired worktree.`
+              : `${plural(dirty, "file has", "files have")} uncommitted changes. Commit or discard them before deleting this worktree.`}
+          </p>
+        ) : null}
+        {archiveConfirm && !ssh ? (
+          <p data-testid="delete-worktree-archive-confirm" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
+            Confirm archive: this will move the worktree and its uncommitted or unmerged changes to Archive.
           </p>
         ) : null}
         {live > 0 ? (
@@ -201,21 +265,26 @@ export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, on
             {plural(live, "terminal is", "terminals are")} still open in this worktree. Close them before deleting it.
           </p>
         ) : null}
-        <label className="flex min-h-11 items-center gap-3 text-sm text-chat-foreground">
+        {ssh ? null : <label className="flex min-h-11 items-center gap-3 text-sm text-chat-foreground">
           <input
             type="checkbox"
             checked={deleteBranch}
-            onChange={(event) => setDeleteBranch(event.target.checked)}
-            disabled={busy || branchUnmerged}
+            onChange={(event) => {
+              setDeleteBranch(event.target.checked);
+              setArchiveConfirm(false);
+            }}
+            disabled={busy || (branchUnmerged && !retireCapable)}
             className="size-5 shrink-0 accent-chat-danger"
           />
           <span>
             Also delete its branch
             {branchUnmerged ? (
-              <span className="block text-chat-foreground-secondary">The branch has unmerged commits, so it is kept.</span>
+              <span className="block text-chat-foreground-secondary">
+                {retireCapable ? "The branch has unmerged commits; they are archived with the worktree." : "The branch has unmerged commits, so it is kept."}
+              </span>
             ) : null}
           </span>
-        </label>
+        </label>}
         {error ? (
           <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{error}</p>
         ) : null}
@@ -226,7 +295,15 @@ export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, on
           onClick={() => void submit()}
           className="flex h-11 w-full items-center justify-center rounded-lg bg-chat-danger px-4 text-sm font-medium text-chat-screen transition-colors hover:bg-chat-danger/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
         >
-          {busy ? "Deleting..." : "Delete worktree"}
+          {busy
+            ? "Deleting..."
+            : ssh
+              ? archiveConfirm ? "Delete worktree and discard changes permanently" : "Delete remote worktree"
+              : archiveConfirm
+              ? "Confirm Archive"
+              : needsArchive
+                ? "Archive worktree"
+                : "Delete worktree"}
         </button>
       </div>
     </MobileSheet>

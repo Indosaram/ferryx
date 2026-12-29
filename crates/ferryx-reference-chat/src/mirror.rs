@@ -2,6 +2,7 @@ use crate::protocol::{
     RemoteGridCursor, RemoteGridCursorVisualStyle, RemoteGridFrame, RemoteGridLine, RemoteGridRun,
 };
 use ferryx_terminal::output_hub::HistorySegment;
+use ferryx_terminal::screen_mirror::MirrorSearch;
 
 use ferryx_native_vt::{
     CellSnapshot, CellWide, ColorRgb, CompressionScheduler, CompressionStep, CursorSnapshot,
@@ -19,6 +20,7 @@ pub struct GridSubscriber {
     back: usize,
     epoch: Option<u64>,
     baseline: Vec<Vec<RemoteGridRun>>,
+    baseline_wrapped: Vec<bool>,
     source_rows: Vec<std::sync::Arc<Vec<CellSnapshot>>>,
     shown: Option<(u16, u16, RemoteGridCursor)>,
 }
@@ -58,10 +60,53 @@ impl SharedGridMirror {
     /// The frame for new session output. A viewer scrolled into history keeps the rows it is
     /// reading, as a per-viewer parser's pinned viewport did, so output costs it no re-read.
     pub fn frame(&mut self) -> Result<RemoteGridFrame, String> {
-        if let Some(held) = self.subscriber.held_frame() {
-            return Ok(held);
-        }
-        self.hub.grid_frame(&self.session_id, &mut self.subscriber)
+        let mut frame = match self.subscriber.held_frame() {
+            Some(mut held) => {
+                // The mode follows the program even while the rows stay put.
+                if let RemoteGridFrame::GridDiff {
+                    bracketed_paste, ..
+                } = &mut held
+                {
+                    *bracketed_paste = self.hub.bracketed_paste(&self.session_id);
+                }
+                held
+            }
+            None => self
+                .hub
+                .grid_frame(&self.session_id, &mut self.subscriber)?,
+        };
+        let (RemoteGridFrame::Grid { search, .. } | RemoteGridFrame::GridDiff { search, .. }) =
+            &mut frame;
+        *search = Some(true);
+        Ok(frame)
+    }
+
+    /// Matches in the session's screen and scrollback. The viewer's own viewport does not move.
+    pub fn search(&self, query: &str, case_sensitive: bool) -> Result<MirrorSearch, String> {
+        self.hub
+            .search_screen(&self.session_id, query, case_sensitive)
+    }
+
+    /// Moves only this viewer to a searched row, or back to the live bottom for `None`. Returns
+    /// the frame and the viewport row now holding the match, `None` when it left the history.
+    pub fn search_jump(
+        &mut self,
+        target: Option<(u32, &str)>,
+    ) -> Result<(RemoteGridFrame, Option<u16>), String> {
+        let viewport_row = match target {
+            Some((row, text)) => self
+                .hub
+                .search_view(&self.session_id, row, text, self.subscriber.rows)?
+                .map(|(back, viewport_row)| {
+                    self.subscriber.back = back;
+                    viewport_row
+                }),
+            None => {
+                self.subscriber.back = 0;
+                None
+            }
+        };
+        Ok((self.full_frame()?, viewport_row))
     }
 
     pub fn full_frame(&mut self) -> Result<RemoteGridFrame, String> {
@@ -78,6 +123,27 @@ impl SharedGridMirror {
         self.subscriber.scroll(rows);
         self.frame()
     }
+}
+
+/// The `searchResult` answer to a viewer's `search` control.
+pub fn search_result_text(id: u64, found: &MirrorSearch) -> String {
+    serde_json::json!({
+        "type": "searchResult",
+        "id": id,
+        "matches": found.matches,
+        "truncated": found.truncated,
+    })
+    .to_string()
+}
+
+/// The `searchView` answer to a `searchJump` control, sent after the moved frame.
+pub fn search_view_text(row: Option<u32>, viewport_row: Option<u16>) -> String {
+    serde_json::json!({
+        "type": "searchView",
+        "row": row,
+        "viewportRow": viewport_row,
+    })
+    .to_string()
 }
 
 /// A grid socket's frame source: the session's shared daemon mirror when the backend owns the
@@ -116,6 +182,14 @@ impl GridSource {
         }
     }
 
+    /// The session's shared mirror, the only source that can be searched.
+    pub fn shared_mut(&mut self) -> Option<&mut SharedGridMirror> {
+        match self {
+            Self::Shared(mirror) => Some(mirror),
+            Self::Private(_) => None,
+        }
+    }
+
     pub fn scroll(&mut self, rows: i16) -> Result<RemoteGridFrame, String> {
         match self {
             Self::Shared(mirror) => mirror.scroll(rows),
@@ -132,6 +206,7 @@ impl GridSubscriber {
             back: 0,
             epoch: None,
             baseline: Vec::new(),
+            baseline_wrapped: Vec::new(),
             source_rows: Vec::new(),
             shown: None,
         }
@@ -147,6 +222,8 @@ impl GridSubscriber {
             rows,
             cursor,
             lines: Vec::new(),
+            bracketed_paste: None,
+            search: None,
         })
     }
 
@@ -200,6 +277,9 @@ impl GridSubscriber {
         let seam: String = ferryx_terminal::screen_mirror::GAP_SEAM_TEXT
             .split_whitespace()
             .collect();
+        let mut wrapped: Vec<bool> = (0..current.len())
+            .map(|index| frame.wrapped.get(index).copied().unwrap_or(false))
+            .collect();
         for (start, row) in frame.lines.iter().enumerate() {
             let opens = row
                 .iter()
@@ -221,6 +301,9 @@ impl GridSubscriber {
                     for runs in current.iter_mut().take(end + 1).skip(start) {
                         runs.clear();
                     }
+                    for flag in wrapped.iter_mut().take(end + 1).skip(start) {
+                        *flag = false;
+                    }
                     break;
                 }
             }
@@ -229,10 +312,14 @@ impl GridSubscriber {
         let lines = current
             .iter()
             .enumerate()
-            .filter(|(index, runs)| full || self.baseline.get(*index) != Some(*runs))
+            .filter(|(index, runs)| {
+                full || self.baseline.get(*index) != Some(*runs)
+                    || self.baseline_wrapped.get(*index) != wrapped.get(*index)
+            })
             .map(|(index, runs)| RemoteGridLine {
                 index: u16::try_from(index).expect("viewport rows are bounded by u16"),
                 runs: runs.clone(),
+                wrapped: wrapped[index],
             })
             .collect();
         let mut cursor = map_cursor(frame.cursor);
@@ -240,6 +327,8 @@ impl GridSubscriber {
         cursor.x = cursor.x.min(cols - 1);
         cursor.y = cursor.y.min(rows - 1);
         self.baseline = current;
+        self.baseline_wrapped = wrapped;
+        let bracketed_paste = Some(frame.bracketed_paste);
         self.source_rows = frame.lines;
         self.epoch = Some(frame.epoch);
         self.shown = Some((cols, rows, cursor.clone()));
@@ -249,6 +338,8 @@ impl GridSubscriber {
                 rows,
                 cursor,
                 lines,
+                bracketed_paste,
+                search: None,
             }
         } else {
             RemoteGridFrame::GridDiff {
@@ -256,6 +347,8 @@ impl GridSubscriber {
                 rows,
                 cursor,
                 lines,
+                bracketed_paste,
+                search: None,
             }
         }
     }
@@ -266,6 +359,7 @@ pub struct RemoteTerminalMirror {
     last_cols: Option<u16>,
     last_rows: Option<u16>,
     last_lines: Option<Vec<Vec<RemoteGridRun>>>,
+    last_wrapped: Vec<bool>,
     compression: CompressionScheduler,
 }
 
@@ -278,6 +372,7 @@ impl RemoteTerminalMirror {
             last_cols: None,
             last_rows: None,
             last_lines: None,
+            last_wrapped: Vec::new(),
             compression: CompressionScheduler::default(),
         })
     }
@@ -333,7 +428,7 @@ impl RemoteTerminalMirror {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<RemoteGridFrame, NativeTerminalError> {
         self.engine.feed(bytes)?;
         let snapshot = self.engine.render_snapshot()?;
-        Ok(self.frame_from_snapshot(snapshot, false))
+        self.frame_from_snapshot(snapshot, false)
     }
 
     pub fn feed_segments(
@@ -381,7 +476,7 @@ impl RemoteTerminalMirror {
 
     pub fn full_frame(&mut self) -> Result<RemoteGridFrame, NativeTerminalError> {
         let snapshot = self.engine.render_snapshot()?;
-        Ok(self.frame_from_snapshot(snapshot, true))
+        self.frame_from_snapshot(snapshot, true)
     }
 
     fn clear_baseline(&mut self) {
@@ -394,7 +489,14 @@ impl RemoteTerminalMirror {
         &mut self,
         snapshot: RenderSnapshot,
         force_full: bool,
-    ) -> RemoteGridFrame {
+    ) -> Result<RemoteGridFrame, NativeTerminalError> {
+        let wrapped = (0..snapshot.grid.len())
+            .map(|row| {
+                let row = u16::try_from(row).map_err(|_| NativeTerminalError::LimitExceeded)?;
+                Ok(self.engine.line_wrap_at(row)?.0)
+            })
+            .collect::<Result<Vec<_>, NativeTerminalError>>()?;
+        let bracketed_paste = Some(self.engine.bracketed_paste_enabled()?);
         let current_lines = snapshot
             .grid
             .iter()
@@ -417,12 +519,15 @@ impl RemoteTerminalMirror {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, runs)| {
-                    if previous[index] == *runs {
+                    if previous[index] == *runs
+                        && self.last_wrapped.get(index) == wrapped.get(index)
+                    {
                         None
                     } else {
                         Some(RemoteGridLine {
                             index: index as u16,
                             runs: runs.clone(),
+                            wrapped: wrapped[index],
                         })
                     }
                 })
@@ -432,6 +537,8 @@ impl RemoteTerminalMirror {
                 rows: snapshot.rows,
                 cursor,
                 lines,
+                bracketed_paste,
+                search: None,
             }
         } else {
             let lines = current_lines
@@ -440,6 +547,7 @@ impl RemoteTerminalMirror {
                 .map(|(index, runs)| RemoteGridLine {
                     index: index as u16,
                     runs: runs.clone(),
+                    wrapped: wrapped[index],
                 })
                 .collect();
             RemoteGridFrame::Grid {
@@ -447,13 +555,16 @@ impl RemoteTerminalMirror {
                 rows: snapshot.rows,
                 cursor,
                 lines,
+                bracketed_paste,
+                search: None,
             }
         };
 
         self.last_cols = Some(snapshot.cols);
         self.last_rows = Some(snapshot.rows);
         self.last_lines = Some(current_lines);
-        frame
+        self.last_wrapped = wrapped;
+        Ok(frame)
     }
 }
 
@@ -831,6 +942,7 @@ pub mod headless {
                         RemoteGridLine {
                             index: row_idx,
                             runs,
+                            wrapped: false,
                         }
                     })
                     .collect()
@@ -862,6 +974,7 @@ pub mod headless {
                         RemoteGridLine {
                             index: row_idx,
                             runs,
+                            wrapped: false,
                         }
                     })
                     .collect()
@@ -881,6 +994,8 @@ pub mod headless {
                 rows: self.rows,
                 cursor,
                 lines,
+                bracketed_paste: None,
+                search: None,
             })
         }
 
@@ -1590,8 +1705,14 @@ mod tests {
             .hub
             .publish("deep", b"live output while scrolled\r\n".to_vec())
             .unwrap();
+        let mut held = serde_json::to_value(shared.frame().unwrap()).unwrap();
+        // Only the shared mirror can answer searches.
         assert_eq!(
-            serde_json::to_value(shared.frame().unwrap()).unwrap(),
+            held.as_object_mut().unwrap().remove("search"),
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            held,
             serde_json::to_value(
                 scrolled_old
                     .feed(b"live output while scrolled\r\n")
@@ -1606,6 +1727,122 @@ mod tests {
             hub.grid_frame("deep", &mut live).unwrap(),
             RemoteGridFrame::Grid { .. }
         ));
+    }
+
+    fn frame_json(frame: RemoteGridFrame) -> serde_json::Value {
+        serde_json::to_value(frame).unwrap()
+    }
+
+    #[test]
+    fn bracketed_paste_mode_reaches_viewers_without_any_cell_change() {
+        let hub = std::sync::Arc::new(ferryx_terminal::output_hub::TerminalOutputHub::new(
+            1024 * 1024,
+        ));
+        let _rx = hub.register_session("paste");
+        hub.record_initial_size("paste", 20, 4);
+        let mut shared = SharedGridMirror::new(hub.clone(), "paste".into(), 20, 4);
+        assert_eq!(
+            frame_json(shared.full_frame().unwrap())["bracketedPaste"],
+            false
+        );
+        hub.publish("paste", b"\x1b[?2004h".to_vec()).unwrap();
+        let on = frame_json(shared.frame().unwrap());
+        assert_eq!(on["type"], "gridDiff");
+        assert_eq!(on["bracketedPaste"], true);
+        assert_eq!(on["lines"], serde_json::json!([]));
+
+        let lines: String = (0..10).map(|row| format!("row {row}\r\n")).collect();
+        hub.publish("paste", lines.into_bytes()).unwrap();
+        shared.scroll(-3).unwrap();
+        hub.publish("paste", b"\x1b[?2004l".to_vec()).unwrap();
+        assert_eq!(
+            frame_json(shared.frame().unwrap())["bracketedPaste"],
+            false,
+            "a viewer held in history still learns the mode"
+        );
+    }
+
+    #[test]
+    fn a_wrap_flag_change_alone_resends_the_row() {
+        let hub = ferryx_terminal::output_hub::TerminalOutputHub::new(1024 * 1024);
+        let _rx = hub.register_session("wrap");
+        hub.record_initial_size("wrap", 5, 3);
+        hub.publish("wrap", b"abcde".to_vec()).unwrap();
+        let mut subscriber = GridSubscriber::new(5, 3);
+        let first = frame_json(hub.grid_frame("wrap", &mut subscriber).unwrap());
+        assert!(first["lines"][0].get("wrapped").is_none());
+        // The next glyph wraps: row 0 keeps its text and only gains the flag.
+        hub.publish("wrap", b"f".to_vec()).unwrap();
+        let diff = frame_json(hub.grid_frame("wrap", &mut subscriber).unwrap());
+        let lines = diff["lines"].as_array().unwrap();
+        let top = lines.iter().find(|line| line["index"] == 0).unwrap();
+        assert_eq!(top["wrapped"], true);
+    }
+
+    fn row_of(frame: &RemoteGridFrame, index: u16) -> String {
+        let (RemoteGridFrame::Grid { lines, .. } | RemoteGridFrame::GridDiff { lines, .. }) = frame;
+        lines
+            .iter()
+            .find(|line| line.index == index)
+            .map(|line| line.runs.iter().map(|run| run.text.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn search_reaches_scrollback_and_jumping_moves_only_the_searching_viewer() {
+        let hub = std::sync::Arc::new(ferryx_terminal::output_hub::TerminalOutputHub::new(
+            4 * 1024 * 1024,
+        ));
+        let _rx = hub.register_session("find");
+        hub.record_initial_size("find", 20, 6);
+        let lines: String = (0..100).map(|row| format!("Needle {row:03}\r\n")).collect();
+        hub.publish("find", lines.into_bytes()).unwrap();
+        let mut viewer = SharedGridMirror::new(hub.clone(), "find".into(), 20, 6);
+        let mut other = SharedGridMirror::new(hub.clone(), "find".into(), 20, 6);
+        let live = other.full_frame().unwrap();
+
+        let found = viewer.search("needle 010", false).unwrap();
+        assert_eq!(found.matches.len(), 1);
+        assert!(!found.truncated);
+        let hit = &found.matches[0];
+        assert_eq!((hit.row, hit.start_col, hit.end_col), (10, 0, 9));
+
+        let (frame, row) = viewer.search_jump(Some((hit.row, &hit.text))).unwrap();
+        assert_eq!(row_of(&frame, row.expect("row in view")), "Needle 010");
+        assert_eq!(other.full_frame().unwrap(), live);
+
+        hub.publish("find", b"later output\r\n".to_vec()).unwrap();
+        let (frame, row) = viewer.search_jump(Some((hit.row, &hit.text))).unwrap();
+        assert_eq!(row_of(&frame, row.expect("row in view")), "Needle 010");
+
+        let (_, row) = viewer.search_jump(Some((hit.row, "gone"))).unwrap();
+        assert_eq!(row, None);
+    }
+
+    #[test]
+    fn search_is_bounded_in_matches_query_length_and_history() {
+        use ferryx_terminal::screen_mirror::{
+            MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY_CHARS, MIRROR_SCROLLBACK_LINES,
+        };
+        let hub = ferryx_terminal::output_hub::TerminalOutputHub::new(4 * 1024 * 1024);
+        let _rx = hub.register_session("bounds");
+        hub.record_initial_size("bounds", 20, 6);
+        let lines: String = (0..MIRROR_SCROLLBACK_LINES * 2)
+            .map(|row| format!("hit {row:05}\r\n"))
+            .collect();
+        hub.publish("bounds", lines.into_bytes()).unwrap();
+        let found = hub.search_screen("bounds", "hit", false).unwrap();
+        assert_eq!(found.matches.len(), MAX_SEARCH_MATCHES);
+        assert!(found.truncated);
+        let newest = format!("hit {:05}", MIRROR_SCROLLBACK_LINES * 2 - 1);
+        assert_eq!(found.matches.last().unwrap().text, newest);
+        let long = "h".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+        assert!(hub
+            .search_screen("bounds", &long, false)
+            .unwrap()
+            .matches
+            .is_empty());
+        assert!(hub.search_screen("missing", "hit", false).is_err());
     }
 
     #[test]

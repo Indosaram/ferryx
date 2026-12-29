@@ -711,6 +711,8 @@ pub async fn handle_machine_terminal_socket(
     let (controls, mut control_rx) = mpsc::channel::<Message>(8);
     let send_mirror = mirror.clone();
     let send_grid_notify = Arc::clone(&grid_notify);
+    // Search answers, charged against the output budget like any frame.
+    let (search_tx, mut search_rx) = mpsc::channel::<String>(8);
     // Where the next deferred-history chunk starts; `None` until the client asks for it.
     let mut backfill_offset: Option<usize> = None;
     let send = async {
@@ -738,6 +740,18 @@ pub async fn handle_machine_terminal_socket(
                         Err(_) => return,
                     };
                     let _permit = output.try_charge(text.len() + WS_HEADER_BYTES).ok();
+                    if machine_send(&mut sender, Message::Text(text.into()), &mut termination).await.is_err() {
+                        return;
+                    }
+                    drop(_permit);
+                    continue;
+                }
+                // After the grid branch, so a jump's frame is sent before its `searchView`.
+                Some(text) = search_rx.recv() => {
+                    let _permit = match output.try_charge(text.len() + WS_HEADER_BYTES) {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    };
                     if machine_send(&mut sender, Message::Text(text.into()), &mut termination).await.is_err() {
                         return;
                     }
@@ -1326,6 +1340,36 @@ pub async fn handle_machine_terminal_socket(
                                 }
                                 recv_grid_notify.notify_one();
                                 Ok(())
+                            }
+                            Ok(MachineTerminalControl::Search {
+                                generation: supplied,
+                                id,
+                                query,
+                                case_sensitive,
+                            }) if supplied.0 == generation && recv_mirror.is_some() => {
+                                let Some(mirror) = &recv_mirror else {
+                                    return Err("INVALID_CONTROL_OR_GENERATION".into());
+                                };
+                                let found = mirror.lock().search(&query, case_sensitive)?;
+                                search_tx
+                                    .try_send(search_result_text(id, &found))
+                                    .map_err(|_| "CONTROL_OVERFLOW".to_owned())
+                            }
+                            Ok(MachineTerminalControl::SearchJump {
+                                generation: supplied,
+                                row,
+                                text,
+                            }) if supplied.0 == generation && recv_mirror.is_some() => {
+                                let Some(mirror) = &recv_mirror else {
+                                    return Err("INVALID_CONTROL_OR_GENERATION".into());
+                                };
+                                let (_, viewport_row) = mirror
+                                    .lock()
+                                    .search_jump(row.map(|row| (row, text.as_str())))?;
+                                recv_grid_notify.notify_one();
+                                search_tx
+                                    .try_send(search_view_text(row, viewport_row))
+                                    .map_err(|_| "CONTROL_OVERFLOW".to_owned())
                             }
                             _ => Err("INVALID_CONTROL_OR_GENERATION".into()),
                         }

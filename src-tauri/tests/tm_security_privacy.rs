@@ -29,12 +29,6 @@ use ferryx_lib::agent_control::inbox::{
 };
 use ferryx_lib::agent_control::secret_seal::{self, RecipientKey, SealError};
 use ferryx_lib::agent_control::send_queue::{SendQueueError, SendQueueStore};
-use ferryx_lib::ipc::github_pr_write::{
-    authorize_write, confirmation_digest, gh_pr_create_args, gh_pr_merge_squash_args,
-    write_repo_id, ApprovalLedger, CallerOrigin, WriteAction, WriteConfirmation,
-    APPROVAL_RECEIPT_INVALID, AUTONOMOUS_MERGE_FORBIDDEN, CONFIRMATION_DIGEST_MISMATCH,
-};
-use ferryx_lib::ipc::{IpcError, IpcErrorCode};
 use ferryx_lib::notification::capture_guard::{desktop_capture_state, CaptureGuard, CaptureState};
 use ferryx_lib::remote::api_catalog;
 use ferryx_lib::remote::apns::ApnsPayload;
@@ -1142,124 +1136,6 @@ fn spend_guard_refuses_account_switch_outside_chain() {
         ),
         Ok(())
     );
-}
-
-struct ExactLedger(String);
-
-impl ApprovalLedger for ExactLedger {
-    fn approves(&self, approval_receipt_id: &str, confirmation_digest: &str) -> bool {
-        approval_receipt_id == "receipt-1" && confirmation_digest == self.0
-    }
-}
-
-fn confirmation(action: WriteAction, repo_id: &str) -> WriteConfirmation {
-    let pr_number = (action == WriteAction::PrMergeSquash).then_some(7);
-    let head = "a".repeat(40);
-    let digest = confirmation_digest(
-        action,
-        repo_id,
-        "ferryx/tm/feature",
-        "main",
-        &head,
-        "req-1",
-        pr_number,
-    );
-    WriteConfirmation {
-        repo_id: repo_id.into(),
-        head_branch: "ferryx/tm/feature".into(),
-        base_branch: "main".into(),
-        expected_head_sha: head,
-        action,
-        request_id: "req-1".into(),
-        pr_number,
-        confirmation_digest: digest,
-    }
-}
-
-#[test]
-fn hub_autonomy_can_never_create_merge_or_land() {
-    let repo_id = write_repo_id("ws-1", "feature");
-    let code = |result: Result<(), IpcError>| result.err().map(|error| error.code);
-    for action in [
-        WriteAction::PrCreate,
-        WriteAction::PrMergeSquash,
-        WriteAction::Land,
-    ] {
-        let confirmed = confirmation(action, &repo_id);
-        let exact = ExactLedger(confirmed.confirmation_digest.clone());
-        let ledger: &dyn ApprovalLedger = &exact;
-        assert_eq!(
-            code(authorize_write(
-                &CallerOrigin::HubAutonomous,
-                Some(ledger),
-                &confirmed,
-                action,
-                &repo_id
-            )),
-            Some(IpcErrorCode::Custom(AUTONOMOUS_MERGE_FORBIDDEN.into())),
-            "{action:?}"
-        );
-        assert_eq!(
-            authorize_write(&CallerOrigin::Desktop, None, &confirmed, action, &repo_id),
-            Ok(()),
-            "{action:?} control"
-        );
-        let phone = CallerOrigin::PhoneE2e {
-            approval_receipt_id: "receipt-1".into(),
-        };
-        assert_eq!(
-            authorize_write(&phone, Some(ledger), &confirmed, action, &repo_id),
-            Ok(())
-        );
-        assert_eq!(
-            code(authorize_write(&phone, None, &confirmed, action, &repo_id)),
-            Some(IpcErrorCode::Custom(APPROVAL_RECEIPT_INVALID.into()))
-        );
-        let mut forged = confirmed.clone();
-        forged.expected_head_sha = "b".repeat(40);
-        assert_eq!(
-            code(authorize_write(
-                &CallerOrigin::Desktop,
-                None,
-                &forged,
-                action,
-                &repo_id
-            )),
-            Some(IpcErrorCode::Custom(CONFIRMATION_DIGEST_MISMATCH.into()))
-        );
-    }
-
-    let create = gh_pr_create_args(
-        "owner/repo",
-        "ferryx/tm/feature",
-        "main",
-        "Title",
-        Path::new("/tmp/body.md"),
-    );
-    let merge = gh_pr_merge_squash_args("owner/repo", 7, &"a".repeat(40));
-    for argv in [&create, &merge] {
-        for forbidden in [
-            "--force",
-            "-f",
-            "--admin",
-            "--auto",
-            "--delete-branch",
-            "--force-with-lease",
-        ] {
-            assert!(
-                !argv.iter().any(|arg| arg == forbidden),
-                "{forbidden} in {argv:?}"
-            );
-        }
-        assert!(
-            argv.iter().any(|arg| arg == "github.com/owner/repo"),
-            "the repository is pinned: {argv:?}"
-        );
-    }
-    assert!(merge
-        .windows(2)
-        .any(|pair| pair[0] == "--match-head-commit" && pair[1] == "a".repeat(40)));
-    assert!(merge.iter().any(|arg| arg == "--squash"));
 }
 
 const CLIPBOARD_MARKERS: [&str; 4] = ["\x1b]52;", "\x1b]1337;Copy", "\x1b]5522;", "\x1b[?5522h"];

@@ -2,7 +2,7 @@
 // model that machine's desktop published. The remote adds only what the desktop cannot know:
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, SquarePen, Terminal } from "lucide-react";
+import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, MoreHorizontal, SquarePen, Terminal } from "lucide-react";
 import { Fragment, useEffect, useId, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
@@ -13,6 +13,10 @@ import { SidebarFilter } from "../components/sidebar/SidebarFilter";
 import { SidebarSupervisorRegion, SidebarView } from "../components/sidebar/SidebarView";
 import { SidebarViewTabs, type SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/SidebarWorktreeRow";
+import { buildProjectRowActions } from "../components/sidebar/projectRowActions";
+import { buildWorktreeRowActions, laneActionForRowActionId, type WorktreeRowActionId } from "../components/sidebar/worktreeRowActions";
+import type { RemoteProjectAction, RemoteWorktreeRowActions } from "./useRemoteWorktreeActions";
+import { MobileSheet } from "./chat/MobileSheet";
 import { WorktreeActionsButton } from "../components/sidebar/WorktreeActionsButton";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
@@ -96,6 +100,8 @@ export type RemoteSidebarProps = {
   readonly onNewChat?: (target: RemoteSidebarTarget) => void;
   /** Phone home rows: offers Delete on managed worktrees (never the main checkout); absent hides it. */
   readonly onDeleteWorktree?: (target: RemoteSidebarTarget) => void;
+  /** Phone home rows: lane lifecycle, agent state reset and the project menu, per computer. */
+  readonly worktreeActions?: RemoteWorktreeRowActions;
   readonly onRetrySection?: (machineId: string) => void;
   /** Opens the connection details for a machine whose read stalled. */
   readonly onViewConnectionDetails?: (machineId: string) => void;
@@ -458,6 +464,51 @@ function GroupedTouchWorktreeButton({ node, live, unavailable, children, ...prop
  * One worktree on the phone: a row per agent session in it, or one worktree row when no agent
  * runs there. The `remote-sidebar-row` element wraps either, and owns the long-press Delete.
  */
+/** One row's actions, for both the touch sheet and the desktop-width context menu. */
+function worktreeRowActions(
+  sidebar: RemoteSidebarProps,
+  target: RemoteSidebarTarget,
+  sessionIds: readonly string[],
+  { locked, includeOpen }: { readonly locked: boolean; readonly includeOpen?: boolean },
+) {
+  const { machineId, project, node } = target;
+  const disabled = locked || node.stale;
+  const actions = sidebar.worktreeActions;
+  const capabilities = actions?.capabilitiesOf(machineId) ?? [];
+  const laneState = node.lifecycle;
+  const ssh = project.members.some((member) => member.workspaceId === node.workspaceId && member.kind === "ssh");
+  const entries = buildWorktreeRowActions({
+    isRemote: true,
+    isPaired: project.members.some((member) => member.workspaceId === node.workspaceId && member.kind === "paired"),
+    isDisabled: disabled,
+    hasBranch: Boolean(node.branch),
+    canResetAgentState: capabilities.includes("agentStateResetV1"),
+    canLaneAction: capabilities.includes("worktreeLaneActionsV1"),
+    laneState,
+    // An SSH checkout is deleted through its own route, which older computers do not have.
+    canDelete: Boolean(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale)
+      && (!ssh || capabilities.includes("sshWorktreeDeleteV1")),
+    deleteLabel: "Delete Worktree",
+    includeOpen,
+    includeReveal: false,
+    omitDeleteWhenDisabled: true,
+  });
+  /** Everything but "open", which the caller owns. */
+  const run = (id: WorktreeRowActionId) => {
+    if (id === "copy-path") void copyTextToClipboard(node.path);
+    else if (id === "copy-branch") {
+      if (node.branch) void copyTextToClipboard(node.branch.replace(/^refs\/heads\//, ""));
+    } else if (disabled) return;
+    else if (id === "reset-agent-state") actions?.onResetAgentState(target, sessionIds);
+    else if (id === "delete") sidebar.onDeleteWorktree?.(target);
+    else {
+      const laneAction = laneActionForRowActionId(id, laneState);
+      if (laneAction) actions?.onLaneAction(target, laneAction);
+    }
+  };
+  return { entries, run };
+}
+
 function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, running, live, locked, now, projectChatKey }: {
   readonly section: RemoteSidebarSection;
   readonly sidebar: RemoteSidebarProps;
@@ -472,10 +523,11 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
   /** The worktree the project heading's pencil already starts chats in; its row needs no second pencil. */
   readonly projectChatKey: string | undefined;
 }) {
+  const [actionsOpen, setActionsOpen] = useState(false);
   const target: RemoteSidebarTarget = { machineId: section.machineId, project, node };
   const busy = isPendingRow(sidebar.pending, section.machineId, node);
   const disabled = locked || node.stale;
-  const canDelete = Boolean(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale && !locked);
+  const { entries: touchActions, run: runTouchAction } = worktreeRowActions(sidebar, target, running.map((session) => session.sessionId), { locked });
   const agents = sidebar.onSelectSession ? running.filter(isAgentSession) : [];
   const shells = sidebar.onSelectSession ? running.filter((session) => !isAgentSession(session)) : [];
   const nodeLabel = phoneWorktreeLabel(node);
@@ -529,14 +581,10 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
       data-disabled={disabled ? "true" : undefined}
       aria-busy={busy || undefined}
       aria-current={live.active && agents.length > 0 ? "true" : undefined}
-      onContextMenu={
-        canDelete
-          ? (event) => {
-              event.preventDefault();
-              sidebar.onDeleteWorktree?.(target);
-            }
-          : undefined
-      }
+      onContextMenu={(event) => {
+        event.preventDefault();
+        setActionsOpen(true);
+      }}
       className={cn("flex flex-col", live.active && "bg-chat-surface-raised", disabled && !reason && "opacity-60")}
     >
       {agents.length === 0 ? (
@@ -643,11 +691,102 @@ function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, runn
           ) : null}
         </>
       )}
+      <MobileSheet
+        open={actionsOpen}
+        onOpenChange={setActionsOpen}
+        title={nodeLabel}
+        ariaLabel={`Worktree actions for ${nodeLabel}`}
+        testId="remote-worktree-actions-sheet"
+      >
+        <div className="flex flex-col gap-1 px-2 pb-3">
+          {touchActions.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              data-testid={`remote-worktree-action-${entry.id}`}
+              disabled={!entry.enabled}
+              onClick={() => {
+                setActionsOpen(false);
+                runTouchAction(entry.id);
+              }}
+              className={cn(
+                "flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm font-medium transition-colors hover:bg-chat-row-hover disabled:pointer-events-none disabled:opacity-50",
+                entry.destructive ? "text-chat-danger" : "text-chat-foreground",
+              )}
+            >
+              {entry.label}
+            </button>
+          ))}
+        </div>
+      </MobileSheet>
     </div>
   );
 }
 
 /** One machine's projects as folder headings over flat thread rows; folds are this browser's. */
+/** One project's menu, shared by the phone sheet and the desktop-width context menu. */
+function projectMenu(section: RemoteSidebarSection, project: SidebarProjectNode, label: string, actions: RemoteWorktreeRowActions) {
+  const workspaceId = project.primaryWorkspaceId;
+  const own = project.worktrees.filter((node) => node.workspaceId === workspaceId);
+  const path = (own.find((node) => node.root) ?? own.find((node) => node.worktreeSlug === null))?.path ?? null;
+  // Another computer's project (SSH or paired) is changed where it lives.
+  const local = project.members.some((member) => member.workspaceId === workspaceId && member.kind === "local");
+  const shared = buildProjectRowActions({
+    copyPath: path !== null,
+    addWorktree: local,
+    remove: local && actions.capabilitiesOf(section.machineId).includes("machineWorkspaceV1"),
+  });
+  return {
+    items: [shared["copy-path"], shared["add-worktree"], shared.remove],
+    run: (id: RemoteProjectAction) =>
+      actions.onProjectMenuAction({ machineId: section.machineId, machineLabel: section.label, workspaceId, label, path }, id),
+  };
+}
+
+function PhoneProjectMenu({ section, project, label, actions }: {
+  readonly section: RemoteSidebarSection;
+  readonly project: SidebarProjectNode;
+  readonly label: string;
+  readonly actions: RemoteWorktreeRowActions;
+}) {
+  const [open, setOpen] = useState(false);
+  const { items, run } = projectMenu(section, project, label, actions);
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={`Project actions for ${label}`}
+        onClick={() => setOpen(true)}
+        className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <MoreHorizontal aria-hidden="true" className="size-4" />
+      </button>
+      <MobileSheet open={open} onOpenChange={setOpen} title={label} ariaLabel={`Project actions for ${label}`} testId="remote-project-actions-sheet">
+        <div className="flex flex-col gap-1 px-2 pb-3">
+          {items.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              data-testid={`remote-project-action-${item.id}`}
+              disabled={!item.enabled}
+              onClick={() => {
+                setOpen(false);
+                run(item.id);
+              }}
+              className={cn(
+                "flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm font-medium transition-colors hover:bg-chat-row-hover disabled:pointer-events-none disabled:opacity-50",
+                item.destructive ? "text-chat-danger" : "text-chat-foreground",
+              )}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </MobileSheet>
+    </>
+  );
+}
+
 function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
   readonly section: RemoteSidebarSection;
   readonly model: SidebarModel;
@@ -706,6 +845,9 @@ function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
                 >
                   <SquarePen aria-hidden="true" className="size-4" />
                 </button>
+              ) : null}
+              {sidebar.worktreeActions && !locked ? (
+                <PhoneProjectMenu section={section} project={project} label={label} actions={sidebar.worktreeActions} />
               ) : null}
             </div>
             {isCollapsed ? null : rows.length === 0 ? (
@@ -873,24 +1015,58 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
     menuAbortRef.current?.abort();
     const controller = new AbortController();
     menuAbortRef.current = controller;
-    const items: NativeMenuEntry[] = [
-      { kind: "item", id: "open", label: "Open Worktree", enabled: !locked && !node.stale },
-      { kind: "item", id: "copy-path", label: "Copy Path" },
-      ...(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale
-        ? [{ kind: "separator" as const }, { kind: "item" as const, id: "delete", label: "Delete Worktree", enabled: !locked, destructive: true }]
-        : []),
-    ];
+    const owned = assignSessionsToWorktrees(section.sessions, section.model?.projects.flatMap((candidate) => candidate.worktrees) ?? []);
+    const { entries: actionEntries, run } = worktreeRowActions(
+      sidebar,
+      { machineId: section.machineId, project, node },
+      (owned.get(node.key) ?? []).map((session) => session.sessionId),
+      { locked, includeOpen: true },
+    );
+    const items: NativeMenuEntry[] = [];
+    for (const entry of actionEntries) {
+      if (entry.separatorBefore && items.length > 0) items.push({ kind: "separator" });
+      items.push({
+        kind: "item",
+        id: entry.id,
+        label: entry.label,
+        enabled: entry.enabled,
+        ...(entry.destructive ? { destructive: true } : {}),
+      });
+    }
     void openContextMenu(
       "cmd_native_sidebar_context_menu",
       items,
       position,
       (id) => {
-        if (id === "open" && !locked && !node.stale) select(project, node);
-        else if (id === "copy-path") void copyTextToClipboard(node.path);
-        else if (id === "delete" && !locked) sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node });
+        if (id === "open") {
+          if (!node.stale) select(project, node);
+        } else run(id as WorktreeRowActionId);
       },
       { signal: controller.signal, ariaLabel: `Worktree actions for ${node.label}` },
     ).catch(() => undefined);
+  };
+  const openProjectActions = (project: SidebarProjectNode, actions: RemoteWorktreeRowActions, position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const { items, run } = projectMenu(section, project, project.label, actions);
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items.map((item) => ({ kind: "item" as const, ...item })),
+      position,
+      (id) => run(id as RemoteProjectAction),
+      { signal: controller.signal, ariaLabel: `Project actions for ${project.label}` },
+    ).catch((reason: unknown) => console.warn("Could not open the project menu", reason));
+  };
+  const projectChrome = (project: SidebarProjectNode) => {
+    const actions = sidebar.worktreeActions;
+    if (!actions || locked) return {};
+    const open = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openProjectActions(project, actions, { x: event.clientX, y: event.clientY });
+    };
+    return { onMoreActions: open, onContextMenu: open };
   };
   const notSynced = sidebarNotSynced(section.model);
   // The same derivation and filter the desktop Sidebar applies.
@@ -942,6 +1118,7 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
             ...(first && sidebar.onViewChange ? { onViewChange: sidebar.onViewChange } : {}),
           }}
           filter={{ query, onChange: setQuery }}
+          projectChrome={projectChrome}
           view={first ? sidebar.view : "worktrees"}
           {...(first && sidebar.supervisor ? { supervisor: sidebar.supervisor } : {})}
           renderRow={(project, node, live) => (

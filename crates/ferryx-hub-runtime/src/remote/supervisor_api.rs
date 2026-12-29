@@ -12,6 +12,7 @@ pub use ferryx_daemon_client::remote::server::supervisor_api::{
     SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY, SUPERVISOR_CAPABILITY,
     SUPERVISOR_CHAT_PEER_CAPABILITY, SUPERVISOR_LANE_LIFECYCLE_CAPABILITY,
     SUPERVISOR_MEMORY_SYNC_CAPABILITY, SUPERVISOR_OBSERVE_CAPABILITY, SUPERVISOR_PEER_CAPABILITY,
+    SUPERVISOR_SETTINGS_CAPABILITY,
 };
 
 /// The wire code an ended lane (closed, failed or verified done) is refused with.
@@ -683,6 +684,146 @@ pub async fn http_setup_run(
         Ok(value) => no_store(value),
         Err(error) => setup_refusal(&error),
     }
+}
+
+/// The owner gate of the settings routes: a machine Control device the agent-control policy
+/// admits, naming a bot this daemon hosts.
+async fn require_settings_owner(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Option<String>, Response> {
+    agent_control_service::http_device_async(state, headers, true).await?;
+    let Ok(axum::extract::Query(query)) = query else {
+        return Err(reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        ));
+    };
+    require_hosted_bot_http(
+        state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await?;
+    Ok(query.supervisor_id)
+}
+
+/// `GET /api/v1/supervisor/project-memory`: the per-project decision switches. Owner only.
+pub async fn http_project_memory(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Response {
+    if let Err(response) = require_settings_owner(&state, &headers, query).await {
+        return response;
+    }
+    let request = crate::daemon::protocol::SupervisorSetupAction::ProjectMemory;
+    match crate::hub_runtime::supervisor_setup(&state, request).await {
+        Ok(value) => no_store(value),
+        Err(error) => setup_refusal(&error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectMemoryWrite {
+    repo_identity: String,
+    enabled: bool,
+}
+
+/// `POST /api/v1/supervisor/project-memory` `{repoIdentity, enabled}`: turns one switch and
+/// answers the fresh list. Owner only.
+pub async fn http_set_project_memory(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = require_settings_owner(&state, &headers, query).await {
+        return response;
+    }
+    let Some(write) = body
+        .ok()
+        .and_then(|Json(value)| serde_json::from_value::<ProjectMemoryWrite>(value).ok())
+    else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be {repoIdentity, enabled}",
+        );
+    };
+    let request = crate::daemon::protocol::SupervisorSetupAction::SetProjectMemory {
+        repo_identity: write.repo_identity,
+        enabled: write.enabled,
+    };
+    match crate::hub_runtime::supervisor_setup(&state, request).await {
+        Ok(value) => no_store(value),
+        Err(error) => setup_refusal(&error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CronProxyRequest {
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Option<serde_json::Value>,
+}
+
+/// `POST /api/v1/supervisor/cron` `{method, path, body?}`: the desktop's `cmd_hub_cron` for a
+/// paired owner device, with the same route allow list. Answers `{status, value}`. Owner only.
+pub async fn http_cron(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let supervisor_id = match require_settings_owner(&state, &headers, query).await {
+        Ok(supervisor_id) => supervisor_id,
+        Err(response) => return response,
+    };
+    let Some(request) = body
+        .ok()
+        .and_then(|Json(value)| serde_json::from_value::<CronProxyRequest>(value).ok())
+    else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be {method, path, body?}",
+        );
+    };
+    match crate::ipc_supervisor::hub_cron(request.method, request.path, request.body, supervisor_id)
+        .await
+    {
+        Ok(value) => no_store(value),
+        Err(error) => cron_refusal(&error),
+    }
+}
+
+fn cron_refusal(error: &crate::ipc::IpcError) -> Response {
+    use crate::ipc::IpcErrorCode;
+    let status = match error.code {
+        IpcErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+        IpcErrorCode::HostUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let code = serde_json::to_value(&error.code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "INTERNAL_ERROR".to_owned());
+    machine_error_with_details(status, &code, &error.message, serde_json::Map::new())
 }
 
 /// `POST /api/v1/supervisor/adopt-all`: adopts every adoptable legacy lane as the owner.
