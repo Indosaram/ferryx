@@ -11,11 +11,12 @@
 
 use crate::ssh::tunnel::argv::{self, ConfigSource};
 use crate::ssh::tunnel::registry::{
-    classify_ssh_stderr, ProbeSocketFactory, ProcessSpawner, Signal, SpawnedTunnel, TunnelChild,
-    TunnelRegistry, TunnelSpawner, TunnelTransition,
+    ProbeSocketFactory, ProcessSpawner, Signal, SpawnedTunnel, TunnelChild, TunnelRegistry,
+    TunnelSpawner, TunnelTransition,
 };
 use crate::ssh::tunnel::{
-    TunnelFailureCode, TunnelRuntimeId, TunnelSpec, TunnelSpecId, TunnelState, TunnelView,
+    classify_ssh_stderr, TunnelFailureCode, TunnelRuntimeId, TunnelSpec, TunnelSpecId, TunnelState,
+    TunnelView,
 };
 use crate::ssh::tunnel_store::SystemClock;
 use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};

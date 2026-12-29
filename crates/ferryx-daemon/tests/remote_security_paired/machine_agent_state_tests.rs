@@ -1978,11 +1978,27 @@ async fn a_close_without_a_terminal_ends_the_pane_that_replaced_it() {
 
 /// Sends the daemon's own `Close` through its request dispatcher.
 async fn send_close(server: &Arc<DaemonServer>, session_id: &str) -> anyhow::Result<()> {
+    let response = send_request(
+        server,
+        DaemonRequest::Close {
+            session_id: session_id.to_string(),
+            remove_panes: true,
+        },
+    )
+    .await?;
+    anyhow::ensure!(
+        matches!(response, DaemonResponse::CloseOk),
+        "the close was answered {response:?}"
+    );
+    Ok(())
+}
+
+async fn send_request(
+    server: &Arc<DaemonServer>,
+    request: DaemonRequest,
+) -> anyhow::Result<DaemonResponse> {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-    let mut frame = serde_json::to_value(DaemonRequest::Close {
-        session_id: session_id.to_string(),
-        remove_panes: true,
-    })?;
+    let mut frame = serde_json::to_value(request)?;
     if let (Some(token), serde_json::Value::Object(map)) = (server.transport_token(), &mut frame) {
         map.insert("token".into(), token.into());
     }
@@ -1996,12 +2012,7 @@ async fn send_close(server: &Arc<DaemonServer>, session_id: &str) -> anyhow::Res
     let mut reader = tokio::io::BufReader::new(read_half);
     tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line)).await??;
     serving.abort();
-    let response: DaemonResponse = serde_json::from_str(line.trim())?;
-    anyhow::ensure!(
-        matches!(response, DaemonResponse::CloseOk),
-        "the close was answered {response:?}"
-    );
-    Ok(())
+    Ok(serde_json::from_str(line.trim())?)
 }
 
 #[tokio::test]
@@ -4327,7 +4338,7 @@ async fn ssh_documents_of_a_target_without_ferryx_are_kept_here_until_it_gets_on
 /// Two projects of one SSH host that refuses every connection with `text`.
 #[cfg(unix)]
 struct RefusingHost {
-    desktop: DaemonServer,
+    desktop: Arc<DaemonServer>,
     projects: [String; 2],
     says: std::path::PathBuf,
 }
@@ -4345,7 +4356,7 @@ impl RefusingHost {
         let store = desktop.session_service().ssh_store_path_for_test();
         let other = add_ssh_project(&store, &second);
         let refusing = Self {
-            desktop,
+            desktop: Arc::new(desktop),
             projects: [project, other],
             says,
         };
@@ -4401,8 +4412,19 @@ async fn ssh_reads_do_not_repeat_a_refused_login() {
         host.read().await;
         assert_eq!(host.logins(), 2);
 
-        // A new password, or a terminal that got through.
-        sessions.forget_failed_ssh_logins(SSH_HOST);
+        // The person gives the machine a password.
+        let store = sessions.ssh_store_path_for_test();
+        let mut with_password = ferryx_ssh::ipc_ssh::load_store(&store)
+            .map_err(|error| anyhow::anyhow!("store: {}", error.message))?
+            .hosts
+            .remove(0);
+        with_password.auth_method = crate::ssh::SshAuthMethod::Password;
+        let request = DaemonRequest::SshPassword {
+            host: with_password,
+            password: Some(ferryx_ssh::password::Password::new("secret".into())),
+        };
+        let answer = send_request(&host.desktop, request).await?;
+        anyhow::ensure!(matches!(answer, DaemonResponse::Pong), "{answer:?}");
         host.read().await;
         assert_eq!(host.logins(), 3);
 

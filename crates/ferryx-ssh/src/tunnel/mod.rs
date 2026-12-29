@@ -1,5 +1,6 @@
 //! Wire types and validation shared by tunnel storage, protocol and runtime ownership.
 pub mod argv;
+mod failure;
 // `registry` names `runtime_records`, and every one of its callers
 // (`daemon::tunnel_dispatch`, `daemon::tunnel_forwarding`) is unix-only. Leaving
 // it ungated made the Windows leg resolve a module that is compiled out there
@@ -11,4 +12,5 @@ pub mod registry;
 // rather than stubbed.
 #[cfg(unix)]
 pub mod runtime_records;
+pub use failure::{classify_ssh_stderr, is_login_refused};
 pub use ferryx_daemon_protocol::tunnel::*;

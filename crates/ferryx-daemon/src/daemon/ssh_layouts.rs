@@ -150,7 +150,7 @@ impl SshDocuments {
         let (failures, pause) = match asked {
             Ok(LinkAnswer::Plain) => (0, Some(PLAIN_RECHECK)),
             Ok(LinkAnswer::Linked | LinkAnswer::Unclear) => (0, Some(PROBE_RETRY)),
-            Err(error) if ferryx_ssh::tunnel::registry::is_login_refused(error) => (0, None),
+            Err(error) if ferryx_ssh::tunnel::is_login_refused(error) => (0, None),
             Err(_) => {
                 let earlier = self.probe(host).map_or(0, |probe| probe.failures);
                 let pause = PROBE_RETRY.saturating_mul(1 << earlier.min(4));
