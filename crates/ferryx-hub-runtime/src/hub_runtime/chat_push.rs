@@ -68,11 +68,13 @@ async fn forward_panes(sink: GatewaySink) {
                         &delivery.session,
                         &delivery.request_id,
                     ),
-                    turn: std::time::Duration::ZERO,
+                    turn: delivery
+                        .turn_ms
+                        .map_or(std::time::Duration::ZERO, std::time::Duration::from_millis),
                 })
                 .await;
             }
-            Ok(MessageEvent::Progress(_)) => {}
+            Ok(MessageEvent::Progress(_) | MessageEvent::Claims(_)) => {}
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 tracing::warn!(skipped, "supervisor pane push lagged");
             }

@@ -26,9 +26,10 @@ pub struct ScriptedPane {
 }
 
 impl ScriptedPane {
-    /// Every message handed to the agent, in order.
+    /// The words of every message handed to the agent, in order, without the hub's context block
+    /// and the owner's clock line that head them.
     pub fn messages(&self) -> Vec<String> {
-        self.host.state().handed.iter().map(|(_, _, text)| text.clone()).collect()
+        self.host.state().handed.iter().map(|(_, _, text)| words(text).to_owned()).collect()
     }
 
     /// A message containing `marker` is answered with `text`.
@@ -75,6 +76,18 @@ impl ScriptedPane {
             None => format!("answer: {text}"),
         };
         Some(TurnOutcome::Finished { text, truncated: false, usage: None })
+    }
+}
+
+/// What was asked: the text below the hub's block and the clock line.
+fn words(handed: &str) -> &str {
+    let asked = handed
+        .split_once("\n</ferryx-hub-context key=")
+        .and_then(|(_, rest)| rest.split_once("\n\n"))
+        .map_or(handed, |(_, asked)| asked);
+    match asked.split_once('\n') {
+        Some((clock, words)) if clock.starts_with("[Owner local time: ") => words,
+        _ => asked,
     }
 }
 

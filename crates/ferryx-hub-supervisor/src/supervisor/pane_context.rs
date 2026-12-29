@@ -451,6 +451,11 @@ mod tests {
             .and_then(|tail| tail.strip_suffix("\">"))
             .unwrap();
         assert_eq!(key.len(), 32, "{text}");
+        // Every block names the message's request id first (the chat rows are labelled by it).
+        let rest = rest
+            .strip_prefix("request: ")
+            .and_then(|tail| tail.split_once('\n'))
+            .map_or(rest, |(_, after)| after);
         let (body, _) = rest.split_once(&context_close(key)).unwrap();
         body
     }
