@@ -10,7 +10,7 @@
 -- it a message; nothing restarts it by itself.
 CREATE TABLE supervisor_pane_sessions (
     session TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('owner', 'channel', 'person')),
+    kind TEXT NOT NULL CHECK (kind IN ('owner', 'channel', 'person', 'webhook')),
     -- The shared channel or person a channel or person session serves; NULL for an owner session.
     address TEXT,
     title TEXT NOT NULL,
