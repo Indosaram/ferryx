@@ -629,7 +629,7 @@ async function startChatWithText() {
 function textDeliveredTo() {
   return vi.mocked(fetch).mock.calls.flatMap(([input]) => {
     const path = String(input instanceof Request ? input.url : input);
-    return path.includes("/submit") ? [/sessions\/([^/]+)\//.exec(path)?.[1]] : [];
+    return path.includes("/submit") ? [/\/reference-chat\/([^/]+)\/submit/.exec(path)?.[1]] : [];
   });
 }
 
