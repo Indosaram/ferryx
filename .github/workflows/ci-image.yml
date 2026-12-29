@@ -53,6 +53,8 @@ jobs:
           tags: |
             ghcr.io/${{ steps.toolchain.outputs.owner }}/ferryx-ci:ubuntu-24.04
             ghcr.io/${{ steps.toolchain.outputs.owner }}/ferryx-ci:rust-${{ steps.toolchain.outputs.rust }}
+          outputs: |
+            type=registry,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
           build-args: |
             RUST_TOOLCHAIN=${{ steps.toolchain.outputs.rust }}
           cache-from: type=gha

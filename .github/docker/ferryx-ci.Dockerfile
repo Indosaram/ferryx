@@ -22,19 +22,19 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
       build-essential pkg-config curl wget file git rsync unzip xz-utils zstd jq patchelf cmake \
-      ca-certificates sudo iproute2 time python3 \
+      ca-certificates sudo iproute2 time python3 nodejs \
       clang libclang-dev mold meson ninja-build \
       libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
       libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
-      libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
+      libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev dbus \
       pipewire pipewire-bin wireplumber pipewire-pulse \
       libva-dev libdrm-dev libgbm-dev libegl-dev libgl-dev \
       libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libxcb-xfixes0-dev \
-      libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev libxi-dev \
+      libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev libxi-dev xvfb \
       libevdev-dev libudev-dev \
       libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
       libswscale-dev libswresample-dev libavdevice-dev \
-      fonts-dejavu-core fonts-noto-color-emoji fonts-noto-cjk \
+      fonts-dejavu-core fonts-noto-color-emoji \
       openssh-client openssh-server \
     && mkdir -p /run/sshd \
     && for d in /usr/include/*-linux-gnu*/libav* /usr/include/*-linux-gnu*/libsw*; do \
@@ -42,7 +42,8 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
          b=$(basename "$d"); \
          [ -e "/usr/include/$b" ] || ln -s "$d" "/usr/include/$b"; \
        done \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
+    && git config --system --add safe.directory '*'
 
 # Pinned Rust toolchain (rust-toolchain.toml) accessible to any container user.
 # CARGO_HOME is scoped to the install step only so runtime Cargo uses $HOME/.cargo
@@ -50,11 +51,13 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
 RUN CARGO_HOME=/usr/local/cargo curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
       | CARGO_HOME=/usr/local/cargo sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
         --component clippy --component rustfmt --component llvm-tools --no-modify-path \
+    && rm -rf /usr/local/rustup/downloads /usr/local/rustup/tmp \
     && chmod -R a+rX /usr/local/rustup /usr/local/cargo
 
 # Pinned Zig 0.17.0 (required by src-tauri/vendor/ghostty).
 RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
       | tar -xJ -C /usr/local \
+    && rm -rf "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/doc" \
     && ln -sfn "/usr/local/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
 
 # Bun runtime (system-wide). Pass BUN_INSTALL to the piped bash, not curl.
@@ -69,5 +72,6 @@ RUN curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_
       | tar -xz -C /usr/local/bin \
     && chmod +x /usr/local/bin/cargo-nextest
 
-RUN rustc --version && cargo --version && zig version && bun --version \
-    && mold --version && sccache --version && cargo-nextest --version
+RUN rustc --version && cargo --version && zig version && bun --version && node --version \
+    && mold --version && sccache --version && cargo-nextest --version \
+    && dbus-daemon --version && command -v Xvfb && command -v sshd
