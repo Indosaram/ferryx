@@ -9,15 +9,22 @@ import type { DesktopBotSources } from "../../lib/supervisorDesktopBot";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
+import { REFERENCE_DRAFT_STORAGE_PREFIX, referenceDrafts } from "../../remote/chat/referenceDraft";
 import { botFixture, fakeDirectory, twoBots } from "./botFixtures";
 import { SupervisorBotHost } from "./SupervisorBotHost";
 
 afterEach(() => {
   cleanup();
+  // The pane composer's drafts live in one module store too: emptied storage is read into it again,
+  // so a draft one test carried to a bot is not found by the next.
+  const drafts = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index) ?? "").filter((key) =>
+    key.startsWith(REFERENCE_DRAFT_STORAGE_PREFIX),
+  );
   revokeDrafts(localStorage);
   resetSelectedBotForTest();
   setSupervisorSnapshotForTest(EMPTY_SNAPSHOT);
   localStorage.clear();
+  for (const key of drafts) referenceDrafts.refreshStorageKey(key);
 });
 
 const quiet: PanelSnapshot = { ...panelSnapshotFixture, decisions: [], handling: [] };
