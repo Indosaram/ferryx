@@ -413,6 +413,10 @@ async fn existing_only_reports_no_daemon_only_for_an_absent_or_refusing_socket()
     std::fs::remove_file(&socket).unwrap();
     let _listener = UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if !ferryx_foundation::private_file::file_modes_are_enforced() {
+        eprintln!("skipped the refused connection: root may connect whatever the socket's mode");
+        return;
+    }
     let denied = client.existing_only_absence().await;
     assert_eq!(denied.code, IpcErrorCode::DaemonAccessDenied);
     assert_eq!(denied.message, EXISTING_ONLY_ACCESS_DENIED_MESSAGE);
