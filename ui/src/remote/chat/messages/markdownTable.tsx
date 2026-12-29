@@ -4,6 +4,7 @@ import { copyTextToClipboard } from "../../../lib/clipboard";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * Markdown tables (t3code MarkdownTable). The table itself scrolls sideways
  * inside the chat lane; a copy control beside it hands the table back as
@@ -135,7 +136,7 @@ export const MarkdownTable: React.FC<{
         <button
           type="button"
           data-testid="table-copy-more"
-          aria-label="More table formats"
+          aria-label={tr("More table formats", "추가 표 형식")}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen((prev) => !prev)}

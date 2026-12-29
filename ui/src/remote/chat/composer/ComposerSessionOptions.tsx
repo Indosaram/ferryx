@@ -13,9 +13,10 @@ import type {
 import { ComposerControlPill, type ComposerPillSection, type ComposerPillTone } from "./ComposerControlPill";
 import type { ComposerControlChange } from "../MobileChatComposer";
 
+import { tr } from "../../../mail/app/i18n/language";
 const PERMISSION_LABELS: Record<PermissionMode, string> = {
-  supervised: "Ask",
-  "auto-accept-edits": "Auto-edit",
+  get supervised() { return tr("Ask", "묻기"); },
+  "auto-accept-edits": tr("Auto-edit", "자동 편집"),
   auto: "Auto",
   "full-access": "Full access",
 };
@@ -58,7 +59,7 @@ export function ComposerSessionOptions({
   if (models !== null && modelChoices.length > 0) {
     modelSections.push({
       testId: "composer-model-control",
-      label: "Model",
+      get label() { return tr("Model", "모델"); },
       value: models.current,
       options: modelChoices.map((choice) => ({ value: choice.id, label: choice.label })),
       onSelect: (valueId) => {
@@ -70,7 +71,7 @@ export function ComposerSessionOptions({
     if (effortChoices.length > 0) {
       modelSections.push({
         testId: "composer-effort-control",
-        label: "Effort",
+        get label() { return tr("Effort", "추론 강도"); },
         value: effort,
         muted: true,
         options: plain(effortChoices),
@@ -86,7 +87,7 @@ export function ComposerSessionOptions({
   if (executionModeControl !== undefined && executionModeControl.modes.length > 0) {
     modeSections.push({
       testId: "composer-execution-mode-control",
-      label: "Mode",
+      get label() { return tr("Mode", "모드"); },
       value: executionModeControl.current,
       options: plain(executionModeControl.modes),
       onSelect: (mode) => executionModeControl.onChange(mode),
@@ -95,7 +96,7 @@ export function ComposerSessionOptions({
   if (permissionControl != null && permissionControl.modes.length > 0) {
     modeSections.push({
       testId: "composer-permission-control",
-      label: "Permission",
+      get label() { return tr("Permission", "권한"); },
       value: permissionControl.current,
       tone: permissionControl.current === null ? null : PERMISSION_TONES[permissionControl.current],
       options: permissionControl.modes.map((mode) => ({ value: mode, label: PERMISSION_LABELS[mode] })),
@@ -107,7 +108,7 @@ export function ComposerSessionOptions({
   if (thinkingControl !== undefined && thinkingControl.levels.length > 0) {
     tuneSections.push({
       testId: "composer-thinking-control",
-      label: "Thinking",
+      get label() { return tr("Thinking", "사고"); },
       value: thinkingControl.current,
       inTrigger: false,
       options: plain(thinkingControl.levels),
@@ -130,15 +131,15 @@ export function ComposerSessionOptions({
   return (
     <div data-testid="composer-session-options" className={cn("flex items-center", dc.sessionOptionsWrap)}>
       {modelSections.length > 0 && (
-        <ComposerControlPill testId="composer-model-pill" label="Model" sections={modelSections} align={popoverAlign} />
+        <ComposerControlPill testId="composer-model-pill" label={tr("Model", "모델")} sections={modelSections} align={popoverAlign} />
       )}
       {modeSections.length > 0 && (
-        <ComposerControlPill testId="composer-mode-pill" label="Mode and permission" sections={modeSections} align={popoverAlign} />
+        <ComposerControlPill testId="composer-mode-pill" label={tr("Mode and permission", "모드 및 권한")} sections={modeSections} align={popoverAlign} />
       )}
       {tuneSections.length > 0 && (
         <ComposerControlPill
           testId="composer-tune-pill"
-          label="Session options"
+          label={tr("Session options", "세션 옵션")}
           sections={tuneSections}
           align={popoverAlign}
           icon={<SlidersHorizontal aria-hidden="true" className="size-3.5 shrink-0" />}

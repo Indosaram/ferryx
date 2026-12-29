@@ -6,6 +6,7 @@ import { OverflowMenu } from './controls';
 import { StatusGlyph } from './StatusGlyph';
 import type { StatusLineProps } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 /** The supervisor's one mark on every surface: the same robot the phone's tab shows. */
 export function SupervisorMark({ className }: { className?: string }) {
   return (
@@ -32,7 +33,7 @@ export function StatusLine({ summary, headline, detail, clear, paused, pausing, 
         </div>
         {/* Pause sits in the same "More" menu as on the desktop workspace and the phone. */}
         <OverflowMenu
-          label="More supervisor actions"
+          label={tr("More supervisor actions", "수퍼바이저 작업 더보기")}
           touch={touch}
           trigger={<Ellipsis aria-hidden className="size-4" />}
           items={[

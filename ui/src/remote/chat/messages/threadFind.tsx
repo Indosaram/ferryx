@@ -4,6 +4,7 @@ import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { isImeConfirmingKey } from "../imeKeys";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * Find in thread (t3code, docs/user/activity-log.md). One provider per thread:
  * Cmd/Ctrl+F opens the bar, Escape closes it, next/prev walk the matches, and
@@ -84,8 +85,8 @@ export function ThreadFindBar({ className }: { readonly className?: string } = {
         ref={inputRef}
         data-testid="thread-find-input"
         value={query}
-        placeholder="Find in thread"
-        aria-label="Find in thread"
+        placeholder={tr("Find in thread", "스레드에서 찾기")}
+        aria-label={tr("Find in thread", "스레드에서 찾기")}
         onChange={(event) => setQuery(event.target.value)}
         onKeyDown={(event) => {
           if (isImeConfirmingKey(event, false)) return;
@@ -109,7 +110,7 @@ export function ThreadFindBar({ className }: { readonly className?: string } = {
       <button
         type="button"
         data-testid="thread-find-prev"
-        aria-label="Previous match"
+        aria-label={tr("Previous match", "이전 결과")}
         onClick={prevMatch}
         className={cn(
           "flex items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -121,7 +122,7 @@ export function ThreadFindBar({ className }: { readonly className?: string } = {
       <button
         type="button"
         data-testid="thread-find-next"
-        aria-label="Next match"
+        aria-label={tr("Next match", "다음 결과")}
         onClick={nextMatch}
         className={cn(
           "flex items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -133,7 +134,7 @@ export function ThreadFindBar({ className }: { readonly className?: string } = {
       <button
         type="button"
         data-testid="thread-find-close"
-        aria-label="Close find"
+        aria-label={tr("Close find", "찾기 닫기")}
         onClick={closeFind}
         className={cn(
           "flex items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",

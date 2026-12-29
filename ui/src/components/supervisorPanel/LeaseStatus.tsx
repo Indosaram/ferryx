@@ -9,6 +9,7 @@ import { cn } from '../../lib/cn';
 import { isOpaqueMachineId } from '../../lib/machineLabel';
 import { leaseNotices, type SupervisorHubState } from '../../lib/supervisorModel';
 
+import { tr } from "../../mail/app/i18n/language";
 /** What an Adopt answers: the desktop IPC and the remote route both fit. */
 export type LeaseAdoptResult = { readonly kind: 'ok' } | { readonly kind: 'error'; readonly message: string };
 
@@ -146,7 +147,7 @@ export function StandbyCard({ hub, here, fallbackHolder, adoptArchived, touch, m
                 <button
                   type="button"
                   data-testid="supervisor-adopt-archived"
-                  aria-label={`Adopt ${goal.title}`}
+                  aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 채택`)}
                   aria-busy={adopting.has(goal.goalId) || undefined}
                   disabled={adopting.has(goal.goalId)}
                   onClick={() => void adopt(goal.goalId)}

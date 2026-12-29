@@ -5,7 +5,7 @@ import { ChevronLeft, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { cn } from "../../lib/cn";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { resolveMailLanguage, tr } from "../../mail/app/i18n/language";
 import { requestOpenPane } from "../../lib/openPaneRequest";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { ContinuedPane, SupervisorThread, SupervisorTurn, ThreadDetail } from "../../lib/supervisorChatTypes";
@@ -329,7 +329,7 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
     <ChatDensityProvider value={variant}>
       <section
         data-testid="supervisor-history"
-        aria-label="Supervisor history"
+        aria-label={tr("Supervisor history", "수퍼바이저 기록")}
         className="flex h-full min-h-0 min-w-0 flex-1 text-chat-foreground"
       >
         {mobile && selected ? null : list}

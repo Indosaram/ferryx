@@ -9,6 +9,7 @@ import { isOpaqueMachineId, relayHostMachineId } from "../../lib/machineLabel";
 import { computersText, isStandbyRole, leaseNotices, type ArchivedGoal, type HostNamer } from "../../lib/supervisorModel";
 import type { PhoneSupervisor } from "../home/usePhoneSupervisor";
 
+import { tr } from "../../mail/app/i18n/language";
 /** One thing the supervisor screen tells the owner, drawn as a supervisor message. */
 export type SupervisorNotice = {
   readonly key: string;
@@ -42,7 +43,7 @@ function AdoptableGoals({ goals, adopt }: { goals: readonly ArchivedGoal[]; adop
             <button
               type="button"
               data-testid="supervisor-adopt-archived"
-              aria-label={`Adopt ${goal.title}`}
+              aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 채택`)}
               aria-busy={lease.adopting.has(goal.goalId) || undefined}
               disabled={lease.adopting.has(goal.goalId)}
               onClick={() => void lease.adopt(goal.goalId)}

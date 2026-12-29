@@ -24,7 +24,7 @@ import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/un
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
 import { supervisorHolderAwayText, useHeldMessageDelivery } from '../../lib/supervisorPaneChat';
-import { resolveMailLanguage } from '../../mail/app/i18n/language';
+import { resolveMailLanguage, tr } from '../../mail/app/i18n/language';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
@@ -719,9 +719,9 @@ export function SupervisorPanelHost({
           size="sm"
           variant="ghost"
           data-testid="supervisor-details-toggle"
-          aria-label="Supervisor details"
+          aria-label={tr("Supervisor details", "수퍼바이저 상세")}
           aria-expanded={sidebarDetailsOpen}
-          title="Activity, memory and harnesses"
+          title={tr("Activity, memory and harnesses", "활동, 메모리, 하네스")}
           onClick={() => setSidebarDetailsOpen((open) => !open)}
           className={cn(
             'h-7 w-7 p-0 text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground',
@@ -731,7 +731,7 @@ export function SupervisorPanelHost({
           <PanelRight aria-hidden className="size-4" />
         </Button>
         <OverflowMenu
-          label="More supervisor actions"
+          label={tr("More supervisor actions", "수퍼바이저 작업 더보기")}
           trigger={<Ellipsis aria-hidden className="size-4" />}
           items={[
             {
@@ -831,7 +831,7 @@ export function SupervisorPanelHost({
           {holderBanner('card')}
           {call ? (
             <div data-testid="supervisor-call" className="flex min-h-9 items-center gap-2">
-              <span className="text-muted-foreground">Talk to the supervisor</span>
+              <span className="text-muted-foreground">{tr("Talk to the supervisor", "수퍼바이저와 대화")}</span>
               <SupervisorCallButton view={call.view} client={call.client} projectId={call.projectId} />
             </div>
           ) : null}
@@ -845,10 +845,10 @@ export function SupervisorPanelHost({
         <div className="flex flex-col gap-3">
           <LeaseNotices hub={hub.hub} here={here} />
           {holderBanner('card')}
-          {holderFailure ? null : <p className="text-muted-foreground">Loading supervisor…</p>}
+          {holderFailure ? null : <p className="text-muted-foreground">{tr("Loading supervisor…", "수퍼바이저 불러오는 중…")}</p>}
         </div>
       ) : (
-        <p className="text-muted-foreground">Loading supervisor…</p>
+        <p className="text-muted-foreground">{tr("Loading supervisor…", "수퍼바이저 불러오는 중…")}</p>
       )}
     </div>
   );

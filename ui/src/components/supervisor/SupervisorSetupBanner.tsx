@@ -22,6 +22,7 @@ import {
   type SetupStatus,
 } from "../../lib/supervisorSetupModel";
 
+import { tr } from "../../mail/app/i18n/language";
 export const MEMORY_IMPORT_LABEL = "Learn from my recent Claude, Codex and Ferryx sessions (only what I typed)";
 
 export type SupervisorSetupBannerProps = {
@@ -95,7 +96,7 @@ export function SupervisorSetupBanner({
   const primaryLabel =
     action.primary === "adopt"
       ? `Adopt ${status.adoptable} earlier job${status.adoptable === 1 ? "" : "s"}`
-      : (runLabel ?? "Finish setup");
+      : (runLabel ?? tr("Finish setup", "설정 완료"));
   const Icon = blocked ? AlertCircle : Sparkles;
 
   return (
@@ -103,7 +104,7 @@ export function SupervisorSetupBanner({
       data-testid="supervisor-setup-banner"
       data-kind={status.nextAction}
       data-readiness={readiness(status)}
-      aria-label="Supervisor setup"
+      aria-label={tr("Supervisor setup", "수퍼바이저 설정")}
       role={blocked ? "alert" : "status"}
       className={cn(
         "flex min-w-0 flex-col gap-2 rounded-md border px-3 py-2.5 leading-snug",
@@ -133,7 +134,7 @@ export function SupervisorSetupBanner({
             )}
           >
             <ChevronDown aria-hidden="true" className={cn("size-3.5 transition-transform", expanded ? "rotate-180" : null)} />
-            {expanded ? "Hide setup steps" : "Show setup steps"}
+            {expanded ? tr("Hide setup steps", "설정 단계 숨기기") : tr("Show setup steps", "설정 단계 보기")}
           </button>
           {expanded ? <SetupChecklist status={status} touch={touch} className="mt-1" /> : null}
         </div>
@@ -141,8 +142,8 @@ export function SupervisorSetupBanner({
           <button
             type="button"
             data-testid="supervisor-setup-dismiss"
-            aria-label="Not now"
-            title="Not now"
+            aria-label={tr("Not now", "나중에")}
+            title={tr("Not now", "나중에")}
             onClick={() => dismissSetupKind(status.nextAction)}
             className={cn(
               "flex shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",

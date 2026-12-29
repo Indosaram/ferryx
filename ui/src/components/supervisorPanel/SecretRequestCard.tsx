@@ -13,6 +13,7 @@ import {
   type SealedSecretEnvelope,
 } from "../../remote/secretSeal";
 
+import { tr } from "../../mail/app/i18n/language";
 export interface SecretRequestCardProps {
   /** The inbox item id the seal is bound to (the prompt id of an `inboxSecret` prompt). */
   readonly itemId: string;
@@ -35,20 +36,20 @@ function describeError(error: unknown): { code: string; message: string } {
   if (error instanceof SecretSealError && error.code === "WEBCRYPTO_UNAVAILABLE") {
     return {
       code: error.code,
-      message: "This browser cannot seal secrets. Approve it in the Ferryx mobile app (com.ferryx.mobile) instead.",
+      get message() { return tr("This browser cannot seal secrets. Approve it in the Ferryx mobile app (com.ferryx.mobile) instead.", "이 브라우저에서는 시크릿을 봉인할 수 없습니다. 대신 Ferryx 모바일 앱(com.ferryx.mobile)에서 승인하세요."); },
     };
   }
   if (error instanceof NativeSecretError) {
     const messages: Partial<Record<NativeSecretError["code"], string>> = {
-      USER_CANCELLED: "Cancelled. Nothing was shared.",
-      BIOMETRY_LOCKED: "Biometrics are locked. Unlock the device with its passcode, then try again.",
-      BIOMETRIC_UNAVAILABLE: "Set up Face ID or fingerprint unlock on this device to share saved secrets.",
-      SECRET_NOT_FOUND: "This secret is no longer saved on this device.",
+      get USER_CANCELLED() { return tr("Cancelled. Nothing was shared.", "취소했습니다. 아무것도 공유되지 않았습니다."); },
+      get BIOMETRY_LOCKED() { return tr("Biometrics are locked. Unlock the device with its passcode, then try again.", "생체 인식이 잠겨 있습니다. 기기 암호로 잠금을 해제한 후 다시 시도하세요."); },
+      get BIOMETRIC_UNAVAILABLE() { return tr("Set up Face ID or fingerprint unlock on this device to share saved secrets.", "저장된 시크릿을 공유하려면 이 기기에서 Face ID 또는 지문 잠금 해제를 설정하세요."); },
+      get SECRET_NOT_FOUND() { return tr("This secret is no longer saved on this device.", "이 시크릿은 더 이상 이 기기에 저장되어 있지 않습니다."); },
     };
-    return { code: error.code, message: messages[error.code] ?? "The secret could not be shared." };
+    return { code: error.code, message: messages[error.code] ?? tr("The secret could not be shared.", "시크릿을 공유하지 못했습니다.") };
   }
-  if (error instanceof SecretSealError) return { code: error.code, message: "The secret could not be sealed." };
-  return { code: "SHARE_FAILED", message: "The sealed secret could not be sent." };
+  if (error instanceof SecretSealError) return { code: error.code, get message() { return tr("The secret could not be sealed.", "시크릿을 봉인하지 못했습니다."); } };
+  return { code: "SHARE_FAILED", get message() { return tr("The sealed secret could not be sent.", "봉인된 시크릿을 보내지 못했습니다."); } };
 }
 
 /**
@@ -128,14 +129,14 @@ export function SecretRequestCard({ itemId, machineId, hostLabel, secretMeta, on
   const canShare = keyMatches && !busy && !done && (needsEntry ? hasValue : saved === true);
   const shareLabel = native
     ? saved === false
-      ? "Save and approve with Face ID / Biometrics"
-      : "Approve with Face ID / Biometrics"
-    : "Seal and share once";
+      ? tr("Save and approve with Face ID / Biometrics", "저장 후 Face ID / 생체 인식으로 승인")
+      : tr("Approve with Face ID / Biometrics", "Face ID / 생체 인식으로 승인")
+    : tr("Seal and share once", "봉인 후 한 번 공유");
 
   return (
     <section
       data-testid="secret-request-card"
-      aria-label={`Secret request: ${secretMeta.name}`}
+      aria-label={tr(`Secret request: ${secretMeta.name}`, `시크릿 요청: ${secretMeta.name}`)}
       className={cn(
         "flex flex-col gap-3 rounded-lg border border-border bg-card text-card-foreground",
         touch ? "p-4 text-phone-body" : "p-3 text-sm",
@@ -161,8 +162,8 @@ export function SecretRequestCard({ itemId, machineId, hostLabel, secretMeta, on
           <ShieldAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
           <span>
             {pinned === null
-              ? "This machine's key is not pinned on this device yet. Connect to it once before sharing secrets."
-              : "This machine's key does not match the one pinned on this device. Nothing will be shared."}
+              ? tr("This machine's key is not pinned on this device yet. Connect to it once before sharing secrets.", "이 머신의 키가 아직 이 기기에 고정되지 않았습니다. 시크릿을 공유하기 전에 한 번 연결하세요.")
+              : tr("This machine's key does not match the one pinned on this device. Nothing will be shared.", "이 머신의 키가 이 기기에 고정된 키와 일치하지 않습니다. 아무것도 공유되지 않습니다.")}
           </span>
         </p>
       )}
@@ -176,14 +177,14 @@ export function SecretRequestCard({ itemId, machineId, hostLabel, secretMeta, on
           {needsEntry && (
             <label className="flex flex-col gap-1">
               <span className="text-muted-foreground">
-                {native ? "Save this secret on this device" : "Manual one-time seal (not saved in browser)"}
+                {native ? tr("Save this secret on this device", "이 기기에 시크릿 저장") : tr("Manual one-time seal (not saved in browser)", "수동 일회성 봉인 (브라우저에 저장 안 함)")}
               </span>
               <input
                 ref={valueRef}
                 type="password"
                 autoComplete="off"
                 spellCheck={false}
-                aria-label={`Value for ${secretMeta.name}`}
+                aria-label={tr(`Value for ${secretMeta.name}`, `${secretMeta.name} 값`)}
                 disabled={!keyMatches || busy}
                 onChange={(event) => setHasValue(event.currentTarget.value.length > 0)}
                 className={cn(
@@ -210,7 +211,7 @@ export function SecretRequestCard({ itemId, machineId, hostLabel, secretMeta, on
                 touch ? "min-h-11" : "h-8",
               )}
             >
-              {busy ? "Sharing…" : shareLabel}
+              {busy ? tr("Sharing…", "공유 중…") : shareLabel}
             </button>
             <button
               type="button"

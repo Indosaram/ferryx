@@ -7,6 +7,7 @@ import { conversationAvailability } from "../../../lib/voiceConversation";
 import { coarsePointer, STOP_ARM_MS } from "./composerText";
 import { CHAT_COPY } from "../chatCopy";
 
+import { tr } from "../../../mail/app/i18n/language";
 /** The round icon button classes of the composer toolbar, sized for the chat density. */
 export function composerToolButtonClass(density: ChatDensity): string {
   return cn(
@@ -215,7 +216,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full border border-chat-border px-4 font-medium text-chat-foreground hover:bg-chat-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
                 >
                   <Square aria-hidden="true" className="size-3.5 fill-current" />
-                  <span>Interrupt</span>
+                  <span>{tr("Interrupt", "중단")}</span>
                 </button>
               )}
               {offersQueue && offersSteer && primaryFollowUp === "queue" && (
@@ -244,7 +245,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   <ListPlus aria-hidden="true" className="size-4" />
-                  <span>Queue</span>
+                  <span>{tr("Queue", "대기열")}</span>
                 </button>
               )}
               {primaryFollowUp === "steer" && (
@@ -258,7 +259,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   <CornerDownRight aria-hidden="true" className="size-4" />
-                  <span>Steer</span>
+                  <span>{tr("Steer", "끼어들기")}</span>
                 </button>
               )}
             </div>

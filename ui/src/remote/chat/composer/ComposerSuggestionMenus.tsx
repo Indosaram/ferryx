@@ -6,6 +6,7 @@ import type { ChipItem } from "./chipTypes";
 import type { ChipTrigger } from "./chips";
 import { slashCommandText } from "./composerText";
 
+import { tr } from "../../../mail/app/i18n/language";
 type SlashCommand = ReferenceComposerCapabilities["slashCommands"][number];
 
 /** The `/command` list and the `@` / `#` / `$` chip list, drawn at the top of the message card. */
@@ -25,7 +26,7 @@ export const ComposerSuggestionMenus: React.FC<{
               id="composer-slash-list"
               data-testid="composer-slash-list"
               role="listbox"
-              aria-label="Slash commands"
+              aria-label={tr("Slash commands", "슬래시 명령어")}
               className="flex flex-col gap-1 px-2 pt-2"
             >
               {slashOptions.map((command, index) => (
@@ -55,7 +56,7 @@ export const ComposerSuggestionMenus: React.FC<{
               id="composer-chip-menu"
               data-testid="composer-chip-menu"
               role="listbox"
-              aria-label="Context to attach"
+              aria-label={tr("Context to attach", "첨부할 컨텍스트")}
               className="flex flex-col gap-1 px-2 pt-2"
             >
               {chipMenu.items.map((item, index) => (

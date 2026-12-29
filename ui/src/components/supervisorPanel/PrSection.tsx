@@ -22,6 +22,7 @@ import {
 } from '../../lib/supervisorPanel/prLane';
 import type { TouchProps } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 export interface PrSectionProps extends TouchProps {
   view: PrLaneView;
   actions: PanelActions;
@@ -236,8 +237,8 @@ export function PrSection({ view, actions, touch, checks, status }: PrSectionPro
   const statusText = status ? prLaneStatusText(status) : null;
   if (statusText && status) {
     return (
-      <section aria-label="Pull requests" className="flex flex-col gap-2" data-testid="supervisor-prs">
-        <h2 className={cn('font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>Pull requests</h2>
+      <section aria-label={tr("Pull requests", "풀 리퀘스트")} className="flex flex-col gap-2" data-testid="supervisor-prs">
+        <h2 className={cn('font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>{tr("Pull requests", "풀 리퀘스트")}</h2>
         <p
           role={status.kind === 'no_pull_request' ? 'status' : 'alert'}
           data-testid="supervisor-prs-status"
@@ -251,9 +252,9 @@ export function PrSection({ view, actions, touch, checks, status }: PrSectionPro
   }
   if (view.rows.length === 0 && !view.outageLabel) return null;
   return (
-    <section aria-label="Pull requests" className="flex flex-col gap-2" data-testid="supervisor-prs">
+    <section aria-label={tr("Pull requests", "풀 리퀘스트")} className="flex flex-col gap-2" data-testid="supervisor-prs">
       <h2 className={cn('flex items-baseline gap-1.5 font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
-        <span className="flex-1">Pull requests</span>
+        <span className="flex-1">{tr("Pull requests", "풀 리퀘스트")}</span>
         <span className="tabular-nums">{view.rows.length}</span>
       </h2>
       {view.outageLabel ? (

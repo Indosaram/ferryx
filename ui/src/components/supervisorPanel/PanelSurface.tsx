@@ -33,6 +33,7 @@ import { sessionTriageChips } from '../../lib/supervisorPanel/triageChips';
 import { needsYouCount as countNeedsYou } from '../../lib/supervisorPanel/model';
 import type { ActionLogLine, GlyphState, MentionOption } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 export type PanelSurfaceProps = {
   snapshot: PanelSnapshot;
   actions: PanelActions;
@@ -225,7 +226,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
       <BlockerSummary blockers={silentBlockers} onOpen={actions.openSession} touch={touch} />
       <FeedbackLine feedback={feedback} touch={touch} />
       {needsYouCount > 0 ? (
-        <section aria-label="Needs you" className="flex flex-col gap-3">
+        <section aria-label={tr("Needs you", "확인 필요")} className="flex flex-col gap-3">
           <SectionHeading title={SUPERVISOR_COPY.needsYou} count={needsYouCount} touch={touch} />
           {view.decisions.map((decision) => (
             <LiveDecision
@@ -264,8 +265,8 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
       ) : null}
       </fieldset>
       {otherRows.length > 0 ? (
-        <section aria-label="Sessions" className="flex flex-col gap-1">
-          <SectionHeading title="Sessions" count={otherRows.length} touch={touch} />
+        <section aria-label={tr("Sessions", "세션")} className="flex flex-col gap-1">
+          <SectionHeading title={tr("Sessions", "세션")} count={otherRows.length} touch={touch} />
           {otherRows.map(sessionRow)}
         </section>
       ) : null}

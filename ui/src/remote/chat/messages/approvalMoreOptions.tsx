@@ -3,6 +3,7 @@ import { Ellipsis, TriangleAlert } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * "More approval options" (t3code ComposerPendingApprovalActions). Approve and
  * decline stay the two primary buttons; every wider decision a provider offers
@@ -20,11 +21,11 @@ export interface ApprovalExtraOption {
 
 /** The built-in wider choices, in the reference's own order. */
 export const DEFAULT_APPROVAL_EXTRA_OPTIONS: readonly ApprovalExtraOption[] = [
-  { decision: "cancel", label: "Cancel" },
+  { decision: "cancel", get label() { return tr("Cancel", "취소"); } },
   {
     decision: "acceptForSession",
-    label: "Always allow this session",
-    warning: "This lets the agent run similar commands without asking again until the session ends.",
+    get label() { return tr("Always allow this session", "이 세션에서 항상 허용"); },
+    get warning() { return tr("This lets the agent run similar commands without asking again until the session ends.", "세션이 끝날 때까지 에이전트가 비슷한 명령을 다시 묻지 않고 실행할 수 있습니다."); },
   },
 ];
 
@@ -68,7 +69,7 @@ export const ApprovalMoreOptionsMenu: React.FC<{
       <button
         type="button"
         data-testid="approval-more-options"
-        aria-label="More approval options"
+        aria-label={tr("More approval options", "추가 승인 옵션")}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -80,7 +81,7 @@ export const ApprovalMoreOptionsMenu: React.FC<{
         )}
       >
         <Ellipsis aria-hidden="true" className="size-4 shrink-0" />
-        <span>More approval options</span>
+        <span>{tr("More approval options", "추가 승인 옵션")}</span>
       </button>
       {open && (
         <div

@@ -10,6 +10,7 @@ import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/
 import type { LegacyGoal } from '../../lib/supervisorPanel/legacyGoals';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
 
+import { tr } from "../../mail/app/i18n/language";
 /** How long an answer or a stop waits before it is sent, so a slip can be taken back. */
 export const ACTION_GRACE_MS = 3000;
 
@@ -364,10 +365,10 @@ export function StopControl({
         <span role="status" className={cn('tabular-nums text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
           {`${SUPERVISOR_COPY.stopping} in ${grace.secondsLeft}s`}
         </span>
-        <button type="button" aria-label={`Cancel stopping ${title}`} onClick={grace.cancel} className={cn(STOP_BUTTON, size, 'bg-secondary text-foreground hover:bg-accent')}>
+        <button type="button" aria-label={tr(`Cancel stopping ${title}`, `${title} 중지 취소`)} onClick={grace.cancel} className={cn(STOP_BUTTON, size, 'bg-secondary text-foreground hover:bg-accent')}>
           {SUPERVISOR_COPY.cancel}
         </button>
-        <button type="button" aria-label={`Stop ${title} now`} onClick={grace.flush} className={cn(STOP_BUTTON, size, 'bg-status-warning-container text-status-warning-on')}>
+        <button type="button" aria-label={tr(`Stop ${title} now`, `${title} 지금 중지`)} onClick={grace.flush} className={cn(STOP_BUTTON, size, 'bg-status-warning-container text-status-warning-on')}>
           Now
         </button>
       </span>
@@ -376,7 +377,7 @@ export function StopControl({
   return (
     <button
       type="button"
-      aria-label={`Stop ${title}`}
+      aria-label={tr(`Stop ${title}`, `${title} 중지`)}
       onClick={() =>
         grace.queue(true, () => {
           const call = onStop();

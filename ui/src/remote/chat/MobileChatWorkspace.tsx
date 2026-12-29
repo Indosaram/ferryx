@@ -65,6 +65,7 @@ import {
   type TimelineViewportSnapshot,
 } from "./workspace/timelineScrollAnchoring";
 import { CHAT_COPY } from "./chatCopy";
+import { tr } from "../../mail/app/i18n/language";
 export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
 
 /**
@@ -253,7 +254,7 @@ export interface MobileChatWorkspaceProps {
   readonly streamFooter?: React.ReactNode;
   /** Optional test id override for the scrollable message stream container. */
   readonly streamTestId?: string;
-  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label="Turn feed"). */
+  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label={tr("Turn feed", "턴 피드")}). */
   readonly streamRole?: React.AriaRole;
   readonly streamAriaLabel?: string;
   /** Optional test id / label overrides for the header back button. */
@@ -1339,7 +1340,7 @@ const MobileChatWorkspaceBody: React.FC<
                 )}
               >
                 <ArrowDown aria-hidden="true" className="size-4" />
-                <span>Scroll to latest</span>
+                <span>{tr("Scroll to latest", "최신으로 스크롤")}</span>
               </button>
             </div>
           )}

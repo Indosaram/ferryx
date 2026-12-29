@@ -16,7 +16,7 @@ import type { ActionKind } from '../../lib/supervisorPanel/contract';
 import { cn } from '../../lib/cn';
 import { SUPERVISOR_COPY } from './copy';
 import type { ActionLogLine, ActionLogProps } from './types';
-import { localized, resolveMailLanguage } from '../../mail/app/i18n/language';
+import { localized, resolveMailLanguage, tr } from '../../mail/app/i18n/language';
 
 const LINK =
   'rounded-sm text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
@@ -71,7 +71,7 @@ export function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: 
           <p className="min-w-0 flex-1 pt-0.5">
             <span className="font-medium text-foreground">{line.summary}</span>
             {line.unverified ? (
-              <span className="ml-1.5 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Unverified</span>
+              <span className="ml-1.5 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">{tr("Unverified", "미확인")}</span>
             ) : null}
           </p>
           <span className="shrink-0 whitespace-nowrap pt-0.5 text-xs tabular-nums" title={line.timeLabel}>

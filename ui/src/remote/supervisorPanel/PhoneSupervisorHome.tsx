@@ -68,7 +68,7 @@ import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { SupervisorNotice } from "./leaseFeed";
 import type { PanelState } from "./usePhonePanel";
 import { isHostUnknownError, userFacingError } from "../userFacingError";
-import { localized } from "../../mail/app/i18n/language";
+import { localized, tr } from "../../mail/app/i18n/language";
 import { CHAT_COPY } from "../chat/chatCopy";
 
 const PHONE_COPY = localized({
@@ -170,7 +170,7 @@ function SubviewHeader({ title, onBack, action }: { title: string; onBack: () =>
   return (
     <header className="flex min-h-11 items-center justify-between gap-2">
       <div className="-ml-2 flex min-w-0 flex-1 items-center gap-0.5">
-        <button type="button" aria-label="Back to Supervisor" onClick={onBack} className={HOME_HEADER_ICON}>
+        <button type="button" aria-label={tr("Back to Supervisor", "수퍼바이저로 돌아가기")} onClick={onBack} className={HOME_HEADER_ICON}>
           <ChevronLeft aria-hidden className="size-6" />
         </button>
         <h1 className="min-w-0 truncate text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">{title}</h1>
@@ -387,7 +387,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const pending = triage.pending.has(sessionRef);
     return (
       <OverflowMenu
-        label={`Session triage for ${title}`}
+        label={tr(`Session triage for ${title}`, `${title} 세션 분류`)}
         touch
         triggerTestId="session-triage-menu"
         trigger={<Ellipsis aria-hidden className="size-4" />}
@@ -453,7 +453,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       onSelect: () => void controls.togglePause(),
     });
   }
-  if (onStartSession) supervisorMenu.push({ label: "New session", icon: <Plus aria-hidden className="size-4" />, onSelect: onStartSession });
+  if (onStartSession) supervisorMenu.push({ get label() { return tr("New session", "새 세션"); }, icon: <Plus aria-hidden className="size-4" />, onSelect: onStartSession });
   if (chatFirst && view) {
     supervisorMenu.push(
       { label: `${SUPERVISOR_COPY.allSessions} (${allSessions.length})`, icon: <Layers aria-hidden className="size-4" />, onSelect: () => goSessions("all"), testId: "phone-supervisor-open-sessions" },
@@ -469,9 +469,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   }
   // The app's own settings live behind the profile button, apart from what the supervisor does.
   const profileMenu: MenuItem[] = [];
-  if (onOpenAppearance) profileMenu.push({ label: "Appearance", icon: <Palette aria-hidden className="size-4" />, onSelect: onOpenAppearance });
+  if (onOpenAppearance) profileMenu.push({ get label() { return tr("Appearance", "모양"); }, icon: <Palette aria-hidden className="size-4" />, onSelect: onOpenAppearance });
   if (onOpenAccount) {
-    profileMenu.push({ label: "Account", icon: <UserRound aria-hidden className="size-4" />, onSelect: onOpenAccount, testId: "account-open" });
+    profileMenu.push({ get label() { return tr("Account", "계정"); }, icon: <UserRound aria-hidden className="size-4" />, onSelect: onOpenAccount, testId: "account-open" });
   }
 
   const renderSessionRow = (item: UnifiedSessionItem, idx: number) => {
@@ -518,8 +518,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const homeBody = () => {
     if (state.kind === "loading") {
       return (
-        <div data-testid="phone-panel-loading" role="status" aria-label="Checking your computers…" className="flex flex-col gap-3">
-          <p className="px-1 text-sm text-chat-foreground-secondary">Checking your computers…</p>
+        <div data-testid="phone-panel-loading" role="status" aria-label={tr("Checking your computers…", "컴퓨터 확인 중…")} className="flex flex-col gap-3">
+          <p className="px-1 text-sm text-chat-foreground-secondary">{tr("Checking your computers…", "컴퓨터 확인 중…")}</p>
           {[0, 1].map((i) => (
             <div key={i} className="h-24 animate-pulse rounded-[20px] bg-chat-surface-raised motion-reduce:animate-none" />
           ))}
@@ -683,7 +683,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           </section>
         ) : null}
 
-        <nav aria-label="Supervisor sections" className="overflow-hidden rounded-xl bg-chat-surface-raised">
+        <nav aria-label={tr("Supervisor sections", "수퍼바이저 섹션")} className="overflow-hidden rounded-xl bg-chat-surface-raised">
           {navRow("phone-supervisor-open-sessions", <Layers aria-hidden className="size-4" />, SUPERVISOR_COPY.allSessions, allSessions.length, () => goSessions("all"), 0)}
           {navRow(
             "phone-supervisor-open-activity",
@@ -746,7 +746,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             />
           ) : null}
           <OverflowMenu
-            label="More supervisor actions"
+            label={tr("More supervisor actions", "수퍼바이저 작업 더보기")}
             touch
             triggerTestId="phone-supervisor-more"
             triggerClassName={HOME_HEADER_ICON}
@@ -757,7 +757,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             <button
               type="button"
               data-testid="account-open"
-              aria-label="Account"
+              aria-label={tr("Account", "계정")}
               onClick={onOpenAccount}
               className={HOME_HEADER_ICON}
             >
@@ -765,7 +765,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             </button>
           ) : (
             <OverflowMenu
-              label="Profile and settings"
+              label={tr("Profile and settings", "프로필 및 설정")}
               touch
               triggerTestId="phone-profile-menu"
               triggerClassName={HOME_HEADER_ICON}
@@ -932,10 +932,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       notices.push(notice("feedback:" + feedback.notice, <p role="status" className={noticeText}>{feedback.notice}</p>));
     }
     const resumeBar = resume ? (
-      <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
+      <aside aria-label={tr("Open session", "세션 열기")} className="shrink-0 border-t border-chat-border bg-chat-header">
         <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-5")}>
           <span className="min-w-0 flex-1 truncate text-sm">
-            <span className="text-chat-foreground-secondary">Back to </span>
+            <span className="text-chat-foreground-secondary">{tr("Back to", "돌아가기:")} </span>
             <span className="font-medium text-chat-foreground">{resume.title}</span>
           </span>
           <span className="min-w-0 max-w-[40%] truncate text-xs text-chat-foreground-secondary">{resume.subtitle}</span>
@@ -984,7 +984,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 Checking your computers…
               </p>
             ) : null}
-            <ol role="log" aria-label="Supervisor messages" className="mx-auto flex w-full max-w-[672px] flex-col gap-5 py-4">
+            <ol role="log" aria-label={tr("Supervisor messages", "수퍼바이저 메시지")} className="mx-auto flex w-full max-w-[672px] flex-col gap-5 py-4">
               {[...notices]
                 .sort((a, b) => a.atMs - b.atMs)
                 .map((entry) => (
@@ -1021,7 +1021,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   onBack={back}
                   action={
                     onStartSession ? (
-                      <button type="button" aria-label="Start a session" onClick={onStartSession} className={cn(HOME_HEADER_ICON, "-mr-1")}>
+                      <button type="button" aria-label={tr("Start a session", "세션 시작")} onClick={onStartSession} className={cn(HOME_HEADER_ICON, "-mr-1")}>
                         <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
                           <Plus aria-hidden className="size-[18px]" />
                         </span>
@@ -1029,7 +1029,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                     ) : undefined
                   }
                 />
-                <div role="tablist" aria-label="Filter sessions" className="grid grid-cols-3 rounded-lg bg-chat-surface p-0.5">
+                <div role="tablist" aria-label={tr("Filter sessions", "세션 필터")} className="grid grid-cols-3 rounded-lg bg-chat-surface p-0.5">
                   {(
                     [
                       ["all", `${PHONE_COPY.all} · ${allSessions.length}`],
@@ -1091,8 +1091,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                     </div>
                   </section>
                 ) : null}
-                <section aria-label="Earlier today" className="flex flex-col gap-1.5">
-                  {view.log.all.length > 0 ? <h2 className={GROUP_HEADING}>Earlier today</h2> : null}
+                <section aria-label={tr("Earlier today", "오늘 이전")} className="flex flex-col gap-1.5">
+                  {view.log.all.length > 0 ? <h2 className={GROUP_HEADING}>{tr("Earlier today", "오늘 이전")}</h2> : null}
                   {view.log.all.length === 0 ? (
                     <p className="rounded-xl bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
                       {SUPERVISOR_COPY.doneTodayEmpty}
@@ -1106,7 +1106,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                             <p className="text-phone-body leading-snug text-chat-foreground">
                               {entry.summary}
                               {entry.unverified ? (
-                                <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Unverified</span>
+                                <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">{tr("Unverified", "미확인")}</span>
                               ) : null}
                             </p>
                             <p className="mt-0.5 text-xs text-chat-foreground-secondary">
@@ -1164,10 +1164,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         </div>
       ) : null}
       {resume ? (
-        <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
+        <aside aria-label={tr("Open session", "세션 열기")} className="shrink-0 border-t border-chat-border bg-chat-header">
           <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-5")}>
             <span className="min-w-0 flex-1 truncate text-sm">
-              <span className="text-chat-foreground-secondary">Back to </span>
+              <span className="text-chat-foreground-secondary">{tr("Back to", "돌아가기:")} </span>
               <span className="font-medium text-chat-foreground">{resume.title}</span>
             </span>
             <span className="min-w-0 max-w-[40%] truncate text-xs text-chat-foreground-secondary">{resume.subtitle}</span>

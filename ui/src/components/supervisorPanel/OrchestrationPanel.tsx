@@ -19,7 +19,7 @@ import type { HubMessenger } from "../../lib/supervisorModel";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
 import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
-import { localized } from "../../mail/app/i18n/language";
+import { localized, tr } from "../../mail/app/i18n/language";
 
 const ORCHESTRATION_EN = {
   title: "Agents and parts",
@@ -223,7 +223,7 @@ export function OrchestrationPanel({
               {view.parents.map((parent) => (
                 <li key={parent.goalId} data-testid="orchestration-goal" className="rounded-xl border border-border bg-card p-3">
                   <GoalLines goal={parent} label={label} />
-                  <ul aria-label={`Parts of ${parent.title}`} className="mt-2 flex flex-col gap-2 border-l border-border pl-3">
+                  <ul aria-label={tr(`Parts of ${parent.title}`, `${parent.title}의 하위 작업`)} className="mt-2 flex flex-col gap-2 border-l border-border pl-3">
                     {parent.parts.map((part) => (
                       <li key={part.goalId} data-testid="orchestration-part">
                         <GoalLines goal={part} label={label} tag={part.role === "review" ? "Review" : part.key} />
@@ -298,7 +298,7 @@ export function OrchestrationPanel({
                   <li key={messenger.id} data-testid="orchestration-messenger">
                     <p className="font-semibold text-foreground">{messenger.id}</p>
                     <p className="text-muted-foreground">
-                      {messenger.buttons ? "Answers with buttons" : "Answers by number"}
+                      {messenger.buttons ? tr("Answers with buttons", "버튼으로 응답") : tr("Answers by number", "번호로 응답")}
                       {messenger.maxText === null ? "" : `; up to ${messenger.maxText.toLocaleString("en-US")} characters per message`}
                     </p>
                   </li>
@@ -365,7 +365,7 @@ function abilities(harness: OrchestrationHarness): string {
     harness.mcp ? "MCP tools" : null,
   ].filter(Boolean);
   const models = harness.models.length > 0 ? `; models: ${harness.models.join(", ")}` : "";
-  return `${named.length > 0 ? `Supports ${named.join(", ")}` : "Reports no extra abilities"}${models}`;
+  return `${named.length > 0 ? `Supports ${named.join(", ")}` : tr("Reports no extra abilities", "추가 기능 없음")}${models}`;
 }
 
 function Harnesses({ view, save, pending, control, button }: SettingsProps & { button: string }) {
@@ -508,7 +508,7 @@ function TextSetting({
         <span>{label}</span>
         <input className={cn(control, "min-w-0 max-w-full")} placeholder={placeholder} value={draft} onChange={(event) => setDraft(event.target.value)} />
       </label>
-      <button type="submit" aria-label={`Save ${label}`} disabled={disabled || next === value} className={button}>
+      <button type="submit" aria-label={tr(`Save ${label}`, `${label} 저장`)} disabled={disabled || next === value} className={button}>
         Save
       </button>
     </form>
@@ -548,15 +548,15 @@ function Limits({ view, save, pending, control, button, label }: SettingsProps &
             setAccountId("");
           }}
         >
-          <select aria-label="Harness for an account limit" className={control} value={harnessId} onChange={(event) => setHarnessId(event.target.value)}>
-            <option value="">Harness…</option>
+          <select aria-label={tr("Harness for an account limit", "계정 한도용 하네스")} className={control} value={harnessId} onChange={(event) => setHarnessId(event.target.value)}>
+            <option value="">{tr("Harness…", "하네스…")}</option>
             {view.harnesses.map((harness) => (
               <option key={harness.id} value={harness.id}>
                 {harness.label}
               </option>
             ))}
           </select>
-          <input aria-label="Account id" placeholder="Account id" className={cn(control, "w-32 min-w-0 flex-1")} value={accountId} onChange={(event) => setAccountId(event.target.value)} />
+          <input aria-label={tr("Account id", "계정 ID")} placeholder={tr("Account id", "계정 ID")} className={cn(control, "w-32 min-w-0 flex-1")} value={accountId} onChange={(event) => setAccountId(event.target.value)} />
           <button type="submit" disabled={pending || !harnessId || !accountId.trim()} className={button}>
             Add account limit
           </button>
@@ -571,9 +571,9 @@ function Rules({ view, save, pending, control }: SettingsProps) {
   return (
     <>
       <label className="flex flex-wrap items-center justify-between gap-2 text-foreground">
-        <span>Project</span>
+        <span>{tr("Project", "프로젝트")}</span>
         <select className={cn(control, "max-w-full")} value={projectId} onChange={(event) => setProjectId(event.target.value)}>
-          <option value="">Every project</option>
+          <option value="">{tr("Every project", "모든 프로젝트")}</option>
           {view.projects.map((project) => (
             <option key={project.projectId} value={project.projectId}>
               {project.name}
@@ -592,10 +592,10 @@ function Rules({ view, save, pending, control }: SettingsProps) {
               save({ op: "setRule", projectId, action, decision: (event.target.value || null) as RuleDecision | null })
             }
           >
-            <option value="">{projectId ? "Same as every project" : "Ask (default)"}</option>
-            <option value="allow">Allow</option>
-            <option value="ask">Ask</option>
-            <option value="deny">Deny</option>
+            <option value="">{projectId ? tr("Same as every project", "모든 프로젝트와 동일") : tr("Ask (default)", "묻기(기본값)")}</option>
+            <option value="allow">{tr("Allow", "허용")}</option>
+            <option value="ask">{tr("Ask", "묻기")}</option>
+            <option value="deny">{tr("Deny", "거부")}</option>
           </select>
         </label>
       ))}

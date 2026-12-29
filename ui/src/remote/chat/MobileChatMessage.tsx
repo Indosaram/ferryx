@@ -48,6 +48,7 @@ import type {
 } from "./referenceTypes";
 import { CHAT_COPY } from "./chatCopy";
 
+import { tr } from "../../mail/app/i18n/language";
 export interface MobileChatMessageProps {
   id: string;
   role: "user" | "assistant" | "system";
@@ -270,7 +271,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     const controller = new AbortController();
     menuAbortRef.current = controller;
     const items: NativeMenuEntry[] = [
-      { kind: "item", id: "copy", label: "Copy Message" },
+      { kind: "item", id: "copy", get label() { return tr("Copy Message", "메시지 복사"); } },
     ];
     void openContextMenu(
       "cmd_native_popup_menu",
@@ -279,7 +280,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
       (actionId) => {
         if (actionId === "copy") void copyTextToClipboard(copyText);
       },
-      { signal: controller.signal, ariaLabel: "Message actions" },
+      { signal: controller.signal, get ariaLabel() { return tr("Message actions", "메시지 작업"); } },
     ).catch(() => undefined);
   };
 
@@ -359,7 +360,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     } else if (activityState) {
       const statusText =
         activityState === "waiting_for_input"
-          ? "Waiting for you"
+          ? tr("Waiting for you", "응답 대기 중")
           : activityState === "thinking"
             ? "Thinking"
             : "Working";
@@ -467,7 +468,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                   className="mt-1 flex items-center gap-1.5 text-xs text-chat-foreground-secondary"
                 >
                   <Loader2 aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />
-                  {pendingLabel ?? "Sending…"}
+                  {pendingLabel ?? tr("Sending…", "보내는 중…")}
                 </span>
               )}
               {attachments.length > 0 && (

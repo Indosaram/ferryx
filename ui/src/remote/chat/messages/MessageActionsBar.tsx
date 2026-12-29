@@ -5,6 +5,7 @@ import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { CHAT_COPY } from "../chatCopy";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * The quiet row under a turn: its time and a copy button that morphs into a check. On a desktop
  * pane it stays out of the way until the turn is hovered or focused; on a phone it is always
@@ -75,7 +76,7 @@ export const MessageActionsBar: React.FC<{
         )}
       </button>
       <span role="status" className="sr-only">
-        {copied ? "Message copied" : copyFailed ? "Couldn't copy the message" : ""}
+        {copied ? tr("Message copied", "메시지를 복사했습니다") : copyFailed ? tr("Couldn't copy the message", "메시지를 복사하지 못했습니다") : ""}
       </span>
     </div>
   );

@@ -2,10 +2,11 @@ import { cn } from '../../lib/cn';
 import { SupervisorMark } from './StatusLine';
 import type { SetupCardProps } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 export function SetupCard({ computer, touch, onTurnOn, pending, error, blocked }: SetupCardProps) {
   return (
     <section
-      aria-label="Supervisor setup"
+      aria-label={tr("Supervisor setup", "수퍼바이저 설정")}
       data-testid="setup-card"
       className={cn(
         'flex flex-col gap-3',

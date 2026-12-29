@@ -13,6 +13,7 @@ import {
 import type { VoiceCallPort, VoiceCallStatus } from "../../lib/voiceCall";
 import { conversationAvailability, runConversationTurn, type ConversationTurn, type ConversationHost } from "../../lib/voiceConversation";
 
+import { tr } from "../../mail/app/i18n/language";
 /** The seam the composer needs to draw a talk button; the surface supplies the port and its send. */
 export type VoiceConversationProps = VoiceConversationButtonProps;
 
@@ -194,7 +195,7 @@ export function VoiceConversationButton({
     } catch (caught) {
       busy.current = false;
       if (mounted.current) {
-        setError(caught instanceof Error ? caught.message : "Live voice could not start.");
+        setError(caught instanceof Error ? caught.message : tr("Live voice could not start.", "실시간 음성을 시작할 수 없습니다."));
         setPhase("idle");
       }
     }
@@ -224,7 +225,7 @@ export function VoiceConversationButton({
         if (result.turn) onTurn?.(result.turn);
       } while (loopActive.current && mounted.current);
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : "The voice turn failed.";
+      const message = caught instanceof Error ? caught.message : tr("The voice turn failed.", "음성 응답에 실패했습니다.");
       if (mounted.current && !(message === "nothing-recorded" && !loopActive.current)) {
         setError(message);
       }
@@ -249,22 +250,22 @@ export function VoiceConversationButton({
   const active = phase === "recording" || phase === "playing" || phase === "live";
   const label =
     phase === "live"
-      ? "Stop live voice"
+      ? tr("Stop live voice", "실시간 음성 중지")
       : phase === "recording"
-        ? "Stop recording"
+        ? tr("Stop recording", "녹음 중지")
         : phase === "playing"
-          ? "Stop playback"
+          ? tr("Stop playback", "재생 중지")
           : useLiveNow
-            ? "Start live voice conversation"
+            ? tr("Start live voice conversation", "실시간 음성 대화 시작")
             : handsFree
-              ? "Start hands-free voice conversation"
-              : "Talk to this conversation";
+              ? tr("Start hands-free voice conversation", "핸즈프리 음성 대화 시작")
+              : tr("Talk to this conversation", "이 대화에 음성으로 말하기");
   const title =
     unavailable ??
     (phase === "live"
-      ? "Stop live voice conversation"
+      ? tr("Stop live voice conversation", "실시간 음성 대화 중지")
       : phase === "recording"
-        ? "Stop and send what you said"
+        ? tr("Stop and send what you said", "중지하고 말한 내용 보내기")
         : label);
 
   const showModeToggle = liveAvailable || continuous !== undefined;
@@ -276,7 +277,7 @@ export function VoiceConversationButton({
           <button
             type="button"
             data-testid="voice-conversation-live-toggle"
-            aria-label={liveAvailable ? "Toggle live voice mode" : "Toggle continuous hands-free voice"}
+            aria-label={liveAvailable ? tr("Toggle live voice mode", "실시간 음성 모드 전환") : tr("Toggle continuous hands-free voice", "연속 핸즈프리 음성 전환")}
             aria-pressed={handsFree}
             disabled={disabled || active || phase === "working"}
             onClick={() => setHandsFree((current) => !current)}
@@ -288,7 +289,7 @@ export function VoiceConversationButton({
             )}
           >
             <Radio aria-hidden="true" className="size-3" />
-            <span>{liveAvailable ? "Live" : "Hands-free"}</span>
+            <span>{liveAvailable ? tr("Live", "실시간") : tr("Hands-free", "핸즈프리")}</span>
           </button>
         ) : null}
         <button
@@ -328,7 +329,7 @@ export function VoiceConversationButton({
             ? liveCaption
             : liveProvider
               ? `${liveVoiceProviderLabel(liveProvider)} listening…`
-              : "Live listening…"}
+              : tr("Live listening…", "실시간 듣는 중…")}
         </span>
       ) : null}
       {error !== null && (

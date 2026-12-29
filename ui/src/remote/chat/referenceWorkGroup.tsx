@@ -4,6 +4,7 @@ import { cn } from "../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import type { ReferencePart, ReferencePayloadRef, ReferenceTaskResult, ReferenceTurnMeta } from "./referenceTypes";
 
+import { tr } from "../../mail/app/i18n/language";
 export interface ReferenceWorkMember {
   readonly part: ReferencePart;
   readonly index: number;
@@ -209,11 +210,11 @@ export function referenceActionCategoryOfTool(name: string): ReferenceActionCate
 }
 
 const CATEGORY_PHRASES: Record<ReferenceActionCategory, { verb: string; noun: string }> = {
-  commands: { verb: "Ran", noun: "command" },
-  fileChanges: { verb: "Edited", noun: "file" },
-  orchestration: { verb: "Ran", noun: "task" },
-  reads: { verb: "Read", noun: "file" },
-  other: { verb: "Used", noun: "tool" },
+  commands: { get verb() { return tr("Ran", "실행함"); }, noun: "command" },
+  fileChanges: { get verb() { return tr("Edited", "편집함"); }, noun: "file" },
+  orchestration: { get verb() { return tr("Ran", "실행함"); }, noun: "task" },
+  reads: { get verb() { return tr("Read", "읽음"); }, noun: "file" },
+  other: { get verb() { return tr("Used", "사용함"); }, noun: "tool" },
 };
 
 function categoryPhrase(category: ReferenceActionCategory, count: number): string {
@@ -432,7 +433,7 @@ export function ReferenceWorkGroup({
             <span className={cn(running && "text-chat-foreground-tertiary")}>{running ? `· ${label}` : label}</span>
           )}
         </span>
-        {running && <span className="sr-only">Running</span>}
+        {running && <span className="sr-only">{tr("Running", "실행 중")}</span>}
         {status ? <ReferenceStatusBadge status={status} /> : null}
       </button>
       <div

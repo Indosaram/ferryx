@@ -14,6 +14,7 @@ import { OverflowMenu, StopControl, openSupervisorMenuItems, useGraceAction, typ
 import { StatusGlyph } from './StatusGlyph';
 import type { HandlingRowProps, SessionRowProps } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 const ROW_BASE =
   'flex min-w-0 flex-1 items-start gap-2.5 rounded-lg px-2 py-1.5 text-left text-[13px] transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
@@ -84,7 +85,7 @@ export function SnoozedPill({ label }: { label: string }) {
 export function HeldDraftIndicator({ heldDraft, touch }: { heldDraft: HeldDraftControls; touch?: boolean }) {
   return (
     <div data-testid="held-draft" className={cn('flex flex-wrap items-center gap-2 px-2 text-xs text-muted-foreground', touch && 'text-sm')}>
-      <span className={cn(PILL, 'bg-primary/10 text-foreground')}>Held: draft active</span>
+      <span className={cn(PILL, 'bg-primary/10 text-foreground')}>{tr("Held: draft active", "보류: 초안 작성 중")}</span>
       {heldDraft.unknown ? (
         <button
           type="button"
@@ -204,7 +205,7 @@ export function SessionRow({
       {trailing}
       {items.length > 0 ? (
         <OverflowMenu
-          label={`Actions for ${title}`}
+          label={tr(`Actions for ${title}`, `${title} 작업`)}
           touch={touch}
           trigger={<span aria-hidden="true">⋯</span>}
           triggerClassName={cn('rounded-md px-2', touch ? 'min-h-11 min-w-11 text-base' : 'min-h-8 min-w-8 text-sm')}

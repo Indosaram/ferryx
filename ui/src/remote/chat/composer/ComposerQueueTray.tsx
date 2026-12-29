@@ -19,7 +19,7 @@ import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import type { HeldMessage } from "../referenceQueue";
 import type { ScheduledSendRow } from "../scheduledSendQueue";
 import { queueReasonHold } from "../../../lib/queueReasons";
-import { localized } from "../../../mail/app/i18n/language";
+import { localized, tr } from "../../../mail/app/i18n/language";
 import type { ReferenceFileReceipt } from "../referenceTypes";
 import { isImeConfirmingKey } from "../imeKeys";
 import { isPromptTooLong, promptLengthMessage } from "./composerLimits";
@@ -177,7 +177,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
           className="flex items-center gap-2 px-3 pt-2 pb-1 text-xs text-chat-danger"
         >
           <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
-          <span>This draft could not be saved on this device. It stays here until you send it.</span>
+          <span>{tr("This draft could not be saved on this device. It stays here until you send it.", "이 초안을 이 기기에 저장하지 못했습니다. 보낼 때까지 여기에 남아 있습니다.")}</span>
         </div>
       )}
       {warning !== null && (
@@ -548,7 +548,7 @@ export const ComposerStashMenu: React.FC<{
             <div
               data-testid="composer-stash-menu"
               role="menu"
-              aria-label="Stashed prompts"
+              aria-label={tr("Stashed prompts", "보관된 프롬프트")}
               className="flex flex-col gap-1 px-2 pt-2"
             >
               {stashes.map((entry) => (
@@ -648,7 +648,7 @@ export const ComposerCitationChips: React.FC<{
                   {citationEdit !== null && citationEdit.index === index ? (
                     <input
                       data-testid={`citation-comment-input-${index}`}
-                      aria-label="Citation comment"
+                      aria-label={tr("Citation comment", "인용 코멘트")}
                       autoFocus
                       value={citationEdit.comment}
                       onChange={(event) => setCitationEdit({ index, comment: event.currentTarget.value })}
@@ -669,7 +669,7 @@ export const ComposerCitationChips: React.FC<{
                     <button
                       type="button"
                       data-testid={`citation-comment-save-${index}`}
-                      aria-label="Save citation comment"
+                      aria-label={tr("Save citation comment", "인용 코멘트 저장")}
                       onClick={saveCitationComment}
                       className={cn(
                         "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -682,7 +682,7 @@ export const ComposerCitationChips: React.FC<{
                     <button
                       type="button"
                       data-testid={`citation-comment-edit-${index}`}
-                      aria-label={span.comment.length > 0 ? "Edit citation comment" : "Add citation comment"}
+                      aria-label={span.comment.length > 0 ? tr("Edit citation comment", "인용 댓글 편집") : tr("Add citation comment", "인용 댓글 추가")}
                       onClick={() => setCitationEdit({ index, comment: span.comment })}
                       className={cn(
                         "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",

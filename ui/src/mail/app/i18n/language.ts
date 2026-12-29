@@ -54,6 +54,11 @@ export function localized<T extends object>(copies: Readonly<Record<MailLanguage
   });
 }
 
+/** One phrase in the language current at the call: for words used in a single place. */
+export function tr(en: string, ko: string): string {
+  return resolveMailLanguage() === "ko" ? ko : en;
+}
+
 /** BCP 47 locale for Intl formatters in the given mail language. */
 export function intlLocale(language: string | undefined): string {
   return language === "ko" ? "ko-KR" : "en-US";

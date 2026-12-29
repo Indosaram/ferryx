@@ -2,7 +2,7 @@
 // models, then one logo per harness), a search field over every harness, the open harness's models
 // under their provider, and a vertical effort slider on the right. Choosing keeps the panel open.
 import * as SliderPrimitive from "@radix-ui/react-slider";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { resolveMailLanguage, tr } from "../../mail/app/i18n/language";
 import { Check, Search, Star, TerminalSquare } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
@@ -11,13 +11,13 @@ import { cn } from "../../lib/cn";
 import type { CoreHarnessView, HarnessModelView, HarnessView } from "../../lib/supervisorChatTypes";
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {
-  minimal: "Minimal",
+  get minimal() { return tr("Minimal", "최소"); },
   low: "Low",
-  medium: "Medium",
+  get medium() { return tr("Medium", "중간"); },
   high: "High",
-  xhigh: "Extra high",
+  get xhigh() { return tr("Extra high", "매우 높음"); },
   max: "Max",
-  ultra: "Ultra",
+  get ultra() { return tr("Ultra", "최고"); },
 };
 const KO_EFFORT_LABELS: Readonly<Record<string, string>> = {
   minimal: "최소",
@@ -266,7 +266,7 @@ export function SupervisorModelPicker({
     const starred = open.models.filter((model) => favoriteSet.has(favoriteKey(open.id, model.id)));
     const others = open.models.filter((model) => !starred.includes(model));
     return [
-      ...(starred.length > 0 ? [{ key: "starred", title: "Starred", rows: starred.map((model) => ({ harness: open, model })) }] : []),
+      ...(starred.length > 0 ? [{ key: "starred", get title() { return tr("Starred", "별표"); }, rows: starred.map((model) => ({ harness: open, model })) }] : []),
       ...harnessSections(open, others, false),
     ];
   }, [favoriteSet, harnesses, open, query, searching]);
@@ -323,7 +323,7 @@ export function SupervisorModelPicker({
 
   const renderRow = ({ harness, model }: Row, withLogo: boolean) => {
     const isSelected = harness.id === selectedHarnessId && (model?.id ?? null) === selectedModelId;
-    const name = model ? modelLabel(model) : "Default model";
+    const name = model ? modelLabel(model) : tr("Default model", "기본 모델");
     const key = model ? favoriteKey(harness.id, model.id) : null;
     const starred = key !== null && favoriteSet.has(key);
     const context = contextLabel(model?.contextTokens);

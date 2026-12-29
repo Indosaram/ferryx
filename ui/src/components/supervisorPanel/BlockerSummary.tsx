@@ -5,6 +5,7 @@ import type { BlockerKind, BlockerLine } from '../../lib/supervisorPanel/model';
 import { StatusGlyph } from './StatusGlyph';
 import type { GlyphState } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 const BLOCKER_GLYPH: Record<BlockerKind, GlyphState> = {
   failed: 'failed',
   decision: 'needs',
@@ -32,7 +33,7 @@ export function BlockerSummary({
   const shown = expanded ? blockers : blockers.slice(0, COLLAPSED_COUNT);
   const hidden = blockers.length - shown.length;
   return (
-    <ul aria-label="Stuck" data-testid="supervisor-blockers" className="flex flex-col gap-0.5">
+    <ul aria-label={tr("Stuck", "막힘")} data-testid="supervisor-blockers" className="flex flex-col gap-0.5">
       {shown.map((line) => (
         <li key={line.sessionRef}>
           <button

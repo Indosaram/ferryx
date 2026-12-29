@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { cn } from "../../lib/cn";
 import type { OrchestrationOp } from "../../lib/unifiedSupervisor";
 
+import { tr } from "../../mail/app/i18n/language";
 export const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 export const HEADING = "text-xs font-medium uppercase tracking-wide text-muted-foreground";
 
@@ -56,13 +57,13 @@ export function NumberSetting({
         <input
           className={cn(control, "w-28")}
           inputMode="numeric"
-          placeholder={required ? undefined : "No limit"}
+          placeholder={required ? undefined : tr("No limit", "제한 없음")}
           aria-invalid={!valid}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
         />
       </label>
-      <button type="submit" aria-label={`Save ${label}`} disabled={disabled || !valid || next === value} className={button}>
+      <button type="submit" aria-label={tr(`Save ${label}`, `${label} 저장`)} disabled={disabled || !valid || next === value} className={button}>
         Save
       </button>
     </form>

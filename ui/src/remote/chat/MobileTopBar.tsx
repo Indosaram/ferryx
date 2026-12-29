@@ -3,6 +3,7 @@ import { ChevronDown, ChevronLeft, Ellipsis, MessageSquare, Server, SquarePen } 
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
 
+import { tr } from "../../mail/app/i18n/language";
 /**
  * The phone top bar (plan task 3): a left context island, the two-line title group and a
  * right control island - the structure of paseo compact-header.tsx:43-140 drawn in Ferryx
@@ -102,8 +103,8 @@ export function MobileTopBar({
             <button
               type="button"
               data-testid="mobile-session-back"
-              aria-label="Back to home"
-              title="Back to home"
+              aria-label={tr("Back to home", "홈으로 돌아가기")}
+              title={tr("Back to home", "홈으로 돌아가기")}
               onClick={onBack}
               className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
             >
@@ -112,8 +113,8 @@ export function MobileTopBar({
           ) : (
             <button
               type="button"
-              aria-label="Change workspace context"
-              title="Change workspace context"
+              aria-label={tr("Change workspace context", "워크스페이스 컨텍스트 변경")}
+              title={tr("Change workspace context", "워크스페이스 컨텍스트 변경")}
               aria-expanded={pickerOpen}
               onClick={onTogglePicker}
               className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
@@ -132,7 +133,7 @@ export function MobileTopBar({
           <button
             type="button"
             data-testid="mobile-topbar-session-switcher"
-            aria-label={`Switch session: ${title}`}
+            aria-label={tr(`Switch session: ${title}`, `세션 전환: ${title}`)}
             aria-haspopup="dialog"
             aria-expanded={switcherOpen}
             onClick={onOpenSwitcher}
@@ -155,12 +156,12 @@ export function MobileTopBar({
                     aria-hidden="true"
                     className="size-1.5 shrink-0 rounded-full bg-status-working motion-safe:animate-pulse"
                   />
-                  <span className="sr-only">Working</span>
+                  <span className="sr-only">{tr("Working", "작업 중")}</span>
                 </>
               ) : activityState === "waiting" ? (
                 <>
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
-                  <span className="sr-only">Needs approval</span>
+                  <span className="sr-only">{tr("Needs approval", "승인 필요")}</span>
                 </>
               ) : null}
             </div>
@@ -168,7 +169,7 @@ export function MobileTopBar({
               <div className="flex w-full min-w-0 items-center gap-1.5 text-[0.8125rem] leading-tight text-chat-foreground-secondary">
                 {showContextLabel ? (
                   <>
-                    <span id={contextLabelId} className="sr-only">Current desktop context</span>
+                    <span id={contextLabelId} className="sr-only">{tr("Current desktop context", "현재 데스크톱 컨텍스트")}</span>
                     <span
                       aria-labelledby={contextLabelId}
                       data-testid="remote-context-label"
@@ -218,12 +219,12 @@ export function MobileTopBar({
                   aria-hidden="true"
                   className="size-1.5 shrink-0 rounded-full bg-status-working motion-safe:animate-pulse"
                 />
-                <span className="sr-only">Working</span>
+                <span className="sr-only">{tr("Working", "작업 중")}</span>
               </>
             ) : activityState === "waiting" ? (
               <>
                 <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
-                <span className="sr-only">Needs approval</span>
+                <span className="sr-only">{tr("Needs approval", "승인 필요")}</span>
               </>
             ) : null}
           </div>
@@ -231,7 +232,7 @@ export function MobileTopBar({
             <div className="flex min-w-0 items-center gap-1.5 text-[0.8125rem] leading-tight text-chat-foreground-secondary">
               {showContextLabel ? (
                 <>
-                  <span id={contextLabelId} className="sr-only">Current desktop context</span>
+                  <span id={contextLabelId} className="sr-only">{tr("Current desktop context", "현재 데스크톱 컨텍스트")}</span>
                   <span
                     aria-labelledby={contextLabelId}
                     data-testid="remote-context-label"
@@ -305,8 +306,8 @@ export function MobileTopBar({
               <button
                 type="button"
                 data-testid="remote-view-mode-chat"
-                aria-label="Back to chat"
-                title="Back to chat"
+                aria-label={tr("Back to chat", "채팅으로 돌아가기")}
+                title={tr("Back to chat", "채팅으로 돌아가기")}
                 onClick={() => onViewModeChange("chat")}
                 className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
               >
@@ -318,8 +319,8 @@ export function MobileTopBar({
               <button
                 type="button"
                 data-testid="mobile-topbar-new-chat"
-                aria-label="New chat"
-                title="New chat"
+                aria-label={tr("New chat", "새 채팅")}
+                title={tr("New chat", "새 채팅")}
                 disabled={newChatDisabled}
                 onClick={onNewChat}
                 className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground disabled:opacity-50")}
@@ -330,8 +331,8 @@ export function MobileTopBar({
 
             <button
               type="button"
-              aria-label="More actions"
-              title="More actions"
+              aria-label={tr("More actions", "추가 작업")}
+              title={tr("More actions", "추가 작업")}
               aria-haspopup="dialog"
               aria-expanded={menuOpen}
               onClick={onOpenMenu}

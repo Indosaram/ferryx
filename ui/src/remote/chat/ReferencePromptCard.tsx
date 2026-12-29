@@ -29,7 +29,7 @@ import { AlertCircle, Check, Loader2, Send } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { resolveMailLanguage, tr } from "../../mail/app/i18n/language";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import {
@@ -547,7 +547,7 @@ export function ReferencePromptCard({
       </header>
 
       {prompt.steps != null && prompt.steps.length > 0 && (
-        <ol className="space-y-1" aria-label="Questions">
+        <ol className="space-y-1" aria-label={tr("Questions", "질문")}>
           {prompt.steps.map((step, index) => (
             <li
               key={index}
@@ -586,14 +586,14 @@ export function ReferencePromptCard({
       {prompt.answerStatus === "outcomeUnknown" && (
         <div role="alert" className="space-y-2 rounded-lg border border-status-warning p-3">
           <p className="text-sm">{onDismissAmbiguous
-            ? "The previous answer may have reached the agent. Choose whether to dismiss this card; no answer will be resent."
-            : "The previous answer may have reached the agent; no answer will be resent."}</p>
+            ? tr("The previous answer may have reached the agent. Choose whether to dismiss this card; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 이 카드를 닫을지 선택하세요. 답변은 다시 전송되지 않습니다.")
+            : tr("The previous answer may have reached the agent; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 답변은 다시 전송되지 않습니다.")}</p>
           {onDismissAmbiguous ? (
             <button type="button" data-testid="reference-prompt-dismiss-ambiguous" className={cn("rounded border", dc.promptAction)} onClick={() => {
               if (window.confirm("Dismiss this ambiguous prompt? The previous answer may already have been applied. No answer will be resent.")) {
                 void onDismissAmbiguous();
               }
-            }}>Dismiss without retrying</button>
+            }}>{tr("Dismiss without retrying", "다시 시도하지 않고 닫기")}</button>
           ) : null}
         </div>
       )}
@@ -602,8 +602,8 @@ export function ReferencePromptCard({
         <ApprovalActionCard
           bare
           description={approvalQuestion ?? prompt.body ?? prompt.title}
-          confirmLabel={prompt.options[approvalLayout.acceptIndex]?.label ?? "Approve"}
-          declineLabel={prompt.options[approvalLayout.declineIndex]?.label ?? "Decline"}
+          confirmLabel={prompt.options[approvalLayout.acceptIndex]?.label ?? tr("Approve", "승인")}
+          declineLabel={prompt.options[approvalLayout.declineIndex]?.label ?? tr("Decline", "거절")}
           allowCustomFeedback={false}
           onAccept={(_feedback, event) =>
             prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads
@@ -822,7 +822,7 @@ export function ReferencePromptCard({
                   }}
                 >
                   <Send className="size-4" aria-hidden="true" />
-                  <span>Send</span>
+                  <span>{tr("Send", "보내기")}</span>
                 </button>
               </div>
               {onAttachAnswerFiles !== undefined && (
@@ -888,7 +888,7 @@ export function ReferencePromptCard({
               ) : (
                 <Check className="size-4" aria-hidden="true" />
               )}
-              <span>Confirm</span>
+              <span>{tr("Confirm", "확인")}</span>
             </button>
             <button
               type="button"
@@ -966,14 +966,14 @@ export function inboxAskToReferencePrompt(ask: InboxAskPromptInput): ReferencePr
   const allowFreeText = ask.allowFreeText !== false;
   const customOptionIndex = allowFreeText ? baseOptions.length : null;
   const options = allowFreeText
-    ? [...baseOptions, { label: "Type a custom answer" }]
+    ? [...baseOptions, { get label() { return tr("Type a custom answer", "직접 답변 입력"); } }]
     : baseOptions;
 
   return {
     id: ask.itemId,
     agent: ask.agent ?? "agent",
     kind: "question",
-    title: ask.title ?? "Question",
+    title: ask.title ?? tr("Question", "질문"),
     question: ask.question,
     body: ask.body ?? null,
     options,

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Copy, Download, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * Images in messages (t3code ExpandedImageDialog / ZoomableImage): a thumbnail
  * opens a lightbox dialog, zoom controls and Escape live there, and a
@@ -124,7 +125,7 @@ export const ExpandedImageDialog: React.FC<{
       data-testid="expanded-image-dialog"
       role="dialog"
       aria-modal="true"
-      aria-label={alt ?? "Image preview"}
+      aria-label={alt ?? tr("Image preview", "이미지 미리보기")}
       onClick={() => {
         if (menuOpen) {
           closeMenu();
@@ -147,7 +148,7 @@ export const ExpandedImageDialog: React.FC<{
           <button
             type="button"
             data-testid="image-zoom-out"
-            aria-label="Zoom out"
+            aria-label={tr("Zoom out", "축소")}
             onClick={(event) => {
               event.stopPropagation();
               setZoom((prev) => Math.max(0.25, prev - 0.5));
@@ -159,7 +160,7 @@ export const ExpandedImageDialog: React.FC<{
           <button
             type="button"
             data-testid="image-zoom-reset"
-            aria-label="Reset zoom"
+            aria-label={tr("Reset zoom", "확대/축소 초기화")}
             onClick={(event) => {
               event.stopPropagation();
               setZoom(1);
@@ -171,7 +172,7 @@ export const ExpandedImageDialog: React.FC<{
           <button
             type="button"
             data-testid="image-zoom-in"
-            aria-label="Zoom in"
+            aria-label={tr("Zoom in", "확대")}
             onClick={(event) => {
               event.stopPropagation();
               setZoom((prev) => Math.min(4, prev + 0.5));
@@ -187,7 +188,7 @@ export const ExpandedImageDialog: React.FC<{
         <button
           type="button"
           data-testid="expanded-image-close"
-          aria-label="Close image preview"
+          aria-label={tr("Close image preview", "이미지 미리보기 닫기")}
           onClick={(event) => {
             event.stopPropagation();
             onClose();
@@ -357,7 +358,7 @@ export const ZoomableImage: React.FC<{
         ref={buttonRef}
         type="button"
         data-testid={`${thumbnailTestId ?? "zoomable-image"}-button`}
-        aria-label={alt ? `Preview image: ${alt}` : "Preview image"}
+        aria-label={alt ? `Preview image: ${alt}` : tr("Preview image", "이미지 미리보기")}
         onClick={() => {
           if (longPressOpened.current) {
             longPressOpened.current = false;
