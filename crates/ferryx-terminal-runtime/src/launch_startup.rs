@@ -67,7 +67,13 @@ pub fn launch_capability_for_agent(agent_id: &str) -> Option<AgentLaunchCapabili
 fn filled(argv: &[String], placeholder: &str, value: String) -> Vec<String> {
     if argv.iter().any(|arg| arg == placeholder) {
         argv.iter()
-            .map(|arg| if arg == placeholder { value.clone() } else { arg.clone() })
+            .map(|arg| {
+                if arg == placeholder {
+                    value.clone()
+                } else {
+                    arg.clone()
+                }
+            })
             .collect()
     } else {
         argv.iter().cloned().chain(std::iter::once(value)).collect()
@@ -439,7 +445,10 @@ mod tests {
             })
             .collect();
         let mut sorted_args = args.chunks(2).map(<[String]>::to_vec).collect::<Vec<_>>();
-        let mut sorted_expected = expected.chunks(2).map(<[String]>::to_vec).collect::<Vec<_>>();
+        let mut sorted_expected = expected
+            .chunks(2)
+            .map(<[String]>::to_vec)
+            .collect::<Vec<_>>();
         sorted_args.sort();
         sorted_expected.sort();
         assert_eq!(sorted_args, sorted_expected);

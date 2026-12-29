@@ -370,7 +370,8 @@ impl LaunchProfileStore {
         profile: LaunchProfile,
         capability: Option<&AgentLaunchCapabilityRecord>,
     ) -> Result<PreparedLaunch, IpcError> {
-        if profile.permission == Some(LaunchPermission::ReadOnly) && !profile.mcp_servers.is_empty() {
+        if profile.permission == Some(LaunchPermission::ReadOnly) && !profile.mcp_servers.is_empty()
+        {
             // An MCP tool can write whatever the agent itself may not.
             return Err(refused(
                 "a read-only launch profile cannot add MCP tools".into(),
@@ -409,8 +410,11 @@ impl LaunchProfileStore {
         self.write(&dir.join("profile.json"), profile)
             .map_err(refused)?;
         for (index, value) in profile.env.values().enumerate() {
-            self.write_bytes(&dir.join("env").join(format!("value-{index}")), value.as_bytes())
-                .map_err(refused)?;
+            self.write_bytes(
+                &dir.join("env").join(format!("value-{index}")),
+                value.as_bytes(),
+            )
+            .map_err(refused)?;
         }
         if !profile.mcp_servers.is_empty() {
             let servers: serde_json::Map<String, serde_json::Value> = profile

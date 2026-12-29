@@ -262,9 +262,8 @@ pub fn locate_turn(
             }
         }
     }
-    let answer = answer.or_else(|| {
-        newest.and_then(|(at, turn)| closing_answer(turn).map(|text| (at, text)))
-    });
+    let answer = answer
+        .or_else(|| newest.and_then(|(at, turn)| closing_answer(turn).map(|text| (at, text))));
     match answer {
         Some((at, text)) => {
             let truncated = text.chars().count() > MAX_TURN_RESULT_TEXT_CHARS;
@@ -284,7 +283,10 @@ pub fn locate_turn(
 fn turn_usage(rows: &[ReferenceTurn]) -> Option<u64> {
     let mut total = 0u64;
     let mut calls = 0usize;
-    for row in rows.iter().filter(|row| row.role == ReferenceTurnRole::Assistant) {
+    for row in rows
+        .iter()
+        .filter(|row| row.role == ReferenceTurnRole::Assistant)
+    {
         let usage = row.meta.as_ref()?.usage.as_ref()?;
         total = [
             usage.input_tokens,

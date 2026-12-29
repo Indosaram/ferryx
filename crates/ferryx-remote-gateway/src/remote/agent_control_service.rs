@@ -5161,10 +5161,29 @@ pub async fn http_session(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(response) = http_device_async(&state, &headers, false).await {
+    let device = match http_device_async(&state, &headers, false).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    if let Err(response) = http_sees(&state, &device, [session_id.as_str()]).await {
         return response;
     }
     control_finish(handle(&state, AgentControlOp::Read { session_id }).await)
+}
+
+/// The `/api/v1/sessions` visibility rule for one read: a Mirror device never reads a
+/// machine-only pane, and is told no such session exists, as the chat routes tell it.
+async fn http_sees(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    session_ids: impl IntoIterator<Item = &str>,
+) -> Result<(), Response> {
+    for session_id in session_ids {
+        crate::remote::server::reference_chat_ensure_visible(state, device, session_id)
+            .await
+            .map_err(|error| reference_chat_refusal(&error))?;
+    }
+    Ok(())
 }
 
 pub async fn http_events(
@@ -5202,22 +5221,30 @@ pub async fn http_turn_result(
     headers: HeaderMap,
     query: Result<Query<TurnResultQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) = http_device_async(&state, &headers, false).await {
-        return response;
-    }
+    let device = match http_device_async(&state, &headers, false).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
     let query = match query {
         Ok(Query(query)) => query,
         Err(rejection) => return query_error(rejection),
     };
-    control_finish(
-        handle(
-            &state,
-            AgentControlOp::TurnResult {
-                request_id: query.request_id,
-            },
-        )
-        .await,
+    let result = handle(
+        &state,
+        AgentControlOp::TurnResult {
+            request_id: query.request_id,
+        },
     )
+    .await;
+    // A reply holds what the pane's agent wrote: only a device that may read the pane gets it.
+    if let Ok(value) = &result {
+        if let Some(session_id) = value.get("sessionId").and_then(serde_json::Value::as_str) {
+            if let Err(response) = http_sees(&state, &device, [session_id]).await {
+                return response;
+            }
+        }
+    }
+    control_finish(result)
 }
 
 #[derive(serde::Deserialize)]
@@ -5267,7 +5294,11 @@ pub async fn http_wait(
     AxumPath(session_id): AxumPath<String>,
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Response {
-    if let Err(response) = http_device_async(&state, &headers, false).await {
+    let device = match http_device_async(&state, &headers, false).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    if let Err(response) = http_sees(&state, &device, [session_id.as_str()]).await {
         return response;
     }
     let query = match query {
@@ -5304,9 +5335,10 @@ pub async fn http_wait_multi(
     headers: HeaderMap,
     body: Result<Json<WaitMultiBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(response) = http_device_async(&state, &headers, false).await {
-        return response;
-    }
+    let device = match http_device_async(&state, &headers, false).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
     let Json(body) = match body {
         Ok(body) => body,
         Err(_) => {
@@ -5316,6 +5348,9 @@ pub async fn http_wait_multi(
             )
         }
     };
+    if let Err(response) = http_sees(&state, &device, body.session_ids.iter().map(String::as_str)).await {
+        return response;
+    }
     control_finish(
         handle(
             &state,

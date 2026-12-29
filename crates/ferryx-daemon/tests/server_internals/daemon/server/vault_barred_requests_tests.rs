@@ -50,8 +50,10 @@ fn a_vault_off_pane_reads_only_vault_off_panes_and_never_owner_data() {
     assert!(!server.open_to_vault_barred(&control(Op::TurnResult {
         request_id: "r".into()
     })));
-    assert!(!server.open_to_vault_barred(&DaemonRequest::AgentMemoryBlock {
-        cwd: "/".into(),
-        session_id: Some("child".into()),
-    }));
+    assert!(
+        !server.open_to_vault_barred(&DaemonRequest::AgentMemoryBlock {
+            cwd: "/".into(),
+            session_id: Some("child".into()),
+        })
+    );
 }

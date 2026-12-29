@@ -90,13 +90,19 @@ fn profile_values_reach_the_pane_only_through_private_files() {
     let store = store(&dir);
     let prepared = launch(&store);
     assert!(!prepared.env.contains_key("MODE"));
-    assert!(!prepared.env.values().any(|value| value.contains("env-secret")));
+    assert!(!prepared
+        .env
+        .values()
+        .any(|value| value.contains("env-secret")));
     let file = PathBuf::from(prepared.env.get("MODE_FILE").expect("a file for MODE"));
     assert_eq!(std::fs::read_to_string(&file).expect("value"), "env-secret");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&file).expect("metadata").permissions().mode();
+        let mode = std::fs::metadata(&file)
+            .expect("metadata")
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o077, 0, "only the owner may read it");
     }
 }
@@ -118,7 +124,9 @@ fn a_resume_never_takes_another_profile_and_never_resumes_read_only() {
     );
     let mut other = profile();
     other.vault = false;
-    assert!(store.effective(Some(&resume("claude", Some(other)))).is_err());
+    assert!(store
+        .effective(Some(&resume("claude", Some(other))))
+        .is_err());
 
     let read_only = LaunchProfile {
         mcp_servers: Vec::new(),

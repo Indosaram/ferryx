@@ -298,8 +298,14 @@ impl DaemonServer {
                     // a credential. Standing is read for every request that is not open to such
                     // a pane anyway: a pane can be barred (or its process re-parented into one)
                     // after the connection opened.
-                    let vault_refused = matches!(req.as_ref(), Ok(request) if !self.open_to_vault_barred(request))
-                        && self.peer_is_vault_barred(origin).await;
+                    // A spawn or agent-control request is open, but what it opens inherits the
+                    // caller's vault-off standing, so that is read for it too.
+                    let standing_matters = matches!(req.as_ref(), Ok(request)
+                        if !self.open_to_vault_barred(request)
+                            || matches!(request, DaemonRequest::Spawn { .. } | DaemonRequest::AgentControl { .. }));
+                    let barred = standing_matters && self.peer_is_vault_barred(origin).await;
+                    let vault_refused = barred
+                        && matches!(req.as_ref(), Ok(request) if !self.open_to_vault_barred(request));
                     let peer_refusal = if vault_refused {
                         Some(DaemonResponse::Error {
                             code: Some("denied".into()),

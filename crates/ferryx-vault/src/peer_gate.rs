@@ -108,8 +108,14 @@ pub(crate) async fn handle_line(
     if refuses(standing_now) {
         return denied(request.id);
     }
-    let reply =
-        agent::handle_line_as(broker, principal, line, transport_token, trust(standing_now)).await;
+    let reply = agent::handle_line_as(
+        broker,
+        principal,
+        line,
+        transport_token,
+        trust(standing_now),
+    )
+    .await;
     if hello && refuses(standing(peer, principal).await) {
         *principal = Principal::Anonymous;
         return denied(request.id);

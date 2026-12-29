@@ -5115,6 +5115,64 @@ async fn spawns_first_prompt_answers_to_the_spawns_request_id() {
     finish(&server, outcome).await;
 }
 
+/// A reply holds what the pane's agent wrote, so it is read under the pane's visibility rule: a
+/// Mirror device is told a machine-only pane's turn does not exist, as its other reads are.
+#[tokio::test]
+async fn a_turn_result_is_read_only_by_a_device_that_may_see_its_pane() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    use futures_util::FutureExt as _;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let state = server.remote_state();
+        let mut op = spawn_op(&cwd, None, Some("spawn-ws"), "seen");
+        if let AgentControlOp::Spawn { prompt, .. } = &mut op {
+            *prompt = Some("do the thing".into());
+        }
+        let child = spawned_id(&handle(state, op).await.expect("spawn"));
+        let bearer = |permission, mirror: bool| {
+            let pin = if mirror {
+                state.auth_manager.issue_mirror_test_grant(permission)
+            } else {
+                state
+                    .auth_manager
+                    .issue_test_grant(permission, crate::remote::auth::DeviceAccessScope::Machine)
+                    .expect("machine pin")
+            };
+            let (token, device) = state
+                .auth_manager
+                .exchange_pairing_code(&pin, "reader")
+                .expect("exchange");
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().expect("header"),
+            );
+            (headers, device.id)
+        };
+        let control = crate::remote::auth::DevicePermission::Control;
+        let (mirror, mirror_id) = bearer(control, true);
+        let (machine, machine_id) = bearer(control, false);
+        state
+            .agent_control_policy
+            .restrict_to([mirror_id, machine_id]);
+        let turn = |headers: HeaderMap| {
+            http_turn_result(
+                State(Arc::clone(state)),
+                headers,
+                Ok(axum::extract::Query(TurnResultQuery {
+                    request_id: "seen".into(),
+                })),
+            )
+        };
+        assert_eq!(turn(mirror.clone()).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(turn(machine).await.status(), StatusCode::OK);
+        let read = http_session(State(Arc::clone(state)), mirror, AxumPath(child)).await;
+        assert_eq!(read.status(), StatusCode::NOT_FOUND);
+    })
+    .catch_unwind()
+    .await;
+    finish(&server, outcome).await;
+}
+
 #[tokio::test]
 async fn spawn_of_an_agent_that_is_not_installed_is_refused_before_any_pane() {
     let (_root, server, cwd) = spawn_fixture().await;
