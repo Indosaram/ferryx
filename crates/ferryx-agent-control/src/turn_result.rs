@@ -650,7 +650,7 @@ enum OwnReply {
 /// agent wrote a text of its own and answered the notice of every piece of work it moved to
 /// the background; a reply to another message's notice never closes it.
 fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
-    let stamped = |at: &Option<String>| stamp_ms(at.as_deref());
+    let stamped = |at: &Option<String>| stamp_of(at.as_deref());
     let Some(typed) = typed_entry(entries, at_ms) else {
         return OwnReply::Today;
     };
@@ -694,7 +694,7 @@ fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
 }
 
 /// The epoch milliseconds of a transcript stamp.
-fn stamp_ms(at: Option<&str>) -> Option<u64> {
+fn stamp_of(at: Option<&str>) -> Option<u64> {
     let at = OffsetDateTime::parse(at?, &Rfc3339).ok()?;
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
 }
@@ -704,7 +704,7 @@ fn stamp_ms(at: Option<&str>) -> Option<u64> {
 pub fn typed_entry(entries: &[WorkEntry], at_ms: u64) -> Option<usize> {
     entries.iter().position(|entry| {
         matches!(entry, WorkEntry::Typed { started_at, .. }
-            if stamp_ms(started_at.as_deref()) == Some(at_ms))
+            if stamp_of(started_at.as_deref()) == Some(at_ms))
     })
 }
 
@@ -734,14 +734,14 @@ pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> V
     let texts = text_owners(entries);
     let stamp_before = |entry: usize| {
         entries[..entry].iter().rev().find_map(|earlier| match earlier {
-            WorkEntry::Typed { started_at, .. } => stamp_ms(started_at.as_deref()),
-            WorkEntry::Text { at, .. } => stamp_ms(at.as_deref()),
+            WorkEntry::Typed { started_at, .. } => stamp_of(started_at.as_deref()),
+            WorkEntry::Text { at, .. } => stamp_of(at.as_deref()),
             WorkEntry::Started { .. } | WorkEntry::Notice { .. } => None,
         })
     };
     let mut later = Vec::new();
     for text in &texts {
-        let Some(at_ms) = stamp_ms(text.at.as_deref()) else {
+        let Some(at_ms) = stamp_of(text.at.as_deref()) else {
             continue;
         };
         let request_id = match text.owner {

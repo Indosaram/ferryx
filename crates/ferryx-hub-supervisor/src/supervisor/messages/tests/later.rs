@@ -150,7 +150,7 @@ async fn a_turn_someone_may_have_typed_himself_is_never_posted_outside_the_owner
         SenderIn::Person(MEMBER.to_owned()),
         "m1",
         "run sleep 40",
-        in_thread("9.0"),
+        in_thread("1.1"),
     );
     ran_then_said(
         &rig,

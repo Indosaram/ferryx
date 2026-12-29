@@ -126,16 +126,13 @@ impl DaemonServer {
                 }
             }
         }));
-        let runs_state = Arc::clone(&self.remote_state);
+        let terminals = Arc::clone(&self.terminal_service);
+        let sessions = Arc::clone(&self.session_service);
         let agent_runs = move || {
-            let Some(services) = runs_state.machine_services.as_ref() else {
-                return false;
-            };
-            runs_state
-                .terminal_service
+            terminals
                 .list_sessions()
                 .iter()
-                .any(|session_id| services.sessions.session_agent_type(session_id).is_some())
+                .any(|session_id| sessions.session_agent_type(session_id).is_some())
         };
         tracing::info!("Handover successor: the agent integrations are installed once no agent runs");
         drop(ferryx_foundation::task::spawn(
