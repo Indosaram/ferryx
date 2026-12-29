@@ -21,7 +21,6 @@ fn spec(request: &str) -> WorkerSpec {
         permission: Some(PanePermission::Auto),
         resume: None,
         reuse: None,
-        queued: None,
         goal_id: None,
     }
 }
@@ -303,28 +302,29 @@ async fn a_question_asked_between_two_readings_is_not_a_start_dialog() {
     );
 }
 
-/// B-B2: a later attempt on the kept pane of one that ended on a start dialog follows the
-/// message the pane still holds instead of handing the work again: answering the dialog and
-/// resuming runs the work once.
+/// B-B2: the follow reports the agent's own dialog once and may go on. When the owner answers
+/// it in the pane, the queue types the work and the same follow settles it: the work is handed
+/// once and its result arrives without a resume. On the old code the follow ended for good and a
+/// resumed run handed the work a second time.
 #[tokio::test]
-async fn a_resumed_attempt_follows_the_work_its_kept_pane_still_holds() {
+async fn work_behind_an_answered_start_dialog_runs_once_under_the_same_follow() {
     let (launcher, host, _dir) = setup().await;
     host.state().answers.push_back(Handover::Queued {
         reason: "a prompt is open".to_owned(),
     });
-    let first = started(start(&launcher, spec("run-1"), "do it").await);
-    let session = first.session_id().to_owned();
-    let guard = first.guard_id().to_owned();
-    first.keep();
-    let mut again = spec("run-2");
-    again.reuse = Some((session, guard));
-    again.queued = Some("run-1".to_owned());
-    let opened = open(&launcher, again)
-        .await
-        .ok()
-        .expect("the kept pane is taken");
-    let mut pane = started(follow_queued(opened, "run-1".to_owned()));
-    assert_eq!(pane.request(), "run-1");
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    host.set_reading(
+        pane.session_id(),
+        Some(on_dialog("Trust project folder?", false)),
+    );
+    tokio::time::pause();
+    assert!(matches!(
+        pane.follow(None).await.unwrap(),
+        Ended::StartDialog(_)
+    ));
+    // The owner answers the dialog: the queue types the work and the agent finishes it.
+    host.type_queued("run-1");
+    host.set_reading(pane.session_id(), Some(FakeHost::live_reading(None)));
     host.set_result(
         "run-1",
         TurnOutcome::Finished {
@@ -339,7 +339,7 @@ async fn a_resumed_attempt_follows_the_work_its_kept_pane_still_holds() {
     ));
     let state = host.state();
     assert_eq!(state.handed.len(), 1, "the work is handed once");
-    assert_eq!(state.handed[0].1, "run-1");
+    assert!(state.closed.is_empty(), "the pane stays");
 }
 
 /// A prompt in a turn the agent took (typed work, or queued work the agent was seen working on)

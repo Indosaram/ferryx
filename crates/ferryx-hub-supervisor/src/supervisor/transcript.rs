@@ -601,12 +601,18 @@ impl Drop for Lead<'_> {
         let at = (self.now)();
         let task = runtime.spawn(crate::running_bot::carry(async move {
             // One statement, so a retry that answers meanwhile never gets a marker after its
-            // reply: only a request that stored its owner text and has no reply is marked.
+            // reply: only a request that stored its owner text and has no reply is marked. A
+            // request whose message the route still holds or runs is not marked either: only the
+            // wait was dropped (a standby's handover gate ended the forwarded converse and its
+            // connection to the holder), the turn goes on, and the same request id collects
+            // its reply.
             let _ = sqlx::query(
                 "INSERT INTO supervisor_app_transcript (role, text, evidence_json, request_id, created_at)
                  SELECT 'supervisor', ?, '[]', ?, ?
                  WHERE EXISTS (SELECT 1 FROM supervisor_app_transcript WHERE request_id = ?)
                    AND NOT EXISTS (SELECT 1 FROM supervisor_app_transcript WHERE request_id = ?)
+                   AND NOT EXISTS (SELECT 1 FROM supervisor_messages WHERE request_id = ?
+                                     AND state IN ('accepted', 'handed', 'typed'))
                  ON CONFLICT(request_id) DO NOTHING",
             )
             .bind(ABANDONED_TEXT)
@@ -614,6 +620,7 @@ impl Drop for Lead<'_> {
             .bind(at)
             .bind(&request_id)
             .bind(reply_request_id(&request_id))
+            .bind(&request_id)
             .execute(&pool)
             .await;
         }));

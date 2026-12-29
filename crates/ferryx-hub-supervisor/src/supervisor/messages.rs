@@ -2094,6 +2094,11 @@ impl Messages {
 
     /// Stops the running turn of `session`. Only the owner and the turn's requester may. Returns
     /// the request id of the turn it stopped, `None` when none runs.
+    ///
+    /// What the user gets: Stop ends the turn and every program running in this conversation's
+    /// own hub pane, including a command the turn left in the background and a dev server an
+    /// earlier turn started there, and keeps the conversation; programs in his own panes, in
+    /// workers' and in jobs' panes keep running.
     pub async fn stop(&self, session: &str, by: &SenderIn) -> Result<Option<String>, MessageError> {
         let lock = self.step_lock(session);
         let _held = lock.lock().await;
