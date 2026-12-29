@@ -1048,6 +1048,12 @@ export function assertKeeperFloorDurable({
   return { entries: onDisk.keeperReleases.length, uncommitted: [] };
 }
 
+/** RELEASE_NOTES.md of the run; empty when `prepare` could not generate it (it fails open). */
+function readReleaseNotes(runDir) {
+  const path = join(runDir, "RELEASE_NOTES.md");
+  return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
 /**
  * Assembles and verifies release manifest, deterministic aliases, and SHA256SUMS.txt, then
  * renders the Homebrew cask and formula from SHA256SUMS.txt, then attaches provenance:
@@ -1093,6 +1099,7 @@ export function assembleReleaseRun({
     outDir,
     publicKey: pubkey,
     keeperLedgerPath,
+    releaseNotes: readReleaseNotes(resolvedRunDir),
   });
   try {
     writeHomebrewPackages({ sumsPath: join(outDir, "SHA256SUMS.txt"), outDir, tag: plan.tag, repo: plan.repo });
@@ -1197,6 +1204,7 @@ export async function verifyReleaseRun({ runDir, pubkey = null, keeperLedgerPath
       outDir: tempPublish,
       publicKey: pubkey,
       keeperLedgerPath,
+      releaseNotes: readReleaseNotes(resolvedRunDir),
     });
     writeHomebrewPackages({
       sumsPath: join(tempPublish, "SHA256SUMS.txt"),

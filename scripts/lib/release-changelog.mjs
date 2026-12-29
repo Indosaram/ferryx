@@ -293,6 +293,27 @@ export function appendSurvivalReport(notes, report) {
   return `${base}\n\n${report.trim()}\n`;
 }
 
+const UPDATER_FEATURE_LIMIT = 15;
+
+/**
+ * The part of the release notes the desktop app shows after an update (`notes` in latest.json):
+ * the "Before you update" section, the first features and a link to the full release page.
+ *
+ * @param {{ notes: string, tag: string, repo: string }} options - `notes` is the RELEASE_NOTES.md content
+ * @returns {string}
+ */
+export function updaterNotes({ notes, tag, repo }) {
+  const sections = notes.replace(/<!--[\s\S]*?-->/g, "").split(/^(?=## )/m);
+  const section = (title) => sections.find((text) => text.split("\n", 1)[0].trim() === `## ${title}`);
+  const features = (section("Features") ?? "").split("\n").filter((line) => /^[-*] /.test(line));
+  const parts = [];
+  const before = section("Before you update");
+  if (before) parts.push(before.trim());
+  if (features.length > 0) parts.push(`## Features\n\n${features.slice(0, UPDATER_FEATURE_LIMIT).join("\n")}`);
+  parts.push(`[Full release notes for ${tag}](https://github.com/${repo}/releases/tag/${tag})`);
+  return parts.join("\n\n");
+}
+
 const RELEASE_TAG_PATTERN = /^v\d{4}\.(?:\d{4}|\d{2}\.\d{2})\.\d+$/;
 
 export const CHANGELOG_HEADER = [

@@ -9,6 +9,7 @@ import {
   fetchGitHubReleaseNotes,
   generateChangelog,
   runChangelogCli,
+  updaterNotes,
 } from "./lib/release-changelog.mjs";
 
 test("parseConventionalCommits: groups commits by type and strips scopes", () => {
@@ -114,6 +115,24 @@ function runCli(argv) {
   });
   return { code, out: out.join(""), err: err.join("") };
 }
+
+test("updaterNotes: keeps the update warnings and the first features, and links the rest", () => {
+  const features = Array.from({ length: 20 }, (_, i) => `- feature ${i + 1}`);
+  const link = "[Full release notes for v2026.1229.1](https://github.com/o/r/releases/tag/v2026.1229.1)";
+  const notes = [
+    "# Ferryx release v2026.1229.1",
+    "## Before you update\n\n- warning\n\n<!-- generated -->",
+    `## Features\n\n${features.join("\n")}`,
+    "## Bug Fixes\n\n- fix",
+    "## Session survival\n\nreport",
+  ].join("\n\n");
+  const input = { tag: "v2026.1229.1", repo: "o/r" };
+  assert.equal(
+    updaterNotes({ ...input, notes }),
+    `## Before you update\n\n- warning\n\n## Features\n\n${features.slice(0, 15).join("\n")}\n\n${link}`,
+  );
+  assert.equal(updaterNotes({ ...input, notes: "" }), link);
+});
 
 test("--write-changelog: prepends only missing tag sections, newest first", () => {
   const file = join(mkdtempSync(join(tmpdir(), "ferryx-changelog-")), "CHANGELOG.md");

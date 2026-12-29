@@ -399,6 +399,7 @@ test("assembleRelease creates complete release inventory, latest.json first, sta
       outDir,
       publicKey: fixture.keys.publicKeyWrapped,
       keeperLedgerPath: fixture.keeperLedgerPath,
+      releaseNotes: "## Before you update\n\n- warning\n",
     });
 
     assert.equal(existsSync(outDir), true);
@@ -408,6 +409,7 @@ test("assembleRelease creates complete release inventory, latest.json first, sta
     // Check latest.json
     const manifest = JSON.parse(readFileSync(join(outDir, "latest.json"), "utf8"));
     assert.equal(manifest.version, "2026.908.1");
+    assert.match(manifest.notes, /^## Before you update\n\n- warning\n/);
     assert.equal(manifest.pub_date, new Date(1788868800 * 1000).toISOString());
     assert.deepEqual(Object.keys(manifest.platforms).sort(), [
       "darwin-aarch64",
