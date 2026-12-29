@@ -54,7 +54,7 @@ use super::project_digest::{self, ProjectDigest, MAX_TEXT_CHARS as MAX_DIGEST_CH
 use super::project_record::{self, Kind};
 use super::system_work::system_scope;
 use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
-use crate::chat::owner_turn::Conversation;
+use crate::supervisor::messages::Messages;
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
 use crate::report_gate::state_hash;
@@ -739,7 +739,7 @@ pub type PrSource = Arc<dyn Fn() -> Option<PrLane> + Send + Sync>;
 /// [`Self::serve`] ticks on every [`nudge`] and every [`FALLBACK_TICK`].
 pub struct AssistantLoop {
     pool: SqlitePool,
-    supervisor: Arc<dyn Conversation>,
+    route: Arc<Messages>,
     fleet: Arc<dyn FleetSource>,
     prs: PrSource,
     /// The owner home the supervisor's enablement is checked against
@@ -753,7 +753,7 @@ pub struct AssistantLoop {
 impl AssistantLoop {
     pub fn new(
         pool: SqlitePool,
-        supervisor: Arc<dyn Conversation>,
+        route: Arc<Messages>,
         fleet: Arc<dyn FleetSource>,
         prs: PrSource,
         owner_home: Option<String>,
@@ -761,7 +761,7 @@ impl AssistantLoop {
     ) -> Self {
         Self {
             pool,
-            supervisor,
+            route,
             fleet,
             prs,
             owner_home,
@@ -853,26 +853,14 @@ impl AssistantLoop {
         );
         let wake_id =
             begin_wake(&self.pool, project, &digest.hash, &digest.text, cause, now).await?;
-        let turn = AppTurnGuard::begin_on(
-            self.supervisor.runtime().turns(),
-            ASSISTANT_TURNS,
-            &format!("wake-{wake_id}"),
-            &message,
-        );
-        let reply = crate::usage::with_cause(
-            crate::usage::CallCause::new(WAKE_CAUSE),
-            self.supervisor
-                .converse_raw(&assistant_scope(), turn.token(), &message),
-        )
-        .await;
-        drop(turn);
+        let reply = wake_in_session(&self.route, wake_id, message).await;
         let failure = match reply {
             Ok(raw) => self
                 .settle(wake_id, project, baseline.as_ref(), &raw, now)
                 .await
                 .err()
                 .map(|error| error.to_string()),
-            Err(fault) => Some(fault.to_string()),
+            Err(error) => Some(error),
         };
         if let Some(error) = failure {
             tracing::warn!(%error, wake_id, project, "a project wake failed; it backs off");
@@ -939,7 +927,7 @@ impl AssistantLoop {
 /// window occurrence, at most three a day (the morning brief and two extra windows).
 pub struct AssistantBrief {
     pool: SqlitePool,
-    supervisor: Arc<dyn Conversation>,
+    route: Arc<Messages>,
     /// The owner home the supervisor's enablement is checked against
     /// ([`settings::is_enabled`]).
     owner_home: Option<String>,
@@ -948,18 +936,18 @@ pub struct AssistantBrief {
 impl AssistantBrief {
     pub fn new(
         pool: SqlitePool,
-        supervisor: Arc<dyn Conversation>,
+        route: Arc<Messages>,
         owner_home: Option<String>,
     ) -> Self {
         Self {
             pool,
-            supervisor,
+            route,
             owner_home,
         }
     }
 
     /// The section, or `None` when nothing may or needs to be said. The reply comes through
-    /// [`Conversation::converse`] and is stripped of record blocks; an explicit
+    /// the supervisor's pane session and is stripped of record blocks; an explicit
     /// silence or an empty reply is `None` and kept as delivered ([`ProjectBrief::delivered`]),
     /// a failed turn (logged) is `None` and kept as nothing.
     async fn section(
@@ -1003,33 +991,8 @@ impl AssistantBrief {
         if item_ids.is_empty() && briefed.as_deref() == Some(standing.as_str()) {
             return Ok(None);
         }
-        let reply = match crate::supervisor::messages::installed() {
-            Some(route) => match brief_in_session(&route, kind, now, message).await {
-                Some(reply) => reply,
-                None => return Ok(None),
-            },
-            None => {
-                let turn = AppTurnGuard::begin_on(
-                    self.supervisor.runtime().turns(),
-                    ASSISTANT_TURNS,
-                    &format!("brief-{}", stamp(now)),
-                    &message,
-                );
-                let reply = crate::usage::with_cause(
-                    crate::usage::CallCause::new(BRIEF_CAUSE),
-                    self.supervisor
-                        .converse(&assistant_scope(), turn.token(), &message),
-                )
-                .await;
-                drop(turn);
-                match reply {
-                    Ok(reply) => reply,
-                    Err(fault) => {
-                        tracing::warn!(%fault, "the project brief turn failed; no Projects section");
-                        return Ok(None);
-                    }
-                }
-            }
+        let Some(reply) = brief_in_session(&self.route, kind, now, message).await else {
+            return Ok(None);
         };
         let reply = project_record::strip_record_blocks(&reply);
         let text = reply.trim();
@@ -1054,6 +1017,39 @@ const BRIEF_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The project brief asked of the supervisor's pane session as an internal message (after every
 /// owner message, never interrupting a turn); `None` when it gave no finished reply in time.
+/// One project wake as an internal message of the supervisor's pane session; its finished text,
+/// or why there is none (the wake then backs off).
+async fn wake_in_session(
+    route: &crate::supervisor::messages::Messages,
+    wake_id: i64,
+    message: String,
+) -> std::result::Result<String, String> {
+    use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
+    use crate::supervisor::pane_host::TurnOutcome;
+    let submission = Submission {
+        request_id: format!("wake:{wake_id}"),
+        sender: SenderIn::Internal {
+            source: WAKE_CAUSE.to_owned(),
+            goal: None,
+        },
+        origin: Origin {
+            surface: ChannelProvider::SYSTEM,
+            place: Place::Private,
+            reply: Reply::Silent,
+        },
+        text: message,
+        session: None,
+        cwd: None,
+    };
+    match route.ask(submission, BRIEF_WAIT).await {
+        Ok(answered) => match answered.result {
+            Some(TurnOutcome::Finished { text, .. }) => Ok(text),
+            other => Err(format!("the wake turn did not finish: {:?} {other:?}", answered.state)),
+        },
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 async fn brief_in_session(
     route: &crate::supervisor::messages::Messages,
     kind: ProjectBriefKind,

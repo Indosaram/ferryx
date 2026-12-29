@@ -965,8 +965,9 @@ pub async fn spawn_generation(
     // The project assistant wakes the engine only when a project changed: on every nudge (a lane
     // event, a lane PR write, a changed PR lane, applied goal state) and on its fallback tick.
     // Each tick reads the pause flag and the settings, so `ferryx-cli supervisor assistant`
-    // takes effect without a restart. Without a core there is no assistant.
-    if let Some(engine) = core_conversation() {
+    // takes effect without a restart. Without the message route there is no assistant: no
+    // project wake runs outside a pane.
+    if let Some(route) = installed.messages.clone() {
         let pool = launch.hub.pool.clone();
         let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
             Arc::new(panel_autonomy::FullFleet {
@@ -977,7 +978,7 @@ pub async fn spawn_generation(
             ferryx_hub::running_bot::carry(async move {
                 let assistant = ferryx_hub::supervisor::assistant::AssistantLoop::new(
                     pool,
-                    engine,
+                    route,
                     fleet,
                     Arc::new(supervisor_prs),
                     assistant_owner_home().await,
@@ -1025,14 +1026,14 @@ pub async fn spawn_generation(
                 ferryx_hub::supervisor::core_model::CoreModel::new(core, BRIEF_DEADLINE),
             ))) as Arc<dyn ferryx_hub::secretary::brief::BriefPhraser>
         });
-        let brief_engine = core_conversation();
+        let brief_route = installed.messages.clone();
         tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
             // The Projects section of the briefs, written by the project assistant.
-            let projects = match brief_engine {
-                Some(engine) => {
+            let projects = match brief_route {
+                Some(route) => {
                     let brief = ferryx_hub::supervisor::assistant::AssistantBrief::new(
                         pool.clone(),
-                        engine,
+                        route,
                         assistant_owner_home().await,
                     );
                     Some(Arc::new(brief) as Arc<dyn ferryx_hub::secretary::ProjectBrief>)
