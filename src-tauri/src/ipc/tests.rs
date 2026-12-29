@@ -2788,14 +2788,14 @@ async fn test_reaper_never_closes_a_session_a_pane_took_over() {
                             capabilities: vec!["pairedHostInventoryV1".into()],
                         },
                         DaemonRequest::PairedHostOperation { request } => match request.operation {
-                            Operation::CloseSession { .. } => {
+                            Operation::CloseSession { request, .. } => {
                                 closes.fetch_add(1, Ordering::SeqCst);
                                 DaemonResponse::PairedHostOperationError {
                                     error: ClientError {
                                         code: "TIMEOUT".into(),
                                         machine_error: None,
                                         ambiguous: true,
-                                        request_id: Some("req-taken-over".into()),
+                                        request_id: Some(request.request_id),
                                     },
                                 }
                             }
@@ -2836,7 +2836,8 @@ async fn test_reaper_never_closes_a_session_a_pane_took_over() {
     });
 
     let client = DaemonClient::new_with_socket(socket);
-    let cleanup_req_id = "req-taken-over".to_string();
+    // The wire refuses a close whose request id is not a hyphenated UUID.
+    let cleanup_req_id = uuid::Uuid::new_v4().to_string();
 
     let outcome = execute_cleanup_close(
         &client,
