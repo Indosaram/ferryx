@@ -1322,13 +1322,7 @@ pub async fn reference_chat_submit_with_clock(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if explicit_registry.is_some_and(|id| id.eq_ignore_ascii_case("shell")) {
-        return reference_chat_result_failure(
-            &body.request_id,
-            &reference_chat_scope(
-                ScopeErrorCode::Unsupported,
-                "Chat input cannot be sent to a plain shell; start an agent first",
-            ),
-        );
+        return reference_chat_result_failure(&body.request_id, &reference_chat_no_agent());
     }
     let mut pane_agent = explicit_registry.map(str::to_string);
     if let Some(services) = state.machine_services.as_ref() {
@@ -1337,13 +1331,7 @@ pub async fn reference_chat_submit_with_clock(
         if (explicit_registry.is_none() && detected_agent.is_none())
             || (released && detected_agent.is_none())
         {
-            return reference_chat_result_failure(
-                &body.request_id,
-                &reference_chat_scope(
-                    ScopeErrorCode::Unsupported,
-                    "Chat input cannot be sent to a plain shell; start an agent first",
-                ),
-            );
+            return reference_chat_result_failure(&body.request_id, &reference_chat_no_agent());
         }
         pane_agent = detected_agent.or(pane_agent);
     }

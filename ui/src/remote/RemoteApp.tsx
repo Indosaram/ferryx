@@ -420,6 +420,7 @@ import {
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
 import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
+import { CHAT_NO_AGENT, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
 import { checkoutBadges, checkoutProjectLabel } from "./chat/checkoutBadges";
 import { uploadTerminalImage } from "./terminalImagePaste";
 import { tunnelSupervisorFetch } from "./home/machineSupervisorSources";
@@ -1858,6 +1859,7 @@ function chatFailureOf(record: Record<string, unknown>): {
   code: string;
   message: string;
   retryable: boolean;
+  details?: unknown;
 } | null {
   const raw = record.error;
   if (raw === null || raw === undefined) return null;
@@ -1866,12 +1868,12 @@ function chatFailureOf(record: Record<string, unknown>): {
   const entry = raw as Record<string, unknown>;
   const code = typeof entry.code === "string" ? entry.code : "REQUEST_FAILED";
   const message = typeof entry.message === "string" ? entry.message : code;
-  return { code, message, retryable: entry.retryable === true };
+  return { code, message, retryable: entry.retryable === true, details: entry.details };
 }
 
 type ChatMutationOutcome =
   | { readonly ok: true; readonly data: Record<string, unknown> }
-  | { readonly ok: false; readonly code: string; readonly message: string; readonly retryable: boolean };
+  | { readonly ok: false; readonly code: string; readonly message: string; readonly retryable: boolean; readonly details?: unknown };
 
 function submittedFileKey(target: ReferenceTargetRef, id: string): string {
   return `${referenceTargetKey(target)}\u0000${id}`;
@@ -6887,6 +6889,7 @@ export const RemoteHostConnection: React.FC<{
             prev.filter(
               (warning) =>
                 warning !== CHAT_SEND_FAILED_WARNING &&
+                warning !== CHAT_NO_AGENT &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
                 warning !== CHAT_QUEUE_BUSY_WARNING &&
                 warning !== CHAT_VIEW_ONLY_WARNING,
@@ -6936,7 +6939,9 @@ export const RemoteHostConnection: React.FC<{
             ? "A queued message may have reached the session, but your computer didn't confirm it. It will not be sent again on its own."
             : outcome.code === "FORBIDDEN"
               ? CHAT_VIEW_ONLY_WARNING
-              : CHAT_SEND_FAILED_WARNING;
+              : chatRefusedWithoutAgent(outcome)
+                ? CHAT_NO_AGENT
+                : CHAT_SEND_FAILED_WARNING;
           setChatComposerNotice(refusal);
           setChatWarnings((prev) => withChatWarning(prev.filter((warning) => warning !== CHAT_QUEUE_BUSY_WARNING), refusal));
         }
@@ -6962,7 +6967,9 @@ export const RemoteHostConnection: React.FC<{
           ? CHAT_VIEW_ONLY_WARNING
           : unknown
             ? CHAT_OUTCOME_UNKNOWN_WARNING
-            : CHAT_SEND_FAILED_WARNING;
+            : chatRefusedWithoutAgent(outcome)
+              ? CHAT_NO_AGENT
+              : CHAT_SEND_FAILED_WARNING;
       setChatComposerNotice(refusal);
       setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
       if (heldId === undefined) {

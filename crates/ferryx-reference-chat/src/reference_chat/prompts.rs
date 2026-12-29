@@ -2914,7 +2914,7 @@ mod tests {
         let log = writer.text();
         assert_eq!(
             log.first().map(String::as_str),
-            Some("\u{1b}\u{1b}[A"),
+            Some("\u{1b}[1;3A"),
             "the folded form is opened with the route's own key: {log:?}"
         );
         assert!(
@@ -2970,7 +2970,7 @@ mod tests {
         );
         assert_eq!(
             writer.text(),
-            vec!["\u{1b}\u{1b}[A".to_string()],
+            vec!["\u{1b}[1;3A".to_string()],
             "only the open key went out, and the refusal says so"
         );
         assert!(
@@ -3098,7 +3098,7 @@ mod tests {
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         assert_eq!(
             writer.text(),
-            vec!["\u{1b}\u{1b}[A".to_string()],
+            vec!["\u{1b}[1;3A".to_string()],
             "only the open key went out"
         );
         assert!(

@@ -248,6 +248,17 @@ pub fn reference_chat_scope(code: ScopeErrorCode, message: impl Into<String>) ->
     }
 }
 
+/// Chat text is never typed into a shell: `noAgent` lets a client say that is why.
+pub fn reference_chat_no_agent() -> ScopeError {
+    ScopeError {
+        details: serde_json::json!({ "cause": "noAgent" }),
+        ..reference_chat_scope(
+            ScopeErrorCode::Unsupported,
+            "Chat input cannot be sent to a plain shell; start an agent first",
+        )
+    }
+}
+
 /// The machine error envelope every other route on this gateway answers with.
 pub fn reference_chat_error(code: ScopeErrorCode, message: impl Into<String>) -> Response {
     let message = message.into();
@@ -325,7 +336,7 @@ pub fn reference_chat_result_failure(request_id: &str, error: &ScopeError) -> Re
                 "code": reference_chat_wire_code(error.code),
                 "message": error.message,
                 "retryable": error.retryable,
-                "details": serde_json::Value::Null,
+                "details": error.details,
             },
             "requestId": request_id,
         })),

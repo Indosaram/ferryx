@@ -1221,7 +1221,12 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
     let cut_below = hint_index.is_none();
     let end = hint_index.unwrap_or(lines.len());
     let form = omo_form(lines, end);
-    if cut_below && (ask.is_none() || !form.as_ref().is_some_and(|form| form_fills_the_screen(lines, form))) {
+    if cut_below
+        && (ask.is_none()
+            || !form
+                .as_ref()
+                .is_some_and(|form| form_fills_the_screen(lines, form)))
+    {
         return None;
     }
     if form.as_ref().map(|form| form.reviewing).unwrap_or(false)
@@ -1268,9 +1273,9 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
         .map(|row| join_wrapped(&row.label, width, Some(row_prefix_re())))
         .collect();
     let current_answered = shown_labels.iter().any(|label| ends_with_answered(label))
-        || view
-            .own
-            .is_some_and(|(_, own_index)| own_answer_typed_re().is_match(&clean_line(&lines[own_index])));
+        || view.own.is_some_and(|(_, own_index)| {
+            own_answer_typed_re().is_match(&clean_line(&lines[own_index]))
+        });
     let (index, tabs, question, options): (usize, Vec<OmoTab>, String, Vec<ReferencePromptOption>) =
         if let Some(ask) = known {
             let index = match form.as_ref() {
@@ -2992,7 +2997,12 @@ mod tests {
             "a form cut above its hint is read by its title"
         );
         assert!(!omo_form_on_screen(
-            &FORM_STALE.lines().skip(1).take(2).collect::<Vec<_>>().join("\n")
+            &FORM_STALE
+                .lines()
+                .skip(1)
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("\n")
         ));
     }
 

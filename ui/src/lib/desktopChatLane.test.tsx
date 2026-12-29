@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { DESKTOP_CHAT_QUEUE_BUSY, DESKTOP_CHAT_REFRESH_FAILED, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
+import { CHAT_NO_AGENT } from "./chatHostRefusal";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
   useDesktopChat,
@@ -371,6 +372,42 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     act(() => result.current.sendQueuedNow(rows[1]!.id));
     expect(result.current.queuedMessages).toEqual([rows[1]]);
     expect(submitted).toEqual(["first"]);
+  });
+
+  it("says a message is on its way only until the host takes it, and why a shell refused one", async () => {
+    const session: TerminalSession = {
+      id: "ended-pane", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: "ended-backend",
+      lifecycle: "running", ownerId: "owner", daemonEpoch: "1", agentType: "maho",
+    };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let agent = true;
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: {
+        source: "omo-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+      } }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => {
+        if (!agent) return { ok: false, code: "UNSUPPORTED", message: "refused", details: { cause: "noAgent" } };
+        await held;
+        return { ok: true, data: null };
+      },
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: null, identity: { hostId: "local" }, transport, visible: false, pollMs: 0,
+    }));
+    act(() => { void result.current.send("/exit"); });
+    await vi.waitFor(() => expect(result.current.messages).toMatchObject([{ content: "/exit", pending: true }]));
+    await act(async () => { release(); await held; });
+    await vi.waitFor(() => expect(result.current.messages).toMatchObject([{ content: "/exit", pending: false }]));
+
+    agent = false;
+    await act(async () => { await result.current.send("still there?"); });
+    expect(result.current.warnings).toContain(CHAT_NO_AGENT);
+    expect(result.current.draft).toBe("still there?");
   });
 
   it("reports a failed refresh, but not an agent that has no conversation yet", async () => {

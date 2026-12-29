@@ -72,7 +72,7 @@ import {
 } from "./desktopChat";
 import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
-import { chatHostRefusalOf, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
+import { CHAT_NO_AGENT, chatHostRefusalOf, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
   ReferenceFileError,
   stageReferenceChatFile,
@@ -179,6 +179,8 @@ interface PendingEcho {
   readonly text: string;
   readonly baseline: number;
   readonly at: number;
+  /** The host took it; the echo stays until a transcript turn replaces it. */
+  readonly sent: boolean;
 }
 
 interface LaneState {
@@ -282,6 +284,7 @@ function sameHistoryPage(previous: ReferenceHistoryPage | null, next: ReferenceH
 }
 
 const SEND_WARNINGS = [
+  CHAT_NO_AGENT,
   DESKTOP_CHAT_SEND_FAILED,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_VIEW_ONLY,
@@ -773,6 +776,7 @@ export function useDesktopChat({
       text,
       baseline: desktopChatUserTextCount(turns, text),
       at: Date.now(),
+      sent: false,
     };
     patch(key, (prev) => ({
       ...prev,
@@ -796,6 +800,7 @@ export function useDesktopChat({
         referenceDrafts.end(t, text);
       }
       patch(key, (prev) => ({ ...prev,
+        pending: prev.pending.map((entry) => (entry.id === echo.id ? { ...entry, sent: true } : entry)),
         stagedFiles: prev.stagedFiles.filter((entry) => !text.includes(entry.mentionText.trimEnd())),
         warnings: prev.warnings.filter((warning) => !SEND_WARNINGS.includes(warning) && warning !== QUEUED_OUTCOME_UNKNOWN),
       }));
@@ -813,7 +818,9 @@ export function useDesktopChat({
         ? QUEUED_OUTCOME_UNKNOWN
         : outcome.code === "FORBIDDEN"
           ? DESKTOP_CHAT_VIEW_ONLY
-          : DESKTOP_CHAT_SEND_FAILED;
+          : chatRefusedWithoutAgent(outcome)
+            ? CHAT_NO_AGENT
+            : DESKTOP_CHAT_SEND_FAILED;
       patch(key, (prev) => ({
         ...prev,
         pending: prev.pending.filter((entry) => entry.id !== echo.id),
@@ -827,7 +834,13 @@ export function useDesktopChat({
     else referenceDrafts.end(t, text);
     clearQueueBusy(t);
     const refusal =
-      outcome.code === "FORBIDDEN" ? DESKTOP_CHAT_VIEW_ONLY : unknown ? DESKTOP_CHAT_OUTCOME_UNKNOWN : DESKTOP_CHAT_SEND_FAILED;
+      outcome.code === "FORBIDDEN"
+        ? DESKTOP_CHAT_VIEW_ONLY
+        : unknown
+          ? DESKTOP_CHAT_OUTCOME_UNKNOWN
+          : chatRefusedWithoutAgent(outcome)
+            ? CHAT_NO_AGENT
+            : DESKTOP_CHAT_SEND_FAILED;
     patch(key, (prev) => ({
       ...prev,
       pending: prev.pending.filter((entry) => entry.id !== echo.id),
@@ -1274,7 +1287,7 @@ export function useDesktopChat({
       role: "user",
       content: echo.text,
       timestamp: echo.at,
-      pending: true,
+      pending: !echo.sent,
     }));
     return desktopChatUniqueIds([...turns, ...echoes]);
   }, [live.older, live.page, live.pending]);
