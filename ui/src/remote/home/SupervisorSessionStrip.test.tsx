@@ -78,24 +78,24 @@ describe("SupervisorSessionStrip", () => {
     expect(onSetPaused).toHaveBeenCalledWith("k", false);
   });
 
-  it("shows the active supervisor chat thread", () => {
+  it("shows the active supervisor chat thread and the messages held on this device", () => {
     const { rerender } = render(
       <SupervisorSessionStrip
         state={{ kind: "left-to-you" }}
         now={0}
         onSetPaused={vi.fn()}
         onFocusInput={vi.fn()}
-        chat={{ threadTitle: "Release notes" }}
+        chat={{ threadTitle: "Release notes", queued: 2 }}
       />,
     );
-    expect(screen.getByTestId("supervisor-strip-chat")).toHaveTextContent("Chat: Release notes");
+    expect(screen.getByTestId("supervisor-strip-chat")).toHaveTextContent("Chat: Release notes · 2 queued here");
     rerender(
       <SupervisorSessionStrip
         state={{ kind: "left-to-you" }}
         now={0}
         onSetPaused={vi.fn()}
         onFocusInput={vi.fn()}
-        chat={{ threadTitle: null }}
+        chat={{ threadTitle: null, queued: 0 }}
       />,
     );
     expect(screen.queryByTestId("supervisor-strip-chat")).toBeNull();

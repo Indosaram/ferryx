@@ -3,14 +3,20 @@
 //! them the same way: a `supervisorPane` request of kind `fileStage` per file, before the message
 //! that names them. Each file is staged with the ordinary pane chat's rules (a validated leaf
 //! name, its size and type, owner-only modes) into a folder of that session only, and the message
-//! names it by its local path, so the agent reads it from disk.
+//! names it by its local path, so the agent reads it from disk. An image no agent reads (HEIC,
+//! TIFF, ...) is converted to PNG here when this computer can, and refused by its type otherwise.
 //!
-//! A file stays while a message that names it is open or its outcome is uncertain. Once that
-//! message settled, the staging age sweep of the ordinary pane chat removes it, as it removes a
-//! file staged and never sent. File names and contents are never logged.
+//! A file stays while a message that names it is open or its outcome is uncertain (an uncertain
+//! one for at most the staging age). Once that message settled, the staging age sweep of the
+//! ordinary pane chat removes it, as it removes a file staged and never sent. A client that
+//! reloads takes back the files its draft still names and lets go of the rest at once. File names
+//! and contents are never logged.
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
-use ferryx_foundation::scoped_contracts::ScopeErrorCode;
+use ferryx_foundation::scoped_contracts::{AttachmentMediaType, ScopeErrorCode};
 use ferryx_hub::supervisor::messages::{MessageState, Messages};
 use ferryx_hub::supervisor::request::RequestFailure;
 use ferryx_hub_proto::supervisor_chat::{
@@ -26,10 +32,117 @@ const PANE_FILES_DIR: &str = "pane-files";
 /// Inside a staged file's folder: it was named by a message, so it no longer counts against
 /// what the composer may still attach.
 const SENT_MARKER: &str = ".ferryx-sent";
+/// Inside a staged file's folder: a digest of the client that staged it.
+const CLIENT_MARKER: &str = ".ferryx-client";
+/// Inside a staged file's folder: the receipt the client got, handed back after a reload.
+const RECEIPT_FILE: &str = ".ferryx-receipt";
+/// Inside a staged file's folder: the PNG the agent reads for an image it cannot read itself.
+const CONVERTED_DIR: &str = ".ferryx-converted";
+/// Inside a staged file's folder, one per uncertain message: when it was first seen uncertain.
+const UNCERTAIN_PREFIX: &str = ".ferryx-uncertain-";
 
-/// Serializes staging, holding and releasing, so a bound is checked and taken in one step and a
-/// release never runs between a file being held and its message being stored.
-static FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Every type a staged file may declare.
+const MEDIA_TYPES: [AttachmentMediaType; 11] = [
+    AttachmentMediaType::Png,
+    AttachmentMediaType::Jpeg,
+    AttachmentMediaType::Gif,
+    AttachmentMediaType::Webp,
+    AttachmentMediaType::Heic,
+    AttachmentMediaType::Heif,
+    AttachmentMediaType::Avif,
+    AttachmentMediaType::Tiff,
+    AttachmentMediaType::Bmp,
+    AttachmentMediaType::Text,
+    AttachmentMediaType::Pdf,
+];
+
+/// One lock per session folder: staging, holding and releasing in a session run one at a time,
+/// so a bound is checked and taken in one step and a release never runs between a file being
+/// held and its message being stored. Other sessions are never waited on.
+static LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// A picture converted for the agent: its bytes and the extension that names their type.
+#[derive(Debug)]
+struct Converted {
+    bytes: Vec<u8>,
+    extension: &'static str,
+}
+
+/// The extensions a converted copy can carry.
+const CONVERTED_EXTENSIONS: [&str; 2] = ["png", "jpg"];
+
+/// Converts an image no agent reads to PNG, or to JPEG when the PNG is above the per-file limit,
+/// where this computer has a decoder for it.
+#[cfg(target_os = "macos")]
+mod convert {
+    use super::Converted;
+
+    pub const AVAILABLE: bool = true;
+
+    /// ImageIO decodes every still format the system knows (HEIC, HEIF, AVIF, TIFF, BMP, ...),
+    /// as the clipboard paste path does (`ferryx-native-terminal-host` `clipboard_image.rs`).
+    /// The smallest attempt comes back when none fits `max`; the caller refuses it as too large.
+    pub fn to_readable(bytes: &[u8], max: u64) -> Option<Converted> {
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+        use objc2_foundation::{NSData, NSDictionary, NSNumber};
+        objc2::rc::autoreleasepool(|_| {
+            let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
+            // SAFETY: UB category: FFI boundary UB.
+            // Runtime invariant: `rep` is a live NSBitmapImageRep decoded from the staged bytes
+            // and the property dictionary is a valid empty NSDictionary, which PNG encoding takes.
+            let png = unsafe {
+                rep.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &NSDictionary::new(),
+                )
+            }?;
+            if png.length() as u64 <= max {
+                return Some(Converted { bytes: png.to_vec(), extension: "png" });
+            }
+            let mut smallest = None;
+            for quality in [0.85, 0.7, 0.5, 0.35] {
+                let factor = NSNumber::new_f64(quality);
+                let value: &AnyObject = &factor;
+                // SAFETY: UB category: FFI boundary UB.
+                // Runtime invariant: `NSImageCompressionFactor` is an AppKit constant that lives
+                // for the process; the dictionary maps it to an NSNumber, the type JPEG encoding
+                // reads for it, and `rep` is the live representation decoded above.
+                let jpeg = unsafe {
+                    let properties = NSDictionary::from_slices(&[NSImageCompressionFactor], &[value]);
+                    rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
+                }?;
+                let converted = Converted { bytes: jpeg.to_vec(), extension: "jpg" };
+                if converted.bytes.len() as u64 <= max {
+                    return Some(converted);
+                }
+                smallest = Some(converted);
+            }
+            smallest
+        })
+    }
+}
+
+/// No decoder ships for these types outside macOS: they are refused by name instead.
+#[cfg(not(target_os = "macos"))]
+mod convert {
+    use super::Converted;
+
+    pub const AVAILABLE: bool = false;
+
+    pub fn to_readable(_bytes: &[u8], _max: u64) -> Option<Converted> {
+        None
+    }
+}
+
+/// The types this computer takes: what agents read, and what it converts for them.
+fn accepted_types() -> Vec<AttachmentMediaType> {
+    MEDIA_TYPES
+        .into_iter()
+        .filter(|kind| kind.agent_reads() || convert::AVAILABLE)
+        .collect()
+}
 
 /// What a client may attach. The sessions answer carries it; a holder whose answer lacks it is
 /// older and takes no files.
@@ -38,6 +151,7 @@ pub fn limits() -> Value {
         "maxFiles": MAX_PANE_FILES,
         "maxFileBytes": MAX_PANE_FILE_BYTES,
         "maxMessageBytes": MAX_PANE_MESSAGE_BYTES,
+        "mediaTypes": accepted_types(),
     })
 }
 
@@ -46,23 +160,50 @@ fn root() -> PathBuf {
         .join(PANE_FILES_DIR)
 }
 
+fn digest16(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// The folder of one session: named by a digest, so a session name never becomes a path.
 fn session_dir(root: &Path, session: &str) -> PathBuf {
-    let digest = Sha256::digest(session.as_bytes());
-    let name: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-    root.join(name)
+    root.join(digest16(session))
 }
 
 fn base_of(root: &Path, session: &str) -> PathBuf {
     staging::reference_staging_base_dir(&session_dir(root, session))
 }
 
+fn lock_of(folder: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(folder.to_owned()).or_default())
+}
+
+/// Waits for the file lock of `session`: hold, store, and on failure give back, all under it.
+pub async fn lock(session: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    lock_of(&digest16(session)).lock_owned().await
+}
+
 fn failure(code: ScopeErrorCode, message: impl Into<String>) -> RequestFailure {
-    let code = serde_json::to_value(code)
+    let name = serde_json::to_value(code)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| "INVALID_REQUEST".to_owned());
-    RequestFailure::new(&code, message)
+    let mut failure = RequestFailure::new(&name, message);
+    // A refusal is never mistaken for an unreachable holder, whose message would be held and sent
+    // again: only an unknown failure keeps the table's 500.
+    failure.status = match code {
+        ScopeErrorCode::InvalidRequest => 400,
+        ScopeErrorCode::Forbidden => 403,
+        ScopeErrorCode::NotFound => 404,
+        ScopeErrorCode::RequestConflict => 409,
+        ScopeErrorCode::PayloadTooLarge => 413,
+        _ => failure.status,
+    };
+    failure
 }
 
 fn too_large() -> RequestFailure {
@@ -73,6 +214,19 @@ fn too_large() -> RequestFailure {
             MAX_PANE_FILE_BYTES >> 20
         ),
     )
+}
+
+/// A type the agent cannot read and this computer cannot convert, named for the person.
+fn unreadable(kind: AttachmentMediaType) -> RequestFailure {
+    let mut failure = RequestFailure::new(
+        "UNSUPPORTED_MEDIA_TYPE",
+        format!(
+            "{} images can't be read by the agent, and the supervisor's computer can't convert them; attach it as PNG or JPEG",
+            kind.label()
+        ),
+    );
+    failure.status = 415;
+    failure
 }
 
 async fn blocking<T: Send + 'static>(
@@ -98,6 +252,19 @@ fn create_private(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes `bytes` to a new file only this user reads.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
+}
+
 /// The staged-file folders under `base` (`<uuid>` directories only).
 fn staged_dirs(base: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(base) else {
@@ -116,6 +283,7 @@ fn staged_dirs(base: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The bytes of the file a client uploaded (a converted copy is not counted).
 fn dir_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .map(|entries| {
@@ -138,22 +306,87 @@ fn unsent(base: &Path) -> (usize, u64) {
         .fold((0, 0), |(count, bytes), dir| (count + 1, bytes + dir_bytes(dir)))
 }
 
+fn converted_path(dir: &Path, name: &str, extension: &str) -> PathBuf {
+    dir.join(CONVERTED_DIR).join(format!("{name}.{extension}"))
+}
+
+/// The converted copy of a staged file, when it has one.
+fn converted_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    CONVERTED_EXTENSIONS
+        .into_iter()
+        .map(|extension| converted_path(dir, name, extension))
+        .find(|path| path.is_file())
+}
+
+/// Why a file was not staged.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    Scope(ScopeErrorCode),
+    Unreadable(AttachmentMediaType),
+}
+
 fn stage_in(
     root: &Path,
     session: &str,
+    client: &str,
     payload: &ReferenceFileStagePayload,
     ledger: Option<&Path>,
-) -> Result<ReferenceFileReceipt, ScopeErrorCode> {
+    convert: impl Fn(&[u8], u64) -> Option<Converted>,
+    converts: bool,
+) -> Result<ReferenceFileReceipt, Refused> {
+    let readable = payload.media_type.agent_reads();
+    if !readable && !converts {
+        return Err(Refused::Unreadable(payload.media_type));
+    }
+    // A quoted mention ends at a double quote, so a name carrying one is refused.
+    if payload.name.contains('"') {
+        return Err(Refused::Scope(ScopeErrorCode::InvalidRequest));
+    }
     let dir = session_dir(root, session);
-    create_private(&dir).map_err(|_| staging::reference_staging_failure_code())?;
+    create_private(&dir).map_err(|_| Refused::Scope(staging::reference_staging_failure_code()))?;
     let base = staging::reference_staging_base_dir(&dir);
     staging::reference_prune_staging_root(&base, staging::reference_unreferenced_ttl_ms());
     let (files, bytes) = unsent(&base);
     if files + 1 > MAX_PANE_FILES || bytes.saturating_add(payload.size_bytes) > MAX_PANE_MESSAGE_BYTES {
-        return Err(ScopeErrorCode::PayloadTooLarge);
+        return Err(Refused::Scope(ScopeErrorCode::PayloadTooLarge));
     }
     let (receipt, _preview) =
-        staging::stage_reference_file_with_preview_in(&staging::reference_host_id(), &dir, payload)?;
+        staging::stage_reference_payload_in(&staging::reference_host_id(), &dir, payload)
+            .map_err(Refused::Scope)?;
+    let staged = base.join(&receipt.receipt.attachment_id);
+    // What the agent is given must fit the same per-file limit as an upload.
+    let converted = if readable {
+        None
+    } else {
+        let converted = std::fs::read(staged.join(&receipt.display_name))
+            .ok()
+            .and_then(|original| convert(&original, MAX_PANE_FILE_BYTES));
+        match converted {
+            Some(converted) if converted.bytes.len() as u64 > MAX_PANE_FILE_BYTES => {
+                staging::reference_cancel_staged_file(&staged);
+                return Err(Refused::Scope(ScopeErrorCode::PayloadTooLarge));
+            }
+            Some(converted) => Some(converted),
+            None => {
+                staging::reference_cancel_staged_file(&staged);
+                return Err(Refused::Unreadable(payload.media_type));
+            }
+        }
+    };
+    let kept = (|| {
+        if let Some(converted) = &converted {
+            create_private(&staged.join(CONVERTED_DIR)).ok()?;
+            let path = converted_path(&staged, &receipt.display_name, converted.extension);
+            write_private(&path, &converted.bytes).ok()?;
+        }
+        let saved = serde_json::to_vec(&receipt).ok()?;
+        write_private(&staged.join(RECEIPT_FILE), &saved).ok()?;
+        write_private(&staged.join(CLIENT_MARKER), digest16(client).as_bytes()).ok()
+    })();
+    if kept.is_none() {
+        staging::reference_cancel_staged_file(&staged);
+        return Err(Refused::Scope(staging::reference_staging_failure_code()));
+    }
     // The daemon's start sweeps every recorded base, so a file is removed after its age even when
     // this session never stages again.
     if let Some(ledger) = ledger {
@@ -164,17 +397,26 @@ fn stage_in(
     Ok(receipt)
 }
 
-/// `fileStage`: stages one file for the next message of `session`.
+fn answer(receipt: &ReferenceFileReceipt) -> Value {
+    json!({
+        "receipt": receipt.receipt,
+        "displayName": receipt.display_name,
+        "mentionText": receipt.mention_text,
+    })
+}
+
+/// `fileStage`: stages one file for the next message of `session`, for `client`.
 pub async fn stage(
     messages: &Messages,
     ledger: Option<PathBuf>,
     session: &str,
+    client: &str,
     params: &Value,
 ) -> Result<Value, RequestFailure> {
     let payload: ReferenceFileStagePayload = serde_json::from_value(params.clone()).map_err(|_| {
         failure(
             ScopeErrorCode::InvalidRequest,
-            "only PNG, JPEG and WebP images, text files and PDFs can be attached",
+            "only images, text files and PDFs can be attached",
         )
     })?;
     if payload.size_bytes == 0 {
@@ -185,23 +427,33 @@ pub async fn stage(
     {
         return Err(too_large());
     }
-    let _files = FILES.lock().await;
-    release_settled(messages).await;
-    let (root, session) = (root(), session.to_owned());
-    let staged =
-        blocking(move || stage_in(&root, &session, &payload, ledger.as_deref())).await?;
+    let _files = lock(session).await;
+    release_settled_in(messages, session_dir(&root(), session)).await;
+    let (root, session, client) = (root(), session.to_owned(), client.to_owned());
+    let staged = blocking(move || {
+        stage_in(
+            &root,
+            &session,
+            &client,
+            &payload,
+            ledger.as_deref(),
+            convert::to_readable,
+            convert::AVAILABLE,
+        )
+    })
+    .await?;
     match staged {
-        Ok(receipt) => Ok(json!({
-            "receipt": receipt.receipt,
-            "displayName": receipt.display_name,
-            "mentionText": receipt.mention_text,
-        })),
-        Err(ScopeErrorCode::PayloadTooLarge) => Err(too_large()),
-        Err(code @ ScopeErrorCode::InvalidRequest) => Err(failure(
+        Ok(receipt) => Ok(answer(&receipt)),
+        Err(Refused::Unreadable(kind)) => Err(unreadable(kind)),
+        Err(Refused::Scope(ScopeErrorCode::PayloadTooLarge)) => Err(too_large()),
+        Err(Refused::Scope(code @ ScopeErrorCode::InvalidRequest)) => Err(failure(
             code,
             "the file's name or contents are not accepted",
         )),
-        Err(code) => Err(failure(code, "the file could not be saved on the supervisor's computer")),
+        Err(Refused::Scope(code)) => Err(failure(
+            code,
+            "the file could not be saved on the supervisor's computer",
+        )),
     }
 }
 
@@ -211,7 +463,7 @@ pub async fn remove(session: &str, params: &Value) -> Result<Value, RequestFailu
         .as_str()
         .and_then(|id| uuid::Uuid::parse_str(id).ok())
         .ok_or_else(|| failure(ScopeErrorCode::InvalidRequest, "attachmentId is required"))?;
-    let _files = FILES.lock().await;
+    let _files = lock(session).await;
     let dir = base_of(&root(), session).join(id.to_string());
     let removed = blocking(move || {
         if dir.join(SENT_MARKER).exists() {
@@ -229,16 +481,151 @@ pub async fn remove(session: &str, params: &Value) -> Result<Value, RequestFailu
     }
 }
 
-/// The message as the agent reads it: each file staged for `session` named by its local path
-/// instead of the composer's relative mention. The same text always gives the same result, so a
-/// repeated request stays the same message.
-pub fn local_text(session: &str, text: &str) -> String {
-    local_text_in(&base_of(&root(), session), text)
+fn keep_in(base: &Path, client: &str, keep: &HashSet<String>) -> Vec<Value> {
+    let tag = digest16(client);
+    let mut kept = Vec::new();
+    for dir in staged_dirs(base) {
+        if dir.join(SENT_MARKER).exists()
+            || std::fs::read_to_string(dir.join(CLIENT_MARKER)).ok().as_deref() != Some(tag.as_str())
+        {
+            continue;
+        }
+        let id = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let receipt = keep
+            .contains(&id)
+            .then(|| std::fs::read(dir.join(RECEIPT_FILE)).ok())
+            .flatten()
+            .and_then(|saved| serde_json::from_slice::<ReferenceFileReceipt>(&saved).ok());
+        match receipt {
+            Some(receipt) => kept.push(answer(&receipt)),
+            None => {
+                staging::reference_cancel_staged_file(&dir);
+            }
+        }
+    }
+    kept
 }
 
-fn local_text_in(base: &Path, text: &str) -> String {
+/// `fileKeep`: a client that (re)loaded its composer names the staged files its draft still
+/// names. Those come back as receipts; every other unsent file it staged in `session` goes now,
+/// so it no longer counts against the bound. Another client's files are left alone.
+pub async fn keep(session: &str, client: &str, params: &Value) -> Result<Value, RequestFailure> {
+    let keep: HashSet<String> = params["keep"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .map(str::to_owned)
+        .collect();
+    let _files = lock(session).await;
+    let (base, client) = (base_of(&root(), session), client.to_owned());
+    let kept = blocking(move || keep_in(&base, &client, &keep)).await?;
+    Ok(json!({ "files": kept }))
+}
+
+/// One staged file a message names: where its mention is, and the file's id and name as staged.
+#[derive(Debug, PartialEq, Eq)]
+struct Mention {
+    start: usize,
+    end: usize,
+    relative: bool,
+    id: String,
+    name: String,
+}
+
+fn is_separator(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
+/// The id and staged name of `id<sep>name` (or `id<sep>.ferryx-converted<sep>name.png|jpg`).
+fn id_and_name(word: &str) -> Option<(String, String)> {
+    let (id, rest) = word.split_once(is_separator)?;
+    uuid::Uuid::parse_str(id).ok()?;
+    let name = match rest
+        .strip_prefix(CONVERTED_DIR)
+        .and_then(|rest| rest.strip_prefix(is_separator))
+    {
+        Some(converted) => CONVERTED_EXTENSIONS
+            .into_iter()
+            .find_map(|extension| converted.strip_suffix(&format!(".{extension}")))?,
+        None => rest,
+    };
+    (staging::validate_reference_file_name(name).ok()? == name)
+        .then(|| (id.to_owned(), name.to_owned()))
+}
+
+/// The staged files `text` names: the composer's relative mentions and, for a message stored
+/// before, the local paths of `base`, quoted or not.
+fn mentions(base: &Path, text: &str) -> Vec<Mention> {
     let relative = format!("@{}/", staging::REFERENCE_STAGING_DIR_NAME);
-    text.replace(&relative, &format!("@{}/", base.display()))
+    let local = base.display().to_string();
+    let mut found = Vec::new();
+    for (at, prefix) in text.match_indices(&relative) {
+        let rest = &text[at + prefix.len()..];
+        let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+        if let Some((id, name)) = id_and_name(word) {
+            found.push(Mention { start: at, end: at + prefix.len() + word.len(), relative: true, id, name });
+        }
+    }
+    for quoted in [false, true] {
+        let prefix = if quoted { format!("@\"{local}") } else { format!("@{local}") };
+        for (at, _) in text.match_indices(&prefix) {
+            let rest = &text[at + prefix.len()..];
+            let Some(rest) = rest.strip_prefix(is_separator) else {
+                continue;
+            };
+            let (word, tail) = if quoted {
+                let Some(close) = rest.find('"') else {
+                    continue;
+                };
+                (&rest[..close], 1)
+            } else {
+                (&rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())], 0)
+            };
+            if let Some((id, name)) = id_and_name(word) {
+                let end = at + prefix.len() + 1 + word.len() + tail;
+                found.push(Mention { start: at, end, relative: false, id, name });
+            }
+        }
+    }
+    found.sort_by_key(|mention| mention.start);
+    found
+}
+
+/// `@path`, quoted when the path holds whitespace (a Windows home such as `C:\Users\Jane Doe`):
+/// an unquoted mention ends at the first space, and agents read `@"path"` as one path.
+fn mention_of(path: &Path) -> String {
+    let shown = path.display().to_string();
+    if shown.chars().any(char::is_whitespace) {
+        format!("@\"{shown}\"")
+    } else {
+        format!("@{shown}")
+    }
+}
+
+fn agent_text_in(base: &Path, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for mention in mentions(base, text).into_iter().filter(|mention| mention.relative) {
+        let dir = base.join(&mention.id);
+        let path = converted_file(&dir, &mention.name).unwrap_or_else(|| dir.join(&mention.name));
+        out.push_str(&text[last..mention.start]);
+        out.push_str(&mention_of(&path));
+        last = mention.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// The message as the agent reads it: each file staged for `session` named by its local path
+/// (its PNG for an image it cannot read) instead of the composer's relative mention.
+pub async fn agent_text(session: &str, text: &str) -> Result<String, RequestFailure> {
+    let (base, text) = (base_of(&root(), session), text.to_owned());
+    blocking(move || agent_text_in(&base, &text)).await
 }
 
 /// Whether `text` may name a staged file at all; a message that does not skips the file lock.
@@ -246,22 +633,32 @@ pub fn names_files(text: &str) -> bool {
     text.contains(staging::REFERENCE_STAGING_DIR_NAME)
 }
 
-/// The staged files of `base` that `text` names: `(id, name)` pairs, each once.
-fn named_in(base: &Path, text: &str) -> Vec<(String, String)> {
-    let prefix = format!("@{}/", base.display());
-    let mut named: Vec<(String, String)> = Vec::new();
-    for (at, _) in text.match_indices(&prefix) {
-        let rest = &text[at + prefix.len()..];
-        let word = rest.split(char::is_whitespace).next().unwrap_or_default();
-        let Some((id, name)) = word.split_once('/') else {
-            continue;
-        };
-        if uuid::Uuid::parse_str(id).is_err() || named.iter().any(|(seen, _)| seen == id) {
-            continue;
-        }
-        named.push((id.to_owned(), name.to_owned()));
+/// Checks that every file `text` names is still on this computer, within the message bounds;
+/// holds nothing.
+fn check_named(base: &Path, named: &[(String, String)]) -> Result<Vec<PathBuf>, RequestFailure> {
+    if named.len() > MAX_PANE_FILES {
+        return Err(too_large());
     }
-    named
+    let mut dirs = Vec::with_capacity(named.len());
+    let mut bytes = 0_u64;
+    for (id, name) in named {
+        let dir = base.join(id);
+        let file = std::fs::symlink_metadata(dir.join(name))
+            .ok()
+            .filter(|meta| meta.is_file());
+        let Some(file) = file else {
+            return Err(failure(
+                ScopeErrorCode::NotFound,
+                "a file in this message is no longer on the supervisor's computer; attach it again",
+            ));
+        };
+        bytes = bytes.saturating_add(file.len());
+        dirs.push(dir);
+    }
+    if bytes > MAX_PANE_MESSAGE_BYTES {
+        return Err(too_large());
+    }
+    Ok(dirs)
 }
 
 /// Holds the files a NEW message names for it, refusing a message that names a file this
@@ -274,7 +671,12 @@ pub async fn hold(
     text: &str,
 ) -> Result<Held, RequestFailure> {
     let base = base_of(&root(), session);
-    let named = named_in(&base, text);
+    let mut named: Vec<(String, String)> = Vec::new();
+    for mention in mentions(&base, text) {
+        if !named.iter().any(|(id, _)| *id == mention.id) {
+            named.push((mention.id, mention.name));
+        }
+    }
     if named.is_empty()
         || messages
             .message(request_id)
@@ -284,32 +686,9 @@ pub async fn hold(
     {
         return Ok(Held { dirs: Vec::new() });
     }
-    if named.len() > MAX_PANE_FILES {
-        return Err(too_large());
-    }
     let request = request_id.to_owned();
     let held = blocking(move || {
-        let mut dirs = Vec::with_capacity(named.len());
-        let mut bytes = 0_u64;
-        for (id, name) in named {
-            let dir = base.join(&id);
-            let file = staging::validate_reference_file_name(&name)
-                .ok()
-                .map(|name| dir.join(name))
-                .and_then(|path| std::fs::symlink_metadata(path).ok())
-                .filter(|meta| meta.is_file());
-            let Some(file) = file else {
-                return Err(failure(
-                    ScopeErrorCode::NotFound,
-                    "a file in this message is no longer on the supervisor's computer; attach it again",
-                ));
-            };
-            bytes = bytes.saturating_add(file.len());
-            dirs.push(dir);
-        }
-        if bytes > MAX_PANE_MESSAGE_BYTES {
-            return Err(too_large());
-        }
+        let dirs = check_named(&base, &named)?;
         for dir in &dirs {
             let marker = dir.join(staging::REFERENCE_STAGING_HELD_MARKER);
             let mut ids = std::fs::read_to_string(&marker).unwrap_or_default();
@@ -326,15 +705,10 @@ pub async fn hold(
                     )
                 })?;
         }
-        Ok(dirs)
+        Ok::<_, RequestFailure>(dirs)
     })
     .await??;
     Ok(Held { dirs: held })
-}
-
-/// Waits for the file lock: hold, store, and on failure give back, all under it.
-pub async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
-    FILES.lock().await
 }
 
 /// The files one message holds.
@@ -358,11 +732,18 @@ impl Held {
         let _ = blocking(move || {
             for dir in dirs {
                 release(&dir, |id| id != request);
-                let _ = std::fs::remove_file(dir.join(SENT_MARKER));
+                // Still named by another message (an edit's old one), it stays sent.
+                if !dir.join(staging::REFERENCE_STAGING_HELD_MARKER).exists() {
+                    let _ = std::fs::remove_file(dir.join(SENT_MARKER));
+                }
             }
         })
         .await;
     }
+}
+
+fn uncertain_marker(dir: &Path, request_id: &str) -> PathBuf {
+    dir.join(format!("{UNCERTAIN_PREFIX}{}", digest16(request_id)))
 }
 
 /// Keeps the marker's ids for which `keep` holds; removes the marker when none is left.
@@ -371,7 +752,11 @@ fn release(dir: &Path, keep: impl Fn(&str) -> bool) {
     let Ok(ids) = std::fs::read_to_string(&marker) else {
         return;
     };
-    let kept: Vec<&str> = ids.lines().filter(|id| !id.is_empty() && keep(id)).collect();
+    let (kept, gone): (Vec<&str>, Vec<&str>) =
+        ids.lines().filter(|id| !id.is_empty()).partition(|id| keep(id));
+    for id in gone {
+        let _ = std::fs::remove_file(uncertain_marker(dir, id));
+    }
     let result = if kept.is_empty() {
         std::fs::remove_file(&marker)
     } else {
@@ -382,31 +767,77 @@ fn release(dir: &Path, keep: impl Fn(&str) -> bool) {
     }
 }
 
-/// Whether a message in `state` still needs its files: open, or its outcome unknown.
-fn needs_files(state: MessageState) -> bool {
-    !state.is_final() || state == MessageState::Uncertain
+/// What a message in `state` does with its files.
+#[derive(Debug, PartialEq, Eq)]
+enum Keep {
+    /// Open: the agent may still read them.
+    Open,
+    /// Its outcome is unknown: the turn may still run, so they stay for the staging age.
+    Uncertain,
+    /// Settled: they go to the age sweep.
+    Release,
 }
 
-/// [`release_settled`] under the file lock.
+fn keep_for(state: MessageState) -> Keep {
+    match state {
+        MessageState::Uncertain => Keep::Uncertain,
+        state if state.is_final() => Keep::Release,
+        _ => Keep::Open,
+    }
+}
+
+/// Whether an uncertain message has kept its files in `dir` for the staging age, counted from
+/// when it was first seen uncertain (the first sweep after it became so marks it).
+fn uncertain_expired(dir: &Path, request_id: &str, now: SystemTime, age: Duration) -> bool {
+    let marker = uncertain_marker(dir, request_id);
+    match std::fs::metadata(&marker).and_then(|meta| meta.modified()) {
+        Ok(since) => now.duration_since(since).is_ok_and(|held| held >= age),
+        Err(_) => {
+            let _ = std::fs::write(&marker, []);
+            false
+        }
+    }
+}
+
+/// Lets go of the files whose messages settled, in every session, one session lock at a time.
 pub async fn sweep(messages: &Messages) {
-    let _files = FILES.lock().await;
-    release_settled(messages).await;
+    let root = root();
+    let Ok(folders) = blocking(move || {
+        std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return;
+    };
+    for folder in folders {
+        let Some(name) = folder.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let lock = lock_of(&name);
+        let _files = lock.lock().await;
+        release_settled_in(messages, folder).await;
+    }
 }
 
-/// Lets go of the files whose messages settled, in every session; the age sweep removes them
-/// later. A message that cannot be read keeps its files.
-async fn release_settled(messages: &Messages) {
-    let root = root();
+/// Lets go of the files of one session folder whose messages settled; the age sweep removes them
+/// later. An uncertain message keeps its files for the staging age; a message that cannot be read
+/// keeps them. Call under that session's lock.
+async fn release_settled_in(messages: &Messages, folder: PathBuf) {
+    let base = staging::reference_staging_base_dir(&folder);
     let Ok(markers) = blocking(move || {
         let mut found = Vec::new();
-        for session in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-            let base = staging::reference_staging_base_dir(&session.path());
-            for dir in staged_dirs(&base) {
-                let marker = dir.join(staging::REFERENCE_STAGING_HELD_MARKER);
-                if let Ok(ids) = std::fs::read_to_string(&marker) {
-                    let ids: Vec<String> = ids.lines().filter(|id| !id.is_empty()).map(str::to_owned).collect();
-                    found.push((dir, ids));
-                }
+        for dir in staged_dirs(&base) {
+            let marker = dir.join(staging::REFERENCE_STAGING_HELD_MARKER);
+            if let Ok(ids) = std::fs::read_to_string(&marker) {
+                let ids: Vec<String> =
+                    ids.lines().filter(|id| !id.is_empty()).map(str::to_owned).collect();
+                found.push((dir, ids));
             }
         }
         found
@@ -415,25 +846,31 @@ async fn release_settled(messages: &Messages) {
     else {
         return;
     };
-    let mut settled = std::collections::HashSet::new();
+    let mut states = HashMap::new();
     for (_, ids) in &markers {
         for id in ids {
-            match messages.message(id).await {
-                Ok(Some(message)) if needs_files(message.state) => {}
-                Ok(_) => {
-                    settled.insert(id.clone());
-                }
-                Err(_) => {}
+            if states.contains_key(id) {
+                continue;
+            }
+            if let Ok(message) = messages.message(id).await {
+                states.insert(id.clone(), message.map_or(Keep::Release, |m| keep_for(m.state)));
             }
         }
     }
-    if settled.is_empty() {
-        return;
-    }
+    let age = Duration::from_millis(staging::reference_unreferenced_ttl_ms());
     let _ = blocking(move || {
+        let now = SystemTime::now();
         for (dir, ids) in markers {
-            if ids.iter().any(|id| settled.contains(id)) {
-                release(&dir, |id| !settled.contains(id));
+            let gone: HashSet<&String> = ids
+                .iter()
+                .filter(|id| match states.get(*id) {
+                    Some(Keep::Release) => true,
+                    Some(Keep::Uncertain) => uncertain_expired(&dir, id, now, age),
+                    Some(Keep::Open) | None => false,
+                })
+                .collect();
+            if !gone.is_empty() {
+                release(&dir, |id| !gone.iter().any(|gone| gone.as_str() == id));
             }
         }
     })
@@ -441,112 +878,4 @@ async fn release_settled(messages: &Messages) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::Engine as _;
-    use ferryx_foundation::scoped_contracts::AttachmentMediaType;
-
-    fn payload(name: &str, bytes: &[u8]) -> ReferenceFileStagePayload {
-        ReferenceFileStagePayload {
-            name: name.to_owned(),
-            media_type: AttachmentMediaType::Png,
-            size_bytes: bytes.len() as u64,
-            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        }
-    }
-
-    fn temp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ferryx-pane-files-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn a_session_folder_is_named_by_a_digest_never_by_the_session() {
-        let root = Path::new("/r");
-        let dir = session_dir(root, "../../etc");
-        assert_eq!(dir.parent(), Some(root));
-        assert_eq!(dir.file_name().unwrap().len(), 16);
-        assert_ne!(session_dir(root, "a"), session_dir(root, "b"));
-    }
-
-    #[test]
-    fn staging_keeps_the_name_as_a_leaf_inside_the_session_folder_and_bounds_the_count() {
-        let root = temp();
-        let receipt = stage_in(&root, "default", &payload("shot.png", b"PNG"), None).unwrap();
-        let path = receipt.mention_text.trim_end().trim_start_matches('@').to_owned();
-        assert!(path.starts_with(staging::REFERENCE_STAGING_DIR_NAME));
-        assert!(path.ends_with("/shot.png"));
-        assert!(session_dir(&root, "default").join(&path).is_file());
-        assert_eq!(
-            stage_in(&root, "default", &payload("../x.png", b"PNG"), None).unwrap_err(),
-            ScopeErrorCode::InvalidRequest
-        );
-        for index in 1..MAX_PANE_FILES {
-            stage_in(&root, "default", &payload(&format!("{index}.png"), b"PNG"), None).unwrap();
-        }
-        assert_eq!(
-            stage_in(&root, "default", &payload("over.png", b"PNG"), None).unwrap_err(),
-            ScopeErrorCode::PayloadTooLarge
-        );
-        // Another session has its own room.
-        stage_in(&root, "owner-2", &payload("other.png", b"PNG"), None).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_sent_file_no_longer_counts_and_a_release_keeps_other_holders() {
-        let root = temp();
-        let receipt = stage_in(&root, "default", &payload("a.png", b"PNG"), None).unwrap();
-        let base = base_of(&root, "default");
-        assert_eq!(unsent(&base), (1, 3));
-        let dir = base.join(&receipt.receipt.attachment_id);
-        std::fs::write(dir.join(SENT_MARKER), []).unwrap();
-        std::fs::write(dir.join(staging::REFERENCE_STAGING_HELD_MARKER), "req-1\nreq-2\n").unwrap();
-        assert_eq!(unsent(&base), (0, 0));
-        release(&dir, |id| id != "req-1");
-        assert_eq!(
-            std::fs::read_to_string(dir.join(staging::REFERENCE_STAGING_HELD_MARKER)).unwrap(),
-            "req-2\n"
-        );
-        release(&dir, |_| false);
-        assert!(!dir.join(staging::REFERENCE_STAGING_HELD_MARKER).exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn the_composers_mention_becomes_the_local_path_once_and_stays_it() {
-        let base = Path::new("/home/me/pane-files/abc/.ferryx-reference-chat-files");
-        let id = uuid::Uuid::new_v4().to_string();
-        let sent = format!("see @.ferryx-reference-chat-files/{id}/a.png please");
-        let local = local_text_in(base, &sent);
-        assert_eq!(local, format!("see @{}/{id}/a.png please", base.display()));
-        assert_eq!(local_text_in(base, &local), local);
-        assert_eq!(named_in(base, &local), vec![(id, "a.png".to_owned())]);
-        assert!(names_files(&local));
-        assert!(!names_files("plain text"));
-    }
-
-    #[test]
-    fn named_files_are_read_only_from_this_sessions_folder() {
-        let base = Path::new("/home/me/pane-files/abc/.ferryx-reference-chat-files");
-        let id = uuid::Uuid::new_v4().to_string();
-        let text = format!(
-            "look @{}/{id}/a.png and @/elsewhere/.ferryx-reference-chat-files/{}/b.png twice @{}/{id}/a.png",
-            base.display(),
-            uuid::Uuid::new_v4(),
-            base.display(),
-        );
-        assert_eq!(named_in(base, &text), vec![(id, "a.png".to_owned())]);
-    }
-
-    #[test]
-    fn open_and_uncertain_messages_keep_their_files() {
-        assert!(needs_files(MessageState::Accepted));
-        assert!(needs_files(MessageState::Typed));
-        assert!(needs_files(MessageState::Uncertain));
-        assert!(!needs_files(MessageState::Finished));
-        assert!(!needs_files(MessageState::Failed));
-        assert!(!needs_files(MessageState::Cancelled));
-    }
-}
+mod tests;

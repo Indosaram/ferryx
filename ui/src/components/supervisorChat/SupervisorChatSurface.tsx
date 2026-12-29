@@ -202,7 +202,7 @@ export function SupervisorChatSurface({
     if (hostId) window.localStorage.setItem(`${SUPERVISOR_SERVED_BY}${client.botId ?? "default"}`, hostId);
   }, [client.botId, hostId]);
   useEffect(() => carryOldDrafts(window.localStorage, client.botId), [client.botId]);
-  const transport = useMemo(() => supervisorPaneTransport(client, selected), [client, selected]);
+  const transport = useMemo(() => supervisorPaneTransport(client, selected, language), [client, selected, language]);
   const agent = current?.current.agent ?? null;
   const paneSession = useMemo(() => supervisorPaneSession(selected, agent), [agent, selected]);
   // Every client stages its files on the holder, through the session's own pane requests.

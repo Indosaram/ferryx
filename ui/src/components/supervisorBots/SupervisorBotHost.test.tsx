@@ -1,9 +1,9 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { createSupervisorStore, EMPTY_SNAPSHOT, setSupervisorSnapshotForTest, type SupervisorSnapshot } from "../../lib/supervisor";
-import { createSupervisorChatClient, type SupervisorChatClient } from "../../lib/supervisorChat";
-import { createFakeChatTransport } from "../../lib/supervisorChatFake";
+import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { paneHolder, paneRefusal, paneSession, type PaneHolderOptions } from "../../lib/supervisorPaneFake";
 import { resetSelectedBotForTest, selectBot, type BotDirectory } from "../../lib/supervisorBots";
 import type { DesktopBotSources } from "../../lib/supervisorDesktopBot";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
@@ -62,22 +62,21 @@ function hubOf(holderMachineId: string | null): SupervisorSnapshot {
   };
 }
 
-/** A chat with an older and a latest thread. */
-async function twoThreads() {
-  const transport = createFakeChatTransport();
-  for (const threadId of ["thr-latest", "thr-older"]) await transport.run({ op: "createThread", input: { threadId, title: threadId } });
-  transport.state.threads = [...transport.state.threads].sort((a, b) => a.threadId.localeCompare(b.threadId));
-  return createSupervisorChatClient(transport);
+/** A supervisor chat with its default session and an older one. */
+function twoSessions(pane?: PaneHolderOptions["pane"]) {
+  const holder = paneHolder({ sessions: [paneSession(), paneSession({ session: "older", title: "Older" })], pane });
+  return createSupervisorChatClient(holder.transport);
 }
 
-const picker = () => screen.getByTestId("chat-thread-picker");
-const shows = (threadId: string) => waitFor(() => expect(picker()).toHaveTextContent(threadId));
+const surface = () => screen.getByTestId("supervisor-chat-surface");
+const openRow = () => screen.getAllByTestId("chat-session-row").find((row) => row.getAttribute("aria-current"));
+const shows = (session: string) => waitFor(() => expect(openRow()).toHaveAttribute("data-session", session));
+const composerText = () => screen.getByTestId<HTMLTextAreaElement>("chat-composer-textarea");
 
 async function openOlder() {
-  await shows("thr-latest");
-  fireEvent.click(picker());
-  fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === "thr-older")!);
-  await shows("thr-older");
+  const row = await waitFor(() => screen.getAllByTestId("chat-session-row").find((entry) => entry.dataset.session === "older")!);
+  fireEvent.click(row);
+  await shows("older");
 }
 
 /** The bot list of this computer, which hosts `botId`; `holder` runs it. */
@@ -142,8 +141,8 @@ it("says why a bot on an unreachable machine is read-only", async () => {
 // The new computer's panel is read before its chat is drawn.
 // This computer hosts the bot too, and its hub names the holder only after the panel is drawn.
 /** The host of an owner who never chose a bot; `hub` is what this computer's hub says in both panels. */
-async function hostOf() {
-  const chat = await twoThreads();
+async function hostOf(pane?: PaneHolderOptions["pane"]) {
+  const chat = twoSessions(pane);
   const { sourcesFor } = sources(() => Promise.resolve(quiet));
   let store = createSupervisorStore("default");
   let hub = hubOf(null);
@@ -199,7 +198,7 @@ it.each(["default", "work"])("shows no panel until the list names the hosted bot
   await openOlder();
   // Another computer took the bot over.
   await visitSlowly("nas", hubOf("nas"));
-  await shows("thr-older");
+  await shows("older");
 });
 
 it("draws a usable panel when the first list takes too long", async () => {
@@ -221,16 +220,38 @@ it("gives what was written while the list could not be read to the bot it turns 
   const { directory, readAgain } = failingFirst(hostedHere("work", "mac"));
   visit(directory);
   await openOlder();
-  const unnamed = picker();
-  fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "half a message" } });
-  fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
-  await screen.findByTestId("chat-composer-attachment");
+  const unnamed = surface();
+  fireEvent.change(composerText(), { target: { value: "half a message" } });
 
   await readAgain();
-  await waitFor(() => expect(picker()).not.toBe(unnamed));
-  await shows("thr-older");
-  expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
-  expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+  await waitFor(() => expect(surface()).not.toBe(unnamed));
+  await waitFor(() => expect(composerText()).toHaveValue("half a message"));
+});
+
+it("gives a message refused after the list landed back to the bot it was written for", async () => {
+  let refuse!: () => void;
+  const submitted = vi.fn();
+  const { visit } = await hostOf((_session, request) => {
+    if (request.kind !== "submit") return undefined;
+    submitted();
+    return new Promise((resolve) => {
+      refuse = () => resolve(paneRefusal("SUPERVISOR_BUSY", "busy"));
+    });
+  });
+  const hosted = hostedHere("work", "mac");
+  const { directory, readAgain } = failingFirst(hosted);
+  visit(directory);
+  await openOlder();
+  const unnamed = surface();
+  fireEvent.change(composerText(), { target: { value: "try this" } });
+  fireEvent.click(screen.getByTestId("send-button"));
+  await waitFor(() => expect(submitted).toHaveBeenCalled());
+
+  await readAgain();
+  await waitFor(() => expect(surface()).not.toBe(unnamed));
+  await act(async () => refuse());
+  visit(hosted);
+  await waitFor(() => expect(composerText()).toHaveValue("try this"));
 });
 
 // The bot list names the previous holder: only the hub tells that this computer took the bot over.
@@ -240,8 +261,8 @@ it("gives what was written while the list could not be read to the bot it turns 
 it.each([
   ["its hub holds the bot", hubOf(null)],
   ["its hub cannot be read either", { ...EMPTY_SNAPSHOT, hub: { available: false, running: false, error: "no answer" } }],
-])("opens the latest thread when the bot list cannot be read and %s", async (_case, hub) => {
-  const chat = await twoThreads();
+])("still draws the chat when the bot list cannot be read and %s", async (_case, hub) => {
+  const chat = twoSessions();
   const { sourcesFor } = sources(() => Promise.resolve(quiet));
   const answering = (snapshot: SupervisorSnapshot) => (botId: string) => {
     const store = createSupervisorStore(botId);
@@ -256,5 +277,5 @@ it.each([
   await openOlder();
   view.rerender(<div />);
   view.rerender(<SupervisorBotHost onFocusSession={vi.fn()} directory={unreadable} sourcesFor={second} />);
-  await shows("thr-latest");
+  await waitFor(() => expect(within(surface()).getAllByTestId("chat-session-row").length).toBe(2));
 });

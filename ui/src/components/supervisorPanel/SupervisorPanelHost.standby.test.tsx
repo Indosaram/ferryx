@@ -94,7 +94,15 @@ const banner = () => screen.getByTestId("supervisor-holder-banner");
 // The removed manual move, built by concatenation so a search for it finds only real code.
 const MOVE_LABEL = ["Move", "supervisor", "here"].join(" ");
 const MOVE_TEST_ID = ["supervisor", "move", "here"].join("-");
+const UNREACHABLE: SupervisorHubState["holderView"] = { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } };
 
+const HELD_KEY = "ferryx.supervisorPane.outbox.default";
+const heldRow = (requestId: string, reason?: string) => ({
+  session: "default",
+  text: "ship it",
+  request: { kind: "submit", requestId, params: { text: "ship it" } },
+  ...(reason ? { reason } : {}),
+});
 const composer = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" });
 const chatComposer = () => screen.getByRole("textbox", { name: "Message Supervisor" });
 
@@ -155,13 +163,14 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(banner().dataset.state).toBe("offline");
     expect(banner().dataset.code).toBe("SUPERVISOR_UNAVAILABLE");
     expect(within(banner()).getByTestId("supervisor-holder-text")).toHaveTextContent(
-      `${HOLDER} is unreachable. Messages can't be sent until it returns or this machine takes over.`,
+      `${HOLDER} is unreachable. Messages you send are queued here and delivered when it returns or when this machine takes over.`,
     );
     if (layout === "sidebar") {
       expect(composer()).toBeDisabled();
     } else {
-      expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
-      expect(screen.getByTestId("chat-new-thread-reason")).toHaveTextContent("unreachable");
+      // Sends in open sessions are held here; only a new session waits for the holder.
+      expect(screen.getByTestId("chat-new-session")).toBeDisabled();
+      expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
     }
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));
@@ -169,13 +178,32 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
-  it("shows the decision shelf while the holder answers in sidebar chat", async () => {
+  it.each(LAYOUTS)("counts the supervisor chat's held messages while the holder is unreachable, not the failed ones (%s)", async (layout) => {
+    setHub(standbyHub({ holderView: UNREACHABLE }));
+    window.localStorage.setItem(HELD_KEY, JSON.stringify([heldRow("h1"), heldRow("h2"), heldRow("h3", "refused")]));
+    try {
+      renderHost(layout, { chatClient: createSupervisorChatClient(createFakeChatTransport()) });
+      const held = await within(await screen.findByTestId("supervisor-holder-banner")).findByTestId("supervisor-holder-held");
+      await waitFor(() => expect(held.dataset.count).toBe("2"));
+      expect(held).toHaveTextContent("2 messages are queued here.");
+    } finally {
+      window.localStorage.removeItem(HELD_KEY);
+    }
+  });
+
+  it("shows no held count while the holder answers in sidebar chat", async () => {
     setHub(standbyHub());
-    renderHost("sidebar", { chatClient: createSupervisorChatClient(createFakeChatTransport()) });
-    const shelf = await screen.findByTestId("decision-shelf");
-    expect(within(shelf).getByTestId("decision-card")).toBeInTheDocument();
-    expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
-    expect(banner().dataset.state).toBe("live");
+    window.localStorage.setItem(HELD_KEY, JSON.stringify([heldRow("h1")]));
+    try {
+      renderHost("sidebar", { chatClient: createSupervisorChatClient(createFakeChatTransport()) });
+      const shelf = await screen.findByTestId("decision-shelf");
+      expect(within(shelf).getByTestId("decision-card")).toBeInTheDocument();
+      expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
+      expect(banner().dataset.state).toBe("live");
+      expect(screen.queryByTestId("supervisor-holder-held")).toBeNull();
+    } finally {
+      window.localStorage.removeItem(HELD_KEY);
+    }
   });
 
   it("keeps the last panel read when a later read is refused because the holder is unreachable", async () => {
@@ -284,13 +312,13 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     const { refreshHub } = renderHost("workspace", {}, { setPaused });
     await openWorkspaceDetails();
     expect(banner().dataset.state).toBe("live");
-    expect(screen.getByTestId("chat-new-thread")).toBeEnabled();
+    expect(screen.getByTestId("chat-new-session")).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
     await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
     expect(setPaused).toHaveBeenCalledWith(true);
     expect(banner().dataset.state).toBe("offline");
     expect(refreshHub).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+    expect(screen.getByTestId("chat-new-session")).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
   });
 

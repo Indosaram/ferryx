@@ -1,8 +1,8 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
-import { createFakeChatTransport } from "../../lib/supervisorChatFake";
+import { paneHolder } from "../../lib/supervisorPaneFake";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
@@ -471,18 +471,68 @@ describe("DesktopSupervisorWorkspace", () => {
 
 describe("DesktopSupervisorWorkspace chat", () => {
   async function chatFixture() {
-    const fake = createFakeChatTransport();
-    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan" } });
-    fake.calls.splice(0);
-    return { fake, chat: { client: createSupervisorChatClient(fake) } };
+    return { chat: { client: createSupervisorChatClient(paneHolder().transport) } };
   }
 
-  it("mounts supervisor chat in the workspace", async () => {
-    const { chat } = await chatFixture();
-    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+  it("mounts supervisor chat in the workspace and sends through its client", async () => {
+    const holder = paneHolder();
+    const actions = actionsMock();
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} chat={{ client: createSupervisorChatClient(holder.transport) }} />);
 
     expect(screen.getByTestId("desktop-supervisor-workspace").dataset.layout).toBe("chat");
-    expect(screen.getByTestId("supervisor-chat-surface").dataset.variant).toBe("desktop");
+    const section = screen.getByTestId("supervisor-chat-surface");
+    expect(section.dataset.variant).toBe("desktop");
+    fireEvent.change(await within(section).findByTestId("chat-composer-textarea"), { target: { value: "status?" } });
+    fireEvent.click(within(section).getByTestId("send-button"));
+
+    await waitFor(() => expect(holder.of("submit")).toHaveLength(1));
+    expect(holder.of("submit")[0]).toMatchObject({ session: "default", request: { params: { text: "status?" } } });
+    expect(actions.converse).not.toHaveBeenCalled();
+  });
+
+  it("sends what Live voice hears to the pane session, not to the call's converse", async () => {
+    const holder = paneHolder();
+    const actions = actionsMock();
+    const voicePort = {
+      status: vi.fn(async () => ({
+        available: true, reason: null, sttModel: "whisper-1", ttsModel: "tts-1", sttSource: "key" as const,
+        speakAvailable: false, speakReason: null, ttsVoice: "alloy", sampleRate: 24_000, channels: 1,
+        maxUtteranceMs: 30_000, minSpeechMs: 400, silenceMs: 700,
+      })),
+      record: vi.fn(async () => "UklGRg=="),
+      stopRecording: vi.fn(),
+      transcribe: vi.fn(async () => "check build status"),
+      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+      play: vi.fn(async () => undefined),
+      stopPlayback: vi.fn(),
+    };
+    render(
+      <DesktopSupervisorWorkspace
+        snapshot={panelSnapshotFixture}
+        actions={actions}
+        nowMs={NOW}
+        chat={{ client: createSupervisorChatClient(holder.transport) }}
+        voicePort={voicePort}
+        visible
+      />,
+    );
+    fireEvent.click(await within(screen.getByTestId("supervisor-chat-surface")).findByTestId("voice-conversation-button"));
+    await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default", request: { params: { text: "check build status" } } }));
+    expect(actions.converse).not.toHaveBeenCalled();
+  });
+
+  it("keeps the decisions in a read-only view but answers none of them", async () => {
+    const { chat } = await chatFixture();
+    const allow = () => within(screen.getByTestId("decision-shelf")).getAllByRole("button", { name: /^Allow/ });
+    const view = render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+    await screen.findByTestId("decision-shelf");
+    for (const button of allow()) expect(button).toBeEnabled();
+    view.unmount();
+
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} chat={chat} readOnly />);
+    await screen.findByTestId("decision-shelf");
+    expect(allow().length).toBeGreaterThan(0);
+    for (const button of allow()) expect(button).toBeDisabled();
   });
 
   it("names the computers it does not supervise in the chat layout", async () => {

@@ -617,6 +617,46 @@ impl Messages {
         let row = self.row(request_id).await?.ok_or_else(|| {
             MessageError::new(MESSAGE_UNKNOWN, format!("no message {request_id}"))
         })?;
+        self.may_cancel(&row, by).await?;
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+        let posted = cancel_in(&mut tx, &row).await?;
+        tx.commit().await?;
+        self.after_commit(&row.session, posted.into_iter().collect())
+            .await
+    }
+
+    /// Replaces a message that waits with `submission`, for its sender or the owner (an edit):
+    /// the new message is stored and the old one cancelled in one transaction, so a replacement
+    /// that is refused leaves the old message waiting. A repeated replacement is the same message.
+    pub async fn replace(
+        &self,
+        request_id: &str,
+        by: &SenderIn,
+        submission: Submission,
+    ) -> Result<Accepted, MessageError> {
+        let row = self.row(request_id).await?.ok_or_else(|| {
+            MessageError::new(MESSAGE_UNKNOWN, format!("no message {request_id}"))
+        })?;
+        self.may_cancel(&row, by).await?;
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        let (stored, repeated) = self.store_replacing(&submission, Some(&row)).await?;
+        if !repeated {
+            self.progress(&submission.request_id).await?;
+        }
+        self.wake.notify_one();
+        Ok(Accepted {
+            request_id: stored.request_id.clone(),
+            session: stored.session.clone(),
+            state: stored.state(),
+            repeated,
+            joined: stored.joined.clone(),
+        })
+    }
+
+    async fn may_cancel(&self, row: &Row, by: &SenderIn) -> Result<(), MessageError> {
         let owner = self.owner().await?;
         let allowed = match (by, row.sender()) {
             (SenderIn::Person(principal), _) if owner.as_deref() == Some(principal.as_str()) => {
@@ -634,27 +674,7 @@ impl Messages {
                 "only the owner and the message's sender may cancel it",
             ));
         }
-        let lock = self.step_lock(&row.session);
-        let _held = lock.lock().await;
-        let mut tx = self.pool.begin().await?;
-        let cancelled = sqlx::query(&format!(
-            "UPDATE supervisor_messages SET state = 'cancelled', settled_at = {NOW}
-              WHERE request_id = ? AND state = 'accepted' AND joined IS NULL"
-        ))
-        .bind(request_id)
-        .execute(&mut *tx)
-        .await?;
-        if cancelled.rows_affected() == 0 {
-            return Err(MessageError::new(
-                MESSAGE_UNKNOWN,
-                format!("message {request_id} no longer waits"),
-            ));
-        }
-        let mut seen = HashSet::new();
-        let posted = post(&mut tx, &row, MessageState::Cancelled, None, None, &mut seen).await?;
-        tx.commit().await?;
-        self.after_commit(&row.session, posted.into_iter().collect())
-            .await
+        Ok(())
     }
 
     async fn view(&self, row: &Row) -> Result<Message, MessageError> {
@@ -719,6 +739,14 @@ impl Messages {
     }
 
     async fn store(&self, submission: &Submission) -> Result<(Row, bool), MessageError> {
+        self.store_replacing(submission, None).await
+    }
+
+    async fn store_replacing(
+        &self,
+        submission: &Submission,
+        replaces: Option<&Row>,
+    ) -> Result<(Row, bool), MessageError> {
         if submission.request_id.trim().is_empty() || submission.text.trim().is_empty() {
             return Err(MessageError::new(
                 MESSAGE_INVALID,
@@ -760,6 +788,17 @@ impl Messages {
         } else {
             "pending"
         };
+        let mut tx = self.pool.begin().await?;
+        let mut posted = None;
+        if let Some(old) = replaces {
+            if old.session != routed.session {
+                return Err(MessageError::new(
+                    MESSAGE_INVALID,
+                    "a message is replaced in its own session",
+                ));
+            }
+            posted = cancel_in(&mut tx, old).await?;
+        }
         let inserted = sqlx::query(
             "INSERT INTO supervisor_messages
                 (request_id, session, sender_kind, sender, origin_json, origin_address, text,
@@ -779,14 +818,24 @@ impl Messages {
         .bind(&run_as)
         .bind(&batch_key)
         .bind(post_state)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if inserted.rows_affected() == 0 {
+            // Stored meanwhile under this id: nothing of this call is kept, the old one waits on.
+            drop(tx);
+            let row = self.row(&submission.request_id).await?.ok_or_else(|| {
+                MessageError::new(MESSAGE_STORE, "a stored message could not be read back")
+            })?;
+            return self.repeated(row, &sender, submission);
+        }
+        tx.commit().await?;
+        if let Some(old) = replaces {
+            self.after_commit(&old.session, posted.into_iter().collect())
+                .await?;
+        }
         let row = self.row(&submission.request_id).await?.ok_or_else(|| {
             MessageError::new(MESSAGE_STORE, "a stored message could not be read back")
         })?;
-        if inserted.rows_affected() == 0 {
-            return self.repeated(row, &sender, submission);
-        }
         Ok((row, false))
     }
 
@@ -2137,6 +2186,29 @@ fn end_of(outcome: &TurnOutcome) -> TurnEnd {
         TurnOutcome::PaneGone => TurnEnd::PaneExited,
         TurnOutcome::Running | TurnOutcome::Unknown { .. } => TurnEnd::Unknown,
     }
+}
+
+/// Cancels `row` when it still waits, queueing its reply in the same transaction; a message that
+/// no longer waits is refused and nothing is written.
+async fn cancel_in(
+    conn: &mut SqliteConnection,
+    row: &Row,
+) -> Result<Option<(i64, SessionKey)>, MessageError> {
+    let cancelled = sqlx::query(&format!(
+        "UPDATE supervisor_messages SET state = 'cancelled', settled_at = {NOW}
+          WHERE request_id = ? AND state = 'accepted' AND joined IS NULL"
+    ))
+    .bind(&row.request_id)
+    .execute(&mut *conn)
+    .await?;
+    if cancelled.rows_affected() == 0 {
+        return Err(MessageError::new(
+            MESSAGE_UNKNOWN,
+            format!("message {} no longer waits", row.request_id),
+        ));
+    }
+    let mut seen = HashSet::new();
+    post(conn, row, MessageState::Cancelled, None, None, &mut seen).await
 }
 
 /// Queues the reply of `row` in the same transaction as its result: a messenger origin through

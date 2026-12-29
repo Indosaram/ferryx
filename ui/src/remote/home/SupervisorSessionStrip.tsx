@@ -16,17 +16,23 @@ export type SupervisorSessionStripProps = {
   readonly onSetPaused: (laneKey: string, paused: boolean) => Promise<LanePauseResult>;
   /** Hands the keyboard to the person: focuses the chat composer or the terminal input sink. */
   readonly onFocusInput: () => void;
-  /** The supervisor chat thread active on the phone. */
+  /** The supervisor chat session open on the phone, and the messages it holds on this device. */
   readonly chat?: SessionStripChat | null;
 };
 
 export type SessionStripChat = {
   readonly threadTitle: string | null;
+  /** Messages held on this device for an unreachable holder. */
+  readonly queued: number;
 };
 
-/** The strip's chat line, or null when there is no thread. */
+/** The strip's chat line, or null when there is no thread and nothing queued. */
 export function sessionStripChatText(chat: SessionStripChat | null | undefined): string | null {
-  return chat?.threadTitle ? `Chat: ${chat.threadTitle}` : null;
+  if (!chat) return null;
+  const parts = [chat.threadTitle ? `Chat: ${chat.threadTitle}` : null];
+  if (chat.queued > 0) parts.push(`${chat.queued} queued here`);
+  const text = parts.filter(Boolean).join(" · ");
+  return text || null;
 }
 
 const BUTTON =

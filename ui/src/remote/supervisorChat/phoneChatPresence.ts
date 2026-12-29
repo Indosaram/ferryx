@@ -1,4 +1,4 @@
-// What the phone's chat panel last showed (its open thread), for the Session screen's supervisor strip, which renders where the panel is not.
+// What the phone's chat panel last showed (its open session and the messages held on this device), for the Session screen's supervisor strip, which renders where the panel is not.
 import { useSyncExternalStore } from "react";
 
 import type { SessionStripChat } from "../home/SupervisorSessionStrip";
@@ -7,12 +7,12 @@ let current: SessionStripChat | null = null;
 const listeners = new Set<() => void>();
 
 function same(a: SessionStripChat | null, b: SessionStripChat | null): boolean {
-  return a?.threadTitle === b?.threadTitle;
+  return a?.threadTitle === b?.threadTitle && a?.queued === b?.queued;
 }
 
-/** Called by the chat panel whenever its thread changes. */
+/** Called by the chat panel whenever its session or held messages change. */
 export function publishPhoneChatPresence(next: SessionStripChat | null): void {
-  const value = next && next.threadTitle !== null ? next : null;
+  const value = next && (next.threadTitle !== null || next.queued > 0) ? next : null;
   if (same(value, current)) return;
   current = value;
   for (const listener of [...listeners]) listener();
@@ -27,7 +27,7 @@ function subscribe(listener: () => void): () => void {
 
 const read = () => current;
 
-/** The strip's chat line source: the panel's thread, or null when it shows none. */
+/** The strip's chat line source: the panel's session and held messages, or null when it shows neither. */
 export function usePhoneChatPresence(): SessionStripChat | null {
   return useSyncExternalStore(subscribe, read, read);
 }
