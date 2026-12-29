@@ -2368,8 +2368,8 @@ export function createLayoutSyncLoop({
     schedulePublish(debounceMs);
   }
 
-  /** Judges a document read while the loop held `after`; answers whether it was news. */
-  async function adopt(doc: SharedLayout, after: number | null): Promise<boolean> {
+  /** Judges a document read while the loop held `held` and asked past `after`; answers whether it was news. */
+  async function adopt(doc: SharedLayout, after: number | null, held: SharedLayout | null): Promise<boolean> {
     // This window's own write whose answer was lost; an edit made since goes on top of it.
     const sent = savedUnanswered(doc);
     if (sent) {
@@ -2382,7 +2382,9 @@ export function createLayoutSyncLoop({
     // A put answered while this read was out: the read is no older than what was asked for but
     // older than what is held now, not a restarted owner. One that did restart answers the next
     // read, which asks past what it holds.
-    if (known && after !== null && doc.revision >= after && doc.revision < known.revision) return true;
+    // A read that asked for whatever there is, is late once another document was recorded since.
+    const isLate = after === null ? known !== held : doc.revision >= after;
+    if (known && isLate && doc.revision < known.revision) return true;
     if (doc.revision === 0) {
       // An owner without a document gets this window's: everything here is an addition to it. What
       // changed here since the start still counts against a first document from another window.
@@ -2407,7 +2409,8 @@ export function createLayoutSyncLoop({
 
   /** One long poll: resolves once a document arrived, the poll ended, or the loop stopped. */
   async function pollOnce(): Promise<boolean> {
-    const after = unread ? null : known?.revision ?? null;
+    const held = known;
+    const after = unread ? null : held?.revision ?? null;
     let doc: SharedLayout | null;
     try {
       doc = await transport.get(after);
@@ -2436,7 +2439,7 @@ export function createLayoutSyncLoop({
       if (!(await settledWithin(publishing, ANSWER_WAIT_MS))) return false;
     }
     if (stopped) return false;
-    const adoption = adopt(doc, after).finally(() => {
+    const adoption = adopt(doc, after, held).finally(() => {
       adopting = null;
     });
     adopting = adoption.catch(() => {});

@@ -2453,6 +2453,39 @@ describe("a read answered before a put and delivered after it", () => {
   });
 });
 
+describe("a first read delivered after a put was answered", () => {
+  it("does not bring back a tab that another desktop closed in between", async () => {
+    vi.useFakeTimers();
+    try {
+      const owner = ownerMock({ ...emptyDoc(5), tabs: [paneTab("a")] });
+      const first = deferred<SharedLayout>();
+      const asked: (number | null)[] = [];
+      const one = windowOn(owner, [paneTab("a")], undefined, {
+        isPaired: false,
+        transport: {
+          ...owner.transport(),
+          get: (after) => {
+            asked.push(after);
+            return asked.length === 1 ? first.promise : new Promise<never>(() => {});
+          },
+        },
+      });
+      void one.loop.start();
+      one.edit([paneTab("a"), paneTab("mine")]);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(owner.stored()).toEqual({ ...emptyDoc(6), tabs: [paneTab("a"), paneTab("mine")] });
+
+      first.resolve({ ...emptyDoc(4), tabs: [paneTab("a"), paneTab("b")] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(one.shown.tabs).toEqual([paneTab("a"), paneTab("mine")]);
+      expect(asked).toEqual([null, 6]);
+      one.loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("a remote document still being applied", () => {
   it("keeps polling after an apply that rejects", async () => {
     const failure = new Error("apply failed");

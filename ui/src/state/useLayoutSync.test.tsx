@@ -313,53 +313,112 @@ describe("useLayoutSync before the project is ready", () => {
     view.unmount();
   });
 
-  it("holds the first document while a new shell is opened in a pane that has no session", async () => {
-    const project: RegisteredProject = { workspaceId: "ssh:host:noid", repoRoot: REPO_ROOT, target: { kind: "ssh", hostId: "host" } };
-    const saved: SharedLayout = { ...doc(1, [terminalTab("tab", "ended")]), workspaceId: project.workspaceId };
-    parkedRead(saved);
-    mocks.layoutGet.mockClear();
-    mocks.layoutPut.mockReset();
-    mocks.layoutPut.mockImplementation(async (workspaceId: string, baseRevision: number, tabs: SharedTab[]) =>
-      ({ layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false }));
-    mocks.listTerminalSessions.mockResolvedValue([{ sessionId: "new", running: true }]);
-    mocks.getTerminalRemoteStatus.mockResolvedValue({
-      type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
-      paired: { state: "expired", generation: 0, failure: null, endedOnTarget: "ended" },
+  describe("while a new shell is opened in a pane that has no session", () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => {
+      vi.useRealTimers();
+      mocks.listTerminalSessions.mockReset();
+      mocks.getTerminalRemoteStatus.mockReset();
     });
-    let current: WorkspaceState = applySharedLayoutToState({ ...stateWith([], null), workspaceId: project.workspaceId }, saved).state;
-    const [pane] = Object.values(current.sessions);
-    current = { ...current, sessions: { [pane.id]: {
-      ...pane, workspaceId: project.workspaceId, backendSessionId: null, lifecycle: "exited", recoveryState: { phase: "startFailed", reason: "refused" },
-    } } };
-    const view = renderHook(({ state }) => useLayoutSync({
-      project, state, getState: () => current, enabled: true, adapter: null, debounceMs: 0,
-      dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") current = action.state; },
-    }), { initialProps: { state: current } });
-    let answer!: (result: SpawnTerminalResult) => void;
-    const spawned = new Promise<SpawnTerminalResult>((resolve) => { answer = resolve; });
-    const opening = replaceExitedShellSession(pane.id, {
-      getSessions: () => current.sessions,
-      spawn: () => spawned,
-      dispatch: ({ sessionId, backendSessionId }) => {
-        current = { ...current, sessions: { ...current.sessions, [sessionId]: { ...current.sessions[sessionId], backendSessionId } } };
-      },
-    }, { allowSshEscape: true });
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
-    await waitFor(() => expect(mocks.layoutGet).toHaveBeenCalled());
-    // The document has arrived; the shell has not.
-    await act(async () => { await mocks.layoutGet.mock.results[0].value; });
-    expect(Object.keys(current.sessions)).toEqual([pane.id]);
-    await act(async () => {
-      answer({ sessionId: "new", daemonEpoch: "1", session: { sessionId: "new", cwd: REPO_ROOT, cols: 80, rows: 24, running: true } });
-      await opening;
+    /** The machine's first document still names the pane's ended session, in a tab named `Shared`. */
+    async function openingShell() {
+      const project: RegisteredProject = { workspaceId: "ssh:host:noid", repoRoot: REPO_ROOT, target: { kind: "ssh", hostId: "host" } };
+      const saved: SharedLayout = { ...doc(1, [{ ...terminalTab("tab", "ended"), label: "Shared" }]), workspaceId: project.workspaceId };
+      parkedRead(saved);
+      mocks.layoutPut.mockReset();
+      mocks.layoutPut.mockImplementation(async (workspaceId: string, baseRevision: number, tabs: SharedTab[]) => (baseRevision === 0
+        ? { layout: saved, conflict: true }
+        : { layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false }));
+      mocks.listTerminalSessions.mockResolvedValue([{ sessionId: "new", running: true }]);
+      mocks.getTerminalRemoteStatus.mockResolvedValue({
+        type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+        paired: { state: "expired", generation: 0, failure: null, endedOnTarget: "ended" },
+      });
+      let current: WorkspaceState = applySharedLayoutToState(
+        { ...stateWith([], null), workspaceId: project.workspaceId }, doc(1, [terminalTab("tab", "older")]),
+      ).state;
+      const [pane] = Object.values(current.sessions);
+      current = { ...current, sessions: { [pane.id]: {
+        ...pane, workspaceId: project.workspaceId, backendSessionId: null, lifecycle: "exited", recoveryState: { phase: "startFailed", reason: "refused" },
+      } } };
+      const view = renderHook(({ state }) => useLayoutSync({
+        project, state, getState: () => current, enabled: true, adapter: null, debounceMs: 0,
+        dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") current = action.state; },
+      }), { initialProps: { state: current } });
+      let answer!: (result: SpawnTerminalResult) => void;
+      let refuse!: (error: unknown) => void;
+      const spawned = new Promise<SpawnTerminalResult>((resolve, reject) => { answer = resolve; refuse = reject; });
+      const spawn = vi.fn(() => spawned);
+      const settled = Promise.allSettled([replaceExitedShellSession(pane.id, {
+        getSessions: () => current.sessions,
+        spawn,
+        dispatch: ({ sessionId, backendSessionId }) => {
+          current = { ...current, sessions: { ...current.sessions, [sessionId]: { ...current.sessions[sessionId], backendSessionId } } };
+        },
+      }, { allowSshEscape: true })]);
+      await advance(0);
+      return {
+        pane, spawn, settled, refuse, unmount: view.unmount,
+        opened: () => answer({
+          sessionId: "new", daemonEpoch: "1", session: { sessionId: "new", cwd: REPO_ROOT, cols: 80, rows: 24, running: true },
+        }),
+        rename: (label: string) => {
+          current = { ...current, layout: { ...current.layout, tabs: current.layout.tabs.map((tab) => ({ ...tab, label })) } };
+          view.rerender({ state: current });
+        },
+        label: () => current.layout.tabs[0].label,
+        shown: () => current.sessions[current.layout.layoutsByTabId.tab.sessionIdsByLeafId["tab-leaf"]],
+      };
+    }
+
+    it("holds the first document and publishes the new shell in its pane", async () => {
+      const one = await openingShell();
+      expect(one.label()).toBe("tab");
+      one.opened();
+      await advance(1_000);
+      expect(mocks.layoutPut.mock.calls.at(-1)?.slice(1, 3)).toEqual([1, [{ ...terminalTab("tab", "new"), label: "Shared" }]]);
+      expect(one.shown()).toMatchObject({ id: one.pane.id, backendSessionId: "new" });
+      one.unmount();
     });
-    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
-    expect(mocks.layoutPut.mock.calls[0][2]).toEqual([terminalTab("tab", "new")]);
-    const shown = current.layout.layoutsByTabId.tab.sessionIdsByLeafId["tab-leaf"];
-    expect(current.sessions[shown]).toMatchObject({ id: pane.id, backendSessionId: "new" });
-    view.unmount();
-    mocks.listTerminalSessions.mockReset();
-    mocks.getTerminalRemoteStatus.mockReset();
+
+    it("holds it too when it answers another edit sent meanwhile", async () => {
+      const one = await openingShell();
+      one.rename("Mine");
+      await advance(3_000);
+      expect(mocks.layoutPut).toHaveBeenCalledTimes(1);
+      expect(one.shown().id).toBe(one.pane.id);
+      one.opened();
+      await advance(1_000);
+      expect(mocks.layoutPut.mock.calls.at(-1)?.[1]).toBe(1);
+      expect(mocks.layoutPut.mock.calls.at(-1)?.[2]).toMatchObject([{ id: "tab", paneTree: { backendSessionId: "new" } }]);
+      expect(one.shown()).toMatchObject({ id: one.pane.id, backendSessionId: "new" });
+      one.unmount();
+    });
+
+    it("shows the document after 30 s when the shell is still not open", async () => {
+      const one = await openingShell();
+      await advance(29_999);
+      expect(one.label()).toBe("tab");
+      await advance(1);
+      expect(one.label()).toBe("Shared");
+      one.refuse(new Error("refused"));
+      await one.settled;
+      one.unmount();
+    });
+
+    it("shows the document at once when the shell could not be opened", async () => {
+      const one = await openingShell();
+      expect(one.label()).toBe("tab");
+      one.refuse(new Error("refused"));
+      await advance(0);
+      expect((await one.settled)[0].status).toBe("rejected");
+      expect(one.label()).toBe("Shared");
+      expect(one.spawn).toHaveBeenCalledTimes(1);
+      expect(mocks.layoutPut).not.toHaveBeenCalled();
+      one.unmount();
+    });
   });
 
   /** A window on an SSH project that is not registered yet; the machine's document is `saved`. */

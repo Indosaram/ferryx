@@ -395,14 +395,22 @@ export function useLayoutSync({
     const owner = adapter && remoteWorkspaceId && isPaired
       ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
       : layoutSyncHostTransport(workspaceId, wireKey);
+    /** A pane that never had a session is only recognised as replaced once its new one is known. */
+    const shellsOpened = async () => {
+      const opening = shellReplacementsSettled(Object.keys(stateRef.current.sessions));
+      if (opening) await settledWithin(opening, SHELL_REPLACEMENT_WAIT_MS);
+    };
     const transport: LayoutSyncTransport = {
-      ...owner,
       get: async (afterRevision) => {
         const doc = await owner.get(afterRevision);
-        // A pane that never had a session is only recognised as replaced once its new one is known.
-        const opening = doc && afterRevision === null ? shellReplacementsSettled(Object.keys(stateRef.current.sessions)) : null;
-        if (opening) await settledWithin(opening, SHELL_REPLACEMENT_WAIT_MS);
+        if (doc && afterRevision === null) await shellsOpened();
         return doc;
+      },
+      put: async (baseRevision, tabs) => {
+        const result = await owner.put(baseRevision, tabs);
+        // Another edit was sent meanwhile: this answer is the first document then.
+        if (result.conflict && baseRevision === 0) await shellsOpened();
+        return result;
       },
     };
     const resume = memoriesRef.current.get(documentKey)?.memory;
