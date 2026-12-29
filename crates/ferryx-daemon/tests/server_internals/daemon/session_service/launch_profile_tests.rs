@@ -323,7 +323,9 @@ async fn resume_child() {
         path_prefix: Some(guards.to_string_lossy().into_owned()),
         guard_run: Some("pane-launch-test".into()),
         memory_home: Some(memory.to_string_lossy().into_owned()),
-        account_home: Some(PaneAccountHome::Claude(account.to_string_lossy().into_owned())),
+        account_home: Some(PaneAccountHome::Claude(
+            account.to_string_lossy().into_owned(),
+        )),
         ..Default::default()
     };
     let foreign = spawn(
@@ -332,7 +334,10 @@ async fn resume_child() {
         resume("conversation-3", Some(hubbed.clone())),
     )
     .await;
-    assert!(foreign.is_err(), "only this daemon's hub sets the hub's variables");
+    assert!(
+        foreign.is_err(),
+        "only this daemon's hub sets the hub's variables"
+    );
     let hub = ferryx_daemon::daemon::role_panes::from_this_daemon(spawn(
         &server,
         "hub",
@@ -345,7 +350,12 @@ async fn resume_child() {
     let git = fs::read_to_string(hub_out.with_extension("git")).unwrap();
     let pane = received(&hub_out);
     let first = pane.env["PATH"].split(':').next().map(PathBuf::from);
-    assert_eq!(first.as_deref(), Some(guards.as_path()), "{:?}", pane.env["PATH"]);
+    assert_eq!(
+        first.as_deref(),
+        Some(guards.as_path()),
+        "{:?}",
+        pane.env["PATH"]
+    );
     assert!(
         git.contains("git was not run") && git.contains("exit=3"),
         "the agent's git is the guard's: {git}"
@@ -456,6 +466,55 @@ async fn an_unreadable_conversation_record_refuses_the_resume() {
         "{:?}",
         refused.map_err(|error| error.to_string())
     );
+    assert!(server.terminal_service.list_sessions().is_empty());
+}
+
+/// The owner's app, a phone or a layout restored after a daemon restart resumes a stored
+/// supervisor or channel conversation without a profile: no pane starts, so none runs without
+/// the hub's guard or with the owner's normal memory.
+#[tokio::test]
+async fn a_role_conversation_resumed_without_the_hub_starts_no_pane() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(root.path()).await;
+    server
+        .handle_register_workspace("profiled", repository(root.path()).to_str().unwrap())
+        .unwrap();
+    *server.launch_capability_override.lock() = Some(capability());
+    let store = LaunchProfileStore::beside(&server.remote_sessions_path);
+    for (index, role) in [LaunchRole::Supervisor, LaunchRole::Channel]
+        .into_iter()
+        .enumerate()
+    {
+        let conversation = format!("role-conversation-{index}");
+        let started = LaunchProfile {
+            role,
+            ..profile(&root.path().join("out"), false)
+        };
+        let stored = store
+            .prepare("claude", started.clone(), Some(&capability()))
+            .unwrap()
+            .commit(None)
+            .unwrap();
+        store.bind(&stored.record, "claude", &conversation).unwrap();
+        store.end(&stored.record, None);
+
+        for (attempt, requested) in [None, Some(started)].into_iter().enumerate() {
+            let request = format!("owner-resume-{index}-{attempt}");
+            let refused = spawn(&server, &request, resume(&conversation, requested)).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(SpawnError::Structured(error)) if error.code
+                        == ferryx_foundation::ipc_error::IpcErrorCode::Custom(
+                            ferryx_daemon::terminal::launch_startup::LAUNCH_PROFILE_HUB_ONLY
+                                .into()
+                        )
+                ),
+                "{role:?}: {:?}",
+                refused.map_err(|error| error.to_string())
+            );
+        }
+    }
     assert!(server.terminal_service.list_sessions().is_empty());
 }
 
@@ -672,7 +731,10 @@ fn a_parentless_profiled_agent_spawn_is_a_role_pane_with_its_name() {
         Some("claude"),
         None,
     );
-    assert_eq!(role(&supervisor).map(|pane| pane.role), Some(LaunchRole::Supervisor));
+    assert_eq!(
+        role(&supervisor).map(|pane| pane.role),
+        Some(LaunchRole::Supervisor)
+    );
 }
 
 #[test]

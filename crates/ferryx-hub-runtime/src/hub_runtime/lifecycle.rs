@@ -529,7 +529,10 @@ where
         };
     }
     let stopped = crate::supervisor_checkpoint::publish_then_release(publish, release).await;
-    if !matches!(stopped, crate::supervisor_checkpoint::CleanStop::Released { .. }) {
+    if !matches!(
+        stopped,
+        crate::supervisor_checkpoint::CleanStop::Released { .. }
+    ) {
         super::supervisor_move::resume_role_spawns();
     }
     stopped

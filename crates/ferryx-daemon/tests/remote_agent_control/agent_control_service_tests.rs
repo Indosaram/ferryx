@@ -109,7 +109,10 @@ fn a_decision_reply_is_the_owner_s_text_through_the_same_answer() {
         panic!("a decision reply is an answer");
     };
     assert_eq!(screen_revision, "rev-3");
-    assert_eq!(answer.custom_text.as_deref(), Some("use the staging bucket"));
+    assert_eq!(
+        answer.custom_text.as_deref(),
+        Some("use the staging bucket")
+    );
     assert_eq!(answer.option_index, None);
     assert!(answer.is_single_choice());
     assert_eq!(request_id.as_deref(), Some("r-1"));
@@ -4940,11 +4943,7 @@ async fn a_profile_for_an_agent_without_a_record_is_refused_before_a_pane_exists
     let (_root, server, cwd) = spawn_fixture().await;
     // aider has no capability record. The profile asks for a permission, which only a record can
     // translate; a profile that only turns the vault off needs none and would start anywhere.
-    let binary = std::path::Path::new(&cwd).join(if cfg!(windows) {
-        "aider.exe"
-    } else {
-        "aider"
-    });
+    let binary = std::path::Path::new(&cwd).join(if cfg!(windows) { "aider.exe" } else { "aider" });
     std::fs::write(&binary, b"").expect("stand-in agent");
     #[cfg(unix)]
     {

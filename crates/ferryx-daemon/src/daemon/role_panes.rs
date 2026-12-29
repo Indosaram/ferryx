@@ -89,7 +89,9 @@ pub struct PaneEnded {
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// How long the queued sends of a pane the daemon expects to be resumed wait for it.
@@ -455,8 +457,8 @@ impl RolePanes {
         if !is_hub_launch() {
             return None;
         }
-        let key = resumed_conversation(startup)
-            .map(|(agent, id)| conversation_file(&agent, &id))?;
+        let key =
+            resumed_conversation(startup).map(|(agent, id)| conversation_file(&agent, &id))?;
         let panes = self.clone();
         let records = ferryx_foundation::blocking::run_blocking(move || {
             panes
@@ -749,51 +751,55 @@ impl Drop for RoleSpawn {
 
 impl RolePanes {
     /// Holds the panes [`RolePanes::boot`] found until the hub resumes them, at most for
-/// [`RESUME_WAIT`]. A pane still not running then releases its queued sends to fail, and the
-/// record of one whose process was gone goes: it is not resumed into that session any more.
-/// Call it after `ResumeHolds::begin_loading`.
-pub fn hold_until_resumed(&self, report: &BootReport, running: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
-    let held: Vec<String> = report
-        .resumable
-        .iter()
-        .chain(&report.surviving)
-        .cloned()
-        .collect();
-    let holds = ferryx_agent_control::resume_hold::holds();
-    holds.loaded(held.clone());
-    if held.is_empty() {
-        return;
-    }
-    tracing::info!(
-        resumable = report.resumable.len(),
-        surviving = report.surviving.len(),
-        "role panes wait for the supervisor to resume them"
-    );
-    let panes = self.clone();
-    let gone: HashSet<String> = report.resumable.iter().cloned().collect();
-    ferryx_foundation::task::spawn(async move {
-        tokio::time::sleep(RESUME_WAIT).await;
-        for session_id in held {
-            if running(&session_id) || !holds.is_held(&session_id) {
-                continue;
-            }
-            tracing::warn!(%session_id, "a role pane was not resumed in time; its queued sends are released");
-            if gone.contains(&session_id) {
-                let panes = panes.clone();
-                let id = session_id.clone();
-                if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
-                    panes.ended(&id);
-                    Ok(())
-                })
-                .await
-                {
-                    tracing::warn!(%error, %session_id, "a role pane record was not removed");
-                }
-            }
-            holds.release(&session_id);
+    /// [`RESUME_WAIT`]. A pane still not running then releases its queued sends to fail, and the
+    /// record of one whose process was gone goes: it is not resumed into that session any more.
+    /// Call it after `ResumeHolds::begin_loading`.
+    pub fn hold_until_resumed(
+        &self,
+        report: &BootReport,
+        running: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) {
+        let held: Vec<String> = report
+            .resumable
+            .iter()
+            .chain(&report.surviving)
+            .cloned()
+            .collect();
+        let holds = ferryx_agent_control::resume_hold::holds();
+        holds.loaded(held.clone());
+        if held.is_empty() {
+            return;
         }
-    });
-}
+        tracing::info!(
+            resumable = report.resumable.len(),
+            surviving = report.surviving.len(),
+            "role panes wait for the supervisor to resume them"
+        );
+        let panes = self.clone();
+        let gone: HashSet<String> = report.resumable.iter().cloned().collect();
+        ferryx_foundation::task::spawn(async move {
+            tokio::time::sleep(RESUME_WAIT).await;
+            for session_id in held {
+                if running(&session_id) || !holds.is_held(&session_id) {
+                    continue;
+                }
+                tracing::warn!(%session_id, "a role pane was not resumed in time; its queued sends are released");
+                if gone.contains(&session_id) {
+                    let panes = panes.clone();
+                    let id = session_id.clone();
+                    if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
+                        panes.ended(&id);
+                        Ok(())
+                    })
+                    .await
+                    {
+                        tracing::warn!(%error, %session_id, "a role pane record was not removed");
+                    }
+                }
+                holds.release(&session_id);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

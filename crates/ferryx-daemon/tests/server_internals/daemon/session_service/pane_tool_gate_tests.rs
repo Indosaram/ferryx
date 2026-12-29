@@ -56,7 +56,10 @@ async fn tool_probe() {
         .unwrap();
     let (report_read, mut report_write) = report.into_split();
     let mut go = String::new();
-    BufReader::new(report_read).read_line(&mut go).await.unwrap();
+    BufReader::new(report_read)
+        .read_line(&mut go)
+        .await
+        .unwrap();
     let token = profile_var(DAEMON_TOKEN);
     let mut codes = serde_json::Map::new();
     for (name, credential) in [
@@ -159,7 +162,10 @@ async fn a_pane_calls_its_tools_with_its_own_credential_only() {
         .unwrap();
         fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
         let mut env = std::collections::BTreeMap::from([
-            (DAEMON.to_owned(), daemon_socket.to_string_lossy().into_owned()),
+            (
+                DAEMON.to_owned(),
+                daemon_socket.to_string_lossy().into_owned(),
+            ),
             (
                 REPORT.to_owned(),
                 root.path().join("r.sock").to_string_lossy().into_owned(),
@@ -201,7 +207,11 @@ async fn a_pane_calls_its_tools_with_its_own_credential_only() {
             .unwrap();
         for (pane_session, credential, pane) in [
             (format!("channel:{name}"), &own, format!("local:{session}")),
-            (format!("channel:other-{name}"), &other, "local:another-pane".to_owned()),
+            (
+                format!("channel:other-{name}"),
+                &other,
+                "local:another-pane".to_owned(),
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO supervisor_pane_credentials (session, credential_sha256, pane) VALUES (?, ?, ?)",

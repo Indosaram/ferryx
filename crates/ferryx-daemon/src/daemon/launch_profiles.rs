@@ -30,7 +30,7 @@ use crate::daemon::agent_state::{AgentState, AgentStateHub};
 use crate::daemon::protocol::{AgentLauncher, TerminalStartup};
 use crate::terminal::launch_startup::{
     translate_launch_profile, AgentLaunchCapabilityRecord, AGENT_LAUNCH_UNSUPPORTED,
-    LAUNCH_PROFILE_EXPIRED,
+    LAUNCH_PROFILE_EXPIRED, LAUNCH_PROFILE_HUB_ONLY,
 };
 
 /// How long a conversation's profile keeps its secret values without being used.
@@ -371,7 +371,9 @@ impl LaunchProfileStore {
         };
         // The hub's own variables are its pane's of the moment (a new guard, its account's home),
         // never stored with the conversation: the hub's resume brings them anew.
-        let hub_env = requested.map(|requested| requested.hub_env.clone()).unwrap_or_default();
+        let hub_env = requested
+            .map(|requested| requested.hub_env.clone())
+            .unwrap_or_default();
         if requested.is_some_and(|requested| {
             LaunchProfile {
                 hub_env: Default::default(),
@@ -380,6 +382,15 @@ impl LaunchProfileStore {
         }) {
             return Err(refused(
                 "this conversation resumes only with the launch profile it was started with".into(),
+            ));
+        }
+        // A role conversation (supervisor, channel, job) runs only inside the hub's guard with its
+        // own memory, which the hub's resume brings. Resumed by anyone else (the owner's app, a
+        // phone, a restored layout) it would run unguarded with the owner's normal memory.
+        if crate::daemon::role_panes::is_role(stored.role) && hub_env.guard_run.is_none() {
+            return Err(IpcError::new(
+                IpcErrorCode::Custom(LAUNCH_PROFILE_HUB_ONLY.into()),
+                "this conversation belongs to the supervisor's hub; only the hub resumes it".into(),
             ));
         }
         let stored = LaunchProfile { hub_env, ..stored };
@@ -415,8 +426,9 @@ impl LaunchProfileStore {
             translate_launch_profile(agent_id, &profile, capability, Some(&mcp))
                 .map_err(|_| refused(format!("{agent_id} cannot start with this launch profile")))?
         };
-        crate::terminal::launch_startup::validate_hub_env(&profile.hub_env)
-            .map_err(|_| refused("the hub's pane variables are not in the form they must have".into()))?;
+        crate::terminal::launch_startup::validate_hub_env(&profile.hub_env).map_err(|_| {
+            refused("the hub's pane variables are not in the form they must have".into())
+        })?;
         // Values that may be secrets reach the pane only as the paths of their private files; the
         // hub's own variables (no secret) are set as they are.
         let env = profile
@@ -710,8 +722,12 @@ impl LaunchProfileStore {
                             .await;
                             match reset {
                                 Ok(Ok(())) => {}
-                                Ok(Err(error)) => tracing::warn!(%error, "a role pane's completed turn was not recorded"),
-                                Err(error) => tracing::warn!(%error, "a role pane's completed turn was not recorded"),
+                                Ok(Err(error)) => {
+                                    tracing::warn!(%error, "a role pane's completed turn was not recorded")
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "a role pane's completed turn was not recorded")
+                                }
                             }
                         }
                     }

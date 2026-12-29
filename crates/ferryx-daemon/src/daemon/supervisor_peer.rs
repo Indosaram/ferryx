@@ -53,6 +53,28 @@ pub fn spawned_by_this_daemon(pid: u32) -> bool {
     spawned::by_this_daemon(pid)
 }
 
+/// Whether `pid`'s parent chain still reaches `ancestor`: `Some(true)` for a process the daemon
+/// started itself and still parents (the hub's headless model call, its MCP tools, a helper
+/// command), `Some(false)` for one reparented away from it (an orphan that left its pane), `None`
+/// when the chain could not be read to the end.
+pub fn descends_from(pid: u32, ancestor: u32, table: &impl ProcTable) -> Option<bool> {
+    let mut current = pid;
+    for _ in 0..MAX_ANCESTRY {
+        if current == ancestor {
+            return Some(true);
+        }
+        if current <= 1 {
+            return Some(false);
+        }
+        let parent = table.info(current).ok()?.ppid;
+        if parent == current {
+            return Some(false);
+        }
+        current = parent;
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 mod spawned {
     fn cgroup(process: &str) -> Option<String> {

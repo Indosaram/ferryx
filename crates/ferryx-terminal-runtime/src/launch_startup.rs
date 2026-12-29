@@ -19,6 +19,9 @@ use ferryx_agent_control_proto::{HubPaneEnv, LaunchPermission, LaunchProfile};
 pub const AGENT_LAUNCH_UNSUPPORTED: &str = "AGENT_LAUNCH_UNSUPPORTED";
 /// A conversation whose launch profile was retired after going unused.
 pub const LAUNCH_PROFILE_EXPIRED: &str = "LAUNCH_PROFILE_EXPIRED";
+/// A supervisor, channel or job conversation resumed by anyone but the hub, which alone gives it
+/// its guard and its own memory.
+pub const LAUNCH_PROFILE_HUB_ONLY: &str = "LAUNCH_PROFILE_HUB_ONLY";
 pub const AGENT_NOT_INSTALLED: &str = "AGENT_NOT_INSTALLED";
 
 const MAX_LAUNCH_OPTION_BYTES: usize = 256;

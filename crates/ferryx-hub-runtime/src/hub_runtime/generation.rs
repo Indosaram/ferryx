@@ -154,15 +154,19 @@ async fn start_pane_sessions(
     use ferryx_hub::supervisor::{messages, pane_host, pane_session};
     let pool = launch.hub.pool.clone();
     let host: Arc<dyn pane_host::PaneHost> = launch.bridge.clone();
-    let launcher = Arc::new(pane_host::PaneLauncher::new(
-        host,
-        pane_host::GuardContext {
-            pool: pool.clone(),
-            state_dir: data_dir.join("command-guard"),
-            search_path: std::env::var_os("PATH").unwrap_or_default(),
-        },
-    )
-    .with_owner_memory(ferryx_hub::supervisor::memory_name_for(&hosted_bot_or_default())));
+    let launcher = Arc::new(
+        pane_host::PaneLauncher::new(
+            host,
+            pane_host::GuardContext {
+                pool: pool.clone(),
+                state_dir: data_dir.join("command-guard"),
+                search_path: std::env::var_os("PATH").unwrap_or_default(),
+            },
+        )
+        .with_owner_memory(ferryx_hub::supervisor::memory_name_for(
+            &hosted_bot_or_default(),
+        )),
+    );
     pane_host::install(Some(Arc::clone(&launcher)));
     let sessions = Arc::new(pane_session::PaneSessions::new(
         pool.clone(),
@@ -188,8 +192,14 @@ async fn start_pane_sessions(
     };
     // What the earlier supervisor left over is carried before the route takes any message; until
     // it is, the route is not installed and the next hub start tries again.
-    let carried = ferryx_hub::supervisor::carry_over::run(&pool, launcher.host().as_ref(), &defaults).await;
-    let route = Arc::new(messages::Messages::new(pool, sessions, Some(fleet), defaults));
+    let carried =
+        ferryx_hub::supervisor::carry_over::run(&pool, launcher.host().as_ref(), &defaults).await;
+    let route = Arc::new(messages::Messages::new(
+        pool,
+        sessions,
+        Some(fleet),
+        defaults,
+    ));
     match carried {
         Ok(Some(report)) => tracing::info!(
             carried = report.carried.len(),
@@ -228,7 +238,11 @@ pub async fn guard_role_panes(sessions: &Arc<ferryx_hub::supervisor::pane_sessio
         Err(error) => {
             tracing::warn!(%error, "the supervisor panes' guards were not taken over; every pane is restarted");
             match sessions.list().await {
-                Ok(rows) => rows.into_iter().filter(|row| row.pane.is_some()).map(|row| row.session).collect(),
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|row| row.pane.is_some())
+                    .map(|row| row.session)
+                    .collect(),
                 Err(error) => {
                     tracing::error!(%error, "the supervisor pane sessions were not read; their panes are not checked");
                     return;
@@ -258,7 +272,9 @@ pub async fn guard_role_panes(sessions: &Arc<ferryx_hub::supervisor::pane_sessio
             )
             .await;
         match restarted {
-            Ok(live) => tracing::info!(%session, pane = %live.pane, "a supervisor pane whose guard was not renewed runs again under a new guard"),
+            Ok(live) => {
+                tracing::info!(%session, pane = %live.pane, "a supervisor pane whose guard was not renewed runs again under a new guard")
+            }
             Err(error) => {
                 tracing::warn!(%session, %error, "a supervisor pane whose guard was not renewed did not restart; it is closed");
                 if let Some(pane) = panes.get(&session) {
@@ -847,9 +863,9 @@ pub async fn spawn_generation(
         Ok((tools, _reconciled)) => {
             let (launcher, messages) =
                 start_pane_sessions(launch, &supervisor, tools, &data_dir).await;
-            tasks.push(ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
-                Arc::clone(&messages).run(),
-            )));
+            tasks.push(ferryx_foundation::task::spawn(
+                ferryx_hub::running_bot::carry(Arc::clone(&messages).run()),
+            ));
             installed.launcher = Some(launcher);
             installed.messages = Some(messages);
         }
@@ -997,8 +1013,13 @@ pub async fn spawn_generation(
                 let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
                 match route {
                     Some(route) => {
-                        ferryx_hub::supervisor::system_work::serve(pool, relay_supervisor, route, lead)
-                            .await
+                        ferryx_hub::supervisor::system_work::serve(
+                            pool,
+                            relay_supervisor,
+                            route,
+                            lead,
+                        )
+                        .await
                     }
                     None => {
                         ferryx_hub::supervisor::system_work::serve_without_engine(
@@ -1291,4 +1312,3 @@ async fn post_cron_targets(
 pub fn home_dir() -> std::path::PathBuf {
     ferryx_hub::hub_env::home().unwrap_or_else(|| std::path::PathBuf::from("."))
 }
-

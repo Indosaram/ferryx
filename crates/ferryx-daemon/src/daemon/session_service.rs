@@ -262,7 +262,9 @@ pub struct StoredSessionMeta {
 fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// See [`SessionService::newest_transcript_floor`].
@@ -602,6 +604,15 @@ pub fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
                 failure(
                     ScopeErrorCode::Unsupported,
                     crate::terminal::launch_startup::LAUNCH_PROFILE_EXPIRED,
+                    error.message,
+                )
+            }
+            ferryx_foundation::ipc_error::IpcErrorCode::Custom(code)
+                if code == crate::terminal::launch_startup::LAUNCH_PROFILE_HUB_ONLY =>
+            {
+                failure(
+                    ScopeErrorCode::Unsupported,
+                    crate::terminal::launch_startup::LAUNCH_PROFILE_HUB_ONLY,
                     error.message,
                 )
             }
@@ -1386,9 +1397,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.session_is_held(session_id)
     }
 
-    fn stop_role_panes<'a>(
-        &'a self,
-    ) -> futures_util::future::BoxFuture<'a, Vec<(String, String)>> {
+    fn stop_role_panes<'a>(&'a self) -> futures_util::future::BoxFuture<'a, Vec<(String, String)>> {
         Box::pin(self.0.stop_role_panes())
     }
 
@@ -5701,7 +5710,9 @@ impl DaemonSessionService {
             .role_panes()
             .admit(
                 spawn_startup.as_ref(),
-                prepared_profile.as_ref().map(|prepared| prepared.profile.role),
+                prepared_profile
+                    .as_ref()
+                    .map(|prepared| prepared.profile.role),
             )
             .await
             .map_err(SpawnError::Structured)?;

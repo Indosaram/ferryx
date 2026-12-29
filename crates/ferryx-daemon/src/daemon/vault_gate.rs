@@ -197,12 +197,16 @@ impl DaemonVaultGate {
             return PeerStanding::Open;
         }
         // A pane's descendant that left its pane (C1-11): on Windows it is still in a pane's
-        // job; elsewhere the kernel still ties it to this daemon. It is held to what a vault-off
-        // pane may do. The owner's app and other processes stay Detached and are asked for.
+        // job; elsewhere the kernel still ties it to this daemon, while its parent chain no
+        // longer reaches the daemon (it was reparented when it left). It is held to what a
+        // vault-off pane may do. What the daemon itself starts and still parents (the hub's
+        // headless model call and its MCP tools, helper commands), the owner's app and other
+        // processes stay Detached and are asked for.
         #[cfg(windows)]
         let left_a_pane = true;
         #[cfg(not(windows))]
-        let left_a_pane = supervisor_peer::spawned_by_this_daemon(peer.pid);
+        let left_a_pane = supervisor_peer::spawned_by_this_daemon(peer.pid)
+            && supervisor_peer::descends_from(peer.pid, std::process::id(), &table) != Some(true);
         if left_a_pane {
             PeerStanding::Barred
         } else {

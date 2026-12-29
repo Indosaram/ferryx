@@ -27,8 +27,8 @@ use sqlx::SqlitePool;
 
 use super::command_guard::pane::{self as guard, GuardLaunch, PaneSpec};
 use super::command_guard::LiveRequest;
-use super::orchestration::McpServer;
 use super::orchestration::HarnessInfo;
+use super::orchestration::McpServer;
 
 /// A launch refused because the pane's command guard could not be armed.
 pub const GUARD_UNAVAILABLE: &str = "GUARD_UNAVAILABLE";
@@ -198,7 +198,11 @@ pub enum Handover {
 
 /// The result of one message, read from the agent's own record of its turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum TurnOutcome {
     Running,
     Finished {
@@ -274,8 +278,11 @@ pub trait PaneHost: Send + Sync {
 
     /// What a pane of `agent` is given so that it signs in as the owner's account `account`; the
     /// error says why it cannot and names the accounts there are.
-    async fn account_env(&self, agent: &str, account: &str)
-        -> Result<Vec<(String, String)>, PaneError>;
+    async fn account_env(
+        &self,
+        agent: &str,
+        account: &str,
+    ) -> Result<Vec<(String, String)>, PaneError>;
 
     /// Opens the pane. The same `launch_request` again answers with the same pane.
     async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError>;
@@ -435,7 +442,7 @@ impl PaneLauncher {
     /// credential no pane session holds, or one whose pane is not known yet.
     pub async fn pane_of_credential(&self, credential: &str) -> Option<String> {
         let digest = super::core_tools::digest(credential);
-        let pane: Option<String> = sqlx::query_scalar(
+        let pane: String = sqlx::query_scalar(
             "SELECT pane FROM supervisor_pane_credentials WHERE credential_sha256 = ?",
         )
         .bind(&digest[..])
@@ -627,9 +634,10 @@ impl PaneLauncher {
             );
             match guard::renew(&guarded.guard_id, spec).await {
                 Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    failed.push((session, PaneError::new(GUARD_UNAVAILABLE, error.to_string())))
-                }
+                Some(Err(error)) => failed.push((
+                    session,
+                    PaneError::new(GUARD_UNAVAILABLE, error.to_string()),
+                )),
                 // Its pane exited meanwhile.
                 None => {
                     self.lock().remove(&session);

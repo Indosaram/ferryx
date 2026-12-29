@@ -1357,7 +1357,10 @@ mod tests {
 
         tokio::time::advance(TURN_WATCH * 3).await;
         tokio::task::yield_now().await;
-        assert!(!waiting.is_finished(), "the question stays while its turn runs");
+        assert!(
+            !waiting.is_finished(),
+            "the question stays while its turn runs"
+        );
 
         *lock(&turn) = Some("r2".to_owned());
         tokio::time::timeout(TURN_WATCH * 4, &mut waiting)
@@ -1369,7 +1372,9 @@ mod tests {
     #[test]
     fn a_pane_without_a_goal_is_told_apart_from_a_goals_pane() {
         assert!(pane::is_free_pane_id("pane-0123"));
-        assert!(!pane::is_free_pane_id(&format!("{GOAL_TOKEN_PREFIX}pane-0123")));
+        assert!(!pane::is_free_pane_id(&format!(
+            "{GOAL_TOKEN_PREFIX}pane-0123"
+        )));
     }
 
     #[cfg(unix)]

@@ -131,9 +131,19 @@ async fn scenario(home: &Path) {
         Some(kept_pane.as_str()),
         "a live pane whose guard was renewed keeps running"
     );
-    let restarted = row("channel:ended").pane.clone().expect("the pane runs again");
-    assert_ne!(restarted, ended_pane, "a pane without a renewed guard is restarted");
-    assert!(host.state().closed.contains(&ended_pane), "{:?}", host.state().closed);
+    let restarted = row("channel:ended")
+        .pane
+        .clone()
+        .expect("the pane runs again");
+    assert_ne!(
+        restarted, ended_pane,
+        "a pane without a renewed guard is restarted"
+    );
+    assert!(
+        host.state().closed.contains(&ended_pane),
+        "{:?}",
+        host.state().closed
+    );
     assert!(!host.state().closed.contains(&kept_pane));
     let relaunched = host
         .state()
