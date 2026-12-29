@@ -75,7 +75,7 @@ impl crate::lanes::kibitzer::ModelTurn for JobModel {
         let Some(agent) = job_agent(&self.pool).await? else {
             return Ok(Some(NO_AGENT.to_owned()));
         };
-        let Some(launcher) = crate::supervisor::pane_host::launcher() else {
+        let Some(launcher) = crate::supervisor::pane_host::job_launcher() else {
             return Ok(Some(NO_PANES.to_owned()));
         };
         if let Err(refusal) = launcher.host().check_agent(&agent, None, None) {
@@ -103,7 +103,7 @@ impl crate::lanes::kibitzer::ModelTurn for JobModel {
     }
 
     async fn complete_job(&self, job: &JobTurn<'_>) -> Result<String> {
-        let launcher = crate::supervisor::pane_host::launcher()
+        let launcher = crate::supervisor::pane_host::job_launcher()
             .ok_or_else(|| HubError::message(format!("{JOB_HELD}{NO_PANES}")))?;
         let ceiling = job.timeout.unwrap_or_else(|| {
             cron_total_timeout(

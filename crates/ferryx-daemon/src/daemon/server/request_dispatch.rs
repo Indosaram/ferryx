@@ -3637,6 +3637,16 @@ impl DaemonServer {
                             serve.await
                         }
                     };
+                    // A request this daemon's own process sent (its scheduler opening the pane of an
+                    // agent job assigned here), known from the connection's peer.
+                    let this_daemon = crate::daemon::role_panes::is_this_daemon(origin);
+                    let serve = async {
+                        if this_daemon {
+                            crate::daemon::role_panes::from_this_daemon(serve).await
+                        } else {
+                            serve.await
+                        }
+                    };
                     // A pane spawned on a vault-off pane's behalf is vault-off too.
                     let serve = async {
                         if barred {

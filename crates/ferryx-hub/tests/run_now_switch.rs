@@ -80,7 +80,7 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
             .unwrap();
         let panes = std::sync::Arc::new(FakeHost::default());
         let pane_dir = TempDir::new("run-now-switch");
-        ferryx_hub::supervisor::pane_host::install(Some(std::sync::Arc::new(launcher(
+        ferryx_hub::supervisor::pane_host::install_jobs(Some(std::sync::Arc::new(launcher(
             &pool,
             &pane_dir,
             std::sync::Arc::clone(&panes),
@@ -156,7 +156,7 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         };
         assert!(!ran(false).await);
         assert!(ran(true).await);
-        ferryx_hub::supervisor::pane_host::install(None);
+        ferryx_hub::supervisor::pane_host::install_jobs(None);
     });
     std::fs::remove_dir_all(&home).unwrap();
 }

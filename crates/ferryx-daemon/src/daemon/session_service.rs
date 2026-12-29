@@ -2291,7 +2291,8 @@ impl DaemonSessionService {
     }
 
     /// Stops role spawns and closes every running role pane (`MachineDaemonBackend::
-    /// stop_role_panes`). A pane handed to a successor is not this daemon's to close.
+    /// stop_role_panes`). A pane handed to a successor is not this daemon's to close, and an agent
+    /// job's pane is this computer's whatever the lease does.
     pub async fn stop_role_panes(&self) -> Vec<(String, String)> {
         crate::daemon::role_panes::pause_role_spawns();
         let panes: Vec<String> = self
@@ -2301,6 +2302,7 @@ impl DaemonSessionService {
             .filter(|(_, meta)| {
                 meta.launch_profile.as_ref().is_some_and(|stored| {
                     crate::daemon::role_panes::is_role(stored.profile.role)
+                        && stored.profile.role != ferryx_agent_control_proto::LaunchRole::Job
                 })
             })
             .map(|(session_id, _)| session_id.clone())

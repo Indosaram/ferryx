@@ -107,6 +107,36 @@ fn is_hub_launch() -> bool {
     HUB_LAUNCH.try_with(|()| ()).is_ok()
 }
 
+tokio::task_local! {
+    static THIS_DAEMON: ();
+}
+
+/// Runs `serve` as a request this daemon's own process sent: its scheduler, which opens the panes
+/// of the agent jobs assigned to this computer. The dispatcher sets it from the connection's peer
+/// ([`is_this_daemon`]), never from anything the request names.
+pub async fn from_this_daemon<F: std::future::Future>(serve: F) -> F::Output {
+    THIS_DAEMON.scope((), serve).await
+}
+
+/// Whether the connection's peer is this daemon's own process.
+pub fn is_this_daemon(origin: crate::daemon::supervisor_peer::PeerOrigin) -> bool {
+    matches!(
+        origin,
+        crate::daemon::supervisor_peer::PeerOrigin::Process(peer) if peer.pid == std::process::id()
+    )
+}
+
+fn is_this_daemon_caller() -> bool {
+    THIS_DAEMON.try_with(|()| ()).is_ok()
+}
+
+/// Whether a pane of `role` may start without the supervisor lease: only a job pane, and only
+/// when this daemon's own scheduler asks for it. An agent job assigned to this computer runs here
+/// whether or not it holds the lease; every other role pane is the supervisor's.
+fn starts_off_lease(role: LaunchRole) -> bool {
+    role == LaunchRole::Job && is_this_daemon_caller()
+}
+
 /// Whether panes of `role` are role panes this module keeps.
 pub fn is_role(role: LaunchRole) -> bool {
     matches!(
@@ -362,7 +392,8 @@ impl RolePanes {
                 "this conversation belongs to a supervisor pane; only the supervisor resumes it",
             ));
         }
-        if !may_run_supervisor() {
+        let off_lease = starts_off_lease(role);
+        if !off_lease && !may_run_supervisor() {
             return Err(refused(
                 ROLE_PANE_STANDBY,
                 "this computer does not run the supervisor now",
@@ -378,6 +409,7 @@ impl RolePanes {
                 agent,
                 conversation: None,
                 claim: None,
+                off_lease,
             }));
         };
         let key = conversation_file(&agent, &id);
@@ -394,6 +426,7 @@ impl RolePanes {
             agent,
             conversation: Some(id),
             claim: Some(claim),
+            off_lease,
         };
         let panes = self.clone();
         let (records, _) = ferryx_foundation::blocking::run_blocking(move || {
@@ -485,13 +518,15 @@ pub struct RoleSpawn {
     agent: String,
     conversation: Option<String>,
     claim: Option<(PathBuf, String)>,
+    /// A job pane this daemon's scheduler starts, which does not depend on the lease.
+    off_lease: bool,
 }
 
 impl RoleSpawn {
     /// The spawn's process exists: refuses it when this computer may no longer run the
     /// supervisor, and the caller ends the pane.
     pub fn check_lease(&self) -> Result<(), IpcError> {
-        if may_run_supervisor() {
+        if self.off_lease || may_run_supervisor() {
             Ok(())
         } else {
             Err(refused(
