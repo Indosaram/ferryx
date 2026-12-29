@@ -154,6 +154,22 @@ it("keeps a message that failed before its pane typed it, with the holder's reas
   expect(unsent).toHaveTextContent("from Slack · Failed · Not started: the daily usage limit is reached.");
 });
 
+it("a message held on this device says so in its bubble, not Sending", async () => {
+  const holder = paneHolder({
+    sessions: [paneSession()],
+    pane: (_session, request) =>
+      request.kind === "submit"
+        ? ({ ok: false, error: { code: "SUPERVISOR_UNAVAILABLE", message: "away", status: null } } as never)
+        : undefined,
+  });
+  render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="desktop" />);
+  fireEvent.change(await input(), { target: { value: "send me later" } });
+  fireEvent.click(screen.getByTestId("send-button"));
+  await waitFor(() => expect(holder.of("submit")).toHaveLength(1));
+  expect(await screen.findByTestId("user-message-sending")).toHaveTextContent("Kept on this device until the supervisor's computer answers");
+  expect(screen.getByTestId("user-message-sending")).not.toHaveTextContent("Sending…");
+});
+
 it("tells the person to update a holder that has no pane sessions instead of retrying", async () => {
   const holder = paneHolder();
   const transport: SupervisorChatTransport = {

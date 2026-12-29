@@ -1,6 +1,6 @@
 // The ordinary pane chat over one of the supervisor's pane sessions: its requests go to the holder
 // by session name, and its transcript says where each message came from.
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
 import {
   desktopChatTargetFor,
@@ -116,6 +116,26 @@ export function useHeldMessageCount(botId: string | undefined): number {
   }, []);
   return useSyncExternalStore(subscribe, () => heldMessageCount(botId));
 }
+/** The request ids of `session`'s messages that wait on this device for the holder, redrawn as they change. */
+export function useHeldRequestIds(botId: string | undefined, session: string): ReadonlySet<string> {
+  const subscribe = useCallback((listener: () => void) => {
+    heldListeners.add(listener);
+    return () => void heldListeners.delete(listener);
+  }, []);
+  const joined = useSyncExternalStore(subscribe, () =>
+    heldRowsOf(botId)
+      .filter((row) => row.session === session && row.reason === undefined)
+      .map((row) => row.request.requestId)
+      .join("\n"),
+  );
+  return useMemo(() => new Set(joined === "" ? [] : joined.split("\n")), [joined]);
+}
+
+/** What a message held on this device says in place of "Sending…". */
+export function supervisorHeldBubbleText(language: Language): string {
+  return FILE_COPY[language].heldBubble;
+}
+
 /** No answer from the holder: the message may be sent again under the same request id. */
 const unanswered = (status: number | null) => status === null || status >= 500;
 
@@ -143,6 +163,7 @@ const FILE_COPY = {
     chatAway:
       "The supervisor's computer is unreachable, so new sessions can't open. Messages you send are kept here and delivered when it returns.",
     chatWaiting: "Waiting for the supervisor's computer.",
+    heldBubble: "Kept on this device until the supervisor's computer answers",
   },
   ko: {
     away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
@@ -164,6 +185,7 @@ const FILE_COPY = {
     chatAway:
       "수퍼바이저 컴퓨터에 연결할 수 없어 새 세션을 열 수 없습니다. 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
     chatWaiting: "수퍼바이저 컴퓨터를 기다리는 중입니다.",
+    heldBubble: "수퍼바이저 컴퓨터가 응답할 때까지 이 기기에 보관 중",
   },
 } as const;
 

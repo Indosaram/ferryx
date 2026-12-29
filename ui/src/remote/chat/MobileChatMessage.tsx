@@ -66,6 +66,8 @@ export interface MobileChatMessageProps {
   durationStartedAt?: number;
   /** The user's message is on its way to the host and not yet in the transcript. */
   pending?: boolean;
+  /** What a pending message says instead of "Sending…" (a message held on this device). */
+  pendingLabel?: string;
   className?: string;
   /**
    * Herdr reference rich parts (plan task 5). When present they are the turn's body:
@@ -177,6 +179,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   durationLabel: settledDurationLabel,
   durationStartedAt,
   pending = false,
+  pendingLabel,
   referenceParts,
   referenceAbandoned,
   referenceSource,
@@ -463,7 +466,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                   className="mt-1 flex items-center gap-1.5 text-xs text-chat-foreground-secondary"
                 >
                   <Loader2 aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />
-                  Sending…
+                  {pendingLabel ?? "Sending…"}
                 </span>
               )}
               {attachments.length > 0 && (
