@@ -7282,6 +7282,40 @@ impl HostServer {
                                 send_tcp_control(&mut stream, ControlMessage::Pong)?;
                             }
                             ControlMessage::Pong => last_pong = Instant::now(),
+                            ControlMessage::ClipboardSyncRequest(request) => {
+                                #[cfg(any(
+                                    target_os = "windows",
+                                    target_os = "linux",
+                                    target_os = "macos"
+                                ))]
+                                if clipboard_sync
+                                    && effective_permissions.clipboard
+                                    && matches!(
+                                        request.direction,
+                                        ClipboardSyncDirection::HostToClient
+                                            | ClipboardSyncDirection::Bidirectional
+                                    )
+                                {
+                                    #[cfg(target_os = "linux")]
+                                    probes.request_clipboard_text()?;
+                                    #[cfg(not(target_os = "linux"))]
+                                    if let Some(clipboard) = clipboard.as_ref() {
+                                        report_clipboard_text(
+                                            &mut stream,
+                                            clipboard.read_snapshot(),
+                                            peer_caps,
+                                            host_caps,
+                                            &mut text_transfer_id,
+                                        )?;
+                                    }
+                                }
+                                #[cfg(not(any(
+                                    target_os = "windows",
+                                    target_os = "linux",
+                                    target_os = "macos"
+                                )))]
+                                let _ = request;
+                            }
                             ControlMessage::ClipboardSyncUpdate(update) => {
                                 #[cfg(any(
                                     target_os = "windows",

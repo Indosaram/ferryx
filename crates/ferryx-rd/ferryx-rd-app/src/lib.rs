@@ -4,6 +4,8 @@ mod abr;
 pub mod agent_input;
 #[cfg(feature = "agent")]
 pub mod agent_server;
+#[cfg(all(feature = "agent", feature = "ffmpeg"))]
+pub mod agent_session;
 mod audio;
 mod audio_continuity;
 mod audio_playback;
@@ -30,6 +32,8 @@ pub use abr::*;
 pub use agent_input::*;
 #[cfg(feature = "agent")]
 pub use agent_server::*;
+#[cfg(all(feature = "agent", feature = "ffmpeg"))]
+pub use agent_session::*;
 pub use audio::*;
 pub use clipboard::*;
 pub use error::*;

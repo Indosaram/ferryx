@@ -36,6 +36,26 @@ pub fn list_mcp_tools() -> Value {
             }
         },
         {
+            "name": "remote_mouse_down",
+            "description": "Presses and holds a mouse button at the current pointer position.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" }
+                }
+            }
+        },
+        {
+            "name": "remote_mouse_up",
+            "description": "Releases a held mouse button at the current pointer position.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" }
+                }
+            }
+        },
+        {
             "name": "remote_mouse_drag",
             "description": "Drags mouse pointer from start to end coordinates with held button.",
             "inputSchema": {
@@ -47,6 +67,7 @@ pub fn list_mcp_tools() -> Value {
                     "end_y": { "type": "number" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
                     "steps": { "type": "integer", "default": 10 },
+                    "duration_ms": { "type": "integer", "default": 200 },
                     "normalized": { "type": "boolean", "default": false }
                 },
                 "required": ["start_x", "start_y", "end_x", "end_y"]
@@ -80,6 +101,28 @@ pub fn list_mcp_tools() -> Value {
             }
         },
         {
+            "name": "remote_key_down",
+            "description": "Presses and holds a key (such as a modifier) until released by remote_key_up or remote_release_all.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Key name (e.g. 'Shift', 'Control', 'Alt', 'Command')" }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "remote_key_up",
+            "description": "Releases a previously held key.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Key name" }
+                },
+                "required": ["key"]
+            }
+        },
+        {
             "name": "remote_hotkey",
             "description": "Executes a combination of modifier keys and target key (e.g. ['Control', 'Alt', 't'], ['Command', 'Space']).",
             "inputSchema": {
@@ -96,12 +139,13 @@ pub fn list_mcp_tools() -> Value {
         },
         {
             "name": "remote_type_text",
-            "description": "Types a text string onto the remote host.",
+            "description": "Types a text string onto the remote host (supports ASCII, Unicode/CJK, and clipboard paste_mode).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "Text to type" },
-                    "delay_ms": { "type": "integer", "default": 20 }
+                    "delay_ms": { "type": "integer", "default": 20 },
+                    "paste_mode": { "type": "boolean", "default": false, "description": "Write to clipboard and trigger OS paste instead of key-by-key typing" }
                 },
                 "required": ["text"]
             }
@@ -116,7 +160,7 @@ pub fn list_mcp_tools() -> Value {
         },
         {
             "name": "remote_get_screen_info",
-            "description": "Gets current remote screen info including physical dimensions (width, height in pixels), DPI scale factor, logical resolution (logical_width, logical_height), multi-monitor enumeration (monitors array with per-monitor id, name, coordinates, scale, primary flag), and connected host name.",
+            "description": "Gets current remote screen info including physical dimensions, DPI scale factor, logical resolution, multi-monitor enumeration, active_display, host_os, permissions, cursor position, and connected host name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -124,11 +168,25 @@ pub fn list_mcp_tools() -> Value {
         },
         {
             "name": "remote_take_screenshot",
-            "description": "Captures the active remote desktop screen as a base64 PNG image.",
+            "description": "Captures the active remote desktop screen as an image plus a JSON metadata block (frame_id, age_ms, dimensions, active_display, cursor, host_os). Supports format, quality, max_edge downscaling, crop region, and include_cursor overlay.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" }
+                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality (default 82)" },
+                    "max_edge": { "type": "integer", "minimum": 0, "maximum": 3840, "description": "Maximum output dimension in pixels (0 = native)" },
+                    "crop": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" },
+                            "normalized": { "type": "boolean", "default": false }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "include_cursor": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -141,6 +199,36 @@ pub fn list_mcp_tools() -> Value {
                     "last_frame_id": { "type": "integer", "description": "Frame ID to compare against (optional)" },
                     "timeout_ms": { "type": "integer", "description": "Maximum wait time in milliseconds (optional, default 5000, max 30000)" }
                 }
+            }
+        },
+        {
+            "name": "remote_switch_display",
+            "description": "Switches the active captured display on a multi-monitor remote host and returns updated screen info.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "display_index": { "type": "integer", "minimum": 0, "maximum": 15 }
+                },
+                "required": ["display_index"]
+            }
+        },
+        {
+            "name": "remote_clipboard_read",
+            "description": "Reads the current non-concealed text from the remote host clipboard (when allowClipboard is enabled).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "remote_clipboard_write",
+            "description": "Writes UTF-8 text to the remote host clipboard (when allowClipboard is enabled).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "UTF-8 text to place on the remote clipboard" }
+                },
+                "required": ["text"]
             }
         }
     ])

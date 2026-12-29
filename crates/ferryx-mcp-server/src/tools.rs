@@ -331,6 +331,7 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
     ];
     defs.extend(crate::tools_agent::agent_tool_definitions());
     defs.extend(crate::tools_browser_handoff::browser_handoff_tool_definitions());
+    defs.extend(crate::tools_rd::rd_tool_definitions());
     defs
 }
 
@@ -520,6 +521,8 @@ pub fn dispatch_tool_call<'a>(
             } else if let Some(res) =
                 crate::tools_browser_handoff::validate_browser_handoff_tool(other, &args)
             {
+                res
+            } else if let Some(res) = crate::tools_rd::validate_rd_tool_call(other, &args) {
                 res
             } else {
                 Err(McpToolError::not_found(other))

@@ -12,6 +12,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::input::InputKey;
 
+pub const MAX_SCREENSHOT_RAW_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_SCREENSHOT_EDGE: u32 = 3840;
+pub const DEFAULT_SCREENSHOT_MAX_EDGE: u32 = 1280;
+pub const DEFAULT_JPEG_QUALITY: u8 = 82;
+pub const MAX_KEY_HOLD_MS: u64 = 5_000;
+pub const MAX_TYPE_DELAY_MS: u64 = 500;
+pub const MAX_DRAG_DURATION_MS: u64 = 10_000;
+pub const MAX_TOTAL_STEP_DELAY_MS: u64 = 15_000;
+
 fn default_click_count() -> u32 {
     1
 }
@@ -56,6 +65,111 @@ pub struct ScreenInfo {
     #[serde(default)]
     pub monitors: Vec<MonitorInfo>,
     pub connected_host: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CursorSnapshot {
+    pub x: f32,
+    pub y: f32,
+    pub visible: bool,
+    pub cursor_type: u8,
+    pub shape_id: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorOverlay {
+    pub cursor: CursorSnapshot,
+    pub shape: Option<ferryx_rd_proto::CursorShape>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtendedScreenInfo {
+    #[serde(flatten)]
+    pub screen: ScreenInfo,
+    #[serde(default)]
+    pub active_display: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_os: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_input: bool,
+    #[serde(default = "default_true")]
+    pub allow_clipboard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<CursorSnapshot>,
+}
+
+impl From<ScreenInfo> for ExtendedScreenInfo {
+    fn from(screen: ScreenInfo) -> Self {
+        Self {
+            screen,
+            active_display: 0,
+            host_os: None,
+            allow_input: true,
+            allow_clipboard: true,
+            cursor: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CropRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub normalized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotOptions {
+    #[serde(default)]
+    pub format: ScreenshotFormat,
+    #[serde(default)]
+    pub quality: Option<u8>,
+    #[serde(default)]
+    pub max_edge: Option<u32>,
+    #[serde(default)]
+    pub crop: Option<CropRect>,
+    #[serde(default)]
+    pub include_cursor: bool,
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            format: ScreenshotFormat::Png,
+            quality: None,
+            max_edge: None,
+            crop: None,
+            include_cursor: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppliedCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedScreenshot {
+    pub base64: String,
+    pub format: ScreenshotFormat,
+    pub mime_type: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub bytes: usize,
+    pub crop_applied: Option<AppliedCrop>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -135,6 +249,213 @@ pub fn encode_nv12_screenshot(
     }
 
     Ok(base64::prelude::BASE64_STANDARD.encode(&output))
+}
+
+fn composite_cursor_rgba(
+    img: &mut image::RgbImage,
+    overlay: &CursorOverlay,
+) {
+    if !overlay.cursor.visible || overlay.cursor.x < 0.0 || overlay.cursor.y < 0.0 {
+        return;
+    }
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    if img_w <= 0 || img_h <= 0 {
+        return;
+    }
+    let cx = (overlay.cursor.x.clamp(0.0, 1.0) * (img_w - 1) as f32).round() as i32;
+    let cy = (overlay.cursor.y.clamp(0.0, 1.0) * (img_h - 1) as f32).round() as i32;
+
+    if let Some(shape) = overlay.shape.as_ref() {
+        let start_x = cx - i32::from(shape.hotspot_x);
+        let start_y = cy - i32::from(shape.hotspot_y);
+        let sw = i32::from(shape.width);
+        let sh = i32::from(shape.height);
+        for sy in 0..sh {
+            let dy = start_y + sy;
+            if dy < 0 || dy >= img_h {
+                continue;
+            }
+            for sx in 0..sw {
+                let dx = start_x + sx;
+                if dx < 0 || dx >= img_w {
+                    continue;
+                }
+                let idx = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
+                if idx + 3 >= shape.rgba.len() {
+                    continue;
+                }
+                let a = shape.rgba[idx + 3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let sr = shape.rgba[idx] as u32;
+                let sg = shape.rgba[idx + 1] as u32;
+                let sb = shape.rgba[idx + 2] as u32;
+                let px = img.get_pixel_mut(dx as u32, dy as u32);
+                let inv_a = 255 - a;
+                px[0] = ((sr * a + px[0] as u32 * inv_a + 127) / 255) as u8;
+                px[1] = ((sg * a + px[1] as u32 * inv_a + 127) / 255) as u8;
+                px[2] = ((sb * a + px[2] as u32 * inv_a + 127) / 255) as u8;
+            }
+        }
+        return;
+    }
+
+    // Fallback high-contrast cursor ring + crosshair when host sent position without RGBA shape.
+    for dy in -8..=8 {
+        for dx in -8..=8 {
+            let px_x = cx + dx;
+            let px_y = cy + dy;
+            if px_x < 0 || px_x >= img_w || px_y < 0 || px_y >= img_h {
+                continue;
+            }
+            let dist_sq = dx * dx + dy * dy;
+            let on_cross = (dx == 0 || dy == 0) && dist_sq <= 64;
+            let on_ring = (20..=36).contains(&dist_sq);
+            if on_ring {
+                *img.get_pixel_mut(px_x as u32, px_y as u32) = image::Rgb([255, 59, 48]);
+            } else if on_cross {
+                let color = if dist_sq <= 4 {
+                    image::Rgb([255, 255, 255])
+                } else {
+                    image::Rgb([20, 20, 20])
+                };
+                *img.get_pixel_mut(px_x as u32, px_y as u32) = color;
+            }
+        }
+    }
+}
+
+fn resolve_crop_rect(crop: CropRect, width: u32, height: u32) -> Result<AppliedCrop, String> {
+    if !crop.x.is_finite()
+        || !crop.y.is_finite()
+        || !crop.width.is_finite()
+        || !crop.height.is_finite()
+        || crop.width <= 0.0
+        || crop.height <= 0.0
+    {
+        return Err("invalid crop rectangle: coordinates must be finite and width/height > 0".into());
+    }
+    let (raw_x, raw_y, raw_w, raw_h) = if crop.normalized {
+        (
+            crop.x * width as f32,
+            crop.y * height as f32,
+            crop.width * width as f32,
+            crop.height * height as f32,
+        )
+    } else {
+        (crop.x, crop.y, crop.width, crop.height)
+    };
+    let x = raw_x.max(0.0).floor() as u32;
+    let y = raw_y.max(0.0).floor() as u32;
+    if x >= width || y >= height {
+        return Err("crop rectangle origin is outside screen bounds".into());
+    }
+    let w = (raw_w.round() as u32).max(1).min(width - x);
+    let h = (raw_h.round() as u32).max(1).min(height - y);
+    Ok(AppliedCrop {
+        x,
+        y,
+        width: w,
+        height: h,
+    })
+}
+
+pub fn encode_nv12_screenshot_with_options(
+    width: u32,
+    height: u32,
+    nv12_buf: &[u8],
+    options: ScreenshotOptions,
+    cursor_overlay: Option<&CursorOverlay>,
+) -> Result<EncodedScreenshot, String> {
+    let rgb = nv12_to_rgb(width, height, nv12_buf)
+        .ok_or_else(|| "invalid nv12 buffer size or zero dimensions".to_string())?;
+    let mut img = image::RgbImage::from_raw(width, height, rgb)
+        .ok_or_else(|| "failed to construct RGB image buffer".to_string())?;
+
+    if options.include_cursor {
+        if let Some(overlay) = cursor_overlay {
+            composite_cursor_rgba(&mut img, overlay);
+        }
+    }
+
+    let crop_applied = if let Some(crop) = options.crop {
+        let applied = resolve_crop_rect(crop, width, height)?;
+        img = image::imageops::crop_imm(
+            &img,
+            applied.x,
+            applied.y,
+            applied.width,
+            applied.height,
+        )
+        .to_image();
+        Some(applied)
+    } else {
+        None
+    };
+
+    if let Some(max_edge) = options.max_edge.filter(|edge| *edge > 0) {
+        let clamped_edge = max_edge.min(MAX_SCREENSHOT_EDGE);
+        let cur_w = img.width();
+        let cur_h = img.height();
+        let longest = cur_w.max(cur_h);
+        if longest > clamped_edge {
+            let scale = clamped_edge as f64 / longest as f64;
+            let new_w = ((cur_w as f64 * scale).round() as u32).max(1);
+            let new_h = ((cur_h as f64 * scale).round() as u32).max(1);
+            img = image::imageops::resize(
+                &img,
+                new_w,
+                new_h,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+    }
+
+    let out_w = img.width();
+    let out_h = img.height();
+    let mut output = Vec::new();
+    let mut cursor = Cursor::new(&mut output);
+    let mime_type = match options.format {
+        ScreenshotFormat::Png => {
+            let encoder = PngEncoder::new(&mut cursor);
+            encoder
+                .write_image(img.as_raw(), out_w, out_h, ColorType::Rgb8.into())
+                .map_err(|e| format!("failed to encode png: {e}"))?;
+            "image/png"
+        }
+        ScreenshotFormat::Jpeg => {
+            let quality = options.quality.unwrap_or(DEFAULT_JPEG_QUALITY).clamp(1, 100);
+            let mut encoder = JpegEncoder::new_with_quality(&mut cursor, quality);
+            encoder
+                .encode(img.as_raw(), out_w, out_h, ColorType::Rgb8.into())
+                .map_err(|e| format!("failed to encode jpeg: {e}"))?;
+            "image/jpeg"
+        }
+    };
+
+    if output.len() > MAX_SCREENSHOT_RAW_BYTES {
+        return Err(format!(
+            "RD_SCREENSHOT_TOO_LARGE: encoded screenshot ({} bytes) exceeds {} byte cap; retry with format=jpeg or a smaller max_edge",
+            output.len(),
+            MAX_SCREENSHOT_RAW_BYTES
+        ));
+    }
+
+    let bytes = output.len();
+    let base64 = base64::prelude::BASE64_STANDARD.encode(&output);
+    Ok(EncodedScreenshot {
+        base64,
+        format: options.format,
+        mime_type,
+        width: out_w,
+        height: out_h,
+        source_width: width,
+        source_height: height,
+        bytes,
+        crop_applied,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,6 +948,232 @@ impl InputStateTracker {
             .checked_sub(self.hold_timeout + Duration::from_millis(1))
             .unwrap_or_else(Instant::now);
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputStep {
+    Event(InputEvent),
+    /// Bulk UTF-8 text delivered via `ControlMessage::UnicodeText` (with legacy fallback).
+    UnicodeText(String),
+    /// Writes `text` to the host clipboard and triggers OS paste (Cmd+V on macOS, Ctrl+V elsewhere).
+    ClipboardPaste(String),
+    /// Pacing pause between events (clamped to prevent unbounded stalls).
+    Sleep(Duration),
+}
+
+pub fn convert_agent_action_to_steps(
+    action: &AgentAction,
+    tracker: &mut InputStateTracker,
+    current_pos: &mut (f32, f32),
+    host_width: f32,
+    host_height: f32,
+    host_is_macos: bool,
+) -> Result<Vec<InputStep>, AgentInputError> {
+    const MAX_ACTION_EVENTS: usize = 4096;
+    let mut steps = Vec::new();
+    match action {
+        AgentAction::Drag {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            button,
+            steps: drag_steps,
+            duration_ms,
+            normalized,
+        } => {
+            let step_count = (*drag_steps).max(1);
+            if u64::from(step_count) + 3 > MAX_ACTION_EVENTS as u64 {
+                return Err(AgentInputError::ActionTooLarge {
+                    max_events: MAX_ACTION_EVENTS,
+                });
+            }
+            let (sx, sy) =
+                normalize_agent_coordinates(*start_x, *start_y, *normalized, host_width, host_height)?;
+            let (ex, ey) =
+                normalize_agent_coordinates(*end_x, *end_y, *normalized, host_width, host_height)?;
+            let total_dur = (*duration_ms).min(MAX_DRAG_DURATION_MS);
+            let per_step = if total_dur > 0 {
+                Duration::from_millis((total_dur / u64::from(step_count)).max(1))
+            } else {
+                Duration::ZERO
+            };
+
+            *current_pos = (sx, sy);
+            steps.push(InputStep::Event(InputEvent {
+                event_type: InputEventType::MouseMove,
+                x: sx,
+                y: sy,
+                key_code: 0,
+                modifiers: tracker.active_modifiers,
+                scroll_dx: 0.0,
+                scroll_dy: 0.0,
+            }));
+            tracker.record_button_down(*button);
+            steps.push(InputStep::Event(InputEvent {
+                event_type: button.to_down_event_type(),
+                x: sx,
+                y: sy,
+                key_code: 0,
+                modifiers: tracker.active_modifiers,
+                scroll_dx: 0.0,
+                scroll_dy: 0.0,
+            }));
+            let drag_event_type = button.to_drag_event_type();
+            for i in 1..=step_count {
+                if !per_step.is_zero() {
+                    steps.push(InputStep::Sleep(per_step));
+                }
+                let t = i as f32 / step_count as f32;
+                let cur_x = sx + (ex - sx) * t;
+                let cur_y = sy + (ey - sy) * t;
+                *current_pos = (cur_x, cur_y);
+                steps.push(InputStep::Event(InputEvent {
+                    event_type: drag_event_type,
+                    x: cur_x,
+                    y: cur_y,
+                    key_code: 0,
+                    modifiers: tracker.active_modifiers,
+                    scroll_dx: 0.0,
+                    scroll_dy: 0.0,
+                }));
+            }
+            tracker.record_button_up(*button);
+            steps.push(InputStep::Event(InputEvent {
+                event_type: button.to_up_event_type(),
+                x: ex,
+                y: ey,
+                key_code: 0,
+                modifiers: tracker.active_modifiers,
+                scroll_dx: 0.0,
+                scroll_dy: 0.0,
+            }));
+        }
+        AgentAction::KeyPress { key, hold_ms } => {
+            let (k, mods) = parse_key_name(key)?;
+            let macos_code = require_macos_keycode(k, key)?;
+            let hold = (*hold_ms).min(MAX_KEY_HOLD_MS);
+            steps.push(InputStep::Event(InputEvent {
+                event_type: InputEventType::KeyDown,
+                x: current_pos.0,
+                y: current_pos.1,
+                key_code: macos_code,
+                modifiers: mods,
+                scroll_dx: 0.0,
+                scroll_dy: 0.0,
+            }));
+            if hold > 0 {
+                steps.push(InputStep::Sleep(Duration::from_millis(hold)));
+            }
+            steps.push(InputStep::Event(InputEvent {
+                event_type: InputEventType::KeyUp,
+                x: current_pos.0,
+                y: current_pos.1,
+                key_code: macos_code,
+                modifiers: mods,
+                scroll_dx: 0.0,
+                scroll_dy: 0.0,
+            }));
+        }
+        AgentAction::TypeText {
+            text,
+            delay_ms,
+            paste_mode,
+        } => {
+            if *paste_mode {
+                if !text.is_empty() {
+                    steps.push(InputStep::ClipboardPaste(text.clone()));
+                    let paste_mod = if host_is_macos {
+                        Modifiers::COMMAND
+                    } else {
+                        Modifiers::CONTROL
+                    };
+                    let v_code =
+                        require_macos_keycode(InputKey::WindowsVirtualKey(b'V' as u16), "v")?;
+                    steps.push(InputStep::Sleep(Duration::from_millis(30)));
+                    steps.push(InputStep::Event(InputEvent {
+                        event_type: InputEventType::KeyDown,
+                        x: current_pos.0,
+                        y: current_pos.1,
+                        key_code: v_code,
+                        modifiers: paste_mod,
+                        scroll_dx: 0.0,
+                        scroll_dy: 0.0,
+                    }));
+                    steps.push(InputStep::Event(InputEvent {
+                        event_type: InputEventType::KeyUp,
+                        x: current_pos.0,
+                        y: current_pos.1,
+                        key_code: v_code,
+                        modifiers: paste_mod,
+                        scroll_dx: 0.0,
+                        scroll_dy: 0.0,
+                    }));
+                }
+            } else {
+                let char_count = text.chars().take(MAX_ACTION_EVENTS / 2 + 1).count();
+                if char_count * 2 > MAX_ACTION_EVENTS {
+                    return Err(AgentInputError::ActionTooLarge {
+                        max_events: MAX_ACTION_EVENTS,
+                    });
+                }
+                let per_char_delay = (*delay_ms).min(MAX_TYPE_DELAY_MS);
+                let mut total_sleep_ms = 0u64;
+                let mut unicode_run = String::new();
+                let flush_unicode = |run: &mut String, out: &mut Vec<InputStep>| {
+                    if !run.is_empty() {
+                        out.push(InputStep::UnicodeText(std::mem::take(run)));
+                    }
+                };
+                for ch in text.chars() {
+                    if let Some((k, mods)) = synthesize_ascii_char(ch) {
+                        flush_unicode(&mut unicode_run, &mut steps);
+                        if let Some(macos_code) = crate::input::InputKeyMap::to_macos(k) {
+                            steps.push(InputStep::Event(InputEvent {
+                                event_type: InputEventType::KeyDown,
+                                x: current_pos.0,
+                                y: current_pos.1,
+                                key_code: macos_code,
+                                modifiers: mods,
+                                scroll_dx: 0.0,
+                                scroll_dy: 0.0,
+                            }));
+                            steps.push(InputStep::Event(InputEvent {
+                                event_type: InputEventType::KeyUp,
+                                x: current_pos.0,
+                                y: current_pos.1,
+                                key_code: macos_code,
+                                modifiers: mods,
+                                scroll_dx: 0.0,
+                                scroll_dy: 0.0,
+                            }));
+                            if per_char_delay > 0
+                                && total_sleep_ms.saturating_add(per_char_delay)
+                                    <= MAX_TOTAL_STEP_DELAY_MS
+                            {
+                                total_sleep_ms += per_char_delay;
+                                steps.push(InputStep::Sleep(Duration::from_millis(per_char_delay)));
+                            }
+                        }
+                    } else {
+                        unicode_run.push(ch);
+                    }
+                }
+                flush_unicode(&mut unicode_run, &mut steps);
+            }
+        }
+        other => {
+            let events = convert_agent_action_to_events(
+                other,
+                tracker,
+                current_pos,
+                host_width,
+                host_height,
+            )?;
+            steps.extend(events.into_iter().map(InputStep::Event));
+        }
+    }
+    Ok(steps)
 }
 
 pub fn convert_agent_action_to_events(
@@ -1600,5 +2147,107 @@ mod tests {
         };
         assert_eq!(m1, m2);
         assert_ne!(m1, m3);
+    }
+
+    #[test]
+    fn screenshot_options_crop_resize_and_cursor_overlay() {
+        let w = 200u32;
+        let h = 100u32;
+        let nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        let overlay = CursorOverlay {
+            cursor: CursorSnapshot {
+                x: 0.5,
+                y: 0.5,
+                visible: true,
+                cursor_type: 0,
+                shape_id: 0,
+            },
+            shape: None,
+        };
+        let encoded = encode_nv12_screenshot_with_options(
+            w,
+            h,
+            &nv12,
+            ScreenshotOptions {
+                format: ScreenshotFormat::Jpeg,
+                quality: Some(80),
+                max_edge: Some(60),
+                crop: Some(CropRect {
+                    x: 0.25,
+                    y: 0.25,
+                    width: 0.5,
+                    height: 0.5,
+                    normalized: true,
+                }),
+                include_cursor: true,
+            },
+            Some(&overlay),
+        )
+        .unwrap();
+        assert_eq!(encoded.mime_type, "image/jpeg");
+        assert_eq!(encoded.source_width, 200);
+        assert_eq!(encoded.source_height, 100);
+        assert_eq!(encoded.width, 60);
+        assert_eq!(encoded.height, 30);
+        let crop = encoded.crop_applied.unwrap();
+        assert_eq!((crop.x, crop.y, crop.width, crop.height), (50, 25, 100, 50));
+        assert!(!encoded.base64.is_empty());
+    }
+
+    #[test]
+    fn steps_preserve_pacing_unicode_and_paste_mode() {
+        let mut tracker = InputStateTracker::default();
+        let mut pos = (0.5, 0.5);
+
+        let key_steps = convert_agent_action_to_steps(
+            &AgentAction::KeyPress {
+                key: "Enter".into(),
+                hold_ms: 80,
+            },
+            &mut tracker,
+            &mut pos,
+            1920.0,
+            1080.0,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(key_steps[1], InputStep::Sleep(d) if d == Duration::from_millis(80)));
+
+        let unicode_steps = convert_agent_action_to_steps(
+            &AgentAction::TypeText {
+                text: "hi 한글!".into(),
+                delay_ms: 0,
+                paste_mode: false,
+            },
+            &mut tracker,
+            &mut pos,
+            1920.0,
+            1080.0,
+            false,
+        )
+        .unwrap();
+        assert!(unicode_steps
+            .iter()
+            .any(|s| matches!(s, InputStep::UnicodeText(t) if t == "한글")));
+
+        let paste_steps = convert_agent_action_to_steps(
+            &AgentAction::TypeText {
+                text: "복사할 텍스트".into(),
+                delay_ms: 0,
+                paste_mode: true,
+            },
+            &mut tracker,
+            &mut pos,
+            1920.0,
+            1080.0,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(&paste_steps[0], InputStep::ClipboardPaste(t) if t == "복사할 텍스트"));
+        assert!(paste_steps.iter().any(|s| matches!(
+            s,
+            InputStep::Event(ev)
+                if ev.event_type == InputEventType::KeyDown && ev.modifiers.contains(Modifiers::COMMAND)
+        )));
     }
 }

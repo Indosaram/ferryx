@@ -61,6 +61,8 @@ pub struct TauriMcpBackend<R: Runtime> {
     daemon_client: Arc<DaemonClient>,
     workspace_registry: WorkspaceRegistry,
     browser_manager: Arc<BrowserManager>,
+    rd_controller_id: String,
+    rd_leases: Arc<parking_lot::Mutex<std::collections::HashMap<Option<String>, String>>>,
 }
 
 impl<R: Runtime> TauriMcpBackend<R> {
@@ -75,6 +77,8 @@ impl<R: Runtime> TauriMcpBackend<R> {
             daemon_client,
             workspace_registry,
             browser_manager,
+            rd_controller_id: format!("app-mcp-{}", uuid::Uuid::new_v4()),
+            rd_leases: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -1140,6 +1144,164 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             })?;
                             Ok(McpToolCallResult::ok_json(&value))
                         }
+                    }
+                }
+
+                other if crate::mcp::tools_rd::is_rd_tool(other) => {
+                    use crate::daemon::protocol::{
+                        RdAgentCropRect, RdAgentInputAction, RdAgentOp, RdAgentScreenshotFormat,
+                    };
+                    use crate::mcp::tools_rd;
+
+                    let host = args
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let stored_lease = self.rd_leases.lock().get(&host).cloned();
+                    let explicit_lease = args
+                        .get("leaseToken")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let lease_token = explicit_lease.or(stored_lease);
+
+                    let op = match other {
+                        tools_rd::TOOL_RD_STATUS => RdAgentOp::Status,
+                        tools_rd::TOOL_RD_SCREEN_INFO => RdAgentOp::ScreenInfo,
+                        tools_rd::TOOL_RD_CLIPBOARD_READ => RdAgentOp::ClipboardRead,
+                        tools_rd::TOOL_RD_HANDOFF_STATUS => RdAgentOp::HandoffStatus,
+                        tools_rd::TOOL_RD_DRIVER_CLAIM => RdAgentOp::DriverClaim {
+                            ttl_secs: args.get("ttlSecs").and_then(Value::as_u64),
+                        },
+                        tools_rd::TOOL_RD_DRIVER_RELEASE => {
+                            let token = lease_token.ok_or_else(|| {
+                                McpToolError::invalid_params(
+                                    "RD_DRIVER_REQUIRED",
+                                    "no active RD driver lease for this host",
+                                )
+                            })?;
+                            RdAgentOp::DriverRelease { lease_token: token }
+                        }
+                        tools_rd::TOOL_RD_SCREENSHOT => {
+                            let format = match args.get("format").and_then(Value::as_str) {
+                                None | Some("jpeg") => RdAgentScreenshotFormat::Jpeg,
+                                Some("png") => RdAgentScreenshotFormat::Png,
+                                _ => RdAgentScreenshotFormat::Jpeg,
+                            };
+                            let crop = match args.get("crop").filter(|v| !v.is_null()) {
+                                Some(v) => Some(
+                                    serde_json::from_value::<RdAgentCropRect>(v.clone()).map_err(
+                                        |e| {
+                                            McpToolError::invalid_params(
+                                                "INVALID_PARAMS",
+                                                format!("invalid crop: {e}"),
+                                            )
+                                        },
+                                    )?,
+                                ),
+                                None => None,
+                            };
+                            RdAgentOp::Screenshot {
+                                format,
+                                quality: args
+                                    .get("quality")
+                                    .and_then(Value::as_u64)
+                                    .map(|v| v.clamp(1, 100) as u8),
+                                max_edge: args
+                                    .get("maxEdge")
+                                    .and_then(Value::as_u64)
+                                    .map(|v| v.min(3840) as u32),
+                                crop,
+                                include_cursor: args
+                                    .get("includeCursor")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true),
+                            }
+                        }
+                        tools_rd::TOOL_RD_WAIT_CHANGE => RdAgentOp::WaitScreenChange {
+                            last_frame_id: args.get("lastFrameId").and_then(Value::as_u64),
+                            timeout_ms: args.get("timeoutMs").and_then(Value::as_u64),
+                        },
+                        tools_rd::TOOL_RD_SWITCH_DISPLAY => RdAgentOp::SwitchDisplay {
+                            display_index: args["displayIndex"].as_u64().unwrap_or(0) as u8,
+                            lease_token,
+                        },
+                        tools_rd::TOOL_RD_ACT => {
+                            let action: RdAgentInputAction =
+                                serde_json::from_value(args["action"].clone()).map_err(|e| {
+                                    McpToolError::invalid_params(
+                                        "INVALID_PARAMS",
+                                        format!("invalid RD action: {e}"),
+                                    )
+                                })?;
+                            RdAgentOp::Action {
+                                action,
+                                lease_token,
+                            }
+                        }
+                        tools_rd::TOOL_RD_CLIPBOARD_WRITE => RdAgentOp::ClipboardWrite {
+                            text: args["text"].as_str().unwrap_or_default().to_owned(),
+                            lease_token,
+                        },
+                        tools_rd::TOOL_RD_REQUEST_HELP => RdAgentOp::RequestHelp {
+                            reason: args["reason"].as_str().unwrap_or_default().to_owned(),
+                            lease_token,
+                        },
+                        _ => unreachable!(),
+                    };
+
+                    let is_screenshot = matches!(op, RdAgentOp::Screenshot { .. });
+                    let is_claim = matches!(op, RdAgentOp::DriverClaim { .. });
+                    let is_release = matches!(op, RdAgentOp::DriverRelease { .. });
+
+                    let mut value = self
+                        .daemon_client
+                        .remote_desktop_agent(
+                            host.clone(),
+                            self.rd_controller_id.clone(),
+                            "ferryx-app-mcp".to_owned(),
+                            op,
+                        )
+                        .await
+                        .map_err(|err| {
+                            let code = err.code.to_string();
+                            if matches!(
+                                code.as_str(),
+                                "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED"
+                            ) {
+                                self.rd_leases.lock().remove(&host);
+                            }
+                            ipc_to_mcp(err)
+                        })?;
+
+                    if is_claim {
+                        if let Some(tok) = value.get("leaseToken").and_then(Value::as_str) {
+                            self.rd_leases.lock().insert(host, tok.to_owned());
+                        }
+                    } else if is_release {
+                        self.rd_leases.lock().remove(&host);
+                    }
+
+                    if is_screenshot {
+                        let data = value
+                            .get("base64")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let mime = value
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/jpeg")
+                            .to_owned();
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove("base64");
+                        }
+                        Ok(McpToolCallResult::ok_image_with_json(data, mime, &value))
+                    } else {
+                        Ok(McpToolCallResult::ok_json(&value))
                     }
                 }
 

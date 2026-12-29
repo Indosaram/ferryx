@@ -2345,8 +2345,19 @@ impl DaemonServer {
                     | DaemonRequest::RemoteDesktopHostSet { .. }
                     | DaemonRequest::RemoteDesktopHostMicRefresh
                     | DaemonRequest::RemoteDesktopHostRespond { .. }
+                    | DaemonRequest::RemoteDesktopHostKickAgent
+                    | DaemonRequest::RemoteDesktopHostResolveHandoff { .. }
                     | DaemonRequest::RemoteDesktopLocalPair { .. })) => {
                     self.handle_remote_desktop(request).await
+                }
+                Ok(DaemonRequest::RemoteDesktopAgent {
+                    host,
+                    controller_id,
+                    controller_label,
+                    op,
+                }) => {
+                    self.handle_remote_desktop_agent(host, controller_id, controller_label, op)
+                        .await
                 }
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),

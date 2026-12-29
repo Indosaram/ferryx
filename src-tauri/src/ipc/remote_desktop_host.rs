@@ -29,6 +29,7 @@ pub async fn cmd_rd_host_set<R: Runtime>(
     allow_input: bool,
     allow_clipboard: bool,
     allow_microphone: Option<bool>,
+    allow_agent_control: Option<bool>,
 ) -> Result<RdHostState, IpcError> {
     ferryx_rd_viewer::host::host_set(
         &app,
@@ -37,6 +38,31 @@ pub async fn cmd_rd_host_set<R: Runtime>(
         allow_input,
         allow_clipboard,
         allow_microphone,
+        allow_agent_control,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_rd_host_kick_agent<R: Runtime>(
+    app: AppHandle<R>,
+    daemon: State<'_, Arc<DaemonClient>>,
+) -> Result<RdHostState, IpcError> {
+    ferryx_rd_viewer::host::host_kick_agent(&app, daemon.inner().as_ref()).await
+}
+
+#[tauri::command]
+pub async fn cmd_rd_host_resolve_handoff<R: Runtime>(
+    app: AppHandle<R>,
+    daemon: State<'_, Arc<DaemonClient>>,
+    request_id: Option<String>,
+    outcome: Option<String>,
+) -> Result<RdHostState, IpcError> {
+    ferryx_rd_viewer::host::host_resolve_handoff(
+        &app,
+        daemon.inner().as_ref(),
+        request_id,
+        outcome,
     )
     .await
 }

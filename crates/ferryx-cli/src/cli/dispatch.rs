@@ -120,6 +120,7 @@ pub fn run_shared_command(args: &[String]) -> Option<i32> {
         }
         "open" => run_open(args),
         "browser" => run_browser(args),
+        "rd" => super::rd::run_rd_cli(args),
         "pair" => run_pair(args),
         "direct-trust" => {
             exit_code_or_one(parse_direct_trust_cli(args).and_then(run_direct_trust_cli))

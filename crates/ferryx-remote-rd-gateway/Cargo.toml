@@ -18,6 +18,7 @@ ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
+ferryx-rd-app = { path = "../ferryx-rd/ferryx-rd-app", default-features = false, features = ["ffmpeg", "agent"] }
 ferryx-rd-host = { path = "../ferryx-rd/ferryx-rd-host", default-features = false }
 ferryx-rd-proto = { path = "../ferryx-rd/ferryx-rd-proto" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
@@ -34,6 +35,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 tokio = { version = "1.53", features = ["full"] }
 tracing = "0.1"
+uuid = { version = "1.26", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

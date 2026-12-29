@@ -1890,7 +1890,7 @@ pub enum DaemonRequest {
     },
     /// The remote desktop host's settings and live state. Gated by `remoteDesktopV1`.
     RemoteDesktopHostGet,
-    /// Turns the remote desktop host on or off and sets its input/clipboard/microphone policy.
+    /// Turns the remote desktop host on or off and sets its input/clipboard/microphone/agent policy.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostSet {
         enabled: bool,
@@ -1899,6 +1899,10 @@ pub enum DaemonRequest {
         /// Sent only to a daemon with `remoteDesktopMicV1`; absent means not granted.
         #[serde(default)]
         allow_microphone: bool,
+        /// Whether coding agents may inspect and control this desktop (`remoteDesktopAgentV1`).
+        /// Omitted by older clients, preserving the host's saved setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_agent_control: Option<bool>,
     },
     /// Probes the host's virtual microphone again, after the GUI installed, updated or removed
     /// it. Gated by `remoteDesktopMicV1`; answered `RemoteDesktopHostState`.
@@ -1908,6 +1912,26 @@ pub enum DaemonRequest {
     RemoteDesktopHostRespond {
         request_id: String,
         approve: bool,
+    },
+    /// Emergency-stops any active RD agent driver lease and disconnects the warm agent session.
+    RemoteDesktopHostKickAgent,
+    /// Resolves a pending RD human handoff request from the desktop app.
+    #[serde(rename_all = "camelCase")]
+    RemoteDesktopHostResolveHandoff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+    },
+    /// Runs one RD agent operation locally (`host: None`) or on a paired host (`host: Some`).
+    /// Gated by `remoteDesktopAgentV1`.
+    #[serde(rename_all = "camelCase")]
+    RemoteDesktopAgent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        controller_id: String,
+        controller_label: String,
+        op: RdAgentOp,
     },
     /// Mints a local loopback remote desktop pairing for an authenticated SSH `rd-bridge` session.
     #[serde(rename_all = "camelCase")]
@@ -2721,6 +2745,10 @@ pub enum DaemonResponse {
         host_name: String,
         tcp_port: u16,
         udp_port: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoteDesktopAgentOk {
+        value: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]
     AgentMemoryBlockOk {
@@ -6095,6 +6123,7 @@ mod tests {
                 allow_clipboard: true,
                 // An older GUI never sends it: the microphone stays ungranted.
                 allow_microphone: false,
+                allow_agent_control: None,
             }
         ));
         let set_mic: DaemonRequest = serde_json::from_str(
@@ -6157,6 +6186,9 @@ mod tests {
                     notice: None,
                     daemon_outdated: false,
                 }),
+                allow_agent_control: true,
+                agent_lease: None,
+                agent_handoff: None,
             },
         };
         let rd_json: serde_json::Value =

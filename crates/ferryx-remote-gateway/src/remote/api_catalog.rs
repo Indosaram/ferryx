@@ -281,6 +281,8 @@ const ROUTES: &[RouteEntry] = &[
 const REMOTE_DESKTOP_ROUTES: &[RouteEntry] = &[
     route("POST", crate::remote::remote_desktop::PAIR_ROUTE, Device, "Pair for remote desktop (machine Control devices)."),
     route("GET", crate::remote::remote_desktop::STREAM_ROUTE, Device, "WebSocket: remote desktop stream (machine Control devices)."),
+    route("POST", crate::remote::remote_desktop::AGENT_ROUTE, Device, "Run one remote desktop agent operation (machine Control devices)."),
+    route("POST", crate::remote::remote_desktop::HANDOFF_RESOLVE_ROUTE, Device, "Resolve a pending remote desktop human handoff (machine Control devices)."),
 ];
 #[cfg(not(feature = "remote-desktop"))]
 const REMOTE_DESKTOP_ROUTES: &[RouteEntry] = &[];

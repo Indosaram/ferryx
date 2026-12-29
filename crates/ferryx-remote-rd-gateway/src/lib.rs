@@ -10,18 +10,21 @@
 //! Every method of [`RemoteDesktopHost`] may block (disk, thread joins); callers run it on a
 //! blocking worker.
 
+pub mod agent;
+
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, State,
     },
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use ferryx_daemon_protocol::protocol::{
-    RdHostMicSink, RdHostMicState, RdHostPending, RdHostSession, RdHostState,
+    RdAgentOp, RdHandoffRecord, RdHostMicSink, RdHostMicState, RdHostPending, RdHostSession,
+    RdHostState,
 };
 use ferryx_paired_host::direct::datagram::{
     send_datagram_checked, DatagramChannelGuard, DatagramSendOutcome, DirectDatagramPeer,
@@ -47,6 +50,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const PAIR_ROUTE: &str = "/api/v1/remote-desktop/pair";
 pub const STREAM_ROUTE: &str = "/api/v1/remote-desktop/stream";
+pub const AGENT_ROUTE: &str = "/api/v1/remote-desktop/agent";
+pub const HANDOFF_RESOLVE_ROUTE: &str = "/api/v1/remote-desktop/handoff/resolve";
 /// Stream frame channel byte: a chunk of the TCP byte stream to the host's control port.
 pub const CHANNEL_TCP: u8 = 0x01;
 /// Stream frame channel byte: exactly one UDP datagram to or from the host's media port.
@@ -62,6 +67,8 @@ pub const STATE_CHANGED_EVENT: &str = "rd-host-state-changed";
 /// Tauri event the GUI re-emits whenever the guests talking into the virtual microphone change:
 /// `{activeGuests: string[]}`. The tray and the start notification follow it.
 pub const MIC_EVENT: &str = "rd-host-mic";
+/// Tauri event the GUI re-emits whenever an RD human handoff transitions (`pending`/`completed`/`cancelled`).
+pub const HANDOFF_CHANGED_EVENT: &str = "rd-host-handoff-changed";
 /// Bound on how long starting the host (capture probe, encoder setup, bind) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a stream request waits for loopback to refuse a probe datagram to the running host's
@@ -119,12 +126,23 @@ impl RdError {
 
     fn status(&self) -> StatusCode {
         match self.code {
-            "RD_HOST_DISABLED" => StatusCode::CONFLICT,
+            "INVALID_REQUEST" => StatusCode::BAD_REQUEST,
+            "RD_HOST_DISABLED"
+            | "RD_AGENT_DISABLED"
+            | "RD_INPUT_DISABLED"
+            | "RD_CLIPBOARD_DISABLED"
+            | "RD_DRIVER_REQUIRED"
+            | "RD_DRIVER_BUSY"
+            | "RD_DRIVER_EXPIRED"
+            | "RD_HANDOFF_ACTIVE" => StatusCode::CONFLICT,
             "RD_PERMISSION_DENIED" => StatusCode::FORBIDDEN,
-            "RD_HOST_UNAVAILABLE" | "RD_NO_DISPLAY" | "RD_DISPLAY_SESSION_UNAVAILABLE" => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            "RD_HOST_UNAVAILABLE"
+            | "RD_NO_DISPLAY"
+            | "RD_NO_FRAME"
+            | "RD_DISPLAY_SESSION_UNAVAILABLE"
+            | "RD_SESSION_DISCONNECTED" => StatusCode::SERVICE_UNAVAILABLE,
             "RD_NOT_FOUND" => StatusCode::NOT_FOUND,
+            "RD_SCREENSHOT_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -139,16 +157,22 @@ pub struct PairGrant {
     pub host_name: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HostSettings {
     enabled: bool,
     allow_input: bool,
     allow_clipboard: bool,
-    /// Whether guests may talk into the virtual microphone. Off unless the owner turns it on;
-    /// settings saved before microphones existed read as off.
-    #[serde(default)]
+    /// Whether guests may talk into the virtual microphone. On by default.
+    #[serde(default = "default_true")]
     allow_microphone: bool,
+    /// Whether coding agents may inspect and control this desktop (`remoteDesktopAgentV1`).
+    #[serde(default = "default_true")]
+    allow_agent_control: bool,
 }
 
 impl Default for HostSettings {
@@ -157,7 +181,8 @@ impl Default for HostSettings {
             enabled: true,
             allow_input: true,
             allow_clipboard: true,
-            allow_microphone: false,
+            allow_microphone: true,
+            allow_agent_control: true,
         }
     }
 }
@@ -185,6 +210,8 @@ pub struct RemoteDesktopHost {
     allow_input: Arc<AtomicBool>,
     allow_clipboard: Arc<AtomicBool>,
     allow_microphone: Arc<AtomicBool>,
+    allow_agent_control: Arc<AtomicBool>,
+    agent_service: Arc<agent::RdAgentService>,
     /// The virtual-microphone mixer of the in-process host. It outlives host restarts, so the
     /// sink state and the change listener survive them.
     mic_hub: Arc<MicMixerHub>,
@@ -300,12 +327,15 @@ impl RemoteDesktopHost {
             state: Mutex::default(),
         });
         install_mic_listener(&mic_hub, Arc::clone(&talkers));
+        let agent_service = Arc::new(agent::RdAgentService::new(Arc::clone(&sink)));
         Self {
             dir,
             inner: Mutex::new(Inner::default()),
             allow_input: Arc::new(AtomicBool::new(defaults.allow_input)),
             allow_clipboard: Arc::new(AtomicBool::new(defaults.allow_clipboard)),
             allow_microphone: Arc::new(AtomicBool::new(defaults.allow_microphone)),
+            allow_agent_control: Arc::new(AtomicBool::new(defaults.allow_agent_control)),
+            agent_service,
             mic_hub,
             sink,
             external_worker_probe: Arc::new(RwLock::new(default_worker_control_probe())),
@@ -413,6 +443,49 @@ impl RemoteDesktopHost {
             .store(inner.settings.allow_clipboard, Ordering::SeqCst);
         self.allow_microphone
             .store(inner.settings.allow_microphone, Ordering::SeqCst);
+        self.allow_agent_control
+            .store(inner.settings.allow_agent_control, Ordering::SeqCst);
+    }
+
+    pub fn agent_service(&self) -> &Arc<agent::RdAgentService> {
+        &self.agent_service
+    }
+
+    /// Snapshot of `(enabled, allow_agent_control, allow_input, allow_clipboard)` for `RdAgentService`.
+    pub fn agent_policy(&self) -> (bool, bool, bool, bool) {
+        let mut inner = self.inner.lock();
+        self.ensure_loaded(&mut inner);
+        (
+            inner.settings.enabled,
+            inner.settings.allow_agent_control,
+            inner.settings.allow_input,
+            inner.settings.allow_clipboard,
+        )
+    }
+
+    pub fn kick_agent(&self) -> RdHostState {
+        self.agent_service.kick_sync();
+        self.state()
+    }
+
+    pub fn resolve_handoff(
+        &self,
+        request_id: Option<&str>,
+        outcome: Option<&str>,
+        resolved_by: &str,
+    ) -> Result<(RdHandoffRecord, RdHostState), RdError> {
+        let record = self
+            .agent_service
+            .resolve_handoff(request_id, outcome, resolved_by)?;
+        Ok((record, self.state()))
+    }
+
+    pub async fn execute_agent_op(
+        self: &Arc<Self>,
+        caller: agent::RdAgentCaller,
+        op: RdAgentOp,
+    ) -> Result<serde_json::Value, RdError> {
+        self.agent_service.execute(self, caller, op).await
     }
 
     fn save_settings(&self, settings: HostSettings) -> Result<(), RdError> {
@@ -483,6 +556,7 @@ impl RemoteDesktopHost {
             allow_input: false,
             allow_clipboard: false,
             allow_microphone: false,
+            allow_agent_control: false,
         };
         if let Err(error) = self.push_worker_policy(endpoint, nothing, true) {
             tracing::warn!(
@@ -561,6 +635,9 @@ impl RemoteDesktopHost {
             allow_clipboard: settings.allow_clipboard,
             allow_microphone: self.guests_may_talk(settings),
             mic: Some(mic),
+            allow_agent_control: settings.allow_agent_control,
+            agent_lease: self.agent_service.active_lease_summary(),
+            agent_handoff: self.agent_service.current_handoff(),
             sessions: status
                 .sessions
                 .into_iter()
@@ -693,6 +770,9 @@ impl RemoteDesktopHost {
             error: inner.error.clone(),
             allow_microphone: self.guests_may_talk(inner.settings),
             mic: Some(self.mic_state()),
+            allow_agent_control: inner.settings.allow_agent_control,
+            agent_lease: self.agent_service.active_lease_summary(),
+            agent_handoff: self.agent_service.current_handoff(),
         }
     }
 
@@ -702,6 +782,23 @@ impl RemoteDesktopHost {
         allow_input: bool,
         allow_clipboard: bool,
         allow_microphone: bool,
+    ) -> Result<RdHostState, RdError> {
+        self.set_with_agent(
+            enabled,
+            allow_input,
+            allow_clipboard,
+            allow_microphone,
+            None,
+        )
+    }
+
+    pub fn set_with_agent(
+        &self,
+        enabled: bool,
+        allow_input: bool,
+        allow_clipboard: bool,
+        allow_microphone: bool,
+        allow_agent_control: Option<bool>,
     ) -> Result<RdHostState, RdError> {
         if !allow_microphone {
             // Before the lock, which a slow request may hold: a revoke never waits for one.
@@ -723,11 +820,14 @@ impl RemoteDesktopHost {
             self.allow_microphone.store(false, Ordering::SeqCst);
             inner.settings.allow_microphone = false;
         }
+        let allow_agent_control =
+            allow_agent_control.unwrap_or(inner.settings.allow_agent_control);
         let settings = HostSettings {
             enabled,
             allow_input,
             allow_clipboard,
             allow_microphone,
+            allow_agent_control,
         };
         self.save_settings(settings)?;
         inner.settings = settings;
@@ -736,6 +836,11 @@ impl RemoteDesktopHost {
             .store(allow_clipboard, Ordering::SeqCst);
         self.allow_microphone
             .store(allow_microphone, Ordering::SeqCst);
+        self.allow_agent_control
+            .store(allow_agent_control, Ordering::SeqCst);
+        if !enabled || !allow_agent_control {
+            self.agent_service.kick_sync();
+        }
         if enabled {
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
@@ -1075,6 +1180,7 @@ impl RemoteDesktopHost {
 
 impl Drop for RemoteDesktopHost {
     fn drop(&mut self) {
+        self.agent_service.kick_sync();
         Self::stop_locked(&mut self.inner.lock());
     }
 }
@@ -2058,11 +2164,103 @@ fn datagram_channel(
     Some((direct.connection, channel_id, rx, guard))
 }
 
+async fn agent_handler(
+    State(auth): State<Arc<dyn RdGatewayAuth>>,
+    headers: HeaderMap,
+    body: Result<Json<agent::RdAgentHttpRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let device = match authorize(&auth, &headers).await {
+        Ok(device) => device,
+        Err(response) => return *response,
+    };
+    let Ok(Json(req)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": {
+                    "code": "INVALID_REQUEST",
+                    "message": "invalid remote desktop agent JSON body"
+                }
+            })),
+        )
+            .into_response();
+    };
+    let caller = agent::RdAgentCaller {
+        controller_id: req.controller_id,
+        controller_label: req.controller_label,
+        source_machine_id: req.source_machine_id.or(Some(device.id)),
+    };
+    let host = Arc::clone(auth.remote_desktop());
+    match host.execute_agent_op(caller, req.op).await {
+        Ok(value) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(value),
+        )
+            .into_response(),
+        Err(error) => {
+            let mut resp = rd_error_response(&error);
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveHandoffBody {
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+}
+
+async fn handoff_resolve_handler(
+    State(auth): State<Arc<dyn RdGatewayAuth>>,
+    headers: HeaderMap,
+    body: Result<Json<ResolveHandoffBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let device = match authorize(&auth, &headers).await {
+        Ok(device) => device,
+        Err(response) => return *response,
+    };
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(_) => ResolveHandoffBody {
+            request_id: None,
+            outcome: None,
+        },
+    };
+    let host = Arc::clone(auth.remote_desktop());
+    match host.resolve_handoff(
+        req.request_id.as_deref(),
+        req.outcome.as_deref(),
+        &device.name,
+    ) {
+        Ok((handoff, _)) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "ok": true, "handoff": handoff })),
+        )
+            .into_response(),
+        Err(error) => {
+            let mut resp = rd_error_response(&error);
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+    }
+}
+
 /// The remote desktop gateway routes, parameterized over [`RdGatewayAuth`].
 pub fn router_with_auth(auth: Arc<dyn RdGatewayAuth>) -> Router {
     Router::new()
         .route(PAIR_ROUTE, post(pair_handler))
         .route(STREAM_ROUTE, get(stream_handler))
+        .route(AGENT_ROUTE, post(agent_handler))
+        .route(HANDOFF_RESOLVE_ROUTE, post(handoff_resolve_handler))
         .with_state(auth)
 }
 
@@ -2162,8 +2360,12 @@ mod tests {
         let state = host.state();
         assert!(state.enabled && state.allow_input && state.allow_clipboard);
         assert!(
-            !state.allow_microphone,
-            "the microphone grant is off by default"
+            state.allow_microphone,
+            "the microphone grant is on by default"
+        );
+        assert!(
+            state.allow_agent_control,
+            "agent control is on by default"
         );
         assert!(
             state.mic.is_some(),
@@ -2190,7 +2392,7 @@ mod tests {
     }
 
     #[test]
-    fn host_settings_saved_before_microphones_keep_the_microphone_off() {
+    fn host_settings_saved_before_microphones_default_microphone_and_agent_on_and_persist_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join(SETTINGS_FILE),
@@ -2200,20 +2402,27 @@ mod tests {
         let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
         let state = host.state();
         assert!(state.enabled && state.allow_input && !state.allow_clipboard);
-        assert!(!state.allow_microphone);
-        assert!(!host.allow_microphone.load(Ordering::SeqCst));
-        assert!(!HostSettings::default().allow_microphone);
-
-        let granted = host.set(true, true, false, true).expect("grant microphone");
-        assert!(granted.allow_microphone);
+        assert!(state.allow_microphone);
+        assert!(state.allow_agent_control);
         assert!(host.allow_microphone.load(Ordering::SeqCst));
+        assert!(HostSettings::default().allow_microphone);
+        assert!(HostSettings::default().allow_agent_control);
+
+        let revoked = host
+            .set_with_agent(true, true, false, false, Some(false))
+            .expect("revoke microphone and agent");
+        assert!(!revoked.allow_microphone);
+        assert!(!revoked.allow_agent_control);
+        assert!(!host.allow_microphone.load(Ordering::SeqCst));
         let saved: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dir.path().join(SETTINGS_FILE)).expect("read settings"),
         )
         .expect("settings json");
-        assert_eq!(saved["allowMicrophone"], true);
+        assert_eq!(saved["allowMicrophone"], false);
+        assert_eq!(saved["allowAgentControl"], false);
         let reloaded = RemoteDesktopHost::new(Some(dir.path().to_path_buf())).state();
-        assert!(reloaded.allow_microphone);
+        assert!(!reloaded.allow_microphone);
+        assert!(!reloaded.allow_agent_control);
     }
 
     #[test]
@@ -3568,6 +3777,192 @@ mod tests {
             let mut buf = [0_u8; 8];
             let (n, _) = udp.recv_from(&mut buf).await.expect("recv");
             assert_eq!(&buf[..n], b"ok");
+        }
+
+        struct FakeAgentBackend {
+            events: std::sync::Mutex<Vec<ferryx_rd_proto::InputEventType>>,
+            clipboard: std::sync::Mutex<String>,
+        }
+
+        impl ferryx_rd_app::agent_server::AgentServerBackend for FakeAgentBackend {
+            fn send_input_event(&self, event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
+                self.events.lock().unwrap().push(event.event_type);
+                Ok(())
+            }
+            fn get_screen_info(&self) -> ferryx_rd_app::agent_input::ScreenInfo {
+                ferryx_rd_app::agent_input::ScreenInfo {
+                    width: 128,
+                    height: 64,
+                    scale: 2.0,
+                    logical_width: Some(64),
+                    logical_height: Some(32),
+                    monitors: vec![],
+                    connected_host: "fake-host".into(),
+                }
+            }
+            fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+                Some((128, 64, Arc::new(vec![128; 128 * 64 * 3 / 2])))
+            }
+            fn get_latest_frame_metadata(&self) -> Option<ferryx_rd_app::agent_input::FrameMetadata> {
+                Some(ferryx_rd_app::agent_input::FrameMetadata {
+                    frame_id: 42,
+                    timestamp_ms: 1000,
+                    age_ms: 5,
+                })
+            }
+            fn read_clipboard(&self) -> Result<String, String> {
+                Ok(self.clipboard.lock().unwrap().clone())
+            }
+            fn write_clipboard(&self, text: &str) -> Result<(), String> {
+                *self.clipboard.lock().unwrap() = text.to_owned();
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn rd_agent_service_enforces_policy_leases_handoff_and_audit() {
+            use ferryx_daemon_protocol::protocol::{
+                RdAgentInputAction, RdAgentMouseButton, RdAgentOp, RdAgentScreenshotFormat,
+                RdHandoffStatus,
+            };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let host = Arc::new(RemoteDesktopHost::new(Some(dir.path().to_path_buf())));
+            let backend = Arc::new(FakeAgentBackend {
+                events: std::sync::Mutex::new(Vec::new()),
+                clipboard: std::sync::Mutex::new("initial".into()),
+            });
+            host.agent_service().set_test_backend(Some(backend.clone()));
+
+            let caller_a = agent::RdAgentCaller {
+                controller_id: "ctrl-a".into(),
+                controller_label: "Agent A".into(),
+                source_machine_id: None,
+            };
+            let caller_b = agent::RdAgentCaller {
+                controller_id: "ctrl-b".into(),
+                controller_label: "Agent B".into(),
+                source_machine_id: None,
+            };
+
+            // Default allows agent control and read-only screenshot without lease.
+            let shot = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::Screenshot {
+                        format: RdAgentScreenshotFormat::Jpeg,
+                        quality: Some(80),
+                        max_edge: Some(64),
+                        crop: None,
+                        include_cursor: false,
+                    },
+                )
+                .await
+                .expect("screenshot");
+            assert_eq!(shot["frameId"], 42);
+            assert_eq!(shot["width"], 64);
+
+            // Mutation without lease is refused with RD_DRIVER_REQUIRED.
+            let err = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::Action {
+                        action: RdAgentInputAction::Click {
+                            x: 0.5,
+                            y: 0.5,
+                            button: RdAgentMouseButton::Left,
+                            count: 1,
+                            normalized: true,
+                        },
+                        lease_token: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "RD_DRIVER_REQUIRED");
+
+            // Claim lease for caller A; caller B gets RD_DRIVER_BUSY.
+            let claimed = host
+                .execute_agent_op(caller_a.clone(), RdAgentOp::DriverClaim { ttl_secs: Some(30) })
+                .await
+                .expect("claim");
+            let token = claimed["leaseToken"].as_str().unwrap().to_owned();
+            let busy = host
+                .execute_agent_op(caller_b.clone(), RdAgentOp::DriverClaim { ttl_secs: Some(30) })
+                .await
+                .unwrap_err();
+            assert_eq!(busy.code, "RD_DRIVER_BUSY");
+
+            // Request help triggers handoff, blocking mutations with RD_HANDOFF_ACTIVE.
+            let handoff = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::RequestHelp {
+                        reason: "2FA prompt".into(),
+                        lease_token: Some(token.clone()),
+                    },
+                )
+                .await
+                .expect("request help");
+            assert_eq!(handoff["handoff"]["status"], "pending");
+            let blocked = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::ClipboardWrite {
+                        text: "secret-never-logged".into(),
+                        lease_token: Some(token.clone()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(blocked.code, "RD_HANDOFF_ACTIVE");
+
+            // Resolving handoff restores control.
+            let (resolved, _) = host
+                .resolve_handoff(None, Some("completed"), "owner")
+                .expect("resolve");
+            assert_eq!(resolved.status, RdHandoffStatus::Completed);
+
+            // When allowInput=false, read-only screenshot still works while click is RD_INPUT_DISABLED.
+            host.set_with_agent(true, false, true, true, Some(true))
+                .expect("disable input");
+            assert!(host
+                .execute_agent_op(caller_a.clone(), RdAgentOp::ScreenInfo)
+                .await
+                .is_ok());
+            let input_off = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::Action {
+                        action: RdAgentInputAction::Click {
+                            x: 0.5,
+                            y: 0.5,
+                            button: RdAgentMouseButton::Left,
+                            count: 1,
+                            normalized: true,
+                        },
+                        lease_token: Some(token.clone()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(input_off.code, "RD_INPUT_DISABLED");
+
+            // Turning allowAgentControl off kicks lease and returns RD_AGENT_DISABLED.
+            host.set_with_agent(true, true, true, true, Some(false))
+                .expect("disable agent");
+            assert!(host.state().agent_lease.is_none());
+            let disabled = host
+                .execute_agent_op(caller_a.clone(), RdAgentOp::ScreenInfo)
+                .await
+                .unwrap_err();
+            assert_eq!(disabled.code, "RD_AGENT_DISABLED");
+
+            // Audit log records ops and never leaks clipboard/typed payloads.
+            let entries = host.agent_service().audit_entries();
+            assert!(!entries.is_empty());
+            let serialized = serde_json::to_string(&entries).unwrap();
+            assert!(!serialized.contains("secret-never-logged"));
         }
     }
 }

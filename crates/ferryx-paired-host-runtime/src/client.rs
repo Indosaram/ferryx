@@ -935,6 +935,57 @@ impl MachineClient {
         Ok(bytes)
     }
 
+    /// `POST /api/v1/remote-desktop/agent` on a Machine-scope Control paired host (`remoteDesktopAgentV1`).
+    /// Never retries when `mutating == true`, so a lost answer surfaces as `OPERATION_OUTCOME_UNKNOWN`.
+    pub async fn remote_desktop_agent(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        body: Vec<u8>,
+        mutating: bool,
+    ) -> Result<Vec<u8>> {
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        if host.grant_scope != GrantScope::Machine {
+            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
+        }
+        let route = Route {
+            method: Method::POST,
+            segments: vec!["remote-desktop".to_owned(), "agent".to_owned()],
+            query: vec![],
+            body: Some(body),
+            capability: Some("remoteDesktopAgentV1"),
+            conversation_guard_capability: None,
+            bots_capability: None,
+            bot_wire_id: None,
+            request_id: None,
+            response_limit: 8 * 1024 * 1024,
+            request_limit: 2 * 1024 * 1024,
+            too_large: "PAYLOAD_TOO_LARGE",
+            idempotent: !mutating,
+            budget_secs: Some(45),
+            conflict_is_answer: false,
+            saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            e2e_only: false,
+        };
+        let http = self.http_client();
+        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
+            .await;
+        match self.http_rotating(&host, &lease, &route).await {
+            Ok((bytes, _rotated)) => Ok(bytes),
+            Err(err)
+                if mutating
+                    && matches!(
+                        err.code.as_str(),
+                        "TIMEOUT" | "HOST_UNAVAILABLE" | "NETWORK_ERROR" | "MACHINE_SERVICE_UNAVAILABLE"
+                    ) =>
+            {
+                Err(ClientError::local("OPERATION_OUTCOME_UNKNOWN"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Opens the remote desktop byte-bridge socket on a Machine-scope paired host, over
     /// the direct adapter when one is published and the end-to-end relay tunnel otherwise.
     /// The gateway authorizes this route with the bearer itself (no socket ticket), so the

@@ -498,6 +498,102 @@ describe("RemoteDesktopHostSection microphone", () => {
   });
 });
 
+describe("RemoteDesktopHostSection agent control", () => {
+  it("renders Allow agent control checked by default and persists toggles via cmd_rd_host_set", async () => {
+    let state: RdHostState = {
+      ...baseState,
+      enabled: true,
+      running: true,
+      allowInput: true,
+      allowClipboard: true,
+      allowAgentControl: true,
+      allowMicrophone: true,
+      mic: readyMic,
+    };
+    serveHost(state, {
+      cmd_rd_host_state: () => state,
+      cmd_rd_host_set: (args) => (state = { ...state, ...args }),
+    });
+    render(<RemoteDesktopHostSection />);
+    const agentSwitch = await screen.findByRole("switch", { name: "Allow agent control" });
+    expect(agentSwitch).toBeChecked();
+    fireEvent.click(agentSwitch);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", {
+        enabled: true,
+        allowInput: true,
+        allowClipboard: true,
+        allowMicrophone: true,
+        allowAgentControl: false,
+      }),
+    );
+    await waitFor(() => expect(agentSwitch).not.toBeChecked());
+  });
+
+  it("shows the active agent lease banner and stops control via cmd_rd_host_kick_agent", async () => {
+    const initial: RdHostState = {
+      ...baseState,
+      enabled: true,
+      running: true,
+      allowAgentControl: true,
+      agentLease: {
+        controllerId: "agent-1",
+        label: "Claude Code",
+        claimedAtMs: 1_000,
+        expiresAtMs: 31_000,
+      },
+    };
+    serveHost(initial, {
+      cmd_rd_host_kick_agent: () => ({ ...initial, agentLease: null }),
+    });
+    render(<RemoteDesktopHostSection />);
+    const banner = await screen.findByTestId("rd-host-agent-lease");
+    expect(banner).toHaveTextContent("Agent controlling desktop: Claude Code");
+    await act(async () => {
+      fireEvent.click(within(banner).getByRole("button", { name: "Stop agent" }));
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_host_kick_agent", undefined);
+    await waitFor(() => expect(screen.queryByTestId("rd-host-agent-lease")).toBeNull());
+  });
+
+  it("renders a pending RD human handoff card and resolves it via cmd_rd_host_resolve_handoff", async () => {
+    const initial: RdHostState = {
+      ...baseState,
+      enabled: true,
+      running: true,
+      allowAgentControl: true,
+      agentHandoff: {
+        requestId: "hoff-1",
+        status: "pending",
+        reason: "Enter the macOS Keychain password",
+        controllerId: "agent-1",
+        requestedAtMs: 1_000,
+        updatedAtMs: 1_000,
+      },
+    };
+    serveHost(initial, {
+      cmd_rd_host_resolve_handoff: (args) => ({
+        ...initial,
+        agentHandoff: {
+          ...initial.agentHandoff!,
+          status: args?.outcome === "cancelled" ? "cancelled" : "completed",
+        },
+      }),
+    });
+    render(<RemoteDesktopHostSection />);
+    const card = await screen.findByTestId("rd-host-agent-handoff");
+    expect(card).toHaveTextContent("Enter the macOS Keychain password");
+    await act(async () => {
+      fireEvent.click(within(card).getByRole("button", { name: "Done (return control)" }));
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_host_resolve_handoff", {
+      requestId: "hoff-1",
+      outcome: "completed",
+    });
+    await waitFor(() => expect(screen.queryByTestId("rd-host-agent-handoff")).toBeNull());
+  });
+});
+
 describe("RemoteDesktopConsentDialog", () => {
   it("answers a consent prompt with cmd_rd_host_respond", async () => {
     invoke.mockImplementation(async (command: string) => (command === "cmd_rd_supported" ? true : undefined));
@@ -508,5 +604,32 @@ describe("RemoteDesktopConsentDialog", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Allow" })); });
     expect(invoke).toHaveBeenCalledWith("cmd_rd_host_respond", { requestId: "req-1", approve: true });
     await waitFor(() => expect(screen.queryByText(/Phone wants/)).toBeNull());
+  });
+
+  it("shows and resolves an incoming rd-host-handoff-changed prompt", async () => {
+    invoke.mockImplementation(async (command: string) => (command === "cmd_rd_supported" ? true : undefined));
+    render(<RemoteDesktopConsentDialog />);
+    await waitFor(() => expect(listeners.has("rd-host-handoff-changed")).toBe(true));
+    act(() =>
+      listeners.get("rd-host-handoff-changed")?.({
+        payload: {
+          requestId: "hoff-2",
+          status: "pending",
+          reason: "Approve macOS Screen Recording prompt",
+          requestedAtMs: 1_000,
+          updatedAtMs: 1_000,
+        },
+      }),
+    );
+    const dialog = await screen.findByTestId("remote-desktop-handoff-dialog");
+    expect(dialog).toHaveTextContent("Approve macOS Screen Recording prompt");
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Done (return control)" }));
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_host_resolve_handoff", {
+      requestId: "hoff-2",
+      outcome: "completed",
+    });
+    await waitFor(() => expect(screen.queryByTestId("remote-desktop-handoff-dialog")).toBeNull());
   });
 });

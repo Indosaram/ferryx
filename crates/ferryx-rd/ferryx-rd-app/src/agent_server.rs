@@ -15,8 +15,9 @@ use tokio::{
 };
 
 use crate::agent_input::{
-    convert_agent_action_to_events, encode_nv12_screenshot, AgentAction, FrameMetadata,
-    InputStateTracker, ScreenInfo, ScreenshotFormat,
+    convert_agent_action_to_steps, encode_nv12_screenshot_with_options, AgentAction, CropRect,
+    CursorOverlay, ExtendedScreenInfo, FrameMetadata, InputStateTracker, InputStep, MouseButton,
+    ScreenInfo, ScreenshotFormat, ScreenshotOptions,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,6 +90,39 @@ pub trait AgentServerBackend: Send + Sync + 'static {
             buffer,
             metadata,
         })
+    }
+    fn get_extended_screen_info(&self) -> ExtendedScreenInfo {
+        ExtendedScreenInfo::from(self.get_screen_info())
+    }
+    fn get_cursor_overlay(&self) -> Option<CursorOverlay> {
+        None
+    }
+    fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> Result<usize, String> {
+        let mut count = 0;
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            let units = ch.encode_utf16(&mut buf);
+            for unit in units {
+                self.send_input_event(ferryx_rd_proto::InputEvent::unicode_char(
+                    *unit, pos.0, pos.1,
+                ))?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+    fn read_clipboard(&self) -> Result<String, String> {
+        Err("RD_CLIPBOARD_UNSUPPORTED: clipboard read is unsupported by this backend".to_string())
+    }
+    fn write_clipboard(&self, _text: &str) -> Result<(), String> {
+        Err("RD_CLIPBOARD_UNSUPPORTED: clipboard write is unsupported by this backend".to_string())
+    }
+    fn switch_display(&self, _display_index: u8) -> Result<ExtendedScreenInfo, String> {
+        Err("RD_DISPLAY_SWITCH_UNSUPPORTED: display switching is unsupported by this backend"
+            .to_string())
+    }
+    fn is_session_alive(&self) -> bool {
+        true
     }
 
     /// Whether the backend owns a remote session it can gracefully stop via
@@ -507,12 +541,142 @@ async fn handle_connection(
         }
         ("GET", "/api/v1/screen/info") => {
             require_auth!();
-            let info = work.blocking(move || backend.get_screen_info()).await?;
+            if !backend.is_session_alive() {
+                return send_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
+                )
+                .await;
+            }
+            let info = work
+                .blocking(move || backend.get_extended_screen_info())
+                .await?;
             let json = serde_json::to_vec(&info)?;
             send_response(&mut stream, 200, "OK", "application/json", &json).await
         }
+        ("POST", "/api/v1/screen/display") => {
+            require_auth!();
+            if !backend.is_session_alive() {
+                return send_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
+                )
+                .await;
+            }
+            #[derive(serde::Deserialize)]
+            struct DisplaySwitchBody {
+                display_index: u8,
+            }
+            let req: DisplaySwitchBody = match serde_json::from_slice(body) {
+                Ok(req) => req,
+                Err(err) => {
+                    let json = serde_json::to_vec(
+                        &serde_json::json!({"ok": false, "error": format!("invalid display switch payload: {err}")}),
+                    )?;
+                    return send_response(&mut stream, 400, "Bad Request", "application/json", &json)
+                        .await;
+                }
+            };
+            let (status, text, resp) = work
+                .blocking(move || match backend.switch_display(req.display_index) {
+                    Ok(info) => (
+                        200,
+                        "OK",
+                        serde_json::json!({ "ok": true, "screen": info }),
+                    ),
+                    Err(err) => (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({ "ok": false, "error": err }),
+                    ),
+                })
+                .await?;
+            let json = serde_json::to_vec(&resp)?;
+            send_response(&mut stream, status, text, "application/json", &json).await
+        }
+        ("GET", "/api/v1/clipboard") => {
+            require_auth!();
+            if !backend.is_session_alive() {
+                return send_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
+                )
+                .await;
+            }
+            let (status, text, resp) = work
+                .blocking(move || match backend.read_clipboard() {
+                    Ok(text) => (200, "OK", serde_json::json!({ "ok": true, "text": text })),
+                    Err(err) => (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({ "ok": false, "error": err }),
+                    ),
+                })
+                .await?;
+            let json = serde_json::to_vec(&resp)?;
+            send_response(&mut stream, status, text, "application/json", &json).await
+        }
+        ("POST", "/api/v1/clipboard") => {
+            require_auth!();
+            if !backend.is_session_alive() {
+                return send_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
+                )
+                .await;
+            }
+            #[derive(serde::Deserialize)]
+            struct ClipboardWriteBody {
+                text: String,
+            }
+            let req: ClipboardWriteBody = match serde_json::from_slice(body) {
+                Ok(req) => req,
+                Err(err) => {
+                    let json = serde_json::to_vec(
+                        &serde_json::json!({"ok": false, "error": format!("invalid clipboard payload: {err}")}),
+                    )?;
+                    return send_response(&mut stream, 400, "Bad Request", "application/json", &json)
+                        .await;
+                }
+            };
+            let bytes = req.text.len();
+            let (status, text, resp) = work
+                .blocking(move || match backend.write_clipboard(&req.text) {
+                    Ok(()) => (200, "OK", serde_json::json!({ "ok": true, "bytes": bytes })),
+                    Err(err) => (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({ "ok": false, "error": err }),
+                    ),
+                })
+                .await?;
+            let json = serde_json::to_vec(&resp)?;
+            send_response(&mut stream, status, text, "application/json", &json).await
+        }
         ("GET", path) if path.starts_with("/api/v1/screen/screenshot") => {
             require_auth!();
+            if !backend.is_session_alive() {
+                return send_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
+                )
+                .await;
+            }
             let permit = match work.screenshots.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -526,44 +690,79 @@ async fn handle_connection(
                     .await
                 }
             };
-            let format = if path.contains("format=jpeg") {
-                ScreenshotFormat::Jpeg
-            } else {
-                ScreenshotFormat::Png
+            let options = match parse_screenshot_query(path) {
+                Ok(options) => options,
+                Err(err) => {
+                    let json = serde_json::to_vec(&serde_json::json!({"ok": false, "error": err}))?;
+                    return send_response(&mut stream, 400, "Bad Request", "application/json", &json)
+                        .await;
+                }
             };
 
-            let (status, text, resp) =
-                work.blocking(move || {
+            let (status, text, resp) = work
+                .blocking(move || {
                     let _permit = permit;
                     match backend.get_latest_frame_snapshot() {
-                    Some(snapshot) => {
-                        match encode_nv12_screenshot(snapshot.width, snapshot.height, &snapshot.buffer, format) {
-                            Ok(base64_data) => {
-                                let mut json_resp = serde_json::json!({
-                                    "ok": true, "format": format, "width": snapshot.width,
-                                    "height": snapshot.height, "base64": base64_data,
-                                });
-                                if let Some(meta) = snapshot.metadata {
-                                    json_resp["frame_id"] = serde_json::json!(meta.frame_id);
-                                    json_resp["timestamp_ms"] = serde_json::json!(meta.timestamp_ms);
-                                    json_resp["age_ms"] = serde_json::json!(meta.age_ms);
+                        Some(snapshot) => {
+                            let cursor = options
+                                .include_cursor
+                                .then(|| backend.get_cursor_overlay())
+                                .flatten();
+                            let screen = backend.get_extended_screen_info();
+                            match encode_nv12_screenshot_with_options(
+                                snapshot.width,
+                                snapshot.height,
+                                &snapshot.buffer,
+                                options,
+                                cursor.as_ref(),
+                            ) {
+                                Ok(encoded) => {
+                                    let mut json_resp = serde_json::json!({
+                                        "ok": true,
+                                        "format": encoded.format,
+                                        "width": encoded.width,
+                                        "height": encoded.height,
+                                        "source_width": encoded.source_width,
+                                        "source_height": encoded.source_height,
+                                        "logical_width": screen.screen.logical_width,
+                                        "logical_height": screen.screen.logical_height,
+                                        "scale": screen.screen.scale,
+                                        "active_display": screen.active_display,
+                                        "bytes": encoded.bytes,
+                                        "base64": encoded.base64,
+                                    });
+                                    if let Some(crop) = encoded.crop_applied {
+                                        json_resp["crop"] = serde_json::json!(crop);
+                                    }
+                                    if let Some(cursor) = screen.cursor {
+                                        json_resp["cursor"] = serde_json::json!(cursor);
+                                    }
+                                    if let Some(host_os) = screen.host_os {
+                                        json_resp["host_os"] = serde_json::json!(host_os);
+                                    }
+                                    if let Some(meta) = snapshot.metadata {
+                                        json_resp["frame_id"] = serde_json::json!(meta.frame_id);
+                                        json_resp["timestamp_ms"] =
+                                            serde_json::json!(meta.timestamp_ms);
+                                        json_resp["age_ms"] = serde_json::json!(meta.age_ms);
+                                    }
+                                    (200, "OK", json_resp)
                                 }
-                                (200, "OK", json_resp)
-                            },
-                            Err(err) => (
-                                500,
-                                "Internal Error",
-                                serde_json::json!({"ok": false, "error": err}),
-                            ),
+                                Err(err) => (
+                                    500,
+                                    "Internal Error",
+                                    serde_json::json!({"ok": false, "error": err}),
+                                ),
+                            }
                         }
+                        None => (
+                            404,
+                            "Not Found",
+                            serde_json::json!({"ok": false, "error": "no active frame received yet"}),
+                        ),
                     }
-                    None => (
-                        404,
-                        "Not Found",
-                        serde_json::json!({"ok": false, "error": "no active frame received yet"}),
-                    ),
-                    }
-                }).await?;
+                })
+                .await?;
             let json = serde_json::to_vec(&resp)?;
             send_response(&mut stream, status, text, "application/json", &json).await
         }
@@ -634,6 +833,16 @@ async fn handle_connection(
         }
         ("POST", "/api/v1/input/action") | ("POST", "/api/v1/input/batch") => {
             require_auth!();
+            if !backend.is_session_alive() {
+                return send_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
+                )
+                .await;
+            }
             if work.input_closed.load(Ordering::SeqCst) {
                 return reject_input(&mut stream).await;
             }
@@ -670,98 +879,24 @@ async fn handle_connection(
             if work.input_closed.load(Ordering::SeqCst) {
                 return reject_input(&mut stream).await;
             }
-            // Move both guards into the job: conversion and all sends are one ordered transaction,
-            // even if the connection task is cancelled while the blocking dispatch is running.
-            let (status, text, resp) = work
-                .blocking(move || {
-                    use crate::agent_input::MouseButton;
-                    use ferryx_rd_proto::InputEventType;
-                    let screen_info = backend.get_screen_info();
-                    let mut total_events = 0;
-                    // Downs already accepted by the backend, so a later failure can be rolled back.
-                    let mut held_buttons: std::collections::HashSet<MouseButton> =
-                        std::collections::HashSet::new();
-                    let mut held_keys: std::collections::HashMap<u16, ferryx_rd_proto::Modifiers> =
-                        std::collections::HashMap::new();
-                    for action in &actions {
-                        let events = match convert_agent_action_to_events(
-                            action,
-                            &mut t,
-                            &mut cp,
-                            screen_info.width as f32,
-                            screen_info.height as f32,
-                        ) {
-                            Ok(events) => events,
-                            Err(err) => {
-                                return (
-                                    400,
-                                    "Bad Request",
-                                    serde_json::json!({"ok": false, "error": err.to_string()}),
-                                )
-                            }
-                        };
-                        for event in events {
-                            if let Err(err) = backend.send_input_event(event) {
-                                // Re-record what the backend actually holds, then release it all
-                                // (matching ups plus a trailing Reset) before answering.
-                                for button in held_buttons {
-                                    t.record_button_down(button);
-                                }
-                                for (key_code, modifiers) in held_keys {
-                                    t.record_key_down(key_code, modifiers);
-                                }
-                                let (_released, cleanup) = release_inputs(&*backend, &mut t, *cp);
-                                let error = match cleanup {
-                                    Some(cleanup) => format!("{err}; cleanup: {cleanup}"),
-                                    None => err,
-                                };
-                                return (
-                                    500,
-                                    "Internal Error",
-                                    serde_json::json!({"ok": false, "error": error}),
-                                );
-                            }
-                            match event.event_type {
-                                InputEventType::LeftMouseDown => {
-                                    held_buttons.insert(MouseButton::Left);
-                                }
-                                InputEventType::RightMouseDown => {
-                                    held_buttons.insert(MouseButton::Right);
-                                }
-                                InputEventType::MiddleMouseDown => {
-                                    held_buttons.insert(MouseButton::Middle);
-                                }
-                                InputEventType::LeftMouseUp => {
-                                    held_buttons.remove(&MouseButton::Left);
-                                }
-                                InputEventType::RightMouseUp => {
-                                    held_buttons.remove(&MouseButton::Right);
-                                }
-                                InputEventType::MiddleMouseUp => {
-                                    held_buttons.remove(&MouseButton::Middle);
-                                }
-                                InputEventType::KeyDown => {
-                                    held_keys.insert(event.key_code, event.modifiers);
-                                }
-                                InputEventType::KeyUp => {
-                                    held_keys.remove(&event.key_code);
-                                }
-                                InputEventType::Reset => {
-                                    held_buttons.clear();
-                                    held_keys.clear();
-                                }
-                                _ => {}
-                            }
-                            total_events += 1;
-                        }
-                    }
-                    (
+            let (status, text, resp) =
+                match execute_agent_actions_async(&backend, &actions, &mut t, &mut cp, true).await {
+                    Ok(total_events) => (
                         200,
                         "OK",
                         serde_json::json!({"ok": true, "events_sent": total_events}),
-                    )
-                })
-                .await?;
+                    ),
+                    Err(ActionDispatchError::Invalid(err)) => (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({"ok": false, "error": err}),
+                    ),
+                    Err(ActionDispatchError::Backend(err)) => (
+                        500,
+                        "Internal Error",
+                        serde_json::json!({"ok": false, "error": err}),
+                    ),
+                };
             let json = serde_json::to_vec(&resp)?;
             send_response(&mut stream, status, text, "application/json", &json).await
         }
@@ -819,6 +954,230 @@ async fn reject_input(stream: &mut TcpStream) -> std::io::Result<()> {
         br#"{"ok":false,"error":"session is disconnecting"}"#,
     )
     .await
+}
+
+fn parse_screenshot_query(path: &str) -> Result<ScreenshotOptions, String> {
+    let mut options = ScreenshotOptions::default();
+    let Some(query) = path.split('?').nth(1) else {
+        return Ok(options);
+    };
+    let mut crop_str: Option<&str> = None;
+    let mut normalized = false;
+    for param in query.split('&').filter(|p| !p.is_empty()) {
+        let Some((key, value)) = param.split_once('=') else {
+            continue;
+        };
+        match key {
+            "format" => match value {
+                "png" => options.format = ScreenshotFormat::Png,
+                "jpeg" | "jpg" => options.format = ScreenshotFormat::Jpeg,
+                other => return Err(format!("invalid screenshot format: {other}")),
+            },
+            "quality" => {
+                let q = value
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid quality: {value}"))?;
+                options.quality = Some(q.clamp(1, 100));
+            }
+            "max_edge" => {
+                let edge = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid max_edge: {value}"))?;
+                options.max_edge = (edge > 0).then_some(edge);
+            }
+            "include_cursor" => {
+                options.include_cursor = matches!(value, "1" | "true" | "yes");
+            }
+            "normalized" => {
+                normalized = matches!(value, "1" | "true" | "yes");
+            }
+            "crop" => crop_str = Some(value),
+            _ => {}
+        }
+    }
+    if let Some(raw) = crop_str {
+        let parts: Vec<f32> = raw
+            .split(',')
+            .map(|p| p.parse::<f32>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| format!("invalid crop rectangle: {raw}"))?;
+        if parts.len() != 4 {
+            return Err("crop must be x,y,width,height".into());
+        }
+        options.crop = Some(CropRect {
+            x: parts[0],
+            y: parts[1],
+            width: parts[2],
+            height: parts[3],
+            normalized,
+        });
+    }
+    Ok(options)
+}
+
+#[derive(Debug, Clone)]
+pub enum ActionDispatchError {
+    Invalid(String),
+    Backend(String),
+}
+
+/// Executes a batch of [`AgentAction`] values with paced sleeps, bulk Unicode text, clipboard paste,
+/// and rollback-on-failure (`release_inputs`) so held keys/buttons never stick.
+pub async fn execute_agent_actions_async(
+    backend: &Arc<dyn AgentServerBackend>,
+    actions: &[AgentAction],
+    tracker: &mut InputStateTracker,
+    current_pos: &mut (f32, f32),
+    pace_sleeps: bool,
+) -> Result<usize, ActionDispatchError> {
+    use ferryx_rd_proto::InputEventType;
+    let screen = backend.get_extended_screen_info();
+    let host_is_macos = screen
+        .host_os
+        .as_deref()
+        .is_some_and(|os| os.eq_ignore_ascii_case("macos"));
+    let mut total_events = 0usize;
+    let mut held_buttons: std::collections::HashSet<MouseButton> = std::collections::HashSet::new();
+    let mut held_keys: std::collections::HashMap<u16, ferryx_rd_proto::Modifiers> =
+        std::collections::HashMap::new();
+
+    for action in actions {
+        let steps = convert_agent_action_to_steps(
+            action,
+            tracker,
+            current_pos,
+            screen.screen.width as f32,
+            screen.screen.height as f32,
+            host_is_macos,
+        )
+        .map_err(|err| ActionDispatchError::Invalid(err.to_string()))?;
+
+        for step in steps {
+            match step {
+                InputStep::Sleep(dur) => {
+                    if pace_sleeps && !dur.is_zero() {
+                        tokio::time::sleep(dur).await;
+                    }
+                }
+                InputStep::UnicodeText(text) => {
+                    let b = Arc::clone(backend);
+                    let pos = *current_pos;
+                    let sent = tokio::task::spawn_blocking(move || b.send_unicode_text(&text, pos))
+                        .await
+                        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
+                    match sent {
+                        Ok(n) => total_events += n.max(1),
+                        Err(err) => {
+                            return Err(rollback_held(
+                                backend.as_ref(),
+                                tracker,
+                                *current_pos,
+                                held_buttons,
+                                held_keys,
+                                err,
+                            ));
+                        }
+                    }
+                }
+                InputStep::ClipboardPaste(text) => {
+                    let b = Arc::clone(backend);
+                    let res = tokio::task::spawn_blocking(move || b.write_clipboard(&text))
+                        .await
+                        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
+                    if let Err(err) = res {
+                        return Err(rollback_held(
+                            backend.as_ref(),
+                            tracker,
+                            *current_pos,
+                            held_buttons,
+                            held_keys,
+                            err,
+                        ));
+                    }
+                    total_events += 1;
+                }
+                InputStep::Event(event) => {
+                    let b = Arc::clone(backend);
+                    let res = tokio::task::spawn_blocking(move || b.send_input_event(event))
+                        .await
+                        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
+                    if let Err(err) = res {
+                        return Err(rollback_held(
+                            backend.as_ref(),
+                            tracker,
+                            *current_pos,
+                            held_buttons,
+                            held_keys,
+                            err,
+                        ));
+                    }
+                    match event.event_type {
+                        InputEventType::LeftMouseDown => {
+                            held_buttons.insert(MouseButton::Left);
+                        }
+                        InputEventType::RightMouseDown => {
+                            held_buttons.insert(MouseButton::Right);
+                        }
+                        InputEventType::MiddleMouseDown => {
+                            held_buttons.insert(MouseButton::Middle);
+                        }
+                        InputEventType::LeftMouseUp => {
+                            held_buttons.remove(&MouseButton::Left);
+                        }
+                        InputEventType::RightMouseUp => {
+                            held_buttons.remove(&MouseButton::Right);
+                        }
+                        InputEventType::MiddleMouseUp => {
+                            held_buttons.remove(&MouseButton::Middle);
+                        }
+                        InputEventType::KeyDown => {
+                            held_keys.insert(event.key_code, event.modifiers);
+                        }
+                        InputEventType::KeyUp => {
+                            held_keys.remove(&event.key_code);
+                        }
+                        InputEventType::Reset => {
+                            held_buttons.clear();
+                            held_keys.clear();
+                        }
+                        _ => {}
+                    }
+                    total_events += 1;
+                }
+            }
+        }
+    }
+    Ok(total_events)
+}
+
+fn rollback_held(
+    backend: &dyn AgentServerBackend,
+    tracker: &mut InputStateTracker,
+    pos: (f32, f32),
+    held_buttons: std::collections::HashSet<MouseButton>,
+    held_keys: std::collections::HashMap<u16, ferryx_rd_proto::Modifiers>,
+    err: String,
+) -> ActionDispatchError {
+    for button in held_buttons {
+        tracker.record_button_down(button);
+    }
+    for (key_code, modifiers) in held_keys {
+        tracker.record_key_down(key_code, modifiers);
+    }
+    let (_released, cleanup) = release_inputs(backend, tracker, pos);
+    let message = match cleanup {
+        Some(cleanup) => format!("{err}; cleanup: {cleanup}"),
+        None => err,
+    };
+    ActionDispatchError::Backend(message)
+}
+
+pub fn release_all_inputs(
+    backend: &dyn AgentServerBackend,
+    tracker: &mut InputStateTracker,
+    pos: (f32, f32),
+) -> (usize, Option<String>) {
+    release_inputs(backend, tracker, pos)
 }
 
 fn release_inputs(

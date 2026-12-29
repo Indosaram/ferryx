@@ -1,9 +1,9 @@
 use crate::{
     agent_input::{
-        convert_agent_action_to_events, encode_nv12_screenshot, AgentAction, InputStateTracker,
-        ScreenshotFormat,
+        convert_agent_action_to_steps, encode_nv12_screenshot_with_options, AgentAction, CropRect,
+        InputStateTracker, InputStep, ScreenshotFormat, ScreenshotOptions,
     },
-    agent_server::AgentServerBackend,
+    agent_server::{execute_agent_actions_async, ActionDispatchError, AgentServerBackend},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -52,43 +52,126 @@ fn poll_screen_change(
     if last_frame_id.is_some_and(|id| meta.frame_id == id) {
         return None;
     }
-    Some(json!([{"type":"text","text":format!(
-        "Screen changed: frame_id={}, timestamp_ms={}, age_ms={}",
-        meta.frame_id, meta.timestamp_ms, meta.age_ms
-    )}]))
+    Some(json!([{"type":"text","text":json!({
+        "changed": true,
+        "frame_id": meta.frame_id,
+        "timestamp_ms": meta.timestamp_ms,
+        "age_ms": meta.age_ms,
+    }).to_string()}]))
 }
 
 fn screen_change_timeout(last_frame_id: Option<u64>) -> Value {
-    json!([{"type":"text","text":format!(
-        "Timeout: no change detected (last_frame_id={})",
-        last_frame_id.unwrap_or(0)
-    )}])
+    json!([{"type":"text","text":json!({
+        "changed": false,
+        "timeout": true,
+        "frame_id": last_frame_id.unwrap_or(0),
+    }).to_string()}])
 }
 
 const SCREEN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// Cancellation-aware screen-change wait: every pause is an async timer, so the caller's
-/// `select!` can drop this future and observe shutdown instead of being blocked for up to 30s.
+/// Cancellation-aware screen-change wait using `frame_changed_notify` when available.
 async fn wait_for_screen_change_async(
     backend: &dyn AgentServerBackend,
     last_frame_id: Option<u64>,
     timeout_ms: u64,
-) -> Value {
+) -> Result<Value, String> {
     let start = tokio::time::Instant::now();
     let timeout = std::time::Duration::from_millis(timeout_ms);
+    let notify = backend.frame_changed_notify();
     loop {
+        if !backend.is_session_alive() {
+            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+        }
+        let notified = notify.as_ref().map(|n| n.notified());
         if let Some(changed) = poll_screen_change(backend, last_frame_id) {
-            return changed;
+            return Ok(changed);
         }
-        if start.elapsed() >= timeout {
-            return screen_change_timeout(last_frame_id);
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return Ok(screen_change_timeout(last_frame_id));
         }
-        tokio::time::sleep(SCREEN_POLL_INTERVAL).await;
+        let remaining = timeout.saturating_sub(elapsed);
+        match notified {
+            Some(fut) => {
+                let _ = tokio::time::timeout(remaining.min(std::time::Duration::from_millis(250)), fut).await;
+            }
+            None => {
+                tokio::time::sleep(SCREEN_POLL_INTERVAL.min(remaining)).await;
+            }
+        }
     }
 }
 
-/// Recognizes a fully valid `remote_wait_for_screen_change` tool call so it can be served on the
-/// async path. Anything malformed falls through to [`handle_mcp_message`] for its error response.
+fn action_tag(name: &str) -> Option<&'static str> {
+    match name {
+        "remote_mouse_click" => Some("click"),
+        "remote_mouse_move" => Some("mouse_move"),
+        "remote_mouse_down" => Some("mouse_down"),
+        "remote_mouse_up" => Some("mouse_up"),
+        "remote_mouse_drag" => Some("drag"),
+        "remote_mouse_scroll" => Some("scroll"),
+        "remote_key_press" => Some("key_press"),
+        "remote_key_down" => Some("key_down"),
+        "remote_key_up" => Some("key_up"),
+        "remote_hotkey" => Some("hotkey"),
+        "remote_type_text" => Some("type_text"),
+        _ => None,
+    }
+}
+
+fn parse_screenshot_options(arguments: &serde_json::Map<String, Value>) -> Result<ScreenshotOptions, String> {
+    let format = match arguments.get("format") {
+        None | Some(Value::Null) => ScreenshotFormat::Png,
+        Some(Value::String(s)) if s == "png" => ScreenshotFormat::Png,
+        Some(Value::String(s)) if s == "jpeg" => ScreenshotFormat::Jpeg,
+        _ => return Err("Invalid screenshot format".into()),
+    };
+    let quality = match arguments.get("quality") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let q = v
+                .as_u64()
+                .ok_or_else(|| "quality must be an integer in 1..=100".to_string())?;
+            if !(1..=100).contains(&q) {
+                return Err("quality must be an integer in 1..=100".into());
+            }
+            Some(q as u8)
+        }
+    };
+    let max_edge = match arguments.get("max_edge") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let edge = v
+                .as_u64()
+                .ok_or_else(|| "max_edge must be a non-negative integer".to_string())?;
+            if edge > 3840 {
+                return Err("max_edge must be <= 3840".into());
+            }
+            (edge > 0).then_some(edge as u32)
+        }
+    };
+    let crop = match arguments.get("crop") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<CropRect>(v.clone())
+                .map_err(|err| format!("invalid crop: {err}"))?,
+        ),
+    };
+    let include_cursor = match arguments.get("include_cursor") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err("include_cursor must be a boolean".into()),
+    };
+    Ok(ScreenshotOptions {
+        format,
+        quality,
+        max_edge,
+        crop,
+        include_cursor,
+    })
+}
+
 fn parse_wait_for_screen_change(msg: &str) -> Option<(Value, Option<u64>, u64)> {
     let req: Value = serde_json::from_str(msg).ok()?;
     if !req.is_object() || req["jsonrpc"] != "2.0" || req["method"] != "tools/call" {
@@ -116,8 +199,30 @@ fn parse_wait_for_screen_change(msg: &str) -> Option<(Value, Option<u64>, u64)> 
     Some((id, last_frame_id, timeout_ms))
 }
 
-/// Async entry point used by the stdio server: identical to [`handle_mcp_message`] except the
-/// screen-change wait never blocks the executor.
+fn parse_async_input_call(msg: &str) -> Option<(Value, String, AgentAction)> {
+    let req: Value = serde_json::from_str(msg).ok()?;
+    if !req.is_object() || req["jsonrpc"] != "2.0" || req["method"] != "tools/call" {
+        return None;
+    }
+    let id = req.get("id")?.clone();
+    if !(id.is_string() || id.is_number()) {
+        return None;
+    }
+    let params = req.get("params")?;
+    let name = params.get("name")?.as_str()?;
+    let tag = action_tag(name)?;
+    let mut args = match params.get("arguments") {
+        None => serde_json::Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return None,
+    };
+    args.insert("action".into(), json!(tag));
+    let action: AgentAction = serde_json::from_value(Value::Object(args)).ok()?;
+    Some((id, name.to_string(), action))
+}
+
+/// Async entry point used by the stdio server: supports cancellation-aware screen waits and
+/// non-blocking paced input execution.
 pub(super) async fn handle_mcp_message_cancellable(
     msg: &str,
     backend: Arc<dyn AgentServerBackend>,
@@ -125,12 +230,51 @@ pub(super) async fn handle_mcp_message_cancellable(
     pos: &mut (f32, f32),
 ) -> Option<String> {
     if let Some((id, last_frame_id, timeout_ms)) = parse_wait_for_screen_change(msg) {
-        let content =
-            wait_for_screen_change_async(backend.as_ref(), last_frame_id, timeout_ms).await;
-        return Some(
-            json!({"jsonrpc":"2.0","id":id,"result":{"content":content,"isError":false}})
+        let result = match wait_for_screen_change_async(backend.as_ref(), last_frame_id, timeout_ms).await {
+            Ok(content) => json!({"content":content,"isError":false}),
+            Err(err) => json!({"content":[{"type":"text","text":err}],"isError":true}),
+        };
+        return Some(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string());
+    }
+    if let Some((id, name, action)) = parse_async_input_call(msg) {
+        if !backend.is_session_alive() {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type":"text","text":"RD_SESSION_DISCONNECTED: remote desktop session ended"}],
+                        "isError": true
+                    }
+                })
                 .to_string(),
-        );
+            );
+        }
+        return match execute_agent_actions_async(&backend, &[action], tracker, pos, true).await {
+            Ok(count) => Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type":"text","text":format!("Dispatched {name} successfully ({count} events sent)")}],
+                        "isError": false
+                    }
+                })
+                .to_string(),
+            ),
+            Err(ActionDispatchError::Invalid(err)) => Some(error(id, -32602, err)),
+            Err(ActionDispatchError::Backend(err)) => Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type":"text","text":err}],
+                        "isError": true
+                    }
+                })
+                .to_string(),
+            ),
+        };
     }
     handle_mcp_message(msg, backend, tracker, pos)
 }
@@ -170,18 +314,38 @@ pub fn handle_mcp_message(
                 Ok(call) => call,
                 Err(err) => return Some(error(id, -32602, err)),
             };
+            if call.name != "remote_release_all" && !backend.is_session_alive() {
+                return Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type":"text","text":"RD_SESSION_DISCONNECTED: remote desktop session ended"}],
+                            "isError": true
+                        }
+                    })
+                    .to_string(),
+                );
+            }
             let content = match call.name.as_str() {
-                "remote_get_screen_info" => Ok(json!([{"type":"text","text":json!(backend.get_screen_info()).to_string()}])),
+                "remote_get_screen_info" => Ok(json!([{
+                    "type": "text",
+                    "text": json!(backend.get_extended_screen_info()).to_string()
+                }])),
                 "remote_wait_for_screen_change" => {
-                    let last_frame_id = call.arguments.get("last_frame_id")
-                        .and_then(|v| v.as_u64());
-                    let timeout_ms = call.arguments.get("timeout_ms")
+                    let last_frame_id = call.arguments.get("last_frame_id").and_then(|v| v.as_u64());
+                    let timeout_ms = call
+                        .arguments
+                        .get("timeout_ms")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(5000)
                         .min(30000);
 
                     let start = std::time::Instant::now();
                     loop {
+                        if !backend.is_session_alive() {
+                            break Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+                        }
                         if let Some(changed) = poll_screen_change(backend.as_ref(), last_frame_id) {
                             break Ok(changed);
                         }
@@ -192,31 +356,92 @@ pub fn handle_mcp_message(
                     }
                 }
                 "remote_take_screenshot" => {
-                    let format = match call.arguments.get("format") {
-                        None => ScreenshotFormat::Png,
-                        Some(Value::String(s)) if s == "png" => ScreenshotFormat::Png,
-                        Some(Value::String(s)) if s == "jpeg" => ScreenshotFormat::Jpeg,
-                        _ => return Some(error(id, -32602, "Invalid screenshot format")),
+                    let options = match parse_screenshot_options(&call.arguments) {
+                        Ok(options) => options,
+                        Err(err) => return Some(error(id, -32602, err)),
                     };
-                    match backend.get_latest_frame_nv12() {
-                        Some((w,h,buf)) => encode_nv12_screenshot(w,h,&buf,format)
-                            .map(|data| json!([{"type":"image","data":data,"mimeType":if format == ScreenshotFormat::Png {"image/png"} else {"image/jpeg"}}]))
-                            .map_err(|err| err.to_string()),
+                    match backend.get_latest_frame_snapshot() {
+                        Some(snapshot) => {
+                            let cursor = options
+                                .include_cursor
+                                .then(|| backend.get_cursor_overlay())
+                                .flatten();
+                            let screen = backend.get_extended_screen_info();
+                            encode_nv12_screenshot_with_options(
+                                snapshot.width,
+                                snapshot.height,
+                                &snapshot.buffer,
+                                options,
+                                cursor.as_ref(),
+                            )
+                            .map(|encoded| {
+                                let mut meta = json!({
+                                    "width": encoded.width,
+                                    "height": encoded.height,
+                                    "source_width": encoded.source_width,
+                                    "source_height": encoded.source_height,
+                                    "logical_width": screen.screen.logical_width,
+                                    "logical_height": screen.screen.logical_height,
+                                    "scale": screen.screen.scale,
+                                    "active_display": screen.active_display,
+                                    "format": encoded.format,
+                                    "bytes": encoded.bytes,
+                                });
+                                if let Some(crop) = encoded.crop_applied {
+                                    meta["crop"] = json!(crop);
+                                }
+                                if let Some(cursor) = screen.cursor {
+                                    meta["cursor"] = json!(cursor);
+                                }
+                                if let Some(host_os) = screen.host_os {
+                                    meta["host_os"] = json!(host_os);
+                                }
+                                if let Some(frame) = snapshot.metadata {
+                                    meta["frame_id"] = json!(frame.frame_id);
+                                    meta["timestamp_ms"] = json!(frame.timestamp_ms);
+                                    meta["age_ms"] = json!(frame.age_ms);
+                                }
+                                json!([
+                                    {"type":"image","data":encoded.base64,"mimeType":encoded.mime_type},
+                                    {"type":"text","text":meta.to_string()}
+                                ])
+                            })
+                        }
                         None => Err("no active frame received yet".into()),
                     }
                 }
-                "remote_release_all" => release(backend.as_ref(), tracker, *pos)
-                    .map(|count| json!([{"type":"text","text":format!("Released all states ({count} events sent)")}])),
+                "remote_switch_display" => {
+                    let display_index = match call
+                        .arguments
+                        .get("display_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u8::try_from(v).ok())
+                    {
+                        Some(idx) if idx <= 15 => idx,
+                        _ => return Some(error(id, -32602, "display_index must be an integer in 0..=15")),
+                    };
+                    backend
+                        .switch_display(display_index)
+                        .map(|info| json!([{"type":"text","text":json!(info).to_string()}]))
+                }
+                "remote_clipboard_read" => backend
+                    .read_clipboard()
+                    .map(|text| json!([{"type":"text","text":json!({"text": text}).to_string()}])),
+                "remote_clipboard_write" => {
+                    let Some(text) = call.arguments.get("text").and_then(Value::as_str) else {
+                        return Some(error(id, -32602, "missing required string argument `text`"));
+                    };
+                    let bytes = text.len();
+                    backend
+                        .write_clipboard(text)
+                        .map(|()| json!([{"type":"text","text":json!({"ok": true, "bytes": bytes}).to_string()}]))
+                }
+                "remote_release_all" => release(backend.as_ref(), tracker, *pos).map(|count| {
+                    json!([{"type":"text","text":format!("Released all states ({count} events sent)")}])
+                }),
                 name => {
-                    let tag = match name {
-                        "remote_mouse_click" => "click",
-                        "remote_mouse_move" => "mouse_move",
-                        "remote_mouse_drag" => "drag",
-                        "remote_mouse_scroll" => "scroll",
-                        "remote_key_press" => "key_press",
-                        "remote_hotkey" => "hotkey",
-                        "remote_type_text" => "type_text",
-                        _ => return Some(error(id, -32602, "Unknown tool")),
+                    let Some(tag) = action_tag(name) else {
+                        return Some(error(id, -32602, "Unknown tool"));
                     };
                     let mut args = call.arguments;
                     args.insert("action".into(), json!(tag));
@@ -224,21 +449,65 @@ pub fn handle_mcp_message(
                         Ok(action) => action,
                         Err(err) => return Some(error(id, -32602, err)),
                     };
-                    let screen = backend.get_screen_info();
-                    let events = match convert_agent_action_to_events(&action, tracker, pos, screen.width as f32, screen.height as f32) {
-                        Ok(events) => events,
+                    let screen = backend.get_extended_screen_info();
+                    let host_is_macos = screen
+                        .host_os
+                        .as_deref()
+                        .is_some_and(|os| os.eq_ignore_ascii_case("macos"));
+                    let steps = match convert_agent_action_to_steps(
+                        &action,
+                        tracker,
+                        pos,
+                        screen.screen.width as f32,
+                        screen.screen.height as f32,
+                        host_is_macos,
+                    ) {
+                        Ok(steps) => steps,
                         Err(err) => return Some(error(id, -32602, err)),
                     };
-                    let count = events.len();
-                    let mut sent = Ok(json!([{"type":"text","text":format!("Dispatched {name} successfully ({count} events sent)")}]));
-                    for event in events {
-                        if let Err(err) = backend.send_input_event(event) {
-                            let cleanup = release(backend.as_ref(), tracker, *pos);
-                            sent = Err(match cleanup { Ok(_) => err, Err(cleanup) => format!("{err}; cleanup: {cleanup}") });
-                            break;
+                    let mut sent_count = 0usize;
+                    let mut sent = Ok(());
+                    for step in steps {
+                        match step {
+                            InputStep::Sleep(_) => {}
+                            InputStep::UnicodeText(text) => match backend.send_unicode_text(&text, *pos) {
+                                Ok(n) => sent_count += n.max(1),
+                                Err(err) => {
+                                    let cleanup = release(backend.as_ref(), tracker, *pos);
+                                    sent = Err(match cleanup {
+                                        Ok(_) => err,
+                                        Err(cleanup) => format!("{err}; cleanup: {cleanup}"),
+                                    });
+                                    break;
+                                }
+                            },
+                            InputStep::ClipboardPaste(text) => {
+                                if let Err(err) = backend.write_clipboard(&text) {
+                                    let cleanup = release(backend.as_ref(), tracker, *pos);
+                                    sent = Err(match cleanup {
+                                        Ok(_) => err,
+                                        Err(cleanup) => format!("{err}; cleanup: {cleanup}"),
+                                    });
+                                    break;
+                                }
+                                sent_count += 1;
+                            }
+                            InputStep::Event(event) => {
+                                if let Err(err) = backend.send_input_event(event) {
+                                    let cleanup = release(backend.as_ref(), tracker, *pos);
+                                    sent = Err(match cleanup {
+                                        Ok(_) => err,
+                                        Err(cleanup) => format!("{err}; cleanup: {cleanup}"),
+                                    });
+                                    break;
+                                }
+                                sent_count += 1;
+                            }
                         }
                     }
-                    sent
+                    sent.map(|()| {
+                        json!([{"type":"text","text":format!("Dispatched {name} successfully ({sent_count} events sent)")}])
+                    })
                 }
             };
             match content {

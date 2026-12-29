@@ -8,6 +8,7 @@ pub mod tools_agent;
 pub mod tools_ask_user;
 pub mod tools_browser_handoff;
 pub mod tools_quota;
+pub mod tools_rd;
 
 use crate::audit::{McpAuditEntry, McpAuditLog};
 use crate::config::{generate_bearer_token, load_config, mask_token, save_config, McpConfig};
@@ -470,7 +471,8 @@ mod tests {
         assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
         let list_val: Value = list_resp.json().await.expect("list json");
         let tools = list_val["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), tools::tool_definitions().len());
+        assert_eq!(tools.len(), 42);
 
         let call_resp = client
             .post(&endpoint)

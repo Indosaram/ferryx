@@ -152,6 +152,40 @@ impl WindowsClipboard {
         Ok(self.suppressor.observe_text(&text).then_some(text))
     }
 
+    /// Reads the current non-sensitive clipboard text on demand (e.g. for `ClipboardSyncRequest`),
+    /// ignoring sequence-number diffing while still honoring sensitive-format and size limits.
+    pub fn read_snapshot(&self) -> Result<Option<String>, ClipboardError> {
+        let clipboard = win32(Clipboard::new_attempts(10))?;
+        if self.formats.selection_is_sensitive() || !Unicode.is_format_avail() {
+            drop(clipboard);
+            return Ok(None);
+        }
+        let max_utf16_bytes = MAX_CLIPBOARD_TEXT_LIMIT * 2;
+        let probe_len = raw::size(CF_UNICODETEXT)
+            .map_or(max_utf16_bytes + 2, |sz| sz.get().min(max_utf16_bytes + 2));
+        if probe_len < 2 {
+            drop(clipboard);
+            return Ok(None);
+        }
+        let mut probe = vec![0_u8; probe_len];
+        let copied = win32(raw::get(CF_UNICODETEXT, &mut probe))?;
+        let within_cap = matches!(
+            wide_string_len(&probe[..copied]),
+            Some(wide_bytes) if wide_bytes <= max_utf16_bytes
+        );
+        if !within_cap {
+            drop(clipboard);
+            return Ok(None);
+        }
+        let mut text = String::new();
+        win32(Unicode.read_clipboard(&mut text))?;
+        drop(clipboard);
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    }
+
     pub fn apply_remote_text(&mut self, text: &str) -> Result<(), ClipboardError> {
         if text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
             return Err(ClipboardError::TooLarge);

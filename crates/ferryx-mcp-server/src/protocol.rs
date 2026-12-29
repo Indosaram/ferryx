@@ -92,10 +92,16 @@ pub struct McpToolDefinition {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpContentBlock {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 impl McpContentBlock {
@@ -103,6 +109,17 @@ impl McpContentBlock {
         Self {
             kind: "text".to_string(),
             text: text.into(),
+            data: None,
+            mime_type: None,
+        }
+    }
+
+    pub fn image(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self {
+            kind: "image".to_string(),
+            text: String::new(),
+            data: Some(data.into()),
+            mime_type: Some(mime_type.into()),
         }
     }
 }
@@ -120,6 +137,21 @@ impl McpToolCallResult {
         let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
         Self {
             content: vec![McpContentBlock::text(text)],
+            is_error: false,
+        }
+    }
+
+    pub fn ok_image_with_json(
+        data: impl Into<String>,
+        mime_type: impl Into<String>,
+        meta: &Value,
+    ) -> Self {
+        let text = serde_json::to_string_pretty(meta).unwrap_or_else(|_| meta.to_string());
+        Self {
+            content: vec![
+                McpContentBlock::image(data, mime_type),
+                McpContentBlock::text(text),
+            ],
             is_error: false,
         }
     }

@@ -21,6 +21,14 @@ pub const NAMES: &[&str] = &[
     "mcp",
     "memory",
     "message_context",
+    "rd.act",
+    "rd.clipboard",
+    "rd.display",
+    "rd.request_help",
+    "rd.screen_info",
+    "rd.screenshot",
+    "rd.status",
+    "rd.wait_change",
     "skills",
     "terminal",
     "web",
@@ -86,8 +94,26 @@ pub async fn dispatch(
         "browser.eval" => browser_action("eval", args).await,
         "browser.screenshot" => browser_action("screenshot", args).await,
         "browser.upload" => browser_action("upload", args).await,
+        "rd.status" => rd_action("status", args, approved).await,
+        "rd.screen_info" => rd_action("screen_info", args, approved).await,
+        "rd.screenshot" => rd_action("screenshot", args, approved).await,
+        "rd.wait_change" => rd_action("wait_change", args, approved).await,
+        "rd.display" => rd_action("display", args, approved).await,
+        "rd.clipboard" => rd_action("clipboard", args, approved).await,
+        "rd.act" => rd_action("act", args, approved).await,
+        "rd.request_help" => rd_action("request_help", args, approved).await,
         other => Err(HubError::message(format!("unknown gateway tool: {other}"))),
     }
+}
+
+/// Delegates `rd.<action>` through [`crate::rd_bridge`], enforcing approval on mutating actions.
+pub async fn rd_action(action: &str, args: &Value, approved: bool) -> Result<Value> {
+    if !approved && crate::rd_bridge::is_mutating_rd_action(action, args) {
+        return Err(HubError::message(
+            "mutating remote desktop actions require owner approval",
+        ));
+    }
+    crate::rd_bridge::execute(action, args).await
 }
 
 /// Delegates a dot-separated `browser.<action>` tool call to [`crate::browser_bridge`].

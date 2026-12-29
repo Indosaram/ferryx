@@ -121,11 +121,25 @@ impl DaemonServer {
                 allow_input,
                 allow_clipboard,
                 allow_microphone,
-            } => host.set(enabled, allow_input, allow_clipboard, allow_microphone),
+                allow_agent_control,
+            } => host.set_with_agent(
+                enabled,
+                allow_input,
+                allow_clipboard,
+                allow_microphone,
+                allow_agent_control,
+            ),
             DaemonRequest::RemoteDesktopHostRespond {
                 request_id,
                 approve,
             } => host.respond(&request_id, approve),
+            DaemonRequest::RemoteDesktopHostKickAgent => Ok(host.kick_agent()),
+            DaemonRequest::RemoteDesktopHostResolveHandoff {
+                request_id,
+                outcome,
+            } => host
+                .resolve_handoff(request_id.as_deref(), outcome.as_deref(), "desktop-owner")
+                .map(|(_, state)| state),
             _ => Ok(host.state()),
         })
         .await;
@@ -151,6 +165,145 @@ impl DaemonServer {
             message: "This Ferryx build does not include remote desktop".into(),
             code: Some("RD_UNSUPPORTED".into()),
             details: None,
+        }
+    }
+
+    /// Serves `DaemonRequest::RemoteDesktopAgent` either locally (`host: None`) or forwarded to a
+    /// paired host (`host: Some`) over `POST /api/v1/remote-desktop/agent` (`remoteDesktopAgentV1`).
+    /// Works on headless/thin daemon builds when targeting a paired host even without the local
+    /// `remote-desktop` feature.
+    pub(super) async fn handle_remote_desktop_agent(
+        &self,
+        host: Option<String>,
+        controller_id: String,
+        controller_label: String,
+        op: crate::daemon::protocol::RdAgentOp,
+    ) -> DaemonResponse {
+        if let Some(host_ref) = host {
+            let known = match self.paired_hosts.list().await {
+                Ok(known) => known,
+                Err(error) => {
+                    return DaemonResponse::Error {
+                        code: Some("INVENTORY_INCOMPLETE".into()),
+                        message: format!(
+                            "the paired-host inventory could not be read: {} ({})",
+                            error.code, error.message
+                        ),
+                        details: None,
+                    };
+                }
+            };
+            let target = match ferryx_paired_host_runtime::host_ref::resolve_host(&known, &host_ref)
+            {
+                Ok(target) => target,
+                Err(miss) => {
+                    let details = miss.details();
+                    return DaemonResponse::Error {
+                        code: Some(miss.code.into()),
+                        message: miss.message,
+                        details,
+                    };
+                }
+            };
+            let source_machine_id = crate::remote::server::load_gateway_identity(Arc::clone(
+                &self.remote_state,
+            ))
+            .await
+            .ok()
+            .map(|id| id.machine_id);
+            let mutating = op.is_mutating();
+            let payload = serde_json::json!({
+                "controllerId": controller_id,
+                "controllerLabel": controller_label,
+                "sourceMachineId": source_machine_id,
+                "op": op,
+            });
+            let body = match serde_json::to_vec(&payload) {
+                Ok(body) => body,
+                Err(error) => {
+                    return DaemonResponse::Error {
+                        code: Some("INTERNAL_ERROR".into()),
+                        message: format!("failed to serialize RD agent request: {error}"),
+                        details: None,
+                    };
+                }
+            };
+            let client = ferryx_paired_host_runtime::client::MachineClient::new();
+            match client
+                .remote_desktop_agent(
+                    &self.paired_hosts,
+                    target.host_id,
+                    target.generation,
+                    body,
+                    mutating,
+                )
+                .await
+            {
+                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    Ok(value) => DaemonResponse::RemoteDesktopAgentOk { value },
+                    Err(error) => DaemonResponse::Error {
+                        code: Some("INTERNAL_ERROR".into()),
+                        message: format!("invalid JSON reply from target RD agent: {error}"),
+                        details: None,
+                    },
+                },
+                Err(error) => {
+                    let (code, message) = if let Some(machine) = error.machine_error.as_ref() {
+                        (machine.code.clone(), machine.message.clone())
+                    } else if error.ambiguous || error.code == "OPERATION_OUTCOME_UNKNOWN" {
+                        (
+                            "OPERATION_OUTCOME_UNKNOWN".to_owned(),
+                            "Remote desktop command outcome is unknown after transport interruption; take a fresh screenshot before deciding whether to retry".to_owned(),
+                        )
+                    } else if error.code == "PAIRED_HOST_CAPABILITY_UNAVAILABLE" {
+                        (
+                            "RD_UNSUPPORTED".to_owned(),
+                            "Target paired host does not advertise remoteDesktopAgentV1; update Ferryx on that machine".to_owned(),
+                        )
+                    } else {
+                        (
+                            error.code.clone(),
+                            format!("paired host remote desktop request failed ({})", error.code),
+                        )
+                    };
+                    DaemonResponse::Error {
+                        code: Some(code),
+                        message,
+                        details: error
+                            .machine_error
+                            .as_ref()
+                            .filter(|m| !m.details.is_empty())
+                            .map(|m| serde_json::Value::Object(m.details.clone())),
+                    }
+                }
+            }
+        } else {
+            #[cfg(feature = "remote-desktop")]
+            {
+                let host = Arc::clone(&self.remote_state.remote_desktop);
+                let caller = ferryx_remote_rd_gateway::agent::RdAgentCaller {
+                    controller_id,
+                    controller_label,
+                    source_machine_id: None,
+                };
+                match host.execute_agent_op(caller, op).await {
+                    Ok(value) => DaemonResponse::RemoteDesktopAgentOk { value },
+                    Err(error) => DaemonResponse::Error {
+                        code: Some(error.code.into()),
+                        message: error.message,
+                        details: None,
+                    },
+                }
+            }
+            #[cfg(not(feature = "remote-desktop"))]
+            {
+                let _ = (controller_id, controller_label, op);
+                DaemonResponse::Error {
+                    code: Some("RD_UNSUPPORTED".into()),
+                    message: "This Ferryx daemon was built without remote desktop support; pass `<host> rd ...` to target a paired desktop host".into(),
+                    details: None,
+                }
+            }
         }
     }
 
