@@ -137,7 +137,7 @@ pub async fn foreign_response(
         }),
         // An older app's chat turn, stream and outbox ops are refused here, never sent on.
         DaemonRequest::SupervisorChatV1 { op, .. } if op.is_retired_chat_turn() => {
-            let failure = ferryx_hub::supervisor_chat::ops::turn_retired();
+            let failure = ferryx_hub::supervisor_chat::ops::retired_answer(op);
             Some(DaemonResponse::Error {
                 message: failure.message.clone(),
                 code: Some(failure.code.clone()),

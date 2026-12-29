@@ -229,8 +229,10 @@ async fn memory_ops_stay_on_this_machine_on_every_role() {
     }
 }
 
-/// An older app's chat turn, stream and outbox ops get the typed refusal on every role, from
-/// every caller, and reach neither this machine's hub nor the holder.
+/// An older app's chat turn, stream and outbox ops are refused on every role, from every caller,
+/// and reach neither this machine's hub nor the holder: a send as not sent (`INVALID_REQUEST`,
+/// which an older app gives back to its composer, with a `userMessage`), the outbox as absent
+/// (`404`), a stop or stream as retired.
 #[tokio::test]
 async fn an_older_apps_turn_and_outbox_ops_are_refused_and_reach_no_hub() {
     for fixture in [
@@ -238,13 +240,29 @@ async fn an_older_apps_turn_and_outbox_ops_are_refused_and_reach_no_hub() {
         Fixture::standby(Link::Down),
         Fixture::holding(),
     ] {
-        for raw in [
-            json!({"op": "sendTurn", "threadId": "thr-1",
-                   "input": {"prompt": "hello", "requestId": "req-1"}}),
-            json!({"op": "cancelTurn", "threadId": "thr-1", "requestId": "req-1"}),
-            json!({"op": "resumeStream", "threadId": "thr-1"}),
-            json!({"op": "outboxList"}),
-            json!({"op": "outboxDiscard", "requestId": "req-1"}),
+        for (raw, code, status) in [
+            (
+                json!({"op": "sendTurn", "threadId": "thr-1",
+                       "input": {"prompt": "hello", "requestId": "req-1"}}),
+                "INVALID_REQUEST",
+                410,
+            ),
+            (
+                json!({"op": "cancelTurn", "threadId": "thr-1", "requestId": "req-1"}),
+                ops::CHAT_TURN_RETIRED,
+                410,
+            ),
+            (
+                json!({"op": "resumeStream", "threadId": "thr-1"}),
+                ops::CHAT_TURN_RETIRED,
+                410,
+            ),
+            (json!({"op": "outboxList"}), "NOT_FOUND", 404),
+            (
+                json!({"op": "outboxDiscard", "requestId": "req-1"}),
+                "NOT_FOUND",
+                404,
+            ),
         ] {
             for caller in [
                 ChatCaller::Owner,
@@ -255,8 +273,13 @@ async fn an_older_apps_turn_and_outbox_ops_are_refused_and_reach_no_hub() {
                     .run(raw.clone(), caller)
                     .await
                     .expect_err("retired");
-                assert_eq!(refused.code, ops::CHAT_TURN_RETIRED, "{raw}");
-                assert_eq!(refused.status, 410, "{raw}");
+                assert_eq!(refused.code, code, "{raw}");
+                assert_eq!(refused.status, status, "{raw}");
+                assert_eq!(
+                    refused.user_message.is_some(),
+                    code == "INVALID_REQUEST",
+                    "{raw}"
+                );
             }
         }
         assert!(fixture.local.calls().is_empty());

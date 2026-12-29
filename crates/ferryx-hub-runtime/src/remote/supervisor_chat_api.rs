@@ -5,9 +5,11 @@
 //!
 //! The holder serves them. A standby answers `409 SUPERVISOR_STANDBY` with
 //! `{holderMachineId, holderLabel}` except for the memory routes, which are local on every role.
-//! The turn, stream and outbox routes of an older app (`sendTurn`, `cancelTurn`, `resumeStream`,
-//! `outboxList`, `outboxDiscard`) are answered `410 CHAT_TURN_RETIRED` on every role: chat runs
-//! in the supervisor's pane sessions (`supervisorPane`).
+//! The turn, stream and outbox routes of an older app are answered on every role without reaching
+//! a hub, as that app reads best: a send `410 INVALID_REQUEST` with a `userMessage` saying it was
+//! not sent (it gives the text back to its composer), the outbox `404` (no outbox there), a
+//! stream or stop `410 CHAT_TURN_RETIRED`. Chat runs in the supervisor's pane sessions
+//! (`supervisorPane`).
 //!
 //! Access follows the existing supervisor routes: a mirror device is refused outright, a
 //! view-only device may read, and only a machine Control device agent control admits may send a
@@ -28,7 +30,9 @@
 //! | [`http_query_memories`] | `GET /api/v1/supervisor/memories` | `queryMemories` |
 //! | [`http_put_memory`] | `POST /api/v1/supervisor/memories` | `putMemory` |
 //! | [`http_forget_memory`] | `DELETE /api/v1/supervisor/memories/{id}` | `forgetMemory` |
-//! | [`http_chat_turn_retired`] | the stream, turn, cancel and outbox routes | `410 CHAT_TURN_RETIRED` |
+//! | [`http_chat_turn_retired`] | the stream and cancel routes | `410 CHAT_TURN_RETIRED` |
+//! | [`http_chat_send_retired`] | `POST .../threads/{id}/turns` | `410 INVALID_REQUEST`, not sent |
+//! | [`http_chat_outbox_retired`] | `GET .../outbox`, `DELETE .../outbox/{requestId}` | `404 NOT_FOUND` |
 use super::*;
 
 use axum::extract::rejection::JsonRejection;
@@ -274,19 +278,44 @@ pub async fn http_thread_events(
     respond(&state, &headers, false, bot_id, op).await
 }
 
-/// The turn, stream, stop and outbox routes of an older app
-/// (`GET .../threads/{id}/stream`, `POST .../threads/{id}/turns`,
-/// `POST .../threads/{id}/turns/{requestId}/cancel`, `GET /api/v1/supervisor/chat/outbox`,
-/// `DELETE /api/v1/supervisor/chat/outbox/{requestId}`): the device is admitted as for a read,
-/// then answered `410 CHAT_TURN_RETIRED` without reading the request or reaching a hub.
+/// The stream and stop routes of an older app (`GET .../threads/{id}/stream`,
+/// `POST .../threads/{id}/turns/{requestId}/cancel`): `410 CHAT_TURN_RETIRED`.
 pub async fn http_chat_turn_retired(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
+    retired(&state, &headers, ferryx_hub::supervisor_chat::ops::turn_retired()).await
+}
+
+/// An older app's send (`POST .../threads/{id}/turns`): `410 INVALID_REQUEST` with a
+/// `userMessage` saying it was not sent, so that app gives the text back to its composer.
+pub async fn http_chat_send_retired(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    retired(&state, &headers, ferryx_hub::supervisor_chat::ops::turn_not_sent()).await
+}
+
+/// An older app's outbox routes (`GET /api/v1/supervisor/chat/outbox`,
+/// `DELETE /api/v1/supervisor/chat/outbox/{requestId}`): `404`, read there as no outbox.
+pub async fn http_chat_outbox_retired(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    retired(&state, &headers, ferryx_hub::supervisor_chat::ops::no_outbox()).await
+}
+
+/// The device is admitted as for a read, then given `answer` without the request being read or a
+/// hub reached.
+async fn retired(
+    state: &Arc<RemoteGatewayState>,
+    headers: &HeaderMap,
+    answer: RequestFailure,
+) -> Response {
+    if let Err(response) = agent_control_service::http_device_async(state, headers, false).await {
         return response;
     }
-    service_refusal(&ferryx_hub::supervisor_chat::ops::turn_retired())
+    service_refusal(&answer)
 }
 
 /// `POST /api/v1/supervisor/chat/threads/{id}/continue`: opens an ordinary agent pane on the

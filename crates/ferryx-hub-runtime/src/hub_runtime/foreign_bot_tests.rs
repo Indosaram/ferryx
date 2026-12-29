@@ -296,14 +296,11 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
     )
     .await
     .unwrap();
-    // An older app's outbox read is refused here and never reaches the holder.
+    // An older app's outbox read is answered as no outbox here and never reaches the holder.
     let Some(DaemonResponse::Error { code, .. }) = outbox else {
         panic!("{outbox:?}");
     };
-    assert_eq!(
-        code.as_deref(),
-        Some(ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED)
-    );
+    assert_eq!(code.as_deref(), Some("NOT_FOUND"));
 
     ask(
         &work_link,

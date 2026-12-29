@@ -125,60 +125,71 @@ impl TestGateway {
     }
 }
 
-/// An older app's stream, turn, stop and outbox routes stay routed and answer
-/// `410 CHAT_TURN_RETIRED` on every lease role and for a view-only device, without reaching the
-/// dispatcher; a mirror device is still refused first.
+/// An older app's stream, turn, stop and outbox routes stay routed and are answered on every lease
+/// role and for a view-only device, without reaching the dispatcher, as that app reads best
+/// (origin/main `SupervisorChatSurface.tsx`): a send `410 INVALID_REQUEST` with a `userMessage`
+/// saying it was not sent (one of the refusals it gives back to the composer), the outbox `404`
+/// (no outbox there), a stream or stop `410 CHAT_TURN_RETIRED`. A mirror device is still refused
+/// first.
 #[tokio::test]
 async fn an_older_apps_turn_routes_answer_gone() {
     let recorder = Recorder::new();
     let gateway = TestGateway::start(recorder.clone()).await;
     let token = gateway.owner_token();
+    let retired = ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED;
     let routes = [
         (
             reqwest::Method::GET,
             "/api/v1/supervisor/chat/threads/thr-1/stream?afterSeq=7",
             None,
+            (410, retired),
         ),
         (
             reqwest::Method::POST,
             "/api/v1/supervisor/chat/threads/thr-1/turns",
             Some(json!({"prompt": "hi", "requestId": "req-1"})),
+            (410, "INVALID_REQUEST"),
         ),
         (
             reqwest::Method::POST,
             "/api/v1/supervisor/chat/threads/thr-1/turns/req-1/cancel",
             None,
+            (410, retired),
         ),
         (
             reqwest::Method::GET,
             "/api/v1/supervisor/chat/outbox",
             None,
+            (404, "NOT_FOUND"),
         ),
         (
             reqwest::Method::DELETE,
             "/api/v1/supervisor/chat/outbox/req-1",
             None,
+            (404, "NOT_FOUND"),
         ),
     ];
     let assert_gone = |answers: Vec<(u16, serde_json::Value)>| {
-        for (status, body) in answers {
-            assert_eq!(status, 410, "{body}");
+        for ((_, path, _, (want_status, want_code)), (status, body)) in routes.iter().zip(answers) {
+            assert_eq!(status, *want_status, "{path}: {body}");
+            assert_eq!(body["error"]["code"], *want_code, "{path}: {body}");
+            // Only the send says it was not sent, in the words an older app shows as they are.
             assert_eq!(
-                body["error"]["code"],
-                ferryx_hub::supervisor_chat::ops::CHAT_TURN_RETIRED,
-                "{body}"
+                body["error"]["details"]["userMessage"].is_string(),
+                *want_code == "INVALID_REQUEST",
+                "{path}: {body}"
             );
         }
     };
     let mut answers = Vec::new();
-    for (method, path, body) in &routes {
+    for (method, path, body, _) in &routes {
         answers.push(gateway.call(method.clone(), path, &token, body.clone()).await);
     }
     assert_gone(answers);
 
     crate::hub_runtime::stand_by_for_test(Some(("mach-b", "Laptop B")));
     let mut answers = Vec::new();
-    for (method, path, body) in &routes {
+    for (method, path, body, _) in &routes {
         answers.push(gateway.call(method.clone(), path, &token, body.clone()).await);
     }
     assert_gone(answers);
@@ -194,13 +205,13 @@ async fn an_older_apps_turn_routes_answer_gone() {
         .auth_manager
         .force_device_permission(&device.id, DevicePermission::View);
     let mut answers = Vec::new();
-    for (method, path, body) in &routes {
+    for (method, path, body, _) in &routes {
         answers.push(gateway.call(method.clone(), path, &token, body.clone()).await);
     }
     assert_gone(answers);
 
     let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
-    for (method, path, body) in &routes {
+    for (method, path, body, _) in &routes {
         let (status, answer) = gateway.call(method.clone(), path, &mirror, body.clone()).await;
         assert_eq!(status, 403, "{method} {path}: {answer}");
     }
