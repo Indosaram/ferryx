@@ -542,7 +542,14 @@ async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without
         assert_eq!(
             vault.standing(pid).await,
             ferryx_vault::peer_gate::PeerStanding::Barred,
-            "{name}"
+            "{name}: mark {:?}, records and their own marks {:?}",
+            ferryx_daemon::daemon::supervisor_peer::pane_mark(pid),
+            LaunchProfileStore::beside(&vault.server.remote_sessions_path)
+                .barred_records()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(pane, _)| (pane, ferryx_daemon::daemon::supervisor_peer::pane_mark(pane)))
+                .collect::<Vec<_>>()
         );
         for (what, frame) in owner_requests(&other) {
             let code = vault.request_as(pid, frame).await;
