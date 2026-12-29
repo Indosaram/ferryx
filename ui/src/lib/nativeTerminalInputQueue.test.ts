@@ -309,6 +309,40 @@ describe("NativeTerminalInputQueueManager", () => {
     expect(later).toHaveBeenCalledOnce();
   });
 
+  it("gives up what is queued behind any caller's input that an unattached pane refused", async () => {
+    const refusal = createDeferred<void>();
+    const later = vi.fn(async () => undefined);
+    const head = queue.enqueue("session-1", null, 1, () => refusal.promise, undefined, "human-broadcast-input");
+    const settled = Promise.allSettled([head, queue.enqueue("session-1", null, 1, later)]);
+    expect(queue.getLostInputAt("session-1")).toBeNull();
+
+    refusal.reject({ code: "SESSION_NOT_FOUND", message: "detached", details: { inputWritten: false } });
+
+    expect((await settled)[1]).toMatchObject({ status: "rejected", reason: expect.any(NativeTerminalInputDiscardedError) });
+    expect(later).not.toHaveBeenCalled();
+    expect(queue.getLostInputAt("session-1")).not.toBeNull();
+  });
+
+  it("lets no control key pass a paste that waits for its pane", async () => {
+    const recovery = createDeferred<boolean>();
+    const writes: string[] = [];
+    const waiting = createDeferred<void>();
+    let isAttached = false;
+    const paste = queue.enqueue("session-1", null, 1, async () => {
+      if (!isAttached) throw new Error("not written");
+      writes.push("paste");
+    }, undefined, "paste", undefined, { lane: "paste", recover: () => { waiting.resolve(); return recovery.promise; } });
+    await waiting.promise;
+    const escape = queue.enqueue("session-1", null, 1, async () => { writes.push("escape"); }, undefined, "input", undefined, { lane: "control" });
+    await Promise.resolve();
+    expect(writes).toEqual([]);
+
+    isAttached = true;
+    recovery.resolve(true);
+    await Promise.all([paste, escape]);
+    expect(writes).toEqual(["paste", "escape"]);
+  });
+
   it("bounds wheel/mouse items separately so they never evict keystrokes", async () => {
     const blocked = createDeferred<void>();
     const pointers = [queue.enqueue("session-1", null, 32, () => blocked.promise, undefined, "wheel", undefined, { pointer: true })];
