@@ -1777,6 +1777,7 @@ mod tests {
     }
     /// mhc records of the sps-fix3-queue round on nirvana-build: `at` is the second of
     /// 2026-12-29T22:15:00Z each record is stamped with.
+    #[derive(Clone, Copy)]
     enum Mhc<'a> {
         User(&'a str),
         Text(&'a str),
@@ -1871,7 +1872,8 @@ mod tests {
         assert_eq!(mhc_verdict("r2-long", 4, &rows, 90), finished("R2-DONE"));
 
         let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
-        let owners: Vec<(&str, TextOwner, bool)> = text_owners(&work)
+        let owned = text_owners(&work);
+        let owners: Vec<(&str, TextOwner, bool)> = owned
             .iter()
             .map(|text| (text.text.as_str(), text.owner, text.notice_reply))
             .collect();
