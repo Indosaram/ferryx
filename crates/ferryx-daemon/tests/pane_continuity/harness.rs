@@ -312,7 +312,31 @@ impl Drop for Machine {
         let lines: Vec<&str> = log.lines().collect();
         let tail = &lines[lines.len().saturating_sub(LOG_TAIL)..];
         eprintln!("--- {} ---\n{}", self.log().display(), tail.join("\n"));
+        // The daemon's verdict on each pane, which its log does not hold.
+        for (id, record) in pane_records(&self.root) {
+            eprintln!("record {id}: {record}");
+        }
     }
+}
+
+/// Every pane record stored below `root`.
+pub fn pane_records(root: &Path) -> Vec<(String, Value)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            found.extend(pane_records(&path));
+        } else if entry.file_name() == "pane-records.v1.json" {
+            let mut file: Value = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            if let Some(records) = file["records"].as_object_mut() {
+                found.extend(std::mem::take(records));
+            }
+        }
+    }
+    found
 }
 
 impl Machine {

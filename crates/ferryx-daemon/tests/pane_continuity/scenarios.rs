@@ -1,6 +1,8 @@
 //! Scenarios A-K of the pane continuity plan.
 
-use crate::harness::{bounded, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE};
+use crate::harness::{
+    bounded, pane_records, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE,
+};
 use ferryx_daemon::daemon::protocol::{DaemonResponse, DaemonStreamMessage};
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
 use serde_json::{json, Value};
@@ -1320,27 +1322,16 @@ fn conversation_of(stub: &Stub) -> Option<&str> {
 
 /// State and recorded processes of every pane record of `conversation`.
 fn records_of(root: &std::path::Path, conversation: &str) -> String {
-    let mut text = String::new();
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            text += &records_of(&path, conversation);
-        } else if entry.file_name() == "pane-records.v1.json" {
-            let file: Value = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default();
-            for (id, record) in file["records"].as_object().into_iter().flatten() {
-                if record["providerSession"]["id"] == conversation {
-                    text += &format!(
-                        "\n  record {id} state {} processes {}",
-                        record["state"], record["processes"]
-                    );
-                }
-            }
-        }
-    }
-    text
+    pane_records(root)
+        .into_iter()
+        .filter(|(_, record)| record["providerSession"]["id"] == conversation)
+        .map(|(id, record)| {
+            format!(
+                "\n  record {id} state {} processes {}",
+                record["state"], record["processes"]
+            )
+        })
+        .collect()
 }
 
 /// A broken rule of scenario J, and what helps to find out why.
