@@ -147,7 +147,7 @@ fn spawn_failures_are_classified_not_all_invalid() {
         wire(SpawnError::Structured(
             ferryx_foundation::ipc_error::IpcError::new(
                 ferryx_foundation::ipc_error::IpcErrorCode::Custom(code.into()),
-                "refused".into(),
+                "refused",
             ),
         ))
     };
