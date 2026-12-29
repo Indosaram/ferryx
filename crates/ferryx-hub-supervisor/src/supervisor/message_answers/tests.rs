@@ -210,7 +210,12 @@ async fn the_owner_s_number_answers_an_open_core_question_once() {
         Some("The owner's answer to your question \"Which database\": ferryx")
     );
     assert_eq!(status(&pool, &asked).await, "answered");
-    let again = take_answer(&pool, &c1(OWNER), &said(OWNER, "1"), None, true).await;
+    // A later message with the same number (the same one delivered again keeps its answer).
+    let later = ActorContext {
+        source_message_id: "m-later".to_owned(),
+        ..said(OWNER, "1")
+    };
+    let again = take_answer(&pool, &c1(OWNER), &later, None, true).await;
     assert_eq!(again, None);
 }
 

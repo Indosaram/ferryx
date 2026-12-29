@@ -429,16 +429,29 @@ impl Registry {
         let credential = call["credential"].as_str().unwrap_or_default();
         let (binding, live, handler, panes) = {
             let state = self.state();
-            let held = state.bound.get(&digest(credential)).and_then(|binding| {
-                let live = state.live.get(&binding.scope.key())?;
-                Some((binding.clone(), live.clone()))
-            });
-            let (binding, live) = held.ok_or_else(|| {
-                RequestFailure::new(
-                    "UNAUTHORIZED",
-                    "the credential is unknown or its conversation has no running turn",
-                )
-            })?;
+            let binding = state.bound.get(&digest(credential)).cloned();
+            let live = binding
+                .as_ref()
+                .and_then(|binding| state.live.get(&binding.scope.key()).cloned());
+            let (binding, live) = match (binding, live) {
+                (Some(binding), Some(live)) => (binding, live),
+                // An agent lists its tools once, when it starts and no turn runs yet: a valid
+                // credential is told every tool, and each call is still checked against the
+                // turn that makes it.
+                (Some(_), None) if call["tool"].is_null() => {
+                    let tools: Vec<Value> = TOOLS.iter().map(CoreTool::declaration).collect();
+                    return Ok(Answer {
+                        value: json!({ "tools": tools }),
+                        mutated: false,
+                    });
+                }
+                _ => {
+                    return Err(RequestFailure::new(
+                        "UNAUTHORIZED",
+                        "the credential is unknown or its conversation has no running turn",
+                    ))
+                }
+            };
             (binding, live, state.handler.clone(), state.panes.clone())
         };
         let grants = match live.grants {

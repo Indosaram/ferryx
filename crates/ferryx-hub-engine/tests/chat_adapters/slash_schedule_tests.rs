@@ -38,12 +38,19 @@ async fn yolo_cron_stop_and_huddle_follow_the_gateway() {
         .await
         .unwrap();
     assert!(listed.text.contains("daily"));
+    // /omo-stop ends the running turn of this conversation's supervisor session (slash.rs
+    // `stop`); it never stops the meta session. With no session route running here nothing is
+    // stopped, and the reply says so instead of claiming a stop.
     let stopped = execute(&env, &invocation("/omo-stop", "")).await.unwrap();
-    assert!(stopped.text.contains("Stopped"));
-    assert!(matches!(
-        control.ops.lock().unwrap().last(),
-        Some((_, AgentOp::Stop { session_id, .. })) if session_id == "meta"
-    ));
+    assert!(stopped.ephemeral);
+    assert!(!stopped.text.contains("Stopped the running turn"), "{}", stopped.text);
+    assert!(!stopped.text.contains("멈췄습니다"), "{}", stopped.text);
+    assert!(!control
+        .ops
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, op)| matches!(op, AgentOp::Stop { .. })));
     let huddle = execute(&env, &invocation("/omo-huddle", "status"))
         .await
         .unwrap();

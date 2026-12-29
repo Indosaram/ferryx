@@ -145,6 +145,16 @@ pub async fn release(pool: &SqlitePool, request_id: &str, claimant: &str) -> Res
     Ok(())
 }
 
+/// Takes back a [`confirm`]: the queue refused the request and nothing of it reached anyone, so
+/// it may start again.
+pub async fn reopen(pool: &SqlitePool, request_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM supervisor_held_work WHERE request_id = ? AND state = 'handed'")
+        .bind(request_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Drops a request that is not wanted any more; one that reached its queue stays recorded.
 pub async fn forget(pool: &SqlitePool, request_id: &str) -> Result<()> {
     sqlx::query("DELETE FROM supervisor_held_work WHERE request_id = ? AND state != 'handed'")

@@ -110,10 +110,10 @@ async fn rig() -> Rig {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let scripted = scripted_pane::route(&pool).await;
-    let host = Arc::clone(&scripted.pane);
     let fleet = Arc::new(Fleet::default());
     fleet.set(vec![session("s1", "working", "main")]);
+    let scripted = scripted_pane::route_seeing(&pool, Some(fleet.clone())).await;
+    let host = Arc::clone(&scripted.pane);
     let prs: Arc<Mutex<Option<PrLane>>> = Arc::default();
     let lane = Arc::clone(&prs);
     let assistant = AssistantLoop::new(
@@ -143,6 +143,24 @@ async fn rig() -> Rig {
 }
 
 impl Rig {
+    /// The typed prompts holding `words`, waited for: a chat message is handed over by the
+    /// running route, after the chat adapter returned.
+    async fn reached(&self, words: &str) -> Vec<String> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let prompts = self.host.prompts();
+                let found: Vec<String> =
+                    prompts.into_iter().filter(|prompt| prompt.contains(words)).collect();
+                if !found.is_empty() {
+                    break found;
+                }
+                self.host.asked().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no prompt holding {words:?}: {:?}", self.host.prompts()))
+    }
+
     fn wake_reply(&self, reply: &str) {
         self.host.reply(WAKE_TAG, reply);
     }
@@ -168,6 +186,8 @@ impl Rig {
 
     /// The owner's Telegram chat `chat` (also his user id) on this rig's engine.
     fn telegram(&self, chat: i64) -> Telegram {
+        // Chat adapters hand messages to the running hub's route.
+        ferryx_hub::supervisor::messages::install(Some(Arc::clone(&self._route.route)));
         Telegram::new(
             self.pool.clone(),
             Arc::new(RecordingControl::default()),
@@ -507,17 +527,11 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     let telegram = rig.telegram(CHAT);
     let update = parse_update(&forward, "").unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let quoted: Vec<String> = rig
-        .host
-        .messages()
-        .into_iter()
-        .filter(|prompt| prompt.contains(dismiss))
-        .collect();
-    assert!(!quoted.is_empty(), "the forwarded turn reached the engine");
+    let quoted = rig.reached(dismiss).await;
     assert!(quoted[0].contains(&format!("> {dismiss}")), "{quoted:?}");
     assert!(
         rig.host
-            .messages()
+            .prompts()
             .iter()
             .all(|prompt| !prompt.contains("Owner closed")),
         "no turn was told of a close"
@@ -611,10 +625,10 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     as_standby(telegram.handle_update(update)).await.unwrap();
     let told = format!("Owner closed R{risk} (declined).");
     assert!(
-        rig.host
-            .messages()
+        rig.reached(&told)
+            .await
             .iter()
-            .any(|prompt| prompt.contains(&told) && prompt.ends_with(&own_words)),
+            .any(|prompt| prompt.ends_with(&own_words)),
         "the owner's Telegram turn is told what closed"
     );
     assert!(open_ids(&rig).await.is_empty());
@@ -749,13 +763,7 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     let ask = "ferryx 지금 어디까지 됐어?";
     let update = parse_update(&private(CHAT, 1, ask), "").unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let asked: Vec<String> = rig
-        .host
-        .messages()
-        .into_iter()
-        .filter(|prompt| prompt.ends_with(ask))
-        .collect();
-    assert!(!asked.is_empty(), "the owner turn reached the engine");
+    let asked = rig.reached(ask).await;
     let prompt = &asked[0];
     eprintln!("QA S7 owner turn prompt:\n{prompt}");
     assert!(
@@ -773,13 +781,7 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     let thanks = "고마워";
     let update = parse_update(&private(CHAT, 2, thanks), "").unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let plain: Vec<String> = rig
-        .host
-        .messages()
-        .into_iter()
-        .filter(|prompt| prompt.ends_with(thanks))
-        .collect();
-    assert!(!plain.is_empty(), "the second turn reached the engine");
+    let plain = rig.reached(thanks).await;
     assert!(!plain[0].contains(PICTURE_HEADER), "{}", plain[0]);
     assert_eq!(
         project_record::open_entries(&rig.pool, &rig.project)
@@ -804,7 +806,8 @@ async fn the_recovery_summary_of_a_restart_reaches_the_first_owner_turn_only() {
         let update = parse_update(&private(CHAT, id, text), "").unwrap();
         as_standby(telegram.handle_update(update)).await.unwrap();
     }
-    let asked = rig.host.messages();
+    rig.reached("두 번째 질문").await;
+    let asked = rig.host.prompts();
     let summarized: Vec<&String> = asked.iter().filter(|m| m.contains(SUMMARY)).collect();
     assert_eq!(summarized.len(), 1, "{asked:?}");
     assert!(summarized[0].ends_with("첫 번째 질문"), "{asked:?}");
@@ -930,7 +933,8 @@ async fn s10_a_failing_engine_is_retried_after_five_and_fifteen_minutes_only() {
             .await
             .unwrap();
     assert_eq!(outcomes, vec![Some("failed".to_owned()); 3]);
-    assert!(rig.host.messages().is_empty());
+    // Each attempt asked the pane once; a failed turn is not typed again.
+    assert_eq!(rig.host.messages().len(), 3);
     assert!(app_lines(&rig.pool).await.is_empty());
     // The next attempt waits 20 minutes.
     assert!(rig.tick(start + TimeDelta::minutes(35)).await.is_some());

@@ -106,6 +106,8 @@ async fn a_failed_resume_starts_a_seeded_conversation() {
         .open(new_session("default", SessionKind::Owner))
         .await
         .unwrap();
+    rig.sessions.ensure("default", wanted()).await.unwrap();
+    // A new conversation is known once its pane was read.
     let first = rig.sessions.ensure("default", wanted()).await.unwrap();
     assert!(first.conversation.is_some());
     rig.host.state().failing_resumes = true;

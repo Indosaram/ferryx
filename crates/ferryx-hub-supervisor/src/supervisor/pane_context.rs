@@ -184,6 +184,19 @@ pub async fn commit(pool: &SqlitePool, composed: &Composed) -> Result<()> {
     Ok(())
 }
 
+/// A new agent's first message is typed before its conversation is known, under `pane`'s name:
+/// hands what was recorded there to `conversation`, so it is not sent a second time.
+pub async fn adopt(pool: &SqlitePool, pane: &str, conversation: &str) -> Result<()> {
+    for prefix in [SENT_PREFIX, KEY_PREFIX] {
+        sqlx::query("UPDATE OR IGNORE hub_meta SET key = ? WHERE key = ?")
+            .bind(format!("{prefix}{conversation}"))
+            .bind(format!("{prefix}pane:{pane}"))
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 /// The random key of `conversation`'s blocks, made on first use.
 async fn conversation_key(pool: &SqlitePool, conversation: &str) -> Result<String> {
     let name = format!("{KEY_PREFIX}{conversation}");
@@ -451,6 +464,11 @@ mod tests {
             .and_then(|tail| tail.strip_suffix("\">"))
             .unwrap();
         assert_eq!(key.len(), 32, "{text}");
+        // Every block names the message's request id first (the chat rows are labelled by it).
+        let rest = rest
+            .strip_prefix("request: ")
+            .and_then(|tail| tail.split_once('\n'))
+            .map_or(rest, |(_, after)| after);
         let (body, _) = rest.split_once(&context_close(key)).unwrap();
         body
     }

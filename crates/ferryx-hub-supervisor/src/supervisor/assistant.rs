@@ -2552,7 +2552,8 @@ mod loop_tests {
         assert_eq!(rig.assistant.tick(at(1, 14)).await.unwrap(), None);
         assert!(rig.assistant.tick(at(1, 15)).await.unwrap().is_some());
         assert_eq!(wakes_today(&rig.pool, at(1, 15)).await.unwrap(), 3);
-        assert!(rig.host.messages().is_empty());
+        // Each of the three wakes was asked of the pane once; a failed turn is not typed again.
+        assert_eq!(rig.host.messages().len(), 3);
     }
 
     #[tokio::test]
