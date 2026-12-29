@@ -18,7 +18,7 @@
 //! | `createThread`, `createChildThread` | `SupervisorThread` |
 //! | `threadDetail` | `ThreadDetail` (`NOT_FOUND` when unknown) |
 //! | `threadEvents` | `{events: SyncedSessionEvent[]}` |
-//! | `sendTurn` | [`SendTurnResult`], or from a daemon that did not run it now a [`DeferredTurn`] |
+//! | `sendTurn` | a webhook delivery's acceptance; from anyone else [`CHAT_TURN_RETIRED`] |
 //! | `listHarnesses` | `{harnesses: HarnessView[]}` |
 //! | `discoverHarnesses` | [`crate::harness::HarnessDiscovery`] |
 //! | `upsertHarness` | `{harness: HarnessView}` (refused `FORBIDDEN` for [`ChatCaller::Device`]) |
@@ -29,7 +29,7 @@
 //! | `forgetMemory` | `{forgotten: true, memoryId}` (`NOT_FOUND` when unknown) |
 //! | `outboxList` | [`OutboxList`] (daemon only) |
 //! | `outboxDiscard` | `{discarded, requestId}` (daemon only) |
-//! | `cancelTurn` | [`CancelTurnResult`] (handled by the daemon's live cancellation registry) |
+//! | `cancelTurn`, `resumeStream` | [`CHAT_TURN_RETIRED`] |
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 #[cfg(test)]
-use super::{SendTurnInput, ThreadListQuery};
+use super::ThreadListQuery;
 use crate::error::HubError;
 use crate::harness::{self, PermissionMode};
 use crate::storage::WriteTx;
@@ -47,7 +47,7 @@ use crate::sync::{self, MemoryStore, MemoryWriteInput};
 /// A standby was asked to run something only the lease holder runs (409, names the holder).
 pub use ferryx_hub_proto::supervisor_chat::{
     device_origin, ChatCaller, ChatOp, PutMemoryInput, CHAT_ATTACHMENTS_NOT_QUEUEABLE,
-    CHAT_OUTBOX_FULL, SUPERVISOR_CHAT_EVENT, SUPERVISOR_CHAT_FRAME, SUPERVISOR_STANDBY,
+    CHAT_OUTBOX_FULL, CHAT_TURN_RETIRED, SUPERVISOR_CHAT_EVENT, SUPERVISOR_CHAT_FRAME, SUPERVISOR_STANDBY,
     TURN_IN_PROGRESS, UNLEASED_MACHINE_ID,
 };
 
@@ -86,7 +86,6 @@ pub struct SupervisorToolCall {
 }
 
 pub use super::cancel::CancelTurnResult;
-pub use super::SendTurnResult;
 
 /// Activity state of an in-flight supervisor chat turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,24 +296,17 @@ pub fn require_holder() -> Result<(), RequestFailure> {
     }
 }
 
-/// Marks every turn a dead generation left `running` as `error` (`interrupted`), never re-run.
-/// A turn a live task of this process still runs (a generation restarted in-process) is left
-/// alone. Returns how many it marked. Called when a generation opens, before it accepts a turn.
+/// Marks every turn an earlier build left `running` as `error` (`interrupted`), never re-run: no
+/// chat turn runs in this one. Returns how many it marked. Called when a generation opens.
 pub async fn fail_interrupted_turns(pool: &SqlitePool) -> Result<u64, RequestFailure> {
     let sweep = async {
         let mut tx = pool.begin_write().await?;
-        // Read under the write lock: every claim committed before it is in the set.
-        let live = serde_json::to_string(&super::in_flight_request_ids())
-            .unwrap_or_else(|_| "[]".to_owned());
         let marked: Vec<(String, Option<String>)> = sqlx::query_as(
             "UPDATE supervisor_chat_turns SET status = 'error', error = ?, failure_note = 1
               WHERE status = 'running'
-                AND (request_id IS NULL
-                     OR request_id NOT IN (SELECT value FROM json_each(?)))
               RETURNING thread_id, request_id",
         )
         .bind(INTERRUPTED)
-        .bind(live)
         .fetch_all(&mut *tx)
         .await?;
         super::settle_cut_turns(&mut tx, &marked).await?;
@@ -386,6 +378,14 @@ async fn webhook_message(
     to_value(&accepted)
 }
 
+/// The answer to a chat turn op of an app or computer older than the pane sessions.
+fn turn_retired() -> RequestFailure {
+    RequestFailure::new(
+        CHAT_TURN_RETIRED,
+        "chat turns no longer run here: the supervisor answers in its pane session; update this app",
+    )
+}
+
 /// Runs one chat op on this hub. Every entry point reaches the hub through here.
 pub async fn run_op(
     pool: &SqlitePool,
@@ -423,8 +423,7 @@ pub async fn run_op(
         if let Some(refusal) = crate::holder::standby_refusal() {
             return Err(refusal);
         }
-        // `send_turn` gates itself, and re-checks right before it runs the harness.
-        if op.mutates() && !matches!(op, ChatOp::SendTurn { .. }) {
+        if op.mutates() {
             require_holder()?;
         }
     }
@@ -478,19 +477,10 @@ pub async fn run_op(
             .map_err(hub_failure)?;
             Ok(json!({ "events": events }))
         }
-        ChatOp::SendTurn { thread_id, input } => {
-            let origin = match caller {
-                ChatCaller::PeerMachine(machine_id) => machine_id,
-                ChatCaller::Device(device_id) => device_origin(&device_id),
-                ChatCaller::Owner => installed_machine_id(),
-                ChatCaller::Webhook { hook_id } => {
-                    return webhook_message(&thread_id, input, &hook_id).await;
-                }
-            };
-            to_value(
-                &super::send_turn(pool, memory, &thread_id, input, &origin).await?,
-            )
-        }
+        ChatOp::SendTurn { thread_id, input } => match caller {
+            ChatCaller::Webhook { hook_id } => webhook_message(&thread_id, input, &hook_id).await,
+            _ => Err(turn_retired()),
+        },
         ChatOp::ListHarnesses {} => {
             let harnesses = harness::list_harnesses(pool).await.map_err(hub_failure)?;
             let views = harness::views(harnesses).await.map_err(hub_failure)?;
@@ -561,14 +551,7 @@ pub async fn run_op(
             .map_err(|refusal| RequestFailure::new(&refusal.code, refusal.message))?;
             to_value(&continued)
         }
-        ChatOp::CancelTurn {
-            thread_id,
-            request_id,
-        } => to_value(&super::cancel::cancel_turn(&thread_id, &request_id)),
-        ChatOp::ResumeStream {
-            thread_id,
-            after_seq,
-        } => to_value(&super::cancel::resume_stream(&thread_id, after_seq)),
+        ChatOp::CancelTurn { .. } | ChatOp::ResumeStream { .. } => Err(turn_retired()),
         ChatOp::ListMcpServers {} => {
             #[cfg(feature = "hub-mcp-client")]
             {
@@ -1094,193 +1077,6 @@ mod tests {
         assert_eq!(refused.code, SUPERVISOR_STANDBY);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_same_request_id_twice_runs_the_harness_once() {
-        let (pool, memory, thread_id) = hub_with_thread().await;
-        let (first, second, conflict, generated) = as_holder("mach-holder", async {
-            let input = json!({"prompt": "once", "requestId": "req-1", "timeoutSecs": 10});
-            let first = run_op(
-                &pool,
-                &memory,
-                send(&thread_id, input.clone()),
-                ChatCaller::Owner,
-            )
-            .await
-            .unwrap();
-            let second = run_op(&pool, &memory, send(&thread_id, input), ChatCaller::Owner)
-                .await
-                .unwrap();
-            let other = run_op(
-                &pool,
-                &memory,
-                serde_json::from_value(
-                    json!({"op": "createThread", "input": {"harnessId": "cat"}}),
-                )
-                .unwrap(),
-                ChatCaller::Owner,
-            )
-            .await
-            .unwrap();
-            let conflict = run_op(
-                &pool,
-                &memory,
-                send(
-                    other["threadId"].as_str().unwrap(),
-                    json!({"prompt": "once", "requestId": "req-1"}),
-                ),
-                ChatCaller::Owner,
-            )
-            .await
-            .unwrap_err();
-            let generated = run_op(
-                &pool,
-                &memory,
-                send(&thread_id, json!({"prompt": "no id", "timeoutSecs": 10})),
-                ChatCaller::Owner,
-            )
-            .await
-            .unwrap();
-            (first, second, conflict, generated)
-        })
-        .await;
-
-        assert_eq!(first["status"], "completed");
-        assert_eq!(first["replayed"], false);
-        assert_eq!(first["requestId"], "req-1");
-        assert_eq!(first["userTurn"]["status"], "completed");
-        assert_eq!(second["status"], "completed");
-        assert_eq!(second["replayed"], true);
-        assert_eq!(second["userTurn"]["turnId"], first["userTurn"]["turnId"]);
-        assert_eq!(
-            second["assistantTurn"]["turnId"],
-            first["assistantTurn"]["turnId"]
-        );
-        assert_eq!(
-            second["assistantTurn"]["content"],
-            first["assistantTurn"]["content"]
-        );
-        assert_eq!(second["stamp"]["stampId"], first["stamp"]["stampId"]);
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_runtime_stamps WHERE turn_id IN (SELECT turn_id FROM supervisor_chat_turns WHERE request_id = 'req-1')").await,
-            1,
-            "the harness ran once for req-1"
-        );
-        assert_eq!(
-            count(
-                &pool,
-                "SELECT COUNT(*) FROM supervisor_chat_turns WHERE request_id = 'req-1'"
-            )
-            .await,
-            2
-        );
-        assert_eq!(conflict.code, "REQUEST_CONFLICT");
-        assert!(generated["requestId"].as_str().unwrap().starts_with("req-"));
-        assert_ne!(generated["requestId"], "req-1");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn host_id_is_the_installed_machine_id_even_when_the_request_names_another() {
-        assert_eq!(installed_machine_id(), UNLEASED_MACHINE_ID);
-        let (pool, memory, thread_id) = hub_with_thread().await;
-        let thread = super::super::get_thread(&pool, &thread_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            thread.host_id, "mach-holder",
-            "a new thread is bound to the holder"
-        );
-        let sent = as_holder("mach-holder", async {
-            run_op(
-                &pool,
-                &memory,
-                send(
-                    &thread_id,
-                    json!({"prompt": "where?", "requestId": "req-host", "hostId": "mach-elsewhere", "timeoutSecs": 10}),
-                ),
-                ChatCaller::PeerMachine("mach-standby".into()),
-            )
-            .await
-            .unwrap()
-        })
-        .await;
-        assert_eq!(sent["stamp"]["hostId"], "mach-holder");
-        let events = sync::list_session_events(&pool, Some(&thread_id), 0, 10)
-            .await
-            .unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(events
-            .iter()
-            .all(|event| event.origin_host_id == "mach-holder"));
-        let origins: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT role, origin_machine_id FROM supervisor_chat_turns
-              WHERE request_id = 'req-host' ORDER BY role",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            origins,
-            vec![
-                ("assistant".to_owned(), Some("mach-holder".to_owned())),
-                ("user".to_owned(), Some("mach-standby".to_owned())),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_lease_lost_before_execution_errors_the_turn_without_running_it() {
-        let (pool, memory, thread_id) = hub_with_thread().await;
-        let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = std::sync::Arc::clone(&checks);
-        let lost_after_first_check: crate::holder::HolderGate = std::sync::Arc::new(move || {
-            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
-        });
-        let input: SendTurnInput =
-            serde_json::from_value(json!({"prompt": "late", "requestId": "req-lost"})).unwrap();
-        let failure = crate::holder::scope(
-            lost_after_first_check,
-            crate::holder::scope_standby(
-                None,
-                super::super::send_turn(&pool, &memory, &thread_id, input.clone(), "m"),
-            ),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.code, SUPERVISOR_STANDBY);
-        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 2);
-        let (status, error): (String, Option<String>) = sqlx::query_as(
-            "SELECT status, error FROM supervisor_chat_turns WHERE request_id = 'req-lost'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(status, "error");
-        assert_eq!(
-            error.as_deref(),
-            Some(super::super::LEASE_LOST_BEFORE_EXECUTION)
-        );
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_runtime_stamps").await,
-            0
-        );
-
-        let replayed = as_holder("mach-holder", async {
-            super::super::send_turn(&pool, &memory, &thread_id, input, "m").await
-        })
-        .await
-        .unwrap();
-        assert!(replayed.replayed);
-        assert_eq!(replayed.status, TurnStatus::Error);
-        assert_eq!(
-            replayed.error.as_deref(),
-            Some(super::super::LEASE_LOST_BEFORE_EXECUTION)
-        );
-        assert!(replayed.assistant_turn.is_none());
-    }
-
     /// A webhook delivery never runs as a chat turn: it goes to the supervisor's message route,
     /// and without one it is refused with the reason and nothing is stored in the thread.
     #[tokio::test]
@@ -1323,62 +1119,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_request_is_in_progress_and_an_interrupted_one_becomes_error() {
-        let (pool, memory, thread_id) = hub_with_thread().await;
-        sqlx::query(
-            "INSERT INTO supervisor_chat_turns
-                (turn_id, thread_id, role, content, status, created_at, request_id)
-             VALUES ('turn-dead', ?, 'user', 'left running', 'running', '2026-12-16T00:00:00Z', 'req-dead')",
-        )
-        .bind(&thread_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let input = json!({"prompt": "left running", "requestId": "req-dead"});
-
-        let busy = as_holder("mach-holder", async {
-            run_op(
-                &pool,
-                &memory,
-                send(&thread_id, input.clone()),
-                ChatCaller::Owner,
-            )
-            .await
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(busy.code, TURN_IN_PROGRESS);
-        assert_eq!(busy.status, 409);
-
-        assert_eq!(fail_interrupted_turns(&pool).await.unwrap(), 1);
-        assert_eq!(fail_interrupted_turns(&pool).await.unwrap(), 0);
-        let (status, error): (String, Option<String>) = sqlx::query_as(
-            "SELECT status, error FROM supervisor_chat_turns WHERE turn_id = 'turn-dead'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            (status.as_str(), error.as_deref()),
-            ("error", Some(INTERRUPTED))
-        );
-
-        let answered = as_holder("mach-holder", async {
-            run_op(&pool, &memory, send(&thread_id, input), ChatCaller::Owner).await
-        })
-        .await
-        .unwrap();
-        assert_eq!(answered["status"], "error");
-        assert_eq!(answered["replayed"], true);
-        assert_eq!(answered["error"], INTERRUPTED);
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_runtime_stamps").await,
-            0,
-            "an interrupted turn is never re-run"
-        );
-    }
-
-    #[tokio::test]
     async fn webhook_caller_is_send_only_and_device_cannot_write_mcp_servers() {
         let pool = crate::storage::memory().await.unwrap();
         let memory = MemoryStore::in_memory().await.unwrap();
@@ -1416,37 +1156,71 @@ mod tests {
         .unwrap_err();
         assert_eq!(refused_del.code, "FORBIDDEN");
 
-        // CancelTurn and ResumeStream are wired through ops::run_op.
-        let cancel_out = as_holder("mach-holder", async {
-            run_op(
-                &pool,
-                &memory,
-                ChatOp::CancelTurn {
-                    thread_id: "thr-1".into(),
-                    request_id: "req-unseen".into(),
-                },
-                ChatCaller::Owner,
-            )
-            .await
-            .unwrap()
-        })
-        .await;
-        assert_eq!(cancel_out["status"], "cancelling");
+    }
 
-        let resumed = as_holder("mach-holder", async {
-            run_op(
-                &pool,
-                &memory,
-                ChatOp::ResumeStream {
-                    thread_id: "thr-1".into(),
-                    after_seq: None,
-                },
+    /// An app or computer older than the pane sessions still sends the chat turn ops. They decode
+    /// and are refused with the typed code, from every caller but a webhook, and nothing runs or
+    /// is stored.
+    #[tokio::test]
+    async fn the_chat_turn_ops_of_an_older_peer_get_the_typed_refusal() {
+        let (pool, memory, thread_id) = hub_with_thread().await;
+        let older = [
+            json!({"op": "sendTurn", "threadId": thread_id,
+                   "input": {"prompt": "hi", "requestId": "req-old", "coreHarness": "claude-acp"}}),
+            json!({"op": "cancelTurn", "threadId": thread_id, "requestId": "req-old"}),
+            json!({"op": "resumeStream", "threadId": thread_id}),
+        ];
+        let callers = || {
+            [
+                ChatCaller::Owner,
                 ChatCaller::Device("dev-1".into()),
-            )
-            .await
-            .unwrap()
-        })
-        .await;
-        assert_eq!(resumed["state"], "idle");
+                ChatCaller::PeerMachine("mach-old".into()),
+            ]
+        };
+        for wire in older {
+            for caller in callers() {
+                let op: ChatOp = serde_json::from_value(wire.clone()).expect("an older op decodes");
+                let refused = as_holder("mach-holder", run_op(&pool, &memory, op, caller))
+                    .await
+                    .unwrap_err();
+                assert_eq!(refused.code, CHAT_TURN_RETIRED, "{wire}");
+                assert_eq!(refused.status, 410, "{wire}");
+            }
+        }
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM supervisor_chat_turns").await,
+            0
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM supervisor_runtime_stamps").await,
+            0
+        );
+    }
+
+    /// A turn an earlier build left running is marked interrupted once, when a generation opens.
+    #[tokio::test]
+    async fn a_turn_an_earlier_build_left_running_becomes_interrupted_once() {
+        let (pool, _memory, thread_id) = hub_with_thread().await;
+        sqlx::query(
+            "INSERT INTO supervisor_chat_turns
+                (turn_id, thread_id, role, content, status, created_at, request_id)
+             VALUES ('turn-dead', ?, 'user', 'left running', 'running', '2026-12-16T00:00:00Z', 'req-dead')",
+        )
+        .bind(&thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fail_interrupted_turns(&pool).await.unwrap(), 1);
+        assert_eq!(fail_interrupted_turns(&pool).await.unwrap(), 0);
+        let (status, error): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error FROM supervisor_chat_turns WHERE turn_id = 'turn-dead'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (status.as_str(), error.as_deref()),
+            ("error", Some(INTERRUPTED))
+        );
     }
 }

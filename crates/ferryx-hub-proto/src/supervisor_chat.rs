@@ -27,6 +27,9 @@ pub const SUPERVISOR_STANDBY: &str = HOLDER_SUPERVISOR_STANDBY;
 pub const TURN_IN_PROGRESS: &str = "TURN_IN_PROGRESS";
 pub const CHAT_OUTBOX_FULL: &str = "CHAT_OUTBOX_FULL";
 pub const CHAT_ATTACHMENTS_NOT_QUEUEABLE: &str = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
+/// `sendTurn`, `cancelTurn` and `resumeStream` from an app or computer older than the
+/// supervisor's pane sessions: chat goes through `supervisorPane` now, and no chat turn runs.
+pub const CHAT_TURN_RETIRED: &str = "CHAT_TURN_RETIRED";
 pub const UNLEASED_MACHINE_ID: &str = "local";
 pub const SUPERVISOR_CHAT_EVENT: &str = "supervisor_chat_event";
 pub const SUPERVISOR_CHAT_FRAME: &str = "supervisorChat";

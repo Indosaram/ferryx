@@ -312,6 +312,7 @@ pub fn status_for_code(code: &str) -> u16 {
         "SUPERVISOR_FLEET_UNAVAILABLE" | "SUPERVISOR_SESSIONS_UNAVAILABLE" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,
         "HISTORY_THREAD_NOT_FOUND" => 404,
+        crate::supervisor_chat::CHAT_TURN_RETIRED => 410,
         "HISTORY_NOT_CONTINUABLE"
         | "HISTORY_FOLDER_GONE"
         | "PANE_AGENT_UNSUPPORTED"
