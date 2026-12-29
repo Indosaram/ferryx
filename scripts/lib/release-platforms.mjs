@@ -1212,7 +1212,22 @@ chmod -R a+rX "$source_dir"
 for dir in "$CARGO_TARGET_DIR" "$HOME/.cache/tauri"; do
   if [ -d "$dir" ]; then chmod -R a+rX "$dir"; fi
 done
-(umask 022 && ${tauriBuild})
+# linuxdeploy rewrites the rpath of every ELF file it packs, which corrupts the bundled Bun (its
+# program is appended to the executable). Bun needs only glibc, so its rpath edits are skipped.
+system_patchelf="$(command -v patchelf)"
+cat > "$workspace/patchelf" <<PATCHELF_WRAPPER
+#!/bin/sh
+for arg in "\\$@"; do
+  case "\\$arg" in
+    --set-rpath | --remove-rpath | --force-rpath) edit=1 ;;
+    */fap/*/bun/bun) bun=1 ;;
+  esac
+done
+if [ -n "\\$edit" ] && [ -n "\\$bun" ]; then exit 0; fi
+exec "$system_patchelf" "\\$@"
+PATCHELF_WRAPPER
+chmod 700 "$workspace/patchelf"
+(umask 022 && PATCHELF="$workspace/patchelf" ${tauriBuild})
 # The desktop artifacts above stay native. The distributable headless CLI is cross-compiled
 # against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
 # glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
