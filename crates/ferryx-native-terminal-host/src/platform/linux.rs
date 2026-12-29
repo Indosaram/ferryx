@@ -149,7 +149,7 @@ struct Exposure {
     gdk_display: *mut c_void,
     /// Events up to this request of GDK's connection are answered by the frame `reveal` asked for.
     covered_before: c_ulong,
-    redraw: Option<ExposedHandler>,
+    redraw: ExposedHandler,
 }
 
 // SAFETY: the display pointer is GDK's default display, which lives as long as the process and is
@@ -178,9 +178,7 @@ unsafe extern "C" fn redraw_exposed_child(
     if event.state != VISIBILITY_FULLY_OBSCURED {
         let redraw = EXPOSURES.lock().ok().and_then(|exposures| {
             let exposure = exposures.get(&event.window)?;
-            (event.serial >= exposure.covered_before)
-                .then(|| exposure.redraw.clone())
-                .flatten()
+            (event.serial >= exposure.covered_before).then(|| exposure.redraw.clone())
         });
         if let Some(redraw) = redraw {
             redraw();
@@ -193,7 +191,9 @@ unsafe extern "C" fn redraw_exposed_child(
 ///
 /// The child belongs to a connection of its own, which tao opens for every display handle and
 /// nobody reads events from. The server reports a window's changes to every connection that asks.
-fn watch_exposed_child(child: &X11Child) {
+///
+/// GDK is used by one thread only, so this must run on the GTK main thread.
+fn watch_exposed_child(child: &X11Child, redraw: ExposedHandler) {
     static WATCH: Once = Once::new();
     // SAFETY: called on the GTK main thread; a null window means every event, and the filter is a
     // static function that is never removed.
@@ -224,7 +224,7 @@ fn watch_exposed_child(child: &X11Child) {
             Exposure {
                 gdk_display,
                 covered_before: 0,
-                redraw: None,
+                redraw,
             },
         );
     }
@@ -516,7 +516,8 @@ unsafe impl Sync for LinuxCompositorTarget {}
 impl LinuxCompositorTarget {
     /// Creates a compositor target for the given Tauri window.
     pub fn new<R: Runtime>(window: &Window<R>) -> Result<Self, NativeTerminalError> {
-        if window.window_handle().is_err() {
+        // GTK belongs to its main thread; the remote desktop viewer creates targets on others.
+        if window.window_handle().is_err() && gtk::is_initialized_main_thread() {
             realize_x11_window(window);
         }
         let window_handle = window.window_handle().map_err(|e| {
@@ -564,7 +565,6 @@ impl LinuxCompositorTarget {
             ) => {
                 let child = display
                     .and_then(|display| X11Child::create(display.as_ptr(), *parent))
-                    .inspect(watch_exposed_child)
                     .map(LinuxChild::X11);
                 if child.is_none() {
                     child_absence = Some(LinuxChildSurfaceAbsence::X11ChildWindowUnavailable);
@@ -745,23 +745,36 @@ impl LinuxCompositorTarget {
         *visibility = ChildSurfaceVisibility::default();
     }
 
-    /// Sets what to do when the server shows an X11 child again, see [`redraw_exposed_child`].
+    /// Sets what to do when the server shows an X11 child again, see [`redraw_exposed_child`]. Has to
+    /// be called before `reveal`, and does nothing outside the GTK main thread.
     pub fn on_exposed(&self, redraw: impl FnOnce() -> ExposedHandler) {
         let Some(LinuxChild::X11(child)) = self.child.as_ref() else {
             return;
         };
+        if !gtk::is_initialized_main_thread() {
+            return;
+        }
         let redraw = redraw();
-        // The previous handler is dropped only after the lock is released.
-        let _previous = EXPOSURES
-            .lock()
-            .ok()
-            .and_then(|mut exposures| exposures.get_mut(&child.window)?.redraw.replace(redraw));
+        let replaced = {
+            let Ok(mut exposures) = EXPOSURES.lock() else {
+                return;
+            };
+            match exposures.get_mut(&child.window) {
+                Some(exposure) => Ok(std::mem::replace(&mut exposure.redraw, redraw)),
+                None => Err(redraw),
+            }
+        };
+        // The previous handler is dropped here, after the lock is released.
+        if let Err(redraw) = replaced {
+            watch_exposed_child(child, redraw);
+        }
     }
 
     /// Returns true when this call put an X11 child on screen: X11 keeps no pixels for an unmapped
     /// window, so the frame presented before the map is lost and another one has to be drawn. A
     /// child mapped inside a window that is itself hidden returns false; it has to be drawn once
-    /// that window is shown, which `on_exposed` reports.
+    /// that window is shown, which `on_exposed` reports. Without `on_exposed` the child is mapped and
+    /// nothing is asked of the server or of GDK: such a target may belong to any thread.
     pub fn reveal(&self) -> bool {
         let Some(child) = self.child.as_ref() else {
             return false;
@@ -779,26 +792,31 @@ impl LinuxCompositorTarget {
                 unsafe {
                     XMapWindow(child.display, child.window);
                     XRaiseWindow(child.display, child.window);
+                    XFlush(child.display);
                 }
-                // Waits until the server has mapped the window. A flush orders the map before the
-                // next frame only for a driver that presents on this same connection.
-                let on_screen = child.is_viewable();
-                if on_screen {
-                    if let Some(exposure) = EXPOSURES
-                        .lock()
-                        .ok()
-                        .as_mut()
-                        .and_then(|exposures| exposures.get_mut(&child.window))
-                    {
-                        // SAFETY: GDK's display lives as long as the process. The sync is itself
-                        // the next request, so any later event has at least its number.
-                        unsafe {
-                            exposure.covered_before = XNextRequest(exposure.gdk_display);
-                            XSync(exposure.gdk_display, 0);
+                let mut exposures = EXPOSURES.lock().ok();
+                match exposures
+                    .as_mut()
+                    .and_then(|exposures| exposures.get_mut(&child.window))
+                {
+                    Some(exposure) => {
+                        // Waits until the server has mapped the window. A flush orders the map
+                        // before the next frame only for a driver that presents on this same
+                        // connection.
+                        let on_screen = child.is_viewable();
+                        if on_screen {
+                            // SAFETY: a watched child is revealed on the GTK main thread, and GDK's
+                            // display lives as long as the process. The sync is itself the next
+                            // request, so any later event has at least its number.
+                            unsafe {
+                                exposure.covered_before = XNextRequest(exposure.gdk_display);
+                                XSync(exposure.gdk_display, 0);
+                            }
                         }
+                        on_screen
                     }
+                    None => false,
                 }
-                on_screen
             }
             // A subsurface has no map call: it becomes visible once a buffer is committed, and
             // wgpu has already attached one by the time `reveal` runs.
@@ -970,6 +988,8 @@ mod tests {
         let Some(LinuxChild::X11(child)) = &target.child else {
             panic!("the test needs GDK_BACKEND=x11");
         };
+        let watched = || EXPOSURES.lock().unwrap().contains_key(&child.window);
+        assert!(!watched(), "a target alone, as the viewer has, is not watched");
         let redraws = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&redraws);
         target.on_exposed(|| {
@@ -977,6 +997,7 @@ mod tests {
                 counted.fetch_add(1, Ordering::SeqCst);
             })
         });
+        assert!(watched());
         let redrawn = || redraws.load(Ordering::SeqCst);
         let bounds = Some(LogicalBounds {
             x: 0.0,
@@ -1041,8 +1062,28 @@ mod tests {
             scale_factor: 1.0,
         });
 
+        // This thread is not GTK's, like the one the remote desktop viewer presents from.
+        target.on_exposed(|| unreachable!("GDK must not be used from this thread"));
         target.update_viewport(bounds);
         assert!(!on_screen(), "nothing was presented yet");
+        assert!(!target.reveal(), "an unwatched child is only mapped");
+        assert!(on_screen());
+        target.update_viewport(None);
+        assert!(!on_screen());
+
+        // Stands for a child watched on the GTK main thread; the private connection takes GDK's part.
+        let Some(LinuxChild::X11(child)) = &target.child else {
+            unreachable!("the target has an X11 child");
+        };
+        EXPOSURES.lock().unwrap().insert(
+            child.window,
+            Exposure {
+                gdk_display: display,
+                covered_before: 0,
+                redraw: Arc::new(|| {}),
+            },
+        );
+        target.update_viewport(bounds);
         assert!(target.reveal(), "the map loses the frame before it");
         assert!(on_screen());
         assert!(!target.reveal(), "a mapped window keeps its frames");

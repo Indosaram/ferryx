@@ -250,6 +250,12 @@ describe("App paired desktop shell", () => {
     expect(native.registerRemoteProject).not.toHaveBeenCalled();
     expect(screen.getByRole("main")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The paired machines are still being read: no warning may flash at the start.
+    expect(remoteHostStore.getState().nativeStatus).toBeUndefined();
+    expect(toastMocks.warning).not.toHaveBeenCalled();
+    await act(async () => {
+      remoteHostStore.setState((state) => ({ ...state, nativeStatus: "unavailable", machineFeaturesEnabled: false }));
+    });
     expect(toastMocks.warning).toHaveBeenCalledWith(
       "Paired daemon terminal support is unavailable.",
       expect.objectContaining({ id: "paired-terminals-unavailable", duration: Infinity }),

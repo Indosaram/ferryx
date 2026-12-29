@@ -2458,7 +2458,7 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                     }
                     return;
                 };
-                target.frame_submitted(|| {
+                target.frame_submitted(&slot, || {
                     exposed_redraw(
                         &surface_window,
                         &hosts,
@@ -3143,7 +3143,7 @@ fn dispatch_viewer_frame<W: SurfaceWindow>(
                     // frame is still owed since the window was mapped.
                     return;
                 };
-                target.frame_submitted(|| {
+                target.frame_submitted(&slot, || {
                     exposed_redraw(
                         &surface_window,
                         &hosts,
@@ -9020,6 +9020,8 @@ struct NativeSurfaceFrameTarget {
     target: Option<PlatformCompositorTarget>,
     main_dispatcher: MainThreadDispatcher,
     map_redraw: MapRedraw,
+    /// The slot of the session whose redraw the target already has.
+    exposed_slot: std::sync::Weak<SnapshotSlot>,
 }
 
 impl Drop for NativeSurfaceFrameTarget {
@@ -9104,6 +9106,7 @@ impl NativeSurfaceFrameTarget {
             target: Some(target),
             main_dispatcher,
             map_redraw: MapRedraw::default(),
+            exposed_slot: std::sync::Weak::new(),
         })
     }
 
@@ -9127,10 +9130,19 @@ impl NativeSurfaceFrameTarget {
         }
     }
 
-    fn frame_submitted(&mut self, exposed: impl FnOnce() -> ExposedHandler) {
+    /// Runs on the main thread, before the frame is revealed.
+    fn frame_submitted(
+        &mut self,
+        slot: &Arc<SnapshotSlot>,
+        exposed: impl FnOnce() -> ExposedHandler,
+    ) {
         self.map_redraw.frame_submitted();
+        if std::ptr::eq(self.exposed_slot.as_ptr(), Arc::as_ptr(slot)) {
+            return;
+        }
         if let Some(target) = &self.target {
             target.on_exposed(exposed);
+            self.exposed_slot = Arc::downgrade(slot);
         }
     }
 
