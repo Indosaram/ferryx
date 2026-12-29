@@ -430,6 +430,8 @@ async fn a_retry_of_a_message_the_fallback_answered_answers_nothing_more() {
 
 /// "Send now" of the owner's queued messenger message: it taught his memory and opened its
 /// obligation once, when it was stored, joining adds neither again, and it gets its own answer.
+/// The pane answers the running turn first, so the joined message is promoted to a turn of its
+/// own (`finish_alone_and_promote`) and its obligation is answered when that turn settles.
 #[tokio::test]
 async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
     let rig = rig(true).await;
@@ -453,6 +455,12 @@ async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
         .unwrap();
     assert_eq!(sent.joined.as_deref(), Some("o1"));
     settle(&route, &rig.host, "o1", finished("work done")).await;
+    assert_eq!(
+        obligation(&rig.pool, "o2").await,
+        Some((false, "running".to_owned())),
+        "the promoted message runs as its own turn"
+    );
+    settle(&route, &rig.host, "o2", finished("pnpm noted")).await;
 
     let taught = taught(&rig.pool).await;
     assert_eq!(
@@ -470,29 +478,26 @@ async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
     .await
     .unwrap();
     assert_eq!(owed, 1);
-    let messages: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT request_id, state, joined FROM supervisor_messages ORDER BY seq",
-    )
-    .fetch_all(&rig.pool)
-    .await
-    .unwrap();
-    let obligations: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT adapter, source_message_id, answered_at, turn_status FROM owner_answer_obligations",
-    )
-    .fetch_all(&rig.pool)
-    .await
-    .unwrap();
     assert_eq!(
         obligation(&rig.pool, "o2")
             .await
             .map(|(answered, _)| answered),
-        Some(true),
-        "{messages:?} {obligations:?}"
+        Some(true)
+    );
+    assert_eq!(
+        route.message("o1").await.unwrap().unwrap().reply.as_deref(),
+        Some("work done")
     );
     assert_eq!(
         route.message("o2").await.unwrap().unwrap().reply.as_deref(),
-        Some("work done")
+        Some("pnpm noted")
     );
+    let answers = outbox(&rig.pool)
+        .await
+        .into_iter()
+        .filter(|(_, text)| text.contains("pnpm noted"))
+        .count();
+    assert_eq!(answers, 1);
 }
 
 fn backup_choice() -> SessionChoice {
