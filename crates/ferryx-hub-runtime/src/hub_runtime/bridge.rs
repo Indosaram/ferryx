@@ -935,3 +935,507 @@ pub fn hub_spawn_request_id() -> String {
         uuid::Uuid::new_v4().simple()
     )
 }
+
+impl DaemonBridge {
+    /// One agent-control request to this machine's daemon, stamped with the supervisor's lease
+    /// fence, for the pane sessions.
+    async fn pane_control(
+        &self,
+        request: AgentControlOp,
+    ) -> Result<Value, ferryx_hub::supervisor::pane_host::PaneError> {
+        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
+        let (supervisor_fence, supervisor_account, supervisor_id) =
+            ferryx_agent_control_proto::fence::wire(
+                crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                    PaneError::new(refusal.code(), refusal.message().to_string())
+                })?,
+            );
+        let response = self
+            .client
+            .send_request(DaemonRequest::AgentControl {
+                request,
+                host_id: None,
+                supervisor_fence,
+                supervisor_account,
+                supervisor_id,
+            })
+            .await
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
+        match response {
+            DaemonResponse::AgentControlOk { result } => Ok(result),
+            DaemonResponse::Error { message, code, .. } => Err(PaneError::new(
+                code.as_deref().unwrap_or(PANE_HOST_FAILED),
+                message,
+            )),
+            _ => Err(PaneError::new(
+                PANE_HOST_FAILED,
+                "the daemon returned an unexpected agent-control response",
+            )),
+        }
+    }
+
+    /// Whether the pane `session_id` is still listed by the daemon.
+    async fn pane_listed(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, ferryx_hub::supervisor::pane_host::PaneError> {
+        let listed = self.pane_control(AgentControlOp::List).await?;
+        Ok(listed
+            .get("sessions")
+            .and_then(Value::as_array)
+            .is_some_and(|sessions| {
+                sessions.iter().any(|entry| {
+                    entry.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                        && entry.get("running").and_then(Value::as_bool) != Some(false)
+                })
+            }))
+    }
+
+    /// A message for `session_id` through the daemon's queue under `request_id`.
+    async fn pane_send(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        conversation: Option<&str>,
+        mode: ferryx_agent_control_proto::SendMode,
+    ) -> ferryx_hub::supervisor::pane_host::Handover {
+        pane_handover(
+            self.pane_control(AgentControlOp::ScheduledSend(
+                ferryx_agent_control_proto::ScheduledSendPayload {
+                    request_id: request_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    text: text.to_owned(),
+                    mode,
+                    expected_conversation_id: conversation.map(str::to_owned),
+                },
+            ))
+            .await,
+        )
+    }
+}
+
+/// What became of a scheduled send, from the daemon's reply. An answer that cannot be read may
+/// mean bytes reached the pane: it is unknown, never refused.
+pub fn pane_handover(
+    reply: Result<Value, ferryx_hub::supervisor::pane_host::PaneError>,
+) -> ferryx_hub::supervisor::pane_host::Handover {
+    use ferryx_hub::supervisor::pane_host::{Handover, PANE_HOST_FAILED};
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error)
+            if error.code.contains(ferryx_hub::agent_control::OPERATION_OUTCOME_UNKNOWN) =>
+        {
+            return Handover::Unknown {
+                code: error.code,
+                message: error.message,
+            }
+        }
+        // The daemon answered with a refusal: nothing was typed.
+        Err(error) if error.code != PANE_HOST_FAILED => {
+            return Handover::Refused {
+                code: error.code,
+                message: error.message,
+            }
+        }
+        Err(error) => {
+            return Handover::Unknown {
+                code: error.code,
+                message: error.message,
+            }
+        }
+    };
+    let delivery = reply.get("delivery").cloned().unwrap_or(Value::Null);
+    match delivery.get("state").and_then(Value::as_str) {
+        Some("sent") => Handover::Typed,
+        Some("queued") => Handover::Queued {
+            reason: text(&delivery, "reason"),
+        },
+        Some("failed") => Handover::Refused {
+            code: text(&delivery, "code"),
+            message: text(&delivery, "message"),
+        },
+        Some("unknown") => Handover::Unknown {
+            code: text(&delivery, "code"),
+            message: text(&delivery, "message"),
+        },
+        _ => Handover::Unknown {
+            code: PANE_HOST_FAILED.to_owned(),
+            message: format!("the daemon's answer to a send could not be read: {reply}"),
+        },
+    }
+}
+
+/// The launch profile the daemon applies to a pane, from the hub's launch.
+pub fn pane_profile(
+    launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
+) -> ferryx_agent_control_proto::LaunchProfile {
+    use ferryx_agent_control_proto::{LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole};
+    use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
+    LaunchProfile {
+        role: match launch.role {
+            PaneRole::Supervisor => LaunchRole::Supervisor,
+            PaneRole::Channel => LaunchRole::Channel,
+            PaneRole::Worker => LaunchRole::Worker,
+            PaneRole::Job => LaunchRole::Job,
+        },
+        instructions_file: launch
+            .instructions_file
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        mcp_servers: launch
+            .mcp_servers
+            .iter()
+            .map(|server| LaunchMcpServer {
+                name: server.name.clone(),
+                command: server.command.clone(),
+                args: server.args.clone(),
+                env: server.env.iter().cloned().collect(),
+            })
+            .collect(),
+        permission: launch.permission.map(|permission| match permission {
+            PanePermission::Supervised => LaunchPermission::Supervised,
+            PanePermission::AutoAcceptEdits => LaunchPermission::AutoAcceptEdits,
+            PanePermission::Auto => LaunchPermission::Auto,
+            PanePermission::FullAccess => LaunchPermission::FullAccess,
+            PanePermission::ReadOnly => LaunchPermission::ReadOnly,
+        }),
+        env: launch.env.clone(),
+        vault: launch.vault,
+    }
+}
+
+#[async_trait]
+impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
+    fn check_agent(
+        &self,
+        agent: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
+        use crate::agent_detect::registry::{self, LaunchCapability};
+        use ferryx_hub::supervisor::pane_host::{
+            PaneError, AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED,
+        };
+        if registry::by_id(agent).is_none() {
+            return Err(PaneError::new(
+                AGENT_UNSUPPORTED,
+                format!("{agent} is not an agent Ferryx knows"),
+            ));
+        }
+        if !registry::launch_capability(agent, LaunchCapability::TurnEndSignal) {
+            return Err(PaneError::new(
+                AGENT_UNSUPPORTED,
+                format!("{agent} gives no turn-end signal Ferryx observed, so a message's result could never be known"),
+            ));
+        }
+        if let Some(model) = model {
+            if ferryx_hub::supervisor::lane_launch::model_args(agent, model).is_none() {
+                return Err(PaneError::new(
+                    LAUNCH_CHOICE_UNSUPPORTED,
+                    format!("{agent} cannot be started on the model {model}"),
+                ));
+            }
+        }
+        if let Some(effort) = effort {
+            return Err(PaneError::new(
+                LAUNCH_CHOICE_UNSUPPORTED,
+                format!("{agent} has no launch flag Ferryx knows for the effort {effort}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_read_only(
+        &self,
+        agent: &str,
+    ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
+        use crate::agent_detect::registry::{self, LaunchCapability};
+        use ferryx_hub::supervisor::pane_host::{PaneError, AGENT_UNSUPPORTED};
+        if registry::launch_capability(agent, LaunchCapability::ReadOnly) {
+            return Ok(());
+        }
+        Err(PaneError::new(
+            AGENT_UNSUPPORTED,
+            format!("webhook text runs read-only, and {agent} has no proven read-only launch"),
+        ))
+    }
+
+    async fn launch(
+        &self,
+        launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
+    ) -> Result<
+        ferryx_hub::supervisor::pane_host::LaunchedPane,
+        ferryx_hub::supervisor::pane_host::PaneError,
+    > {
+        use ferryx_hub::supervisor::pane_host::{LaunchedPane, PaneError, AGENT_UNSUPPORTED, PANE_HOST_FAILED};
+        let spec = crate::agent_detect::registry::by_id(&launch.agent).ok_or_else(|| {
+            PaneError::new(AGENT_UNSUPPORTED, format!("{} is not an agent Ferryx knows", launch.agent))
+        })?;
+        let workspace = self
+            .lane_workspace(&launch.cwd)
+            .await
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
+        let mut args = Vec::new();
+        let command = match &launch.resume {
+            Some(conversation) => {
+                args.extend(spec.resume_args.iter().map(|arg| (*arg).to_owned()));
+                args.push(conversation.clone());
+                Some(spec.resume_program.to_owned())
+            }
+            None => None,
+        };
+        if let Some(model) = &launch.model {
+            args.extend(
+                ferryx_hub::supervisor::lane_launch::model_args(&launch.agent, model)
+                    .unwrap_or_default(),
+            );
+        }
+        let result = self
+            .pane_control(AgentControlOp::Spawn {
+                agent: launch.agent.clone(),
+                cwd: launch.cwd.clone(),
+                workspace_id: Some(workspace),
+                parent_session_id: None,
+                name: Some(launch.title.clone()),
+                prompt: launch.prompt.clone(),
+                command,
+                args,
+                profile: Some(pane_profile(launch)),
+                request_id: launch.launch_request.clone(),
+            })
+            .await?;
+        let session_id = result
+            .get("session")
+            .and_then(|session| session.get("sessionId"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| PaneError::new(PANE_HOST_FAILED, "the daemon's agent spawn named no session"))?
+            .to_owned();
+        Ok(LaunchedPane {
+            session_id,
+            agent: launch.agent.clone(),
+        })
+    }
+
+    async fn read(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        Option<ferryx_hub::supervisor::pane_host::PaneReading>,
+        ferryx_hub::supervisor::pane_host::PaneError,
+    > {
+        use ferryx_hub::supervisor::pane_host::{PaneActivity, PaneReading};
+        let reply = match self
+            .pane_control(AgentControlOp::Read {
+                session_id: session_id.to_owned(),
+            })
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                return if self.pane_listed(session_id).await? {
+                    Err(error)
+                } else {
+                    Ok(None)
+                }
+            }
+        };
+        let entry = reply.get("session").cloned().unwrap_or(Value::Null);
+        let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+        Ok(Some(PaneReading {
+            running: entry.get("running").and_then(Value::as_bool).unwrap_or(true),
+            agent_present: entry.get("agentPresent").and_then(Value::as_bool),
+            agent: text("agent"),
+            activity: match text("state").as_deref() {
+                Some("working") => PaneActivity::Working,
+                Some("blocked") => PaneActivity::Blocked,
+                Some("idle") => PaneActivity::Idle,
+                _ => PaneActivity::Unknown,
+            },
+            conversation: text("conversationId"),
+            prompt_open: entry.get("promptId").is_some_and(|id| !id.is_null())
+                || entry.get("pending").is_some_and(|pending| !pending.is_null()),
+            prompt_id: text("promptId").or_else(|| {
+                entry
+                    .get("pending")
+                    .and_then(|pending| pending.get("promptId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }),
+            compaction: None,
+        }))
+    }
+
+    async fn hand_over(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        conversation: Option<&str>,
+    ) -> ferryx_hub::supervisor::pane_host::Handover {
+        self.pane_send(
+            session_id,
+            request_id,
+            text,
+            conversation,
+            ferryx_agent_control_proto::SendMode::AfterTurn,
+        )
+        .await
+    }
+
+    async fn steer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        conversation: Option<&str>,
+    ) -> ferryx_hub::supervisor::pane_host::Handover {
+        self.pane_send(
+            session_id,
+            request_id,
+            text,
+            conversation,
+            ferryx_agent_control_proto::SendMode::Interrupt,
+        )
+        .await
+    }
+
+    async fn turn_result(
+        &self,
+        request_id: &str,
+    ) -> Result<
+        ferryx_hub::supervisor::pane_host::TurnOutcome,
+        ferryx_hub::supervisor::pane_host::PaneError,
+    > {
+        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
+        use ferryx_hub::supervisor::pane_host::{PaneActivity, PaneHost as _, TurnOutcome};
+        let reply = self
+            .pane_control(AgentControlOp::TurnResult {
+                request_id: request_id.to_owned(),
+            })
+            .await?;
+        let event: ferryx_agent_control_proto::turn_result::TurnResultEvent =
+            serde_json::from_value(reply.clone()).map_err(|error| {
+                PaneError::new(
+                    PANE_HOST_FAILED,
+                    format!("the daemon's turn result could not be read ({error}): {reply}"),
+                )
+            })?;
+        let outcome: TurnOutcome = serde_json::from_value(
+            serde_json::to_value(&event.result)
+                .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?,
+        )
+        .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
+        // The daemon answers "unknown" for now while the agent is still at the turn (a busy
+        // pane without a completion, a turn not attributed yet): that is still running. Only an
+        // unknown of a pane that stopped working, or is gone, is final.
+        let TurnOutcome::Unknown { reason } = &outcome else {
+            return Ok(outcome);
+        };
+        if reason.as_deref() == Some(ferryx_agent_control::turn_result::BUSY_WITHOUT_COMPLETION) {
+            return Ok(TurnOutcome::Running);
+        }
+        let Some(session_id) = event.session_id else {
+            return Ok(outcome);
+        };
+        Ok(match self.read(&session_id).await? {
+            Some(reading)
+                if reading.agent_alive()
+                    && matches!(reading.activity, PaneActivity::Working | PaneActivity::Blocked) =>
+            {
+                TurnOutcome::Running
+            }
+            _ => outcome,
+        })
+    }
+
+    async fn wait_result(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<
+        ferryx_hub::supervisor::pane_host::TurnOutcome,
+        ferryx_hub::supervisor::pane_host::PaneError,
+    > {
+        use ferryx_hub::supervisor::pane_host::{PaneHost as _, TurnOutcome};
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (mut instance, mut after) = (None::<String>, 0_u64);
+        loop {
+            let outcome = self.turn_result(request_id).await?;
+            if outcome.is_settled() {
+                return Ok(outcome);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(TurnOutcome::Running);
+            }
+            // The daemon answers once the pane's agent reports anything newer than `after`.
+            let waited = self
+                .pane_control(AgentControlOp::Wait {
+                    session_id: session_id.to_owned(),
+                    until: "any".to_owned(),
+                    instance: instance.clone(),
+                    after_revision: None,
+                    after,
+                    timeout_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1),
+                })
+                .await;
+            match waited {
+                Ok(reply) => {
+                    instance = reply
+                        .get("instance")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    after = reply
+                        .get("afterSequence")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(after);
+                }
+                Err(error) if error.code == "TIMEOUT" => {}
+                Err(error) => {
+                    if !self.pane_listed(session_id).await? {
+                        let outcome = self.turn_result(request_id).await?;
+                        return Ok(if outcome.is_settled() {
+                            outcome
+                        } else {
+                            TurnOutcome::PaneGone
+                        });
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    async fn interrupt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
+        self.pane_control(AgentControlOp::Stop {
+            session_id: session_id.to_owned(),
+            request_id: Some(format!("{request_id}-stop")),
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn close(
+        &self,
+        session_id: &str,
+    ) -> Result<(), ferryx_hub::supervisor::pane_host::PaneError> {
+        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
+        self.client
+            .close_terminal(session_id)
+            .await
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))
+    }
+}

@@ -492,7 +492,8 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
 /// Why a command the agent ran itself has no result.
 pub const SLASH_COMMAND: &str = "a Claude slash command starts no turn to report on";
 
-const BUSY_WITHOUT_COMPLETION: &str =
+/// A turn typed into a running one whose completion its transcript does not show yet: pending.
+pub const BUSY_WITHOUT_COMPLETION: &str =
     "typed while a turn was running, and the transcript records no completion for it";
 
 #[derive(Debug, thiserror::Error)]
