@@ -1239,6 +1239,7 @@ mod tests {
         ReferencePromptSession {
             session_jsonl: Some(jsonl),
             agent_status: None,
+            permissions: &[],
         }
     }
 
@@ -1788,10 +1789,12 @@ mod tests {
         let untrusted = ReferencePromptSession {
             session_jsonl: None,
             agent_status: Some("idle"),
+            permissions: &[],
         };
         let trusted = ReferencePromptSession {
             session_jsonl: None,
             agent_status: Some("blocked"),
+            permissions: &[],
         };
         // with nothing on the screen to name the form, a claude pane's status is the evidence
         assert!(omo_card("claude", OMO_FORM, &untrusted).is_none());
@@ -2154,6 +2157,7 @@ mod tests {
             &ReferencePromptSession {
                 session_jsonl: Some(OMO_ASKS_TWO),
                 agent_status: None,
+                permissions: &[],
             },
         )
         .expect("the full reader sees the form");
