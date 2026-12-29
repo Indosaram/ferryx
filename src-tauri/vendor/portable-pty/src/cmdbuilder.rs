@@ -372,6 +372,13 @@ impl CommandBuilder {
         self.envs.clear();
     }
 
+    /// Removes every variable taken from this process's environment whose name `keep` rejects.
+    /// Variables set on this builder stay, whatever their name.
+    pub fn retain_base_env(&mut self, keep: impl Fn(&OsStr) -> bool) {
+        self.envs
+            .retain(|_, entry| !entry.is_from_base_env || keep(&entry.preferred_key));
+    }
+
     pub fn get_env<K>(&self, key: K) -> Option<&OsStr>
     where
         K: AsRef<OsStr>,

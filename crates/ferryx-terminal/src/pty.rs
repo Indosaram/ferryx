@@ -220,6 +220,59 @@ pub fn apply_profile_env(
     }
 }
 
+/// The variables of the daemon's own environment a pane that runs for someone other than the owner
+/// still gets: where programs and temporary files are, the locale, and on Windows the system's own
+/// folders. Everything else of the owner's stays out (his ssh agent, git and GitHub credentials,
+/// API keys, cloud and session bus access, display); what the pane needs beyond this the daemon
+/// and the hub set on it themselves.
+const NEUTRAL_OWNER_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "USERNAME",
+    // Windows: the system's folders and what every process expects to find.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "COMPUTERNAME",
+    "USERDOMAIN",
+];
+
+/// Keeps a pane that runs for someone other than the owner (`HubPaneEnv::private_agent` or
+/// `isolated`) from inheriting the owner's credentials through the daemon's environment: of the
+/// variables the daemon itself was started with, only [`NEUTRAL_OWNER_ENV`] and `LC_*` are passed
+/// on. Variables the daemon or the hub set on `cmd` stay.
+pub fn keep_only_neutral_owner_env(cmd: &mut CommandBuilder) {
+    cmd.retain_base_env(|key| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
+    });
+}
+
 /// The name every vault-off pane's cgroup starts with (Linux). A process in such a cgroup, or below
 /// one, came from a vault-off pane: the pane child joined it before its program ran, and its
 /// descendants stay in it across `setsid`, a new terminal and reparenting.
@@ -593,6 +646,34 @@ mod vault_env_tests {
             .iter_full_env_as_str()
             .filter(|(key, _)| is_keyferryx_env_name(std::ffi::OsStr::new(key)))
             .all(|(key, _)| key == "KEYFERRYX_SOCKET" || key == "KEYFERRYX_SESSION_TOKEN"));
+    }
+
+    /// A pane for someone else keeps only neutral variables of the daemon's environment; what is
+    /// set on the pane (the hub's private HOME, set after the filter) stays.
+    #[test]
+    fn a_pane_for_someone_else_inherits_no_owner_variable() {
+        let mut cmd = CommandBuilder::new("shell");
+        let inherited: Vec<String> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, _)| key.to_owned())
+            .collect();
+        cmd.env("FERRYX_GUARD_RUN", "guard-1");
+        keep_only_neutral_owner_env(&mut cmd);
+        let mut profile = std::collections::BTreeMap::new();
+        profile.insert("HOME".to_owned(), "/private/home".to_owned());
+        apply_profile_env(&mut cmd, true, &profile);
+        let neutral = |key: &str| {
+            let key = key.to_ascii_uppercase();
+            key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
+        };
+        for key in inherited.iter().filter(|key| !neutral(key) && *key != "HOME") {
+            assert!(cmd.get_env(key).is_none(), "{key} reached the pane");
+        }
+        assert_eq!(cmd.get_env("HOME").unwrap(), "/private/home");
+        assert_eq!(cmd.get_env("FERRYX_GUARD_RUN").unwrap(), "guard-1");
+        if std::env::var_os("PATH").is_some() {
+            assert!(cmd.get_env("PATH").is_some(), "PATH is neutral");
+        }
     }
 
     #[test]

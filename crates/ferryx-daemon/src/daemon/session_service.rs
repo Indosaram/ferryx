@@ -6149,6 +6149,10 @@ impl DaemonSessionService {
                 }
                 cmd.env("PROMPT_EOL_MARK", "");
                 if let Some(prepared) = &prepared_profile {
+                    let hub_env = &prepared.profile.hub_env;
+                    if hub_env.private_agent.is_some() || hub_env.isolated {
+                        crate::terminal::pty::keep_only_neutral_owner_env(&mut cmd);
+                    }
                     crate::terminal::pty::apply_profile_env(&mut cmd, vault_allowed, &prepared.env);
                 } else if !vault_allowed {
                     crate::terminal::pty::apply_profile_env(&mut cmd, false, &Default::default());
