@@ -4096,20 +4096,20 @@ fn ssh_desktop(fixture: &Fixture, root: &Path, repo_root: &Path) -> (DaemonServe
         .unwrap(),
     )
     .unwrap();
-    let workspace_id = add_ssh_project(&store, repo_root);
+    let workspace_id = add_ssh_project(&store, SSH_HOST, repo_root);
     (desktop, workspace_id)
 }
 
-fn add_ssh_project(store: &Path, repo_root: &Path) -> String {
+fn add_ssh_project(store: &Path, host_id: &str, repo_root: &Path) -> String {
     // A project is stored as the probe of its host reports it: on Windows a drive path, never the
     // `\\?\` form `canonicalize` returns, and marked with its platform.
     let repo_root = repo_root.to_string_lossy();
     let repo_root = repo_root.strip_prefix(r"\\?\").unwrap_or(&repo_root);
-    let workspace_id = crate::ssh::projects::identity(SSH_HOST, repo_root);
+    let workspace_id = crate::ssh::projects::identity(host_id, repo_root);
     let project = serde_json::from_value(serde_json::json!({
         "platform": if cfg!(windows) { "windows" } else { "posix" },
         "workspaceId": workspace_id,
-        "hostId": SSH_HOST,
+        "hostId": host_id,
         "repoRoot": repo_root,
         "gitRoot": null,
         "gitRemote": null,
@@ -4335,6 +4335,137 @@ async fn ssh_documents_of_a_target_without_ferryx_are_kept_here_until_it_gets_on
     outcome.unwrap();
 }
 
+/// Tabs kept here that do not fit beside those of a Ferryx installed later stay here, shown and
+/// editable, and reach it once there is room.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_tabs_that_do_not_fit_the_target_stay_here_until_they_do() {
+    run_ssh_commands_here();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        let store = sessions.ssh_store_path_for_test();
+        let hosts = std::fs::read_to_string(&store)?;
+        std::fs::write(&store, hosts.replace("target.invalid", LOCAL_SSH_HOSTNAME))?;
+        let tabs = |name: &str, count: usize| -> Vec<m::SharedTab> {
+            (0..count)
+                .map(|index| {
+                    let mut tab = one_leaf("").remove(0);
+                    tab.id = format!("{name}-{index}");
+                    tab
+                })
+                .collect()
+        };
+
+        let asked = sessions.read_current_layout(&ssh_id, None).await;
+        assert_eq!(asked.expect("the machine answers").revision, 0);
+        let ours = tabs("ours", 2);
+        sessions
+            .write_layout(&ssh_id, None, 0, ours.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("plain put: {error:?}"))?;
+        let target = fixture.host.session_service();
+        let theirs = target
+            .put_layout_for(&remote_id, None, 0, tabs("theirs", 127))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+
+        let shown = sessions.read_layout(&ssh_id, None).await;
+        let shown = shown.expect("a layout kept here");
+        assert_eq!(shown.tabs, ours);
+        let mut renamed = ours;
+        renamed[1].label = "renamed".into();
+        let saved = sessions
+            .write_layout(&ssh_id, None, shown.revision, renamed.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("put here: {error:?}"))?;
+        assert_eq!(saved.tabs, renamed);
+        assert_eq!(target.layout_for(&remote_id, None), theirs);
+
+        let mut expected = tabs("theirs", 126);
+        target
+            .put_layout_for(&remote_id, None, theirs.revision, expected.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+        expected.extend(renamed);
+        let shown = sessions.read_layout(&ssh_id, None).await;
+        assert_eq!(shown.expect("a linked machine").tabs, expected);
+        assert_eq!(target.layout_for(&remote_id, None).tabs, expected);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// A record of the targets without Ferryx that cannot be parsed is set aside, and a linked project
+/// is served by its target all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_record_of_plain_ssh_targets_is_set_aside() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        let mut tabs = one_leaf("");
+        tabs[0].id = "theirs".into();
+        fixture
+            .host
+            .session_service()
+            .put_layout_for(&remote_id, None, 0, tabs.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+
+        let durable = sessions.remote_sessions_path.parent().unwrap();
+        std::fs::create_dir_all(durable)?;
+        let record = durable.join("plain_ssh_targets.json");
+        std::fs::write(&record, "{not json")?;
+        let shown = sessions.read_layout(&ssh_id, None).await;
+        assert_eq!(shown.expect("a linked machine").tabs, tabs);
+        let order = Some(vec!["main".to_owned()]);
+        let ordered = sessions
+            .write_view(&ssh_id, 0, order.clone(), Vec::new())
+            .await
+            .map_err(|error| anyhow::anyhow!("view: {error:?}"))?;
+        assert_eq!(Some(ordered.worktree_order), order);
+
+        assert!(!record.exists());
+        let mut aside = Vec::new();
+        for entry in std::fs::read_dir(durable)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("plain_ssh_targets.json.corrupt-") {
+                aside.push(std::fs::read_to_string(entry.path())?);
+            }
+        }
+        assert_eq!(aside, ["{not json"]);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// Two projects of one SSH host that refuses every connection with `text`.
 #[cfg(unix)]
 struct RefusingHost {
@@ -4354,7 +4485,7 @@ impl RefusingHost {
         std::fs::create_dir_all(&second)?;
         let (desktop, project) = ssh_desktop(fixture, &root.join("viewer"), &first);
         let store = desktop.session_service().ssh_store_path_for_test();
-        let other = add_ssh_project(&store, &second);
+        let other = add_ssh_project(&store, SSH_HOST, &second);
         let refusing = Self {
             desktop: Arc::new(desktop),
             projects: [project, other],
@@ -4444,6 +4575,54 @@ async fn ssh_reads_do_not_repeat_a_refused_login() {
         assert_eq!(opened.expect("the machine answers").revision, 0);
         let other = sessions.read_layout(&host.projects[1], None).await;
         assert_eq!(other.expect("one answer serves both projects").revision, 0);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// What was known of a removed SSH host or project goes the next time a machine is asked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_ssh_hosts_and_projects_leave_nothing_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let refusal = "Permission denied (publickey).\n";
+        let host = RefusingHost::new(&fixture, root.path(), "removed", refusal)?;
+        let sessions = host.desktop.session_service();
+        host.read().await;
+        let only = |id: &str| std::collections::HashSet::from([id.to_owned()]);
+        let known = (only(SSH_HOST), only(SSH_HOST));
+        assert_eq!(sessions.ssh_probe_hosts_for_test(), known);
+
+        let kept = format!("view:{}", host.projects[0]);
+        let gone = [
+            format!("host:{SSH_HOST}"),
+            "view:ssh:gone".into(),
+            r#"layout:["ssh:gone",null]"#.into(),
+        ];
+        let record = sessions
+            .remote_sessions_path
+            .with_file_name("plain_ssh_targets.json");
+        for key in gone.iter().chain([&kept]) {
+            crate::daemon::paired_ssh_panes::insert(&record, key, "")
+                .map_err(|error| anyhow::anyhow!(error))?;
+        }
+        let other = "another-ssh-host";
+        host.change_host("id", other.into())?;
+        let store = sessions.ssh_store_path_for_test();
+        let project = add_ssh_project(&store, other, root.path());
+        assert_eq!(sessions.read_layout(&project, None).await, None);
+        sessions.ssh_probe_settled_for_test(other).await;
+
+        let known = (only(other), only(other));
+        assert_eq!(sessions.ssh_probe_hosts_for_test(), known);
+        let recorded = crate::daemon::paired_ssh_panes::load(&record)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        assert_eq!(recorded.into_keys().collect::<Vec<_>>(), [kept]);
         Ok::<_, anyhow::Error>(())
     }
     .await;

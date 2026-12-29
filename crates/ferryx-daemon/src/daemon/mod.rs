@@ -51,6 +51,7 @@ pub mod paired_close;
 pub mod paired_ssh_panes;
 pub mod pane_continuity;
 pub mod parent_notice;
+mod plain_ssh_targets;
 mod ssh_layouts;
 pub use ferryx_daemon_client::daemon::protocol;
 pub use ferryx_foundation::perf_counters;
