@@ -32,6 +32,19 @@ pub fn is_long_poll_ask(request: &DaemonRequest) -> bool {
     )
 }
 
+/// Why a caller may not give this prompt answer, from where its process stands. A process in an
+/// agent pane (or one that cannot be placed) never answers an approval, and no process answers
+/// its own pane's prompt.
+pub fn prompt_answer_refusal(in_a_pane: bool, own_pane: bool, question: bool) -> Option<&'static str> {
+    if own_pane {
+        Some("a pane may not answer its own prompt")
+    } else if in_a_pane && !question {
+        Some("only the person may answer an approval, not a process in an agent pane")
+    } else {
+        None
+    }
+}
+
 /// The session a per-session request targets, for the SESSION_NOT_OWNED gate of a committed
 /// predecessor.
 pub(super) fn request_session_id(request: &DaemonRequest) -> Option<&str> {
@@ -310,6 +323,17 @@ impl DaemonServer {
                         Some(DaemonResponse::Error {
                             code: Some("denied".into()),
                             message: "a pane whose vault is off may not make this request".into(),
+                            details: None,
+                        })
+                    } else if let Some(refused) = match req.as_ref() {
+                        Ok(request) if is_local => {
+                            Box::pin(self.answer_caller_refusal(origin, request)).await
+                        }
+                        _ => None,
+                    } {
+                        Some(DaemonResponse::Error {
+                            code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
+                            message: refused.into(),
                             details: None,
                         })
                     } else if owner_decision {
@@ -3949,6 +3973,40 @@ impl DaemonServer {
                 }
             }
         }
+    }
+
+    /// [`prompt_answer_refusal`] for an answer request, judged by the same pane ancestry that
+    /// guards the owner's supervisor decisions. The prompt id an answer names is bound to the
+    /// kind of prompt, so reading the kind first cannot be raced into an approval.
+    async fn answer_caller_refusal(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        request: &DaemonRequest,
+    ) -> Option<&'static str> {
+        let (session_id, prompt_id, local) = match request {
+            DaemonRequest::AgentPromptAnswer { session_id, prompt_id, .. } => {
+                (session_id, prompt_id, true)
+            }
+            DaemonRequest::AgentControl {
+                request: crate::agent_control::AgentControlOp::Answer { session_id, prompt_id, .. },
+                host_id,
+                ..
+            } => (session_id, prompt_id, host_id.is_none()),
+            _ => return None,
+        };
+        self.supervisor_peer_refusal(origin).await?;
+        let own_pane = local && self.peer_is_in_pane(origin, session_id).await;
+        // A prompt that cannot be read here (another host's, or gone) is not known to be a question.
+        let question = local
+            && crate::remote::server::agent_control_service::prompt_get(&self.remote_state, session_id, None)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|view| {
+                    view.prompt_id == *prompt_id
+                        && view.kind != crate::daemon::protocol::AgentPromptViewKind::Approval
+                });
+        prompt_answer_refusal(true, own_pane, question)
     }
 
     pub fn handle_register_workspace(

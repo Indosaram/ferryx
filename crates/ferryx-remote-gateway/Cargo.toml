@@ -80,6 +80,7 @@ ferryx-worktree = { path = "../ferryx-worktree" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytes = "1.12"
 dirs = "6"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }

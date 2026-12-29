@@ -134,6 +134,9 @@ struct Backfill {
     live: Vec<u8>,
     /// Over [`BACKFILL_MAX_BYTES`]: the remaining chunks are drained and dropped.
     abandoned: bool,
+    /// The host resynchronized the stream past a gap, so this history no longer leads up to
+    /// what the pane shows. Its chunks are drained and a fresh one stays on offer.
+    superseded: bool,
 }
 
 impl Backfill {
@@ -897,7 +900,11 @@ impl Proxy {
                     };
                     backfill.append(false, frame.terminal_bytes);
                     if last {
-                        self.history_owed = HistoryOwed::No;
+                        self.history_owed = if backfill.superseded {
+                            HistoryOwed::Offered
+                        } else {
+                            HistoryOwed::No
+                        };
                         if let Some(backfill) = self.backfill.take().filter(|b| !b.abandoned) {
                             self.rebuild_from_backfill(backfill);
                         }
@@ -935,12 +942,30 @@ impl Proxy {
                 if restart && gap.is_none() {
                     bytes.splice(0..0, HARD_RESET.iter().copied());
                 }
-                self.hub.publish(&self.id, bytes);
+                // Sliced, so one large frame does not empty the recovery ring.
+                for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
+                    self.hub.publish(&self.id, slice.to_vec());
+                }
                 if restart {
                     // The reset moved a scrolled-up reader; the pane puts it back on this marker.
                     self.hub.publish(&self.id, HISTORY_REBUILT.to_vec());
                 }
-                if live {
+                // A live gap that carries content is the host catching this client up after it
+                // fell behind: the reset dropped what the pane held. The older history can still
+                // be loaded by attaching from the start. A bare gap marker replaces nothing.
+                if live && gap.is_some() && frame.terminal_bytes.len() > HARD_RESET.len() {
+                    self.history_owed = HistoryOwed::Offered;
+                    self.backfill =
+                        self.backfill
+                            .take()
+                            .filter(|b| b.requested)
+                            .map(|_| Backfill {
+                                requested: true,
+                                abandoned: true,
+                                superseded: true,
+                                ..Backfill::default()
+                            });
+                } else if live {
                     if let Some(backfill) = self.backfill.as_mut() {
                         if !backfill.requested
                             && backfill

@@ -90,6 +90,127 @@ fn iterm_continuation(payload: &[u8]) -> Continuation {
     }
 }
 
+/// Where a full replay may start when its older part is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplayCut {
+    pub at: usize,
+    /// The introducer of the string still open at the end of the replay, when `at` is that end.
+    pub reopen_string: Option<u8>,
+}
+
+/// The first place at or after `earliest` where `history` can start without showing the inside of a
+/// control string as text: after a line feed or next to an escape sequence, outside any string and any
+/// chunked image. Failing that, inside a chunked image but between its parts, then at any
+/// character of plain text. A string that runs past the end leaves only its introducer to replay.
+pub(crate) fn replay_cut(history: &[u8], earliest: usize) -> ReplayCut {
+    let at = |at| ReplayCut {
+        at,
+        reopen_string: None,
+    };
+    let mut chunked_image = false;
+    let mut between_parts = None;
+    let mut character = None;
+    let mut index = 0;
+    while index < history.len() {
+        let text_end = history[index..]
+            .iter()
+            .position(|&byte| byte == ESC)
+            .map_or(history.len(), |run| index + run);
+        if text_end >= earliest {
+            let from = index.max(earliest);
+            // Text that follows a whole sequence is a boundary where it starts.
+            let boundary = (index >= earliest)
+                .then_some(index)
+                .or_else(|| {
+                    history[from..text_end]
+                        .iter()
+                        .position(|&byte| byte == b'\n')
+                        .map(|run| from + run + 1)
+                })
+                .or((text_end < history.len()).then_some(text_end));
+            if let Some(boundary) = boundary {
+                if !chunked_image {
+                    return at(boundary);
+                }
+                between_parts = between_parts.or(Some(boundary));
+            }
+            character = character.or_else(|| {
+                history[from..text_end]
+                    .iter()
+                    .position(|&byte| byte & 0xc0 != 0x80)
+                    .map(|run| from + run)
+            });
+        }
+        let Some(&introducer) = history.get(text_end + 1) else {
+            // Ends in plain text, or in a lone escape the live output completes.
+            index = text_end;
+            break;
+        };
+        match introducer {
+            b'_' | b'P' | b']' | b'^' | b'X' => {
+                let payload = text_end + 2;
+                let stop = history[payload..]
+                    .iter()
+                    .position(|&byte| byte == ESC || (byte == BEL && introducer == b']'))
+                    .map(|run| payload + run);
+                let terminated =
+                    stop.filter(|&stop| history[stop] == BEL || stop + 1 < history.len());
+                let Some(stop) = terminated else {
+                    return between_parts.or(character).map_or(
+                        ReplayCut {
+                            at: stop.unwrap_or(history.len()),
+                            reopen_string: Some(introducer),
+                        },
+                        at,
+                    );
+                };
+                if history[stop] == ESC && history[stop + 1] != b'\\' {
+                    // An escape that is not the terminator cancels the string.
+                    index = stop;
+                    continue;
+                }
+                let role = match introducer {
+                    b'_' if history[payload..stop].first() == Some(&b'G') => {
+                        match kitty_continuation(&history[payload..stop]) {
+                            Continuation::Opens => Continuation::Opens,
+                            _ => Continuation::Closes,
+                        }
+                    }
+                    b']' => iterm_continuation(&history[payload..stop]),
+                    _ => Continuation::Standalone,
+                };
+                match role {
+                    Continuation::Opens => chunked_image = true,
+                    Continuation::Closes => chunked_image = false,
+                    Continuation::Continues | Continuation::Standalone => {}
+                }
+                index = stop + if history[stop] == BEL { 1 } else { 2 };
+            }
+            b'[' => {
+                index = history[text_end + 2..]
+                    .iter()
+                    .position(|&byte| byte == ESC || (0x40..=0x7e).contains(&byte))
+                    .map_or(history.len(), |run| {
+                        let end = text_end + 2 + run;
+                        end + usize::from(history[end] != ESC)
+                    });
+            }
+            ESC => index = text_end + 1,
+            _ => {
+                // Intermediate bytes, as in a charset designation, come before the final one.
+                index = history[text_end + 1..]
+                    .iter()
+                    .position(|byte| !(0x20..=0x2f).contains(byte))
+                    .map_or(history.len(), |run| {
+                        let end = text_end + 1 + run;
+                        end + usize::from(history[end] != ESC)
+                    });
+            }
+        }
+    }
+    at(between_parts.or(character).unwrap_or(index))
+}
+
 /// A multi-part image transmission is atomic for retention. `Discarding` is entered when the
 /// chain cannot be retained; it persists until the chain's real terminator so the splitter
 /// never re-opens a transmission in the middle of its tail.
@@ -328,6 +449,16 @@ impl VtUnitSplitter {
                     } else if byte == BEL && self.introducer == b']' {
                         self.push_string(BEL);
                         self.finish_string(out);
+                    } else if self.classified {
+                        // The bulk of an image: take the payload in one run.
+                        let bel_ends = self.introducer == b']';
+                        let run = bytes[index..]
+                            .iter()
+                            .position(|&byte| byte == ESC || (byte == BEL && bel_ends))
+                            .unwrap_or(bytes.len() - index);
+                        self.push_string_slice(&bytes[index..index + run]);
+                        index += run;
+                        continue;
                     } else {
                         self.push_string(byte);
                         self.classify();
@@ -407,6 +538,18 @@ impl VtUnitSplitter {
             return;
         }
         self.string.push(byte);
+    }
+
+    fn push_string_slice(&mut self, slice: &[u8]) {
+        if self.poisoned {
+            return;
+        }
+        let room = self.max_unit_bytes.saturating_sub(self.string.len());
+        let (kept, over) = slice.split_at(room.min(slice.len()));
+        self.string.extend_from_slice(kept);
+        if let Some(&byte) = over.first() {
+            self.push_string(byte);
+        }
     }
 
     fn finish_string(&mut self, out: &mut Vec<Unit>) {
@@ -1049,5 +1192,35 @@ mod tests {
         }
         assert_eq!(chunked.retained(), bulk.as_slice());
         assert!(chunked.pending().bytes.is_empty());
+    }
+
+    #[test]
+    fn a_replay_is_cut_outside_strings_and_chunked_images() {
+        let cut = |history: &[u8], earliest| {
+            let cut = replay_cut(history, earliest);
+            (history[cut.at..].to_vec(), cut.reopen_string)
+        };
+        let payload = "A".repeat(64);
+        let single = format!("one\x1b_Ga=T,f=100;{payload}\x1b\\two\r\nthree");
+        assert_eq!(cut(single.as_bytes(), 20), (b"two\r\nthree".to_vec(), None));
+
+        let chunked = format!("\x1b_Ga=T,m=1;{payload}\x1b\\\x1b_Gm=0;{payload}\x1b\\\x1b[mend");
+        assert_eq!(cut(chunked.as_bytes(), 20), (b"\x1b[mend".to_vec(), None));
+
+        // An OSC image ends at BEL, and a line feed inside its payload is no boundary.
+        let iterm = format!("\x1b]1337;File=inline=1:{payload}\n{payload}\x07\nend");
+        assert_eq!(cut(iterm.as_bytes(), 30), (b"\nend".to_vec(), None));
+
+        let charset = format!("{payload}\x1b(Bend");
+        assert_eq!(cut(charset.as_bytes(), 65), (b"end".to_vec(), None));
+
+        // Live output continues a string that is still open.
+        let open = format!("text\r\n\x1b_Ga=T;{payload}");
+        assert_eq!(cut(open.as_bytes(), 20), (Vec::new(), Some(b'_')));
+        let half_ended = format!("{open}\x1b");
+        assert_eq!(
+            cut(half_ended.as_bytes(), 20),
+            (b"\x1b".to_vec(), Some(b'_'))
+        );
     }
 }

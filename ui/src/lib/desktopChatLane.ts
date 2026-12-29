@@ -1117,7 +1117,7 @@ export function useDesktopChat({
     });
   }, [answerPrompt, isCurrent, patch, read]);
 
-  const loadImage = useCallback(async (image: ReferenceImageRef, signal: AbortSignal) => {
+  const loadImage = useCallback(async (image: ReferenceImageRef, signal: AbortSignal, original: boolean) => {
     const t = targetRef.current;
     if (t === null || signal.aborted) return null;
     const result = await transportRef.current(
@@ -1126,7 +1126,7 @@ export function useDesktopChat({
         requestId: newDesktopChatRequestId(),
         target: t,
         registryId: registryRef.current,
-        params: { ref: image.ref },
+        params: { ref: image.ref, thumbnail: !original },
       },
       signal,
     );

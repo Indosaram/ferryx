@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
         let list_val: Value = list_resp.json().await.expect("list json");
         let tools = list_val["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 30);
 
         let call_resp = client
             .post(&endpoint)

@@ -1043,3 +1043,89 @@ async fn rapid_consecutive_stream_drops_back_off_exponentially_until_stream_stab
     drop(service);
     root.close().unwrap();
 }
+
+/// A host that caught this client up after an output flood dropped what the pane held, so the
+/// older history can be asked for again.
+#[tokio::test]
+async fn a_live_catch_up_leaves_the_older_history_loadable() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let attaches = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&attaches);
+    let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade| {
+        let connection = served.fetch_add(1, SeqCst);
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let output = |metadata, bytes: &[u8]| {
+                    Message::Binary(encode_frame(metadata, bytes, false).unwrap().into())
+                };
+                let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":(7 + connection).to_string(),"cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":null,"deferredHistory":connection == 1});
+                socket.send(Message::Text(attached.to_string().into())).await.unwrap();
+                if connection == 0 {
+                    let gap = crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 10, available_from_sequence: 40 };
+                    let first = Metadata::Replay { start: Some(1), end: Some(10), gap: None };
+                    socket.send(output(first, b"FIRST")).await.unwrap();
+                    let caught_up = Metadata::Output { sequence: 50, gap: Some(gap) };
+                    socket.send(output(caught_up, &[b'N'; 100 * 1024])).await.unwrap();
+                } else {
+                    let tail = Metadata::Replay { start: Some(1), end: Some(50), gap: None };
+                    socket.send(output(tail, b"NEWEST")).await.unwrap();
+                }
+                while let Some(Ok(message)) = socket.recv().await {
+                    if matches!(&message, Message::Text(text) if text.contains("historyBackfill")) {
+                        let history = Metadata::History { start: Some(1), end: Some(50), last: true };
+                        socket.send(output(history, b"FIRST-IMAGES-NEWEST")).await.unwrap();
+                    }
+                }
+            })
+        }
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let hub = Arc::new(TerminalOutputHub::new(4096));
+    let mut proxy = Proxy::new(descriptor, hub.clone()).unwrap();
+    let mut output = hub
+        .subscribe_with_sequence(proxy.id(), None)
+        .unwrap()
+        .receiver;
+    let bound = Duration::from_secs(5);
+    proxy
+        .reattach(&MachineClient::new(), &service)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+        frame.unwrap();
+    }
+    assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(50)));
+    proxy.load_history().await.unwrap();
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+        frame.unwrap();
+    }
+    assert_eq!(attaches.load(SeqCst), 2);
+    let mut published = Vec::new();
+    while let Ok(chunk) = output.try_recv() {
+        // A frame published whole would empty the recovery ring.
+        assert!(chunk.bytes.len() <= 64 * 1024);
+        published.extend_from_slice(&chunk.bytes);
+    }
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    let rebuilt = [b"\x1bcFIRST-IMAGES-NEWEST".as_slice(), marker].concat();
+    assert!(published.ends_with(&rebuilt));
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}

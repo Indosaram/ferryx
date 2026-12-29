@@ -24,6 +24,9 @@ pub const MAX_RETAINED_GROUP_BYTES: usize = 8 * 1024 * 1024;
 pub struct RetentionBudget {
     pub text_bytes: usize,
     pub image_bytes: usize,
+    /// Images may also use the part of `text_bytes` that text does not fill. Text keeps its
+    /// priority: as it grows back, the oldest images leave.
+    pub image_borrows_text: bool,
 }
 
 impl RetentionBudget {
@@ -31,12 +34,14 @@ impl RetentionBudget {
         Self {
             text_bytes,
             image_bytes: text_bytes.saturating_mul(IMAGE_RETENTION_RATIO),
+            image_borrows_text: false,
         }
     }
 
-    /// Splits one total ceiling between text and images in the same ratio as
-    /// [`Self::from_text_capacity`], so the session's retained bytes (`text + images`) stay
-    /// within `total_bytes`. Used where the ceiling is a share of the daemon-wide budget rather
+    /// One total ceiling shared by text and images, so the session's retained bytes
+    /// (`text + images`) stay within `total_bytes`. Images are sure of only a small part but may
+    /// fill whatever text leaves free; a fixed small share would drop every image larger than it
+    /// from a mostly empty history. Used where the ceiling is a share of the daemon-wide budget rather
     /// than a text capacity.
     pub fn from_total(total_bytes: usize) -> Self {
         let divisor = IMAGE_RETENTION_RATIO + 1;
@@ -44,6 +49,7 @@ impl RetentionBudget {
         Self {
             text_bytes: total_bytes - image_bytes,
             image_bytes,
+            image_borrows_text: true,
         }
     }
 
@@ -88,6 +94,8 @@ pub struct RetainedHistory {
     text_lines: usize,
     head_evicted: bool,
     image_bytes: usize,
+    /// Front records of `images` whose group was already reduced to a thumbnail, or cannot be.
+    shrunk_images: usize,
     units: Vec<Unit>,
 }
 
@@ -110,6 +118,7 @@ impl RetainedHistory {
             text_lines: 0,
             head_evicted: false,
             image_bytes: 0,
+            shrunk_images: 0,
             units: Vec::new(),
         }
     }
@@ -257,6 +266,7 @@ impl RetainedHistory {
         self.text_lines = 0;
         self.head_evicted = false;
         self.image_bytes = 0;
+        self.shrunk_images = 0;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -437,7 +447,15 @@ impl RetainedHistory {
                 None => break,
             }
         }
-        while self.image_bytes > self.budget.image_bytes {
+        let borrowed = if self.budget.image_borrows_text {
+            self.budget.text_bytes.saturating_sub(self.text_bytes)
+        } else {
+            0
+        };
+        let image_budget = self.budget.image_bytes.saturating_add(borrowed);
+        // Pixels go before pictures: the oldest full-size images become thumbnails first.
+        while self.image_bytes > image_budget && self.shrink_next_image() {}
+        while self.image_bytes > image_budget {
             match self.images.pop_front() {
                 Some(record) => {
                     self.image_bytes -= record.bytes.len();
@@ -453,10 +471,40 @@ impl RetainedHistory {
                         let part = self.images.pop_front().expect("front image part exists");
                         self.image_bytes -= part.bytes.len();
                     }
+                    // Eviction starts only once every image has been through the shrink pass.
+                    self.shrunk_images = self.images.len();
                 }
                 None => break,
             }
         }
+    }
+
+    /// Reduces the oldest full-size image to a thumbnail. `false` once none is left.
+    fn shrink_next_image(&mut self) -> bool {
+        let first = self.shrunk_images;
+        let Some(group) = self.images.get(first).map(|record| record.image_group) else {
+            return false;
+        };
+        let parts = self
+            .images
+            .range(first..)
+            .take_while(|record| record.image_group == group)
+            .count();
+        let whole: Vec<u8> = self
+            .images
+            .range(first..first + parts)
+            .flat_map(|record| record.bytes.iter().copied())
+            .collect();
+        if let Some(small) = super::image_thumbnail::thumbnail(&whole) {
+            self.image_bytes = self.image_bytes - whole.len() + small.len();
+            // The parts keep their records, so replay order and sequences are unchanged.
+            for record in self.images.range_mut(first + 1..first + parts) {
+                record.bytes = Vec::new();
+            }
+            self.images[first].bytes = small;
+        }
+        self.shrunk_images += parts;
+        true
     }
 }
 
@@ -774,6 +822,58 @@ mod tests {
     }
 
     #[test]
+    fn an_image_past_the_budget_becomes_a_thumbnail_before_any_image_is_lost() {
+        use base64::Engine as _;
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 640, 480);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut seed = 1u32;
+        let noise: Vec<u8> = (0..640 * 480 * 3)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&noise).unwrap();
+        writer.finish().unwrap();
+        let payload = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (head, tail) = payload.split_at(4096);
+        let image = |id: u32| {
+            format!("\x1b_Ga=T,f=100,i={id},c=40,r=20,m=1;{head}\x1b\\\x1b_Gm=0;{tail}\x1b\\")
+        };
+        let mut retained = RetainedHistory::new(RetentionBudget {
+            text_bytes: 4096,
+            image_bytes: payload.len() * 2,
+            image_borrows_text: false,
+        });
+        retained.push(1, image(1).as_bytes());
+        retained.push(2, b"between\r\n");
+        retained.push(3, image(2).as_bytes());
+
+        assert!(retained.image_bytes() <= payload.len() * 2);
+        let replay: Vec<u8> = retained
+            .records()
+            .iter()
+            .flat_map(|(_, bytes)| bytes.iter().copied())
+            .collect();
+        let at = |needle: &str| {
+            replay
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes())
+        };
+        let first = at("a=T,f=100,i=1,c=40,r=20").expect("the first image is still there");
+        let text = at("between").expect("text");
+        let second = at("i=2,c=40,r=20").expect("the second image");
+        assert!(first < text && text < second);
+        assert!(text - first < payload.len() / 2, "the older image shrank");
+        assert!(
+            replay.ends_with(format!("{tail}\x1b\\").as_bytes()),
+            "the newest did not"
+        );
+    }
+
+    #[test]
     fn eviction_removes_whole_front_groups_and_preserves_later_images_and_text() {
         let first = b"\x1b_Ga=T,m=1;AAAA\x1b\\";
         let last = b"\x1b_Gm=0;BBBB\x1b\\";
@@ -782,6 +882,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 4096,
             image_bytes: first.len() + last.len() + second.len(),
+            image_borrows_text: false,
         });
         retained.push(1, first);
         retained.push(2, b"INTERLEAVED\r\n");
@@ -819,6 +920,7 @@ mod tests {
         let budget = RetentionBudget {
             text_bytes: 4096,
             image_bytes: first.len() + last.len() + later.len(),
+            image_borrows_text: false,
         };
         let mut original = RetainedHistory::new(budget);
         original.push(1, first);
@@ -848,6 +950,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 4096,
             image_bytes: 4096,
+            image_borrows_text: false,
         });
         let first = b"\x1b_Ga=T,f=24,s=2,v=1,m=1;/wAA\x1b\\";
         let middle = b"KEEP\r\n\x1b[3;4H";
@@ -925,6 +1028,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 64 * 1024,
             image_bytes: 4096,
+            image_borrows_text: false,
         });
         for index in 0..8u64 {
             let base = 1 + index * 3;
@@ -952,6 +1056,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 4096,
             image_bytes: 8192,
+            image_borrows_text: false,
         });
         retained.push(1, b"BEFORE\r\n");
         retained.push(2, &kitty_multipart(64, 4096));
@@ -970,6 +1075,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 4096,
             image_bytes: 16 * 1024,
+            image_borrows_text: false,
         });
         retained.push(1, b"OLDEST\r\n");
         for index in 0..10u64 {
@@ -993,6 +1099,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 512,
             image_bytes: 4096,
+            image_borrows_text: false,
         });
         retained.push(1, b"\x1b[?2004h\x1b[38;5;196mstart\r\n");
         for sequence in 0..200u64 {
@@ -1026,6 +1133,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 4096,
             image_bytes: 8192,
+            image_borrows_text: false,
         });
 
         // When: one image far past its own budget is streamed between two text lines.
@@ -1048,6 +1156,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 1024,
             image_bytes: 64 * 1024,
+            image_borrows_text: false,
         });
         retained.push(1, &kitty(2048));
 
@@ -1071,6 +1180,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 64 * 1024,
             image_bytes: 64 * 1024,
+            image_borrows_text: false,
         });
         retained.push(1, b"A");
         retained.push(2, &kitty(16));
@@ -1134,6 +1244,7 @@ mod tests {
         let budget = RetentionBudget {
             text_bytes: 64,
             image_bytes: 64,
+            image_borrows_text: false,
         };
         let max_unit = budget.max_unit_bytes();
         let mut retained = RetainedHistory::new(budget);
@@ -1157,6 +1268,7 @@ mod tests {
             RetentionBudget {
                 text_bytes: 1024 * 1024,
                 image_bytes: 4096,
+                image_borrows_text: false,
             },
             10,
         );
@@ -1201,6 +1313,7 @@ mod tests {
             RetentionBudget {
                 text_bytes: 64,
                 image_bytes: 4096,
+                image_borrows_text: false,
             },
             10_000,
         );
@@ -1355,6 +1468,7 @@ mod tests {
         let mut retained = RetainedHistory::new(RetentionBudget {
             text_bytes: 8,
             image_bytes: 4096,
+            image_borrows_text: false,
         });
         retained.push(1, b"\xc3\xa9");
         retained.push(2, b"\xa9 tail\r\n");
@@ -1414,6 +1528,7 @@ mod tests {
             RetentionBudget {
                 text_bytes: 4096,
                 image_bytes: 4096,
+                image_borrows_text: false,
             },
             4,
         );
@@ -1423,5 +1538,25 @@ mod tests {
         let replayed = retained.replay();
         assert!(replayed.windows(4).any(|w| w == b"\x1b[6n"));
         assert!(replayed.windows(7).any(|w| w == b"newest\r"));
+    }
+
+    #[test]
+    fn images_fill_the_room_text_leaves_and_give_it_back() {
+        let total = 100 * 1024;
+        let budget = RetentionBudget::from_total(total);
+        let mut retained = RetainedHistory::new(budget);
+        let image = kitty(budget.image_bytes / 2);
+        for sequence in 1..=4u64 {
+            retained.push(sequence, &image);
+        }
+        assert_eq!(retained.image_bytes(), 4 * image.len());
+
+        for sequence in 0..4000u64 {
+            retained.push(5 + sequence, format!("line-{sequence:058}\r\n").as_bytes());
+        }
+        // Eviction takes whole records, so text may sit just under its share.
+        assert!(retained.image_bytes() <= 2 * image.len());
+        assert!(retained.text_bytes() > budget.text_bytes / 2);
+        assert!(retained.text_bytes() + retained.image_bytes() <= total);
     }
 }
