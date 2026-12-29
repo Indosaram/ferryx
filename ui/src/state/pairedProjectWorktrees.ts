@@ -35,7 +35,6 @@ export async function listPairedProjectWorktrees(project: RegisteredProject): Pr
   let attempts = 0;
   for (;;) {
     try {
-      await adapter.capabilities();
       const inventory = await adapter.projects();
       const metadata = inventory.projects.find(row => row.workspaceId === project.workspaceId);
       if (!metadata && inventory.completeness === "complete" && !inventory.unavailableWorkspaceIds.includes(project.workspaceId)) {

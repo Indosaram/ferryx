@@ -74,7 +74,6 @@ async function readSharedLayouts(backendSessionId: string, place: SessionPlace):
   const { remoteWorkspaceId } = project;
   if (!generation || !remoteWorkspaceId) throw new Error("The paired computer is not available");
   const adapter = createPairedDaemonProjectAdapter({ hostId, generation });
-  await adapter.capabilities();
   // The owner's document names its own session, never this computer's proxy id for it.
   const owner = await invoke<string | null>("cmd_paired_session_owner", { sessionId: backendSessionId });
   if (!owner) throw new Error("The owner's session id is not known");

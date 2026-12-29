@@ -167,7 +167,6 @@ export const desktopAccountProjectIdentityDependencies: AccountProjectIdentityDe
   closeSessionsSupported: () => projectCloseSessionsSupported(),
   async hostProjects(host) {
     const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation });
-    await adapter.capabilities();
     return (await adapter.projects()).projects;
   },
   async remoteSshProjects() {

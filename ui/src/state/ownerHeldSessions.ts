@@ -56,7 +56,6 @@ export async function ownerHeldSessions(
     const host = hostId ? readyPairedHost(remoteHostStore.getState(), hostId) : null;
     if (!host || !project?.remoteWorkspaceId) return null;
     const owner = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation });
-    await owner.capabilities();
     const answer = await owner.sessions(project.remoteWorkspaceId);
     if (answer.completeness !== "complete") return null;
     const rows = new Map(answer.sessions.map((row) => [row.target.sessionId, row] as const));

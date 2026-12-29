@@ -145,7 +145,7 @@ const retries = new Map<string, Promise<void>>();
  */
 export function pairedPaneRetry(
   session: TerminalSession,
-  ownerFor: (hostId: string) => Pick<PairedDaemonProjectAdapter, "capabilities" | "restorePane"> | null = pairedOwner,
+  ownerFor: (hostId: string) => Pick<PairedDaemonProjectAdapter, "restorePane"> | null = pairedOwner,
 ): (() => Promise<void>) | null {
   const startup = resolvePairedStartup(session.workspaceId);
   const hostId = startup?.kind === "pairedDaemon" ? startup.hostId : null;
@@ -158,7 +158,6 @@ export function pairedPaneRetry(
       retry = (async () => {
         const owner = ownerFor(hostId);
         if (!owner) throw new Error("The computer that owns this pane is not connected.");
-        await owner.capabilities();
         await owner.restorePane(ownerSessionId);
       })().finally(() => retries.delete(key));
       retries.set(key, retry);
@@ -300,7 +299,6 @@ async function readUnattachedPanes(
   if (panes.length === 0) return;
   const owner = (context.ownerFor ?? pairedOwner)(hostId);
   if (!owner) return;
-  await owner.capabilities();
   const list = await owner.sessions();
   // A pane the list does not name asks again before it is lost; those lists are shared as well.
   const shared = { ...owner, sessions: coalesceListCalls(() => owner.sessions()) };

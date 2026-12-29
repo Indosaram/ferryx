@@ -236,6 +236,20 @@ it("gives a terminal opened on a phone one tab on both desktops, also when they 
   for (const window of windows) expect(window.tabs()).toEqual(["near", "tab:owner-pty-phone"]);
 });
 
+it("moves a tab on both desktops when one of them reorders it", async () => {
+  const shown = { first: paneOf("pty-1"), second: paneOf("pty-2") };
+  const owner = ownerMachine({ running: ["pty-1", "pty-2"], tabs: [sharedTab("first", "pty-1"), sharedTab("second", "pty-2")] });
+  const one = desktop(shown);
+  const two = desktop(shown);
+  await settle();
+
+  one.update((state) => ({ ...state, layout: layoutReducer(state.layout, { type: "REORDER_TAB", tabId: "second", targetIndex: 0 }) }));
+  await settle();
+
+  expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["second", "first"]);
+  for (const window of [one, two]) expect(window.tabs()).toEqual(["second", "first"]);
+});
+
 it("goes on in both directions after the connection was lost and came back", async () => {
   const owner = ownerMachine({ running: ["pty-1"] });
   const one = desktop({ first: paneOf("pty-1") });

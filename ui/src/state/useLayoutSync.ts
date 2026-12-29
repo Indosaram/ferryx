@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
-import {
-  createPairedDaemonProjectAdapter,
-  PairedOperationError,
-  type PairedDaemonProjectAdapter,
-} from "../lib/pairedDaemonProject";
+import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { mapLimit } from "../lib/mapLimit";
@@ -152,35 +148,6 @@ function pairedTransport(
   };
 }
 
-/** How long an owner that refuses what layout sync needs is taken at its word before it is asked again. */
-const UNSUPPORTED_RECHECK_MS = 30_000;
-
-/**
- * `adapter` with the owner asked what it supports before the operations layout sync uses: the adapter
- * refuses every one of them until then. An answer holds until an operation fails, so an owner that was
- * away or was replaced is asked again by the next attempt.
- */
-function negotiatingAdapter(adapter: PairedDaemonProjectAdapter): PairedDaemonProjectAdapter {
-  let asked: { answer: Promise<unknown>; at: number } | null = null;
-  const admitted = async <Result,>(operation: () => Promise<Result>): Promise<Result> => {
-    const asking = asked ??= { answer: adapter.capabilities(), at: Date.now() };
-    try {
-      await asking.answer;
-      return await operation();
-    } catch (error) {
-      const refused = error instanceof PairedOperationError && error.code === "UNSUPPORTED_CAPABILITY";
-      if (asked === asking && (!refused || Date.now() - asking.at >= UNSUPPORTED_RECHECK_MS)) asked = null;
-      throw error;
-    }
-  };
-  return {
-    ...adapter,
-    sessions: (...args) => admitted(() => adapter.sessions(...args)),
-    layoutGet: (...args) => admitted(() => adapter.layoutGet(...args)),
-    layoutPut: (...args) => admitted(() => adapter.layoutPut(...args)),
-  };
-}
-
 /**
  * The paired adapter, pinned to the pairing generation this render saw. A new adapter means a
  * new generation, and the loop must restart because every operation is gated on it.
@@ -191,7 +158,7 @@ export function usePairedLayoutAdapter(project: RegisteredProject): PairedDaemon
   const hostId = target?.hostId;
   const generation = hostId ? hosts[hostId]?.generation : undefined;
   return useMemo(
-    () => (hostId && generation ? negotiatingAdapter(createPairedDaemonProjectAdapter({ hostId, generation })) : null),
+    () => (hostId && generation ? createPairedDaemonProjectAdapter({ hostId, generation }) : null),
     [hostId, generation],
   );
 }

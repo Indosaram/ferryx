@@ -2,7 +2,7 @@
 // the unread and needs-input marks every desktop of that owner shares.
 import { useSyncExternalStore } from "react";
 
-import { createPairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
+import { createPairedDaemonProjectAdapter, PairedOperationError } from "../lib/pairedDaemonProject";
 import { workspaceViewGet, workspaceViewPut, type RegisteredProject } from "../lib/tauri";
 import type { PaneMarkRead, WorkspaceView } from "../lib/workspaceView";
 import type { RemoteHostState } from "./remoteHostStore";
@@ -41,7 +41,10 @@ type Follow = {
   readonly ownerKey: string;
   readonly transport: WorkspaceViewTransport;
   view?: WorkspaceView;
-  /** A dropped order shown while its write is in flight. */
+  /** Settles with the owner's first answer, or when the follow stops. */
+  readonly answered: Promise<void>;
+  readonly noteAnswered: () => void;
+  /** A dropped order shown while its write waits or is in flight. */
   pendingOrder?: string[];
   writes: Promise<void>;
   importing: boolean;
@@ -98,6 +101,7 @@ export function createWorkspaceViewStore() {
         if (!view) {
           follow.view = undefined;
           after = undefined;
+          follow.noteAnswered();
           publish();
           await pause(follow, UNSUPPORTED_REPROBE_MS);
           continue;
@@ -107,6 +111,7 @@ export function createWorkspaceViewStore() {
         backoff = MIN_POLL_INTERVAL_MS;
         if (!unchanged) {
           follow.view = view;
+          follow.noteAnswered();
           publish();
         } else if (Date.now() - startedAt < MIN_POLL_INTERVAL_MS) {
           await pause(follow, MIN_POLL_INTERVAL_MS);
@@ -123,6 +128,7 @@ export function createWorkspaceViewStore() {
   const stop = (follow: Follow) => {
     follow.stopped = true;
     follow.wake?.();
+    follow.noteAnswered();
   };
 
   /** Compare-and-set, rebuilt against the returned document after a conflict. Ordered per workspace. */
@@ -168,9 +174,13 @@ export function createWorkspaceViewStore() {
       }
       for (const [workspaceId, owner] of wanted) {
         if (follows.has(workspaceId)) continue;
+        let noteAnswered = () => {};
+        const answered = new Promise<void>((resolve) => { noteAnswered = resolve; });
         const follow: Follow = {
           ownerKey: owner.ownerKey,
           transport: owner.connect(),
+          answered,
+          noteAnswered,
           writes: Promise.resolve(),
           importing: false,
           stopped: false,
@@ -181,15 +191,19 @@ export function createWorkspaceViewStore() {
       if (dropped) publish();
     },
 
-    /** A drag. Ignored without an owner order: an older owner, or a hub holds it. */
+    /**
+     * A drag. Ignored without an owner order: an older owner, or a hub holds it. One made before the
+     * owner's first answer is kept and sent after it.
+     */
     async reorder(workspaceId: string, rowKeys: readonly string[]): Promise<void> {
       const follow = follows.get(workspaceId);
-      if (!follow?.view?.worktreeOrder) return;
+      if (!follow || (follow.view && !follow.view.worktreeOrder)) return;
       // The owner refuses repeated keys.
       const keys = [...new Set(rowKeys)];
       follow.pendingOrder = keys;
       publish();
       try {
+        if (!follow.view) await follow.answered;
         await write(follow, (view) => (view.worktreeOrder ? { worktreeOrder: keys, read: [] } : null));
       } finally {
         if (follow.pendingOrder === keys) {
@@ -268,14 +282,14 @@ function localViewTransport(workspaceId: string): WorkspaceViewTransport {
 
 function pairedViewTransport(hostId: string, generation: string, remoteWorkspaceId: string): WorkspaceViewTransport {
   const adapter = createPairedDaemonProjectAdapter({ hostId, generation });
-  let supported = false;
   return {
     async read(afterRevision) {
-      if (!supported) {
-        supported = (await adapter.capabilities()).capabilities.includes("workspaceViewV1");
-        if (!supported) return null;
+      try {
+        return await adapter.viewGet(remoteWorkspaceId, afterRevision);
+      } catch (error) {
+        if (error instanceof PairedOperationError && error.code === "UNSUPPORTED_CAPABILITY") return null;
+        throw error;
       }
-      return adapter.viewGet(remoteWorkspaceId, afterRevision);
     },
     write: (baseRevision, change) => adapter.viewPut(remoteWorkspaceId, baseRevision, change),
   };

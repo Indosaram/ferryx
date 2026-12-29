@@ -93,7 +93,8 @@ function mappedProjects(value: unknown, hostId: string) {
   return { ...list, projects: raw.projects.map(row => pairedProject(row, hostId)),
     unavailableWorkspaceIds: list.unavailableWorkspaceIds.map(desktopId) };
 }
-const requiredCapability = {
+type AdmittedOperation = Exclude<PairedHostOperation, { kind: "capabilities" }>;
+const requiredCapability: Record<AdmittedOperation["kind"], string> = {
   directories: "directoryBrowseV1", discoverRepos: "repoDiscoveryV1", projects: "machineWorkspaceV1", registerProject: "machineWorkspaceV1",
   unregisterProject: "machineWorkspaceV1", worktrees: "managedWorktreesV1", worktreeStatus: "managedWorktreesV1",
   createWorktree: "managedWorktreesV1", deleteWorktree: "managedWorktreesV1", sessions: "terminalCreateV1",
@@ -141,7 +142,23 @@ function safeError(value: unknown): PairedOperationError {
     return new PairedOperationError(parsed.code, parsed.retryable, parsed.requestId, parsed.details, native.ambiguous === true);
   } catch { return new PairedOperationError("PAIRED_HOST_UNAVAILABLE"); }
 }
-/** Captured owner only. No active-host routing, credential access, retries, or UI feature enablement. */
+/** How long an owner that lacks a capability is taken at its word before it is asked again. */
+const UNSUPPORTED_RECHECK_MS = 30_000;
+type Capabilities = ReturnType<typeof capabilities>;
+/** One question about what the owner supports; `value` is set once it was answered. */
+type Asked = { answer: Promise<Capabilities>; at: number; isSettled: boolean; value?: Capabilities };
+/**
+ * The owner's own final answer about one request, such as a session it does not know. Every other
+ * failure may mean the owner went away or was replaced, so what it supports is asked again.
+ */
+function isOwnerVerdict(error: unknown): boolean {
+  return error instanceof PairedOperationError && error.requestId !== undefined && !error.retryable
+    && !error.ambiguous && error.code !== "UNSUPPORTED_CAPABILITY";
+}
+/**
+ * Captured owner only. No active-host routing, credential access, retries, or UI feature enablement.
+ * The adapter itself asks the owner what it supports before the first operation; callers need not.
+ */
 export function createPairedDaemonProjectAdapter(
   context: PairedHostContext,
   dependencies: { store?: RemoteHostStore; invoke?: PairedHostInvoke; isNative?: () => boolean } = {},
@@ -150,7 +167,7 @@ export function createPairedDaemonProjectAdapter(
   const store = dependencies.store ?? remoteHostStore;
   const native = dependencies.isNative ?? isTauri;
   const call = dependencies.invoke ?? ((command, args) => invoke<unknown>(command, args));
-  let negotiated: ReturnType<typeof capabilities> | undefined;
+  let asked: Asked | undefined;
   function current() {
     if (!native() || store.getState().nativeStatus !== "ready") return invalid("NATIVE_CONTEXT_REQUIRED");
     const host = store.getState().hosts[hostId];
@@ -159,12 +176,46 @@ export function createPairedDaemonProjectAdapter(
     if (!host.machineId) return invalid("NATIVE_CONTEXT_REQUIRED");
     return host;
   }
-  async function execute<T>(operation: PairedHostOperation, parse: (value: unknown, kind: string) => T): Promise<T> {
-    // A rolled-back or incompatible peer must not inherit earlier admission.
-    if (operation.kind === "capabilities") negotiated = undefined;
+  /** Asks the owner now; every operation started from here on waits for this answer. */
+  function ask(): Asked {
+    const answer = perform({ kind: "capabilities" }, value => {
+      const result = capabilities(value);
+      // Unknown capabilities are additive host features; admission is enforced per operation below.
+      if (result.accessScope !== "machine" || result.permission !== "control") return invalid("UNSUPPORTED_CAPABILITY");
+      return result;
+    });
+    const asking: Asked = { answer, at: Date.now(), isSettled: false };
+    asked = asking;
+    answer.then(value => {
+      Object.assign(asking, { value, at: Date.now(), isSettled: true });
+      notePaneContinuitySupport(hostId, value.capabilities);
+    }, (error: unknown) => {
+      asking.isSettled = true;
+      const isRefusal = error instanceof PairedOperationError && error.code === "UNSUPPORTED_CAPABILITY";
+      if (!isRefusal && asked === asking) asked = undefined;
+    });
+    return asking;
+  }
+  /** The answer that allows `needed`; throws when the owner does not offer all of it. */
+  async function admit(needed: readonly string[]): Promise<Asked> {
+    const allows = (value: Capabilities | undefined) => needed.every(name => value?.capabilities.includes(name));
+    if (asked?.isSettled && !allows(asked.value) && Date.now() - asked.at >= UNSUPPORTED_RECHECK_MS) asked = undefined;
+    const asking = asked ?? ask();
+    if (!allows(asking.value ?? await asking.answer)) return invalid("UNSUPPORTED_CAPABILITY");
+    return asking;
+  }
+  async function execute<T>(operation: AdmittedOperation, parse: (value: unknown, kind: string) => T): Promise<T> {
+    const isContinue = operation.kind === "createSession" && operation.request.startup.kind === "agentContinue";
+    const asking = await admit([requiredCapability[operation.kind], ...(isContinue ? ["terminalContinueV1"] : [])]);
+    try {
+      return await perform(operation, parse);
+    } catch (error) {
+      if (asked === asking && !isOwnerVerdict(error)) asked = undefined;
+      throw error;
+    }
+  }
+  async function perform<T>(operation: PairedHostOperation, parse: (value: unknown, kind: string) => T): Promise<T> {
     const host = current();
-    if (operation.kind !== "capabilities" && (!negotiated || !negotiated.capabilities.includes(requiredCapability[operation.kind]))) return invalid("UNSUPPORTED_CAPABILITY");
-    if (operation.kind === "createSession" && operation.request.startup.kind === "agentContinue" && !(negotiated && negotiated.capabilities.includes("terminalContinueV1"))) return invalid("UNSUPPORTED_CAPABILITY");
     if (operation.kind === "operation") json("operation", { state: "pending", requestId: operation.requestId });
     if ("workspaceId" in operation && operation.workspaceId !== undefined) remoteId(operation.workspaceId);
     // The host reads revisions as JSON numbers; a decimal string is refused before it leaves the desktop.
@@ -210,14 +261,8 @@ export function createPairedDaemonProjectAdapter(
   }
   return {
     context: Object.freeze({ hostId, generation }),
-    capabilities: () => execute({ kind: "capabilities" }, value => {
-      const result = capabilities(value);
-      // Unknown capabilities are additive host features; admission is enforced per operation above.
-      if (result.accessScope !== "machine" || result.permission !== "control") return invalid("UNSUPPORTED_CAPABILITY");
-      negotiated = result;
-      notePaneContinuitySupport(hostId, result.capabilities);
-      return result;
-    }),
+    /** The owner's current answer, for a caller that reads it; a question already under way is shared. */
+    capabilities: () => (asked && !asked.isSettled ? asked : ask()).answer,
     directories: (path?: string, includeHidden = false) => execute({ kind: "directories", path, includeHidden }, directories),
     discoverRepos: (path?: string, options: { depth?: number; includeHidden?: boolean } = {}) => {
       if (options.depth !== undefined && (!Number.isInteger(options.depth) || options.depth < 1 || options.depth > 4)) return Promise.reject(new PairedOperationError("INVALID_REQUEST"));

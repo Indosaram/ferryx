@@ -109,16 +109,62 @@ describe("paired desktop operation boundary", () => {
     await rejected;
   }, 2000);
 
-  it("requires native context and negotiated capabilities before dispatch", async () => {
+  it("requires native context before dispatch", async () => {
     const s = setup();
-    await expect(s.adapters[0].projects()).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
     const browser = createPairedDaemonProjectAdapter(s.hosts[0], { store: s.store, invoke: s.invoke, isNative: () => false });
     await expect(browser.capabilities()).rejects.toMatchObject({ code: "NATIVE_CONTEXT_REQUIRED" });
     expect(s.invoke).not.toHaveBeenCalled();
   });
+  const kindsOf = (invoke: { mock: { calls: [string, { request: PairedHostOperationRequest }][] } }) =>
+    invoke.mock.calls.map(([, { request }]) => request.operation.kind);
+  it("asks once what the owner supports for all the operations that start before it answers", async () => {
+    const s = setup();
+    await Promise.all([s.adapters[0].worktrees("project-a"), s.adapters[0].sessions("project-a")]);
+    await s.adapters[0].sessions("project-a");
+    expect(kindsOf(s.invoke)).toEqual(["capabilities", "worktrees", "sessions", "sessions"]);
+  });
+  it("runs an operation started while the owner is asked again", async () => {
+    const s = setup();
+    await s.adapters[0].capabilities();
+    const again = s.adapters[0].capabilities();
+    await expect(s.adapters[0].sessions("project-a")).resolves.toEqual(fixture("sessions"));
+    await again;
+    expect(kindsOf(s.invoke)).toEqual(["capabilities", "capabilities", "sessions"]);
+  });
+  it("asks again after a lost connection, but not after the owner's own refusal", async () => {
+    const s = setup();
+    await s.adapters[0].sessions("project-a");
+    const refusal = fixture("error");
+    if (!("error" in refusal) || !refusal.error) throw new Error("Missing error");
+    const missing = { error: { ...refusal.error, code: "SESSION_NOT_FOUND", retryable: false } };
+    s.respond(async () => { throw missing; });
+    await expect(s.adapters[0].sessions("project-a")).rejects.toMatchObject({ code: "SESSION_NOT_FOUND" });
+    s.respond(async () => { throw new Error("connection lost"); });
+    await expect(s.adapters[0].sessions("project-a")).rejects.toMatchObject({ code: "PAIRED_HOST_UNAVAILABLE" });
+    s.respond(async () => fixture("sessions"));
+    await s.adapters[0].sessions("project-a");
+    expect(kindsOf(s.invoke)).toEqual(["capabilities", "sessions", "sessions", "sessions", "capabilities", "sessions"]);
+  });
+  it("finds a capability its owner gained, half a minute after it was refused", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = setup();
+      let supported: string[] = [];
+      const invoke = vi.fn(async (_command: "paired_host_operation", { request }: { request: PairedHostOperationRequest }) => ({
+        hostId: request.hostId, generation: request.generation, result: { kind: request.operation.kind,
+          data: request.operation.kind === "capabilities" ? { ...fixture("capabilities"), capabilities: supported } : fixture(request.operation.kind) } }));
+      const a = createPairedDaemonProjectAdapter(s.hosts[0], { store: s.store, invoke, isNative: () => true });
+      await expect(a.sessions("project-a")).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
+      supported = ["terminalCreateV1"];
+      await expect(a.sessions("project-a")).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
+      vi.setSystemTime(Date.now() + 30_000);
+      await expect(a.sessions("project-a")).resolves.toEqual(fixture("sessions"));
+      expect(kindsOf(invoke)).toEqual(["capabilities", "capabilities", "sessions"]);
+    } finally { vi.useRealTimers(); }
+  });
   it.each(["generation", "hostId", "kind", "machineId", "accessScope", "permission"])("rejects invalid capability %s", async field => {
     const s = setup();
-    const invoke = vi.fn(async () => ({ hostId: field === "hostId" ? s.hosts[1].hostId : s.hosts[0].hostId,
+    const invoke = vi.fn(async (_command: "paired_host_operation", _args: { request: PairedHostOperationRequest }) => ({ hostId: field === "hostId" ? s.hosts[1].hostId : s.hosts[0].hostId,
       generation: field === "generation" ? "8" : "7", result: {
         kind: field === "kind" ? "projects" : "capabilities", data: { ...fixture("capabilities"),
           ...(field === "machineId" ? { machineId: "machine-b" } : {}),
@@ -126,8 +172,8 @@ describe("paired desktop operation boundary", () => {
           ...(field === "permission" ? { permission: "view" } : {}) } } }));
     const a = createPairedDaemonProjectAdapter(s.hosts[0], { store: s.store, invoke, isNative: () => true });
     await expect(a.capabilities()).rejects.toThrow();
-    await expect(a.projects()).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
-    expect(invoke).toHaveBeenCalledTimes(1);
+    await expect(a.projects()).rejects.toThrow();
+    expect(new Set(kindsOf(invoke))).toEqual(new Set(["capabilities"]));
   });
   it("admits the live daas capability set, including capabilities this client does not use", async () => {
     const s = setup();
@@ -185,7 +231,7 @@ describe("paired desktop operation boundary", () => {
     await expect(s.adapters[0].registerProject({ requestId, repoPath: "/app" })).rejects.toMatchObject({ code: "HOST_UNAVAILABLE", requestId, retryable: true });
     s.respond(async () => { throw "<html>Bearer secret</html>"; });
     await expect(s.adapters[0].projects()).rejects.toMatchObject({ message: "PAIRED_HOST_UNAVAILABLE" });
-    expect(s.invoke).toHaveBeenCalledTimes(3);
+    expect(kindsOf(s.invoke).filter(kind => kind !== "capabilities")).toEqual(["registerProject", "projects"]);
   });
   it("exposes directory, worktree, session and reconciliation parsers", async () => {
     const s = setup(); await s.adapters[0].capabilities();

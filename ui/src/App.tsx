@@ -735,8 +735,6 @@ function useTargetHostPlatform(project: RegisteredProject): string | null {
     // A different host, or a re-pair (new generation), never inherits the previous answer.
     setPairedPlatform(null);
     if (!pairedHostId || !pairedGeneration) return;
-    // Its own adapter: negotiating on the layout-sync adapter would clear that adapter's
-    // admission, so a failed probe here could strand layout sync on UNSUPPORTED_CAPABILITY.
     const adapter = createPairedDaemonProjectAdapter({ hostId: pairedHostId, generation: pairedGeneration });
     let cancelled = false;
     void adapter.capabilities().then(

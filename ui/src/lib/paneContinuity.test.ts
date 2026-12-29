@@ -25,8 +25,8 @@ describe("pane continuity reasons", () => {
     expect(ended("interrupted")).not.toBe(ended("failed"));
   });
 
-  it("refuses Retry only for an agent the daemon can never resume", () => {
-    expect(REASONS.filter((reason) => !canRetryPane({ state: "failed", owned: true, reason }))).toEqual(["agentNotResumable"]);
+  it("refuses Retry only for an agent the daemon can never resume and a pane that ended while its owner ran on", () => {
+    expect(REASONS.filter((reason) => !canRetryPane({ state: "failed", owned: true, reason }))).toEqual(["agentNotResumable", "endedByOwner"]);
     expect(canRetryPane({ state: "restored", owned: true })).toBe(false);
   });
 });
