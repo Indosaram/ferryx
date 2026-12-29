@@ -210,9 +210,14 @@ async fn a_pane_credential_reaches_no_remote_desktop_or_browser_tool_of_the_hub(
         "{names:?}"
     );
     for tool in ["rd.status", "rd.act", "rd.screenshot", "browser.navigate"] {
-        let refused = call(&hub, &secret, Some(tool), json!({"kind": "click", "x": 1, "y": 1}))
-            .await
-            .expect_err(tool);
+        let refused = call(
+            &hub,
+            &secret,
+            Some(tool),
+            json!({"kind": "click", "x": 1, "y": 1}),
+        )
+        .await
+        .expect_err(tool);
         assert!(!refused.code.is_empty(), "{tool}: {refused:?}");
     }
     hub.tools

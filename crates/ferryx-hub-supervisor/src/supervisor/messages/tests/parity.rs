@@ -440,7 +440,11 @@ async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
         .unwrap();
     route.tick().await.unwrap();
     route
-        .submit(in_thread_from(OWNER, "o2", "I prefer pnpm for every project"))
+        .submit(in_thread_from(
+            OWNER,
+            "o2",
+            "I prefer pnpm for every project",
+        ))
         .await
         .unwrap();
     let sent = route
@@ -452,7 +456,10 @@ async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
 
     let taught = taught(&rig.pool).await;
     assert_eq!(
-        taught.iter().filter(|source| source.as_str() == "o2").count(),
+        taught
+            .iter()
+            .filter(|source| source.as_str() == "o2")
+            .count(),
         1,
         "{taught:?}"
     );
@@ -463,7 +470,12 @@ async fn a_queued_message_sent_now_teaches_and_is_owed_an_answer_once() {
     .await
     .unwrap();
     assert_eq!(owed, 1);
-    assert_eq!(obligation(&rig.pool, "o2").await.map(|(answered, _)| answered), Some(true));
+    assert_eq!(
+        obligation(&rig.pool, "o2")
+            .await
+            .map(|(answered, _)| answered),
+        Some(true)
+    );
     assert_eq!(
         route.message("o2").await.unwrap().unwrap().reply.as_deref(),
         Some("work done")

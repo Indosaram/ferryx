@@ -741,7 +741,10 @@ impl Messages {
         .await?;
         let mut messages = Vec::with_capacity(rows.len());
         // A fallback's row is shown inside the message it answers.
-        for row in rows.iter().filter(|row| !parity::is_fallback(&row.request_id)) {
+        for row in rows
+            .iter()
+            .filter(|row| !parity::is_fallback(&row.request_id))
+        {
             messages.push(self.view(row).await?);
         }
         Ok(messages)
@@ -2959,7 +2962,16 @@ async fn cancel_in(
         ));
     }
     let mut seen = HashSet::new();
-    post(conn, row, MessageState::Cancelled, None, None, None, &mut seen).await
+    post(
+        conn,
+        row,
+        MessageState::Cancelled,
+        None,
+        None,
+        None,
+        &mut seen,
+    )
+    .await
 }
 
 /// Queues the reply of `row` in the same transaction as its result: a messenger origin through

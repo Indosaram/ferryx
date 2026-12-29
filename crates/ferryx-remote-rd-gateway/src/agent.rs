@@ -445,17 +445,18 @@ impl RdAgentService {
         outcome: Option<&str>,
         resolved_by: &str,
     ) -> Result<RdHandoffRecord, RdError> {
-        let status =
-            match outcome.unwrap_or("completed").to_ascii_lowercase().as_str() {
-                "completed" | "done" => RdHandoffStatus::Completed,
-                "cancelled" | "canceled" => RdHandoffStatus::Cancelled,
-                other => return Err(RdError::new(
+        let status = match outcome.unwrap_or("completed").to_ascii_lowercase().as_str() {
+            "completed" | "done" => RdHandoffStatus::Completed,
+            "cancelled" | "canceled" => RdHandoffStatus::Cancelled,
+            other => {
+                return Err(RdError::new(
                     "INVALID_REQUEST",
                     format!(
                         "unsupported handoff outcome `{other}`; expected completed or cancelled"
                     ),
-                )),
-            };
+                ))
+            }
+        };
         let mut guard = self.handoff.lock();
         let Some(record) = guard.as_mut() else {
             return Err(RdError::new(
