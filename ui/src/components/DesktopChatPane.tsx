@@ -86,6 +86,8 @@ export interface DesktopChatPaneProps {
   readonly decorateMessages?: (messages: MobileChatWorkspaceProps["messages"]) => MobileChatWorkspaceProps["messages"];
   /** A conversation this person only reads. */
   readonly readOnly?: boolean;
+  /** See [`UseDesktopChatArgs.readsWithoutAgent`]. */
+  readonly readsWithoutAgent?: boolean;
   /** The Live conversation port; the desktop one when absent, none when null. */
   readonly voicePort?: VoiceCallPort | null;
 }
@@ -123,9 +125,10 @@ export function DesktopChatPane({
   decisionCards,
   decorateMessages,
   readOnly = false,
+  readsWithoutAgent,
   voicePort: ownVoicePort,
 }: DesktopChatPaneProps) {
-  const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging });
+  const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging, readsWithoutAgent });
   // A pane nobody pointed at is not the active one; a caller that says nothing gets the
   // single-pane behaviour (visible implies active).
   const paneActive = active ?? visible;

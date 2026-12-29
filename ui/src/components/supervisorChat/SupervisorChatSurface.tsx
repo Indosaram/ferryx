@@ -550,6 +550,8 @@ export function SupervisorChatSurface({
           <DesktopChatPane
             key={selected}
             session={paneSession}
+            // The hub reads its sessions itself; the agent's name may not be known yet.
+            readsWithoutAgent
             visible
             active={active}
             transport={transport}

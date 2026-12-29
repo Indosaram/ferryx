@@ -132,6 +132,11 @@ export interface UseDesktopChatArgs {
   /** History/prompt poll while visible and not exited; 0 disables polling. */
   readonly pollMs?: number;
   readonly fileStaging?: DesktopChatFileStaging;
+  /**
+   * The transport reads the chat by its session, not by the pane's agent (the supervisor's own
+   * sessions), so a session with no agent named is still read.
+   */
+  readonly readsWithoutAgent?: boolean;
 }
 
 export interface DesktopChatLane {
@@ -346,6 +351,7 @@ export function useDesktopChat({
   visible,
   pollMs = DESKTOP_CHAT_DEFAULT_POLL_MS,
   fileStaging,
+  readsWithoutAgent = false,
 }: UseDesktopChatArgs): DesktopChatLane {
   const exited = desktopChatSessionExited(session);
   const { hostId, ownerId, epoch } = identity;
@@ -446,7 +452,7 @@ export function useDesktopChat({
     const key = referenceTargetKey(t);
     if (lane.key !== key) return;
     // The host reads a chat by its agent; a pane with none would only ever be refused.
-    if (registryRef.current === null) {
+    if (registryRef.current === null && !readsWithoutAgent) {
       patch(key, (prev) => prev.warnings.includes(CHAT_NO_READER)
         ? prev
         : { ...prev, warnings: withWarning(prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED), CHAT_NO_READER) });
@@ -601,7 +607,7 @@ export function useDesktopChat({
     } finally {
       lane.reading = false;
     }
-  }, [isCurrent, patch]);
+  }, [isCurrent, patch, readsWithoutAgent]);
 
   useEffect(() => {
     if (!visible || targetKey === null) return;
