@@ -45,6 +45,7 @@ pub mod orchestration_view;
 pub mod owner_commands;
 pub mod owner_memory;
 pub mod ownership;
+pub mod pane_context;
 pub mod parts_finish;
 pub mod plan_parts;
 pub mod pr_lane;

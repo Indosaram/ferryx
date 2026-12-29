@@ -4649,6 +4649,7 @@ dependencies = [
  "ferryx-calendar",
  "ferryx-hub-lanes",
  "ferryx-hub-proto",
+ "ferryx-remote-chat",
  "futures-util",
  "libc",
  "regex",

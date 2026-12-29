@@ -24,15 +24,13 @@ use super::fap_host::{
     MCP_UNSUPPORTED,
 };
 use super::orchestration::{AgentAccounts, AgentHost, RunEnd, RunEvent, RunRequest};
-use super::panel_contract::WorkSource;
-use super::project_record::{named_projects, project_picture};
+use super::pane_context::{project_pictures, task_lines};
 use super::session_tools::FleetSource;
-use super::work_list::SqliteWorkList;
 use super::SupervisorRuntime;
 use crate::archive::write_private_file;
 use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
-use crate::supervisor::instructions::{PLAN_INSTRUCTIONS, SUPERVISOR_INSTRUCTIONS};
+use crate::supervisor::instructions::core_instructions;
 use crate::supervisor::scope::ConversationScope;
 use crate::usage::ModelCall;
 
@@ -46,14 +44,11 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a harness's model list is reused.
 const CATALOG_KEPT: Duration = Duration::from_secs(5 * 60);
 const CATALOGS_AT_ONCE: usize = 4;
-const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub const CORE_STOPPED: &str = "CORE_STOPPED";
 /// What a harness says when it has no default model and none was named.
 const HARNESS_NEEDS_MODEL: &str = "model_required";
 const RESTARTED: &str = "The hub restarted while you were handling this message. Do not repeat \
      anything you already did for it; finish it and answer.";
-const ROLE: &str = "You are the owner's supervisor. You answer the owner, and you get work done by \
-     registering it with the hub's orchestration tools; the hub's records are the truth about tasks.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -465,36 +460,6 @@ impl AgentCore {
         }
     }
 
-    /// The Project picture of every registered project `message` names; a failed read is
-    /// logged and leaves its picture out.
-    async fn project_pictures(&self, message: &str) -> Vec<String> {
-        let projects = match named_projects(&self.pool, message).await {
-            Ok(projects) if !projects.is_empty() => projects,
-            Ok(_) => return Vec::new(),
-            Err(error) => {
-                tracing::warn!(%error, "the projects an owner message names were not read");
-                return Vec::new();
-            }
-        };
-        let sessions = match self.fleet.get() {
-            Some(fleet) => fleet.list().await.unwrap_or_else(|error| {
-                tracing::warn!(%error, "the fleet was not read for a Project picture");
-                Vec::new()
-            }),
-            None => Vec::new(),
-        };
-        let now = chrono::Utc::now();
-        let mut pictures = Vec::with_capacity(projects.len());
-        for project in projects {
-            match project_picture(&self.pool, &sessions, &project, now).await {
-                Ok(Some(picture)) => pictures.push(picture),
-                Ok(None) => {}
-                Err(error) => tracing::warn!(%error, "a Project picture was not built"),
-            }
-        }
-        pictures
-    }
-
     /// The summary of the work found open at the last restart, for the one owner turn that
     /// takes it; a turn that fails gives it back.
     async fn take_recovery(&self) -> Option<String> {
@@ -581,7 +546,7 @@ impl AgentCore {
         mcp: bool,
         message: &str,
     ) -> Result<String> {
-        let mut out = format!("{ROLE}\n\n{SUPERVISOR_INSTRUCTIONS}\n{PLAN_INSTRUCTIONS}");
+        let mut out = core_instructions();
         if mcp {
             let names: Vec<&str> = tools
                 .mcp
@@ -596,17 +561,12 @@ impl AgentCore {
             out.push_str(&tools.cli_instructions);
             out.push('\n');
         }
-        let now = chrono::Utc::now().timestamp_millis();
-        let work = SqliteWorkList::new(self.pool.clone())
-            .list(now - DAY_MS)
-            .await?;
+        let work = task_lines(&self.pool).await?;
         if !work.is_empty() {
             out.push_str("\n## Tasks on record\n");
-            for item in work {
-                out.push_str(&format!(
-                    "- {} [{}] {}\n",
-                    item.goal_id, item.run_state, item.title
-                ));
+            for (_, line) in work {
+                out.push_str(&line);
+                out.push('\n');
             }
         }
         if !state.history.is_empty() {
@@ -686,13 +646,7 @@ impl AgentCore {
     async fn store_credential(&self, scope_key: &str, credential: String) -> Result<()> {
         let path = self.credential_path(scope_key);
         crate::running_bot::spawn_blocking(move || {
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            // Written beside and renamed, so an interrupted write never leaves half a secret.
-            let staged = path.with_extension(uuid::Uuid::new_v4().to_string());
-            write_private_file(&staged, credential.as_bytes())?;
-            std::fs::rename(&staged, &path)
+            replace_private_file(&path, credential.as_bytes())
         })
         .await
         .map_err(|error| HubError::message(format!("the tool credential: {error}")))??;
@@ -1150,6 +1104,17 @@ impl AgentCore {
     }
 }
 
+/// Replaces `path` with an owner-only file holding `content`. It is written beside and renamed,
+/// so an interrupted write never leaves half of it.
+pub(super) fn replace_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let staged = path.with_extension(uuid::Uuid::new_v4().to_string());
+    write_private_file(&staged, content)?;
+    std::fs::rename(&staged, path)
+}
+
 fn stopped(reason: impl std::fmt::Display) -> HubError {
     HubError::Agent {
         code: CORE_STOPPED,
@@ -1197,7 +1162,8 @@ impl AgentCore {
                 recovery = true;
                 context = format!("{}\n\n", summary.trim_end());
             }
-            for picture in self.project_pictures(&request.message).await {
+            let fleet = self.fleet.get().map(Arc::as_ref);
+            for (_, picture) in project_pictures(&self.pool, fleet, &request.message).await {
                 context.push_str(&picture);
                 context.push_str("\n\n");
             }
