@@ -10,8 +10,7 @@ use async_trait::async_trait;
 
 use super::super::super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::super::super::pane_host::{
-    Handover, LaunchedPane, PaneActivity, PaneError, PaneHost, PaneLaunch, PaneReading,
-    TurnOutcome,
+    Handover, LaunchedPane, PaneActivity, PaneError, PaneHost, PaneLaunch, PaneReading, TurnOutcome,
 };
 
 #[derive(Default)]
@@ -90,7 +89,12 @@ impl AgentPanes {
         self.settled.notify_waiters();
     }
 
-    fn follow(&self, session_id: String, request_id: String, mut events: tokio::sync::mpsc::Receiver<RunEvent>) {
+    fn follow(
+        &self,
+        session_id: String,
+        request_id: String,
+        mut events: tokio::sync::mpsc::Receiver<RunEvent>,
+    ) {
         let state = Arc::clone(&self.state);
         let settled = Arc::clone(&self.settled);
         crate::running_bot::spawn(async move {
@@ -245,7 +249,9 @@ impl PaneHost for AgentPanes {
                 model: pane.launch.model.clone(),
                 cwd: pane.launch.cwd.clone(),
                 prompt: text.to_owned(),
-                thread: conversation.map(str::to_owned).or_else(|| pane.thread.clone()),
+                thread: conversation
+                    .map(str::to_owned)
+                    .or_else(|| pane.thread.clone()),
                 image_paths: Vec::new(),
                 env: pane
                     .launch
@@ -365,10 +371,7 @@ impl PaneHost for AgentPanes {
         let thread = {
             let mut state = self.state();
             state.closed.push(session_id.to_owned());
-            state
-                .panes
-                .remove(session_id)
-                .and_then(|pane| pane.thread)
+            state.panes.remove(session_id).and_then(|pane| pane.thread)
         };
         self.settled.notify_waiters();
         if let Some(thread) = thread {

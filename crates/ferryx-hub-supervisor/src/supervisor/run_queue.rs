@@ -254,7 +254,11 @@ impl Workers {
     /// The agents installed on this computer, or why none can be listed now.
     pub async fn agents(&self) -> Result<Vec<HarnessInfo>, String> {
         let launcher = self.launcher().ok_or_else(|| NO_PANES.to_owned())?;
-        launcher.host().agents().await.map_err(|error| error.to_string())
+        launcher
+            .host()
+            .agents()
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -334,7 +338,9 @@ impl RunQueue {
             .close(session)
             .await
             .map_err(|error| error.to_string())?;
-        self.pane_closed(session).await.map_err(|error| error.to_string())
+        self.pane_closed(session)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Records that the pane `session` is gone.
@@ -848,7 +854,13 @@ impl RunQueue {
         if !run.harness.resume {
             return Ok((None, None));
         }
-        type Last = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+        type Last = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let last: Option<Last> = sqlx::query_as(
             "SELECT harness_id, fap_thread, pane_guard, pane_conversation, pane_state
                FROM supervisor_goal_runs
@@ -934,12 +946,17 @@ impl RunQueue {
                 // A hub that stops from here on finds the pane by its record ([`Self::recover`]).
                 if let Err(error) = self.opened(run, opened.pane()).await {
                     opened.discard().await;
-                    return Some(Outcome::Failed(format!("the pane was not recorded: {error}")));
+                    return Some(Outcome::Failed(format!(
+                        "the pane was not recorded: {error}"
+                    )));
                 }
                 // The last check; the hand-over follows with no other await in between.
-                if let Err(error) =
-                    confirm_claim_before_transmit(&self.pool, &self.runtime, &run.dispatch.request_id)
-                        .await
+                if let Err(error) = confirm_claim_before_transmit(
+                    &self.pool,
+                    &self.runtime,
+                    &run.dispatch.request_id,
+                )
+                .await
                 {
                     opened.discard().await;
                     return Some(Outcome::Stopped(error.to_string()));
@@ -974,7 +991,9 @@ impl RunQueue {
                     "the start was not recorded ({error}) and the worker was not stopped ({stop})"
                 )));
             }
-            return Some(Outcome::Failed(format!("the start was not recorded: {error}")));
+            return Some(Outcome::Failed(format!(
+                "the start was not recorded: {error}"
+            )));
         }
         let outcome = self.follow(run, &mut pane).await;
         run.pane = Some(pane);
@@ -997,7 +1016,8 @@ impl RunQueue {
                 Ok(Ok(None)) => {
                     if pane.conversation() != conversation.as_deref() {
                         conversation = pane.conversation().map(str::to_owned);
-                        self.note_conversation(&run.run_id, conversation.as_deref()).await;
+                        self.note_conversation(&run.run_id, conversation.as_deref())
+                            .await;
                     }
                 }
                 Ok(Ok(Some(ended))) => {
@@ -1066,10 +1086,9 @@ impl RunQueue {
                 run.run_id,
                 reason.as_deref().unwrap_or("no reason given")
             )),
-            pane::Ended::Settled(TurnOutcome::Running | TurnOutcome::PaneGone) => Outcome::Uncertain(format!(
-                "run {} reported no end",
-                run.run_id
-            )),
+            pane::Ended::Settled(TurnOutcome::Running | TurnOutcome::PaneGone) => {
+                Outcome::Uncertain(format!("run {} reported no end", run.run_id))
+            }
             pane::Ended::Gone(why) => Outcome::Failed(format!("{}: {why}", pane::PANE_GONE)),
             pane::Ended::TimedOut => {
                 Outcome::Failed(format!("run {} passed its deadline", run.run_id))
@@ -1094,7 +1113,8 @@ impl RunQueue {
                 },
                 None => None,
             };
-            if let Err(error) = record_turn(&self.pool, earlier, goal, &run.harness.id, tokens).await
+            if let Err(error) =
+                record_turn(&self.pool, earlier, goal, &run.harness.id, tokens).await
             {
                 tracing::warn!(%error, request = %earlier, "the usage of a run's turn was not recorded");
             }
@@ -1107,11 +1127,12 @@ impl RunQueue {
     }
 
     async fn note_conversation(&self, run_id: &str, conversation: Option<&str>) {
-        let noted = sqlx::query("UPDATE supervisor_goal_runs SET pane_conversation = ? WHERE run_id = ?")
-            .bind(conversation)
-            .bind(run_id)
-            .execute(&self.pool)
-            .await;
+        let noted =
+            sqlx::query("UPDATE supervisor_goal_runs SET pane_conversation = ? WHERE run_id = ?")
+                .bind(conversation)
+                .bind(run_id)
+                .execute(&self.pool)
+                .await;
         if let Err(error) = noted {
             tracing::warn!(%error, run_id, "the conversation of a worker was not recorded");
         }
@@ -1139,7 +1160,11 @@ impl RunQueue {
     /// Records the pane opened for the run before the work is handed to it, so a hub that stops in
     /// between finds it again: [`Self::recover`] stops a turn it may have started and closes it,
     /// or holds the goal for the owner.
-    async fn opened(&self, run: &AdmittedRun, pane: &pane::WorkerPane) -> Result<(), SupervisorError> {
+    async fn opened(
+        &self,
+        run: &AdmittedRun,
+        pane: &pane::WorkerPane,
+    ) -> Result<(), SupervisorError> {
         let mut tx = self.pool.begin_write().await?;
         Self::own_pane(&mut tx, run, pane).await?;
         tx.commit().await?;
@@ -1259,7 +1284,12 @@ impl RunQueue {
                 Handover::Typed | Handover::Queued { .. } | Handover::Unknown { .. } => {
                     if let Handover::Unknown { code, message } = &handed {
                         // It may be in the turn: it is never typed again, and its result counts.
-                        tracing::warn!(code, message, request_id, "a correction may not have reached the run");
+                        tracing::warn!(
+                            code,
+                            message,
+                            request_id,
+                            "a correction may not have reached the run"
+                        );
                     }
                     run.earlier.extend(earlier);
                     let mut tx = self.pool.begin_write().await?;
@@ -1283,11 +1313,13 @@ impl RunQueue {
                     .bind(&request_id)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query("UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?")
-                        .bind(&request_id)
-                        .bind(&run.run_id)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?",
+                    )
+                    .bind(&request_id)
+                    .bind(&run.run_id)
+                    .execute(&mut *tx)
+                    .await?;
                     let steered = super::require_dispatch(&mut tx, &request_id).await?;
                     tx.commit().await?;
                     self.runtime.revocations().forget(&run.dispatch.request_id);
@@ -1648,8 +1680,13 @@ impl RunQueue {
                 self.unconfirmed_left(&run_id, &goal_id).await?;
                 continue;
             }
-            self.interrupt(&run_id, &goal_id, &request_id, "the hub restarted during the run")
-                .await?;
+            self.interrupt(
+                &run_id,
+                &goal_id,
+                &request_id,
+                "the hub restarted during the run",
+            )
+            .await?;
         }
         self.adopt_kept().await?;
         // No run of an earlier process takes an answer any more.
@@ -1704,7 +1741,12 @@ impl RunQueue {
                     .map_err(guard_error)?;
                 self.pane_closed(session).await?;
                 return self
-                    .interrupt(run_id, goal_id, request_id, "the hub restarted during the run")
+                    .interrupt(
+                        run_id,
+                        goal_id,
+                        request_id,
+                        "the hub restarted during the run",
+                    )
                     .await;
             }
             TurnOutcome::Finished { text, .. } => Outcome::Succeeded(text),
@@ -1871,7 +1913,8 @@ pub(super) async fn vault_for(pool: &SqlitePool, goal_id: &str) -> Result<bool, 
                 .bind(&origin.session)
                 .fetch_optional(pool)
                 .await?;
-        let owner_session = kind.as_deref() == Some(super::pane_session::SessionKind::Owner.as_str());
+        let owner_session =
+            kind.as_deref() == Some(super::pane_session::SessionKind::Owner.as_str());
         let person = matches!(origin.requester, super::turns::Requester::Person(_));
         if !(owner_session && person) {
             return Ok(false);

@@ -51,7 +51,11 @@ async fn the_work_is_handed_to_a_new_pane_under_the_run_id() {
     assert_eq!(state.launches[0].role, PaneRole::Worker);
     assert_eq!(
         state.handed,
-        [(pane.session_id().to_owned(), "run-1".to_owned(), "do it".to_owned())]
+        [(
+            pane.session_id().to_owned(),
+            "run-1".to_owned(),
+            "do it".to_owned()
+        )]
     );
 }
 
@@ -120,7 +124,9 @@ async fn following_ends_with_the_turn_result() {
         truncated: false,
         usage: Some(7),
     };
-    host.state().results.insert("run-1".to_owned(), finished.clone());
+    host.state()
+        .results
+        .insert("run-1".to_owned(), finished.clone());
     assert_eq!(pane.follow(None).await.unwrap(), Ended::Settled(finished));
 }
 

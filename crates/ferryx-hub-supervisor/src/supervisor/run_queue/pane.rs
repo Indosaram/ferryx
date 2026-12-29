@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use super::super::command_guard::LiveRequest;
 use super::super::pane_host::{
-    AgentMemory, Handover, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole, TurnOutcome,
-    AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
+    AgentMemory, Handover, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
+    TurnOutcome, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
 };
 
 /// The longest one wait for a turn result lasts before the pane itself is read again.
@@ -38,9 +38,13 @@ pub const PANE_RESULT_UNREADABLE: &str = "PANE_RESULT_UNREADABLE";
 
 /// Whether `failure` says the agent cannot run here at all, so the same agent is not tried again.
 pub fn refused_agent(failure: &str) -> bool {
-    [AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED, GUARD_UNAVAILABLE]
-        .iter()
-        .any(|code| failure.contains(code))
+    [
+        AGENT_UNSUPPORTED,
+        LAUNCH_CHOICE_UNSUPPORTED,
+        GUARD_UNAVAILABLE,
+    ]
+    .iter()
+    .any(|code| failure.contains(code))
 }
 
 /// The daemon spawn request id of the launch of `request_id`.

@@ -9,10 +9,11 @@ use ferryx_foundation::scoped_contracts::{
 };
 
 use super::input::{
-    answer_record_key, reference_fingerprint, shape_reference_submit, Claim, ReferenceDraftGateOutcome,
-    ReferenceInputClock, ReferenceInputOutcome, ReferenceInputQueue, ReferenceInputRecords,
-    ReferenceInputWriter, RefusalCode, SettleOnDrop, REFERENCE_CALLER_GONE_MESSAGE,
-    REFERENCE_REQUEST_CONFLICT_MESSAGE, REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
+    answer_record_key, reference_fingerprint, shape_reference_submit, Claim,
+    ReferenceDraftGateOutcome, ReferenceInputClock, ReferenceInputOutcome, ReferenceInputQueue,
+    ReferenceInputRecords, ReferenceInputWriter, RefusalCode, SettleOnDrop,
+    REFERENCE_CALLER_GONE_MESSAGE, REFERENCE_REQUEST_CONFLICT_MESSAGE,
+    REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
 };
 use super::prompt_omo::{
     omo_input_open, omo_runtime_agent, OmoResponder, REFERENCE_OMO_OPEN_FORM_KEY,
@@ -604,12 +605,7 @@ impl ReferencePromptAnswers {
         // The keys before a typed answer open its field on these cards.
         let opens_field = answer.custom_text.is_some()
             && matches!(&card, ReferencePromptCard::Omo(card) if matches!(card.responder, OmoResponder::Question | OmoResponder::Approval));
-        let planned = match plan_answer_keys(
-            &card,
-            &prompt,
-            &answer,
-            Some(screen_text.as_str()),
-        ) {
+        let planned = match plan_answer_keys(&card, &prompt, &answer, Some(screen_text.as_str())) {
             Ok(Some(planned)) => planned,
             Ok(None) => {
                 return if opened {
@@ -2379,8 +2375,11 @@ mod tests {
             .replace("→ Allow once", "  Allow once")
             .replace("  Deny with feedback", "→ Deny with feedback");
         let field = "Why?\n> \n enter submit  esc/ctrl+c cancel\n\n────────────\n~/proj\n";
-        for (session_id, last, typed) in [("field-opens", field, true), ("no-field", &*moved, false)] {
-            let prompt = detect_reference_prompt_in_session("maho", MENU, &session).expect("a card");
+        for (session_id, last, typed) in
+            [("field-opens", field, true), ("no-field", &*moved, false)]
+        {
+            let prompt =
+                detect_reference_prompt_in_session("maho", MENU, &session).expect("a card");
             let target = target(session_id);
             let writer = RecordingWriter::new();
             let clock = ManualClock::default();
@@ -2407,7 +2406,12 @@ mod tests {
             let answers = ReferencePromptAnswers::new();
             answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
             let pasted = "\u{1b}[200~not that\rstop\u{1b}[201~".to_string();
-            assert_eq!(writer.text().contains(&pasted), typed, "{:?}", writer.text());
+            assert_eq!(
+                writer.text().contains(&pasted),
+                typed,
+                "{:?}",
+                writer.text()
+            );
         }
     }
 
@@ -2424,7 +2428,10 @@ mod tests {
         const ROWS: &str = " → 1. sqlite\n      Embedded file-based SQL database\n   2. postgres\n      Client-server PostgreSQL database\n   Type your own answer...\n";
         const HINT: &str =
             " ↑↓ move  1-9 select  space select  enter next  tab next question  c comment  esc cancel";
-        assert!(ASK.contains(ROWS) && ASK.contains(HINT), "the fixture's form");
+        assert!(
+            ASK.contains(ROWS) && ASK.contains(HINT),
+            "the fixture's form"
+        );
         let on_own_row = ASK.replace(
             ROWS,
             "   1. sqlite\n      Embedded file-based SQL database\n   2. postgres\n      Client-server PostgreSQL database\n → Type your own answer...\n",
@@ -2491,7 +2498,13 @@ mod tests {
 
         let all_answered = review(" Submit (1/1 answered)\n");
         assert_eq!(
-            submitted(vec![ASK.to_string(), on_own_row.clone(), typing.clone(), all_answered]).await,
+            submitted(vec![
+                ASK.to_string(),
+                on_own_row.clone(),
+                typing.clone(),
+                all_answered
+            ])
+            .await,
             2,
             "the Enter that saves the answer, then the one that submits the review"
         );

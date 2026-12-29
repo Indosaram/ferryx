@@ -167,10 +167,8 @@ async fn a_quiet_agent_read_idle_before_its_presence_takes_its_first_message() {
     .await
     .expect("the agent's idle screen is read");
     // Only now does the daemon name the pane's agent, from its process table.
-    server
-        .session_service
-        .agent_state_hub()
-        .publish_canonical(crate::daemon::agent_state::AgentState {
+    server.session_service.agent_state_hub().publish_canonical(
+        crate::daemon::agent_state::AgentState {
             session_id: id.clone(),
             state: "idle".into(),
             agent: Some("omo".into()),
@@ -179,7 +177,8 @@ async fn a_quiet_agent_read_idle_before_its_presence_takes_its_first_message() {
             origin: AgentStateOrigin::ProcessObserved,
             outcome: None,
             kind: None,
-        });
+        },
+    );
 
     crate::remote::server::agent_control_service::typing_gate::wait_admissible(
         &server.remote_state,
