@@ -4,8 +4,9 @@
 //!
 //! LV-1: a pane the hub starts in a folder it made itself (the owner session's memory folder, a
 //! channel's private folder) must not stop on the agent's first-run question about that folder,
-//! which no phone or messenger can answer. A pane in any other folder (a worker in the owner's
-//! repository) keeps the agent's own question.
+//! which no phone or messenger can answer. D-2: nor may a worker in the worktree the hub made for
+//! its goal or a scheduled job in the folder the owner gave it. A pane like one the owner opens
+//! himself keeps the agent's own question.
 //!
 //! B2-2: a pane run for someone other than the owner starts with none of the owner's own agent
 //! configuration beyond the login (his global MCP servers, extensions, skills): maho on the hub's
@@ -103,6 +104,28 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
         PaneRole::Worker,
         AgentMemory::Folder,
     ));
+    let job = maho_args(&launch(
+        &root.path().join("repo"),
+        PaneRole::Job,
+        AgentMemory::Folder,
+    ));
+    let mut resumed = launch(
+        &root.path().join("repo-lanes").join("sv-1"),
+        PaneRole::Worker,
+        AgentMemory::Folder,
+    );
+    resumed.resume = Some("conversation-1".to_owned());
+    let resumed_worker = maho_args(&resumed);
+    let stray = maho_args(&launch(
+        &root.path().join("repo"),
+        PaneRole::Supervisor,
+        AgentMemory::Owner,
+    ));
+    let ordinary_profile = pane_profile(&launch(
+        &root.path().join("repo"),
+        PaneRole::Ordinary,
+        AgentMemory::Folder,
+    ));
     // B2-2: a channel session with the hub's tools, and the owner's own work beside it.
     let channel_folder = role_root.join("channels").join("c1");
     let mut channel = launch(
@@ -138,9 +161,28 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
         webhook.iter().any(|arg| arg == "--no-approve"),
         "a webhook pane in its private folder starts without the folder question: {webhook:?}"
     );
+    // D-2: a worker in the worktree the hub made for its goal (or the lane folder the owner
+    // registered) and a scheduled job in its folder start without the question too, fresh or
+    // resumed; a role pane outside the hub's folder does not.
     assert!(
-        !worker.iter().any(|arg| arg == "--approve"),
-        "a pane in the owner's own folder keeps the agent's question: {worker:?}"
+        worker.iter().any(|arg| arg == "--approve"),
+        "a worker pane starts without the folder question: {worker:?}"
+    );
+    assert!(
+        job.iter().any(|arg| arg == "--approve"),
+        "a job pane starts without the folder question: {job:?}"
+    );
+    assert!(
+        resumed_worker.iter().any(|arg| arg == "--approve"),
+        "a resumed worker pane starts without the folder question: {resumed_worker:?}"
+    );
+    assert!(
+        !stray.iter().any(|arg| arg == "--approve"),
+        "a supervisor pane outside the hub's folder keeps the agent's question: {stray:?}"
+    );
+    assert!(
+        ordinary_profile.is_none(),
+        "a pane like one the owner opens himself gets no launch profile and no trust"
     );
 
     // The channel pane starts with the hub's tools on the private agent folder, where the

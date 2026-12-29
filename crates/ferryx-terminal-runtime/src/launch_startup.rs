@@ -118,10 +118,9 @@ pub fn translate_launch_profile(
             return Err(AGENT_LAUNCH_UNSUPPORTED);
         }
         args.extend(entry.argv.iter().cloned());
-    } else if profile.hub_env.trust_folder {
-        if !capability.trust_folder.supported {
-            return Err(AGENT_LAUNCH_UNSUPPORTED);
-        }
+    } else if profile.hub_env.trust_folder && capability.trust_folder.supported {
+        // An agent with no observed per-run trust starts as it is: its own question, if it asks
+        // one, is told to the owner by the hub within a bound (D-2), never answered for him.
         args.extend(capability.trust_folder.argv.iter().cloned());
     }
     if let Some(instructions_file) = profile.instructions_file.as_deref() {
@@ -664,8 +663,9 @@ mod tests {
         }
     }
 
-    /// LV-1: the hub's folder trust becomes the agent's per-run trust flag, and an agent without
-    /// one is refused rather than left on its first-run question.
+    /// LV-1, D-2: the hub's folder trust becomes the agent's per-run trust flag; an agent without
+    /// one starts without it (the hub tells the owner of a dialog it stands on) and is not
+    /// refused, so a fallback agent still runs.
     #[test]
     fn a_hub_folder_is_trusted_for_the_run_by_the_agents_own_flag() {
         let mut trusted = profile();
@@ -675,15 +675,14 @@ mod tests {
         let maho = launch_capability_for_agent("maho").expect("maho was probed");
         let args = translate_launch_profile("maho", &trusted, Some(&maho), Some(mcp)).unwrap();
         assert_eq!(args.first().map(String::as_str), Some("--approve"));
-        assert_eq!(
-            translate_launch_profile(
-                "claude",
-                &trusted,
-                Some(&capability(["-a", "-b", "-c"])),
-                Some(mcp)
-            ),
-            Err(AGENT_LAUNCH_UNSUPPORTED)
-        );
+        let claude = translate_launch_profile(
+            "claude",
+            &trusted,
+            Some(&capability(["-a", "-b", "-c"])),
+            Some(mcp),
+        )
+        .expect("an agent without a per-run trust flag still starts");
+        assert!(!claude.iter().any(|arg| arg == "--approve"), "{claude:?}");
     }
 
     #[test]

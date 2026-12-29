@@ -942,6 +942,7 @@ impl Finisher {
             }
             Ok(Ended::Gone(why)) => (Err(format!("{}: {why}", worker::PANE_GONE)), false),
             Ok(Ended::TimedOut) => (Err("the reviewer did not answer in time".to_owned()), false),
+            Ok(Ended::StartDialog(why)) => (Err(why), false),
             Err(why) => (Err(why), false),
         };
         let state = if close {
