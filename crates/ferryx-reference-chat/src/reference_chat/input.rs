@@ -2776,6 +2776,7 @@ mod tests {
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
+            pasted_images: &[],
             authorize: &authorize,
         };
         let outcome = queue
