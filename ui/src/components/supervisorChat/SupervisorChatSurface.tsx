@@ -24,6 +24,8 @@ import {
   supervisorHolderOutdatedText,
   supervisorHolderAwayText,
   supervisorHeldBubbleText,
+  supervisorHeldCancelText,
+  cancelHeldMessage,
   useHeldRequestIds,
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
@@ -244,6 +246,7 @@ export function SupervisorChatSurface({
   );
 
   const heldIds = useHeldRequestIds(client.botId, selected);
+  const [cancelledHeld, setCancelledHeld] = useState<ReadonlySet<string>>(() => new Set());
   const decorate = useCallback(
     <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestIds?: readonly string[]; readonly timestamp?: number | string }>(
       rows: readonly Row[],
@@ -263,10 +266,29 @@ export function SupervisorChatSurface({
           </span>
         );
       };
-      const labelled = rows.map((shown) => {
-        // A message held on this device has not left it: its bubble says so instead of "Sending…".
-        const row = shown.id.startsWith("pending-") && heldIds.has(shown.id.slice("pending-".length))
-          ? { ...shown, pendingLabel: supervisorHeldBubbleText(language) }
+      const held = (shown: Row) => (shown.id.startsWith("pending-") ? shown.id.slice("pending-".length) : null);
+      const labelled = rows.filter((shown) => !cancelledHeld.has(held(shown) ?? "")).map((shown) => {
+        // A message held on this device has not left it: its bubble says so instead of "Sending…",
+        // and it can still be cancelled here.
+        const heldId = held(shown);
+        const row = heldId !== null && heldIds.has(heldId)
+          ? {
+              ...shown,
+              pendingLabel: supervisorHeldBubbleText(language),
+              footerSlot: (
+                <button
+                  type="button"
+                  data-testid="chat-held-cancel"
+                  onClick={() => {
+                    cancelHeldMessage(client, heldId);
+                    setCancelledHeld((now) => new Set([...now, heldId]));
+                  }}
+                  className="min-h-8 rounded-md px-2 text-xs text-chat-foreground-secondary underline-offset-2 hover:text-chat-foreground hover:underline"
+                >
+                  {supervisorHeldCancelText(language)}
+                </button>
+              ),
+            }
           : shown;
         const mine = sent.get(row.id);
         if (!mine) return row;
@@ -314,7 +336,7 @@ export function SupervisorChatSurface({
       }
       return merged as Row[];
     },
-    [feed, focusRequest, heldIds, labels, language, records],
+    [cancelledHeld, client, feed, focusRequest, heldIds, labels, language, records],
   );
 
   const openSession = async () => {

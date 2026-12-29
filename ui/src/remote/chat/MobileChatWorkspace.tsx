@@ -1319,8 +1319,9 @@ const MobileChatWorkspaceBody: React.FC<
         onNavigate={navigateToMessage}
       />
 
-      <footer hidden={readOnlyTranscript} className={cn("relative z-20 max-h-[50%] shrink-0 flex-col", !readOnlyTranscript && "flex")}>
-        <div className="relative flex min-h-0 flex-col">
+      {/* The whole bottom area fits the visible screen: the composer keeps its size, the cards and the queue share the rest and scroll. */}
+      <footer hidden={readOnlyTranscript} className={cn("relative z-20 max-h-[60%] min-h-0 shrink-0 flex-col", !readOnlyTranscript && "flex")}>
+        <div className="relative flex min-h-0 flex-1 flex-col">
           {showScrollPill && (
             <div className="absolute -top-14 right-3 z-20">
               <button
@@ -1341,8 +1342,7 @@ const MobileChatWorkspaceBody: React.FC<
               </button>
             </div>
           )}
-          {/* Scrolls on its own when the keyboard and large text leave less room than the composer needs. */}
-          <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", dc.footerGutter)}>
+          <div className={cn("flex min-h-0 flex-1 flex-col", dc.footerGutter)}>
           <ContinuationStrip
             offers={continuationOffers}
             modes={continuationOffers ? undefined : continuationModes}
@@ -1350,13 +1350,14 @@ const MobileChatWorkspaceBody: React.FC<
             onContinue={onContinueInNewPane}
           />
           {decisionItems.length > 0 ? (
-            <div data-testid="chat-decision-dock" className={cn("max-h-[30dvh] shrink overflow-y-auto overscroll-contain", dc.decisionDock)}>
+            <div data-testid="chat-decision-dock" className={cn("min-h-0 shrink overflow-y-auto overscroll-contain", dc.decisionDock)}>
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
           {composerToolbar}
           <MobileChatComposer
             ref={bindComposer}
+            className="min-h-0 shrink"
             value={activeDraft}
             onValueChange={handleDraftChange}
             draftUnsaved={draftUnsaved}

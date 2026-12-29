@@ -375,7 +375,10 @@ export function TabBar({
   const roleTabText = (tab: WorkspaceTab): string | undefined => {
     if (isTerminalTab(tab) && tab.customLabel) return undefined;
     const rolePane = rolePaneOfTab?.(tab);
-    return rolePane && rolePane.pane.role !== "supervisor" ? rolePaneLabel(rolePane.pane) : undefined;
+    if (!rolePane || rolePane.pane.role === "supervisor" || !rolePane.pane.name) return undefined;
+    // Only a readable name the session list gave replaces the tab's own label.
+    const readable = rolePaneLabel(rolePane.pane);
+    return readable !== rolePane.pane.name ? readable : undefined;
   };
 
   const openNewTabMenuAt = useCallback((position: NativeMenuPoint, onError?: () => void) => {

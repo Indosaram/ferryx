@@ -17,12 +17,22 @@ afterEach(() => {
 const PANE = "POST /api/v1/supervisor/chat/pane";
 
 const PROMPT = {
-  promptId: "p1",
-  agent: "claude",
+  id: "q-1",
+  agent: "maho",
   kind: "question",
-  title: "Pick a branch",
+  title: "Question",
   question: "Which branch should the release use?",
-  options: [{ label: "main" }, { label: "release" }, { label: "hotfix" }],
+  body: null,
+  options: [
+    { label: "main", description: null },
+    { label: "release", description: null },
+    { label: "hotfix", description: null },
+  ],
+  multiSelect: false,
+  customOptionIndex: null,
+  queued: null,
+  steps: [],
+  fallback: null,
 };
 
 const QUEUED = Array.from({ length: 6 }, (_, index) => ({ id: `q${index}`, text: `follow-up ${index}`, state: "queued" }));
@@ -35,7 +45,7 @@ function holderRoutes() {
       if (op.op !== "supervisorPane") return json(200, { ok: true, data: null });
       switch (op.request?.kind) {
         case "prompt":
-          return json(200, { ok: true, data: { prompt: PROMPT, screenRevision: 1 } });
+          return json(200, { ok: true, data: { prompt: PROMPT, screenRevision: "rev-1" } });
         case "queue":
           return json(200, { ok: true, data: { rows: QUEUED } });
         case "history":
@@ -71,10 +81,10 @@ it("keeps the composer and its buttons reachable under a pending card and a queu
     expect(screen.getByTestId("chat-composer-extras").contains(control)).toBe(false);
   }
   expect(textarea).not.toBeDisabled();
-  expect(screen.getByTestId("chat-composer-extras")).toHaveClass("max-h-[20dvh]", "overflow-y-auto");
+  expect(screen.getByTestId("chat-composer-extras")).toHaveClass("min-h-0", "overflow-y-auto");
   const dock = screen.getByTestId("chat-decision-dock");
   expect(dock.contains(card)).toBe(true);
-  expect(dock).toHaveClass("max-h-[30dvh]", "overflow-y-auto");
+  expect(dock).toHaveClass("min-h-0", "overflow-y-auto");
   expect(dock.contains(textarea)).toBe(false);
   expect(dock.contains(send)).toBe(false);
 });

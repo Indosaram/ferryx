@@ -138,7 +138,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
   return (
       <div
         data-testid="chat-composer-extras"
-        className="max-h-[20dvh] overflow-y-auto overscroll-contain scrollbar-sleek"
+        className="min-h-0 shrink overflow-y-auto overscroll-contain scrollbar-sleek"
       >
       {draftUnsaved && (
         <div
