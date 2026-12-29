@@ -168,8 +168,8 @@ pub mod sys {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard};
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
-        INVALID_HANDLE_VALUE, NO_ERROR, STILL_ACTIVE,
+        DuplicateHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, STILL_ACTIVE,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -182,11 +182,12 @@ pub mod sys {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JobObjectBasicAccountingInformation, QueryInformationJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOB_OBJECT_QUERY,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     /// The kernel's TCP connections of one address family, decoded. `None` when the table cannot
@@ -351,10 +352,60 @@ pub mod sys {
     /// apart from a pane descendant, so every gated request is refused.
     static ADOPTION_FAILED: AtomicBool = AtomicBool::new(false);
 
-    /// A pane's job and the pid its pane child had when it was placed there.
+    /// A pane's job, its name, and the pid its pane child had when it was placed there.
     struct PaneJob {
         pane: Option<u32>,
+        name: String,
         job: OwnedHandle,
+    }
+
+    /// A fresh, unguessable name for a pane job in this logon session's namespace. A daemon that
+    /// takes over (handover, restart) opens the job by the name its vault-off record keeps, so a
+    /// process that left the pane is still found in it (review round 4, M3).
+    fn new_job_name() -> String {
+        format!("Local\\ferryx-pane-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// The name of the job the pane child running as `pane` was placed in by this daemon.
+    pub fn pane_job_name(pane: u32) -> Option<String> {
+        pane_jobs()
+            .iter()
+            .find(|entry| entry.pane == Some(pane))
+            .map(|entry| entry.name.clone())
+    }
+
+    /// Opens the jobs of recorded vault-off panes (pid, job name) that this daemon does not hold
+    /// yet: those an earlier daemon created. A job's name resolves only while some handle to the
+    /// job is open; the processes in it do not keep the name. The pane child holds one (see
+    /// [`adopt_pane`]) and every daemon that opened the job holds one, so the name survives a
+    /// handover and a restart while the pane runs, and a handover after it exited (the successor
+    /// opens it during its boot sweep, while its predecessor still holds it). A job whose name no
+    /// longer resolves (its pane exited and the daemon holding it died first) is gone from the
+    /// namespace: its leavers are then outside every known job. Blocking.
+    pub fn open_recorded_jobs(records: &[(u32, String)]) {
+        let mut jobs = pane_jobs();
+        for (pane, name) in records {
+            if jobs.iter().any(|entry| &entry.name == name) {
+                continue;
+            }
+            let wide_name = wide(name);
+            // SAFETY: `wide_name` is NUL-terminated and outlives the call; the handle is null
+            // on failure and owned here otherwise.
+            let job: HANDLE = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide_name.as_ptr()) };
+            if job.is_null() {
+                continue;
+            }
+            jobs.push(PaneJob {
+                pane: Some(*pane),
+                name: name.clone(),
+                // SAFETY: a fresh, valid job handle owned by nobody else.
+                job: unsafe { OwnedHandle::from_raw_handle(job) },
+            });
+        }
     }
 
     /// Which pane job a process is in.
@@ -404,12 +455,20 @@ pub mod sys {
         };
         // `None` when assigned; otherwise the OS error of the failed call.
         let failure = {
-            // SAFETY: null attributes and name create an unnamed job with default security; the
-            // returned handle is null on failure and owned here otherwise.
-            let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            let name = new_job_name();
+            let wide_name = wide(&name);
+            // SAFETY: null attributes give default security; `wide_name` is NUL-terminated and
+            // outlives the call; the returned handle is null on failure and owned here otherwise.
+            let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), wide_name.as_ptr()) };
+            // SAFETY: reads this thread's last-error value, set by the call just above.
+            let created = unsafe { GetLastError() };
             if job.is_null() {
-                // SAFETY: reads this thread's last-error value, set by the failed call just above.
-                Some(unsafe { GetLastError() })
+                Some(created)
+            } else if created == ERROR_ALREADY_EXISTS {
+                // Somebody made a job of this name first: it is not ours to vouch for.
+                // SAFETY: a valid handle owned here, closed once.
+                drop(unsafe { OwnedHandle::from_raw_handle(job) });
+                Some(created)
             } else {
                 // SAFETY: `job` is a fresh, valid job handle owned by nobody else. No limits are
                 // set, so the job forbids breakaway: a pane's descendants cannot leave it.
@@ -419,10 +478,27 @@ pub mod sys {
                     // SAFETY: reads this thread's last-error value, set by the failed call above.
                     Some(unsafe { GetLastError() })
                 } else {
+                    // The pane child keeps a query-only handle, so the job's name resolves for a
+                    // successor daemon while the pane runs, whatever happened to this daemon.
+                    let mut kept: HANDLE = std::ptr::null_mut();
+                    // SAFETY: all handles are valid for the call; `kept` is a valid out pointer;
+                    // the duplicate lives in the pane child and is never used here.
+                    unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            job.as_raw_handle(),
+                            process,
+                            &mut kept,
+                            JOB_OBJECT_QUERY,
+                            0,
+                            0,
+                        )
+                    };
                     let mut jobs = pane_jobs();
                     jobs.retain(|entry| !job_is_empty(&entry.job));
                     jobs.push(PaneJob {
                         pane: child.process_id(),
+                        name,
                         job,
                     });
                     None
@@ -498,8 +574,8 @@ pub mod sys {
     }
 
     /// Whether the job of the pane whose child had `pane` as its pid still holds a process: the
-    /// pane, or a process that left it. Jobs live in this daemon only; after a handover or a
-    /// restart the successor has none of its predecessor's.
+    /// pane, or a process that left it. A successor knows its predecessor's jobs once it opened
+    /// them by name ([`open_recorded_jobs`]).
     pub fn pane_job_holds_processes(pane: u32) -> bool {
         pane_jobs()
             .iter()

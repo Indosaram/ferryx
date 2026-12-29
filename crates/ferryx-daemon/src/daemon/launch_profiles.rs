@@ -286,10 +286,32 @@ impl LaunchProfileStore {
             .join(format!("{:x}.json", Sha256::digest(session_id.as_bytes())))
     }
 
-    /// Records that the pane of `session_id`, running as `pid`, may not use the vault. Blocking.
+    /// Records that the pane of `session_id`, running as `pid`, may not use the vault. Windows also
+    /// keeps the name of the pane's job beside it (`<record>.job`, written first), so a daemon that
+    /// takes over can open that job. Blocking.
     pub fn bar(&self, session_id: &str, pid: u32) -> Result<(), String> {
         let started = ferryx_foundation::util::process_start_time(pid);
-        self.write(&self.barred_file(session_id), &(pid, started))
+        let record = self.barred_file(session_id);
+        #[cfg(windows)]
+        if let Some(name) = super::supervisor_peer_win::sys::pane_job_name(pid) {
+            self.write_bytes(&record.with_extension("job"), name.as_bytes())?;
+        }
+        self.write(&record, &(pid, started))
+    }
+
+    /// The pane jobs named beside the vault-off records, as the pane child's pid and the job's
+    /// name. Blocking.
+    #[cfg(windows)]
+    pub fn barred_job_names(&self) -> Vec<(u32, String)> {
+        entries(&self.barred())
+            .into_iter()
+            .filter(|entry| entry.path().extension() == Some("json".as_ref()))
+            .filter_map(|entry| {
+                let (pid, _) = read_json::<(u32, Option<u64>)>(&entry.path()).ok()??;
+                let name = std::fs::read_to_string(entry.path().with_extension("job")).ok()?;
+                Some((pid, name))
+            })
+            .collect()
     }
 
     pub fn is_barred(&self, session_id: &str) -> bool {
@@ -614,6 +636,10 @@ impl LaunchProfileStore {
     pub fn sweep(&self) {
         #[cfg(target_os = "linux")]
         crate::terminal::pty::remove_empty_vault_off_cgroups();
+        // Before judging any record: the jobs an earlier daemon made are opened while their names
+        // still resolve (the first sweep runs at boot).
+        #[cfg(windows)]
+        super::supervisor_peer_win::sys::open_recorded_jobs(&self.barred_job_names());
         for entry in entries(&self.barred()) {
             let Ok(Some((pid, started))) = read_json::<(u32, Option<u64>)>(&entry.path()) else {
                 continue;
@@ -631,6 +657,8 @@ impl LaunchProfileStore {
                 if let Err(error) = std::fs::remove_file(entry.path()) {
                     tracing::warn!(%error, "Failed to remove a vault-off marker");
                 }
+                #[cfg(windows)]
+                let _ = std::fs::remove_file(entry.path().with_extension("job"));
             }
         }
         for entry in entries(&self.root.join("sessions")) {

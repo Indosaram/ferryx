@@ -194,12 +194,14 @@ pub fn apply_vault_env(cmd: &mut CommandBuilder, vault_env: Option<&VaultSession
 
 /// The environment of a pane started with a launch profile: its own variables (for a profile's
 /// values, the `<NAME>_FILE` paths of their private files), and without vault access none of
-/// the broker variables the daemon's environment may carry.
+/// the broker variables the daemon's environment may carry. `Err` (a refusal to start the pane,
+/// with its reason) when a pane without vault access cannot be given its mark (see
+/// [`mark_vault_off`]).
 pub fn apply_profile_env(
     cmd: &mut CommandBuilder,
     vault: bool,
     env: &std::collections::BTreeMap<String, String>,
-) {
+) -> Result<(), String> {
     if !vault {
         let inherited: Vec<std::ffi::OsString> = cmd
             .iter_full_env_as_str()
@@ -213,11 +215,12 @@ pub fn apply_profile_env(
         for key in inherited {
             cmd.env_remove(key);
         }
-        mark_vault_off(cmd);
+        mark_vault_off(cmd)?;
     }
     for (key, value) in env {
         cmd.env(key, value);
     }
+    Ok(())
 }
 
 /// The variables of the daemon's own environment a pane that runs for someone other than the owner
@@ -304,21 +307,32 @@ pub const VAULT_OFF_CGROUP_PREFIX: &str = "ferryx-vault-off-";
 /// prove later that a process came from it: Windows already places every pane child in a job of
 /// its own (`daemon::supervisor_peer_win`); macOS runs it with responsibility disclaimed, so it is
 /// the process its descendants name as responsible; Linux places it in a cgroup of its own below
-/// the daemon's, or, where the daemon may not create one, makes it a child subreaper so its
-/// orphans stay below it while it lives. Blocking (Linux creates a directory).
-fn mark_vault_off(cmd: &mut CommandBuilder) {
+/// the daemon's.
+///
+/// Linux refuses the pane where the daemon may not create that cgroup (no cgroup v2, or a tree it
+/// may not write: WSL without systemd, many containers, a daemon started in a root-owned login
+/// scope). No other mark there outlives the pane: a subreaper's orphans go to init once it exits,
+/// so a process that left the pane would pass as the owner's afterwards (review round 4, M2). The
+/// systemd user unit delegates its cgroup (`Delegate=yes`), so a resource drop-in cannot take
+/// this away. Blocking (Linux creates a directory).
+fn mark_vault_off(cmd: &mut CommandBuilder) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     cmd.set_inherited_mark(Some(
         portable_pty::cmdbuilder::InheritedMark::DisclaimResponsibility,
     ));
     #[cfg(target_os = "linux")]
-    cmd.set_inherited_mark(Some(vault_off_cgroup().map_or(
-        portable_pty::cmdbuilder::InheritedMark::Subreaper,
-        portable_pty::cmdbuilder::InheritedMark::Cgroup,
+    cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(
+        vault_off_cgroup().ok_or_else(|| VAULT_OFF_UNMARKABLE.to_string())?,
     )));
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = cmd;
+    Ok(())
 }
+
+/// Why a pane without vault access is not started on a Linux host where the daemon cannot give it
+/// a cgroup of its own.
+#[cfg(target_os = "linux")]
+pub const VAULT_OFF_UNMARKABLE: &str = "VAULT_OFF_UNMARKABLE: a pane without vault access needs a cgroup of its own, and this daemon may not create one below its cgroup (no cgroup v2, or a cgroup tree it may not write, as under WSL without systemd or in a container); run the daemon as the Ferryx systemd user unit";
 
 /// A new, empty cgroup v2 directory below this process's own one, which this process may move a
 /// child into, or `None` when it may not (no cgroup v2, a cgroup tree it may not write, as in many
@@ -625,7 +639,8 @@ mod vault_env_tests {
         cmd.env("FERRYX_VAULT_JOIN_TOKEN", "inherited");
         cmd.env("KEYFERRYX_SESSION_TOKEN", "inherited");
 
-        super::apply_profile_env(
+        // Linux hosts without a writable cgroup refuse the pane; the variables are cleaned first.
+        let _ = super::apply_profile_env(
             &mut cmd,
             false,
             &std::collections::BTreeMap::from([("MODE".into(), "worker".into())]),
@@ -675,6 +690,24 @@ mod vault_env_tests {
             .all(|(key, _)| key == "KEYFERRYX_SOCKET" || key == "KEYFERRYX_SESSION_TOKEN"));
     }
 
+    /// A pane child that cannot join its vault-off cgroup is not started: it would run with no mark
+    /// that outlives it (review round 4, M2). On 4f796d862 the child fell back to a subreaper and
+    /// the spawn succeeded.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_vault_off_pane_that_cannot_join_its_cgroup_is_not_started() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("a pty");
+        let mut cmd = CommandBuilder::new("/bin/true");
+        let missing = tempfile::tempdir().expect("a temp dir").path().join("not-a-cgroup");
+        cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(
+            missing,
+        )));
+        let spawned = pair.slave.spawn_command(cmd);
+        assert!(spawned.is_err(), "the unmarked child must not run");
+    }
+
     /// A pane for someone else keeps only neutral variables of the daemon's environment; what is
     /// set on the pane (the hub's private HOME, set after the filter) stays.
     #[test]
@@ -688,7 +721,7 @@ mod vault_env_tests {
         keep_only_neutral_owner_env(&mut cmd);
         let mut profile = std::collections::BTreeMap::new();
         profile.insert("HOME".to_owned(), "/private/home".to_owned());
-        apply_profile_env(&mut cmd, true, &profile);
+        apply_profile_env(&mut cmd, true, &profile).expect("a pane with vault access has no mark");
         for key in inherited
             .iter()
             .filter(|key| !is_neutral_owner_env(key) && *key != "HOME")

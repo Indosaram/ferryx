@@ -527,8 +527,8 @@ impl Vault {
 /// B2-3 (LV-6): a process that left a vault-off pane (`setsid`, a double fork, with or without a
 /// new terminal) is served none of the owner's requests and is never let through the vault
 /// silently, whether or not the daemon runs in a service unit of its own: it carries the pane's
-/// mark (Linux its cgroup or, where none can be made, its subreaper ancestry; macOS the pane child
-/// held responsible for it). On 68f2b087e the terminal was tested first, and without a unit it was
+/// mark (Linux its cgroup, without which the pane is not started; macOS the pane child held
+/// responsible for it). On 68f2b087e the terminal was tested first, and without a unit it was
 /// served everything.
 #[tokio::test]
 async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without_a_terminal() {

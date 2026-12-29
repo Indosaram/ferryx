@@ -322,8 +322,6 @@ mod mark {
         None,
         #[cfg(target_os = "linux")]
         Cgroup(std::ffi::CString),
-        #[cfg(target_os = "linux")]
-        Subreaper,
         #[cfg(target_os = "macos")]
         Disclaim(Box<Disclaim>),
     }
@@ -350,8 +348,6 @@ mod mark {
                             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
                     )
                 }
-                #[cfg(target_os = "linux")]
-                Some(InheritedMark::Subreaper) => Kind::Subreaper,
                 #[cfg(target_os = "macos")]
                 Some(InheritedMark::DisclaimResponsibility) => {
                     Kind::Disclaim(Box::new(Disclaim::new(builder, cmd)?))
@@ -382,27 +378,16 @@ mod mark {
                         }
                         written
                     };
+                    // A child that could not join runs unmarked: refuse it rather than start it.
                     if joined {
                         Ok(())
                     } else {
-                        subreaper()
+                        Err(io::Error::last_os_error())
                     }
                 }
-                #[cfg(target_os = "linux")]
-                Kind::Subreaper => subreaper(),
                 #[cfg(target_os = "macos")]
                 Kind::Disclaim(disclaim) => disclaim.exec(),
             }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn subreaper() -> io::Result<()> {
-        // SAFETY: prctl is a plain syscall, async-signal-safe.
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
         }
     }
 
