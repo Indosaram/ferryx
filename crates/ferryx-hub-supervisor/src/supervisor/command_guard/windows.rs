@@ -158,7 +158,22 @@ fn remove_if_present(file: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Writes a shim for every guarded program that `search_path` holds.
+/// `search_path` and behind it the tools Git Bash brings: its own `rm` and `rmdir` are on no
+/// `PATH` outside it, and must be shimmed all the same.
+fn with_git_tools(search_path: &OsString) -> std::io::Result<OsString> {
+    let tools = std::env::split_paths(search_path)
+        .filter(|dir| dir.join("git.exe").is_file())
+        .flat_map(|dir| {
+            dir.ancestors()
+                .map(|root| root.join("usr").join("bin"))
+                .collect::<Vec<_>>()
+        })
+        .find(|tools| tools.is_dir());
+    std::env::join_paths(std::env::split_paths(search_path).chain(tools))
+        .map_err(std::io::Error::other)
+}
+
+/// Writes a shim for every guarded program that `search_path` or Git Bash holds.
 pub(super) fn install_guards(
     state_dir: &Path,
     program: &Path,
@@ -199,10 +214,11 @@ pub(super) fn install_guards(
             replace(&staged, &copy)?;
         }
     }
+    let in_shells = with_git_tools(search_path)?;
     let mut programs = Vec::new();
     for &name in autonomy_rules::GUARDED_PROGRAMS {
         let shim = dir.join(format!("{name}.exe"));
-        if resolve_real_program(name, search_path).is_none() {
+        if resolve_real_program(name, &in_shells).is_none() {
             remove_if_present(&shim)?;
             continue;
         }

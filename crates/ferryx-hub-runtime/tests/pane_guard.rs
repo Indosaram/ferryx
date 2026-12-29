@@ -240,6 +240,24 @@ async fn scenario(home: &Path) {
         rule(Decision::Allow).await.unwrap();
         pane.allowed(&shell, &push(&branch)).await;
         assert!(pushed(&branch), "{name}");
+
+        // Git Bash brings an `rm` of its own, which no PATH outside it holds.
+        if cfg!(unix) || name.starts_with("bash") {
+            let file = repo.join(format!("{name}-file"));
+            std::fs::write(&file, "").unwrap();
+            let remove = format!("rm {name}-file");
+            set_rule(&pool, "", Action::Delete, Decision::Deny)
+                .await
+                .unwrap();
+            let (ran, stderr) = pane.run(&shell, &remove).await;
+            assert!(!ran && stderr.contains("rm was not run"), "{name}: {stderr}");
+            assert!(file.is_file(), "{name}");
+            set_rule(&pool, "", Action::Delete, Decision::Allow)
+                .await
+                .unwrap();
+            pane.allowed(&shell, &remove).await;
+            assert!(!file.exists(), "{name}");
+        }
     }
     // The pane exited.
     assert!(pane::drop_pane(&pane.launch.pane_id));

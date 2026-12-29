@@ -1,4 +1,6 @@
 use super::*;
+use std::path::Path;
+use std::path::PathBuf;
 
 /// One parsed control.sock request with an optional `supervisorId` targeting a specific hosted
 /// bot (defaulting to the machine's primary hosted bot when omitted).
