@@ -1030,8 +1030,9 @@ async fn run(
             .await;
             // The submission is stored before the engine waits on the turn, so ending the wait
             // here never types the message twice: asked again, the stored message is joined.
+            let scope = app_scope();
             let answer = tokio::select! {
-                answer = ctx.engine.converse(&app_scope(), &message) => answer
+                answer = ctx.engine.converse(&scope, &message) => answer
                     .map_err(|fault| RequestFailure::new(fault.code(), fault.to_string()))?,
                 () = ctx.flights.handing_over() => return Err(handed_over()),
             };
