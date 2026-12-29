@@ -7127,7 +7127,7 @@ export const RemoteHostConnection: React.FC<{
    * assistant turn — and a send that was not accepted puts the text back in the box.
    */
   const sendChatMessage = useCallback(
-    async (rawText: string, heldId?: string, followUp?: { id: string; requestId: string }): Promise<boolean> => {
+    async (rawText: string, heldId?: string, followUp?: { id: string; requestId: string }, fromBox = true): Promise<boolean> => {
       const target = chatTargetRef.current;
       const sessionId = chatSessionIdRef.current;
       const bearer = chatTokenRef.current;
@@ -7279,10 +7279,11 @@ export const RemoteHostConnection: React.FC<{
             if (stillCurrent) setChatQueued([...referenceFollowUps.read(target)]);
           } else {
           // the acknowledgement settles the SENT PREFIX only: an edit made while it was in
-          // flight survives, and so does everything typed after it
-          const settled = referenceDrafts.settle(target, text);
+          // flight survives, and so does everything typed after it. Text that never was in the
+          // box has no prefix there to clear.
+          if (fromBox) referenceDrafts.settle(target, text);
           referenceDrafts.end(target, text);
-          if (stillCurrent) setChatDraftText(settled.text);
+          if (stillCurrent) setChatDraftText(referenceDrafts.read(target).text);
           }
         } else {
           referenceQueues.remove(target, heldId);
@@ -7294,6 +7295,10 @@ export const RemoteHostConnection: React.FC<{
         return true;
       }
       const unknown = referenceIsOutcomeUnknown(outcome.code);
+      /** The box was cleared when the text left it, and a row's text was never in it: whatever the
+          target's draft holds now is the person's own, also when it begins with the same words. */
+      const restoreUnsentDraft = (): void =>
+        referenceDrafts.set(target, (current) => (current.length === 0 ? text : `${text}\n${current}`));
       // Unknown stays held on the durable draft: do not end it, or a later begin would mint a
       // new operation. A settled rejection ends so an explicit retry can. A queued follow-up
       // holds its own row instead, so a later idle observation cannot post it again.
@@ -7302,9 +7307,8 @@ export const RemoteHostConnection: React.FC<{
         if (unknown) referenceFollowUps.holdUnknown(target, followUp.id);
         else referenceFollowUps.complete(target, followUp.id);
         referenceDrafts.end(target);
-        // The row is gone, so its own pane's draft takes the text back, in front of anything typed
-        // there since, also when another pane is on screen.
-        if (!unknown) referenceDrafts.set(target, (current) => (current.length === 0 ? text : `${text}\n${current}`));
+        // The row is gone, so its own pane's draft takes the text back, also when another pane is on screen.
+        if (!unknown) restoreUnsentDraft();
         if (stillCurrent) {
           setChatQueued([...referenceFollowUps.read(target)]);
           setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
@@ -7321,11 +7325,6 @@ export const RemoteHostConnection: React.FC<{
         }
         return false;
       }
-      const restoreUnsentDraft = (): void => {
-        const current = referenceDrafts.read(target).text;
-        if (current.length === 0) referenceDrafts.set(target, text);
-        else if (!current.startsWith(text)) referenceDrafts.set(target, `${text}\n${current}`);
-      };
       if (!stillCurrent) {
         endHeldSend();
         if (heldId === undefined) {
@@ -7700,9 +7699,10 @@ export const RemoteHostConnection: React.FC<{
     }, CHAT_HELD_UNDO_MS);
   }, [chatTargetIsCurrent]);
 
-  /** The composer's own send: a prompt turns the text into an answer, or holds it. */
+  /** The composer's own send: a prompt turns the text into an answer, or holds it. `fromBox` is
+      false for a queued row's text and for speech, which the message box never held. */
   const handleChatComposerSend = useCallback(
-    (text: string): boolean => {
+    (text: string, fromBox = true): boolean => {
       if (chatPrompt !== null) {
         const typed = referenceAnswerFromText(chatPrompt, text);
         if (typed === null) {
@@ -7772,7 +7772,7 @@ export const RemoteHostConnection: React.FC<{
         setChatHeld([...referenceQueues.read(target)]);
         setChatComposerNotice(null);
       }
-      void sendChatMessage(text);
+      void sendChatMessage(text, undefined, undefined, fromBox);
       return true;
     },
     [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, sendChatMessage],
@@ -7830,7 +7830,7 @@ export const RemoteHostConnection: React.FC<{
     }
     // Send first: a refused send keeps the row and its place. An accepted one holds the draft
     // lock, so the drain cannot deliver the row before it is cancelled here.
-    if (!handleChatComposerSend(row.text)) return;
+    if (!handleChatComposerSend(row.text, false)) return;
     referenceFollowUps.cancel(target, id);
     setChatQueued([...referenceFollowUps.read(target)]);
   }, [handleChatComposerSend]);
@@ -8558,7 +8558,7 @@ export const RemoteHostConnection: React.FC<{
   }, [chatLiveVoicePort, chatVoiceFetch]);
   const chatVoiceConversation = useVoiceConversation({
     port: chatVoicePort,
-    send: handleChatComposerSend,
+    send: (text) => handleChatComposerSend(text, false),
     messages: chatTranscript,
   });
   const chatHostStt = useMemo<HostSttOption | null>(() => {
