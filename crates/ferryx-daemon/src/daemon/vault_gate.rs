@@ -175,7 +175,10 @@ impl DaemonVaultGate {
             }
         };
         #[cfg(not(windows))]
-        let left = left_by_mark(supervisor_peer::pane_mark(peer.pid), &records);
+        let left = supervisor_peer::pane_mark(peer.pid) != supervisor_peer::PaneMark::None
+            && table
+                .info(peer.pid)
+                .is_ok_and(|info| info.start == peer.start);
         if left {
             return Barred;
         }
@@ -244,25 +247,5 @@ impl DaemonVaultGate {
         } else {
             Detached
         }
-    }
-}
-
-/// Whether a process with `mark` left a vault-off pane, from the vault-off panes' `records` (pane
-/// child pid and start time). Linux: its cgroup is a vault-off pane's. macOS: the process
-/// responsible for it is a recorded vault-off pane child, still running, or exited with its pid not
-/// taken by another process since.
-#[cfg(not(windows))]
-pub fn left_by_mark(mark: supervisor_peer::PaneMark, records: &[(u32, Option<u64>)]) -> bool {
-    match mark {
-        supervisor_peer::PaneMark::VaultOffCgroup => true,
-        supervisor_peer::PaneMark::Responsible(pane) => {
-            records.iter().any(|(recorded, started)| {
-                *recorded == pane
-                    && started.is_some()
-                    && ferryx_foundation::util::process_start_time(pane)
-                        .is_none_or(|now| Some(now) == *started)
-            })
-        }
-        supervisor_peer::PaneMark::None => false,
     }
 }

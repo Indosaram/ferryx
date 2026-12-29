@@ -630,9 +630,9 @@ impl LaunchProfileStore {
     /// Ends the sessions whose marked process is gone: a pane that exited, or a spawn whose
     /// daemon died, while nobody was there to remove the files. A vault-off pane's record stays
     /// while a process that left the pane still carries its mark and the record is what names it:
-    /// on macOS a live process the exited pane child is responsible for, its pid not reused; on
-    /// Windows the pane's job, which still holds a process. Linux needs no record for it (the
-    /// pane's cgroup says vault-off by name) and removes the empty cgroups. Blocking.
+    /// on Windows the pane's job, which still holds a process. Linux and macOS need no record for
+    /// it (the pane's cgroup, or its seatbelt profile, says vault-off by itself); Linux removes the
+    /// empty cgroups. Blocking.
     pub fn sweep(&self) {
         #[cfg(target_os = "linux")]
         crate::terminal::pty::remove_empty_vault_off_cgroups();
@@ -645,13 +645,9 @@ impl LaunchProfileStore {
                 continue;
             };
             let now = ferryx_foundation::util::process_start_time(pid);
-            #[cfg(target_os = "macos")]
-            let left_behind = started.is_some()
-                && now.is_none()
-                && super::supervisor_peer::responsible_for_any(pid);
             #[cfg(windows)]
             let left_behind = super::supervisor_peer_win::sys::pane_job_holds_processes(pid);
-            #[cfg(not(any(target_os = "macos", windows)))]
+            #[cfg(not(windows))]
             let left_behind = false;
             if (started.is_none() || now != started) && !left_behind {
                 if let Err(error) = std::fs::remove_file(entry.path()) {
