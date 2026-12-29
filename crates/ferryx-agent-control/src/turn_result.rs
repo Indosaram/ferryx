@@ -717,8 +717,9 @@ pub fn typed_entry(entries: &[WorkEntry], at_ms: u64) -> Option<usize> {
 }
 
 /// A final text the agent wrote that the result of no message carries: a turn the agent started
-/// itself, woken by the notice of work it had moved to the background, or a reply that came
-/// after its message's result was settled.
+/// itself, woken by the notice of work it had moved to the background, a reply that came after
+/// its message's result was settled, or an earlier text of a message that answered with a later
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaterAnswer {
     pub text: String,
@@ -735,8 +736,9 @@ pub struct LaterAnswer {
 /// The later answers among `entries`. `typed` names the settled message each typed entry is
 /// (by its index); a typed entry it does not name was typed by someone else, and its texts are
 /// never delivered as anyone's answer. A message still running has none: its own result carries
-/// its reply. A finished message's answers are the texts it wrote after the one it finished
-/// with; one whose wait for its background work lapsed ([`BACKGROUND_REPLY_LAPSED`]) has all of
+/// its reply. A finished message's answers are all of its texts but the one it finished
+/// with (every final text reaches the person once; silences are dropped where it is delivered);
+/// one whose wait for its background work lapsed ([`BACKGROUND_REPLY_LAPSED`]) has all of
 /// its texts; a stopped one has none, and nothing comes after Stop.
 pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> Vec<LaterAnswer> {
     let texts = text_owners(entries);
@@ -770,7 +772,7 @@ pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> V
                             own.owner == text.owner
                                 && truncate_chars(&own.text, MAX_TURN_RESULT_TEXT_CHARS) == *settled
                         })
-                        .is_some_and(|answer| text.entry > answer.entry),
+                        .is_some_and(|answer| text.entry != answer.entry),
                     Some(TurnResult::Unknown { reason })
                         if reason.as_deref() == Some(BACKGROUND_REPLY_LAPSED) =>
                     {
@@ -2133,9 +2135,23 @@ mod tests {
                 request_id: Some("r1".into()),
             }]
         );
-        // Answered within the bound, the message finished with DONE: nothing comes later.
+        // Answered within the bound, the message finished with DONE: only the silence it wrote
+        // before is left, and delivery drops that.
         let answered = settled("r1", finished_result("DONE"));
-        assert!(later_answers(&work, &[(0, &answered)]).is_empty());
+        let left: Vec<String> = later_answers(&work, &[(0, &answered)])
+            .into_iter()
+            .map(|answer| answer.text)
+            .collect();
+        assert_eq!(left, ["NO_REPLY"]);
+        // An interim text the message did not answer with still reaches the person, once.
+        let mut interim = rows;
+        interim[3] = (11, Text("bash_1 runs; I will tell you when it ends"));
+        let work = work_entries(Kind::Omo, mhc(&interim).as_bytes()).unwrap();
+        let left: Vec<String> = later_answers(&work, &[(0, &answered)])
+            .into_iter()
+            .map(|answer| answer.text)
+            .collect();
+        assert_eq!(left, ["bash_1 runs; I will tell you when it ends"]);
         // A stopped message has none, and one still running carries its own reply.
         assert!(later_answers(&work, &[(0, &settled("r1", TurnResult::Stopped))]).is_empty());
         assert!(later_answers(&work, &[(0, &record("r1", "s", "r1"))]).is_empty());
