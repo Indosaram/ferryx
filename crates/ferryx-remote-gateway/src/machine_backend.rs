@@ -251,6 +251,10 @@ pub struct MachineController {
     pub resized: Arc<std::sync::atomic::AtomicBool>,
     pub cancelled: tokio::sync::watch::Sender<bool>,
     pub disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// The generation at which this device's user took the session, kept over its reconnects;
+    /// `None` for a device that attached by itself. A refusal passes it on, so a client whose
+    /// own "Use here" was not answered does not displace someone who took the session since.
+    pub taken_generation: Option<u64>,
 }
 
 impl From<&str> for MachineController {
@@ -262,6 +266,7 @@ impl From<&str> for MachineController {
             resized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancelled: tokio::sync::watch::channel(false).0,
             disconnected: Arc::new(Mutex::new(None)),
+            taken_generation: None,
         }
     }
 }
@@ -367,6 +372,14 @@ pub fn acquire_machine_controller_with(
         resized: resized.clone(),
         cancelled,
         disconnected: disconnected.clone(),
+        taken_generation: if takeover {
+            Some(generation)
+        } else {
+            controllers
+                .get(id)
+                .filter(|previous| previous.device == device)
+                .and_then(|previous| previous.taken_generation)
+        },
     };
     if let Some(previous) = controllers.insert(id.into(), entry) {
         previous.cancelled.send_replace(true);

@@ -546,6 +546,11 @@ fn a11_takeover_displaces_a_connected_foreign_holder_exactly_once() {
     assert!(*old_cancelled.borrow());
     assert_eq!(taken.generation, holder.generation + 1);
     assert_eq!(controllers["one"].device, "b");
+    assert_eq!(
+        controllers["one"].taken_generation,
+        Some(taken.generation),
+        "a refusal says that B's user took the pane"
+    );
     assert!(Arc::ptr_eq(
         &geometry_fence,
         &controllers["one"].geometry_fence
@@ -572,6 +577,11 @@ fn a11_takeover_displaces_a_connected_foreign_holder_exactly_once() {
     let again =
         DaemonSessionService::acquire_machine_controller(&mut controllers, "one", "b").unwrap();
     assert_eq!(again.generation, taken.generation + 1);
+    assert_eq!(
+        controllers["one"].taken_generation,
+        Some(taken.generation),
+        "a reconnect is not a new press"
+    );
     assert!(Arc::ptr_eq(
         &geometry_fence,
         &controllers["one"].geometry_fence

@@ -8359,6 +8359,7 @@ impl DaemonSessionService {
             blocked_reason: Some(refusal.to_owned()),
             holder: None,
             takeover: false,
+            taken_generation: None,
             exit_code: None,
         };
         self.restored_ssh_pane_status(session_id, Some(&outcome))

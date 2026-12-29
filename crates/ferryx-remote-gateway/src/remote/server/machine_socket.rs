@@ -15,16 +15,23 @@ fn replaced_attach_response(replacement: String) -> Response {
 }
 
 /// Only an opted-in client receives JSON; older terminal clients read the code on line one.
-pub fn machine_occupancy_response(holder: Option<&str>, json: bool) -> Response {
+pub fn machine_occupancy_response(
+    holder: Option<&str>,
+    taken_generation: Option<u64>,
+    json: bool,
+) -> Response {
     const CODE: &str = "CONTROL_CONFLICT";
     let name = holder
         .map(sanitize_holder_display_name)
         .filter(|name| !name.trim().is_empty());
     if json {
-        let details = match name {
-            Some(holder) => serde_json::json!({ "holder": holder, "takeover": true }),
-            None => serde_json::json!({ "takeover": true }),
-        };
+        let mut details = serde_json::json!({ "takeover": true });
+        if let Some(holder) = name {
+            details["holder"] = holder.into();
+        }
+        if let Some(generation) = taken_generation {
+            details["takenGeneration"] = generation.into();
+        }
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -145,6 +152,7 @@ pub async fn machine_terminal_upgrade(
         session_id: id,
     };
     let mut displaced_holder: Option<String> = None;
+    let mut taken_generation: Option<u64> = None;
     let admission = async {
         let input_generation = services
             .sessions
@@ -204,6 +212,9 @@ pub async fn machine_terminal_upgrade(
                     &device.id,
                     takeover,
                 );
+                taken_generation = controllers
+                    .get(&target.session_id)
+                    .and_then(|controller| controller.taken_generation);
                 return Err(code);
             }
         };
@@ -226,7 +237,11 @@ pub async fn machine_terminal_upgrade(
                     .map(|device| device.name)
                     .unwrap_or_else(|| "another device".to_string())
             });
-            return Ok(machine_occupancy_response(holder.as_deref(), json_refusal));
+            return Ok(machine_occupancy_response(
+                holder.as_deref(),
+                taken_generation,
+                json_refusal,
+            ));
         }
         Err(code) => {
             // Like the occupancy refusal, only an opted-in client is sent JSON.

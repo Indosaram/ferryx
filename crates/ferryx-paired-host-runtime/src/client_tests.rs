@@ -1325,7 +1325,7 @@ async fn a_control_conflict_keeps_its_holder_and_only_a_takeover_attach_says_so(
         .route("/api/v1/terminal/s", get(move |headers: axum::http::HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery| { let recorded = recorded.clone(); async move {
             let format = headers.get("x-ferryx-refusal-format").and_then(|value| value.to_str().ok()).map(str::to_owned);
             recorded.lock().unwrap().push((format, query.unwrap_or_default()));
-            (axum::http::StatusCode::CONFLICT, Json(json!({"code":"CONTROL_CONFLICT","message":"fixture-secret","details":{"holder":"Studio\n","takeover":true,"token":"fixture-secret"}})))
+            (axum::http::StatusCode::CONFLICT, Json(json!({"code":"CONTROL_CONFLICT","message":"fixture-secret","details":{"holder":"Studio\n","takeover":true,"takenGeneration":4,"token":"fixture-secret"}})))
         }}));
     let (root, service, host, task) = fixture_identity_capabilities(
         route,
@@ -1359,6 +1359,7 @@ async fn a_control_conflict_keeps_its_holder_and_only_a_takeover_attach_says_so(
         let details = refusal.machine_error.unwrap().details;
         assert_eq!(details.get("holder"), Some(&json!("Studio")));
         assert_eq!(details.get("takeover"), Some(&json!(true)));
+        assert_eq!(details.get("takenGeneration"), Some(&json!(4)));
         assert_eq!(details.get("token"), None);
     }
     let seen = seen.lock().unwrap();

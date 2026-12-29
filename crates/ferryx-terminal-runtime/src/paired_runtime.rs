@@ -555,6 +555,7 @@ fn publish_dialing(
         blocked_reason: None,
         holder: None,
         takeover: false,
+        taken_generation: None,
         exit_code: None,
         ..sender.borrow().clone()
     };
@@ -1119,6 +1120,7 @@ impl Runtime {
             blocked_reason: proxy.blocked_reason().map(str::to_owned),
             holder: proxy.conflict().holder.clone(),
             takeover: proxy.conflict().takeover,
+            taken_generation: proxy.conflict().taken_generation,
             exit_code,
         });
         #[cfg(any(test, feature = "test-support"))]
@@ -1217,6 +1219,7 @@ impl Runtime {
                     blocked_reason: proxy.blocked_reason().map(str::to_owned),
                     holder: proxy.conflict().holder.clone(),
                     takeover: proxy.conflict().takeover,
+                    taken_generation: proxy.conflict().taken_generation,
                     exit_code,
                 });
                 #[cfg(any(test, feature = "local-split-qa"))]
@@ -3917,6 +3920,7 @@ mod tests {
             blocked_reason: Some("PAIRED_HOST_UNAUTHORIZED".into()),
             holder: None,
             takeover: false,
+            taken_generation: None,
             exit_code: None,
         };
         let (sender, mut receiver) = tokio::sync::watch::channel(outcome.clone());
@@ -4210,7 +4214,7 @@ mod tests {
     /// A host's refusal of a pane `Studio` controls; `offer` is false for a host without takeover.
     fn held_by_studio(offer: bool) -> FixtureCommand {
         let details = if offer {
-            json!({"holder": "Studio", "takeover": true})
+            json!({"holder": "Studio", "takeover": true, "takenGeneration": 4})
         } else {
             json!({})
         };
@@ -4271,6 +4275,7 @@ mod tests {
         let outcome = runtime.recovery_outcome(&id).unwrap();
         assert_eq!(outcome.holder.as_deref(), Some("Studio"));
         assert!(outcome.takeover);
+        assert_eq!(outcome.taken_generation, Some(4));
 
         let refused = runtime
             .retry_owned(&id, "1", &incarnation, false)
@@ -4520,6 +4525,7 @@ mod tests {
                 blocked_reason: Some(code.into()),
                 holder: None,
                 takeover: false,
+                taken_generation: None,
                 exit_code: None,
             };
             let (conn_state, conn_failure) = outcome.connection();
