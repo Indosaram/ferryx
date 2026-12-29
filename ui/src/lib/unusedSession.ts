@@ -5,8 +5,8 @@ import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
 import { findListedProject } from "./effectiveProjects";
 import { createPairedDaemonProjectAdapter, PairedOperationError } from "./pairedDaemonProject";
 import { switchDebug } from "./switchDebug";
-import { layoutGetCurrent } from "./tauri";
-import type { TerminalSession } from "./types";
+import { layoutGetCurrent, toIpcError } from "./tauri";
+import type { TerminalSession, Worktree } from "./types";
 import { withTimeout } from "./withTimeout";
 
 /** The workspace and worktree a session was started for. */
@@ -23,6 +23,8 @@ export type UnusedSessionOptions = {
 };
 
 const LAYOUT_READ_TIMEOUT_MS = 5_000;
+/** A person waits for this one, and a slow SSH machine still has to get its answer across. */
+const WORKTREE_PANES_TIMEOUT_MS = 10_000;
 
 /**
  * Closes a session its caller started and gives up, unless a pane, another attempt or the shared
@@ -84,6 +86,30 @@ async function readSharedLayouts(backendSessionId: string, place: SessionPlace):
     // A computer without shared layouts has no document that could name the session.
     if (error instanceof PairedOperationError && error.code === "UNSUPPORTED_CAPABILITY") return false;
     throw error;
+  }
+}
+
+/** The refusal to open a shell in a worktree while nobody could say which terminals run there. */
+export const WORKTREE_PANES_UNKNOWN = "WORKTREE_PANES_UNKNOWN";
+const WORKTREE_PANES_UNKNOWN_COPY =
+  "Ferryx couldn't check yet which terminals are already open in this worktree, so it didn't start another one. Try again, or open a new terminal yourself.";
+
+/**
+ * Whether the document the desktops of an SSH project share already has terminals in `worktree`.
+ * Rejects with {@link WORKTREE_PANES_UNKNOWN} when the machine does not say so in time.
+ */
+export async function hasSharedTerminals(
+  workspaceId: string, worktree: Pick<Worktree, "identity" | "path">, read: typeof layoutGetCurrent,
+): Promise<boolean> {
+  const key = wireWorktreeKey(worktree, findListedProject(workspaceId)?.repoRoot) ?? "main";
+  try {
+    const document = await withTimeout(read(workspaceId, key), WORKTREE_PANES_TIMEOUT_MS, "Shared layout read");
+    return document?.tabs.some((tab) => tab.paneTree !== null) ?? false;
+  } catch (error) {
+    const { code, message } = toIpcError(error);
+    // An older local daemon never says it, so waiting for its answer would keep the worktree shut.
+    if (code === "DAEMON_UPGRADE_REQUIRED") return false;
+    throw { code: WORKTREE_PANES_UNKNOWN, message: WORKTREE_PANES_UNKNOWN_COPY, details: { cause: code, reason: message } };
   }
 }
 

@@ -46,6 +46,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   detectAgents: async () => [],
   listTerminalSessions: async () => [],
   listTerminalInventory: async () => [],
+  layoutGetCurrent: async () => null,
   spawnTerminalSplitOperation: async (request: import("./lib/types").SplitOperationRequest): Promise<import("./lib/types").SplitOperationResponse> => {
     await Promise.resolve();
     if (request.action === "prepare") return { action: "prepare", prepared: {

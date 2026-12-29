@@ -61,7 +61,14 @@ describe("endWorktreePanes", () => {
       ...shown(pane("agent"), pane("shell"), pane("exited", "exited"), pane("else", "running", "/repo")),
       activityBySessionId: { agent: { state: "working", title: "", isAgent: true }, else: { state: "working", title: "", isAgent: true } },
     } as Parameters<typeof countWorktreePanes>[0][number];
-    expect(countWorktreePanes([state, state], worktree)).toEqual({ terminals: 2, agents: 1 });
+    expect(countWorktreePanes([state, state], worktree)).toEqual({ terminals: 2, agents: 1, elsewhere: 0 });
+  });
+
+  it("counts the panes another device is known to control", () => {
+    const held = { ...pane("held"), remoteConnectionState: "disconnected", remoteFailure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio" } } as TerminalSession;
+    const lost = { ...pane("lost"), remoteConnectionState: "reconnecting" } as TerminalSession;
+    const state = { ...shown(pane("mine"), held, lost), activityBySessionId: {} } as Parameters<typeof countWorktreePanes>[0][number];
+    expect(countWorktreePanes([state, state], worktree)).toEqual({ terminals: 3, agents: 0, elsewhere: 1 });
   });
 
   it("answers that this window has no pane there", async () => {

@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useWorkspaceStore } from "./workspaceStore";
+import type { SharedLayout } from "./layoutSync";
+import { useWorkspaceStore, type WorkspaceServices } from "./workspaceStore";
 import { replaceExitedShellSession } from "../lib/shellReplacement";
 import { resetWorkspaceRestore } from "./workspaceRestore";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
@@ -48,6 +49,100 @@ async function spawnStarted(spawns: unknown[], count: number) {
   for (let i = 0; i < 20 && spawns.length < count; i += 1) await Promise.resolve();
   expect(spawns).toHaveLength(count);
 }
+
+describe("opening an SSH worktree another desktop may already use", () => {
+  const sshWorkspace = "ssh:host:repo";
+  const documentWith = (...sessionIds: string[]): SharedLayout => ({
+    workspaceId: sshWorkspace,
+    revision: 3,
+    tabs: sessionIds.map((id) => ({
+      id: `tab:${id}`, kind: "terminal", label: "main", pinned: false, paneTree: { type: "leaf", leafId: id, backendSessionId: id },
+    })),
+  });
+  function open(services: ReturnType<typeof gatedServices>["services"], readSharedLayout: NonNullable<WorkspaceServices["readSharedLayout"]>) {
+    return renderHook(() => useWorkspaceStore({ workspaceId: sshWorkspace, services: { ...services, readSharedLayout } })).result;
+  }
+  const clear = () => {
+    resetWorkspaceRestore();
+    clearHmrWorkspaceState();
+    clearWorkspaceSnapshot();
+  };
+  beforeEach(clear);
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+    clear();
+  });
+
+  it("starts no shell where the shared layout already has terminals", async () => {
+    const { services, spawnTerminal } = gatedServices();
+    const read = vi.fn(async () => documentWith("theirs"));
+    const result = open(services, read);
+    let opened!: string | null;
+    await act(async () => { opened = await result.current.ensureTabForWorktree(worktree); });
+    expect(opened).toBeNull();
+    expect(read).toHaveBeenCalledWith(sshWorkspace, expect.stringMatching(/^ext:/));
+    expect(spawnTerminal).not.toHaveBeenCalled();
+    expect(result.current.state.activeWorktreePath).toBe(worktree.path);
+  });
+
+  it("starts one only once the machine has said that there is none", async () => {
+    const { services, spawns } = gatedServices();
+    const listing = deferred<SharedLayout | null>();
+    const result = open(services, () => listing.promise);
+    let opening!: Promise<string | null>;
+    await act(async () => { opening = result.current.ensureTabForWorktree(worktree); });
+    expect(spawns).toHaveLength(0);
+    await act(async () => { listing.resolve(documentWith()); await vi.waitFor(() => expect(spawns).toHaveLength(1)); });
+    await act(async () => { spawns[0].resolve("backend-1"); await opening; });
+    expect(result.current.state.layout.tabs).toHaveLength(1);
+  });
+
+  it("starts none, and says so, when the machine fails to answer", async () => {
+    const { services, spawnTerminal } = gatedServices();
+    const result = open(services, async () => { throw { code: "MACHINE_SERVICE_UNAVAILABLE", message: "x", details: {} }; });
+    await act(async () => {
+      await expect(result.current.ensureTabForWorktree(worktree)).rejects.toMatchObject({
+        code: "WORKTREE_PANES_UNKNOWN", message: expect.stringContaining("didn't start another one"),
+      });
+    });
+    expect(spawnTerminal).not.toHaveBeenCalled();
+  });
+
+  it("stops waiting for a silent machine after 10 seconds, and asks again on the next try", async () => {
+    vi.useFakeTimers();
+    const { services, spawns, spawnTerminal } = gatedServices();
+    const read = vi.fn<NonNullable<WorkspaceServices["readSharedLayout"]>>(() => new Promise(() => {}));
+    const result = open(services, read);
+    let failure: unknown;
+    await act(async () => {
+      void result.current.ensureTabForWorktree(worktree).catch((error: unknown) => { failure = error; });
+      await vi.advanceTimersByTimeAsync(9_999);
+    });
+    expect(failure).toBeUndefined();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(failure).toMatchObject({ code: "WORKTREE_PANES_UNKNOWN" });
+    expect(spawnTerminal).not.toHaveBeenCalled();
+
+    read.mockResolvedValue(documentWith());
+    let opening!: Promise<string | null>;
+    await act(async () => {
+      opening = result.current.ensureTabForWorktree(worktree);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(spawns).toHaveLength(1);
+    await act(async () => { spawns[0].resolve("backend-1"); await opening; });
+  });
+
+  it("still opens a shell under an older local daemon that cannot vouch for the layout", async () => {
+    const { services, spawns } = gatedServices();
+    const result = open(services, async () => { throw { code: "DAEMON_UPGRADE_REQUIRED", message: "x", details: {} }; });
+    let opening!: Promise<string | null>;
+    await act(async () => { opening = result.current.ensureTabForWorktree(worktree); await vi.waitFor(() => expect(spawns).toHaveLength(1)); });
+    await act(async () => { spawns[0].resolve("backend-1"); await opening; });
+    expect(result.current.state.layout.tabs).toHaveLength(1);
+  });
+});
 
 describe("ensureTabForWorktree in-flight dedup", () => {
   beforeEach(() => {

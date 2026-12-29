@@ -2,6 +2,7 @@
 // sends DELETE /api/v1/workspace/worktrees through the same gateway that created it.
 import { useEffect, useRef, useState } from "react";
 
+import { inUseElsewhereCopy } from "../lib/recoveryReasonCopy";
 import { MobileSheet } from "./chat/MobileSheet";
 import { userFacingError } from "./userFacingError";
 
@@ -32,6 +33,8 @@ type Preview = {
   readonly revision: unknown;
   readonly dirtyCount: number | null;
   readonly liveSessionIds: readonly string[];
+  /** Those of them another device controls, as far as that computer knows; an older one never says. */
+  readonly elsewhereCount: number;
   readonly branchMerged: boolean | null;
 };
 
@@ -85,6 +88,7 @@ function parsePreview(body: string): Preview | null {
       dirtyCount: typeof value.dirtyCount === "number" ? value.dirtyCount : null,
       liveSessionIds: Array.isArray(value.liveSessionIds)
         ? value.liveSessionIds.filter((id): id is string => typeof id === "string") : [],
+      elsewhereCount: Array.isArray(value.elsewhereSessionIds) ? value.elsewhereSessionIds.length : 0,
       branchMerged: typeof branch?.merged === "boolean" ? branch.merged : null,
     };
   } catch (error) {
@@ -181,6 +185,7 @@ export function RemoteWorktreeDeleteSheet({
   const ready = preview.kind === "ready" ? preview.preview : null;
   const dirty = ready?.dirtyCount ?? 0;
   const live = ready?.liveSessionIds.length ?? 0;
+  const elsewhere = inUseElsewhereCopy(live, ready?.elsewhereCount ?? 0);
   const branchUnmerged = ready?.branchMerged === false;
   const ssh = target?.workspaceId.startsWith("ssh:") ?? false;
   const needsArchive = ssh ? dirty > 0 : retireCapable && (dirty > 0 || (deleteBranch && branchUnmerged));
@@ -278,7 +283,7 @@ export function RemoteWorktreeDeleteSheet({
         ) : null}
         {live > 0 ? (
           <p data-testid="delete-worktree-live" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">
-            {plural(live, "terminal is", "terminals are")} still open in this worktree. {ssh ? "Deleting it ends them." : "Close them before deleting it."}
+            {plural(live, "terminal is", "terminals are")} still open in this worktree. {ssh ? "Deleting it ends them." : "Close them before deleting it."}{elsewhere ? ` ${elsewhere}` : null}
           </p>
         ) : null}
         {ssh ? null : <label className="flex min-h-11 items-center gap-3 text-sm text-chat-foreground">

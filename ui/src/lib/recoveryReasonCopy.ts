@@ -152,6 +152,14 @@ export function paneHolder(session: TerminalSession): string | null {
   return session.remoteFailure.holder?.trim() || "another device";
 }
 
+/** Says how many of the `total` terminals just named another device controls; null when none is known to. */
+export function inUseElsewhereCopy(total: number, elsewhere: number): string | null {
+  if (elsewhere <= 0) return null;
+  if (total === 1) return "It is in use on another device.";
+  if (elsewhere >= total) return "All of them are in use on another device.";
+  return elsewhere === 1 ? "1 of them is in use on another device." : `${elsewhere} of them are in use on another device.`;
+}
+
 export function recoveryReasonCode(reason: string | null | undefined): string | null {
   const trimmed = reason?.trim();
   return trimmed && isCodeLike(trimmed) ? trimmed : null;

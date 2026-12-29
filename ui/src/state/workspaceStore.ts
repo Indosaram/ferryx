@@ -29,7 +29,7 @@ import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
-import { closeUnusedSession, type SessionPlace } from "../lib/unusedSession";
+import { closeUnusedSession, hasSharedTerminals, type SessionPlace } from "../lib/unusedSession";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { isPaneEnded, isRemoteSessionGoneCode, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
@@ -970,6 +970,8 @@ export type WorkspaceServices = {
   listTerminalSessions?: () => Promise<TerminalSessionSummary[]>;
   /** The same rows with their completeness, for what is decided from a missing one. */
   listTerminalInventory?: () => Promise<TerminalSessionList>;
+  /** Reads the layout the desktops of an SSH project share; absent, a worktree opens a shell unasked. */
+  readSharedLayout?: typeof tauriIpc.layoutGetCurrent;
   closeTerminal: (sessionId: string, options?: { removePanes?: boolean }) => Promise<void>;
   waitForTerminalExit: (sessionId: string, timeoutMs: number) => Promise<void>;
   writeTerminal?: (request: { sessionId: string; data: string }) => Promise<void>;
@@ -1273,7 +1275,7 @@ const EMPTY_INACTIVE_WORKTREES: Readonly<Record<string, readonly Worktree[]>> = 
 
 // Optional tauri IPC additions (M8/M9) resolved lazily so test doubles that mock
 // "../lib/tauri" without them keep working; production always has both.
-function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "listTerminalInventory" | "onSupervisorPanelEvent" | "onLocalPanesChanged"): unknown {
+function optionalTauriFn(name: "spawnTerminalDetailed" | "spawnTerminalsBatch" | "listTerminalSessions" | "listTerminalInventory" | "layoutGetCurrent" | "onSupervisorPanelEvent" | "onLocalPanesChanged"): unknown {
   try {
     return (tauriIpc as Record<string, unknown>)[name];
   } catch {
@@ -1296,6 +1298,9 @@ const defaultServices: WorkspaceServices = {
   },
   get listTerminalInventory() {
     return optionalTauriFn("listTerminalInventory") as WorkspaceServices["listTerminalInventory"];
+  },
+  get readSharedLayout() {
+    return optionalTauriFn("layoutGetCurrent") as WorkspaceServices["readSharedLayout"];
   },
   closeTerminal,
   waitForTerminalExit,
@@ -2648,8 +2653,8 @@ function useWorkspaceStoreCore({
       const snapshot = stateRef.current;
       // A click on a worktree whose shell is still running must re-attach that session instead of
       // spawning a second shell in the same directory. Remote and paired workspaces have no local
-      // daemon inventory to adopt from, so they keep spawning as before; a failed listing is
-      // treated as "unknown" and also spawns, which is the previous behaviour.
+      // daemon inventory to adopt from (`openUnlessShared` asks for an SSH project); a failed
+      // listing is treated as "unknown" and also spawns, which is the previous behaviour.
       const tryAdoptRunningSession = async (): Promise<string | null> => {
         if (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId)) return null;
         if (typeof services.listTerminalSessions !== "function") return null;
@@ -2682,6 +2687,20 @@ function useWorkspaceStoreCore({
           });
           return null;
         }
+      };
+      /**
+       * Opens a new shell, except where another desktop already has terminals of this SSH project:
+       * the layout sync shows those. A worktree made just now (`options.openNew`) has none.
+       */
+      const openUnlessShared = async (): Promise<string | null> => {
+        const read = services.readSharedLayout;
+        if (!read || options?.openNew || !isRemoteWorkspaceId(workspaceId)) return openNew(worktree);
+        const isShared = await hasSharedTerminals(workspaceId, worktree, read);
+        const { activeWorktreePath, layout } = stateRef.current;
+        // The person went on to another place, or the terminals came in, while the machine answered.
+        if (mountedWorkspaceIdRef.current !== workspaceId || activeWorktreePath !== worktree.path) return null;
+        if (layout.tabs.length > 0) return layout.activeTabId ?? layout.tabs[0].id;
+        return isShared ? null : openNew(worktree);
       };
       switchDebug("worktree.ensure.start", {
         workspaceId,
@@ -2739,7 +2758,7 @@ function useWorkspaceStoreCore({
           const adoptedActive = await tryAdoptRunningSession();
           if (adoptedActive !== null) return adoptedActive;
         }
-        return openNew(worktree);
+        return openUnlessShared();
       }
 
       const selectWorktreeImmediately = () => {
@@ -2813,7 +2832,7 @@ function useWorkspaceStoreCore({
         const adoptedNew = await tryAdoptRunningSession();
         if (adoptedNew !== null) return adoptedNew;
       }
-      return openNew(worktree);
+      return openUnlessShared();
     },
     [adoptBackendSession, dispatch, openTab, services, workspaceId],
   );

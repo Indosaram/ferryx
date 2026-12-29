@@ -1,6 +1,7 @@
 import { isLiveBackendSession, type WorkspaceState } from "../state/workspaceStore";
 import { runningAgentSessionIds } from "./closeGuard";
 import { owningBackendSessionId } from "./pairedSessionOwners";
+import { isOpenElsewhere } from "./recoveryReasonCopy";
 import { isPairedProxySessionId } from "./remoteProject";
 import { staticTabLabel } from "./tabTitle";
 import { toIpcError } from "./tauri";
@@ -30,18 +31,27 @@ function mayHold(session: Pane, holder: string): boolean {
     || (!session.ownerSessionId && isPairedProxySessionId(owner));
 }
 
-/** The live terminals and running agents {@link endWorktreePanes} would end. */
-export function countWorktreePanes(states: readonly PaneState[], worktree: Worktree): { terminals: number; agents: number } {
+/**
+ * The live terminals and running agents {@link endWorktreePanes} would end, and how many of those
+ * terminals are known to be in use on another device.
+ */
+export function countWorktreePanes(
+  states: readonly PaneState[], worktree: Worktree,
+): { terminals: number; agents: number; elsewhere: number } {
   const terminals = new Set<string>();
   const agents = new Set<string>();
+  const elsewhere = new Set<string>();
   for (const state of states) {
     const running = runningAgentSessionIds(state);
     for (const session of panesIn(state, worktree)) {
-      if (isLiveBackendSession(session)) terminals.add(session.backendSessionId);
+      if (isLiveBackendSession(session)) {
+        terminals.add(session.backendSessionId);
+        if (isOpenElsewhere(session)) elsewhere.add(session.backendSessionId);
+      }
       if (running.has(session.id)) agents.add(session.backendSessionId);
     }
   }
-  return { terminals: terminals.size, agents: agents.size };
+  return { terminals: terminals.size, agents: agents.size, elsewhere: elsewhere.size };
 }
 
 /**

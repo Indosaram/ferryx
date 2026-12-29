@@ -9,6 +9,7 @@ const native = vi.hoisted(() => ({
   listPairedProjectWorktrees: vi.fn<typeof import("./state/pairedProjectWorktrees").listPairedProjectWorktrees>(),
   spawnTerminalDetailed: vi.fn(), spawnTerminal: vi.fn(), closeTerminal: vi.fn(), watchDagProject: vi.fn(),
   loadSession: vi.fn(), saveSession: vi.fn(), isTauriRuntime: vi.fn(),
+  layoutGetCurrent: vi.fn<typeof import("./lib/tauri").layoutGetCurrent>(),
   getTerminalRemoteStatus: vi.fn<typeof import("./lib/tauri").getTerminalRemoteStatus>(),
   retryTerminalRemoteSession: vi.fn(),
   retryPairedSession: vi.fn<typeof import("./lib/tauri").retryPairedSession>(),
@@ -249,6 +250,7 @@ beforeEach(() => {
   native.loadSession.mockResolvedValue(null); native.saveSession.mockResolvedValue(undefined);
   native.closeTerminal.mockResolvedValue(undefined);
   native.watchDagProject.mockImplementation(async (projectPath: string) => ({ projectPath, runs: [] }));
+  native.layoutGetCurrent.mockResolvedValue(null);
   native.spawnTerminal.mockResolvedValue("backend-new");
   native.spawnTerminalDetailed.mockImplementation(async (request: { cwd?: string }) => {
     const id = `backend-${native.spawnTerminalDetailed.mock.calls.length}`;

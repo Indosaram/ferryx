@@ -1,31 +1,48 @@
 import { noteMachineAnswered, noteMachineInUse, noteMachineUnreachable, sshMachineKey, subscribeMachineContact } from "../lib/machineContact";
-import type { RegisteredProject } from "../lib/types";
+import { isPaneEnded, isPaneEndedByOwner } from "../lib/paneContinuity";
+import type { RegisteredProject, TerminalSession } from "../lib/types";
 import { getWorkspaceSnapshot, subscribeWorkspaceSnapshots } from "./workspaceSnapshotCache";
+
+/** Whether the machine itself said that this pane's program is over, so it did answer. */
+function isEndTold(session: TerminalSession): boolean {
+  return session.lifecycle === "exited" && (isPaneEndedByOwner(session) || isPaneEnded(session.continuity) ||
+    session.remoteFailure?.kind === "expired" ||
+    (session.remoteConnectionState === "expired" && !session.backendSessionId));
+}
 
 /**
  * SSH panes notice first that their machine went away or came back. A machine is lost when a
- * project's connected panes are all reconnecting; panes restored at start say nothing yet.
+ * project's connected panes are all reconnecting; panes restored at start say nothing yet. The
+ * connection of a program that ends breaks before its end is told, so that end takes the loss back.
  */
 export function watchSshPaneContact(listProjects: () => readonly RegisteredProject[]): () => void {
-  const wasConnected = new Map<string, boolean>();
+  const connected = new Map<string, ReadonlySet<string>>();
+  const lost = new Map<string, ReadonlySet<string>>();
   const read = () => {
     for (const project of listProjects()) {
       if (project.target?.kind !== "ssh") continue;
       const key = sshMachineKey(project.target.hostId);
-      const states = Object.values(getWorkspaceSnapshot(project.workspaceId)?.sessions ?? {})
-        .filter((session) => session.backendSessionId && session.lifecycle !== "exited")
-        .map((session) => session.remoteConnectionState);
-      const before = wasConnected.get(project.workspaceId);
-      if (states.includes("connected")) {
-        if (before === true) {
-          noteMachineInUse(key);
-          continue;
-        }
-        wasConnected.set(project.workspaceId, true);
-        noteMachineAnswered(key);
-      } else if (before === true && states.includes("reconnecting")) {
-        wasConnected.set(project.workspaceId, false);
+      const sessions = Object.values(getWorkspaceSnapshot(project.workspaceId)?.sessions ?? {});
+      const idsIn = (state: TerminalSession["remoteConnectionState"]) => sessions
+        .filter((session) => session.backendSessionId && session.lifecycle !== "exited" && session.remoteConnectionState === state)
+        .map((session) => session.id);
+      const before = connected.get(project.workspaceId);
+      const up = idsIn("connected");
+      if (up.length > 0) {
+        connected.set(project.workspaceId, new Set([...(before ?? []), ...up]));
+        lost.delete(project.workspaceId);
+        if (before) noteMachineInUse(key);
+        else noteMachineAnswered(key);
+        continue;
+      }
+      const down = idsIn("reconnecting").filter((id) => before?.has(id));
+      if (down.length > 0) {
+        connected.delete(project.workspaceId);
+        lost.set(project.workspaceId, new Set(down));
         noteMachineUnreachable(key);
+      } else if (sessions.some((session) => lost.get(project.workspaceId)?.has(session.id) && isEndTold(session))) {
+        lost.delete(project.workspaceId);
+        noteMachineAnswered(key);
       }
     }
   };

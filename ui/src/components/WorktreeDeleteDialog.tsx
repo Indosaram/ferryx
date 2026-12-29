@@ -73,7 +73,7 @@ type WorktreeDeleteDialogProps = {
   /** Ends the panes an SSH worktree still runs, so its owner releases the lock they hold. */
   endPanes?: (worktree: Worktree, lockHolder?: string | null) => Promise<boolean>;
   /** What `endPanes` would end in this window. */
-  openPanes?: { terminals: number; agents: number };
+  openPanes?: { terminals: number; agents: number; elsewhere: number };
   initialDirty?: boolean;
   dirtyFiles?: DirtyFile[];
 };
@@ -334,6 +334,7 @@ export function WorktreeDeleteDialog({
             <TerminationNotice
               liveSessionCount={openPanes.terminals}
               activeAgentCount={openPanes.agents}
+              elsewhereCount={openPanes.elsewhere}
               outcome="may be terminated if the worktree is still in use."
             />
           ) : null}

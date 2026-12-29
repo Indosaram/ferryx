@@ -344,7 +344,7 @@ describe("WorktreeDeleteDialog", () => {
           workspaceId="ssh:host-1"
           worktree={worktree}
           endPanes={vi.fn(async () => true)}
-          openPanes={{ terminals: 2, agents: 1 }}
+          openPanes={{ terminals: 2, agents: 1, elsewhere: 0 }}
           onClose={vi.fn()}
           onDeleted={vi.fn()}
         />,
@@ -353,6 +353,25 @@ describe("WorktreeDeleteDialog", () => {
     expect(screen.getByText("2 running sessions may be terminated if the worktree is still in use.")).toBeInTheDocument();
     expect(screen.getByText("1 running agent may be terminated if the worktree is still in use.")).toBeInTheDocument();
     expect(native.deleteRemoteWorktree).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [4, 2, "4 running sessions may be terminated if the worktree is still in use. 2 of them are in use on another device."],
+    [1, 1, "1 running session may be terminated if the worktree is still in use. It is in use on another device."],
+  ])("names, of %i sessions, the %i in use on another device", async (terminals, elsewhere, text) => {
+    await act(async () => {
+      render(
+        <WorktreeDeleteDialog
+          workspaceId="ssh:host-1"
+          worktree={worktree}
+          endPanes={vi.fn(async () => true)}
+          openPanes={{ terminals, agents: 0, elsewhere }}
+          onClose={vi.fn()}
+          onDeleted={vi.fn()}
+        />,
+      );
+    });
+    expect(screen.getByText(text)).toBeInTheDocument();
   });
 
   it("says another desktop uses an SSH worktree whose lock this one cannot end", async () => {

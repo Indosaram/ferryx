@@ -4899,6 +4899,7 @@ async fn the_phones_ssh_delete_names_and_ends_every_pane_after_a_restart() {
         let mut inside = [first.as_str(), second.as_str()];
         inside.sort_unstable();
         assert_eq!(named, inside);
+        assert_eq!(shown["elsewhereSessionIds"], serde_json::json!([]));
 
         let (status, refused) = checkout.delete(&[&first]).await?;
         assert_eq!(status, 409, "{refused}");

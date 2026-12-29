@@ -135,6 +135,20 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     expect(onDeleted).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [["pane-2"], "1 of them is in use on another device."],
+    [undefined, null],
+  ])("names the terminals another device uses only when the computer says so (%j)", async (elsewhereSessionIds, notice) => {
+    const send = vi.fn(async () => ({
+      status: 200, body: JSON.stringify({ dirtyCount: 0, liveSessionIds: ["pane-1", "pane-2"], elsewhereSessionIds, branchDeletion: { merged: true } }) }));
+    render(<RemoteWorktreeDeleteSheet target={{ ...TARGET, workspaceId: "ssh:abc", wsId: "ssh-abc" }} send={send} onClose={vi.fn()} onDeleted={vi.fn()} />);
+
+    const text = (await screen.findByTestId("delete-worktree-live")).textContent;
+    expect(text).toContain("2 terminals are still open");
+    if (notice) expect(text).toContain(notice);
+    else expect(text).not.toContain("another device");
+  });
+
   it("says why it cannot delete when a terminal's folder is unknown", async () => {
     const send = vi.fn(async (_machineId: string | null, _path: string, _init: { method: "GET" | "DELETE" }) => (
       { status: 409, body: JSON.stringify({ error: { code: "WORKTREE_PANES_UNKNOWN" } }) }));

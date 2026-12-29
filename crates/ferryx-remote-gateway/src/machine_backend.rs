@@ -250,6 +250,8 @@ pub struct WorkspacePane {
     pub layout_key: Option<String>,
     /// The session of an SSH target's own daemon behind the pane, when it is known.
     pub owner_session_id: Option<String>,
+    /// Whether that daemon refused the pane here because another device controls it.
+    pub held_elsewhere: bool,
 }
 
 /// Entries share disconnect state only with their own socket generation.

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { isMachineOffline, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
+import { OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import type { RegisteredProject, TerminalSession } from "../lib/types";
 import { watchSshPaneContact } from "./sshPaneContact";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
@@ -27,6 +28,32 @@ it("takes an SSH machine as offline from the loss of its last connected pane unt
   expect(isOffline()).toBe(true);
   show("connected", "reconnecting");
   expect(isOffline()).toBe(false);
+});
+
+it.each<[string, Partial<TerminalSession>, boolean]>([
+  ["its recorded end", { lifecycle: "exited", remoteConnectionState: "disconnected", continuity: { state: "none", owned: true, reason: OWNER_ENDED_REASON } }, false],
+  ["the end an older owner tells", { lifecycle: "exited", remoteConnectionState: "expired", backendSessionId: null }, false],
+  ["no word of the machine", { remoteConnectionState: "reconnecting" }, true],
+  ["a session the local daemon misses", { lifecycle: "exited", remoteConnectionState: undefined, remoteFailure: { kind: "missing", message: "" } }, true],
+])("after the only SSH pane lost its connection, %s decides whether the machine is offline", (_name, after, offline) => {
+  stop = watchSshPaneContact(() => [project]);
+  show("connected");
+  show("reconnecting");
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+  setWorkspaceSnapshot(project.workspaceId, { sessions: {
+    "pane-0": { id: "pane-0", backendSessionId: "daemon-session:0", lifecycle: "running", ...after },
+  } } as unknown as WorkspaceState);
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(offline);
+});
+
+it("takes no pane that was never connected for the loss of the machine after another one ended", () => {
+  stop = watchSshPaneContact(() => [project]);
+  show("connected");
+  setWorkspaceSnapshot(project.workspaceId, { sessions: {
+    "pane-0": { id: "pane-0", backendSessionId: null, lifecycle: "exited", remoteConnectionState: "expired" },
+    "pane-new": { id: "pane-new", backendSessionId: "daemon-session:new", lifecycle: "starting", remoteConnectionState: "reconnecting" },
+  } } as unknown as WorkspaceState);
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
 });
 
 it("keeps a machine with a connected pane online when a listing there runs out of time", () => {

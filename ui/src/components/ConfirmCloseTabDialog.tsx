@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { inUseElsewhereCopy } from "../lib/recoveryReasonCopy";
 
 type ConfirmCloseKind = "pane" | "tab" | "batch";
 
@@ -20,16 +21,19 @@ function titleFor(kind: ConfirmCloseKind): string {
 }
 
 /** What a confirmed action ends besides the panes themselves; `outcome` says so when it is not certain. */
-export function TerminationNotice({ liveSessionCount, activeAgentCount, outcome = "will be terminated." }: {
+export function TerminationNotice({ liveSessionCount, activeAgentCount, elsewhereCount = 0, outcome = "will be terminated." }: {
   liveSessionCount: number;
+  /** How many of the sessions another device is known to control. */
+  elsewhereCount?: number;
   activeAgentCount: number;
   outcome?: string;
 }) {
+  const elsewhere = inUseElsewhereCopy(liveSessionCount, elsewhereCount);
   return (
     <>
       {liveSessionCount > 0 ? (
         <p className="text-muted-foreground">
-          {liveSessionCount === 1 ? "1 running session" : `${liveSessionCount} running sessions`} {outcome}
+          {liveSessionCount === 1 ? "1 running session" : `${liveSessionCount} running sessions`} {outcome}{elsewhere ? ` ${elsewhere}` : null}
         </p>
       ) : null}
       {activeAgentCount > 0 ? (

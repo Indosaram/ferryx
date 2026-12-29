@@ -4274,6 +4274,7 @@ mod tests {
         assert_eq!(status.3.as_deref(), Some("CONTROL_CONFLICT"));
         let outcome = runtime.recovery_outcome(&id).unwrap();
         assert_eq!(outcome.holder.as_deref(), Some("Studio"));
+        assert!(outcome.held_elsewhere());
         assert!(outcome.takeover);
         assert_eq!(outcome.taken_generation, Some(4));
 

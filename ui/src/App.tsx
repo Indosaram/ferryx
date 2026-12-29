@@ -317,6 +317,7 @@ import {
 } from "./lib/types";
 import { countWorktreePanes, endWorktreePanes } from "./lib/endWorktreePanes";
 import { staticTabLabel } from "./lib/tabTitle";
+import { WORKTREE_PANES_UNKNOWN } from "./lib/unusedSession";
 import type { TerminalActivity } from "./lib/activity";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
 import { useTerminalSettings } from "./lib/terminalSettings";
@@ -580,6 +581,7 @@ function formatIpcErrorSummary(error: { code: string; message: string }): string
   const code = error.code.trim();
   const message = error.message.trim();
   if (!code) return message || "UNKNOWN";
+  if (code === WORKTREE_PANES_UNKNOWN) return message;
   return message && message !== code ? `${code}: ${message}` : code;
 }
 
@@ -6415,7 +6417,7 @@ function WorkspaceApp({
   }, [killSession]);
   const deleteTargetPanes = useWorkspaceActivity(activity, (views) => deleteTarget
     ? countWorktreePanes([views.state, ...views.parkedSnapshots.map(([, snapshot]) => snapshot)], deleteTarget)
-    : { terminals: 0, agents: 0 }, sameShallow);
+    : { terminals: 0, agents: 0, elsewhere: 0 }, sameShallow);
   const handleCloseDeleteTarget = useCallback(() => setDeleteTarget(null), []);
   const handleDeleteWorktree = useCallback((worktree: Worktree) => {
     const isRemote = Boolean(worktree.workspaceId?.startsWith("ssh:"));

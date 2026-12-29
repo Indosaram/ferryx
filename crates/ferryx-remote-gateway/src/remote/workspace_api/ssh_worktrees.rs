@@ -177,6 +177,16 @@ async fn panes_in(
     in_checkout(panes, checkout)
 }
 
+/// The ids of `panes`, and of those another device controls.
+fn shown_ids(panes: Vec<WorkspacePane>) -> (Vec<String>, Vec<String>) {
+    let elsewhere = panes
+        .iter()
+        .filter(|pane| pane.held_elsewhere)
+        .map(|pane| pane.id.clone())
+        .collect();
+    (panes.into_iter().map(|pane| pane.id).collect(), elsewhere)
+}
+
 /// The panes a delete ends, refused when the person who confirmed it was not told of one.
 async fn named_panes_in(
     state: &RemoteGatewayState,
@@ -282,20 +292,21 @@ pub async fn delete_status(
         let store = store(&state)?;
         let checkout = listed_checkout(store.clone(), &target).await?;
         let panes = panes_in(&state, &target, &checkout).await?;
-        let live: Vec<String> = panes.into_iter().map(|pane| pane.id).collect();
+        let (live, elsewhere) = shown_ids(panes);
         ipc_ssh::preview_remote_worktree_delete(store, target.workspace_id.clone(), checkout.path)
             .await
-            .map(|preview| (preview, live))
+            .map(|preview| (preview, live, elsewhere))
             .map_err(|cause| refusal(cause, "MACHINE_SERVICE_UNAVAILABLE"))
     };
     match preview.await {
-        Ok((preview, live)) => response(
+        Ok((preview, live, elsewhere)) => response(
             200,
             serde_json::json!({
                 "dirtyCount": preview.dirty_state.files.len(),
                 "dirtyFiles": preview.dirty_state.files,
                 "branchDeletion": preview,
                 "liveSessionIds": live,
+                "elsewhereSessionIds": elsewhere,
             }),
         ),
         Err(code) => failure(&code, &id),
@@ -505,6 +516,7 @@ mod tests {
             worktree: None,
             layout_key: None,
             owner_session_id: owner.map(str::to_owned),
+            held_elsewhere: false,
         };
         assert!(can_release(&[pane(Some("a")), pane(Some("b"))], Some("b")));
         assert!(!can_release(&[pane(None)], Some("b")));
@@ -520,6 +532,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_another_device_controls_is_named_among_the_live_ones() {
+        let pane = |id: &str, held_elsewhere: bool| WorkspacePane {
+            id: id.into(),
+            cwd: None,
+            worktree: None,
+            layout_key: None,
+            owner_session_id: None,
+            held_elsewhere,
+        };
+        let (live, elsewhere) = shown_ids(vec![pane("a", false), pane("b", true)]);
+        assert_eq!(live, ["a", "b"]);
+        assert_eq!(elsewhere, ["b"]);
+    }
+
+    #[test]
     fn a_pane_is_placed_by_its_worktree_then_its_folder_then_its_layout() {
         let feat = checkout("/repo/wt/feat", "ws-1", false);
         let pane = |cwd: Option<&str>, worktree: Option<(&str, &str)>, key: Option<&str>| {
@@ -532,6 +559,7 @@ mod tests {
                 }),
                 layout_key: key.map(str::to_owned),
                 owner_session_id: None,
+                held_elsewhere: false,
             };
             is_in_checkout(&pane, &feat)
         };
@@ -554,6 +582,7 @@ mod tests {
             worktree: None,
             layout_key: Some("wt:feat".into()),
             owner_session_id: None,
+            held_elsewhere: false,
         };
         assert_eq!(
             in_checkout(vec![saved], &shared).map(|panes| panes.len()),

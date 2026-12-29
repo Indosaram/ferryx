@@ -6318,6 +6318,11 @@ impl DaemonSessionService {
                         .paired()
                         .descriptor(&id)
                         .map(|descriptor| descriptor.target.session_id),
+                    held_elsewhere: self
+                        .terminal_service
+                        .paired()
+                        .recovery_outcome(&id)
+                        .is_some_and(|outcome| outcome.held_elsewhere()),
                     id,
                     cwd: cwd.filter(|cwd| !cwd.as_os_str().is_empty()),
                     worktree: None,

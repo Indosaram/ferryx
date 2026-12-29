@@ -41,6 +41,14 @@ pub struct PairedRecoveryOutcome {
 }
 
 impl PairedRecoveryOutcome {
+    /// Whether another device controls the pane: its host refused this one, or gave it away.
+    pub fn held_elsewhere(&self) -> bool {
+        matches!(
+            self.blocked_reason.as_deref(),
+            Some("CONTROL_CONFLICT" | "SESSION_OWNERSHIP_CHANGED")
+        )
+    }
+
     /// This outcome in the connection terms SSH panes report.
     pub fn connection(
         &self,
