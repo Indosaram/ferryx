@@ -5,8 +5,9 @@
 //! boundary: its clients see the paired proxy ids, the target only ever sees its session ids.
 //! The last layout the target answered with is kept in the local layout store, and the last view
 //! in memory, so an unreachable target still shows them; a write is then refused as retryable and
-//! the client keeps it pending. A target without the capability, or one this desktop has no link
-//! to yet, leaves the document local as before.
+//! the client keeps it pending. A target without the capability leaves the document local. So does
+//! one this desktop has no link to yet, but then no layout is written: the target may hold one, and
+//! revisions counted here would pass for its own. A read that must be current links it first.
 
 use super::session_service::{DaemonSessionService, LayoutPutError, ViewPutError};
 use crate::daemon::protocol::{PaneContinuity, PaneContinuityState};
@@ -17,6 +18,7 @@ use crate::paired_host::service::PairedHostService;
 use crate::remote::machine_protocol as m;
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_remote_gateway::machine_backend::{MachineSpawnFailure, WorkspacePane};
+use ferryx_ssh::daemon_probe::DaemonProbe;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -848,13 +850,37 @@ impl DaemonSessionService {
         }
     }
 
+    /// Links the machine of `workspace_id`, as starting a pane there does. One without a usable
+    /// Ferryx is left alone: nothing runs there for another desktop to share, and only a new pane
+    /// installs it.
+    async fn link_ssh_machine(&self, workspace_id: &str) -> Result<(), IpcError> {
+        let Some(service) = self.paired_hosts.lock().clone() else {
+            return Ok(());
+        };
+        let (store, workspace) = (self.ssh_store_path.clone(), workspace_id.to_owned());
+        let (_, host) = ferryx_foundation::blocking::run_blocking(move || {
+            crate::ssh::projects::resolve(&store, &workspace)
+        })
+        .await?;
+        if let DaemonProbe::Daemon { .. } = ferryx_ssh::daemon_probe::probe(&host).await? {
+            Box::pin(crate::ssh::daemon_route::route(&service, &host)).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether `workspace_id`, which [`Self::ssh_target`] keeps local, only lacks the link to its
+    /// machine.
+    fn awaits_ssh_link(&self, workspace_id: &str) -> bool {
+        crate::ssh::projects::is_remote(workspace_id) && self.paired_hosts.lock().is_some()
+    }
+
     /// The layout document a client reads now.
     pub async fn read_layout(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> m::SharedLayout {
-        if let Some(layout) = self.read_current_layout(workspace_id, worktree_key).await {
+        if let Some(layout) = self.read_served_layout(workspace_id, worktree_key).await {
             return layout;
         }
         let mut kept = self.layout_for(workspace_id, worktree_key);
@@ -864,6 +890,23 @@ impl DaemonSessionService {
 
     /// The document its owner holds now; `None` when that is an SSH target that does not answer.
     pub async fn read_current_layout(
+        &self,
+        workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) -> Option<m::SharedLayout> {
+        if self.awaits_ssh_link(workspace_id)
+            && matches!(self.ssh_target(workspace_id).await, Forwarded::Local)
+        {
+            if let Err(error) = self.link_ssh_machine(workspace_id).await {
+                tracing::debug!(error = %error.message, "Could not link an SSH machine to read its layout");
+                return None;
+            }
+        }
+        self.read_served_layout(workspace_id, worktree_key).await
+    }
+
+    /// The document of a target that answers, or the one kept here for a target without its own.
+    async fn read_served_layout(
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
@@ -1020,6 +1063,9 @@ impl DaemonSessionService {
     ) -> Result<m::SharedLayout, LayoutPutError> {
         let target = match self.ssh_target(workspace_id).await {
             Forwarded::Answer(target) => target,
+            Forwarded::Local if self.awaits_ssh_link(workspace_id) => {
+                return Err(LayoutPutError::Unavailable)
+            }
             Forwarded::Local => {
                 return self
                     .put_layout_for(workspace_id, worktree_key, base_revision, tabs)

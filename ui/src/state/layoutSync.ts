@@ -1767,7 +1767,7 @@ function withoutLost(tabs: SharedTab[], last: SharedTab[], now: SharedTab[]): Sh
 }
 
 /** Adds the running panes of the worktree that `tabs` does not name, each in a tab of its own. */
-function withUnplacedSessions(tabs: SharedTab[], named: SharedTab[], owner: OwnerSessionList): SharedTab[] {
+export function withUnplacedSessions(tabs: SharedTab[], named: SharedTab[], owner: OwnerSessionList): SharedTab[] {
   const sessions = new Set([...leavesByKey(named).values()].map((leaf) => leaf.backendSessionId));
   const missing = owner.rows.filter((row) => row.inWorktree && !row.background && (row.running || row.held)
     && !named.some((tab) => tab.id === `tab:owner-${row.sessionId}`)

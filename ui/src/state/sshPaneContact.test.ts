@@ -46,6 +46,21 @@ it.each<[string, Partial<TerminalSession>, boolean]>([
   expect(isMachineOffline(sshMachineKey("build"))).toBe(offline);
 });
 
+it("takes the machine as offline for a second pane that drops after another one ended", () => {
+  stop = watchSshPaneContact(() => [project]);
+  const isOffline = () => isMachineOffline(sshMachineKey("build"));
+  const ended = { id: "pane-0", backendSessionId: null, lifecycle: "exited", remoteConnectionState: "expired" };
+  const other = (remoteConnectionState: string) => setWorkspaceSnapshot(project.workspaceId, { sessions: {
+    "pane-0": ended, "pane-1": { id: "pane-1", backendSessionId: "daemon-session:1", lifecycle: "running", remoteConnectionState },
+  } } as unknown as WorkspaceState);
+  show("connected", "connected");
+  show("reconnecting", "disconnected");
+  other("disconnected");
+  expect(isOffline()).toBe(false);
+  other("reconnecting");
+  expect(isOffline()).toBe(true);
+});
+
 it("takes no pane that was never connected for the loss of the machine after another one ended", () => {
   stop = watchSshPaneContact(() => [project]);
   show("connected");

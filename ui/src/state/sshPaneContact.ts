@@ -26,21 +26,21 @@ export function watchSshPaneContact(listProjects: () => readonly RegisteredProje
       const idsIn = (state: TerminalSession["remoteConnectionState"]) => sessions
         .filter((session) => session.backendSessionId && session.lifecycle !== "exited" && session.remoteConnectionState === state)
         .map((session) => session.id);
-      const before = connected.get(project.workspaceId);
+      const seen = connected.get(project.workspaceId);
+      const known = lost.get(project.workspaceId);
       const up = idsIn("connected");
       if (up.length > 0) {
-        connected.set(project.workspaceId, new Set([...(before ?? []), ...up]));
+        connected.set(project.workspaceId, new Set([...(seen ?? []), ...up]));
         lost.delete(project.workspaceId);
-        if (before) noteMachineInUse(key);
+        if (seen && !known) noteMachineInUse(key);
         else noteMachineAnswered(key);
         continue;
       }
-      const down = idsIn("reconnecting").filter((id) => before?.has(id));
-      if (down.length > 0) {
-        connected.delete(project.workspaceId);
-        lost.set(project.workspaceId, new Set(down));
+      const down = idsIn("reconnecting").filter((id) => seen?.has(id));
+      if (down.some((id) => !known?.has(id))) {
+        lost.set(project.workspaceId, new Set([...(known ?? []), ...down]));
         noteMachineUnreachable(key);
-      } else if (sessions.some((session) => lost.get(project.workspaceId)?.has(session.id) && isEndTold(session))) {
+      } else if (down.length === 0 && sessions.some((session) => known?.has(session.id) && isEndTold(session))) {
         lost.delete(project.workspaceId);
         noteMachineAnswered(key);
       }

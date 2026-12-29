@@ -50,17 +50,19 @@ async function spawnStarted(spawns: unknown[], count: number) {
   expect(spawns).toHaveLength(count);
 }
 
-describe("opening an SSH worktree another desktop may already use", () => {
-  const sshWorkspace = "ssh:host:repo";
+describe.each([
+  ["an SSH", "ssh:host:repo"],
+  ["a paired", `daemon:${"a".repeat(64)}`],
+])("opening %s worktree another desktop may already use", (_kind, workspaceId) => {
   const documentWith = (...sessionIds: string[]): SharedLayout => ({
-    workspaceId: sshWorkspace,
+    workspaceId,
     revision: 3,
     tabs: sessionIds.map((id) => ({
       id: `tab:${id}`, kind: "terminal", label: "main", pinned: false, paneTree: { type: "leaf", leafId: id, backendSessionId: id },
     })),
   });
   function open(services: ReturnType<typeof gatedServices>["services"], readSharedLayout: NonNullable<WorkspaceServices["readSharedLayout"]>) {
-    return renderHook(() => useWorkspaceStore({ workspaceId: sshWorkspace, services: { ...services, readSharedLayout } })).result;
+    return renderHook(() => useWorkspaceStore({ workspaceId, services: { ...services, readSharedLayout } })).result;
   }
   const clear = () => {
     resetWorkspaceRestore();
@@ -81,7 +83,9 @@ describe("opening an SSH worktree another desktop may already use", () => {
     let opened!: string | null;
     await act(async () => { opened = await result.current.ensureTabForWorktree(worktree); });
     expect(opened).toBeNull();
-    expect(read).toHaveBeenCalledWith(sshWorkspace, expect.stringMatching(/^ext:/));
+    expect(read).toHaveBeenCalledWith(workspaceId, {
+      worktreeKey: expect.stringMatching(/^ext:/), worktreePath: worktree.path, worktreePaths: [worktree.path],
+    });
     expect(spawnTerminal).not.toHaveBeenCalled();
     expect(result.current.state.activeWorktreePath).toBe(worktree.path);
   });

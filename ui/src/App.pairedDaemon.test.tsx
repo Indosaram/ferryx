@@ -103,6 +103,11 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   getNotificationSettings: async () => ({}),
   setNotificationSettings: async (s: unknown) => s,
 }));
+// No case here has terminals of another desktop; no paired machine answers for its shared layout.
+vi.mock("./lib/unusedSession", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./lib/unusedSession")>(),
+  readSharedLayout: async () => null,
+}));
 vi.mock("./lib/remoteDirectories", () => ({
   listRemoteDirectories: vi.fn(async (_host: string, path: string | null) => ({
     path: path ?? "/srv/repo",

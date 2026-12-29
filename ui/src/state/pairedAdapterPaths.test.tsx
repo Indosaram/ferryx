@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { useReducer, useState } from "react";
+import { useReducer, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const native = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -40,7 +40,11 @@ import { remoteHostKey, remoteHostStore } from "./remoteHostStore";
 import type { SharedLayout } from "./layoutSync";
 import { useLayoutSync, usePairedLayoutAdapter } from "./useLayoutSync";
 import { useUnsavedPanes } from "./useUnsavedPanes";
-import { workspaceReducer, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
+import { readSharedLayout } from "../lib/unusedSession";
+import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
+import { resetWorkspaceRestore } from "./workspaceRestore";
+import { clearWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { useWorkspaceStore, workspaceReducer, type WorkspaceAction, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
 import { createWorkspaceViewStore, viewOwnersOf } from "./workspaceViewSync";
 
 const MACHINE = "machine-a";
@@ -357,6 +361,58 @@ it("binds a pane of the shared layout to its proxy and offers to take it from th
   });
   expect(paneHolder(desktop.pane())).toBe("Studio");
   desktop.close();
+});
+
+describe("opening a worktree with the store and the layout sync together", () => {
+  const checkout = { path: project.repoRoot, head: "abc", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null };
+  const clear = () => { resetWorkspaceRestore(); clearHmrWorkspaceState(); clearWorkspaceSnapshot(); };
+  beforeEach(clear);
+  afterEach(() => { cleanup(); clear(); });
+
+  function openDesktop() {
+    const spawnTerminal = vi.fn(async () => `${PROXY_PREFIX}mine`);
+    const services: WorkspaceServices = {
+      ensureTerminalEvents: async () => undefined, listWorktrees: async () => [checkout], onWorktreeChanged: async () => () => undefined,
+      isTauriRuntime: () => true, spawnTerminal, closeTerminal: async () => undefined, waitForTerminalExit: async () => undefined,
+      readSharedLayout,
+    };
+    const { result } = renderHook(() => {
+      const store = useWorkspaceStore({ workspaceId: project.workspaceId, services, registeredProjects: [project] });
+      const latest = useRef(store.state);
+      latest.current = store.state;
+      useLayoutSync({
+        project, state: store.state, getState: () => latest.current, dispatch: store.dispatchWorkspaceAction,
+        enabled: store.state.activeWorktreePath !== null, adapter: usePairedLayoutAdapter(project),
+      });
+      return store;
+    });
+    return { result, spawnTerminal, open: () => act(async () => { await result.current.ensureTabForWorktree(checkout); }) };
+  }
+
+  it.each([
+    ["the shared layout names", 1, sharedPane, "tab-1"],
+    ["the owner lists before any layout names it", 0, [], "tab:owner-pty-1"],
+  ])("starts no shell and then shows the terminal %s", async (_case, revision, tabs, tabId) => {
+    const owner = ownerMachine([{ sessionId: "pty-1", running: true }]);
+    owner.layout = { ...owner.layout, revision, tabs };
+    const desktop = openDesktop();
+    await desktop.open();
+    await waitFor(() => {
+      const { layout, sessions } = desktop.result.current.state;
+      expect(layout.tabs.map((tab) => tab.id)).toEqual([tabId]);
+      expect(Object.values(sessions).map((session) => session.backendSessionId)).toEqual([`${PROXY_PREFIX}pty-1`]);
+    }, { timeout: 5_000 });
+    await desktop.open();
+    expect(desktop.spawnTerminal).not.toHaveBeenCalled();
+  });
+
+  it("starts one shell once the owner has said that there is none", async () => {
+    ownerMachine();
+    const desktop = openDesktop();
+    await desktop.open();
+    expect(desktop.spawnTerminal).toHaveBeenCalledTimes(1);
+    expect(desktop.result.current.state.layout.tabs).toHaveLength(1);
+  });
 });
 
 describe("a pane of the shared layout without a proxy", () => {

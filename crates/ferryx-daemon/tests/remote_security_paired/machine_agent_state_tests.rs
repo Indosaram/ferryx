@@ -4091,6 +4091,57 @@ fn ssh_desktop(fixture: &Fixture, root: &Path, repo_root: &Path) -> (DaemonServe
     (desktop, workspace_id)
 }
 
+/// A desktop not linked to its SSH machine yet: its own empty document is never given as the
+/// machine's, and none is written that could later pass for the machine's by its revision.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_layout_of_an_unlinked_machine_is_unknown_and_not_written() {
+    use crate::daemon::session_service::LayoutPutError;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        let target = fixture.host.session_service();
+        target
+            .put_layout_for(&remote_id, None, 0, one_leaf("theirs"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+
+        // The host name resolves to nothing, so the machine cannot be linked either.
+        assert_eq!(sessions.read_current_layout(&ssh_id, None).await, None);
+        assert!(matches!(
+            sessions.write_layout(&ssh_id, None, 0, Vec::new()).await,
+            Err(LayoutPutError::Unavailable)
+        ));
+        assert_eq!(sessions.layout_for(&ssh_id, None).revision, 0);
+
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let current = sessions
+            .read_current_layout(&ssh_id, None)
+            .await
+            .expect("the target answers");
+        assert_eq!((current.revision, current.tabs.len()), (1, 1));
+        assert!(matches!(
+            sessions.write_layout(&ssh_id, None, 0, Vec::new()).await,
+            Err(LayoutPutError::Conflict(_))
+        ));
+        assert_eq!(leaf_session(&target.layout_for(&remote_id, None)), "theirs");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// Two desktops of one SSH target: the target holds the document under its own session ids, each
 /// desktop reads its proxy ids, the local document seeds the target once, and a target that
 /// stops answering leaves the last document readable and refuses writes.

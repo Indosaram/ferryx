@@ -29,7 +29,7 @@ import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
-import { closeUnusedSession, hasSharedTerminals, type SessionPlace } from "../lib/unusedSession";
+import { closeUnusedSession, hasSharedTerminals, readSharedLayout, type SessionPlace } from "../lib/unusedSession";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { isPaneEnded, isRemoteSessionGoneCode, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
@@ -970,8 +970,8 @@ export type WorkspaceServices = {
   listTerminalSessions?: () => Promise<TerminalSessionSummary[]>;
   /** The same rows with their completeness, for what is decided from a missing one. */
   listTerminalInventory?: () => Promise<TerminalSessionList>;
-  /** Reads the layout the desktops of an SSH project share; absent, a worktree opens a shell unasked. */
-  readSharedLayout?: typeof tauriIpc.layoutGetCurrent;
+  /** Reads the layout the desktops of an SSH or paired project share; absent, a worktree opens a shell unasked. */
+  readSharedLayout?: typeof readSharedLayout;
   closeTerminal: (sessionId: string, options?: { removePanes?: boolean }) => Promise<void>;
   waitForTerminalExit: (sessionId: string, timeoutMs: number) => Promise<void>;
   writeTerminal?: (request: { sessionId: string; data: string }) => Promise<void>;
@@ -1300,7 +1300,7 @@ const defaultServices: WorkspaceServices = {
     return optionalTauriFn("listTerminalInventory") as WorkspaceServices["listTerminalInventory"];
   },
   get readSharedLayout() {
-    return optionalTauriFn("layoutGetCurrent") as WorkspaceServices["readSharedLayout"];
+    return optionalTauriFn("layoutGetCurrent") ? readSharedLayout : undefined;
   },
   closeTerminal,
   waitForTerminalExit,
@@ -2653,7 +2653,7 @@ function useWorkspaceStoreCore({
       const snapshot = stateRef.current;
       // A click on a worktree whose shell is still running must re-attach that session instead of
       // spawning a second shell in the same directory. Remote and paired workspaces have no local
-      // daemon inventory to adopt from (`openUnlessShared` asks for an SSH project); a failed
+      // daemon inventory to adopt from (`openUnlessShared` asks their machine); a failed
       // listing is treated as "unknown" and also spawns, which is the previous behaviour.
       const tryAdoptRunningSession = async (): Promise<string | null> => {
         if (isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId)) return null;
@@ -2689,13 +2689,13 @@ function useWorkspaceStoreCore({
         }
       };
       /**
-       * Opens a new shell, except where another desktop already has terminals of this SSH project:
+       * Opens a new shell, except where the machine of an SSH or paired project already has terminals:
        * the layout sync shows those. A worktree made just now (`options.openNew`) has none.
        */
       const openUnlessShared = async (): Promise<string | null> => {
         const read = services.readSharedLayout;
-        if (!read || options?.openNew || !isRemoteWorkspaceId(workspaceId)) return openNew(worktree);
-        const isShared = await hasSharedTerminals(workspaceId, worktree, read);
+        if (!read || options?.openNew || (!isRemoteWorkspaceId(workspaceId) && !isPairedWorkspaceId(workspaceId))) return openNew(worktree);
+        const isShared = await hasSharedTerminals(workspaceId, worktree, stateRef.current.worktrees.map(({ path }) => path), read);
         const { activeWorktreePath, layout } = stateRef.current;
         // The person went on to another place, or the terminals came in, while the machine answered.
         if (mountedWorkspaceIdRef.current !== workspaceId || activeWorktreePath !== worktree.path) return null;

@@ -6,7 +6,8 @@ import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspace
 import type { WorkspaceState } from "../state/workspaceStore";
 import { setEffectiveProjects } from "./effectiveProjects";
 import { layoutGetCurrent, type RegisteredProject } from "./tauri";
-import { closeUnusedSession, sharedLayoutShows } from "./unusedSession";
+import { resetPaneContinuitySupport } from "./paneContinuity";
+import { closeUnusedSession, readSharedLayout, sharedLayoutShows } from "./unusedSession";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
@@ -102,14 +103,22 @@ describe("closeUnusedSession", () => {
     const hostId = remoteHostKey("https://relay.test", machineId);
     const workspaceId = "daemon:paired:project";
 
-    function serve(answer: { capabilities?: string[]; shown?: string | null; owner?: string | null }) {
-      const { capabilities = ["layoutSyncV1"], shown = null, owner = "owner-late" } = answer;
+    function serve(answer: {
+      capabilities?: string[]; shown?: string | null; owner?: string | null; revision?: number; completeness?: string;
+      sessions?: { id: string; cwd: string; continuity?: object }[];
+    }) {
+      const { capabilities = ["layoutSyncV1"], shown = null, owner = "owner-late", revision = 1, completeness = "complete", sessions = [] } = answer;
       ipc.invoke.mockImplementation(async (command: string, args: { request: { hostId: string; generation: string; operation: { kind: string } } }) => {
         if (command === "cmd_paired_session_owner") return owner;
         const { hostId: target, generation, operation } = args.request;
         const result = operation.kind === "capabilities"
           ? { kind: "capabilities", data: { ...fixtures.find((row) => row.kind === "capabilities")?.value, machineId, capabilities } }
-          : { kind: "layout", data: layout(shown) };
+          : operation.kind === "sessions"
+          ? { kind: "sessions", data: { revision: "1", completeness, unavailableWorkspaceIds: [], sessions: sessions.map(({ id, cwd, continuity }) => ({
+              target: { machineId, daemonEpoch: "7", sessionId: id }, workspaceId: "project-a", worktree: null, cwd, cols: 80, rows: 24,
+              running: true, providerSession: null, startSequence: "0", endSequence: "0", ...(continuity ? { continuity } : {}),
+            })) } }
+          : { kind: "layout", data: { ...layout(shown), revision } };
         return { hostId: target, generation, result };
       });
     }
@@ -126,7 +135,35 @@ describe("closeUnusedSession", () => {
       } as unknown as RegisteredProject]);
     });
     // The host stays in the store: a desktop store never takes a removed host back at its old generation.
-    afterEach(() => setEffectiveProjects(null));
+    afterEach(() => {
+      setEffectiveProjects(null);
+      resetPaneContinuitySupport();
+    });
+
+    const read = () => readSharedLayout(workspaceId, { worktreeKey: "main", worktreePath: "/repo", worktreePaths: ["/repo"] });
+    const restores = ["layoutSyncV1", "terminalCreateV1", "paneContinuityV1"];
+    const here = { id: "here", cwd: "/repo" };
+
+    it("reads the terminals of a worktree without a document from the owner's list", async () => {
+      serve({ capabilities: restores, revision: 0, sessions: [here, { id: "elsewhere", cwd: "/other" }] });
+      expect((await read())?.tabs.map((tab) => tab.id)).toEqual(["tab:owner-here"]);
+    });
+
+    it("counts, beside a document, only a terminal that still awaits its tab", async () => {
+      const awaiting = { id: "new", cwd: "/repo", continuity: { state: "none", owned: true, awaitsTabIn: "project-a" } };
+      serve({ capabilities: restores, revision: 4, sessions: [here, awaiting] });
+      expect((await read())?.tabs.map((tab) => tab.id)).toEqual(["tab:owner-new"]);
+    });
+
+    it("does not take an incomplete list for an empty worktree", async () => {
+      serve({ capabilities: restores, revision: 0, completeness: "partial" });
+      await expect(read()).rejects.toThrow("could not list all its terminals");
+    });
+
+    it("has no layout from an owner without shared layouts", async () => {
+      serve({ capabilities: ["sessionsV1"] });
+      await expect(read()).resolves.toBeNull();
+    });
 
     const settle = () => closeUnusedSession("proxy-late", { place: { ...place, workspaceId }, getSessions: () => ({}), close });
 
