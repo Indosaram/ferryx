@@ -1012,12 +1012,15 @@ pub(super) async fn record_typing(
         transcript_path,
         started: false,
         ended: false,
+        stopped: false,
     });
     insert(tracker, record).await
 }
 
-/// `Stop` reached the pane: its typed, unsettled messages are stopped. The keys are already out,
-/// so a store failure is only logged.
+/// `Stop` reached the pane: its typed, unsettled messages end as stopped once the pane stops
+/// working. The keys are out, but an agent may go on (a command it moved to the background keeps
+/// it working), so a turn is not called over while its pane still works; the next message is
+/// typed only once it is. The keys are already out, so a store failure is only logged.
 pub(super) async fn stopped(state: &Arc<RemoteGatewayState>, session_id: &str) {
     let Some(tracker) = tracker_or_log(state).await else {
         return;
@@ -1041,7 +1044,25 @@ pub(super) async fn stopped(state: &Arc<RemoteGatewayState>, session_id: &str) {
             .map(|typed| typed.ended && !typed.busy)
         {
             Some(true) => evaluate(state, &tracker, record, false).await,
-            Some(false) => settle(state, &tracker, record.request_id, TurnResult::Stopped).await,
+            Some(false) => {
+                let id = record.request_id.clone();
+                let marked = tracker
+                    .with(move |store| store.amend(&id, |held| held.stopped = true))
+                    .await;
+                match marked {
+                    Ok(()) => {
+                        let mut record = record;
+                        if let Some(typed) = record.typed.as_mut() {
+                            typed.stopped = true;
+                        }
+                        evaluate(state, &tracker, record, false).await
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "a stop was not recorded; the turn is stopped now");
+                        settle(state, &tracker, record.request_id, TurnResult::Stopped).await
+                    }
+                }
+            }
             None => continue,
         };
         if let Err(error) = outcome {
@@ -1209,11 +1230,15 @@ mod tests {
     /// decides; a screen-only idle reading of such a pane counts only once the screen has been
     /// quiet for `UNVERIFIED_BOOT_QUIET`, which a fake that sends at once never waits for.
     fn reports_idle(state: &RemoteGatewayState) {
+        reports(state, AgentControlState::Idle);
+    }
+
+    fn reports(state: &RemoteGatewayState, reading: AgentControlState) {
         state
             .agent_events
             .publish(crate::agent_control::events::ObservationDraft {
                 session_id: PANE.to_string(),
-                state: AgentControlState::Idle,
+                state: reading,
                 state_source: AgentStateSource::Provider,
                 tier: AgentTier::Native,
                 prompt_id: None,
@@ -1365,6 +1390,29 @@ mod tests {
         assert!(result.get("text").is_none());
     }
 
+    /// The live defect: Stop's keys went out, but the agent worked on (its `sleep` ran on in the
+    /// background) and the daemon called the turn stopped at once, so the next message waited
+    /// unseen behind it. A stopped turn now stays running while the pane works, and ends stopped
+    /// (not with the late answer) once the pane stops.
+    #[tokio::test]
+    async fn a_stopped_turn_whose_agent_works_on_ends_only_when_its_pane_stops() {
+        let host = Host::new(vec![user("go")]);
+        host.send("r-works-on").await;
+        reports(&host.state, AgentControlState::Working);
+        host.run(AgentControlOp::Stop {
+            session_id: PANE.to_string(),
+            request_id: Some("stop-works-on".to_string()),
+        })
+        .await;
+        assert_eq!(host.result("r-works-on").await["status"], "running");
+
+        append(&Host::transcript(host.dir.path()), &[answer("NEVER")]);
+        reports_idle(&host.state);
+        let result = host.result("r-works-on").await;
+        assert_eq!(result["status"], "stopped", "{result}");
+        assert!(result.get("text").is_none());
+    }
+
     #[tokio::test]
     async fn an_unwritable_store_does_not_block_the_send() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1428,6 +1476,7 @@ mod tests {
                         transcript_path: None,
                         started: false,
                         ended: false,
+                        stopped: false,
                     }),
                     settled: None,
                     alias: None,
