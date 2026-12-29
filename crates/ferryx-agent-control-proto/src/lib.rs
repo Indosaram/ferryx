@@ -343,7 +343,7 @@ pub struct PrivateAgentEnv {
     pub agent_dir: String,
     /// Where its conversations are kept (the owner's own for the pane's folder).
     pub session_dir: String,
-    /// `HOME` (`USERPROFILE`, the XDG folders under it): the owner's home holds skills and
+    /// `HOME` (`USERPROFILE`, the XDG and Windows `APPDATA`/`LOCALAPPDATA` folders under it): the owner's home holds skills and
     /// instructions every agent reads (`~/.agents/skills`, `~/.claude`), and his git and ssh
     /// identity, none of which a pane for someone else gets.
     pub home: String,
@@ -392,6 +392,9 @@ impl PrivateAgentEnv {
                 ("USERPROFILE".to_owned(), self.home.clone()),
                 ("XDG_CONFIG_HOME".to_owned(), under(&[".config"])),
                 ("XDG_DATA_HOME".to_owned(), under(&[".local", "share"])),
+                // Windows: where programs keep the user's settings and caches.
+                ("APPDATA".to_owned(), under(&["AppData", "Roaming"])),
+                ("LOCALAPPDATA".to_owned(), under(&["AppData", "Local"])),
             ])
             .collect()
     }

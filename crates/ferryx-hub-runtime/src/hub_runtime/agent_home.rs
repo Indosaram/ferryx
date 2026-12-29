@@ -15,7 +15,8 @@
 //! - Ferryx's own agent-state extension, so the pane still reports its turns.
 //!
 //! Nothing else of the owner's (MCP servers, extensions, skills, prompts, memory, sessions) is
-//! there. The pane's `HOME` (and `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`) is a private
+//! there. The pane's `HOME` (and `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `APPDATA`,
+//! `LOCALAPPDATA`) is a private
 //! folder too: measured on maho 2026.12.25, a moved agent folder alone still loads the owner's
 //! `~/.agents/skills`, `~/.claude/skills` and `~/.claude/CLAUDE.md`, and `--no-skills
 //! --no-extensions` still loads the latter two. The hub's own tool servers get the owner's home
@@ -111,6 +112,14 @@ impl PrivateAgent {
             var("XDG_CONFIG_HOME", home.join(".config")),
             var("XDG_DATA_HOME", home.join(".local").join("share")),
         ]
+        .into_iter()
+        // Windows: the owner's own settings folders, which the pane's agent has private ones of.
+        .chain(["APPDATA", "LOCALAPPDATA"].into_iter().filter_map(|name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| (name.to_owned(), value.to_string_lossy().into_owned()))
+        }))
+        .collect()
     }
 
     fn session_dir(&self, cwd: &str) -> PathBuf {
@@ -129,7 +138,15 @@ impl PrivateAgent {
         let parent = self.home.parent().unwrap_or(&self.home);
         let private_home = self.private_home();
         std::fs::create_dir_all(self.home.join("extensions"))?;
-        std::fs::create_dir_all(&private_home)?;
+        // Every folder its variables name exists, so a program that writes there at once starts.
+        for part in [
+            &[".config"][..],
+            &[".local", "share"],
+            &["AppData", "Roaming"],
+            &["AppData", "Local"],
+        ] {
+            std::fs::create_dir_all(part.iter().fold(private_home.clone(), |path, part| path.join(part)))?;
+        }
         for dir in [parent, self.home.as_path(), private_home.as_path()] {
             owner_only(dir, 0o700)?;
         }
@@ -409,5 +426,13 @@ mod tests {
         assert_eq!(value("MAHO_CODING_AGENT_SESSION_DIR"), Some(PathBuf::from(&env.session_dir)));
         assert_eq!(value("HOME"), Some(PathBuf::from(&env.home)));
         assert_eq!(value("XDG_CONFIG_HOME"), Some(PathBuf::from(&env.home).join(".config")));
+        assert_eq!(
+            value("LOCALAPPDATA"),
+            Some(PathBuf::from(&env.home).join("AppData").join("Local"))
+        );
+        assert_eq!(
+            value("APPDATA"),
+            Some(PathBuf::from(&env.home).join("AppData").join("Roaming"))
+        );
     }
 }
