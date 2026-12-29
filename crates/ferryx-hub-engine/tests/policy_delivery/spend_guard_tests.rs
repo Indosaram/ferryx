@@ -186,6 +186,12 @@ async fn a_fence_on_an_earlier_harness_id_holds_its_pane_agent() {
     assert!(hold(&pool, "codex", None).await.unwrap().is_none());
     // A new fence is kept under the agent, so both ids read it.
     assert_eq!(harness_session("claude-acp"), harness_session("claude"));
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    assert!(observe_failure(&pool, "codex-acp", None, "extra usage billing is active")
+        .await
+        .unwrap());
+    assert!(hold(&pool, "codex", None).await.unwrap().is_some());
+    assert!(hold(&pool, "codex-acp", None).await.unwrap().is_some());
 }
 
 /// Only repeated offers fence a harness: neither one question with such words nor any number
