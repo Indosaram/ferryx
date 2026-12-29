@@ -85,7 +85,11 @@ import { useSleepingSessionIds } from "../lib/sessionLifecycle";
 import { extractIpcErrorMessage } from "../lib/sshHosts";
 import {
   NativeTerminalInputDiscardedError,
+  isEnterInput,
+  isInterruptInput,
+  isRefusedBeforeWrite,
   isUnattachedInputRefusal,
+  LOST_INPUT_NOTICE,
   LOST_LINE_QUIET_MS,
   terminalInputQueue,
   NativeTerminalStaleGenerationError,
@@ -636,18 +640,6 @@ function isInputRefused(session: TerminalSession | null | undefined): boolean {
   return !!session && (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session));
 }
 
-function isEnterInput(input: NativeTerminalInput): boolean {
-  if ("text" in input) return /[\r\n]$/.test(input.text);
-  const { action, key, modifiers } = input.keyEvent;
-  return action === "Press" && key === "Enter" && !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
-}
-
-function isInterruptInput(input: NativeTerminalInput): boolean {
-  if ("text" in input) return input.text === "\u0003";
-  const { action, key, modifiers } = input.keyEvent;
-  return action === "Press" && key.toLowerCase() === "c" && modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
-}
-
 export function nativeScrollbarThumb(metrics: ScrollbarMetrics | null): {
   visible: boolean;
   positionPercent: number;
@@ -1077,6 +1069,7 @@ export function NativeTerminalPane({
     if (attached) for (const held of heldInputsRef.current) held.attached();
     else discardHeldInput(backendSessionId);
     attachPendingRef.current = false;
+    terminalInputQueue.setAttachPending(backendSessionId, false);
   }, [discardHeldInput]);
   // Unlike the surface owner this outlives a new binding of the same session, which is how a
   // refused attach is repaired. Hiding the pane or giving it another session ends it.
@@ -1948,7 +1941,11 @@ export function NativeTerminalPane({
     };
     const recoverInput = async (error: unknown): Promise<boolean> => {
       if (recovery.attempted) return false;
-      if (!isUnattachedInputRefusal(error)) return false;
+      if (!isUnattachedInputRefusal(error)) {
+        // Typed before the attach, so the rest of the line goes with it even when only the daemon was busy.
+        if (typedWhileAttaching && isRefusedBeforeWrite(error)) terminalInputQueue.discardQueued(currentSessionId);
+        return false;
+      }
       // Discarded while it was in flight; what was queued behind it went at that moment.
       if (heldInputEpochRef.current !== typedEpoch) throw new NativeTerminalInputDiscardedError();
       if (!isCurrentOwner() && !typedWhileAttaching) {
@@ -2018,15 +2015,7 @@ export function NativeTerminalPane({
 
   /** Whether this input goes on a line whose beginning was lost; it is then given up as well. */
   const isTailOfLostInput = useCallback((currentSessionId: string, input: NativeTerminalInput | null): boolean => {
-    const lostAt = terminalInputQueue.getLostInputAt(currentSessionId);
-    if (lostAt === null) return false;
-    const isAttaching = attachPendingRef.current;
-    if ((input && isInterruptInput(input)) || (!isAttaching && Date.now() - lostAt >= LOST_LINE_QUIET_MS)) {
-      terminalInputQueue.endLostInput(currentSessionId);
-      return false;
-    }
-    if (!isAttaching && input && isEnterInput(input)) terminalInputQueue.endLostInput(currentSessionId);
-    else terminalInputQueue.markInputLost(currentSessionId);
+    if (!terminalInputQueue.isTailOfLostLine(currentSessionId, input)) return false;
     recordTerminalInputDrop("dropped");
     setDiscardedInput({ sessionId: currentSessionId });
     return true;
@@ -4253,6 +4242,7 @@ export function NativeTerminalPane({
       return streamRegistration;
     };
     attachPendingRef.current = attachmentOwnerRef.current?.live === true;
+    terminalInputQueue.setAttachPending(targetSessionId, attachPendingRef.current);
     void attemptAttach(0);
 
     return () => {
@@ -5348,7 +5338,7 @@ export function NativeTerminalPane({
           title={showsDiscardedInput ? "Click to dismiss" : "Click to retry connecting terminal"}
           className="pointer-events-auto cursor-pointer absolute bottom-3 right-3 z-50 max-w-error rounded-md border border-destructive/30 bg-popover px-2 py-1 text-[11px] text-destructive shadow-sm hover:bg-accent transition-colors"
         >
-          {showsDiscardedInput ? "Your last input was not sent. Type it again." : error}
+          {showsDiscardedInput ? LOST_INPUT_NOTICE : error}
         </button>
       ) : null}
     </div>

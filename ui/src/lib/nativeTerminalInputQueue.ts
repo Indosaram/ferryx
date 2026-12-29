@@ -33,13 +33,40 @@ export function isUnattachedInputRefusal(error: unknown): boolean {
 }
 
 /** Nothing of the input was written, for whatever reason; a cancelled paste was the user's own wish. */
-function isRefusedBeforeWrite(error: unknown): boolean {
+export function isRefusedBeforeWrite(error: unknown): boolean {
   const details = (error as { details?: { inputWritten?: unknown; pasteCancelled?: unknown } | null } | null)?.details;
   return details?.inputWritten === false && details.pasteCancelled !== true;
 }
 
+/** An attached pane whose daemon was busy loses only the refused input; what follows is still sent. */
+function losesRestOfLine(error: unknown): boolean {
+  return isRefusedBeforeWrite(error) && (error as { details: { kind?: unknown } }).details.kind !== "busy";
+}
+
+/** The parts of a pane's input that say whether it ends a line. */
+type LineInput = { readonly text: string } | {
+  readonly keyEvent: {
+    readonly key: string;
+    readonly action: string;
+    readonly modifiers: { readonly shift: boolean; readonly ctrl: boolean; readonly alt: boolean; readonly superKey: boolean };
+  };
+};
+
+export function isEnterInput(input: LineInput): boolean {
+  if ("text" in input) return /[\r\n]$/.test(input.text);
+  const { action, key, modifiers } = input.keyEvent;
+  return action === "Press" && key === "Enter" && !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
+}
+
+export function isInterruptInput(input: LineInput): boolean {
+  if ("text" in input) return input.text === "\u0003";
+  const { action, key, modifiers } = input.keyEvent;
+  return action === "Press" && key.toLowerCase() === "c" && modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
+}
+
 /** A pause this long after lost input means the user stopped typing that line. */
 export const LOST_LINE_QUIET_MS = 2_000;
+export const LOST_INPUT_NOTICE = "Your last input was not sent. Type it again.";
 
 export type TerminalInputDropReason =
   | "dropped"
@@ -291,6 +318,7 @@ export class NativeTerminalInputQueueManager {
   private readonly maxPasteBytes: number;
   private readonly maxControlEntries: number;
   private readonly sessions = new Map<string, SessionQueueState>();
+  private readonly attachPending = new Set<string>();
   private nextItemId = 1;
 
   constructor(options?: NativeTerminalInputQueueOptions) {
@@ -408,18 +436,30 @@ export class NativeTerminalInputQueueManager {
 
   /**
    * When input of this session was last given up, or null. Until its line is over, further input
-   * is the tail of a line without its head and must not be sent; the pane decides when it is over.
+   * is the tail of a line without its head and must not be sent (see isTailOfLostLine).
    */
   public getLostInputAt(sessionId: string): number | null {
     return this.sessions.get(sessionId)?.lostInputAt ?? null;
   }
 
-  /** For writers outside the pane: whether this text must be dropped as the tail of a lost line. */
-  public isTailOfLostLine(sessionId: string, text: string): boolean {
+  /** While a pane is being attached, neither a pause nor Enter ends a lost line. */
+  public setAttachPending(sessionId: string, isPending: boolean): void {
+    if (isPending) this.attachPending.add(sessionId);
+    else this.attachPending.delete(sessionId);
+  }
+
+  /**
+   * The one rule for every writer: whether this input must be dropped as the tail of a lost line.
+   * Ctrl+C ends the line at once and is sent; Enter is dropped and ends it; a pause ends it.
+   * A paste is passed as null, because a line break inside it does not end the line.
+   */
+  public isTailOfLostLine(sessionId: string, input: LineInput | string | null): boolean {
     const lostAt = this.getLostInputAt(sessionId);
     if (lostAt === null) return false;
-    const isOver = text === "\u0003" || Date.now() - lostAt >= LOST_LINE_QUIET_MS;
-    if (isOver || /[\r\n]$/.test(text)) this.endLostInput(sessionId);
+    const typed = typeof input === "string" ? { text: input } : input;
+    const isAttaching = this.attachPending.has(sessionId);
+    const isOver = (typed !== null && isInterruptInput(typed)) || (!isAttaching && Date.now() - lostAt >= LOST_LINE_QUIET_MS);
+    if (isOver || (!isAttaching && typed !== null && isEnterInput(typed))) this.endLostInput(sessionId);
     else this.markInputLost(sessionId);
     return !isOver;
   }
@@ -490,6 +530,7 @@ export class NativeTerminalInputQueueManager {
       this.clear(sessionId);
     }
     this.sessions.clear();
+    this.attachPending.clear();
     resetTerminalInputDropCountsForTest();
   }
 
@@ -906,7 +947,7 @@ export class NativeTerminalInputQueueManager {
       return await run();
     } catch (error: unknown) {
       if (!item.recover) {
-        if (item.kind === "input" && isRefusedBeforeWrite(error)) this.discardQueued(sessionId);
+        if (item.kind === "input" && losesRestOfLine(error)) this.discardQueued(sessionId);
         throw error;
       }
       // A control key may pass a paste that is being written, never one that waits for its pane.
@@ -934,7 +975,7 @@ export class NativeTerminalInputQueueManager {
         if (!(recoveryError instanceof NativeTerminalInputDiscardedError)) this.discardQueued(sessionId);
         throw recoveryError;
       }
-      if (isRefusedBeforeWrite(error)) this.discardQueued(sessionId);
+      if (losesRestOfLine(error)) this.discardQueued(sessionId);
       throw error;
     }
   }
