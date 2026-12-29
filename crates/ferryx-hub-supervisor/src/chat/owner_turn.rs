@@ -730,7 +730,7 @@ fn files_dir() -> PathBuf {
 }
 
 /// Saves the message's files where the turn can read them and names each after `prompt`.
-async fn name_files(
+pub async fn name_files(
     messenger: &dyn ChannelAdapter,
     mut prompt: String,
     files: &[Attachment],
@@ -809,29 +809,6 @@ async fn upload_tables(pool: &SqlitePool, session: &SessionKey, text: &str) {
             tracing::warn!(%error, "a table of a reply was not attached");
         }
     }
-}
-
-/// Whether the hub already owns the message `source_message_id`: it is answered, or stored so
-/// that it runs again by itself ([`obligations::resume_forever`]). A redelivery runs no second
-/// turn.
-pub async fn already_owned(
-    pool: &SqlitePool,
-    adapter: ChannelProvider,
-    source_message_id: &str,
-) -> bool {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM owner_answer_obligations
-          WHERE adapter = ? AND source_message_id = ?
-            AND (resume_json IS NOT NULL OR answered_at IS NOT NULL))",
-    )
-    .bind(adapter.as_str())
-    .bind(source_message_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or_else(|error| {
-        tracing::warn!(%error, "an owner request was not looked up");
-        false
-    })
 }
 
 /// One owner message as every owner channel runs it.

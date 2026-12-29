@@ -22,7 +22,12 @@ async function request<T>(input: DesktopChatRequest, signal: AbortSignal): Promi
   signal.throwIfAborted();
   const reply = await invoke<{ status: number; body: WireBody<T> }>("cmd_desktop_reference_chat", { request: input });
   signal.throwIfAborted();
-  const body = reply.body;
+  return desktopChatReply<T>(input, reply);
+}
+
+/** A reference-chat reply `{status, body}` as the lane's typed result. */
+export function desktopChatReply<T>(input: DesktopChatRequest, reply: { readonly status: number; readonly body: unknown }): DesktopChatResult<T> {
+  const body = reply.body as WireBody<T>;
   if (typeof body === "object" && body !== null && "error" in body) {
     const { code, message, details } = body.error;
     return details === undefined || details === null ? { ok: false, code, message } : { ok: false, code, message, details };

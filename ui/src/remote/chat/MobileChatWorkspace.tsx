@@ -78,6 +78,8 @@ export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
  * them once for the page: they are composed here and never forwarded to a turn.
  */
 export interface MobileChatWorkspaceProps {
+  /** A stored transcript that is only read: no composer, decisions or continuation under it. */
+  readonly readOnlyTranscript?: boolean;
   readonly messages: readonly MobileChatMessageProps[];
   /** `false` means the owner kept the draft (held, refused); the box must not clear it. */
   readonly onSendMessage: (text: string) => boolean | void;
@@ -566,6 +568,7 @@ const MobileChatWorkspaceBody: React.FC<
   harnessTrigger,
   minimalEmptyState = false,
   disabled = false,
+  readOnlyTranscript = false,
   composerCapabilities = null,
   onApplyControl,
   controlNotice = null,
@@ -1301,7 +1304,7 @@ const MobileChatWorkspaceBody: React.FC<
         onNavigate={navigateToMessage}
       />
 
-      <footer className="relative z-20 flex max-h-[50%] shrink-0 flex-col">
+      <footer hidden={readOnlyTranscript} className={cn("relative z-20 max-h-[50%] shrink-0 flex-col", !readOnlyTranscript && "flex")}>
         <div className="relative flex min-h-0 flex-col">
           {showScrollPill && (
             <div className="absolute -top-14 right-3 z-20">

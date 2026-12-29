@@ -105,6 +105,10 @@ async fn handle_admitted(
             "this machine has no data directory for supervisor chat",
         ));
     };
+    // A standby forwards these like any other op; the holder answers them from its message route.
+    if op.is_supervisor_pane() && LinkHolderChannel.holder().is_none() {
+        return super::supervisor_pane_chat::run(state, op, caller).await;
+    }
     let events = |event: ChatEvent| super::chat_events::publish(state, &event);
     let route = ChatRoute::daemon(outbox, super::lease_machine_id().await, &events);
     dispatch(&route, op, caller).await

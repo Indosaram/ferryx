@@ -321,17 +321,6 @@ pub async fn apply_frame_routed(
                 return Ok(SlackFrame::Ignore);
             }
         }
-        #[cfg(feature = "hub-slack")]
-        if let (Some(turns), Some(payload)) = (turns, frame_value.get("payload")) {
-            // The owner's retry of a turn the hub would not replay is answered from its stored row.
-            if let Some(pool) = pool {
-                if super::turn_approval::handle_retry_click(pool, payload, &turns.allowed_users)
-                    .await
-                {
-                    return Ok(SlackFrame::Ignore);
-                }
-            }
-        }
         return apply_interactive(&frame_value, owner_id, control).await;
     }
     let (_ack, frame) = handle_frame(text, owner_id)?;
@@ -633,7 +622,16 @@ async fn apply_interactive(
     match slack_approval_op(&payload, owner_id, "local") {
         Err(error) if error.to_string().contains("not from the owner") => {
             log_interactive(&user, "refused", "", "not from the owner");
-            let _ = post_ephemeral(&target, &user, "only the owner can answer").await;
+            // With no owner set nobody can answer; the person is told how to set one.
+            let text = if owner_id.trim().is_empty() {
+                crate::locale::text(
+                    crate::config::SLACK_NO_OWNER_HINT.0,
+                    crate::config::SLACK_NO_OWNER_HINT.1,
+                )
+            } else {
+                "only the owner can answer".to_owned()
+            };
+            let _ = post_ephemeral(&target, &user, &text).await;
             Ok(SlackFrame::Ignore)
         }
         Err(error)
@@ -653,7 +651,7 @@ async fn apply_interactive(
             if crate::chat::buttons::payload_has_button(&payload) {
                 match crate::chat::buttons::run_button_clicks(
                     &payload,
-                    owner_id,
+                    &crate::config::slack_admission(Some(owner_id)),
                     &crate::chat::buttons::button_actions_path(),
                 )
                 .await

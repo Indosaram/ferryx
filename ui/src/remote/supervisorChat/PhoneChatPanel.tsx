@@ -1,25 +1,19 @@
 // Supervisor chat on the phone and the wide remote: the shared chat surface over a client routed
 // to the lease holder (or, with the holder unreachable, to the first reachable standby that
-// queues sends), and sheets for the read-only harness list, the synced memory and a thread's
-// folded children. The wide remote names where chat runs in a passive pill with the latest
-// runtime stamp; the phone screen is only the chat, so there that news is a supervisor message.
+// queues sends), and a sheet for the read-only harness list. The wide remote names where chat
+// runs in a passive pill; the phone screen is only the chat, so there that news is a supervisor message.
 // There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
-import { Brain, Cpu, Ellipsis, GitBranch, PanelRight } from "lucide-react";
+import { Cpu, Ellipsis, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
-import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
-import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
 import { OverflowMenu, type MenuItem } from "../../components/supervisorPanel/controls";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
-import { MobileSheet } from "../chat/MobileSheet";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
@@ -35,8 +29,6 @@ export type PhoneChatInputs = {
   readonly bus: Pick<SupervisorFrameBus, "subscribe">;
   /** The bot the requests of `fetchFor` name; null for the one the holder hosts. */
   readonly botId?: string | null;
-  /** What serves the bot (the panel's bot and computer, and whether it is linked), also while no chat is shown. */
-  readonly serving?: { readonly botId: string; readonly key: string };
 };
 
 /** A chat client already routed to the holder (the QA harness), named by the holder's label. */
@@ -53,16 +45,12 @@ export type PhoneChatPanelProps = {
   readonly variant: "phone" | "wide";
   /** Supervisor events drawn in the conversation (questions, live handling, automatic actions). */
   readonly feed?: readonly ChatFeedEntry[];
-  /** Extra composer controls beside Send (the voice button). */
-  readonly composerActions?: ReactNode;
-  /** Voice port for Live conversation routed directly through `SupervisorChatClient.sendTurn`. */
+  /** The Live conversation port; what it hears is sent like typed text. */
   readonly voicePort?: VoiceCallPort | null;
   /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
   readonly decisionItems?: readonly DecisionShelfItem[];
   /** Whether this chat surface is visible/active for Find hotkey scoping. */
   readonly active?: boolean;
-  /** Mobile: hide the empty "New chat" workspace header when the host already renders a top header. */
-  readonly hideEmptyThreadHeader?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
   /** Notices drawn above the conversation. */
@@ -74,7 +62,7 @@ export type PhoneChatPanelProps = {
   readonly nowMs?: number;
 };
 
-type Sheet = "harnesses" | "inspector" | "memory" | "children";
+type Sheet = "harnesses" | "inspector";
 
 const SHEET_BUTTON =
   "inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
@@ -87,14 +75,6 @@ export function chatRouteText(route: PhoneChatRoute): string {
   if (route.holderReachable && route.holder) return `Running on ${holder}`;
   if (route.queueMachine) return `${holder} unreachable · ${route.queued} queued on ${route.queueMachine.label}`;
   return `${holder} unreachable`;
-}
-
-function latestStamp(turns: readonly SupervisorTurn[]): { stamp: RuntimeStamp; durationMs: number | null } | null {
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
-    const turn = turns[index];
-    if (turn.role === "assistant" && turn.stamp) return { stamp: turn.stamp, durationMs: turn.durationMs };
-  }
-  return null;
 }
 
 export function PhoneChatPanel(props: PhoneChatPanelProps) {
@@ -118,23 +98,20 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
 }
 
 function PhoneChatView({
-  chat,
   threadId,
   onThreadChange,
   variant,
   feed,
-  composerActions,
   voicePort = null,
   decisionItems,
   active = true,
-  hideEmptyThreadHeader = false,
   fill = false,
   banner,
   menuItems = [],
   activityContent,
   nowMs,
   routing,
-}: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
+}: Omit<PhoneChatPanelProps, "chat"> & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
   const wide = variant === "wide";
   const surfaceVariant = wide ? "desktop" : "mobile";
@@ -147,10 +124,7 @@ function PhoneChatView({
   }, []);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [inspectorTab, setInspectorTab] = useState<SupervisorSidePanelTab>("harnesses");
-  const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
-  const [stamp, setStamp] = useState<{ stamp: RuntimeStamp; durationMs: number | null } | null>(null);
-  const [children, setChildren] = useState<readonly FoldedChildSummary[]>([]);
-  const [threadTitle, setThreadTitle] = useState<string | null>(null);
+  const [sessionTitle, setSessionTitle] = useState<string | null>(null);
 
   useEffect(() => {
     if (threadId) {
@@ -159,45 +133,11 @@ function PhoneChatView({
     }
   }, [threadId]);
 
-  // The names the holder gives its harnesses, for the stamp.
-  useEffect(() => {
-    let cancelled = false;
-    void client.listHarnesses().then((listed) => {
-      if (!cancelled && listed.ok) setHarnesses(listed.value.harnesses);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, routing.holder?.machineId]);
-
-  // The thread's latest stamp and folded children, re-read whenever the thread may have changed.
-  useEffect(() => {
-    setStamp(null);
-    setChildren([]);
-    setThreadTitle(null);
-    if (!activeThreadId) return;
-    let cancelled = false;
-    const read = () => {
-      void client.threadDetail(activeThreadId).then((detail) => {
-        if (cancelled || !detail.ok) return;
-        setStamp(latestStamp(detail.value.turns));
-        setChildren(detail.value.children);
-        setThreadTitle(detail.value.thread.title);
-      });
-    };
-    read();
-    const stop = client.watchThread(activeThreadId, read);
-    return () => {
-      cancelled = true;
-      stop();
-    };
-  }, [client, activeThreadId, routing.holder?.machineId]);
-
-  // The Session screen's strip names this thread and the queue after the panel is gone.
+  // The Session screen's strip names this session and the queue after the panel is gone.
   const queueMachineLabel = routing.queueMachine?.label ?? null;
   useEffect(() => {
-    publishPhoneChatPresence({ threadTitle, queued: routing.queued, queueMachineLabel });
-  }, [threadTitle, routing.queued, queueMachineLabel]);
+    publishPhoneChatPresence({ threadTitle: sessionTitle, queued: routing.queued, queueMachineLabel });
+  }, [sessionTitle, routing.queued, queueMachineLabel]);
 
   const closeSheet = (open: boolean) => {
     if (!open) setSheet(null);
@@ -234,11 +174,11 @@ function PhoneChatView({
       <PanelRight aria-hidden className="size-4" />
     </button>
   ) : null;
-  // The phone screen is only the chat: where sends wait while the holder is away is a message.
+  // The phone screen is only the chat: that the holder is away is a message.
+  const routeMessage = `I can't reach ${holderLabel} right now. Nothing can be sent until it's back.${
+    routing.queueMachine && routing.queued > 0 ? ` ${routing.queued} queued on ${routing.queueMachine.label} still wait.` : ""
+  }`;
   const routeText = chatRouteText(routing);
-  const routeMessage = routing.queueMachine
-    ? `I can't reach ${holderLabel} right now. Messages you send wait on ${routing.queueMachine.label}${routing.queued > 0 ? ` (${routing.queued} queued)` : ""} and reach me when it's back.`
-    : `I can't reach ${holderLabel} right now. New chats wait until it's back.`;
   const [routeSeen, setRouteSeen] = useState<{ text: string; atMs: number } | null>(() =>
     !wide && fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,
   );
@@ -265,32 +205,6 @@ function PhoneChatView({
         }
       : null;
 
-  // Wide mode uses SupervisorChatSurface's built-in desktop Memory button (`chat-memory-button`).
-  const memoryButton =
-    wide || fill ? null : (
-      <button
-        type="button"
-        data-testid="phone-chat-open-memory"
-        aria-label="Memory"
-        onClick={() => setSheet("memory")}
-        className={SHEET_BUTTON}
-      >
-        <Brain aria-hidden className="size-4" />
-      </button>
-    );
-  const childrenButton = activeThreadId && children.length > 0 ? (
-    <button
-      type="button"
-      data-testid="phone-chat-open-children"
-      aria-label={`Sub-threads (${children.length})`}
-      onClick={() => setSheet("children")}
-      className={cn(buttonClass, !wide && fill && "min-w-11")}
-    >
-      <GitBranch aria-hidden className="size-4" />
-      <span className="tabular-nums">{children.length}</span>
-    </button>
-  ) : null;
-
   return (
     <section
       aria-label="Supervisor chat"
@@ -302,8 +216,6 @@ function PhoneChatView({
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">Chat</h2>
           {harnessButton}
-          {memoryButton}
-          {childrenButton}
         </div>
       )}
       {!fill || wide ? (
@@ -324,23 +236,18 @@ function PhoneChatView({
           >
             {routeText}
           </span>
-          {stamp ? (
-            <span data-testid="phone-chat-stamp" className="min-w-0 max-w-full">
-              <RuntimeStampPill stamp={stamp.stamp} harnesses={harnesses} durationMs={stamp.durationMs} compact />
-            </span>
-          ) : null}
         </div>
       ) : null}
       <div className={cn("flex min-h-0 min-w-0 flex-1", !fill && "flex-col")}>
         <SupervisorChatSurface
           client={client}
           variant={surfaceVariant}
-          // The wide remote draws this in its session column, which has no room for a thread column.
+          // The wide remote draws this in its session column, which has no room for a session column.
           compact={wide}
-          threadId={activeThreadId ?? undefined}
+          threadId={activeThreadId}
           onThreadChange={handleThreadChange}
-          holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
-          queueMachineLabel={routing.queueMachine?.label ?? null}
+          onTitleChange={setSessionTitle}
+          holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. Nothing can be sent until it's back.`}
           feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
           headerActions={fill ? (
             <>
@@ -352,36 +259,20 @@ function PhoneChatView({
                   trigger={<Ellipsis aria-hidden className="size-4" />}
                   items={[
                     { label: "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
-                    ...(activeThreadId && children.length > 0
-                      ? [
-                          {
-                            label: `Sub-threads (${children.length})`,
-                            icon: <GitBranch aria-hidden className="size-3.5" />,
-                            onSelect: () => setSheet("children"),
-                          },
-                        ]
-                      : []),
                     ...menuItems,
                   ]}
                 />
               ) : (
-                <>
-                  {harnessButton}
-                  {childrenButton}
-                </>
+                harnessButton
               )}
             </>
           ) : undefined}
           banner={banner}
-          composerActions={composerActions}
           voicePort={voicePort}
+          hostId={routing.holder?.machineId}
           decisionItems={decisionItems}
-          hostId={routing.holder?.machineId ?? "direct"}
-          serving={"direct" in chat ? undefined : chat.serving?.key}
-          offline={!routing.holderReachable}
+          readOnly={false}
           active={active}
-          hideEmptyThreadHeader={!wide && hideEmptyThreadHeader}
-          nowMs={nowMs}
           className={fill ? "min-h-0 flex-1" : undefined}
         />
 
@@ -392,7 +283,7 @@ function PhoneChatView({
           onTabChange={setInspectorTab}
           client={client}
           activityContent={activityContent}
-          threadId={activeThreadId}
+          threadId={null}
           computerLabel={holderLabel}
           readOnly={!routing.holderReachable}
           forceSheet
@@ -402,26 +293,6 @@ function PhoneChatView({
         />
       </div>
 
-      <SyncedMemoryDrawer
-        client={client}
-        computer="the computer that answered"
-        open={sheet === "memory"}
-        onOpenChange={closeSheet}
-        threadId={activeThreadId}
-        variant={surfaceVariant}
-      />
-
-      <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
-        <FoldedChildrenSection
-          items={children}
-          defaultOpen
-          variant={surfaceVariant}
-          onOpenChild={(childThreadId) => {
-            setSheet(null);
-            handleThreadChange(childThreadId);
-          }}
-        />
-      </MobileSheet>
     </section>
   );
 }

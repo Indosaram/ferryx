@@ -2,12 +2,60 @@
 // around the panel fixture so turns and supervisor events interleave in the feed.
 import { createSupervisorChatClient, type SupervisorChatClient } from "../lib/supervisorChat";
 import { createFakeChatTransport } from "../lib/supervisorChatFake";
-import type { CoreHarnessView, HarnessModelView, HarnessView, RuntimeStamp, SupervisorThread, SupervisorTurn } from "../lib/supervisorChatTypes";
+import type { ChatAnswer, ChatOp, ChatResult, CoreHarnessView, HarnessModelView, HarnessView, RuntimeStamp, SupervisorChatTransport, SupervisorThread, SupervisorTurn } from "../lib/supervisorChatTypes";
 
 const MIN = 60_000;
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
+}
+
+/** The holder's pane sessions, which the fake itself does not run. */
+function withPaneSessions(fake: SupervisorChatTransport, nowMs: number): SupervisorChatTransport {
+  const choice = { agent: "claude", model: "claude-opus-5-5", effort: "medium" };
+  const row = { current: choice, wanted: choice, address: null, lastError: null, terminalSession: null, state: "live" as const };
+  const answers: Partial<Record<ChatOp["op"], (op: ChatOp) => unknown>> = {
+    supervisorSessions: () => ({
+      sessions: [
+        { ...row, session: "default", kind: "owner", title: "Supervisor", activity: "working", waitingOnOwner: false },
+        { ...row, session: "release", kind: "owner", title: "Release notes", activity: "idle", waitingOnOwner: true },
+        { ...row, session: "slack-eng", kind: "channel", title: "#eng", activity: "idle", waitingOnOwner: false },
+      ],
+    }),
+    supervisorMessages: () => ({
+      messages: [
+        { requestId: "m1", text: "Are the release checks green?", origin: { surface: "slack" }, state: "finished", detail: null },
+        { requestId: "m2", text: "Then write the notes.", origin: { surface: "phone" }, state: "typed", detail: null },
+      ],
+    }),
+    supervisorPane: (op) => {
+      const kind = (op as Extract<ChatOp, { op: "supervisorPane" }>).request as { readonly kind: string };
+      const data =
+        kind.kind === "history"
+          ? {
+              source: "claude-transcript",
+              availability: "native",
+              generation: "qa",
+              hasMore: false,
+              turns: [
+                { id: "u1", role: "user", timestamp: new Date(nowMs - 6 * MIN).toISOString(), parts: [{ kind: "text", text: "Are the release checks green?" }] },
+                { id: "a1", role: "assistant", timestamp: new Date(nowMs - 5 * MIN).toISOString(), parts: [{ kind: "text", text: "All three platforms passed. The Windows run needed one retry." }] },
+                { id: "u2", role: "user", timestamp: new Date(nowMs - 2 * MIN).toISOString(), parts: [{ kind: "text", text: "Then write the notes." }] },
+              ],
+            }
+          : kind.kind === "queue"
+            ? { rows: [] }
+            : { prompt: null, screenRevision: null };
+      return { status: 200, body: { ok: true, data } };
+    },
+  };
+  return {
+    ...fake,
+    async run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> {
+      const answer = answers[op.op];
+      return answer ? ({ ok: true, value: answer(op) } as ChatResult<ChatAnswer<O>>) : fake.run(op);
+    },
+  };
 }
 
 export function seededSupervisorChat(nowMs: number, options: { readonly empty?: boolean } = {}): SupervisorChatClient {
@@ -78,7 +126,7 @@ export function seededSupervisorChat(nowMs: number, options: { readonly empty?: 
     harness("codex", "Codex", "codex", "gpt-6-luna", codexModels),
     harness("cursor", "Cursor", "cursor", null, [], false),
   ];
-  if (options.empty) return createSupervisorChatClient(fake);
+  if (options.empty) return createSupervisorChatClient(withPaneSessions(fake, nowMs));
 
   const thread = (threadId: string, title: string, updatedMin: number, childCount = 0): SupervisorThread => ({
     threadId,
@@ -154,5 +202,5 @@ export function seededSupervisorChat(nowMs: number, options: { readonly empty?: 
     turn("w1", "thr-wintests", "user", 100, "Why do the Windows installer tests keep failing?"),
     turn("w2", "thr-wintests", "assistant", 95, "The last three failures were proxy 502s from the package mirror, not test failures. I'm retrying on backoff and every 10 minutes after that.", 2_800),
   ];
-  return createSupervisorChatClient(fake);
+  return createSupervisorChatClient(withPaneSessions(fake, nowMs));
 }

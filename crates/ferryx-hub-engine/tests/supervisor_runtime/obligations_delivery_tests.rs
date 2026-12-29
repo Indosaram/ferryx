@@ -542,6 +542,7 @@ async fn a_slack_request_waits_for_the_slack_turns_without_an_attempt() {
         assert!(commands.await.unwrap().is_empty());
         assert_eq!(stored().await, before);
         install(SlackTurnConfig {
+            owner: None,
             allowed_users: Vec::new(),
             free_channels: Vec::new(),
             allowed_channels: Vec::new(),

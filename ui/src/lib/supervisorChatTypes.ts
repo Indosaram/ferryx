@@ -443,12 +443,54 @@ export type ChatOp =
   | { readonly op: "resumeStream"; readonly threadId: string; readonly afterSeq?: number; readonly supervisorId?: string }
   | { readonly op: "listMcpServers"; readonly supervisorId?: string }
   | { readonly op: "upsertMcpServer"; readonly input: UpsertMcpServerInput }
-  | { readonly op: "deleteMcpServer"; readonly id: string };
+  | { readonly op: "deleteMcpServer"; readonly id: string }
+  | { readonly op: "supervisorSessions" }
+  | { readonly op: "supervisorMessages"; readonly session: string }
+  | { readonly op: "supervisorOpenSession"; readonly title: string }
+  | { readonly op: "supervisorChoose"; readonly session: string; readonly agent: string; readonly model?: string | null; readonly effort?: string | null }
+  | { readonly op: "supervisorPane"; readonly session: string; readonly request: unknown };
 
 export type ChatOpName = ChatOp["op"];
 
+export type SupervisorSessionChoice = {
+  readonly agent: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+};
+
+/** One pane session of the supervisor, as the holder reads it now. */
+export type SupervisorSession = {
+  readonly session: string;
+  readonly kind: "owner" | "channel" | "person" | "webhook";
+  readonly address: string | null;
+  readonly title: string;
+  readonly current: SupervisorSessionChoice;
+  readonly wanted: SupervisorSessionChoice;
+  readonly state: "idle" | "starting" | "live" | "failing" | "refused" | "stopped" | "retired";
+  readonly lastError: string | null;
+  readonly activity: "working" | "blocked" | "idle" | "unknown" | null;
+  readonly waitingOnOwner: boolean;
+  /** The daemon terminal session of its pane, on the holder. */
+  readonly terminalSession: string | null;
+};
+
+/** One message of a pane session: who sent it from where, and what became of it. */
+export type SupervisorMessageRecord = {
+  readonly requestId: string;
+  readonly text: string;
+  readonly origin: { readonly surface: string };
+  readonly state: "accepted" | "handed" | "typed" | "finished" | "failed" | "uncertain" | "cancelled";
+  readonly detail: string | null;
+};
+
 /** The answer each op resolves to (see the table in ops.rs). */
 export type ChatAnswers = {
+  readonly supervisorSessions: { readonly sessions: readonly SupervisorSession[] };
+  readonly supervisorMessages: { readonly messages: readonly SupervisorMessageRecord[] };
+  readonly supervisorOpenSession: { readonly session: string };
+  readonly supervisorChoose: Record<string, never>;
+  /** A pane chat reply in the desktop bridge's own shape. */
+  readonly supervisorPane: { readonly status: number; readonly body: unknown };
   readonly listThreads: { readonly threads: readonly SupervisorThread[] };
   readonly createThread: SupervisorThread;
   readonly createChildThread: SupervisorThread;
