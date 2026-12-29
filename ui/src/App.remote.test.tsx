@@ -1757,6 +1757,25 @@ describe("App SSH project lifecycle", () => {
     expect(asked()).toBeGreaterThan(first + 3);
   });
 
+  it("keeps the pause between failed listings after the notice was dismissed", async () => {
+    seed([remote]);
+    native.registerRemoteProject.mockResolvedValue(registered);
+    await mount();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
+    native.listWorktrees.mockRejectedValue(noGit);
+    const focus = () => act(async () => { window.dispatchEvent(new Event("focus")); });
+    await focus();
+    await focus();
+    const banner = await screen.findByTestId("remote-registration-error");
+    const asked = native.listWorktrees.mock.calls.length;
+
+    await act(async () => { fireEvent.click(within(banner).getByRole("button", { name: "Dismiss" })); });
+    await waitFor(() => expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument());
+    await focus();
+    expect(native.listWorktrees).toHaveBeenCalledTimes(asked);
+    expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+  });
+
   it("backs off repeated focus retries after consecutive failures and ignores focus while in flight", async () => {
     seed([remote]);
     const inflight = deferred<RegisteredRemoteProject>();

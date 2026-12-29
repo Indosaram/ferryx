@@ -331,7 +331,11 @@ export function WorktreeDeleteDialog({
             {worktree.path}
           </div>
           {sshWorktree && openPanes ? (
-            <TerminationNotice liveSessionCount={openPanes.terminals} activeAgentCount={openPanes.agents} />
+            <TerminationNotice
+              liveSessionCount={openPanes.terminals}
+              activeAgentCount={openPanes.agents}
+              outcome="may be terminated if the worktree is still in use."
+            />
           ) : null}
 
           {busy && !preview ? <div className="rounded-md border border-border bg-background/50 px-3 py-4 text-muted-foreground">Loading deletion preview…</div> : null}

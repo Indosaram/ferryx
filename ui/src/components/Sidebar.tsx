@@ -938,7 +938,9 @@ export function Sidebar({
     const overWorkspaceId = rows[toIndex].workspaceId ?? active.workspaceId;
     const machines = accountMachines(rows, active.workspaceId, dedupedProjects, accountKeyOf);
     if (machines && movedWorkspaceId !== overWorkspaceId) {
-      setLaneOrderError(moveMachine(machines, movedWorkspaceId, overWorkspaceId));
+      const refusal = moveMachine(machines, movedWorkspaceId, overWorkspaceId);
+      setLaneOrderError(refusal);
+      if (!refusal) workspaceViewStore.clearRefusedOrder();
       return;
     }
 

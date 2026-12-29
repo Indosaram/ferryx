@@ -337,7 +337,7 @@ describe("WorktreeDeleteDialog", () => {
     expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(attempts);
   });
 
-  it("says before the confirmation what deleting an SSH worktree ends here", async () => {
+  it("says before the confirmation what deleting an SSH worktree may end here", async () => {
     await act(async () => {
       render(
         <WorktreeDeleteDialog
@@ -350,8 +350,8 @@ describe("WorktreeDeleteDialog", () => {
         />,
       );
     });
-    expect(screen.getByText("2 running sessions will be terminated.")).toBeInTheDocument();
-    expect(screen.getByText("1 running agent will be terminated.")).toBeInTheDocument();
+    expect(screen.getByText("2 running sessions may be terminated if the worktree is still in use.")).toBeInTheDocument();
+    expect(screen.getByText("1 running agent may be terminated if the worktree is still in use.")).toBeInTheDocument();
     expect(native.deleteRemoteWorktree).not.toHaveBeenCalled();
   });
 

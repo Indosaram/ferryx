@@ -10,7 +10,9 @@ import { LANE_LIFECYCLE_IMPORT_STORAGE_KEY, setLaneLifecycleTransport } from "..
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { listShortcutWorktrees } from "../state/shortcutLadder";
+import { workspaceViewStore } from "../state/workspaceViewSync";
 import { createFakeLaneHub, sidebarLaneState } from "../test/fakeLaneHub";
+import { createFakeViewOwner, whenViews } from "../test/fakeViewOwner";
 import {
   AIR_LANE, AIR_MACHINE, AIR_ROOT, airViewer, GROUP_SECTION, PRO_LANE, PRO_MACHINE, PRO_ROOT, proViewer, QUALIFIED_KEYS, type MachineViewer,
 } from "../test/twoMachineSidebar";
@@ -368,6 +370,35 @@ describe("machines of one group in a signed-in account", () => {
   };
   const rendered = () => [...document.querySelectorAll("[data-shortcut-worktree-path]")]
     .map((element) => element.getAttribute("data-shortcut-worktree-path"));
+
+  it("takes back the notice of a refused order once a machine was moved", async () => {
+    const refused = createFakeViewOwner("other");
+    workspaceViewStore.follow([{ ...refused.owner, connect: () => ({
+      ...refused.owner.connect(),
+      write: async () => { throw { code: "INVALID_REQUEST", message: "refused", details: {} }; },
+    }) }]);
+    try {
+      await whenViews(workspaceViewStore, () => workspaceViewStore.getSnapshot().views.other !== undefined);
+      await expect(workspaceViewStore.reorder("other", ["b", "a"], ["a", "b"])).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+
+      const account = createAccount();
+      const viewer = airViewer();
+      remoteHostStore.setHosts(viewer.hosts);
+      setAccountSidebarView(account.view);
+      render(<Desktop account={account} viewer={viewer} lane={airLane} />);
+      expect(screen.getByRole("alert").textContent).toBe("Could not save worktree order.");
+
+      const from = dragOf(viewer, PRO_ROOT, true);
+      await act(async () => {
+        dndHarness.props!.onDragStart!({ active: { data: { current: from } } });
+        dndHarness.props!.onDragEnd!({ active: { data: { current: from } }, over: { data: { current: dragOf(viewer, AIR_ROOT, false) } } });
+      });
+      expect(account.keys()).toEqual([PRO_KEY, OTHER_KEY, AIR_KEY]);
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      workspaceViewStore.follow([]);
+    }
+  });
 
   it("follows a drag past the other machine on both desktops, each with its own hub", async () => {
     const hub = createFakeLaneHub();

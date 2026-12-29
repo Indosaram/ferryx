@@ -1814,9 +1814,7 @@ function WorkspaceApp({
     const workspaceId = activeProjectRef.current.workspaceId;
     const previous = registrationRetryStateRef.current;
     registrationRetryStateRef.current = {
-      workspaceId,
-      failures: previous?.workspaceId === workspaceId ? previous.failures : 1,
-      lastFailedAt: previous?.workspaceId === workspaceId ? previous.lastFailedAt : Date.now(),
+      ...(previous?.workspaceId === workspaceId ? previous : afterFailedAttempt(null, workspaceId)),
       dismissed: true,
     };
     setRegistrationError(null);

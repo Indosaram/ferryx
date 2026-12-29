@@ -19,18 +19,22 @@ function titleFor(kind: ConfirmCloseKind): string {
   return kind === "batch" ? "Close tabs" : "Close tab";
 }
 
-/** What a confirmed close ends besides the panes themselves. */
-export function TerminationNotice({ liveSessionCount, activeAgentCount }: { liveSessionCount: number; activeAgentCount: number }) {
+/** What a confirmed action ends besides the panes themselves; `outcome` says so when it is not certain. */
+export function TerminationNotice({ liveSessionCount, activeAgentCount, outcome = "will be terminated." }: {
+  liveSessionCount: number;
+  activeAgentCount: number;
+  outcome?: string;
+}) {
   return (
     <>
       {liveSessionCount > 0 ? (
         <p className="text-muted-foreground">
-          {liveSessionCount === 1 ? "1 running session will be terminated." : `${liveSessionCount} running sessions will be terminated.`}
+          {liveSessionCount === 1 ? "1 running session" : `${liveSessionCount} running sessions`} {outcome}
         </p>
       ) : null}
       {activeAgentCount > 0 ? (
         <p className="text-muted-foreground">
-          {activeAgentCount === 1 ? "1 running agent will be terminated." : `${activeAgentCount} running agents will be terminated.`}
+          {activeAgentCount === 1 ? "1 running agent" : `${activeAgentCount} running agents`} {outcome}
         </p>
       ) : null}
     </>

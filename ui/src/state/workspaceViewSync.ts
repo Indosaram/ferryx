@@ -276,6 +276,12 @@ export function createWorkspaceViewStore() {
       if (dropped) publish();
     },
 
+    /** A later drag that no owner has to store worked, so an earlier refusal is out of date. */
+    clearRefusedOrder(): void {
+      for (const follow of follows.values()) follow.refused = false;
+      publish();
+    },
+
     /**
      * A drag, ignored for an older owner. One made while the owner cannot be reached is kept, and sent with its next answer
      * only if the owner still has the rows in the order they were dragged from (`fromKeys`):
