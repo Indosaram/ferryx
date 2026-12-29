@@ -2,6 +2,7 @@
  * Desktop chat lens over one terminal pane: transport contract and pure helpers.
  * Reuses the rev3 reference-chat DTOs; the transport is injected, nothing here fetches.
  */
+import { turnWithoutHubContext } from "./hubContext";
 import { formatReferenceDuration } from "../remote/chat/MobileChatComponents";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
 import { collapseAgentFailures, collapseAgentFailureTurns } from "../remote/chat/agentFailure";
@@ -232,7 +233,7 @@ function turnText(turn: ReferenceTurn): string {
 }
 
 export function desktopChatMessagesFromTurns(turns: readonly ReferenceTurn[]): MobileChatMessageProps[] {
-  const mapped = turns.map((turn) => {
+  const mapped = turns.map(turnWithoutHubContext).map((turn) => {
     const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
     return {
       id: typeof turn.id === "string" && turn.id.length > 0 ? turn.id : turnFallbackId(turn),
@@ -260,7 +261,7 @@ export function desktopChatUniqueIds(messages: readonly MobileChatMessageProps[]
 
 /** Confirmed user turns with exactly this text; a pending echo retires once the count grows. */
 export function desktopChatUserTextCount(turns: readonly ReferenceTurn[], text: string): number {
-  return turns.filter((turn) => turn.role === "user" && turnText(turn).trim() === text).length;
+  return turns.filter((turn) => turn.role === "user" && turnText(turnWithoutHubContext(turn)).trim() === text).length;
 }
 
 export function desktopChatRestoreDraft(current: string, text: string): string {

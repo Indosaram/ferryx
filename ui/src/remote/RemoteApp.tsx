@@ -1,4 +1,5 @@
 import { ChevronDown, LoaderCircle, MailPlus, Plus } from "lucide-react";
+import { turnWithoutHubContext } from "../lib/hubContext";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "../components/ui/sonner";
 import { createCoalescedRunner } from "./coalescedRunner";
@@ -1705,7 +1706,7 @@ function chatSlideJoin(previous: readonly MobileChatMessageProps[], next: readon
  * abandoned disclosure left for the page to compose. No assistant turn is ever invented.
  */
 function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[] {
-  return page.turns.map((turn) => {
+  return page.turns.map(turnWithoutHubContext).map((turn) => {
     const seed = chatTurnSeed(turn);
     // The agent's own failed requests arrive as `Error: ...` text; they are notices, not prose.
     const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
