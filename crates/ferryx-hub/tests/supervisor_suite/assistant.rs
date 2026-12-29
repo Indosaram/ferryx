@@ -12,7 +12,6 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use ferryx_hub::agent_control::RecordingControl;
-use ferryx_hub::chat::owner_turn::{Conversation, Engine};
 use ferryx_hub::chat::telegram::{parse_update, Telegram};
 use ferryx_hub::error::HubError;
 use ferryx_hub::secretary::watch::tests::FakeProbe;
@@ -172,12 +171,10 @@ impl Rig {
 
     /// The owner's Telegram chat `chat` (also his user id) on this rig's engine.
     fn telegram(&self, chat: i64) -> Telegram {
-        let engine: Arc<dyn Conversation> = self.core.clone();
         Telegram::new(
             self.pool.clone(),
             Arc::new(RecordingControl::default()),
             &chat.to_string(),
-            Engine::Fixed(engine),
         )
     }
 }

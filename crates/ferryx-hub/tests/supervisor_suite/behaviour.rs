@@ -1315,19 +1315,17 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 async fn s18_telegram_hands_the_owner_to_the_supervisor_and_ignores_anyone_else() {
     use std::sync::Arc;
 
-    use ferryx_hub::chat::owner_turn::Engine;
     use ferryx_hub::chat::telegram::stub_tests::{
         calls_of, parsed, private, serve_stub, OWNER_ID, TOKEN,
     };
     use ferryx_hub::chat::telegram::{with_test_api, Handled, Telegram};
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;
-    let (core, host, _data) = fake_core_host::core(&pool).await;
+    let (_core, host, _data) = fake_core_host::core(&pool).await;
     let telegram = Telegram::new(
         pool.clone(),
         Arc::new(ferryx_hub::agent_control::RecordingControl::default()),
         &OWNER_ID.to_string(),
-        Engine::Fixed(core),
     );
     let (owner, stranger) = with_test_api(base, TOKEN.into(), async {
         let owner = telegram
