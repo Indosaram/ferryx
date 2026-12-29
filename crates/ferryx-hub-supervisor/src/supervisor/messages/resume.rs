@@ -88,7 +88,9 @@ pub(super) async fn record(
                 "INSERT INTO owner_turn_attempts(owner_turn, session_key, attempt, failure, next_at, state)
                  VALUES(?, ?, 0, ?, NULL, 'ambiguous')
                  ON CONFLICT(session_key, owner_turn) DO UPDATE SET
-                   state = 'ambiguous', failure = excluded.failure, next_at = NULL
+                   state = 'ambiguous', failure = excluded.failure, next_at = NULL,
+                   -- The resume the owner's retry releases gets a request id of its own.
+                   attempt = owner_turn_attempts.attempt + 1
                  WHERE owner_turn_attempts.state = 'pending'",
             )
             .bind(first)
