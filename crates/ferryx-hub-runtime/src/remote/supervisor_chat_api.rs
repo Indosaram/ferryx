@@ -579,6 +579,38 @@ pub async fn http_outbox_list(
     respond(&state, &headers, false, bot_id, Ok(ChatOp::OutboxList {})).await
 }
 
+/// `POST /api/v1/supervisor/chat/pane`: one pane-session op (`supervisor*`), for a paired device.
+pub async fn http_supervisor_pane(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    let op = body
+        .ok()
+        .and_then(|Json(value)| serde_json::from_value::<ChatOp>(value).ok())
+        .filter(ChatOp::is_supervisor_pane)
+        .ok_or("the body must be a supervisor session op");
+    let writes = op.as_ref().is_ok_and(writes_a_session);
+    respond(&state, &headers, writes, bot_id, op).await
+}
+
+/// Whether a session op needs a device that may control the machine.
+fn writes_a_session(op: &ChatOp) -> bool {
+    match op {
+        ChatOp::SupervisorSessions {} | ChatOp::SupervisorMessages { .. } => false,
+        ChatOp::SupervisorPane { request, .. } => !matches!(
+            request["kind"].as_str(),
+            Some("history" | "prompt" | "payload" | "image" | "workspaceFiles")
+        ),
+        _ => true,
+    }
+}
+
 /// `DELETE /api/v1/supervisor/chat/outbox/{requestId}`.
 pub async fn http_outbox_discard(
     State(state): State<Arc<RemoteGatewayState>>,

@@ -190,7 +190,7 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly transcript?: Pick<TranscriptSource, "messages" | "exportFile">;
   /** Free-form voice inside the composer; absent hides the talk button. */
   readonly voiceConversation?: VoiceConversationProps;
-  /** Voice port for Live voice inside supervisor chat (routed directly to `client.sendTurn`). */
+  /** Voice port for Live voice inside supervisor chat (what it hears is sent like typed text). */
   readonly voicePort?: VoiceCallPort | null;
   readonly connection?: SupervisorConnection;
   readonly trafficLightClearancePx?: number;
@@ -219,10 +219,6 @@ export interface DesktopSupervisorWorkspaceProps {
     readonly client: SupervisorChatClient;
     /** Set while the holder is unreachable: new threads are disabled with this reason. */
     readonly holderUnavailableReason?: string | null;
-    /** Host scope for persisted drafts; defaults to the bot's computer or computerLabel. */
-    readonly hostId?: string | null;
-    /** What serves the bot; defaults to `hostId`, null while not known. */
-    readonly serving?: string | null;
   } | null;
 }
 
@@ -762,8 +758,6 @@ export function DesktopSupervisorWorkspace({
       </>
     );
 
-    const chatHostId =
-      chat.hostId ?? chat.client.computer ?? (computerLabel && computerLabel !== "this computer" ? computerLabel : "local");
     const chatVoicePort = readOnly ? null : (voicePort ?? voiceConversation?.port ?? null);
 
     return (
@@ -777,7 +771,6 @@ export function DesktopSupervisorWorkspace({
           <SupervisorChatSurface
             client={chat.client}
             variant="desktop"
-            nowMs={nowMs}
             sidebarInsetPx={trafficLightClearancePx}
             sidebarHeader={sidebarHeader}
             headerActions={headerActions}
@@ -785,9 +778,6 @@ export function DesktopSupervisorWorkspace({
             feed={feed}
             decisionItems={decisionItems}
             voicePort={chatVoicePort}
-            hostId={chatHostId}
-            serving={chat.serving}
-            offline={readOnly}
             active={visible}
             readOnly={false}
             holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}

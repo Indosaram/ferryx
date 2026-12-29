@@ -1,4 +1,5 @@
 import { ChevronDown, LoaderCircle, MailPlus, Plus } from "lucide-react";
+import { turnWithoutHubContext } from "../lib/hubContext";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "../components/ui/sonner";
 import { createCoalescedRunner } from "./coalescedRunner";
@@ -1707,7 +1708,7 @@ function chatSlideJoin(previous: readonly MobileChatMessageProps[], next: readon
  * abandoned disclosure left for the page to compose. No assistant turn is ever invented.
  */
 function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[] {
-  return page.turns.map((turn) => {
+  return page.turns.map(turnWithoutHubContext).map((turn) => {
     const seed = chatTurnSeed(turn);
     // The agent's own failed requests arrive as `Error: ...` text; they are notices, not prose.
     const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
@@ -5010,12 +5011,11 @@ export const RemoteHostConnection: React.FC<{
   const panelFetch = panelHostId ? phoneBots.fetchFor(panelHostId) : null;
   // Supervisor chat on the account's machines: the phone panel routes to the lease holder, or to a
   // reachable standby that queues the send.
-  const servingKey = JSON.stringify([phoneBots.scope, panelHostId, panelFetch !== null]);
   const phoneChat = useMemo<PhoneChatInputs | null>(
     () => supervisorFeedEnabled
-      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null, serving: { botId: phoneBots.chatBotId, key: servingKey } }
+      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null }
       : null,
-    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id, phoneBots.chatBotId, servingKey],
+    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id],
   );
   // A panel sessionRef's host part is that machine's own reference host id (`referenceHostId`
   // from /api/v1/capabilities), never its account machineId; until it answers, no ref resolves.

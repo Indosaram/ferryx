@@ -1,3 +1,4 @@
+import { withoutHubContext } from "../lib/hubContext";
 import { remoteFetch } from "./remoteClient";
 import type { MobileChatMessageProps } from "./chat/MobileChatMessage";
 import type { ChatWorkItem, ToolCallCardProps, ToolStatus } from "./chat/MobileChatComponents";
@@ -476,7 +477,7 @@ export function mapAgentConversation(
       mapped.push({
         id: `user-${group.userItem.ordinal}`,
         role: "user",
-        content: group.userItem.text,
+        content: withoutHubContext(group.userItem.text),
         timestamp: parseTimestamp(group.userItem.timestamp) ?? Date.now(),
       });
     }

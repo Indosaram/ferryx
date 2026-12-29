@@ -28,6 +28,7 @@ import {
   type MemoryQuery,
   type PutMemoryInput,
   type SendTurnInput,
+  type SupervisorSessionChoice,
   type SupervisorChatTransport,
   type ThreadListQuery,
   type TurnAttachment,
@@ -251,6 +252,12 @@ export function phoneChatRoute(op: ChatOp): PhoneRoute | null {
     case "upsertMcpServer":
     case "deleteMcpServer":
       return null;
+    case "supervisorSessions":
+    case "supervisorMessages":
+    case "supervisorOpenSession":
+    case "supervisorChoose":
+    case "supervisorPane":
+      return { method: "POST", path: `${BASE}/chat/pane`, body: op };
   }
 }
 
@@ -400,6 +407,11 @@ export type SupervisorChatClient = {
   listMcpServers(supervisorId?: string): Promise<ChatResult<ChatAnswers["listMcpServers"]>>;
   upsertMcpServer(input: UpsertMcpServerInput): Promise<ChatResult<ChatAnswers["upsertMcpServer"]>>;
   deleteMcpServer(id: string): Promise<ChatResult<ChatAnswers["deleteMcpServer"]>>;
+  supervisorSessions(): Promise<ChatResult<ChatAnswers["supervisorSessions"]>>;
+  supervisorMessages(session: string): Promise<ChatResult<ChatAnswers["supervisorMessages"]>>;
+  supervisorOpenSession(title: string): Promise<ChatResult<ChatAnswers["supervisorOpenSession"]>>;
+  supervisorChoose(session: string, choice: SupervisorSessionChoice): Promise<ChatResult<ChatAnswers["supervisorChoose"]>>;
+  supervisorPane(session: string, request: unknown): Promise<ChatResult<ChatAnswers["supervisorPane"]>>;
   subscribe(handler: (event: ChatEvent) => void): () => void;
   watchThread(threadId: string, onChange: () => void): () => void;
 };
@@ -430,6 +442,11 @@ export function createSupervisorChatClient(transport: SupervisorChatTransport): 
       transport.run({ op: "listMcpServers", ...(supervisorId !== undefined ? { supervisorId } : {}) }),
     upsertMcpServer: (input) => transport.run({ op: "upsertMcpServer", input }),
     deleteMcpServer: (serverId) => transport.run({ op: "deleteMcpServer", id: serverId }),
+    supervisorSessions: () => transport.run({ op: "supervisorSessions" }),
+    supervisorMessages: (session) => transport.run({ op: "supervisorMessages", session }),
+    supervisorOpenSession: (title) => transport.run({ op: "supervisorOpenSession", title }),
+    supervisorChoose: (session, choice) => transport.run({ op: "supervisorChoose", session, ...choice }),
+    supervisorPane: (session, request) => transport.run({ op: "supervisorPane", session, request }),
     subscribe: (handler) => transport.subscribe(handler),
     watchThread: (threadId, onChange) => transport.watchThread(threadId, onChange),
   };

@@ -274,6 +274,17 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
         state.mcpServers = [...state.mcpServers.filter((s) => s.id !== server.id), server];
         return { ok: true, value: { server } };
       }
+      case "supervisorSessions":
+        return { ok: true, value: { sessions: [] } };
+      case "supervisorMessages":
+        return { ok: true, value: { messages: [] } };
+      case "supervisorOpenSession":
+        return { ok: true, value: { session: next("session") } };
+      case "supervisorChoose":
+        return { ok: true, value: {} };
+      // No pane runs behind the fake.
+      case "supervisorPane":
+        return { ok: false, error: { code: "TARGET_EXPIRED", message: "No pane runs here.", status: null, holderMachineId: null, holderLabel: null } };
       case "deleteMcpServer": {
         const before = state.mcpServers.length;
         state.mcpServers = state.mcpServers.filter((s) => s.id !== op.id);
