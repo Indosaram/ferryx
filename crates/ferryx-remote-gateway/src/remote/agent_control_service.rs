@@ -2103,6 +2103,11 @@ async fn spawn_agent(
     };
     // Recorded before the pane exists. A store that cannot be written does not refuse the spawn:
     // the prompt's result is then Unknown. Only the same id with another brief refuses it.
+    // Only a pane without a parent can be a role pane (`SessionService::role_pane`).
+    let role = profile
+        .as_ref()
+        .filter(|_| lineage.is_none())
+        .map(|profile| profile.role);
     let prompt_request_id = turns::spawn_prompt_id(&request_id);
     let prompt_record = match &prompt {
         Some(prompt) => turns::record_queued(state, &prompt_request_id, "", prompt, None).await?,
@@ -2119,6 +2124,7 @@ async fn spawn_agent(
             args,
             profile,
             lineage: lineage.clone(),
+            name: name.clone().filter(|_| lineage.is_none()),
         })
         .await;
     let session_id = match spawned {
@@ -2144,6 +2150,7 @@ async fn spawn_agent(
             "cwd": cwd,
             "agent": spec.id,
             "name": name,
+            "role": role,
             "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
         }),
     );

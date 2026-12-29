@@ -1691,6 +1691,7 @@ impl DaemonServer {
                                         daemon_epoch,
                                         incarnation: session.incarnation,
                                         target_epoch: session.target_epoch,
+                                        role_pane: self.session_service.role_pane(&session_id),
                                     })
                                 }
                                 _ => None,
