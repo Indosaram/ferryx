@@ -41,7 +41,7 @@ use tokio::sync::{broadcast, Notify};
 use super::admission::{self, AdmissionError};
 use super::held_work::{self, Admission};
 use super::pane_context::{self, Compaction, PaneMessage};
-use super::pane_host::{Handover, TurnOutcome};
+use super::pane_host::{Handover, PaneActivity, TurnOutcome};
 use super::pane_session::{
     Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
     SessionRow, DEFAULT_SESSION, SESSION_RETIRED, SESSION_STOPPED,
@@ -1591,7 +1591,8 @@ impl Messages {
 
     /// [`Self::stop`] under the session's step lock, held by the caller. Stop means the turn
     /// ends: the agent's own interrupt key first (its launch profile's), and when the pane still
-    /// works after [`STOP_SETTLE_WAIT`] (an agent that ignores the key, or a command it moved to
+    /// works after [`STOP_SETTLE_WAIT`] or reports itself working once the turn ended (an agent
+    /// that ignores the key, or a command it moved to
     /// the background), the session's process is ended and started again resuming its
     /// conversation, which ends every process that turn started and keeps the conversation. The
     /// message reads "stopping" until then and is settled as stopped; a late answer of the turn is
@@ -1646,8 +1647,16 @@ impl Messages {
                 outcome = host
                     .wait_result(pane, &leader.request_id, STOP_SETTLE_WAIT)
                     .await?;
-                if outcome == TurnOutcome::Running {
-                    // The keys did not end it: a fresh process resuming the conversation does.
+                // A turn the keys ended can leave work it started running in the background (a
+                // command the agent moved there). The agent then goes on reporting itself
+                // working, which holds every later message in the daemon's queue, and that work
+                // is part of what Stop ends.
+                let left_work = outcome != TurnOutcome::Running
+                    && host.read(pane).await?.is_some_and(|reading| {
+                        reading.agent_alive() && reading.activity == PaneActivity::Working
+                    });
+                if outcome == TurnOutcome::Running || left_work {
+                    // The keys did not end it all: a fresh process resuming the conversation does.
                     let restart = Demand {
                         idle: true,
                         fresh_process: true,

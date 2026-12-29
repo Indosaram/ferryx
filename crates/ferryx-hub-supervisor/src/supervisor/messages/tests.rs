@@ -386,6 +386,69 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
     assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
 }
 
+/// The live defect of sps-iv4: the keys ended the turn (the daemon settled it as stopped), but the
+/// command the agent had moved to the background ran on, so the agent kept reporting itself
+/// working and the daemon held the next message as AGENT_BUSY for minutes. A stop whose turn
+/// ended while the pane still works restarts the process, which ends that command.
+#[tokio::test]
+async fn a_stop_that_leaves_background_work_restarts_the_pane_and_the_next_message_goes_on() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    route
+        .submit(owner_says("o2", "and then this"))
+        .await
+        .unwrap();
+    let message = route.message("o1").await.unwrap().unwrap();
+    let pane = rig
+        .sessions
+        .load(&message.session)
+        .await
+        .unwrap()
+        .pane
+        .expect("the typed turn's pane");
+    let mut working = rig.host.state().panes[&pane].clone();
+    working.activity = PaneActivity::Working;
+    rig.host.set_reading(&pane, Some(working));
+    let launches = rig.host.state().launches.len();
+
+    let owner = SenderIn::Person(OWNER.to_owned());
+    let stopped = route.stop(&message.session, &owner).await.unwrap();
+
+    assert_eq!(stopped.as_deref(), Some("o1"));
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+    assert_eq!(
+        rig.host.state().stopped,
+        vec![pane],
+        "the pane that still works after the turn ended is closed as a stop"
+    );
+    let relaunched = rig.host.state().launches.clone();
+    assert_eq!(relaunched.len(), launches + 1, "a fresh process");
+    assert!(relaunched.last().unwrap().resume.is_some());
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
+}
+
+/// A turn the keys end with the pane idle keeps its process: nothing of it runs on.
+#[tokio::test]
+async fn a_stop_that_leaves_the_pane_idle_keeps_its_process() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    let message = route.message("o1").await.unwrap().unwrap();
+    let launches = rig.host.state().launches.len();
+
+    let owner = SenderIn::Person(OWNER.to_owned());
+    route.stop(&message.session, &owner).await.unwrap();
+
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+    assert!(rig.host.state().stopped.is_empty());
+    assert_eq!(rig.host.state().launches.len(), launches);
+}
+
 /// Stop everything gives each running supervisor turn the single Stop.
 #[tokio::test]
 async fn stop_everything_stops_the_supervisor_turns_like_the_single_stop() {

@@ -1641,6 +1641,22 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
             request: ferryx_agent_control_proto::AgentControlOp::Deliver { .. },
             ..
         } => DaemonClient::<()>::outer_deadline_for_request(request),
+        // A queued send to a local pane answers after its first dispatch: the ready wait, the
+        // delivery's own ready wait, the submit and the turn start (measured 20.2 s for an idle
+        // maho pane). Under the flat 15 s the hub settled such a message as outcome-unknown while
+        // the daemon was still typing it.
+        DaemonRequest::AgentControl {
+            host_id: None,
+            request: ferryx_agent_control_proto::AgentControlOp::ScheduledSend(_),
+            ..
+        } => {
+            ferryx_agent_control_proto::delivery::PANE_READY_WAIT * 2
+                + ferryx_agent_control_proto::delivery::observe_deadline(0)
+                + std::time::Duration::from_millis(
+                    crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS,
+                )
+                + DEFAULT_REQUEST_TIMEOUT
+        }
         // A move waits for the holder's final checkpoint, its transfer and the import.
         DaemonRequest::SupervisorMoveHere { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A host stops one hub and opens another; a move also transfers a checkpoint.
@@ -8204,6 +8220,34 @@ mod forwarded_timeout_tests {
         );
         assert_eq!(request_timeout(&wait(0, None)), DEFAULT_REQUEST_TIMEOUT);
         assert!(!parks_until_its_timeout(&wait(1_000, Some("mac-2"))));
+    }
+
+    /// sps-iv4: a queued send to an idle local pane answered after 20.2 s, and the flat 15 s made
+    /// the hub call it outcome-unknown. The client waits longer than both of the daemon's ready
+    /// waits plus the turn start.
+    #[test]
+    fn a_local_scheduled_send_outlasts_the_daemons_dispatch() {
+        let send = DaemonRequest::AgentControl {
+            request: ferryx_agent_control_proto::AgentControlOp::ScheduledSend(
+                ferryx_agent_control_proto::ScheduledSendPayload {
+                    request_id: "r1".to_owned(),
+                    session_id: "s1".to_owned(),
+                    text: "hello".to_owned(),
+                    mode: ferryx_agent_control_proto::SendMode::AfterTurn,
+                    expected_conversation_id: None,
+                },
+            ),
+            host_id: None,
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: None,
+        };
+        assert!(
+            request_timeout(&send)
+                > ferryx_agent_control_proto::delivery::PANE_READY_WAIT * 2
+                    + ferryx_agent_control_proto::delivery::observe_deadline(0)
+        );
+        assert!(request_timeout(&send) > std::time::Duration::from_secs(21));
     }
 }
 

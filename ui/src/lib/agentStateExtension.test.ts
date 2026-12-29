@@ -264,6 +264,23 @@ describe("ferryx-agent-state extension", () => {
     expect(captured.at(-1)?.detail).toBeUndefined();
   });
 
+  // A turn that ends (finished or stopped) with background work still running reports isIdle()
+  // false during agent_settled. The agent takes typed input then, so it must read idle, or the
+  // daemon holds the next message until the background work ends.
+  it("a settled turn that left background work reads idle", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+
+    h.emit("session_start", h.tuiCtx);
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.at(-1)?.state === "working");
+
+    h.emit("agent_settled", { mode: "tui", isIdle: () => false });
+
+    await waitFor(() => captured.at(-1)?.state === "idle");
+  });
+
   // omo and pi (senpi) share one extensions directory when SENPI_CODING_AGENT_DIR=~/.omo/agent,
   // so whichever identity the file declares, the report must name the process that loaded it.
   // Measured argv: omo runs `bun …/senpi/dist/bundle/cli.js --extension …/omo-ai/plugin`, pi runs

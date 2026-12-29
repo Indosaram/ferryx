@@ -161,11 +161,11 @@ impl PrivateAgent {
             &self.owner.join("settings.json"),
             &self.home.join("settings.json"),
         )?;
-        let extension = ferryx_scope::agent_extension::EXTENSION_FILE_NAME;
-        copy_if_newer(
-            &self.owner.join("extensions").join(extension),
-            &self.home.join("extensions").join(extension),
-        )?;
+        // Ferryx's own reporter, from this build rather than the owner's folder: without it the
+        // pane's state comes from its screen only, and the daemon's ready wait outlasted the
+        // hub's request (sps-iv4). The owner's copy exists only where his daemon found an
+        // `extensions` folder to install into.
+        write_reporter(&self.home.join("extensions"))?;
         if let Some(conversation) = resume {
             adopt_conversation(
                 &self.owner.join("sessions"),
@@ -216,6 +216,23 @@ fn modified(path: &Path) -> Option<std::time::SystemTime> {
 
 /// Copies `from` over `to` when `to` is missing or older; removes `to` when `from` is gone. The
 /// copy is written beside `to` and renamed over it, owner-only.
+/// Writes the bundled agent-state reporter into `dir` unless it already holds this build's copy.
+fn write_reporter(dir: &Path) -> std::io::Result<()> {
+    let source = ferryx_scope::agent_extension::extension_source_for("omo").ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the bundled extension no longer declares its agent identity",
+        )
+    })?;
+    let target = dir.join(ferryx_scope::agent_extension::EXTENSION_FILE_NAME);
+    if std::fs::read(&target).is_ok_and(|existing| existing == source.as_bytes()) {
+        return Ok(());
+    }
+    let staged = target.with_extension("ferryx-tmp");
+    write_private(&staged, source.as_bytes())?;
+    std::fs::rename(&staged, &target)
+}
+
 fn copy_if_newer(from: &Path, to: &Path) -> std::io::Result<()> {
     let Some(source) = modified(from) else {
         return match std::fs::remove_file(to) {
@@ -369,6 +386,17 @@ mod tests {
         assert_eq!(
             extensions,
             [ferryx_scope::agent_extension::EXTENSION_FILE_NAME]
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                agent
+                    .home
+                    .join("extensions")
+                    .join(ferryx_scope::agent_extension::EXTENSION_FILE_NAME)
+            )
+            .unwrap(),
+            ferryx_scope::agent_extension::extension_source_for("omo").unwrap(),
+            "this build's reporter, whatever the owner's folder holds"
         );
         let settings: serde_json::Value =
             serde_json::from_slice(&std::fs::read(agent.home.join("settings.json")).unwrap())

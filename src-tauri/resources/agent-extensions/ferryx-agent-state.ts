@@ -175,8 +175,13 @@ export default function (pi): void {
     permissions.clear();
   }
 
+  // The run is over at `agent_settled`, so the agent takes typed input: idle. `isIdle()` still
+  // reads false here while background work the run started (a command moved to the background,
+  // a monitor) can wake the agent later; that wake starts a run of its own (`agent_start`). Gating
+  // on it left a finished or stopped turn reading working until the background work ended, and
+  // every message in the daemon's queue waited that long.
   pi.on("agent_settled", (_event, ctx) => {
-    if (!rootSession || ctx?.isIdle?.() !== true) return;
+    if (!rootSession) return;
     agentActive = false;
     dropPermissions();
     publishState(false, ctx);
