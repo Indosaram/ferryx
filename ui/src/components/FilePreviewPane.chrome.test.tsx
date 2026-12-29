@@ -55,7 +55,6 @@ describe("FilePreviewPane chrome", () => {
       col: null,
     },
     payload: readyPayload,
-    remainingChildHandles: 32,
     notice: null,
   };
 

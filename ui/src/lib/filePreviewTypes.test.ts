@@ -41,10 +41,9 @@ describe("file preview shared discriminants", () => {
     ]);
   });
 
-  it("names the three preview commands", () => {
+  it("names the preview commands", () => {
     expect(FILE_PREVIEW_COMMANDS).toEqual({
       open: "cmd_file_preview_open",
-      openChild: "cmd_file_preview_open_child",
       close: "cmd_file_preview_close",
     });
   });
@@ -55,7 +54,6 @@ describe("file preview shared discriminants", () => {
       maxRenderedLines: 50_000,
       imageMaxBytes: 33_554_432,
       imageMaxPixels: 40_000_000,
-      maxChildHandles: 32,
       maxConcurrentMediaRequests: 8,
       streamChunkBytes: 65_536,
     });
@@ -103,8 +101,8 @@ describe("cross-language parity with the Rust contract", () => {
     const dtoBlocks = rustContract
       .split("\n")
       .map((line, index) => ({ line, index }))
-      .filter(({ line }) => /^pub struct FilePreview(Payload|ChildAsset)\b/.test(line));
-    expect(dtoBlocks).toHaveLength(2);
+      .filter(({ line }) => /^pub struct FilePreviewPayload\b/.test(line));
+    expect(dtoBlocks).toHaveLength(1);
     for (const { index } of dtoBlocks) {
       const attributes = rustContract.split("\n").slice(Math.max(0, index - 3), index).join("\n");
       expect(attributes).toContain('#[serde(rename_all = "camelCase")]');

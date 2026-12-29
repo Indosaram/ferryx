@@ -799,38 +799,18 @@ async fn close_is_idempotent_and_scoped_to_the_owning_window() {
 async fn destroying_a_window_revokes_every_capability_it_owns() {
     let dir = TempDir::new().expect("tempdir");
     write_file(dir.path(), "doc.md", b"![x](img.png)\n");
-    write_file(dir.path(), "img.png", &png_bytes(2, 2));
     let service = service().await;
-    let client = http();
 
     let parent = service
         .open(request(dir.path(), "doc.md"))
         .await
         .expect("markdown");
-    let child = service
-        .open_child_image(WINDOW, &parent.handle, "img.png")
-        .await
-        .expect("child image");
-    assert_eq!(
-        client
-            .get(&child.media_url)
-            .send()
-            .await
-            .expect("live")
-            .status(),
-        reqwest::StatusCode::OK
-    );
-
     service.close_window(WINDOW);
-    assert_eq!(
-        client
-            .get(&child.media_url)
-            .send()
-            .await
-            .expect("revoked")
-            .status(),
-        reqwest::StatusCode::NOT_FOUND
-    );
+    let error = service
+        .open_child_document(WINDOW, &parent.handle, "doc.md")
+        .await
+        .expect_err("revoked with its window");
+    assert_eq!(reason_of(&error), "ExpiredHandle");
 }
 
 // ------------------------------------------------- retained descriptor identity
@@ -1293,145 +1273,6 @@ async fn closing_mid_stream_stops_delivery_at_the_next_chunk() {
 // --------------------------------------------------- Markdown child boundary
 
 #[tokio::test]
-async fn markdown_children_resolve_only_under_the_document_directory() {
-    let dir = TempDir::new().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("docs/assets")).expect("mkdir");
-    write_file(dir.path(), "docs/guide.md", b"![x](assets/logo.png)\n");
-    write_file(dir.path(), "docs/assets/logo.png", &png_bytes(5, 5));
-    write_file(dir.path(), "outside.png", &png_bytes(5, 5));
-    let service = service().await;
-    let client = http();
-
-    let parent = service
-        .open(request(dir.path(), "docs/guide.md"))
-        .await
-        .expect("markdown");
-    assert_eq!(parent.kind, FilePreviewKind::Markdown);
-
-    let child = service
-        .open_child_image(WINDOW, &parent.handle, "assets/logo.png")
-        .await
-        .expect("contained child image");
-    assert_eq!(child.kind, FilePreviewKind::Image);
-    assert_eq!(child.media_type, "image/png");
-    assert_eq!(child.display_name, "logo.png");
-    assert_eq!(child.byte_length, png_bytes(5, 5).len() as u64);
-    assert_eq!(
-        client
-            .get(&child.media_url)
-            .send()
-            .await
-            .expect("child GET")
-            .status(),
-        reqwest::StatusCode::OK
-    );
-
-    for escape in [
-        "../outside.png",
-        "/etc/hosts",
-        "assets/../../outside.png",
-        "https://evil.test/a.png",
-    ] {
-        let error = service
-            .open_child_image(WINDOW, &parent.handle, escape)
-            .await
-            .expect_err("escape refused");
-        assert!(
-            matches!(
-                reason_of(&error).as_str(),
-                "PermissionDenied" | "RemoteUnsupported"
-            ),
-            "{escape} gave {}",
-            reason_of(&error)
-        );
-    }
-
-    // non-image children are refused by the child endpoint
-    write_file(dir.path(), "docs/other.md", b"# other\n");
-    let wrong_kind = service
-        .open_child_image(WINDOW, &parent.handle, "other.md")
-        .await
-        .expect_err("markdown is not an image asset");
-    assert_eq!(reason_of(&wrong_kind), "UnsupportedFormat");
-
-    // a text handle owns no child boundary at all
-    write_file(dir.path(), "plain.txt", b"hi");
-    let plain = service
-        .open(request(dir.path(), "plain.txt"))
-        .await
-        .expect("text");
-    let refused = service
-        .open_child_image(WINDOW, &plain.handle, "logo.png")
-        .await
-        .expect_err("text parent");
-    assert_eq!(reason_of(&refused), "PermissionDenied");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_child_symlink_escaping_the_document_directory_is_refused() {
-    let dir = TempDir::new().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("docs")).expect("mkdir");
-    write_file(dir.path(), "docs/guide.md", b"# g\n");
-    let outside = write_file(dir.path(), "secret.png", &png_bytes(2, 2));
-    std::os::unix::fs::symlink(&outside, dir.path().join("docs/evil.png")).expect("symlink");
-    let service = service().await;
-
-    let parent = service
-        .open(request(dir.path(), "docs/guide.md"))
-        .await
-        .expect("markdown");
-    let error = service
-        .open_child_image(WINDOW, &parent.handle, "evil.png")
-        .await
-        .expect_err("symlink escape refused");
-    assert_eq!(reason_of(&error), "PermissionDenied");
-}
-
-#[tokio::test]
-async fn child_handles_are_capped_per_document() {
-    let dir = TempDir::new().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("docs")).expect("mkdir");
-    write_file(dir.path(), "docs/guide.md", b"# g\n");
-    for index in 0..=limits::MAX_CHILD_HANDLES {
-        write_file(
-            dir.path(),
-            &format!("docs/img{index}.png"),
-            &png_bytes(2, 2),
-        );
-    }
-    let service = service().await;
-    let parent = service
-        .open(request(dir.path(), "docs/guide.md"))
-        .await
-        .expect("markdown");
-
-    for index in 0..limits::MAX_CHILD_HANDLES {
-        service
-            .open_child_image(WINDOW, &parent.handle, &format!("img{index}.png"))
-            .await
-            .unwrap_or_else(|error| panic!("child {index} must be granted: {error:?}"));
-    }
-    let error = service
-        .open_child_image(
-            WINDOW,
-            &parent.handle,
-            &format!("img{}.png", limits::MAX_CHILD_HANDLES),
-        )
-        .await
-        .expect_err("cap enforced");
-    assert_eq!(reason_of(&error), "TooLarge");
-    assert_eq!(
-        error
-            .details
-            .as_ref()
-            .and_then(|d| d.get("limit"))
-            .and_then(|v| v.as_u64()),
-        Some(limits::MAX_CHILD_HANDLES as u64)
-    );
-}
-
-#[tokio::test]
 async fn markdown_document_links_navigate_only_inside_the_parent_boundary() {
     let dir = TempDir::new().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("docs/deep")).expect("mkdir");
@@ -1455,13 +1296,12 @@ async fn markdown_document_links_navigate_only_inside_the_parent_boundary() {
 
     // the navigated document becomes the window's main handle and revokes the parent
     let stale = service
-        .open_child_image(WINDOW, &parent.handle, "logo.png")
+        .open_child_document(WINDOW, &parent.handle, "deep/next.md")
         .await
         .expect_err("old parent revoked");
     assert_eq!(reason_of(&stale), "ExpiredHandle");
 
     // and its own children resolve under the NEW document directory
-    write_file(dir.path(), "docs/deep/logo.png", &png_bytes(2, 2));
     service
         .open_child_document(WINDOW, &navigated.handle, "../guide.md")
         .await
@@ -1488,7 +1328,7 @@ async fn expired_handles_report_the_machine_reason() {
     service.close(WINDOW, &parent.handle);
 
     let error = service
-        .open_child_image(WINDOW, &parent.handle, "logo.png")
+        .open_child_document(WINDOW, &parent.handle, "other.md")
         .await
         .expect_err("revoked parent");
     assert_eq!(reason_of(&error), "ExpiredHandle");
@@ -2012,47 +1852,6 @@ async fn streaming_renews_the_idle_lease() {
         record.last_access_ms.load(Ordering::Relaxed),
         UNTOUCHED,
         "every streamed chunk must renew the lease"
-    );
-}
-
-#[tokio::test]
-async fn an_expired_document_takes_its_image_children_with_it() {
-    let dir = TempDir::new().expect("tempdir");
-    write_file(dir.path(), "docs.md", b"# d\n");
-    write_file(dir.path(), "logo.png", &png_bytes(2, 2));
-    let service = service().await;
-    let parent = service
-        .open(request(dir.path(), "docs.md"))
-        .await
-        .expect("markdown");
-    let child = service
-        .open_child_image(WINDOW, &parent.handle, "logo.png")
-        .await
-        .expect("child");
-    // only the document went idle; the child was fetched just now
-    service
-        .registry
-        .lock()
-        .handles
-        .get(&parent.handle)
-        .expect("parent")
-        .last_access_ms
-        .store(0, Ordering::Relaxed);
-    let now = HANDLE_TTL.as_millis() as u64 + 1;
-    service
-        .registry
-        .lock()
-        .handles
-        .get(&child.handle)
-        .expect("child")
-        .last_access_ms
-        .store(now, Ordering::Relaxed);
-    service.revoke_expired_at(now);
-    let registry = service.registry.lock();
-    assert!(!registry.handles.contains_key(&parent.handle));
-    assert!(
-        !registry.handles.contains_key(&child.handle),
-        "a child of an expired document must not keep its descriptor"
     );
 }
 

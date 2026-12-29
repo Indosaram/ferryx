@@ -27,9 +27,13 @@ struct Sessions {
     outside: PathBuf,
     machine_workspace: Arc<parking_lot::Mutex<Option<String>>>,
     live_cwd: Arc<parking_lot::Mutex<Option<PathBuf>>>,
+    hub: Arc<crate::terminal::TerminalOutputHub>,
 }
 
 impl RemoteSessionBackend for Sessions {
+    fn grid_hub(&self, _session_id: &str) -> Option<Arc<crate::terminal::TerminalOutputHub>> {
+        Some(Arc::clone(&self.hub))
+    }
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async {
             vec![
@@ -159,6 +163,7 @@ fn tree() -> Tree {
 }
 
 struct Fixture {
+    hub: Arc<crate::terminal::TerminalOutputHub>,
     tree: Tree,
     machine_workspace: Arc<parking_lot::Mutex<Option<String>>>,
     live_cwd: Arc<parking_lot::Mutex<Option<PathBuf>>>,
@@ -196,6 +201,7 @@ async fn fixture_with(
         .unwrap();
     let machine_workspace = Arc::new(parking_lot::Mutex::new(None));
     let live_cwd = Arc::new(parking_lot::Mutex::new(None));
+    let hub = Arc::new(crate::terminal::TerminalOutputHub::default());
     let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
         Arc::new(Sessions {
             root: tree.root.clone(),
@@ -203,6 +209,7 @@ async fn fixture_with(
             outside: tree.outside.clone(),
             machine_workspace: Arc::clone(&machine_workspace),
             live_cwd: Arc::clone(&live_cwd),
+            hub: Arc::clone(&hub),
         }),
         tree.registry.clone(),
         Some(tree.dir.path().join("gateway/config.json")),
@@ -229,6 +236,7 @@ async fn fixture_with(
         tree,
         machine_workspace,
         live_cwd,
+        hub,
         daemon,
         state,
         base,
@@ -1042,6 +1050,12 @@ fn empty_file_and_special_filenames_report_accurate_line_and_language() {
 fn worktree_id_root_supports_nested_slugs_and_preserves_ssh_prefix() {
     use crate::remote::worktree_file_read::{ReadRoot, WorktreeFileReadRequest};
     let nested = WorktreeFileReadRequest {
+        include_binary: false,
+        offset: None,
+        max_bytes: None,
+        version: None,
+        registry_id: None,
+        asset_refs: Vec::new(),
         session_id: None,
         worktree_id: Some("ws1/feat/login".into()),
         path: "src/a.rs".into(),
@@ -1056,6 +1070,12 @@ fn worktree_id_root_supports_nested_slugs_and_preserves_ssh_prefix() {
     );
 
     let ssh = WorktreeFileReadRequest {
+        include_binary: false,
+        offset: None,
+        max_bytes: None,
+        version: None,
+        registry_id: None,
+        asset_refs: Vec::new(),
         session_id: None,
         worktree_id: Some("ssh:build-box/feat/nested".into()),
         path: "src/a.rs".into(),
@@ -1331,5 +1351,166 @@ async fn live_cwd_takes_precedence_over_same_named_root_file_and_falls_back_to_r
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["relPath"], "src/a.rs");
+    fixture.close().await;
+}
+
+/// Prints `text` in one session's terminal.
+fn show(fixture: &Fixture, session_id: &str, text: &str) {
+    let _ = fixture.hub.register_session(session_id);
+    fixture
+        .hub
+        .publish(session_id, format!("{text}\r\n").into_bytes());
+}
+
+async fn control_read(fixture: &Fixture, body: Value) -> (u16, Value) {
+    let token = fixture.control_phone();
+    let (status, _, body) = fixture.post(ROUTE, &token, body).await;
+    (status, body)
+}
+
+fn assert_refused(result: (u16, Value), status: u16, code: &str) {
+    assert_eq!(result.0, status, "{}", result.1);
+    assert_eq!(result.1["error"]["code"], code, "{}", result.1);
+}
+
+#[tokio::test]
+async fn a_control_device_reads_outside_the_worktree_only_what_its_own_session_showed() {
+    let fixture = fixture().await;
+    let secret = fixture.tree.outside.join("secret.txt");
+    let path = secret.to_str().unwrap();
+    let body = json!({ "sessionId": "local", "path": path });
+
+    let refused = control_read(&fixture, body.clone()).await;
+    assert_refused(refused, 403, "FILE_NOT_SHOWN_IN_SESSION");
+
+    show(&fixture, "shared", path);
+    show(&fixture, "local", &format!("{path}.bak"));
+    let refused = control_read(&fixture, body.clone()).await;
+    assert_refused(refused, 403, "FILE_NOT_SHOWN_IN_SESSION");
+
+    show(
+        &fixture,
+        "local",
+        &format!("wrote \u{1b}[32m{path}\u{1b}[0m"),
+    );
+    let (status, file) = control_read(&fixture, body.clone()).await;
+    assert_eq!(status, 200, "{file}");
+    assert_eq!(file["text"], "secret\n");
+
+    let (status, file) = fixture.read(body).await;
+    assert_ne!(
+        status, 200,
+        "a View device stays inside the worktree: {file}"
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_path_named_only_in_the_session_transcript_opens() {
+    let fixture = fixture().await;
+    let secret = fixture.tree.outside.join("secret.txt");
+    let home = fixture.tree.dir.path().join("home");
+    let sessions = home.join(".omo/agent/sessions/proj");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let message = json!({
+        "type": "message",
+        "id": "a1",
+        "message": { "role": "assistant", "content": [
+            { "type": "text", "text": format!("See [the note](file://{}).", secret.display()) }
+        ] }
+    });
+    std::fs::write(
+        sessions.join("2026-09-25T00-00-00-000Z_local.jsonl"),
+        format!("{{\"type\":\"session\",\"id\":\"local\",\"cwd\":\"/proj\"}}\n{message}\n"),
+    )
+    .unwrap();
+    *fixture.state.agent_history_home.write() = Some(home);
+
+    let (status, file) = control_read(
+        &fixture,
+        json!({ "sessionId": "local", "path": secret.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{file}");
+    fixture.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shown_symlinks_and_sensitive_files_stay_closed() {
+    let fixture = fixture().await;
+    let outside = &fixture.tree.outside;
+    let link = outside.join("link.txt");
+    std::os::unix::fs::symlink(outside.join("secret.txt"), &link).unwrap();
+    std::fs::create_dir(outside.join(".ssh")).unwrap();
+    let key = outside.join(".ssh/id_ed25519");
+    std::fs::write(&key, "key\n").unwrap();
+    for (path, code) in [(link, "FILE_OUTSIDE_WORKTREE"), (key, "PERMISSION_DENIED")] {
+        let path = path.to_str().unwrap().to_string();
+        show(&fixture, "local", &path);
+        let refused = control_read(&fixture, json!({ "sessionId": "local", "path": path })).await;
+        assert_refused(refused, 403, code);
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn binary_chunks_carry_one_version_and_refuse_a_changed_file() {
+    let fixture = fixture().await;
+    let body =
+        json!({ "sessionId": "local", "path": "logo.png", "includeBinary": true, "maxBytes": 8 });
+    let (status, first) = fixture.read(body.clone()).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(
+        (first["bytesRead"].as_u64(), first["eof"].as_bool()),
+        (Some(8), Some(false))
+    );
+    let version = first["version"].as_str().unwrap().to_string();
+
+    let mut next = body.clone();
+    next["offset"] = json!(8);
+    fixture.refused(next.clone(), 400, "INVALID_REQUEST").await;
+    next["version"] = json!(version);
+    let (status, second) = fixture.read(next.clone()).await;
+    assert_eq!(status, 200, "{second}");
+    let mut past = next.clone();
+    past["offset"] = json!(1_000_000);
+    fixture.refused(past, 400, "INVALID_REQUEST").await;
+
+    std::fs::write(
+        fixture.tree.root.join("logo.png"),
+        b"\x89PNG changed and longer than before",
+    )
+    .unwrap();
+    fixture.refused(next, 409, "FILE_CHANGED").await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn document_assets_outside_the_worktree_must_be_referenced_and_harmless() {
+    let fixture = fixture().await;
+    let outside = &fixture.tree.outside;
+    let document = outside.join("note.md");
+    std::fs::write(&document, "![a](shot.png) ![k](.ssh/key.png)").unwrap();
+    std::fs::write(outside.join("shot.png"), b"png").unwrap();
+    std::fs::write(outside.join("sibling.png"), b"png").unwrap();
+    std::fs::create_dir(outside.join(".ssh")).unwrap();
+    std::fs::write(outside.join(".ssh/key.png"), b"png").unwrap();
+    let path = document.to_str().unwrap();
+    show(&fixture, "local", path);
+    let asset = |reference: &str| json!({ "sessionId": "local", "path": path, "includeBinary": true, "assetRefs": [reference] });
+
+    let (status, file) = control_read(&fixture, asset("shot.png")).await;
+    assert_eq!(status, 200, "{file}");
+    assert_eq!(file["mediaType"], "image/png");
+    let refused = control_read(&fixture, asset("sibling.png")).await;
+    assert_refused(refused, 403, "FILE_ASSET_REFUSED");
+    let refused = control_read(&fixture, asset(".ssh/key.png")).await;
+    assert_refused(refused, 403, "PERMISSION_DENIED");
+    let (status, file) = fixture.read(asset("shot.png")).await;
+    assert_ne!(
+        status, 200,
+        "a View device stays inside the worktree: {file}"
+    );
     fixture.close().await;
 }

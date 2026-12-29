@@ -53,34 +53,6 @@ fn payload_serializes_camel_case_keys() {
 }
 
 #[test]
-fn child_asset_serializes_camel_case_keys() {
-    let value = serde_json::to_value(FilePreviewChildAsset {
-        handle: "h-2".into(),
-        display_name: "diagram.png".into(),
-        kind: FilePreviewKind::Image,
-        byte_length: 40,
-        media_type: "image/png".into(),
-        media_url: "http://127.0.0.1:1/abc".into(),
-    })
-    .expect("child asset serializes");
-    let object = value.as_object().expect("child asset is a JSON object");
-    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        vec![
-            "byteLength",
-            "displayName",
-            "handle",
-            "kind",
-            "mediaType",
-            "mediaUrl"
-        ]
-    );
-    assert_eq!(object["kind"], json!("image"));
-}
-
-#[test]
 fn payload_round_trips_through_the_wire_shape() {
     let payload = sample_payload();
     let encoded = serde_json::to_string(&payload).expect("serializes");
@@ -169,7 +141,6 @@ fn frozen_limits_match_the_plan() {
     assert_eq!(limits::MAX_RENDERED_LINES, 50_000);
     assert_eq!(limits::IMAGE_MAX_BYTES, 32 * 1024 * 1024);
     assert_eq!(limits::IMAGE_MAX_PIXELS, 40_000_000);
-    assert_eq!(limits::MAX_CHILD_HANDLES, 32);
     assert_eq!(limits::MAX_CONCURRENT_MEDIA_REQUESTS, 8);
     assert_eq!(limits::STREAM_CHUNK_BYTES, 64 * 1024);
 }

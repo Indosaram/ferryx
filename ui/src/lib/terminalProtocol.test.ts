@@ -16,7 +16,6 @@ import {
   SCHEMA_MAJOR,
   TEAM_MACHINE_CAPABILITIES,
   type DeepLinkPanel,
-  type GitWriteReceipt,
   type MutationFailedEvent,
   type SchemaCompatibility,
   type SchemaGate,
@@ -52,8 +51,6 @@ describe("team-machine golden wire parity", () => {
     expect("rollbackRevision" in minimal).toBe(false);
     const full: MutationFailedEvent = golden.mutationFailedEvent.full;
     expect(full.rollbackRevision).toBe(41);
-    const receipt: GitWriteReceipt = golden.gitWriteReceipt;
-    expect([receipt.op, receipt.status]).toEqual(["push", "applied"]);
   });
 
   it("round-trips every canonical delivery state and holds only unknown", () => {

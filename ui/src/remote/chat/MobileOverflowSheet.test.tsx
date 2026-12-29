@@ -137,27 +137,16 @@ describe("MobileOverflowSheet", () => {
     expect(onOpenMachines).toHaveBeenCalledTimes(1);
   });
 
-  it("offers the dev-server preview and the confirmed git writes only when wired", () => {
+  it("offers the dev-server preview only when wired", () => {
     const onOpenPreview = vi.fn();
-    const onGitAction = vi.fn();
     const onOpenChange = vi.fn();
     const { rerender } = render(<MobileOverflowSheet open onOpenChange={onOpenChange} />);
     expect(screen.queryByTestId("overflow-action-preview")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("overflow-action-git-land")).not.toBeInTheDocument();
 
-    rerender(<MobileOverflowSheet open onOpenChange={onOpenChange} onOpenPreview={onOpenPreview} onGitAction={onGitAction} />);
+    rerender(<MobileOverflowSheet open onOpenChange={onOpenChange} onOpenPreview={onOpenPreview} />);
     fireEvent.click(screen.getByTestId("overflow-action-preview"));
     expect(onOpenPreview).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);
-
-    fireEvent.click(screen.getByTestId("overflow-action-git-commit"));
-    fireEvent.click(screen.getByTestId("overflow-action-git-push"));
-    fireEvent.click(screen.getByTestId("overflow-action-git-prCreate"));
-    fireEvent.click(screen.getByTestId("overflow-action-git-prMergeSquash"));
-    fireEvent.click(screen.getByTestId("overflow-action-git-land"));
-    expect(onGitAction.mock.calls.map(([action]) => action)).toEqual(["commit", "push", "prCreate", "prMergeSquash", "land"]);
-    expect(screen.getByTestId("overflow-action-git-commit")).toHaveTextContent("Commit");
-    expect(screen.getByTestId("overflow-action-git-push")).toHaveTextContent("Push");
   });
 
   it("offers Appearance and Chat preferences, which no longer crowd the phone top bar", () => {

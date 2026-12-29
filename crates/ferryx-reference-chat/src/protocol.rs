@@ -36,6 +36,22 @@ pub enum MachineTerminalControl {
     HistoryBackfill {
         generation: ferryx_foundation::scoped_contracts::Epoch,
     },
+    /// Sent only to a grid socket whose frames carry `search`.
+    Search {
+        generation: ferryx_foundation::scoped_contracts::Epoch,
+        id: u64,
+        query: String,
+        #[serde(default, rename = "caseSensitive")]
+        case_sensitive: bool,
+    },
+    /// Shows a searched row to this viewer only; without `row`, returns to the live bottom.
+    SearchJump {
+        generation: ferryx_foundation::scoped_contracts::Epoch,
+        #[serde(default)]
+        row: Option<u32>,
+        #[serde(default)]
+        text: String,
+    },
 }
 
 pub use ferryx_remote_core::home_relay::{HomeRelay, HomeRelayState};
@@ -227,6 +243,20 @@ pub enum ClientControlMessage {
     Ping,
     Scroll {
         rows: i16,
+    },
+    /// Sent only to a grid socket whose frames carry `search`; a read, like `scroll`.
+    Search {
+        id: u64,
+        query: String,
+        #[serde(default, rename = "caseSensitive")]
+        case_sensitive: bool,
+    },
+    /// Shows a searched row to this viewer only; without `row`, returns to the live bottom.
+    SearchJump {
+        #[serde(default)]
+        row: Option<u32>,
+        #[serde(default)]
+        text: String,
     },
 }
 

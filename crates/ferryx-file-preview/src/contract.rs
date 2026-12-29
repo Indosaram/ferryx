@@ -144,18 +144,6 @@ pub struct FilePreviewResolved {
     pub is_directory: bool,
 }
 
-/// `cmd_file_preview_open_child` result: a Markdown child capability, no body.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilePreviewChildAsset {
-    pub handle: String,
-    pub display_name: String,
-    pub kind: FilePreviewKind,
-    pub byte_length: u64,
-    pub media_type: String,
-    pub media_url: String,
-}
-
 /// Resolves the live working directory of a LOCAL backend terminal session.
 ///
 /// Extracted verbatim from `ipc::browser::resolve_session_cwd` so the external

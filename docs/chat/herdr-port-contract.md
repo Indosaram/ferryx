@@ -1050,19 +1050,10 @@ linking `crates/ferryx-host`.
 `no_pull_request` describe GitHub; the others mean the lane could not be read, so an empty
 `prs` list must not be shown as "nothing waits". `prs` is empty whenever the status is not `ok`.
 
-### 12.5 `WriteConfirmation`
+### 12.5 `WriteConfirmation` (removed)
 
-`src-tauri/src/ipc/github_pr_write.rs`, camelCase, `deny_unknown_fields`:
-
-```ts
-{ repoId: string; headBranch: string; baseBranch: string; expectedHeadSha: string;
-  action: WriteAction; requestId: string; prNumber?: number; confirmationDigest: string }
-```
-
-`confirmationDigest` is the SHA-256 of the canonical other fields, so a confirmation cannot be
-replayed onto another branch, head, PR or action. It gates `gh pr create`, `gh pr merge --squash`
-and isolated Land. `HubAutonomous` callers are refused outright; phone callers need a durable
-approval for the exact digest. The read-only `ipc/github_pr.rs` contract is unchanged.
+The phone git writes it gated (commit, push, pull request create, squash merge, Land) were
+removed. The read-only `ipc/github_pr.rs` contract is unchanged.
 
 ### 12.6 `SessionPreviewLine`
 

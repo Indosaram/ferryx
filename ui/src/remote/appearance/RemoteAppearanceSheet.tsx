@@ -7,11 +7,8 @@ import {
   appearanceModeOf,
   clearThemeDraftPreview,
   DEFAULT_APPEARANCE_CONTRAST,
-  DEFAULT_GLASS_OPACITY,
   MAX_APPEARANCE_CONTRAST,
-  MAX_GLASS_OPACITY,
   MIN_APPEARANCE_CONTRAST,
-  MIN_GLASS_OPACITY,
   useAppearanceSettings,
   usePublishedEnvironmentThemes,
   type AppearanceMode,
@@ -56,7 +53,7 @@ function ThemeButton({ label, selected, onSelect }: { label: string; selected: b
   );
 }
 
-function AppearanceControls({ importOpen, setImportOpen, compact = false }: { importOpen: boolean; setImportOpen: (open: boolean) => void; compact?: boolean }) {
+function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean; setImportOpen: (open: boolean) => void }) {
   const { settings, invalidThemes, updateSettings, resetSettings } = useAppearanceSettings();
   const publishedThemes = usePublishedEnvironmentThemes();
 
@@ -92,7 +89,6 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
   }
 
   const appearanceMode = appearanceModeOf(settings.theme);
-  const glassOpacity = settings.glassOpacity ?? DEFAULT_GLASS_OPACITY;
   const appearanceContrast = settings.appearanceContrast ?? DEFAULT_APPEARANCE_CONTRAST;
 
   return (
@@ -124,44 +120,24 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
         </select>
       </label>
 
-      {compact ? null : (
-        <>
-          <label className="block space-y-1 text-sm text-chat-foreground">
-            <span className="flex items-center justify-between">
-              <span>Glass opacity</span>
-              <span className="font-mono text-xs text-chat-foreground-secondary">{glassOpacity}%</span>
-            </span>
-            <input
-              type="range"
-              aria-label="Glass opacity"
-              min={MIN_GLASS_OPACITY}
-              max={MAX_GLASS_OPACITY}
-              step={1}
-              value={glassOpacity}
-              onChange={(event) => updateSettings({ glassOpacity: Number(event.target.value) })}
-              className="min-h-11 w-full accent-primary"
-            />
-          </label>
-          <label className="block space-y-1 text-sm text-chat-foreground">
-            <span className="flex items-center justify-between">
-              <span>Contrast</span>
-              <span className="font-mono text-xs text-chat-foreground-secondary">{appearanceContrast}%</span>
-            </span>
-            <input
-              type="range"
-              aria-label="Contrast"
-              min={MIN_APPEARANCE_CONTRAST}
-              max={MAX_APPEARANCE_CONTRAST}
-              step={5}
-              value={appearanceContrast}
-              onChange={(event) => updateSettings({ appearanceContrast: Number(event.target.value) })}
-              className="min-h-11 w-full accent-primary"
-            />
-          </label>
-          <button type="button" className={CONTROL} onClick={() => cycleAppearanceTheme(settings, updateSettings)}>Cycle theme</button>
-          <button type="button" className={CONTROL} onClick={() => { clearThemeDraftPreview(); resetSettings(); }}>Reset to default theme</button>
-        </>
-      )}
+      <label className="block space-y-1 text-sm text-chat-foreground">
+        <span className="flex items-center justify-between">
+          <span>Contrast</span>
+          <span className="font-mono text-xs text-chat-foreground-secondary">{appearanceContrast}%</span>
+        </span>
+        <input
+          type="range"
+          aria-label="Contrast"
+          min={MIN_APPEARANCE_CONTRAST}
+          max={MAX_APPEARANCE_CONTRAST}
+          step={5}
+          value={appearanceContrast}
+          onChange={(event) => updateSettings({ appearanceContrast: Number(event.target.value) })}
+          className="min-h-11 w-full accent-primary"
+        />
+      </label>
+      <button type="button" className={CONTROL} onClick={() => cycleAppearanceTheme(settings, updateSettings)}>Cycle theme</button>
+      <button type="button" className={CONTROL} onClick={() => { clearThemeDraftPreview(); resetSettings(); }}>Reset to default theme</button>
 
       <section aria-label="Curated T3 Code themes" className="space-y-1.5">
         <h3 className="text-sm text-chat-foreground">T3 Code themes</h3>
@@ -191,18 +167,14 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
         </section>
       ) : null}
 
-      {compact ? null : (
-        <>
-          <T3ThemeStoreSection
-            activeThemeId={settings.activeCustomThemeId}
-            installedIds={existingIds}
-            onInstallThemes={installThemes}
-            onSelectTheme={selectTheme}
-          />
-          <button type="button" className={CONTROL} aria-haspopup="dialog" onClick={() => setImportOpen(true)}>Import T3 / VS Code</button>
-          <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} installedThemes={settings.customThemes} onImport={(doc) => { installThemes([doc]); }} />
-        </>
-      )}
+      <T3ThemeStoreSection
+        activeThemeId={settings.activeCustomThemeId}
+        installedIds={existingIds}
+        onInstallThemes={installThemes}
+        onSelectTheme={selectTheme}
+      />
+      <button type="button" className={CONTROL} aria-haspopup="dialog" onClick={() => setImportOpen(true)}>Import T3 / VS Code</button>
+      <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} installedThemes={settings.customThemes} onImport={(doc) => { installThemes([doc]); }} />
 
       {settings.legacyCssDropped ? (
         <div role="status" className="space-y-2 text-sm text-chat-foreground">
@@ -220,7 +192,7 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
   );
 }
 
-export function RemoteAppearanceSheet({ open, onOpenChange, compact = false }: { open: boolean; onOpenChange: (open: boolean) => void; compact?: boolean }) {
+export function RemoteAppearanceSheet({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [importOpen, setImportOpen] = useState(false);
   return (
     <MobileSheet open={open} onOpenChange={(next) => {
@@ -228,7 +200,7 @@ export function RemoteAppearanceSheet({ open, onOpenChange, compact = false }: {
       if (importOpen) setImportOpen(false);
       else onOpenChange(next);
     }} title="Appearance" ariaLabel="Appearance" testId="remote-appearance-sheet">
-      {open ? <AppearanceControls importOpen={importOpen} setImportOpen={setImportOpen} compact={compact} /> : null}
+      {open ? <AppearanceControls importOpen={importOpen} setImportOpen={setImportOpen} /> : null}
     </MobileSheet>
   );
 }

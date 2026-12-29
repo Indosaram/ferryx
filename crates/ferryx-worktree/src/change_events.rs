@@ -1,4 +1,4 @@
-//! Worktree change event types, wire error constants, and the process-wide emitter hook.
+//! Worktree change event types and the process-wide emitter hook.
 //!
 //! `ferryx-worktree` itself is GUI-agnostic: headless CLI binaries and unit tests leave the
 //! emitter unregistered (so [`emit_worktree_changed`] is a no-op), while the Tauri desktop host
@@ -12,11 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const WORKTREE_CHANGED_EVENT: &str = "worktree_changed";
-
-/// Wire code of a git write refused because HEAD is not the expected sha.
-pub const GIT_HEAD_MOVED: &str = "GIT_HEAD_MOVED";
-/// Wire code of a git write refused because the expected branch is not checked out.
-pub const GIT_BRANCH_MOVED: &str = "GIT_BRANCH_MOVED";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

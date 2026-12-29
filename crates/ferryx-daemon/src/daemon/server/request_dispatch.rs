@@ -1376,35 +1376,15 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::ResetAgentState { session_id }) => {
-                    if self.session_router.is_local_session(&session_id) || self.agent_states.current(&session_id).is_some() {
-                        self.agent_states.release_manual(&session_id);
-                        self.remote_state.agent_events.acknowledge(&session_id);
-                        self.remote_state.agent_events.set_provider_session_id(&session_id, None);
-                        DaemonResponse::ResetAgentStateOk
-                    } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(&session_id) {
-                        let peer_call = tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            peer.reset_agent_state(&session_id),
-                        )
-                        .await;
-                        match peer_call {
-                            Ok(Ok(())) => {
-                                self.agent_states.release_manual(&session_id);
-                                self.remote_state.agent_events.acknowledge(&session_id);
-                                DaemonResponse::ResetAgentStateOk
+                    match self.session_service.reset_agent_state(&session_id).await {
+                        Ok(local) => {
+                            self.remote_state.agent_events.acknowledge(&session_id);
+                            if local {
+                                self.remote_state.agent_events.set_provider_session_id(&session_id, None);
                             }
-                            Ok(Err(message)) => daemon_error(message),
-                            Err(_) => {
-                                tracing::warn!(session_id, "peer reset_agent_state timed out; releasing locally");
-                                self.agent_states.release_manual(&session_id);
-                                self.remote_state.agent_events.acknowledge(&session_id);
-                                DaemonResponse::ResetAgentStateOk
-                            }
+                            DaemonResponse::ResetAgentStateOk
                         }
-                    } else {
-                        self.agent_states.release_manual(&session_id);
-                        self.remote_state.agent_events.acknowledge(&session_id);
-                        DaemonResponse::ResetAgentStateOk
+                        Err(message) => daemon_error(message),
                     }
                 }
                 Ok(DaemonRequest::Write {

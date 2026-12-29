@@ -140,6 +140,7 @@ impl DaemonServer {
             crate::daemon::protocol::SCHEDULED_SEND_V1,
             crate::daemon::protocol::INPUT_ACK_V1,
             crate::daemon::protocol::HISTORY_SEARCH_V1,
+            crate::daemon::protocol::HISTORY_READ_V1,
             crate::daemon::protocol::COMMIT_ATTRIBUTION_V1,
             crate::daemon::protocol::ACCOUNT_PROFILES_V1,
             crate::daemon::protocol::RESOURCE_PRESSURE_V1,

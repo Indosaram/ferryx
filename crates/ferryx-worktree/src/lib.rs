@@ -1,6 +1,5 @@
 pub mod attribution;
 pub mod change_events;
-pub mod changes;
 pub mod checkpoint;
 pub mod custody;
 pub mod disk;
@@ -10,7 +9,6 @@ pub mod github_issue;
 pub mod hydrate;
 pub mod ipc_project;
 pub mod ipc_worktree;
-pub mod land;
 pub mod manager;
 pub mod model;
 pub use ferryx_foundation::worktree_naming as naming;
@@ -19,7 +17,6 @@ pub mod rescan;
 pub mod temp_index;
 pub mod worktree_custody;
 pub mod worktree_disk;
-pub mod write_guard;
 
 #[cfg(test)]
 mod disk_tests;
