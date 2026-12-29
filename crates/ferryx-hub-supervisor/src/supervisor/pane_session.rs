@@ -67,6 +67,8 @@ pub const SESSION_UNKNOWN: &str = "SUPERVISOR_SESSION_UNKNOWN";
 pub const SESSION_RETIRED: &str = "SUPERVISOR_SESSION_RETIRED";
 /// A session name taken by a session of another kind or address.
 pub const SESSION_CONFLICT: &str = "SUPERVISOR_SESSION_CONFLICT";
+/// The owner stopped the session.
+pub const SESSION_STOPPED: &str = "SUPERVISOR_SESSION_STOPPED";
 /// A restart is not due yet.
 pub const SESSION_BACKOFF: &str = "SUPERVISOR_SESSION_BACKOFF";
 /// The hub store failed.
@@ -170,6 +172,9 @@ pub enum SessionState {
     Failing,
     /// Its agent cannot run in a pane; nothing is retried until the choice changes.
     Refused,
+    /// The owner stopped it: no pane runs and nothing restarts it until he starts it or sends it
+    /// a message.
+    Stopped,
     Retired,
 }
 
@@ -180,6 +185,7 @@ impl SessionState {
             "live" => Self::Live,
             "failing" => Self::Failing,
             "refused" => Self::Refused,
+            "stopped" => Self::Stopped,
             "retired" => Self::Retired,
             _ => Self::Idle,
         }
@@ -192,6 +198,7 @@ impl SessionState {
             Self::Live => "live",
             Self::Failing => "failing",
             Self::Refused => "refused",
+            Self::Stopped => "stopped",
             Self::Retired => "retired",
         }
     }
@@ -354,6 +361,8 @@ pub struct Demand {
     /// more rights than the one whose turn ran last in this shared session, so nothing an earlier
     /// turn left running in the pane may keep running. Only honoured while idle.
     pub fresh_process: bool,
+    /// The owner asks for the pane (his message): a session he stopped starts again.
+    pub start: bool,
 }
 
 /// The time source, replaceable in tests.
@@ -567,6 +576,12 @@ impl PaneSessions {
                     format!("session {session} was retired"),
                 ))
             }
+            SessionState::Stopped if !demand.start => {
+                return Err(SessionError::new(
+                    SESSION_STOPPED,
+                    format!("the owner stopped session {session}"),
+                ))
+            }
             SessionState::Refused => {
                 return Err(SessionError::new(
                     AGENT_UNSUPPORTED,
@@ -675,12 +690,57 @@ impl PaneSessions {
             let _held = lock.lock().await;
             let row = self.load(session).await?;
             tracing::warn!(session, reason, "restarting a stuck supervisor pane");
-            if let Some(pane) = row.pane {
-                self.end_pane(session, &pane).await?;
+            if let Some(pane) = &row.pane {
+                self.end_pane(session, pane).await?;
             }
             self.note_failure(&row, reason, false).await?;
         }
         self.ensure(session, demand).await
+    }
+
+    /// Stops `session` for the owner: its running turn ends as stopped and its pane closes, and it
+    /// stays stopped (its conversation kept) until [`Self::start`] or an owner message.
+    pub async fn stop(&self, session: &str) -> Result<(), SessionError> {
+        let lock = self.lock_of(session);
+        let _held = lock.lock().await;
+        let row = self.load(session).await?;
+        if row.state == SessionState::Retired {
+            return Err(SessionError::new(
+                SESSION_RETIRED,
+                format!("session {session} was retired"),
+            ));
+        }
+        if let Some(pane) = &row.pane {
+            self.tools
+                .close_session(session, TurnEnd::Stopped)
+                .await
+                .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
+            self.launcher.close(pane).await?;
+        }
+        sqlx::query(
+            "UPDATE supervisor_pane_sessions
+                SET state = 'stopped', pane = NULL, guard = NULL, launch_request = NULL,
+                    updated_at = ?
+              WHERE session = ?",
+        )
+        .bind(now_text((self.clock)()))
+        .bind(session)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Starts a session the owner stopped, or makes sure any other runs.
+    pub async fn start(&self, session: &str) -> Result<LivePane, SessionError> {
+        self.ensure(
+            session,
+            Demand {
+                idle: true,
+                fresh_process: false,
+                start: true,
+            },
+        )
+        .await
     }
 
     /// Ends `session` for good: its turn ends as stopped, its credential and its pane go. A
