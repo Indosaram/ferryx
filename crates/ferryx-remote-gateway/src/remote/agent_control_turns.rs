@@ -215,6 +215,7 @@ fn watch(state: &Arc<RemoteGatewayState>, tracker: Arc<Tracker>) {
     let mut readings = state.agent_events.subscribe();
     let mut removals = state.agent_events.subscribe_removals();
     let mut history = state.agent_events.subscribe_history();
+    let mut interrupts = state.agent_events.subscribe_interrupts();
     let state = Arc::downgrade(state);
     ferryx_foundation::task::spawn(async move {
         loop {
@@ -236,6 +237,18 @@ fn watch(state: &Arc<RemoteGatewayState>, tracker: Arc<Tracker>) {
                 },
                 removal = removals.recv() => match removal {
                     Ok((session, _)) => (Some(session), true),
+                    Err(RecvError::Lagged(_)) => (None, false),
+                    Err(RecvError::Closed) => break,
+                },
+                interrupt = interrupts.recv() => match interrupt {
+                    // A person's interrupt key stops the pane's turns as a `Stop` request does.
+                    Ok(session) => {
+                        let Some(state) = state.upgrade() else {
+                            break;
+                        };
+                        stopped(&state, &session).await;
+                        continue;
+                    }
                     Err(RecvError::Lagged(_)) => (None, false),
                     Err(RecvError::Closed) => break,
                 },
@@ -1308,6 +1321,22 @@ mod tests {
 
         assert_eq!(result["status"], "failed");
         assert_eq!(result["code"], TURN_RESULT_QUOTA_EXCEEDED_CODE);
+    }
+
+    #[tokio::test]
+    async fn a_person_s_interrupt_key_stops_the_message_and_other_keys_do_not() {
+        let host = Host::new(vec![user("go")]);
+        let mut events = host.state.event_tx.subscribe();
+        host.send("r-interrupted").await;
+        // An arrow key starts with the Escape byte and interrupts nothing.
+        super::super::note_raw_write(&host.state.agent_events, PANE, b"\x1b[A");
+        super::super::note_raw_write(&host.state.agent_events, PANE, b"\x03");
+
+        assert_eq!(
+            notice(&mut events).await,
+            json!({"requestId": "r-interrupted", "sessionId": PANE, "status": "stopped"})
+        );
+        assert_eq!(host.result("r-interrupted").await["status"], "stopped");
     }
 
     #[tokio::test]

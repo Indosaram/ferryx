@@ -499,7 +499,7 @@ pub async fn handle_terminal_grid_socket(
                     });
                     if can_control && !is_outage && !is_ssh {
                         note_remote_input(&read_state, &bytes);
-                        agent_control_service::note_raw_write(&input_marks, &session_id_clone);
+                        agent_control_service::note_raw_write(&input_marks, &session_id_clone, &bytes);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
                             &bytes,
@@ -521,6 +521,7 @@ pub async fn handle_terminal_grid_socket(
                                     agent_control_service::note_raw_write(
                                         &input_marks,
                                         &session_id_clone,
+                                        data.as_bytes(),
                                     );
                                 }
                             }

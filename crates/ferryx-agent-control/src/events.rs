@@ -760,6 +760,9 @@ pub struct AgentEventBus {
     removed_tx: broadcast::Sender<(String, u64)>,
     /// Advisory `referenceHistoryChanged` frames. A relay forwards these bytes opaquely.
     history_tx: broadcast::Sender<String>,
+    /// The panes a person pressed an interrupt key in (Ctrl-C, or Escape alone), outside any
+    /// `Stop` request: their typed messages are stopped, not left running until judged.
+    interrupts_tx: broadcast::Sender<String>,
     machine_events: Mutex<Option<Arc<dyn MachineEventSink>>>,
     local_sequence: Mutex<u64>,
     inputs: Mutex<InputLedger>,
@@ -956,6 +959,7 @@ impl AgentEventBus {
         let (tx, _) = broadcast::channel(capacity);
         let (history_tx, _) = broadcast::channel(64);
         let (removed_tx, _) = broadcast::channel(64);
+        let (interrupts_tx, _) = broadcast::channel(64);
         let (child_result_tx, _) = broadcast::channel(64);
         Self {
             log: Mutex::new(Log {
@@ -982,6 +986,7 @@ impl AgentEventBus {
             tx,
             removed_tx,
             history_tx,
+            interrupts_tx,
             machine_events: Mutex::new(None),
             local_sequence: Mutex::new(0),
             inputs: Mutex::new(InputLedger::default()),
@@ -1298,6 +1303,18 @@ impl AgentEventBus {
     /// are gone and must have its subscribers read the whole list again.
     pub fn subscribe_removals(&self) -> broadcast::Receiver<(String, u64)> {
         self.removed_tx.subscribe()
+    }
+
+    /// A person pressed an interrupt key in `session_id`.
+    pub fn note_interrupt(&self, session_id: &str) {
+        // No subscriber is the ordinary case on a bus that records no turns.
+        let _ = self.interrupts_tx.send(session_id.to_string());
+    }
+
+    /// The panes interrupted from now on ([`Self::note_interrupt`]). A lagged receiver no
+    /// longer knows which panes were interrupted; their turns are judged as usual.
+    pub fn subscribe_interrupts(&self) -> broadcast::Receiver<String> {
+        self.interrupts_tx.subscribe()
     }
 
     /// Subscribe before a history frame is published. A lagged receiver only loses hints.

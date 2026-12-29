@@ -48,9 +48,20 @@ pub fn note_human_keystrokes_bytes(session_id: &str, bytes: &[u8]) {
 /// Raw keys or a paste chunk are about to reach `session_id` outside the per-pane input queue
 /// (a terminal keystroke, a paste, a mirrored or phone terminal). Every raw write path calls
 /// this right before its bytes go out, so no supervisor delivery attributes the turn they
-/// start to itself, however long ago other panes were typed into.
-pub fn note_raw_write(bus: &events::AgentEventBus, session_id: &str) {
+/// start to itself, however long ago other panes were typed into. Keys that interrupt the agent
+/// (Ctrl-C anywhere, or Escape pressed alone) stop the messages typed into the pane, as a
+/// `Stop` request would; a paste passes no keys.
+pub fn note_raw_write(bus: &events::AgentEventBus, session_id: &str, keys: impl AsRef<[u8]>) {
     bus.note_input(session_id, None);
+    if interrupts_agent(keys.as_ref()) {
+        bus.note_interrupt(session_id);
+    }
+}
+
+/// Whether `keys` interrupt a working agent: Ctrl-C, or the Escape key by itself (an escape
+/// sequence such as an arrow key starts with the same byte and interrupts nothing).
+fn interrupts_agent(keys: &[u8]) -> bool {
+    keys.contains(&0x03) || keys == [0x1b]
 }
 
 /// Mark `session_id`'s current attention episode read in this daemon's read store and publish

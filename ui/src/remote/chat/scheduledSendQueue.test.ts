@@ -1,3 +1,4 @@
+import { renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { referenceDraftKey, type ReferenceTargetRef } from "./referenceTypes";
 import {
@@ -6,6 +7,7 @@ import {
   legacyFollowUpTargets,
   pendingEnqueue,
   queuedNothing,
+  useSendQueue,
   type SendQueueCall,
   type SendQueueReply,
 } from "./scheduledSendQueue";
@@ -142,5 +144,26 @@ describe("queuedNothing", () => {
     expect(queuedNothing({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "lost" })).toBe(false);
     expect(queuedNothing({ ok: false, code: "TIMEOUT", message: "slow" })).toBe(false);
     expect(queuedNothing({ ok: true, data: { rows: [] } })).toBe(false);
+  });
+});
+
+describe("useSendQueue", () => {
+  it("shows no row of the previous host after the pane's host changes", async () => {
+    const other: ReferenceTargetRef = {
+      target: { hostId: "paired-2", ownerId: "owner-2", epoch: "7", backendSessionId: "sess-1" },
+      providerSessionId: "conv-1",
+    };
+    const listed = { id: "r-1", text: "held", state: "unknown", createdAtMs: 1 };
+    // The first host answers with its row; the new host (an older build, say) never answers.
+    const call: SendQueueCall = (at) =>
+      at.target.hostId === "local" ? Promise.resolve({ ok: true, data: { rows: [listed] } }) : new Promise(() => {});
+    const { result, rerender } = renderHook(
+      ({ at }: { at: ReferenceTargetRef }) =>
+        useSendQueue({ target: at, call, enabled: true, pollMs: 0, onMigrationRefused: () => {} }),
+      { initialProps: { at: target } },
+    );
+    await waitFor(() => expect(result.current.rows.map((shown) => shown.id)).toEqual(["r-1"]));
+    rerender({ at: other });
+    expect(result.current.rows).toEqual([]);
   });
 });

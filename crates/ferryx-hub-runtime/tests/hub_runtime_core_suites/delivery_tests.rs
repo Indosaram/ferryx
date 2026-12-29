@@ -859,9 +859,9 @@ async fn a_keystroke_in_the_pane_then_typing_in_another_pane_is_still_foreign() 
     let person = tokio::spawn(async move {
         let idle = receiver.recv().await.expect("the Idle reading");
         assert_eq!(idle.session_id, "deliver-keystroke");
-        agent_control_service::note_raw_write(&bus, "deliver-keystroke");
+        agent_control_service::note_raw_write(&bus, "deliver-keystroke", b"k");
         for _ in 0..64 {
-            agent_control_service::note_raw_write(&bus, "deliver-keystroke-other");
+            agent_control_service::note_raw_write(&bus, "deliver-keystroke-other", b"k");
         }
         bus.publish(draft("deliver-keystroke", AgentControlState::Working));
     });
