@@ -153,7 +153,9 @@ impl Usage {
         }
         (
             format!("{known}(사용량 미상 {unknown_runs}건의 추정치 {estimated} 별도)"),
-            format!("{known} (plus {unknown_runs} runs of unknown usage, estimated at {estimated})"),
+            format!(
+                "{known} (plus {unknown_runs} runs of unknown usage, estimated at {estimated})"
+            ),
         )
     }
 }
@@ -298,8 +300,7 @@ async fn tell_once(
     if told {
         return Ok(false);
     }
-    let (_, queued) =
-        crate::report_gate::queue_in(&mut tx, owner_session, &report, false).await?;
+    let (_, queued) = crate::report_gate::queue_in(&mut tx, owner_session, &report, false).await?;
     if queued.is_some() {
         sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?)")
             .bind(&key)
@@ -419,7 +420,9 @@ mod tests {
         record_turn(&pool, "m1", Some("child"), "h", Some(40))
             .await
             .unwrap();
-        record_turn(&pool, "m1", Some("child"), "h", None).await.unwrap();
+        record_turn(&pool, "m1", Some("child"), "h", None)
+            .await
+            .unwrap();
         record_turn(&pool, "m2", None, "h", None).await.unwrap();
         record_turn(&pool, "m2", None, "h", None).await.unwrap();
         assert_eq!(
@@ -488,7 +491,10 @@ mod tests {
             .unwrap();
         record_turn(&pool, "d", None, "h", None).await.unwrap();
         let used = today(&pool, Utc::now()).await.unwrap();
-        assert_eq!((used.known, used.unknown_runs, used.estimated), (1_040, 1, 20));
+        assert_eq!(
+            (used.known, used.unknown_runs, used.estimated),
+            (1_040, 1, 20)
+        );
         record_turn(&pool, "d", None, "h", Some(5)).await.unwrap();
         let used = today(&pool, Utc::now()).await.unwrap();
         assert_eq!((used.total(), used.unknown_runs), (1_045, 0));

@@ -362,17 +362,13 @@ mod tests {
     async fn a_turn_recorded_before_cleanup_is_not_counted_again() {
         use crate::supervisor::usage_limits::{record_turn, today};
         let pool = crate::storage::memory().await.unwrap();
-        record_turn(&pool, "m1", None, "h", Some(40))
-            .await
-            .unwrap();
+        record_turn(&pool, "m1", None, "h", Some(40)).await.unwrap();
         sqlx::query("UPDATE supervisor_run_usage SET updated_at = '2000-01-01T00:00:00Z'")
             .execute(&pool)
             .await
             .unwrap();
         prune_older_than(&pool, 30, 14, Utc::now()).await.unwrap();
-        record_turn(&pool, "m1", None, "h", Some(40))
-            .await
-            .unwrap();
+        record_turn(&pool, "m1", None, "h", Some(40)).await.unwrap();
         assert_eq!(today(&pool, Utc::now()).await.unwrap().total(), 0);
     }
 

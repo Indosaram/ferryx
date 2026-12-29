@@ -237,18 +237,30 @@ mod tests {
             claimant,
             ..work("m", Origin::Person)
         };
-        assert_eq!(admit(&pool, OWNER, by("a")).await.unwrap(), Admission::Start);
+        assert_eq!(
+            admit(&pool, OWNER, by("a")).await.unwrap(),
+            Admission::Start
+        );
         assert!(ready(&pool, "a").await.unwrap().is_empty());
         // Hub a dies before the hand-over.
         assert_eq!(ready(&pool, "b").await.unwrap(), ["m"]);
-        assert_eq!(admit(&pool, OWNER, by("b")).await.unwrap(), Admission::Start);
+        assert_eq!(
+            admit(&pool, OWNER, by("b")).await.unwrap(),
+            Admission::Start
+        );
         // A start that failed is tried again.
         release(&pool, "m", "b").await.unwrap();
-        assert_eq!(admit(&pool, OWNER, by("b")).await.unwrap(), Admission::Start);
+        assert_eq!(
+            admit(&pool, OWNER, by("b")).await.unwrap(),
+            Admission::Start
+        );
         confirm(&pool, "m").await.unwrap();
         // Hub b dies after it: the request id decides.
         assert!(ready(&pool, "c").await.unwrap().is_empty());
-        assert_eq!(admit(&pool, OWNER, by("c")).await.unwrap(), Admission::Taken);
+        assert_eq!(
+            admit(&pool, OWNER, by("c")).await.unwrap(),
+            Admission::Taken
+        );
     }
 
     #[tokio::test]
