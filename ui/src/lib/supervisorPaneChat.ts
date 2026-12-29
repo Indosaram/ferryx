@@ -496,7 +496,11 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
       const sends = input.kind === "submit" || (input.kind === "queue" && params.action === "enqueue");
       if (unanswered(answer.error.status)) {
         if (sends) {
-          hold(client, [...heldRows(client).filter((row) => row.request.requestId !== input.requestId), { session, text: params.text ?? "", request: input }]);
+          // A resend of a message already held here (same text, still waiting) keeps the held one and
+          // its request id: the holder gets it once.
+          const text = params.text ?? "";
+          const again = mine().some((row) => row.reason === undefined && row.text === text && row.request.requestId !== input.requestId);
+          if (!again) hold(client, [...heldRows(client).filter((row) => row.request.requestId !== input.requestId), { session, text, request: input }]);
           return data(input.kind === "queue" ? { rows: rows() } : null);
         }
         if (input.kind === "queue") return data({ rows: rows() });
