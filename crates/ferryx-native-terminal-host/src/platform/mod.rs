@@ -101,10 +101,19 @@ impl PlatformCompositorTarget {
     /// Reveals the compositor target after a frame has been presented successfully.
     ///
     /// Every child-view platform creates its surface hidden so the compositor never shows
-    /// an unconfigured swapchain.
-    pub fn reveal_after_present(&self) {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        self.inner.reveal();
+    /// an unconfigured swapchain. Returns true when showing the surface lost that frame, which
+    /// only an X11 child does.
+    pub fn reveal_after_present(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.reveal()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.inner.reveal();
+            false
+        }
     }
 
     /// Restores the hosting WKWebView as the window's first responder on macOS.

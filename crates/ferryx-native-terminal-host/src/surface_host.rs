@@ -2458,6 +2458,7 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                     }
                     return;
                 };
+                target.map_redraw.frame_submitted();
                 #[cfg(feature = "local-split-qa")]
                 if ferryx_foundation::qa_barrier::active_channel().is_some() && frame_generation <= 5 {
                     eprintln!(
@@ -2577,7 +2578,7 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                             }
                             return;
                         }
-                        let retry = gpu_completion_requires_retry(&receipt_result);
+                        let mut retry = gpu_completion_requires_retry(&receipt_result);
                         let receipt = match receipt_result {
                             Ok(r) => r,
                             Err(err) => {
@@ -2643,7 +2644,7 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                                     &completion_session_id,
                                     completion_host_window.label(),
                                 ) {
-                                    host.finish_presentation(&completion_host_window);
+                                    retry |= host.finish_presentation(&completion_host_window);
                                     #[cfg(feature = "local-split-qa")]
                                     {
                                         finish_presentation_invoked = true;
@@ -2737,7 +2738,7 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
             HostFrameTarget::Injected(target) => {
                 let receipt = target.render_snapshot(layout, &render_input.snapshot);
                 drop(hosts_guard);
-                let retry = gpu_completion_requires_retry(&receipt);
+                let mut retry = gpu_completion_requires_retry(&receipt);
                 match receipt {
                     Ok(receipt) => {
                         // Mirrors the native GPU completion.
@@ -2750,6 +2751,13 @@ fn dispatch_owned_render_inner<W: SurfaceWindow>(
                                 receipt,
                             )
                         {
+                            if let Some(host) = viewer_host_mut(
+                                &mut hosts.lock(),
+                                &session_id,
+                                surface_window.label(),
+                            ) {
+                                retry |= host.finish_presentation(&surface_window);
+                            }
                             if let Some(receipt) =
                                 pane_liveness_presentation_receipt(frame_attach_tuple, true)
                                     .filter(|_| slot.take_presentation_receipt_request())
@@ -2808,6 +2816,27 @@ fn gpu_completion_requires_retry(
     match result {
         Ok(receipt) => !receipt.presented && !receipt.render_deferred && !receipt.render_suspended,
         Err(_) => false,
+    }
+}
+
+/// The one frame a surface owes after its window was mapped, when the map lost the frame before it.
+///
+/// Owed until a frame is submitted after the map: a frame that was already on its way then may have
+/// been presented too early as well, so its completion asks again.
+#[derive(Debug, Default)]
+struct MapRedraw {
+    owed: bool,
+}
+
+impl MapRedraw {
+    fn frame_submitted(&mut self) {
+        self.owed = false;
+    }
+
+    /// Returns true while another frame is needed. `map_lost_frame` is what the reveal reported.
+    fn presentation_finished(&mut self, map_lost_frame: bool) -> bool {
+        self.owed |= map_lost_frame;
+        self.owed
     }
 }
 
@@ -3023,9 +3052,11 @@ fn dispatch_viewer_frame<W: SurfaceWindow>(
                 let completion_slot = target.leg.clone();
                 let Some(loan) = target.leg.lend_loan() else {
                     // This viewer's previous frame is still on the GPU; its completion
-                    // re-dispatches if this generation is newer than what it painted.
+                    // re-dispatches if this generation is newer than what it painted, or if a
+                    // frame is still owed since the window was mapped.
                     return;
                 };
+                target.map_redraw.frame_submitted();
                 drop(hosts_guard);
                 let completion_window = surface_window.clone();
                 let worker_slot = Arc::clone(&slot);
@@ -3054,6 +3085,7 @@ fn dispatch_viewer_frame<W: SurfaceWindow>(
                         }
                         let label = completion_window.label().to_string();
                         let presented = matches!(&receipt, Ok(receipt) if receipt.presented);
+                        let mut retry = gpu_completion_requires_retry(&receipt);
                         if presented && worker_slot.is_attached_with_epoch(frame_epoch) {
                             if let Ok(receipt) = &receipt {
                                 emit_bench_first_frame_marker(receipt);
@@ -3061,7 +3093,7 @@ fn dispatch_viewer_frame<W: SurfaceWindow>(
                             if let Some(host) =
                                 viewer_host_mut(&mut hosts.lock(), &session_id, &label)
                             {
-                                host.finish_presentation(&completion_window);
+                                retry |= host.finish_presentation(&completion_window);
                             }
                         }
                         let newer = worker_slot
@@ -3069,7 +3101,7 @@ fn dispatch_viewer_frame<W: SurfaceWindow>(
                             .is_some_and(|latest| latest.generation > frame_generation);
                         let still_viewing =
                             viewer_host(&hosts.lock(), &session_id, &label).is_some();
-                        if still_viewing && (newer || gpu_completion_requires_retry(&receipt)) {
+                        if still_viewing && (newer || retry) {
                             let delay = coordinator.delay_before_retry();
                             spawn_viewer_render(
                                 completion_window,
@@ -8321,11 +8353,12 @@ impl NativeTerminalSurfaceHost {
         }
     }
 
-    fn finish_presentation<W: SurfaceWindow>(&mut self, window: &W) {
+    /// Returns true when another frame has to be drawn, see [`MapRedraw`].
+    fn finish_presentation<W: SurfaceWindow>(&mut self, window: &W) -> bool {
         match &mut self.frame_target {
             HostFrameTarget::Native(target) => target.finish_presentation(window),
             #[cfg(any(test, feature = "test-support"))]
-            HostFrameTarget::Injected(_) => {}
+            HostFrameTarget::Injected(target) => target.finish_presentation(),
         }
     }
 
@@ -8471,9 +8504,17 @@ pub mod test_support {
         /// call only reports `render_deferred` and the frame is painted by the scheduled GPU
         /// pass. Off by default so the existing direct-path tests keep their inline semantics.
         pub defer_direct: bool,
+        /// Stands for an X11 child that is not mapped yet: showing it loses the frame before it.
+        pub unmapped_x11: bool,
+        pub(super) map_redraw: MapRedraw,
     }
 
     impl InjectedFrameTarget {
+        pub(super) fn finish_presentation(&mut self) -> bool {
+            self.map_redraw
+                .presentation_finished(std::mem::take(&mut self.unmapped_x11))
+        }
+
         pub fn render_snapshot(
             &mut self,
             layout: SurfaceCompositionLayout,
@@ -8481,6 +8522,7 @@ pub mod test_support {
         ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
             RENDER_SNAPSHOT_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
             (self.assert_host_locked)();
+            self.map_redraw.frame_submitted();
             let (frame, render_suspended) = acquire_surface_frame(
                 || {
                     self.events.lock().push(FrameEvent::Acquire);
@@ -8597,6 +8639,8 @@ pub mod test_support {
                     cell_metrics: font_manager::derived_cell_metrics(),
                     events: Arc::clone(&events),
                     defer_direct: false,
+                    unmapped_x11: false,
+                    map_redraw: Default::default(),
                     assert_host_locked: Box::new(move || {
                         assert!(
                             hosts.upgrade().unwrap().try_lock().is_none(),
@@ -8717,6 +8761,8 @@ pub mod test_support {
                     cell_metrics: font_manager::derived_cell_metrics(),
                     events,
                     defer_direct: false,
+                    unmapped_x11: false,
+                    map_redraw: Default::default(),
                     assert_host_locked: Box::new(|| {}),
                 }),
                 layout: None,
@@ -8745,6 +8791,8 @@ pub mod test_support {
                             cell_metrics: font_manager::derived_cell_metrics(),
                             events: Arc::clone(&events),
                             defer_direct: false,
+                            unmapped_x11: false,
+                            map_redraw: Default::default(),
                             assert_host_locked: Box::new(|| {}),
                         }),
                         layout: None,
@@ -8863,6 +8911,7 @@ struct NativeSurfaceFrameTarget {
     cell_metrics: CellMetrics,
     target: Option<PlatformCompositorTarget>,
     main_dispatcher: MainThreadDispatcher,
+    map_redraw: MapRedraw,
 }
 
 impl Drop for NativeSurfaceFrameTarget {
@@ -8946,6 +8995,7 @@ impl NativeSurfaceFrameTarget {
             },
             target: Some(target),
             main_dispatcher,
+            map_redraw: MapRedraw::default(),
         })
     }
 
@@ -8971,7 +9021,7 @@ impl NativeSurfaceFrameTarget {
 
     // Runs only when a frame was actually presented: the no-frame path returns a receipt with
     // `presented` unset and must not touch AppKit, or a suspended surface would be revealed.
-    fn finish_presentation<W: SurfaceWindow>(&mut self, window: &W) {
+    fn finish_presentation<W: SurfaceWindow>(&mut self, window: &W) -> bool {
         #[cfg(feature = "local-split-qa")]
         if ferryx_foundation::qa_barrier::active_channel().is_some() {
             let has_target = self.target.is_some();
@@ -8980,10 +9030,12 @@ impl NativeSurfaceFrameTarget {
                 "[native_qa_predicates] stage=finish_presentation has_target={has_target} kind={target_kind:?}"
             );
         }
-        if let Some(target) = &mut self.target {
-            target.reveal_after_present();
-            window.restore_first_responder(target);
-        }
+        let Some(target) = &mut self.target else {
+            return false;
+        };
+        let map_lost_frame = target.reveal_after_present();
+        window.restore_first_responder(target);
+        self.map_redraw.presentation_finished(map_lost_frame)
     }
 }
 
@@ -11129,6 +11181,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_frame_lost_to_the_x11_map_is_drawn_exactly_once_more_per_map() {
+        // A third frame per map would drain the script and panic.
+        let mut harness =
+            DirectRenderHarness::with_deferred_direct_frames(vec![SimulatedAcquisition::Frame; 4]);
+        for shown in 1..=2 {
+            {
+                let mut hosts = harness.state.hosts.lock();
+                let host = viewer_host_mut(&mut hosts, &harness.request.session_id, "main")
+                    .expect("harness installs an injected host");
+                let HostFrameTarget::Injected(target) = &mut host.frame_target else {
+                    unreachable!("the harness injects its frame target")
+                };
+                target.unmapped_x11 = true;
+            }
+            harness
+                .state
+                .render(&harness.window, harness.request.clone())
+                .unwrap();
+            harness.execute_dispatched().await;
+            assert!(
+                harness
+                    .state
+                    .is_session_render_pending(&harness.request.session_id),
+                "the frame before the map is lost, so another one must follow"
+            );
+            harness.execute_dispatched().await;
+            assert!(
+                !harness
+                    .state
+                    .is_session_render_pending(&harness.request.session_id),
+                "a frame drawn on a mapped window asks for no other"
+            );
+            assert_eq!(
+                harness
+                    .events
+                    .lock()
+                    .iter()
+                    .filter(|event| **event == FrameEvent::Presented)
+                    .count(),
+                2 * shown
+            );
+        }
+        assert!(harness.dispatched.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_frame_submitted_before_the_map_does_not_pay_for_the_one_it_lost() {
+        let mut redraw = MapRedraw::default();
+        redraw.frame_submitted();
+        assert!(!redraw.presentation_finished(false), "nothing was mapped");
+        // The second frame is submitted before the first one's completion maps the window.
+        redraw.frame_submitted();
+        assert!(redraw.presentation_finished(true));
+        assert!(redraw.presentation_finished(false));
+        redraw.frame_submitted();
+        assert!(!redraw.presentation_finished(false));
+    }
+
+    #[tokio::test]
     async fn direct_retry_focus_preserves_dropped_receipt() {
         let mut harness = DirectRenderHarness::new(vec![
             SimulatedAcquisition::Dropped,
@@ -11777,6 +11888,8 @@ mod tests {
                 cell_metrics,
                 events: Arc::new(Mutex::new(Vec::new())),
                 defer_direct: false,
+                unmapped_x11: false,
+                map_redraw: Default::default(),
                 assert_host_locked: Box::new(|| {}),
             }),
             layout: state.session_layout(session_b),

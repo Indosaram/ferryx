@@ -74,6 +74,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn XFree(data: *mut c_void) -> c_int;
     fn XFlush(display: *mut c_void) -> c_int;
+    fn XSync(display: *mut c_void, discard: c_int) -> c_int;
 }
 
 #[link(name = "Xext")]
@@ -586,31 +587,40 @@ impl LinuxCompositorTarget {
         *visibility = ChildSurfaceVisibility::default();
     }
 
-    pub fn reveal(&self) {
+    /// Returns true when this call mapped an X11 child: X11 keeps no pixels for an unmapped window,
+    /// so the frame presented before the map is lost and another one has to be drawn.
+    pub fn reveal(&self) -> bool {
         let Some(child) = self.child.as_ref() else {
-            return;
+            return false;
         };
         let Ok(mut visibility) = self.visibility.lock() else {
-            return;
+            return false;
         };
         if !visibility.should_map_on_present() {
-            return;
+            return false;
         }
-        match child {
+        let mapped_x11 = match child {
             LinuxChild::X11(child) => {
                 // SAFETY: the child window and display belong to this target and stay valid
                 // until drop.
                 unsafe {
                     XMapWindow(child.display, child.window);
                     XRaiseWindow(child.display, child.window);
-                    XFlush(child.display);
+                    // Waits until the server has mapped the window. A flush orders the map before
+                    // the next frame only for a driver that presents on this same connection.
+                    XSync(child.display, 0);
                 }
+                true
             }
             // A subsurface has no map call: it becomes visible once a buffer is committed, and
             // wgpu has already attached one by the time `reveal` runs.
-            LinuxChild::Wayland(child) => child.commit(),
-        }
+            LinuxChild::Wayland(child) => {
+                child.commit();
+                false
+            }
+        };
         visibility.mark_presented();
+        mapped_x11
     }
 }
 
@@ -757,8 +767,9 @@ mod tests {
 
         target.update_viewport(bounds);
         assert!(!on_screen(), "nothing was presented yet");
-        target.reveal();
+        assert!(target.reveal(), "the map loses the frame before it");
         assert!(on_screen());
+        assert!(!target.reveal(), "a mapped window keeps its frames");
         target.update_viewport(None);
         assert!(
             !on_screen(),
@@ -766,7 +777,7 @@ mod tests {
         );
         target.update_viewport(bounds);
         assert!(!on_screen(), "bounds alone must not show an old picture");
-        target.reveal();
+        assert!(target.reveal(), "a window shown again is mapped again");
         assert!(on_screen());
 
         drop(target);
