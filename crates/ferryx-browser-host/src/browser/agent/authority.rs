@@ -911,10 +911,6 @@ impl AuthorityState {
         self.reclaimed.insert(browser_id.to_string());
     }
 
-    pub fn is_reclaimed(&self, browser_id: &str) -> bool {
-        self.reclaimed.contains(browser_id)
-    }
-
     /// The desktop user hands a reclaimed tab back to agents.
     pub fn resume(&mut self, browser_id: &str) {
         self.reclaimed.remove(browser_id);
