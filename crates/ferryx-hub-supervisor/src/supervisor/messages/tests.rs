@@ -1194,6 +1194,59 @@ async fn a_steer_joins_the_running_turn_and_both_get_its_reply_once() {
     assert!(!replies.is_empty());
 }
 
+/// The resumes of `first` that the route stored, in order.
+async fn resumes_of(pool: &SqlitePool, first: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_messages WHERE request_id LIKE ? || ':resume:%' ORDER BY seq",
+    )
+    .bind(first)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn uncertain() -> TurnOutcome {
+    TurnOutcome::Unknown {
+        reason: Some("the daemon restarted".to_owned()),
+    }
+}
+
+/// Retry card join (decision 10): an uncertain messenger turn is never run again by the route on
+/// its own; the owner's press releases exactly one resume, whichever comes first, the route's
+/// step or the press, and a second press or a later step adds none.
+#[tokio::test]
+async fn a_retry_press_and_the_routes_own_release_run_an_uncertain_message_once() {
+    // The route's step first: it releases nothing while the message waits for a press.
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(in_thread_from(OWNER, "o1", "deploy it")).await.unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1", uncertain()).await;
+    route.tick().await.unwrap();
+    assert!(resumes_of(&rig.pool, "o1").await.is_empty(), "never replayed by itself");
+    assert!(claim_retry(&rig.pool, "o1").await.unwrap());
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+    assert!(!claim_retry(&rig.pool, "o1").await.unwrap(), "a second press retries nothing");
+    route.tick().await.unwrap();
+    assert_eq!(resumes_of(&rig.pool, "o1").await, vec!["o1:resume:0".to_owned()]);
+
+    // The press first: before the outcome is known it claims nothing; once uncertain, the press
+    // and the route's step race and still one resume runs.
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(in_thread_from(OWNER, "o2", "deploy it")).await.unwrap();
+    route.tick().await.unwrap();
+    assert!(!claim_retry(&rig.pool, "o2").await.unwrap(), "nothing uncertain yet");
+    settle(&route, &rig.host, "o2", uncertain()).await;
+    assert!(claim_retry(&rig.pool, "o2").await.unwrap());
+    let (again, stepped) = tokio::join!(claim_retry(&rig.pool, "o2"), route.tick());
+    stepped.unwrap();
+    assert!(!again.unwrap());
+    route.tick().await.unwrap();
+    assert_eq!(resumes_of(&rig.pool, "o2").await, vec!["o2:resume:0".to_owned()]);
+}
+
 /// Send now (C3-1): a message waiting in the queue joins the running turn as itself, the same
 /// request id and no copy, and nobody but its sender or the owner may do that.
 #[tokio::test]

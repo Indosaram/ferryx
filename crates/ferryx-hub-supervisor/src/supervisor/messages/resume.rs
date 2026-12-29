@@ -156,6 +156,24 @@ async fn queue_next(
     })
 }
 
+/// The owner's Retry of the message `request_id` whose outcome could not be known (a resume's id
+/// names its first message): puts it back on its ladder, released at the next step. Only a row
+/// still `ambiguous` is claimed, in one statement, so a second press, a press racing the route's
+/// own release, or a press of a message that is already on the ladder runs nothing twice.
+/// `false` when it is not waiting for a retry (already retried, answered, or never uncertain).
+pub async fn claim_retry(pool: &SqlitePool, request_id: &str) -> Result<bool, sqlx::Error> {
+    let claimed = sqlx::query(
+        "UPDATE owner_turn_attempts SET state = 'pending', next_at = ?
+          WHERE owner_turn = ? AND state = 'ambiguous'",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(first_of(request_id))
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(claimed > 0)
+}
+
 /// Drops the resumes still to come in `session`: all of them for the owner (`all`), else those
 /// of messages `principal` sent.
 pub(super) async fn cancel(

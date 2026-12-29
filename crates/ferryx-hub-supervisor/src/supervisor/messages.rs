@@ -3025,6 +3025,7 @@ async fn report_events(
 }
 
 mod resume;
+pub use resume::claim_retry;
 #[cfg(test)]
 pub(crate) mod tests;
 

@@ -6,12 +6,12 @@
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use crate::supervisor::messages::claim_retry;
+
 const ACTION: &str = "ferryx:message-retry";
 const VALUE_PREFIX: &str = "ferryx:message-retry:";
 /// The value prefix of the cards an earlier Ferryx posted (`omon:turn-retry:<turn>|<session>`).
 const EARLIER_PREFIX: &str = "omon:turn-retry:";
-/// What a resume's request id adds to the first message's (the route's `<first>:resume:<n>`).
-const RESUME_SUFFIX: &str = ":resume:";
 
 pub const NOT_AUTHORIZED: &str = "You are not allowed to retry this message.";
 
@@ -50,24 +50,6 @@ pub async fn offer(channel: &str, thread: Option<&str>, request_id: &str) {
     if let Err(error) = super::slack_web::post_json("chat.postMessage", &body).await {
         tracing::warn!(%error, request_id, "the retry card was not posted");
     }
-}
-
-/// Puts the uncertain message `request_id` back on its resume ladder, released at once. `false`
-/// when it is not waiting for a retry (already retried, answered, or never uncertain).
-pub async fn claim(pool: &SqlitePool, request_id: &str) -> Result<bool, sqlx::Error> {
-    let first = request_id
-        .split_once(RESUME_SUFFIX)
-        .map_or(request_id, |(first, _)| first);
-    let claimed = sqlx::query(
-        "UPDATE owner_turn_attempts SET state = 'pending', next_at = ?
-          WHERE owner_turn = ? AND state = 'ambiguous'",
-    )
-    .bind(chrono::Utc::now().to_rfc3339())
-    .bind(first)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(claimed > 0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -153,7 +135,7 @@ pub async fn handle_click(pool: &SqlitePool, payload: &Value, allowed_users: &[S
             "이 카드는 업데이트 전의 Ferryx가 보낸 것이라 그 메시지를 다시 실행할 수 없어요. 메시지를 다시 보내 주세요.",
             "This card is from Ferryx before its update, which cannot run that message again. Please send the message again.",
         ),
-        Press::Message(request_id) => match claim(pool, request_id).await {
+        Press::Message(request_id) => match claim_retry(pool, request_id).await {
             Ok(true) => crate::locale::text(
                 &format!("🔁 <@{user}>님이 다시 시도를 요청했어요. 곧 다시 실행해요."),
                 &format!("🔁 Retry requested by <@{user}>. It runs again shortly."),
@@ -221,9 +203,9 @@ mod tests {
             .await
             .unwrap();
         }
-        assert!(claim(&pool, "m1:resume:2").await.unwrap());
-        assert!(!claim(&pool, "m1").await.unwrap(), "a second press retries nothing");
-        assert!(!claim(&pool, "m2").await.unwrap());
+        assert!(claim_retry(&pool, "m1:resume:2").await.unwrap());
+        assert!(!claim_retry(&pool, "m1").await.unwrap(), "a second press retries nothing");
+        assert!(!claim_retry(&pool, "m2").await.unwrap());
         let (state, next_at): (String, Option<String>) = sqlx::query_as(
             "SELECT state, next_at FROM owner_turn_attempts WHERE owner_turn = 'm1'",
         )
