@@ -729,7 +729,6 @@ impl TerminalService {
                 registry.remove(&session_id);
             }
         });
-        lifecycle_rx
     }
 
     /// Whether `session_id` is served by the keeper rather than by a master this process holds.
@@ -1399,6 +1398,7 @@ impl TerminalService {
                 registry.remove(&session_id);
             }
         });
+        lifecycle_rx
     }
 
     /// Records that a recovered session's history begins **mid-stream**, so a later attach is told
