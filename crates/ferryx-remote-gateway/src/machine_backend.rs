@@ -364,6 +364,14 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// remote connection of its own. A pane it does not hold is one it cannot judge.
     fn session_is_held(&self, session_id: &str) -> bool;
 
+    /// The hub hands the supervisor on: no role pane (supervisor, channel or job) starts until
+    /// [`Self::resume_role_spawns`], and every running one is closed. Returns the panes that
+    /// could not be closed, with why. Ordinary panes and workers keep running.
+    fn stop_role_panes<'a>(&'a self) -> BoxFuture<'a, Vec<(String, String)>>;
+
+    /// Role panes may start again: this computer runs the supervisor (again).
+    fn resume_role_spawns(&self);
+
     fn subscribe_lineage(&self) -> tokio::sync::watch::Receiver<u64>;
 
     fn has_lineage_children(&self) -> bool;

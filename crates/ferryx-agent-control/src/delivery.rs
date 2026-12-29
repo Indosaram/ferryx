@@ -299,8 +299,43 @@ pub enum PaneOccupant {
     /// run over SSH from the pane): it stands for that agent once the pane has been read at all.
     Named { registry: String },
     /// This host cannot see the pane (one it does not hold, or a host without a process table
-    /// for it); only the readings decide, as they always did for such panes.
+    /// for it); only the readings decide, and a screen-only idle reading counts only once the
+    /// screen has been quiet for [`UNVERIFIED_BOOT_QUIET`].
     Unverified,
+    /// The daemon will resume this pane by itself (`resume_hold`): nothing runs in it yet.
+    Resuming,
+}
+
+/// How long the screen of a pane this host cannot see must stay unchanged before a screen-only
+/// idle reading lets text be typed: an agent that is still starting redraws.
+pub const UNVERIFIED_BOOT_QUIET: Duration = Duration::from_secs(2);
+
+fn unix_ms_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Whether a pane this host cannot see may still be starting: its newest reading is an idle
+/// screen whose last change (or, without one, the start of its idle state) lies within
+/// [`UNVERIFIED_BOOT_QUIET`]. A reading with neither time, the agent's own report, and any
+/// reading that is not idle are judged as before.
+fn unverified_may_be_booting(latest: Option<&AgentObservation>, now_ms: i64) -> bool {
+    let Some(reading) = latest else {
+        return false;
+    };
+    if reading.state != AgentControlState::Idle
+        || reading.state_source == crate::AgentStateSource::Provider
+    {
+        return false;
+    }
+    let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).unwrap_or(i64::MAX);
+    reading
+        .screen_changed_at_ms
+        .or(reading.state_since_ms)
+        .is_some_and(|changed| now_ms.saturating_sub(changed) < quiet)
 }
 
 /// The one judgement of a pane that every path typing into it asks, under the pane's input step.
@@ -478,7 +513,13 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
             }
             Some(registry.clone())
         }
-        PaneOccupant::Unverified => None,
+        PaneOccupant::Resuming => return PaneVerdict::Booting { registry: None },
+        PaneOccupant::Unverified => {
+            if unverified_may_be_booting(bus.latest(session_id).as_ref(), unix_ms_now()) {
+                return PaneVerdict::Booting { registry: None };
+            }
+            None
+        }
     };
     PaneVerdict::Agent {
         registry,
@@ -928,6 +969,58 @@ mod tests {
         ));
         // The idle reading came after the agent was first seen here: it finished starting.
         assert!(!booting(pane_verdict(&bus, "s", &detected)));
+    }
+
+    #[test]
+    fn an_unrecorded_pane_whose_screen_just_went_quiet_may_still_be_booting() {
+        let reading = |state, source, changed: Option<i64>| AgentObservation {
+            sequence: 1,
+            session_id: "s".into(),
+            state,
+            state_source: source,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some("rev".into()),
+            state_since_ms: None,
+            screen_changed_at_ms: changed,
+            read: false,
+            completed_at_ms: None,
+            last_seen_at_ms: None,
+            lease_expires_at_ms: None,
+        };
+        let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
+        let now = 100_000;
+        let fresh = reading(AgentControlState::Idle, AgentStateSource::Screen, Some(now - 10));
+        let settled = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Screen,
+            Some(now - quiet),
+        );
+        let reported = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Provider,
+            Some(now - 10),
+        );
+        let working = reading(
+            AgentControlState::Working,
+            AgentStateSource::Screen,
+            Some(now - 10),
+        );
+        assert!(unverified_may_be_booting(Some(&fresh), now));
+        assert!(!unverified_may_be_booting(Some(&settled), now));
+        assert!(!unverified_may_be_booting(Some(&reported), now));
+        assert!(!unverified_may_be_booting(Some(&working), now));
+        assert!(!unverified_may_be_booting(None, now));
+    }
+
+    #[test]
+    fn a_pane_held_for_its_resume_accepts_no_input() {
+        let bus = AgentEventBus::new(16);
+        assert!(matches!(
+            pane_verdict(&bus, "s", &PaneOccupant::Resuming),
+            PaneVerdict::Booting { registry: None }
+        ));
     }
 
     #[test]
