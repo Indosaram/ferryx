@@ -220,7 +220,10 @@ pub async fn reference_chat_queue(
         Ok(context) => context,
         Err(response) => return response.into(),
     };
-    if device.permission != DevicePermission::Control {
+    // A view-only device may read the queue, never change it.
+    if device.permission != DevicePermission::Control
+        && !matches!(body.params, ReferenceQueueParams::List)
+    {
         return reference_chat_error(
             ScopeErrorCode::Forbidden,
             "a view-only device cannot type into a pane",

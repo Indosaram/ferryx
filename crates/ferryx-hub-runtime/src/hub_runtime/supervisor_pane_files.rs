@@ -597,8 +597,9 @@ fn mentions(base: &Path, text: &str) -> Vec<Mention> {
 }
 
 /// The `detail` of a waiting message failed because the files it names are not on this computer:
-/// they were staged on the computer the supervisor moved from. The UI words it by this value.
-pub const FILES_LEFT_BEHIND: &str = "its files stayed on the computer the supervisor moved from";
+/// they were staged on the computer the supervisor moved from. The UI and messenger replies word
+/// it by this value.
+pub use ferryx_hub::supervisor::messages::FILES_LEFT_BEHIND;
 
 /// Whether `text`, waiting in `session`, names a staged file this computer does not have: by the
 /// composer's relative mention, or by a local path of whichever computer stored the message.

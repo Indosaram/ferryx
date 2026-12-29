@@ -275,21 +275,31 @@ impl ChatOp {
 
     /// Whether the op changes state. A process inside a pane may read but never mutate.
     pub fn mutates(&self) -> bool {
-        matches!(
-            self,
-            Self::CreateThread { .. }
-                | Self::CreateChildThread { .. }
-                | Self::SendTurn { .. }
-                | Self::UpsertHarness { .. }
-                | Self::DeleteHarness { .. }
-                | Self::PutMemory { .. }
-                | Self::ForgetMemory { .. }
-                | Self::OutboxDiscard { .. }
-                | Self::CancelTurn { .. }
-                | Self::UpsertMcpServer { .. }
-                | Self::DeleteMcpServer { .. }
-                | Self::ContinueThread { .. }
-        )
+        match self {
+            // Reading a pane chat (its history, prompt, payloads) changes nothing; every other
+            // pane chat request types, stops, answers or files into a session.
+            Self::SupervisorPane { request, .. } => !matches!(
+                request["kind"].as_str(),
+                Some("history" | "prompt" | "payload" | "image" | "workspaceFiles")
+            ),
+            _ => matches!(
+                self,
+                Self::CreateThread { .. }
+                    | Self::CreateChildThread { .. }
+                    | Self::SendTurn { .. }
+                    | Self::UpsertHarness { .. }
+                    | Self::DeleteHarness { .. }
+                    | Self::PutMemory { .. }
+                    | Self::ForgetMemory { .. }
+                    | Self::OutboxDiscard { .. }
+                    | Self::CancelTurn { .. }
+                    | Self::UpsertMcpServer { .. }
+                    | Self::DeleteMcpServer { .. }
+                    | Self::ContinueThread { .. }
+                    | Self::SupervisorOpenSession { .. }
+                    | Self::SupervisorChoose { .. }
+            ),
+        }
     }
 
     /// Memory ops: answered by the local memory store on every role, never forwarded.
@@ -355,4 +365,30 @@ pub enum ChatCaller {
 /// The `originMachineId` a paired device's send is recorded with.
 pub fn device_origin(device_id: &str) -> String {
     format!("device:{device_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process inside a pane may read the supervisor but never open, reconfigure or type into
+    /// a session as the owner.
+    #[test]
+    fn session_ops_that_change_a_session_mutate() {
+        let pane = |kind: &str| ChatOp::SupervisorPane {
+            session: "s".into(),
+            request: serde_json::json!({ "kind": kind }),
+        };
+        assert!(ChatOp::SupervisorOpenSession { title: "t".into() }.mutates());
+        assert!(ChatOp::SupervisorChoose {
+            session: "s".into(),
+            agent: "claude".into(),
+            model: None,
+            effort: None,
+        }
+        .mutates());
+        assert!(pane("send").mutates());
+        assert!(!pane("history").mutates());
+        assert!(!ChatOp::SupervisorSessions {}.mutates());
+    }
 }
