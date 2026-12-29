@@ -17,18 +17,19 @@ function within(path: string, root: string): boolean {
 
 /**
  * A tab needs a worktree of an open project of this computer: an SSH or paired project's tab runs
- * on that host. When the open project cannot hold the pane, the project of this computer that
- * holds its folder is opened, else the first project of this computer, else its folder is added.
+ * on that host. An open project of this computer holds the pane whatever its folder, so the owner
+ * stays where they are. Otherwise the project of this computer that holds its folder is opened,
+ * else the first project of this computer, else its folder is added (a plain folder, such as the
+ * home folder, is a project too).
  */
 export function placePane(input: {
   readonly projects: readonly RegisteredProject[];
   readonly active: RegisteredProject | null;
-  readonly activeHasWorktrees: boolean;
   /** The pane's folder, when known. */
   readonly cwd: string | null;
 }): PanePlace {
   const local = (project: RegisteredProject) => !project.target || project.target.kind === "local";
-  if (input.active && local(input.active) && input.activeHasWorktrees) return { kind: "here" };
+  if (input.active && local(input.active)) return { kind: "here" };
   const others = input.projects.filter(
     (project) => local(project) && project.workspaceId !== input.active?.workspaceId,
   );
@@ -40,6 +41,6 @@ export function placePane(input: {
     : undefined;
   const chosen = owner ?? others[0];
   if (chosen) return { kind: "switch", workspaceId: chosen.workspaceId };
-  if (cwd && !(input.active && local(input.active))) return { kind: "register", repoPath: cwd };
+  if (cwd) return { kind: "register", repoPath: cwd };
   return { kind: "none" };
 }

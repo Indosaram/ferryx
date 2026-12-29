@@ -17,6 +17,14 @@ export type OrphanAdoptionPlan = {
  * no pane here already points at it; it lands in its own worktree when this workspace knows that
  * worktree, else in the active worktree. Nothing here spawns or closes a backend session.
  */
+/**
+ * Whether queued adoptions may be planned now: only once the workspace lists a worktree to hold
+ * their tabs, or its listing failed (then the plan reports what it cannot place).
+ */
+export function adoptionCanPlan(worktreeCount: number, listingFailed: boolean): boolean {
+  return worktreeCount > 0 || listingFailed;
+}
+
 export function planOrphanAdoption(
   sessionIds: readonly string[],
   state: WorkspaceState,
