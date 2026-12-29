@@ -945,7 +945,7 @@ async fn retry(
         };
         let pool = env.pool.clone();
         super::slack::spawn_carrying_test_api(async move {
-            super::slack_turn::submit_admitted(&pool, admitted).await;
+            super::slack_turn::submit_admitted(&pool, &admitted).await;
         });
         return Ok(SlashReply::private(format!(
             "🔄 Retrying last message: `{content}`"

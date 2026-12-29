@@ -713,7 +713,7 @@ async fn a_failed_answer_shows_the_open_question_again() {
         "INSERT INTO supervisor_questions
             (question_id, supervisor_id, owner_principal, adapter, conversation_id, channel_id,
              missing, options_json, draft_json, status, created_at)
-         VALUES ('q1', ?, ?, 'slack', 'slack:C1', 'C1', 'project',
+         VALUES ('00000000-0000-4000-8000-000000000001', ?, ?, 'slack', 'slack:C1', 'C1', 'project',
                  '[{\"id\":\"p1\",\"name\":\"web\"},{\"id\":\"p2\",\"name\":\"api\"}]',
                  '{\"work\":{\"title\":\"Fix login\"}}', 'open', '2026-12-29T00:00:00Z')",
     )
@@ -727,7 +727,7 @@ async fn a_failed_answer_shows_the_open_question_again() {
         .await
         .unwrap();
     sqlx::query(
-        "UPDATE owner_answer_obligations SET answers_question = 'q1'
+        "UPDATE owner_answer_obligations SET answers_question = '00000000-0000-4000-8000-000000000001'
           WHERE adapter = 'slack' AND source_message_id = 'o1'",
     )
     .execute(&rig.pool)

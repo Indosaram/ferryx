@@ -565,9 +565,10 @@ impl Messages {
         };
         let state = answer.state();
         let result = answer.outcome();
+        let note = row.detail.as_deref();
         let reply = state.is_final().then(|| {
             let reply = reply_text(state, result.as_ref(), answer.detail.as_deref());
-            match (state, answer.detail.as_deref()) {
+            match (state, note) {
                 (MessageState::Finished, Some(note))
                     if !turn_outcome::is_explicit_silence(&reply) =>
                 {
@@ -584,7 +585,7 @@ impl Messages {
             text: row.text.clone(),
             state,
             joined: row.joined.clone(),
-            detail: answer.detail.clone(),
+            detail: note.map(str::to_owned).or_else(|| answer.detail.clone()),
             result,
             reply,
             accepted_at: row.accepted_at.clone(),
@@ -649,10 +650,18 @@ pub(super) async fn asked_again(
     Ok(Some(questions::render_stored(&mut *conn, &question).await?))
 }
 
-/// A row whose message went to the fallback agent: its reply is the fallback's.
-pub(super) async fn passed_on(conn: &mut SqliteConnection, row: &Row) -> Result<(), MessageError> {
-    sqlx::query("UPDATE supervisor_messages SET post_state = 'merged' WHERE request_id = ?")
-        .bind(&row.request_id)
+/// A row whose message went to the fallback agent: its reply is the fallback's, and its detail
+/// says which agent answered for which (the fallback's own row loses its note once typed).
+pub(super) async fn passed_on(
+    conn: &mut SqliteConnection,
+    row: &Row,
+    fallback: &Fallback,
+) -> Result<(), MessageError> {
+    sqlx::query(
+        "UPDATE supervisor_messages SET post_state = 'merged', detail = ? WHERE request_id = ?",
+    )
+    .bind(fallback.note())
+    .bind(&row.request_id)
         .execute(&mut *conn)
         .await?;
     Ok(())

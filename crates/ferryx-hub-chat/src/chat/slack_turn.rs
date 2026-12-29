@@ -788,7 +788,8 @@ fn unseen(messages: &[Value], seen: Option<&str>, admitted: &Admitted) -> Vec<(S
         .collect()
 }
 
-async fn submit_admitted(pool: &SqlitePool, admitted: &Admitted) {
+/// `admitted` waits as an ordinary message of its sender (also `/omo-retry`).
+pub async fn submit_admitted(pool: &SqlitePool, admitted: &Admitted) {
     Box::pin(hand_over(pool, admitted, false)).await;
 }
 
@@ -873,11 +874,6 @@ fn show_status(
 /// at least that turn's rights; else it waits as an ordinary message.
 pub async fn steer_admitted(pool: &SqlitePool, admitted: Admitted) {
     Box::pin(hand_over(pool, &admitted, true)).await;
-}
-
-/// `/omo-retry`: `admitted` waits as an ordinary message of its sender.
-pub async fn submit_admitted(pool: &SqlitePool, admitted: Admitted) {
-    Box::pin(hand_over(pool, &admitted, false)).await;
 }
 
 /// The supervisor session a Slack conversation's messages go to, as the message route names it,

@@ -2756,8 +2756,8 @@ impl Messages {
             .bind(&row.request_id)
             .execute(&mut *tx)
             .await?;
-            if fallback.is_some() {
-                parity::passed_on(&mut tx, row).await?;
+            if let Some(fallback) = &fallback {
+                parity::passed_on(&mut tx, row, fallback).await?;
             } else {
                 let asked = parity::asked_again(&mut tx, row, row_state).await?;
                 posted.extend(
