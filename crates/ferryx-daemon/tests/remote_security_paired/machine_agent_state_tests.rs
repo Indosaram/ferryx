@@ -1803,6 +1803,50 @@ async fn a_corrupt_intent_file_is_set_aside_and_an_unreadable_one_refuses_the_cl
     outcome.unwrap();
 }
 
+/// A read would set the damaged file aside.
+#[tokio::test]
+async fn a_list_of_this_machines_own_panes_does_not_read_the_pending_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let desktop = desktop_daemon(&fixture, root.path());
+        let sessions = desktop.session_service();
+        let project = std::fs::canonicalize(root.path())?.join("local-project");
+        std::fs::create_dir_all(&project)?;
+        desktop
+            .handle_register_workspace("local", project.to_str().expect("utf-8 path"))
+            .map_err(anyhow::Error::msg)?;
+        let own = sessions
+            .handle_spawn_requested(
+                "own-pane",
+                "local",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("new terminal: {error:?}"))?;
+        let path = sessions.close_intents_path();
+        std::fs::create_dir_all(path.parent().expect("parent"))?;
+        std::fs::write(&path, b"{")?;
+
+        let listed = crate::remote::backend::RemoteSessionBackend::list_sessions(sessions.as_ref()).await;
+        anyhow::ensure!(listed == [own], "{listed:?}");
+        anyhow::ensure!(std::fs::read(&path)? == b"{");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 #[tokio::test]
 async fn a_close_the_owner_lost_the_outcome_of_is_sent_again_under_a_new_id() {
     let root = tempfile::tempdir().unwrap();
