@@ -2913,9 +2913,13 @@ impl AgentEventBus {
 
 /// Screen + provider reading the observer publishes.
 ///
-/// A self-reported provider state is left alone. A prompt on the screen is blocked. For every
-/// unmatched screen-only reading, `quiet_elapsed` (the quiet timer, not a poll) moves Unknown
-/// to Idle. A current Working rule is positive evidence even without new output.
+/// A self-reported provider state is left alone. A prompt on the screen is blocked. For an
+/// unmatched screen-only reading of an agent whose manifest cannot recognise its ready input (no
+/// idle rule, or no known agent), `quiet_elapsed` (the quiet timer, not a poll) moves Unknown to
+/// Idle. An agent whose manifest knows its ready input stays Unknown on a quiet screen none of its
+/// rules matches (a dialog or screen no catalog knows): text is not typed into it blind (MINOR 9),
+/// and the send queue keeps the message with its reason. A current Working rule is positive
+/// evidence even without new output.
 pub fn classify_screen(
     provider: Option<&ProviderReport>,
     cols: u16,
@@ -2925,7 +2929,8 @@ pub fn classify_screen(
     quiet_elapsed: bool,
     permissions: &[ferryx_remote_chat::types::PendingPermission],
 ) -> ObservationDraft {
-    let detection = ferryx_agent_detect::default_engine().detect(
+    let engine = ferryx_agent_detect::default_engine();
+    let detection = engine.detect(
         &ferryx_agent_detect::ScreenInput {
             rows: text.lines().map(str::to_string).collect(),
             title: title.to_string(),
@@ -2962,6 +2967,9 @@ pub fn classify_screen(
             status.state,
             AgentControlState::Blocked | AgentControlState::Idle
         )
+        && !agent
+            .as_deref()
+            .is_some_and(|agent| engine.knows_ready_input(agent))
     {
         status.state = AgentControlState::Idle;
         status.source = AgentStateSource::Screen;
@@ -3425,6 +3433,26 @@ mod tests {
         assert_eq!(held.state, AgentControlState::Working);
         assert_eq!(held.state_source, AgentStateSource::Provider);
         assert_eq!(held.tier, AgentTier::Native);
+    }
+
+    /// MINOR 9: a quiet screen none of claude's rules matches (a dialog no catalog knows) is no
+    /// evidence that claude takes input, so it stays Unknown and is not typed into; an agent whose
+    /// manifest has no idle rule (droid) still settles to Idle on the quiet timer. On a397207f2
+    /// both read Idle after the quiet time.
+    #[test]
+    fn a_quiet_unknown_screen_is_idle_only_for_an_agent_that_cannot_show_its_ready_input() {
+        let screen_of = |agent: &str| ProviderReport {
+            agent: Some(agent.into()),
+            state: "unknown".into(),
+            self_reported: false,
+            detail: None,
+            outcome: None,
+        };
+        let claude = classify_screen(Some(&screen_of("claude")), 80, 24, "hello", "", true, &[]);
+        assert_eq!(claude.state, AgentControlState::Unknown);
+        let droid = classify_screen(Some(&screen_of("droid")), 80, 24, "hello", "", true, &[]);
+        assert_eq!(droid.state, AgentControlState::Idle);
+        assert_eq!(droid.state_source, AgentStateSource::Screen);
     }
 
     #[test]
