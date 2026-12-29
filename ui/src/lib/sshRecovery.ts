@@ -56,6 +56,24 @@ export const SSH_PAUSED_PROBE_INTERVAL_MS = 30_000;
  */
 export const SSH_MISSING_CONFIRMATIONS = 2;
 
+export type LastSessionAnswer =
+  | { kind: "running"; sessionId: string; replacement?: NonNullable<PairedSessionStatus["replacement"]> }
+  | { kind: "ended" | "expired" | "legacyLost" | "unknown" };
+
+/** What became of the session an SSH pane had before it was saved without one. */
+export async function askAboutLastSession(
+  sessionId: string, readStatus: (id: string) => Promise<RemoteSessionStatusResponse> = getTerminalRemoteStatus,
+): Promise<LastSessionAnswer> {
+  const { details, paired, legacyDirectSsh } = await readStatus(sessionId);
+  if (paired?.replacement) return { kind: "running", sessionId: paired.replacement.sessionId, replacement: paired.replacement };
+  if (paired?.endedOnTarget) return { kind: "ended" };
+  const state = details?.state ?? paired?.state;
+  if (state === "expired") return { kind: "expired" };
+  // Not known to be over: ordinary recovery follows it from here.
+  if (state) return { kind: "running", sessionId };
+  return { kind: legacyDirectSsh ? "legacyLost" : "unknown" };
+}
+
 /** Subscribe first; status snapshots may never overwrite a newer stream observation. */
 export function startSshRecovery(options: {
   sessions: TerminalSession[];

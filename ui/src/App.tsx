@@ -155,7 +155,7 @@ import {
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
 import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
-import { machineLossCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
+import { machineLossCount, machineRefusalCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
 import { usePairedHostReachability } from "./lib/pairedHostReachability";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
@@ -317,7 +317,7 @@ import {
 } from "./lib/types";
 import { countWorktreePanes, endWorktreePanes } from "./lib/endWorktreePanes";
 import { staticTabLabel } from "./lib/tabTitle";
-import { askSshMachineAgain, WORKTREE_PANES_UNKNOWN } from "./lib/unusedSession";
+import { adoptUnshownTerminal, askSshMachineAgain, WORKTREE_PANES_UNKNOWN } from "./lib/unusedSession";
 import type { TerminalActivity } from "./lib/activity";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
 import { useTerminalSettings } from "./lib/terminalSettings";
@@ -2184,12 +2184,13 @@ function WorkspaceApp({
           // An answer without worktrees must not become a listing that names only the root.
           listWorktrees: async (workspaceId: string) => {
             const lossCount = sshContactKey ? machineLossCount(sshContactKey) : 0;
+            const refusalCount = sshContactKey ? machineRefusalCount(sshContactKey) : 0;
             const listed = await listWorktrees(workspaceId).catch((error: unknown) => {
               if (sshContactKey) noteMachineFailure(sshContactKey, error, lossCount);
               keepListingFailure(workspaceId, error);
               throw error;
             });
-            if (sshContactKey) noteMachineAnswered(sshContactKey, lossCount);
+            if (sshContactKey) noteMachineAnswered(sshContactKey, lossCount, refusalCount);
             endListingFailure(workspaceId);
             return listed.length > 0 ? sshProjectWorktrees(activeProject, listed) : listed;
           },
@@ -2929,6 +2930,11 @@ function WorkspaceApp({
       return replaceExitedShellSession(sessionId, {
         getSessions: () => stateRef.current.sessions,
         dispatch: dispatchWorkspaceAction,
+        adopt: (pane, claim) => adoptUnshownTerminal(pane, {
+          worktreePaths: stateRef.current.worktrees.map((worktree) => worktree.path),
+          getSessions: () => stateRef.current.sessions,
+          claim,
+        }),
         // Restart reuses the mounted pane, so its measured viewport sizes the new PTY.
         spawn: async (request, options) => {
           const grid = await measureInitialGeometry({ kind: "session", sessionId }).catch(() => null);

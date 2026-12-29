@@ -1,4 +1,5 @@
 import { OWNER_ENDED_REASON } from "./paneContinuity";
+import { LAST_SESSION_ASKED, TERMINAL_UNCONFIRMED } from "./recoveryReasonCopy";
 import { hasValidProjectTarget } from "./projectIdentity";
 import { localSplitIntent } from "./localSplitLifecycle";
 import { createLayoutState, normalizeLayout, pruneTabWithoutSessions } from "../state/layout";
@@ -966,12 +967,17 @@ export function deserializeWorkspaceState(
       reconnectRequestId: null,
       ...(isRemoteGone
         ? {}
+        : isSshSession && !persistedBackendSessionId && sess.continuity?.reason === OWNER_ENDED_REASON
+        ? { lifecycle: "exited" as const, remoteConnectionState: "expired" as const }
+        : isSshSession && !persistedBackendSessionId && realPublicationBackendId(sess.lastBackendSessionId)
+        // The pane had this terminal; what became of it is asked before anything is said.
+        ? { lifecycle: "exited" as const, recoveryState: { phase: "recovering" as const, reason: LAST_SESSION_ASKED } }
         : isSshSession && !persistedBackendSessionId
-        // No backend was ever saved: nothing runs that an older version could have started.
+        // No id was saved, but a terminal may run whose start was not saved in time.
         ? {
             lifecycle: "exited" as const,
             remoteConnectionState: "disconnected" as const,
-            recoveryState: { phase: "startFailed" as const, reason: sess.startFailure ?? "No terminal was started here." },
+            recoveryState: { phase: "startFailed" as const, reason: sess.startFailure ?? TERMINAL_UNCONFIRMED },
           }
         : isSshSession || isPairedSession
         ? { remoteConnectionState: persistedBackendSessionId ? "reconnecting" : "legacyLost" }

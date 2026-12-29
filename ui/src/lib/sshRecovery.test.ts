@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { coalesceListCalls, SSH_AUTO_RETRY_LIMIT, SSH_MISSING_CONFIRMATIONS, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./sshRecovery";
+import { askAboutLastSession, coalesceListCalls, SSH_AUTO_RETRY_LIMIT, SSH_MISSING_CONFIRMATIONS, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./sshRecovery";
 import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPersistence";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { createLayoutState } from "../state/layout";
@@ -264,6 +264,18 @@ describe("SSH recovery", () => {
     expect(onError).not.toHaveBeenCalled();
     expect(dispatch.mock.calls.at(-1)?.[0]).toMatchObject({ type: "SESSION_REMOTE_STATUS", status: { sessionId: "stable", state: "missing" } });
     recovery.stop();
+  });
+
+  it.each([
+    ["the end its machine recorded", { state: "expired" as const, endedOnTarget: "ended" as const }, { kind: "ended" }],
+    ["an expired session", { state: "expired" as const }, { kind: "expired" }],
+    ["a session that still runs", { state: "connected" as const }, { kind: "running", sessionId: "last" }],
+    ["a session nobody knows", null, { kind: "unknown" }],
+  ])("tells %s from the others when asked about a pane's last session", async (_case, answer, expected) => {
+    const paired = answer && { generation: 0, failure: null, ...answer };
+    await expect(askAboutLastSession("last", async () => ({
+      type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired,
+    }))).resolves.toEqual(expected);
   });
 
   it("does not retry a legacy direct SSH session", async () => {

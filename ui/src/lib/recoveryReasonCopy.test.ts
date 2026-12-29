@@ -37,6 +37,7 @@ describe("recoveryReasonCopy", () => {
     expect(outdated).toContain("2026.1216.1");
     expect(outdated).toContain("2026.1217.1");
     expect(spawnFailureReason({ code: "IO_ERROR", message: "Disk full" })).toBe("Disk full");
+    for (const message of ["", "IO_ERROR"]) expect(spawnFailureReason({ code: "IO_ERROR", message })).toBe("Something went wrong. Try again.");
   });
 
   it("explains a failed Ferryx install by its stage, and by the installer's error otherwise", () => {
@@ -46,7 +47,7 @@ describe("recoveryReasonCopy", () => {
     expect(new Set(staged).size).toBe(staged.length);
     expect(staged).not.toContain("raw");
     expect(reason({ stage: "install", stderrTail: "progress\nError: no space left\n    hint" })).toContain("no space left");
-    expect(reason({ stage: "install", exitCode: 126, stderrTail: "refused by the server\n" })).toContain("refused by the server");
+    expect(reason({ stage: "install", exitCode: 126, stderrTail: "/home/ann/.token: refused\n" })).toBe("Ferryx couldn't be installed on this machine.");
     expect(reason({ stage: "install", stderrTail: "" })).not.toContain("raw");
   });
 

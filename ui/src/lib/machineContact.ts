@@ -14,6 +14,8 @@ const answered = new Set<string>();
 const unreachable = new Set<string>();
 /** Machines that refused the last login of a request: every further one can lock the person out. */
 const loginRefused = new Set<string>();
+/** How often a machine refused a login. */
+const refusals = new Map<string, number>();
 /** How often a machine did what it was asked; a refusal does not count. */
 const successes = new Map<string, number>();
 /** How often the panes of a machine lost it. */
@@ -39,10 +41,13 @@ export function noteMachineAsked(key: string, machineKey = key): void {
 
 /**
  * Records that a request to the machine succeeded. One sent before the panes lost the machine
- * (`lossCount`: `machineLossCount` when it was sent) does not prove that it is still there.
+ * (`lossCount`: `machineLossCount` when it was sent) does not prove that it is still there, and
+ * one sent before a refused login (`refusalCount`: `machineRefusalCount` then) does not lift it.
  */
-export function noteMachineAnswered(key: string, lossCount = machineLossCount(key)): void {
-  loginRefused.delete(key);
+export function noteMachineAnswered(
+  key: string, lossCount = machineLossCount(key), refusalCount = machineRefusalCount(key),
+): void {
+  if (refusalCount === machineRefusalCount(key)) loginRefused.delete(key);
   if (lossCount === machineLossCount(key)) notePaneAnswered(key);
 }
 
@@ -57,6 +62,9 @@ export const machineSuccessCount = (key: string): number => successes.get(key) ?
 
 /** Changes whenever the panes of a machine lose it, so a late answer can be told from a new one. */
 export const machineLossCount = (key: string): number => paneLosses.get(key) ?? 0;
+
+/** Changes whenever a machine refuses a login, so a success sent before that can be told from a new one. */
+export const machineRefusalCount = (key: string): number => refusals.get(key) ?? 0;
 
 function noteMachineHeard(key: string): void {
   answered.add(key);
@@ -88,7 +96,9 @@ export function notePaneLoss(key: string): void {
 
 /** Remembers a refused login, however late its answer is. */
 export function noteLoginRefusal(key: string, error: unknown): void {
-  if (isLoginRefused(toIpcError(error))) loginRefused.add(key);
+  if (!isLoginRefused(toIpcError(error))) return;
+  loginRefused.add(key);
+  refusals.set(key, machineRefusalCount(key) + 1);
 }
 
 /** Records how a request to the machine failed: a refusal is an answer too, unless it is a late one. */
@@ -122,6 +132,7 @@ export function resetMachineContactForTests(): void {
   answered.clear();
   unreachable.clear();
   loginRefused.clear();
+  refusals.clear();
   successes.clear();
   paneLosses.clear();
   notify();

@@ -48,6 +48,13 @@ const SSH_ROUTE_COPY: Record<string, string> = {
   SSH_DAEMON_NOT_RUNNING: "Ferryx isn't running on this machine and couldn't be started. Start Ferryx on it, then retry.",
 };
 
+/** The reason of an SSH pane while the machine is asked what became of its last session. */
+export const LAST_SESSION_ASKED = "owner_unknown";
+
+/** An SSH pane that is not connected while nobody could say what became of its terminal, or whether it had one. */
+export const TERMINAL_UNCONFIRMED =
+  "Ferryx doesn't know what became of this pane's terminal. It looks for a running one on the machine before it starts a new one.";
+
 /** What the user can do about each `details.stage` of SSH_NODE_INSTALL_FAILED. */
 const SSH_INSTALL_STAGE_COPY: Record<string, string> = {
   release: "This Ferryx build isn't published, and no release to install instead could be found. Check this computer's internet connection, then retry.",
@@ -57,12 +64,13 @@ const SSH_INSTALL_STAGE_COPY: Record<string, string> = {
   verify: "Ferryx was installed on this machine, but this app can't use that version.",
 };
 
+/** Any other output of the installer may hold a path or a secret, so it is only in the copied details. */
 function sshInstallFailureReason(details: Record<string, unknown> | undefined): string {
   const known = typeof details?.stage === "string" ? SSH_INSTALL_STAGE_COPY[details.stage] : undefined;
   if (known) return known;
   const stderr = typeof details?.stderrTail === "string" ? details.stderrTail : "";
   const lines = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
-  const cause = lines.filter((line) => line.startsWith("Error: ")).at(-1)?.slice("Error: ".length) ?? lines.at(-1);
+  const cause = lines.filter((line) => line.startsWith("Error: ")).at(-1)?.slice("Error: ".length);
   return `Ferryx couldn't be installed on this machine${cause ? `: ${cause}` : "."}`;
 }
 
@@ -73,7 +81,10 @@ function sshInstallFailureReason(details: Record<string, unknown> | undefined): 
 export function spawnFailureReason(error: { code: string; message: string; details?: Record<string, unknown> }): string {
   if (error.code === "SSH_NODE_INSTALL_FAILED") return sshInstallFailureReason(error.details);
   const copy = SSH_ROUTE_COPY[error.code];
-  if (!copy) return error.message.trim() || error.code;
+  if (!copy) {
+    const message = error.message.trim();
+    return message && message !== error.code ? message : REASON_COPY[error.code] ?? "Something went wrong. Try again.";
+  }
   const running = error.details?.runningVersion;
   const installed = error.details?.installedVersion;
   if (error.code === "SSH_DAEMON_UPGRADE_REQUIRED" && typeof running === "string" && typeof installed === "string") {

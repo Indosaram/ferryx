@@ -5,7 +5,7 @@ import {
   onWorktreeChanged as defaultOnWorktreeChanged,
   registerProject as defaultRegisterProject,
 } from "../lib/tauri";
-import { machineLossCount, noteMachineAnswered, noteMachineFailure, onMachineReturned, sshMachineKey } from "../lib/machineContact";
+import { machineLossCount, machineRefusalCount, noteMachineAnswered, noteMachineFailure, onMachineReturned, sshMachineKey } from "../lib/machineContact";
 import type { RegisteredProject, Worktree, WorktreeChangedPayload } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
 import { projectRootWorktree as plainRootWorktree, sshProjectWorktrees } from "../lib/projectIdentity";
@@ -66,9 +66,10 @@ async function listSshProject(
 ): Promise<{ worktrees: Worktree[] } | { error: unknown }> {
   const key = sshMachineKey(hostId);
   const lossCount = machineLossCount(key);
+  const refusalCount = machineRefusalCount(key);
   try {
     const listed = await services.listWorktrees(project.workspaceId);
-    noteMachineAnswered(key, lossCount);
+    noteMachineAnswered(key, lossCount, refusalCount);
     return { worktrees: sshProjectWorktrees(project, listed) };
   } catch (error) {
     switchDebug("inactive-worktrees.error", { workspaceId: project.workspaceId, error: String(error) });

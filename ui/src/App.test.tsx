@@ -983,7 +983,7 @@ describe("App project workspace flow", () => {
     };
     toastMocks.error.mockClear();
     render(<App />);
-    const text = "Ferryx couldn't be installed on this machine: refused by the server";
+    const text = "Ferryx couldn't be installed on this machine.";
     await vi.waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith(text, expect.anything()));
     const options = toastMocks.error.mock.calls.find(([title]) => title === text)?.[1];
     expect(options).not.toHaveProperty("description");

@@ -4,9 +4,10 @@ import { remoteHostStore } from "../state/remoteHostStore";
 import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
 import { findListedProject, listedProjects } from "./effectiveProjects";
 import { createPairedDaemonProjectAdapter, PairedOperationError, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
+import { nativePairedHostCommands, pairedHostInventory } from "./pairedHostInventory";
 import { paneContinuitySupport } from "./paneContinuity";
 import { switchDebug } from "./switchDebug";
-import { layoutGetCurrent, toIpcError } from "./tauri";
+import { describeTerminal, layoutGetCurrent, pairedTerminalReattach, toIpcError, type SpawnTerminalResult } from "./tauri";
 import type { RegisteredProject, TerminalSession, Worktree } from "./types";
 import { withTimeout } from "./withTimeout";
 
@@ -161,10 +162,71 @@ export async function hasSharedTerminals(
     const layout = await withTimeout(reading, WORKTREE_PANES_TIMEOUT_MS, "Shared layout read");
     return layout !== null && hasTerminals(layout);
   } catch (error) {
-    const { code, message } = toIpcError(error);
-    // An older local daemon never says it, so waiting for its answer would keep the worktree shut.
-    if (code === "DAEMON_UPGRADE_REQUIRED") return false;
-    throw { code: WORKTREE_PANES_UNKNOWN, message: WORKTREE_PANES_UNKNOWN_COPY, details: { cause: code, reason: message } };
+    refuseUnlessOlderDaemon(error);
+    return false;
+  }
+}
+
+function refuseUnlessOlderDaemon(error: unknown): void {
+  const { code, message } = toIpcError(error);
+  // An older local daemon never says it, so waiting for its answer would keep the worktree shut.
+  if (code === "DAEMON_UPGRADE_REQUIRED") return;
+  throw { code: WORKTREE_PANES_UNKNOWN, message: WORKTREE_PANES_UNKNOWN_COPY, details: { cause: code, reason: message } };
+}
+
+/** The Ferryx on an SSH machine; null when the machine has none. Ask for its current layout first: that links it. */
+async function linkedOwner(sshHostId: string): Promise<PairedDaemonProjectAdapter | null> {
+  const linked = (await nativePairedHostCommands.list()).find((host) => host.sshHostId === sshHostId);
+  if (!linked) return null;
+  const { hostId, generation } = linked;
+  if (remoteHostStore.getState().hosts[hostId]?.generation !== generation) await pairedHostInventory.refresh();
+  return createPairedDaemonProjectAdapter({ hostId, generation });
+}
+
+/**
+ * Attaches to a terminal that runs in the worktree of an SSH pane while no pane shows it, such as
+ * one whose id was never saved. Null when the machine lists none or has no Ferryx to ask.
+ * Rejects with {@link WORKTREE_PANES_UNKNOWN} when it does not say so in time.
+ */
+export async function adoptUnshownTerminal(place: SessionPlace, options: {
+  worktreePaths: readonly string[];
+  getSessions: () => Readonly<Record<string, TerminalSession>>;
+  /** Reserves the terminal for the caller; false when another caller has it. */
+  claim: (backendSessionId: string) => boolean;
+}): Promise<SpawnTerminalResult | null> {
+  const project = findListedProject(place.workspaceId);
+  if (project?.target?.kind !== "ssh") return null;
+  const { hostId } = project.target;
+  const worktreePath = place.worktreePath || undefined;
+  const worktreeKey = wireWorktreeKey(
+    { path: worktreePath ?? project.repoRoot, ...(place.worktree ? { identity: place.worktree } : {}) }, project.repoRoot,
+  ) ?? "main";
+  const ask = async () => {
+    await layoutGetCurrent(place.workspaceId, worktreeKey);
+    const owner = await linkedOwner(hostId);
+    return owner && { owner, listed: await owner.sessions() };
+  };
+  try {
+    const answer = await withTimeout(ask(), WORKTREE_PANES_TIMEOUT_MS, "Terminal list read");
+    if (!answer) return null;
+    const { owner, listed: { sessions, completeness } } = answer;
+    const rows = ownerLayoutSessions(sessions, worktreeKey, project.repoRoot, worktreePath, options.worktreePaths);
+    for (const [index, row] of rows.entries()) {
+      if (!row.inWorktree || !row.running || row.background) continue;
+      const { target, cwd, cols, rows: lines } = sessions[index];
+      const sessionId = await pairedTerminalReattach({ ...owner.context, target });
+      if (isShownInPane(sessionId, options.getSessions()) || !options.claim(sessionId)) continue;
+      const incarnation = (await describeTerminal(sessionId))?.incarnation ?? null;
+      return {
+        sessionId, daemonEpoch: target.daemonEpoch,
+        session: { sessionId, cwd: cwd.startsWith("/") ? cwd : null, cols, rows: lines, running: true, incarnation },
+      };
+    }
+    if (completeness !== "complete") throw new Error("The machine could not list all its terminals");
+    return null;
+  } catch (error) {
+    refuseUnlessOlderDaemon(error);
+    return null;
   }
 }
 

@@ -191,6 +191,7 @@ import { noteMachineAnswered, noteMachineUnreachable, resetMachineContactForTest
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
 import { getWorkspaceRestoreStatus, resetWorkspaceRestore, setWorkspaceRestoreStatus } from "./state/workspaceRestore";
 import { saveGeneralSettings } from "./lib/generalSettings";
+import { nativePairedHostCommands } from "./lib/pairedHostInventory";
 import { remoteHostStore } from "./state/remoteHostStore";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
 import { clearHmrWorkspaceState } from "./state/hmrWorkspaceState";
@@ -251,6 +252,7 @@ beforeEach(() => {
   native.closeTerminal.mockResolvedValue(undefined);
   native.watchDagProject.mockImplementation(async (projectPath: string) => ({ projectPath, runs: [] }));
   native.layoutGetCurrent.mockResolvedValue(null);
+  vi.spyOn(nativePairedHostCommands, "list").mockResolvedValue([]);
   native.spawnTerminal.mockResolvedValue("backend-new");
   native.spawnTerminalDetailed.mockImplementation(async (request: { cwd?: string }) => {
     const id = `backend-${native.spawnTerminalDetailed.mock.calls.length}`;
@@ -1891,6 +1893,30 @@ describe("App SSH project lifecycle", () => {
     expect(latest.workspaces[remote.workspaceId].terminalSessions["saved-session"]).toMatchObject({
       localSessionId: "saved-session", backendSessionId: "old-backend", cwd: remote.repoRoot,
     });
+  });
+
+  it.each([
+    ["shows the end its machine recorded", { state: "expired" as const, endedOnTarget: "ended" as const }, { backendSessionId: null, recoveryState: { phase: "exited" } }],
+    ["follows it when it still runs", { state: "connected" as const }, { backendSessionId: "last-backend", recoveryState: null }],
+  ])("asks what became of a restored SSH pane's last terminal and %s", async (_case, answer, expected) => {
+    native.isTauriRuntime.mockReturnValue(true);
+    native.getTerminalRemoteStatus.mockResolvedValue({
+      type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { generation: 1, failure: null, ...answer },
+    });
+    native.loadSession.mockResolvedValue({
+      version: 2, timestamp: 1, activeWorkspaceId: remote.workspaceId,
+      workspaces: { [remote.workspaceId]: {
+        ...remote,
+        worktrees: [{ path: remote.repoRoot, branch: "", head: "", isMain: true, isLocked: false }],
+        activeWorktreePath: remote.repoRoot,
+        layout: { tabs: [{ id: "saved-tab", label: "shell", sessionId: "saved-session" }], activeTabId: "saved-tab", splitMode: "none", primaryTabId: "saved-tab", secondaryTabId: null },
+        terminalSessions: { "saved-session": { sessionId: "saved-session", localSessionId: "saved-session", backendSessionId: null, lastBackendSessionId: "last-backend", lifecycle: "exited", cwd: remote.repoRoot, worktreePath: remote.repoRoot, createdAt: 1 } },
+      } },
+    });
+    await mount();
+    await waitFor(() => expect(native.sessions["saved-session"]).toMatchObject(expected));
+    expect(native.getTerminalRemoteStatus).toHaveBeenCalledWith("last-backend");
+    expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
 
   it("closing the last SSH tab needs no confirmation, keeps it until the close is accepted without auto-reconnecting, and persists the empty layout", async () => {

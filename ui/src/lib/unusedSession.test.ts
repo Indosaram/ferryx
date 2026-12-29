@@ -5,9 +5,10 @@ import { remoteHostKey, remoteHostStore } from "../state/remoteHostStore";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import type { WorkspaceState } from "../state/workspaceStore";
 import { setEffectiveProjects } from "./effectiveProjects";
-import { layoutGetCurrent, type RegisteredProject } from "./tauri";
+import { describeTerminal, layoutGetCurrent, type RegisteredProject } from "./tauri";
+import type { TerminalSession } from "./types";
 import { resetPaneContinuitySupport } from "./paneContinuity";
-import { askSshMachineAgain, closeUnusedSession, readSharedLayout, sharedLayoutShows } from "./unusedSession";
+import { adoptUnshownTerminal, askSshMachineAgain, closeUnusedSession, readSharedLayout, sharedLayoutShows } from "./unusedSession";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
@@ -18,6 +19,7 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 vi.mock("./tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./tauri")>()),
   layoutGetCurrent: vi.fn(),
+  describeTerminal: vi.fn(),
 }));
 
 const place = { workspaceId: "ws", worktree: { wsId: "ws", slug: "feat-1" }, worktreePath: "/repo/feat-1" };
@@ -177,6 +179,52 @@ describe("closeUnusedSession", () => {
     it("has no layout from an owner without shared layouts", async () => {
       serve({ capabilities: ["sessionsV1"] });
       await expect(read()).resolves.toBeNull();
+    });
+
+    describe("reached over SSH", () => {
+      const sshWorkspace = "ssh:project";
+      const listed = { capabilities: ["terminalCreateV1"], sessions: [{ id: "elsewhere", cwd: "/other" }, here] };
+      function connect(answer: Parameters<typeof serve>[0], linked = true) {
+        serve(answer);
+        const operate = ipc.invoke.getMockImplementation()!;
+        ipc.invoke.mockImplementation(async (command: string, args: { descriptor: { target: { sessionId: string } } }) => {
+          if (command === "paired_host_list") return linked ? [{ hostId, generation: "7", sshHostId: "server" }] : [];
+          if (command === "cmd_paired_terminal_reattach") return `daemon-session:${args.descriptor.target.sessionId}`;
+          if (command === "paired_host_operation") return operate(command, args);
+          throw { code: "NOT_FOUND", message: command };
+        });
+        vi.mocked(describeTerminal).mockImplementation(async (sessionId) => ({ sessionId, incarnation: "life", cols: 80, rows: 24, running: true }));
+        vi.mocked(layoutGetCurrent).mockResolvedValue(layout(null));
+        setEffectiveProjects([{ workspaceId: sshWorkspace, repoRoot: "/repo", target: { kind: "ssh", hostId: "server" } }]);
+      }
+      const adopt = (shown: Record<string, TerminalSession> = {}) => adoptUnshownTerminal(
+        { workspaceId: sshWorkspace, worktree: null, worktreePath: "/repo" },
+        { worktreePaths: ["/repo"], getSessions: () => shown, claim: () => true },
+      );
+
+      it("attaches to a terminal of the worktree that no pane shows", async () => {
+        connect(listed);
+        await expect(adopt()).resolves.toMatchObject({ sessionId: "daemon-session:here", daemonEpoch: "7", session: { cwd: "/repo", running: true, incarnation: "life" } });
+      });
+
+      it("leaves a terminal alone that a pane shows", async () => {
+        connect(listed);
+        const shown = { id: "other", workspaceId: sshWorkspace, backendSessionId: "daemon-session:here", lifecycle: "running" } as TerminalSession;
+        await expect(adopt({ other: shown })).resolves.toBeNull();
+      });
+
+      it("finds nothing to attach to on a server without Ferryx", async () => {
+        connect(listed, false);
+        await expect(adopt()).resolves.toBeNull();
+      });
+
+      it("does not take a silent machine or an incomplete list for an empty worktree", async () => {
+        connect({ ...listed, sessions: [], completeness: "partial" });
+        await expect(adopt()).rejects.toMatchObject({ code: "WORKTREE_PANES_UNKNOWN" });
+        connect(listed);
+        vi.mocked(layoutGetCurrent).mockRejectedValue({ code: "MACHINE_SERVICE_UNAVAILABLE", message: "" });
+        await expect(adopt()).rejects.toMatchObject({ code: "WORKTREE_PANES_UNKNOWN" });
+      });
     });
 
     const settle = () => closeUnusedSession("proxy-late", { place: { ...place, workspaceId }, getSessions: () => ({}), close });

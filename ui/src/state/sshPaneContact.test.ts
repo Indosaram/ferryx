@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { isMachineOffline, machineLossCount, noteMachineAnswered, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
+import { canAskMachine, isMachineOffline, machineLossCount, machineRefusalCount, noteMachineAnswered, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
 import { OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { pairedRecoveryStatus } from "../lib/sshRecovery";
 import type { PairedSessionStatus, RegisteredProject, TerminalSession } from "../lib/types";
@@ -269,6 +269,16 @@ it("does not log in by itself after a refused login until a request of the perso
   noteMachineAnswered(key);
   closeLostPane();
   expect(listWorktrees).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a refused login when a request sent before it succeeds late", () => {
+  const key = sshMachineKey("build");
+  const [lossCount, refusalCount] = [machineLossCount(key), machineRefusalCount(key)];
+  noteMachineFailure(key, { code: "IO_ERROR", message: "failed", details: { exitCode: 255, stderr: "Permission denied (publickey)." } });
+  noteMachineAnswered(key, lossCount, refusalCount);
+  expect(canAskMachine(key)).toBe(false);
+  noteMachineAnswered(key, lossCount, machineRefusalCount(key));
+  expect(canAskMachine(key)).toBe(true);
 });
 
 it("remembers a refused login that is told only after a newer loss", async () => {

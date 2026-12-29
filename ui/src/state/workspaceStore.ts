@@ -37,8 +37,8 @@ import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { listedProjects } from "../lib/effectiveProjects";
-import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "../lib/sshRecovery";
-import { spawnFailureReason } from "../lib/recoveryReasonCopy";
+import { askAboutLastSession, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery, type LastSessionAnswer } from "../lib/sshRecovery";
+import { LAST_SESSION_ASKED, spawnFailureReason, TERMINAL_UNCONFIRMED } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
 import { beginConversationAttempt } from "../lib/agentReconnect";
@@ -1185,6 +1185,8 @@ export type WorkspaceAction =
   | { type: "SESSION_REMOTE_STATUS"; status: import("../lib/types").SshRecoveryStatus; daemonEpoch?: string | null }
   /** SSH auto recovery stopped dialing this backend after `SSH_AUTO_RETRY_LIMIT` attempts, or resumed. */
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
+  /** What became of the last session of an SSH pane that was restored without a running one. */
+  | { type: "LAST_SESSION_ANSWERED"; sessionId: string; lastBackendSessionId: string; answer: Exclude<LastSessionAnswer["kind"], "running"> }
   /** The owning daemon confirmed this exact remote backend gone (paired affirmative exit/expiry). */
   | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string; endRecorded?: boolean }
   | {
@@ -2422,6 +2424,38 @@ function useWorkspaceStoreCore({
       recovery.stop();
     };
   }, [sshRecoveryKey, dispatch]);
+
+  const askedLastSessions = useMemo(
+    () => Object.values(renderedState.sessions).filter((session) => askedLastSession(session) !== null)
+      .map((session) => session.id).sort().join("\n"),
+    [renderedState.sessions],
+  );
+  useEffect(() => {
+    if (!tauriIpc.isTauriRuntime() || !askedLastSessions) return;
+    for (const sessionId of askedLastSessions.split("\n")) {
+      const lastBackendSessionId = askedLastSession(stateRef.current.sessions[sessionId]);
+      if (lastBackendSessionId === null) continue;
+      void askAboutLastSession(lastBackendSessionId).catch((error: unknown): LastSessionAnswer => {
+        console.warn("Could not ask what became of an SSH session:", error);
+        return { kind: "unknown" };
+      }).then((answer) => {
+        // The person may have opened a new shell in the pane meanwhile.
+        if (askedLastSession(stateRef.current.sessions[sessionId]) !== lastBackendSessionId) return;
+        if (answer.kind !== "running") {
+          dispatch({ type: "LAST_SESSION_ANSWERED", sessionId, lastBackendSessionId, answer: answer.kind });
+          return;
+        }
+        const { replacement } = answer;
+        dispatch({
+          type: "REBIND_SESSION_BACKEND", sessionId, backendSessionId: answer.sessionId, recoveryKey: null,
+          clearAgent: replacement?.continuity?.state === "interrupted" || replacement?.continuity?.state === "failed",
+          ...(replacement ? {
+            daemonEpoch: replacement.daemonEpoch, incarnation: replacement.incarnation, continuity: replacement.continuity ?? null,
+          } : {}),
+        });
+      });
+    }
+  }, [askedLastSessions, dispatch]);
 
   const splitController = useCallback(
     (session: LocalSplitSession) => {
@@ -5940,6 +5974,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           : {}),
       } } };
     }
+    case "LAST_SESSION_ANSWERED": {
+      const session = state.sessions[action.sessionId];
+      if (!session || askedLastSession(session) !== action.lastBackendSessionId) return state;
+      const { recoveryState: _asked, ...rest } = session;
+      const answered: Partial<TerminalSession> = action.answer === "ended"
+        ? { recoveryState: { phase: "exited", reason: "remote_session_gone" } }
+        : action.answer === "unknown"
+        ? { remoteConnectionState: "disconnected", recoveryState: { phase: "startFailed", reason: TERMINAL_UNCONFIRMED } }
+        : { remoteConnectionState: action.answer };
+      return { ...state, sessions: { ...state.sessions, [session.id]: { ...rest, ...answered } } };
+    }
     case "REMOTE_SESSION_GONE": {
       const session = state.sessions[action.sessionId];
       if (!session || session.backendSessionId !== action.backendSessionId ||
@@ -6817,6 +6862,15 @@ function isSessionActivelyObserved(state: WorkspaceState, tabId: string, session
     return Boolean(leafId && leafId === tabLayout.activeLeafId);
   }
   return true;
+}
+
+/** The last session of an SSH pane while its machine is asked what became of it; null otherwise. */
+function askedLastSession(session: TerminalSession | undefined): string | null {
+  if (!session || !isRemoteWorkspaceId(session.workspaceId) || session.backendSessionId !== null) return null;
+  const { recoveryState } = session;
+  return recoveryState?.phase === "recovering" && recoveryState.reason === LAST_SESSION_ASKED
+    ? session.lastBackendSessionId ?? null
+    : null;
 }
 
 /**

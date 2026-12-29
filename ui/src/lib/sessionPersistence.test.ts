@@ -6,6 +6,7 @@ import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { saveBrowserSettings } from "./browserSettings";
 import { resetSessionLifecycleForTests, restoreSessionRecentScrollback } from "./sessionLifecycle";
 import { buildResumeArgv } from "./agentResume";
+import { LAST_SESSION_ASKED, TERMINAL_UNCONFIRMED } from "./recoveryReasonCopy";
 import { REPLACEMENT_LOOKUP_DEADLINE_MS, resolveReplacedSessions } from "./localPaneRebind";
 import {
   deserializeWorkspaceState,
@@ -230,7 +231,26 @@ describe("sessionPersistence v3 serialization and migration", () => {
     });
     delete saved.workspaces["ssh:plain"].terminalSessions["sess-1"].startFailure;
     expect(deserializeWorkspaceState("ssh:plain", saved, [])?.sessions["sess-1"].recoveryState)
-      .toEqual({ phase: "startFailed", reason: "No terminal was started here." });
+      .toEqual({ phase: "startFailed", reason: TERMINAL_UNCONFIRMED });
+  });
+
+  it("asks what became of the last terminal of an SSH pane before it says anything about it", () => {
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"],
+      backendSessionId: null, lastBackendSessionId: "daemon-session:last", lifecycle: "exited" };
+    const saved = serializeWorkspaceState("ssh:plain", "/workspace/main", state);
+    const restored = deserializeWorkspaceState("ssh:plain", saved, [])!;
+    expect(restored.sessions["sess-1"]).toMatchObject({
+      lastBackendSessionId: "daemon-session:last", recoveryState: { phase: "recovering", reason: LAST_SESSION_ASKED },
+    });
+    const answered = (answer: "ended" | "expired" | "unknown", lastBackendSessionId = "daemon-session:last") => workspaceReducer(
+      { ...workspaceState(), sessions: restored.sessions },
+      { type: "LAST_SESSION_ANSWERED", sessionId: "sess-1", lastBackendSessionId, answer },
+    ).sessions["sess-1"];
+    expect(answered("ended").recoveryState).toEqual({ phase: "exited", reason: "remote_session_gone" });
+    expect(answered("expired").remoteConnectionState).toBe("expired");
+    expect(answered("unknown").recoveryState).toEqual({ phase: "startFailed", reason: TERMINAL_UNCONFIRMED });
+    expect(answered("ended", "daemon-session:other")).toBe(restored.sessions["sess-1"]);
   });
 
   it("round trips all seven durable native binding fields", () => {

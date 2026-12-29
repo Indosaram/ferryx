@@ -5,6 +5,7 @@ import {
   reconnectLocalSession,
   replaceExitedShellSession,
   restartPaneSession,
+  type ShellReplacementDependencies,
 } from "./shellReplacement";
 import type { TerminalSession } from "./types";
 import { PROJECTS_STORAGE_KEY } from "./storageKeys";
@@ -103,6 +104,66 @@ describe("shell replacement", () => {
       backendSessionId: "ssh-new",
       clearAgent: true,
     }));
+  });
+
+  describe("an SSH pane that does not know its terminal", () => {
+    const pane = (overrides: Partial<TerminalSession> = {}): TerminalSession => ({
+      id: "pane", workspaceId: "ssh:host:project", cwd: "/srv", worktree: null, backendSessionId: null, lifecycle: "exited",
+      remoteConnectionState: "disconnected", recoveryState: { phase: "startFailed", reason: "First failure" }, ...overrides,
+    });
+    const live = {
+      sessionId: "daemon-session:live", daemonEpoch: "7",
+      session: { sessionId: "daemon-session:live", cwd: "/srv", cols: 80, rows: 24, running: true, incarnation: "life" },
+    };
+    const start = (overrides: Partial<ShellReplacementDependencies>, session = pane()) => {
+      const spawn = vi.fn().mockResolvedValue({ sessionId: "ssh-new", session: { cwd: "/srv" }, daemonEpoch: "8" });
+      const dispatch = vi.fn();
+      const close = vi.fn().mockResolvedValue(undefined);
+      const result = replaceExitedShellSession(session.id,
+        { getSessions: () => ({ [session.id]: session }), spawn, dispatch, close, ...overrides }, { allowSshEscape: true });
+      return { result, spawn, dispatch, close };
+    };
+
+    it("attaches to the running terminal and starts no shell", async () => {
+      const { result, spawn, dispatch } = start({ adopt: async () => live });
+      await expect(result).resolves.toBe(live);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "REBIND_SESSION_BACKEND", backendSessionId: live.sessionId, incarnation: "life" }));
+    });
+
+    it("never closes the running terminal when the pane could not be saved", async () => {
+      const { result, close } = start({ adopt: async () => live, persist: async () => { throw { code: "IO_ERROR", message: "Disk full" }; } });
+      await expect(result).rejects.toMatchObject({ message: "Disk full" });
+      expect(close).not.toHaveBeenCalled();
+    });
+
+    it("starts a shell once the machine lists none", async () => {
+      const { result, spawn } = start({ adopt: async () => null });
+      await expect(result).resolves.toMatchObject({ sessionId: "ssh-new" });
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts nothing while the machine does not say", async () => {
+      const { result, spawn } = start({ adopt: async () => { throw { code: "WORKTREE_PANES_UNKNOWN", message: "Not checked yet" }; } });
+      await expect(result).rejects.toMatchObject({ code: "WORKTREE_PANES_UNKNOWN" });
+      expect(spawn).not.toHaveBeenCalled();
+    });
+
+    it("starts a new shell without asking after a recorded end", async () => {
+      const adopt = vi.fn(async () => live);
+      const { result, spawn } = start({ adopt }, pane({ recoveryState: { phase: "exited", reason: "remote_session_gone" } }));
+      await result;
+      expect(adopt).not.toHaveBeenCalled();
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+
+    it("gives one running terminal to one of two panes", async () => {
+      const adopt: ShellReplacementDependencies["adopt"] = async (_pane, claim) => (claim(live.sessionId) ? live : null);
+      const first = start({ adopt }, pane({ id: "first" }));
+      const second = start({ adopt }, pane({ id: "second" }));
+      await expect(first.result).resolves.toBe(live);
+      await expect(second.result).resolves.toMatchObject({ sessionId: "ssh-new" });
+    });
   });
 
   it("refuses explicit SSH escape when the pane is connected or recovery-blocked, and discards spawn if reconnect wins the race", async () => {

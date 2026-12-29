@@ -11,7 +11,7 @@ import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resol
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
-import { formatOutageDuration, isOpenElsewhere, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
+import { formatOutageDuration, isOpenElsewhere, paneHolder, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason, TERMINAL_UNCONFIRMED } from "../lib/recoveryReasonCopy";
 import { isMachineAwaited, subscribeMachineContact } from "../lib/machineContact";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
 import { canRetryPane, isOwnerManagedPane, isPaneEnded, isPaneEndedByOwner, isPaneRestoring, isPaneUnsaved, paneContinuityNotice, paneRetryRefusal } from "../lib/paneContinuity";
@@ -1047,6 +1047,7 @@ export function TerminalPane({
               {isStartFailed
                 ? pendingLocal
                   ? sshInstallTitle(sshInstallPhase) ?? (isSshSession ? "Starting remote session..." : "Starting session...")
+                  : recoveryState?.reason === TERMINAL_UNCONFIRMED ? "Terminal not connected"
                   : isSshSession ? "Couldn't start remote session" : "Couldn't start session"
                 : holder || openElsewhere
                 ? `Open on ${holder ?? "another device"}`
