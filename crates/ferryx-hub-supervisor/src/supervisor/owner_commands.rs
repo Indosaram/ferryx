@@ -342,9 +342,9 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
         }
     };
     announce_stop_change();
-    let runs: Vec<(String, Option<String>)> = sqlx::query_as(
+    let runs: Vec<(String, Option<String>, bool)> = sqlx::query_as(
         "UPDATE supervisor_goal_runs SET state = 'stopped', ended_at = ?
-          WHERE state = 'running' RETURNING run_id, fap_thread",
+          WHERE state = 'running' RETURNING run_id, fap_thread, pane_state IS NOT NULL",
     )
     .bind(&now)
     .fetch_all(pool)
@@ -372,12 +372,19 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
         outcome.failed.extend(core.stop_running_turns().await);
     }
     let host = HOST.get();
-    for (run_id, thread) in runs {
-        // A run without a thread never reached its harness; marking it stopped is all.
-        let result = match (thread, &host) {
-            (None, _) => Ok(()),
-            (Some(thread), Some(host)) => host.stop(&thread).await.map_err(|e| e.to_string()),
-            (Some(_), None) => Err("no agent host is running".to_owned()),
+    let queue = QUEUE.get();
+    for (run_id, thread, in_pane) in runs {
+        // A run without a session never reached its agent; marking it stopped is all. A worker
+        // pane gets its interrupt and then exits; a thread of an earlier build is stopped on its
+        // harness.
+        let result = match (thread, in_pane, &host, &queue) {
+            (None, ..) => Ok(()),
+            (Some(session), true, _, Some(queue)) => queue.stop_pane(&session).await,
+            (Some(_), true, _, None) => Err("no run queue is running".to_owned()),
+            (Some(thread), false, Some(host), _) => {
+                host.stop(&thread).await.map_err(|e| e.to_string())
+            }
+            (Some(_), false, None, _) => Err("no agent host is running".to_owned()),
         };
         match result {
             Ok(()) => outcome.stopped += 1,
