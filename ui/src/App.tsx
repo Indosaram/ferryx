@@ -155,7 +155,7 @@ import {
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
 import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
-import { machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
+import { machineLossCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
 import { usePairedHostReachability } from "./lib/pairedHostReachability";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
@@ -2183,12 +2183,13 @@ function WorkspaceApp({
           ensureTerminalEvents,
           // An answer without worktrees must not become a listing that names only the root.
           listWorktrees: async (workspaceId: string) => {
+            const lossCount = sshContactKey ? machineLossCount(sshContactKey) : 0;
             const listed = await listWorktrees(workspaceId).catch((error: unknown) => {
-              if (sshContactKey) noteMachineFailure(sshContactKey, error);
+              if (sshContactKey) noteMachineFailure(sshContactKey, error, lossCount);
               keepListingFailure(workspaceId, error);
               throw error;
             });
-            if (sshContactKey) noteMachineAnswered(sshContactKey);
+            if (sshContactKey) noteMachineAnswered(sshContactKey, lossCount);
             endListingFailure(workspaceId);
             return listed.length > 0 ? sshProjectWorktrees(activeProject, listed) : listed;
           },
