@@ -20,7 +20,7 @@
 //!
 //! This module does not depend on `hub-slack`, so the app path works with Slack compiled out.
 pub use super::turns::{
-    AppTurn, OwnerChannel, Reference, RetryStatus, StalledGoal, TurnOrigin, TurnRecord,
+    AppTurn, OwnerChannel, Reference, Requester, RetryStatus, StalledGoal, TurnOrigin, TurnRecord,
     TurnRegistry,
 };
 use std::sync::Arc;
@@ -776,15 +776,20 @@ impl AppWorkTools {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 let mut work = submit_from_call(&title, &requirements, &checks, worker, &actor)?;
                 hint_project(&self.pool, &actor, &mut work, project.as_deref(), cwd).await?;
+                // Only the owner's own words steer his panes: another person of a pane session
+                // orders work, never a pause, resume or handover.
+                let owner_words = self.channel.owner_authored
+                    && turns
+                        .requester(turn)
+                        .is_none_or(|requester| requester.is(&owner));
                 // The owner's own words pause or resume the ownership loop of a session the
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
                 let command = OwnershipCommand::of(&actor.source_body);
-                let outcome = if let Some(command) = command.filter(|_| self.channel.owner_authored)
-                {
+                let outcome = if let Some(command) = command.filter(|_| owner_words) {
                     ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
                         .await
                         .map_err(|error| refused(&error))?
-                } else if self.channel.owner_authored && asks_for_handover(&actor.source_body) {
+                } else if owner_words && asks_for_handover(&actor.source_body) {
                     // The owner hands an already running session over in its own words, for exactly
                     // one addressed session; admission observes it and types nothing into it.
                     handover_turn(

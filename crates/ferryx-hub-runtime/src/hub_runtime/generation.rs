@@ -90,6 +90,8 @@ impl Generation {
             slot_set(&SUPERVISOR_RUNTIME, None);
         }
         ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
+        // No pane session credential or turn outlives the generation that issued it.
+        ferryx_hub::supervisor::pane_tools::end_generation(self.supervisor.id()).await;
         ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
     }
 }
@@ -695,8 +697,27 @@ pub async fn spawn_generation(
         }
         router.register(WorkScopeKind::Chat, std::sync::Arc::new(chats));
     }
+    // A long-lived pane session's turn acts with the rights of the person whose message it
+    // answers, checked at each call.
+    let mut pane_work = ferryx_hub::supervisor::pane_tools::PaneWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
+    if let Some(sessions) = &sessions {
+        pane_work = pane_work.with_sessions(sessions.clone());
+    }
+    router.register(WorkScopeKind::PaneSession, std::sync::Arc::new(pane_work));
     // Every core turn's tools call this one router.
     ferryx_hub::supervisor::core_tools::install(std::sync::Arc::new(router));
+    let pane_tools = ferryx_hub::supervisor::pane_tools::PaneTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+        ferryx_hub::supervisor::core_tools::hub(),
+        data_dir.join("secrets").join("core-tools").join("sessions"),
+    );
+    if let Err(failure) = ferryx_hub::supervisor::pane_tools::install(pane_tools).await {
+        tracing::error!(code = %failure.code, message = %failure.message, "the pane session tools did not start; pane sessions can call no supervisor tool");
+    }
     // Owner memory seeding runs as this generation's task: only on
     // the lease holder, and a stand-down ends it with the generation.
     tasks.push(ferryx_foundation::task::spawn(

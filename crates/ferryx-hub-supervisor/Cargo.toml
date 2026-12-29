@@ -24,6 +24,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 chrono-tz = "0.10"
 ferryx-calendar = { path = "../ferryx-calendar" }
+ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-remote-chat = { path = "../ferryx-remote-chat" }
 futures-util = "0.3"

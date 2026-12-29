@@ -146,9 +146,19 @@ impl From<&str> for RpcError {
     }
 }
 
+/// Where [`serve_core`] reads the credential each call is sent with.
+#[async_trait::async_trait]
+pub trait CoreCredential: Send + Sync {
+    async fn read(&self) -> std::result::Result<String, request::RequestFailure>;
+}
+
 /// The stdio server of one core turn: the supervisor tools its `credential` grants and nothing
-/// else. It holds no database; the running hub answers every call over `route`.
-pub async fn serve_core(route: Arc<dyn OwnerRoute>, credential: String) -> Result<()> {
+/// else. It holds no database; the running hub answers every call over `route`. The credential
+/// is read again for each call, so one replaced meanwhile is used from the next call on.
+pub async fn serve_core(
+    route: Arc<dyn OwnerRoute>,
+    credential: Arc<dyn CoreCredential>,
+) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
@@ -158,7 +168,11 @@ pub async fn serve_core(route: Arc<dyn OwnerRoute>, credential: String) -> Resul
         let response = match serde_json::from_str::<Value>(&line) {
             // A JSON-RPC notification (no id) is never answered.
             Ok(request) if request.get("id").is_none() => continue,
-            Ok(request) => dispatch_core(route.as_ref(), &credential, &request).await,
+            Ok(request) => match credential.read().await {
+                Ok(credential) => dispatch_core(route.as_ref(), &credential, &request).await,
+                Err(failure) => json!({"jsonrpc":"2.0","id":request["id"],"error":
+                    {"code": -32000, "message": format!("{}: {}", failure.code, failure.message)}}),
+            },
             Err(error) => {
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":error.to_string()}})
             }
