@@ -614,10 +614,7 @@ async fn an_outage_past_the_budget_escalates_once_with_a_recommendation() {
     let opened = rig.opened();
     assert_eq!(opened.len(), 1, "{opened:?}");
     assert_eq!(opened[0].recommended_index, Some(0));
-    assert_eq!(
-        opened[0].prompt.options[0],
-        "Keep retrying"
-    );
+    assert_eq!(opened[0].prompt.options[0], "Keep retrying");
     assert!(!opened[0].reason.is_empty());
     assert!(
         opened[0].prompt.question.contains("20 minutes"),

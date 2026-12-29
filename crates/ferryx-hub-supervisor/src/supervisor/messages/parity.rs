@@ -58,7 +58,10 @@ pub(super) struct Fallback {
 impl Fallback {
     fn note(&self) -> String {
         crate::locale::text(
-            &format!("{}이(가) 답하지 못해 {}이(가) 대신 답했습니다.", self.from, self.to),
+            &format!(
+                "{}이(가) 답하지 못해 {}이(가) 대신 답했습니다.",
+                self.from, self.to
+            ),
             &format!("{} did not answer; {} answered.", self.from, self.to),
         )
     }
@@ -213,8 +216,11 @@ impl Messages {
             let Some((_, surface, _)) = owner_messenger(row) else {
                 continue;
             };
-            let answered =
-                obligations::answered_by_route(&self.pool, surface.as_str(), source_of(&row.request_id));
+            let answered = obligations::answered_by_route(
+                &self.pool,
+                surface.as_str(),
+                source_of(&row.request_id),
+            );
             if let Err(error) = answered.await {
                 tracing::warn!(%error, request = %row.request_id, "an owner answer obligation was not closed");
             }
@@ -314,8 +320,10 @@ impl Messages {
         call.ms = chrono::DateTime::parse_from_rfc3339(&leader.accepted_at)
             .ok()
             .and_then(|accepted| {
-                u64::try_from((chrono::Utc::now() - accepted.with_timezone(&chrono::Utc)).num_milliseconds())
-                    .ok()
+                u64::try_from(
+                    (chrono::Utc::now() - accepted.with_timezone(&chrono::Utc)).num_milliseconds(),
+                )
+                .ok()
             })
             .unwrap_or_default();
         let runtime = self.sessions.runtime();
@@ -356,7 +364,10 @@ impl Messages {
             || message.contains(turn_outcome::DENIAL_LIMIT)
             || is_fallback(&leader.request_id)
             || record.is_some_and(|record| {
-                record.acted || record.queued || record.submit_attempted() || !record.corrected.is_empty()
+                record.acted
+                    || record.queued
+                    || record.submit_attempted()
+                    || !record.corrected.is_empty()
             })
         {
             return None;
@@ -424,7 +435,12 @@ impl Messages {
     /// Switches the session to `fallback`'s agent (unless it runs it already) and stores
     /// `leader`'s message again as `request_id`; storing it again is the same message. When
     /// that fails the fallback is ended, which puts the owner's choice back.
-    async fn hand_over(&self, leader: &Row, request_id: &str, fallback: Fallback) -> Option<Fallback> {
+    async fn hand_over(
+        &self,
+        leader: &Row,
+        request_id: &str,
+        fallback: Fallback,
+    ) -> Option<Fallback> {
         let principal = match leader.sender() {
             Sender::Owner(principal) | Sender::Person(principal) => principal,
             Sender::Webhook(_) | Sender::Internal(_) => return None,
@@ -432,7 +448,9 @@ impl Messages {
         let handed = async {
             let row = self.sessions.load(&fallback.session).await?;
             if row.wanted != fallback.choice {
-                self.sessions.choose(&fallback.session, &fallback.choice).await?;
+                self.sessions
+                    .choose(&fallback.session, &fallback.choice)
+                    .await?;
             }
             let steered: Vec<String> = sqlx::query_scalar(
                 "SELECT text FROM supervisor_messages
@@ -512,7 +530,11 @@ impl Messages {
 
     /// Ends the fallback `request_id`: the session gets the owner's own choice back unless he
     /// chose another agent meanwhile (his choice wins) or another fallback of it still runs.
-    async fn end_fallback(&self, request_id: &str, fallback: &Fallback) -> Result<(), MessageError> {
+    async fn end_fallback(
+        &self,
+        request_id: &str,
+        fallback: &Fallback,
+    ) -> Result<(), MessageError> {
         let others = active_fallbacks(&self.pool)
             .await?
             .into_iter()
@@ -520,7 +542,9 @@ impl Messages {
         if !others {
             let row = self.sessions.load(&fallback.session).await?;
             if row.wanted == fallback.choice {
-                self.sessions.choose(&fallback.session, &fallback.original).await?;
+                self.sessions
+                    .choose(&fallback.session, &fallback.original)
+                    .await?;
             }
         }
         clear_fallback(&self.pool, request_id).await
@@ -533,7 +557,10 @@ impl Messages {
         if is_fallback(&row.request_id) {
             return Ok(None);
         }
-        let Some(answer) = self.row(&format!("{}{FALLBACK_SUFFIX}", row.request_id)).await? else {
+        let Some(answer) = self
+            .row(&format!("{}{FALLBACK_SUFFIX}", row.request_id))
+            .await?
+        else {
             return Ok(None);
         };
         let state = answer.state();
@@ -541,7 +568,9 @@ impl Messages {
         let reply = state.is_final().then(|| {
             let reply = reply_text(state, result.as_ref(), answer.detail.as_deref());
             match (state, answer.detail.as_deref()) {
-                (MessageState::Finished, Some(note)) if !turn_outcome::is_explicit_silence(&reply) => {
+                (MessageState::Finished, Some(note))
+                    if !turn_outcome::is_explicit_silence(&reply) =>
+                {
                     format!("{note}\n\n{reply}")
                 }
                 _ => reply,
@@ -654,7 +683,10 @@ pub(super) async fn transcribe(
     Ok(())
 }
 
-pub(super) async fn read_fallback(pool: &SqlitePool, request_id: &str) -> Result<Option<Fallback>, MessageError> {
+pub(super) async fn read_fallback(
+    pool: &SqlitePool,
+    request_id: &str,
+) -> Result<Option<Fallback>, MessageError> {
     let stored: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
         .bind(format!("{FALLBACK_KEY}{request_id}"))
         .fetch_optional(pool)
@@ -705,19 +737,23 @@ async fn active_fallbacks(pool: &SqlitePool) -> Result<Vec<(String, Fallback)>, 
 /// stored and the failed message it was for settled without it.
 async fn fallback_ended(pool: &SqlitePool, request_id: &str) -> Result<bool, MessageError> {
     let state = |id: String| async move {
-        sqlx::query_scalar::<_, String>("SELECT state FROM supervisor_messages WHERE request_id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM supervisor_messages WHERE request_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
     };
     let running = |state: &str| matches!(state, "accepted" | "handed" | "typed");
     if let Some(own) = state(request_id.to_owned()).await? {
-        return Ok(!running(&own));
+        return Ok(!running(own.as_str()));
     }
-    let failed = request_id.strip_suffix(FALLBACK_SUFFIX).unwrap_or(request_id);
+    let failed = request_id
+        .strip_suffix(FALLBACK_SUFFIX)
+        .unwrap_or(request_id);
     Ok(state(failed.to_owned())
         .await?
-        .is_none_or(|leader| !running(&leader)))
+        .is_none_or(|leader| !running(leader.as_str())))
 }
 
 async fn clear_fallback(pool: &SqlitePool, request_id: &str) -> Result<(), MessageError> {
@@ -727,4 +763,3 @@ async fn clear_fallback(pool: &SqlitePool, request_id: &str) -> Result<(), Messa
         .await?;
     Ok(())
 }
-

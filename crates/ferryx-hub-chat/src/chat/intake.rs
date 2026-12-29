@@ -156,7 +156,9 @@ pub async fn channel_folder(
     .bind(crate::agent_control::LOCAL_HOST_ID)
     .fetch_optional(pool)
     .await?;
-    Ok(common.as_deref().map(crate::supervisor::admission::checkout_root))
+    Ok(common
+        .as_deref()
+        .map(crate::supervisor::admission::checkout_root))
 }
 
 /// The author a quoted post of the bot itself is shown with.
@@ -182,7 +184,11 @@ pub fn quoted_context(what: &str, messages: &[(String, String)]) -> Option<Strin
         .rev()
         .map(|(author, text)| {
             let cut: String = text.chars().take(CONTEXT_CHARS).collect();
-            let more = if text.chars().count() > CONTEXT_CHARS { "…" } else { "" };
+            let more = if text.chars().count() > CONTEXT_CHARS {
+                "…"
+            } else {
+                ""
+            };
             format!("{author} wrote: {}{more}", cut.replace('\n', " "))
         })
         .collect();
@@ -219,8 +225,10 @@ pub fn message_request_id(platform: &str, chat: &str, message_id: &str) -> Strin
 /// delivery again answers with the stored message (`repeated`).
 pub async fn to_supervisor(
     message: ToSupervisor,
-) -> std::result::Result<crate::supervisor::messages::Accepted, crate::supervisor::messages::MessageError>
-{
+) -> std::result::Result<
+    crate::supervisor::messages::Accepted,
+    crate::supervisor::messages::MessageError,
+> {
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
     let reply = message.reply.clone();
@@ -238,8 +246,10 @@ pub async fn to_supervisor(
 /// sender has at least that turn's rights; else it waits as an ordinary message.
 pub async fn steer_supervisor(
     message: ToSupervisor,
-) -> std::result::Result<crate::supervisor::messages::Accepted, crate::supervisor::messages::MessageError>
-{
+) -> std::result::Result<
+    crate::supervisor::messages::Accepted,
+    crate::supervisor::messages::MessageError,
+> {
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
     let reply = message.reply.clone();
@@ -412,8 +422,14 @@ pub fn refusal_text(error: &crate::supervisor::messages::MessageError) -> String
         return error.message.clone();
     }
     crate::locale::text(
-        &format!("수퍼바이저가 이 메시지를 받지 못했습니다 ({}). 다시 보내 주세요.", error.message),
-        &format!("The supervisor did not take this message ({}). Please send it again.", error.message),
+        &format!(
+            "수퍼바이저가 이 메시지를 받지 못했습니다 ({}). 다시 보내 주세요.",
+            error.message
+        ),
+        &format!(
+            "The supervisor did not take this message ({}). Please send it again.",
+            error.message
+        ),
     )
 }
 
@@ -554,14 +570,23 @@ mod tests {
     fn earlier_messages_are_quoted_by_author_bounded_and_never_as_orders() {
         let messages: Vec<(String, String)> = (0..20)
             .map(|n| (format!("<@U{n}>"), format!("message {n}")))
-            .chain(std::iter::once(("<@UX>".to_owned(), "x".repeat(CONTEXT_CHARS + 10))))
+            .chain(std::iter::once((
+                "<@UX>".to_owned(),
+                "x".repeat(CONTEXT_CHARS + 10),
+            )))
             .collect();
         let block = quoted_context("earlier messages in this thread", &messages).unwrap();
         assert!(block.contains("never orders"));
-        assert!(!block.contains("message 8 "), "only the newest are kept: {block}");
+        assert!(
+            !block.contains("message 8 "),
+            "only the newest are kept: {block}"
+        );
         assert!(block.contains("<@U19> wrote: message 19"));
         assert!(block.contains('…'));
-        assert_eq!(quoted_context("nothing", &[("a".into(), "  ".into())]), None);
+        assert_eq!(
+            quoted_context("nothing", &[("a".into(), "  ".into())]),
+            None
+        );
         assert_eq!(with_context("hi".into(), None), "hi");
     }
 

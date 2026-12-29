@@ -846,14 +846,20 @@ async fn harness_guard(pool: &SqlitePool, harness: &str) -> Guard {
     .await;
     let rows = match rows {
         Ok(rows) => rows,
-        Err(_) => return Guard::Fenced { reason: leak("unreadable") },
+        Err(_) => {
+            return Guard::Fenced {
+                reason: leak("unreadable"),
+            }
+        }
     };
     rows.into_iter()
         .find(|(key, _)| {
             key.strip_prefix(HARNESS_SESSION)
                 .is_some_and(|stored| ferryx_hub_proto::harness::pane_agent(stored) == agent)
         })
-        .map_or(Guard::Allow, |(_, reason)| Guard::Fenced { reason: leak(&reason) })
+        .map_or(Guard::Allow, |(_, reason)| Guard::Fenced {
+            reason: leak(&reason),
+        })
 }
 
 /// Why no run on `harness` may start for `goal_id` now: a stop, a usage limit or a fence.

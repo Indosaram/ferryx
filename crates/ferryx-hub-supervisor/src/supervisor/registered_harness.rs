@@ -70,15 +70,22 @@ struct Profile {
 }
 
 async fn profile(pool: &SqlitePool, id: &str) -> Result<Option<Profile>, SessionError> {
-    let row: Option<(String, String, String, String, Option<String>, Option<String>, bool)> =
-        sqlx::query_as(
-            "SELECT name, kind, command, args_json, default_model, byok_env_var, enabled
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT name, kind, command, args_json, default_model, byok_env_var, enabled
                FROM supervisor_harnesses WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| SessionError::new(super::pane_session::SESSION_STORE, error.to_string()))?;
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| SessionError::new(super::pane_session::SESSION_STORE, error.to_string()))?;
     Ok(row.map(
         |(name, kind, command, args_json, default_model, byok_env_var, enabled)| Profile {
             name,
@@ -120,8 +127,14 @@ async fn resolve_with(
         return Err(SessionError::new(
             HARNESS_REFUSED,
             crate::locale::text(
-                &format!("등록된 하네스 '{}'은(는) 꺼져 있습니다. 켜거나 다른 에이전트를 고르세요.", profile.name),
-                &format!("The registered harness '{}' is turned off. Turn it on or pick another agent.", profile.name),
+                &format!(
+                    "등록된 하네스 '{}'은(는) 꺼져 있습니다. 켜거나 다른 에이전트를 고르세요.",
+                    profile.name
+                ),
+                &format!(
+                    "The registered harness '{}' is turned off. Turn it on or pick another agent.",
+                    profile.name
+                ),
             ),
         ));
     }
@@ -141,7 +154,12 @@ async fn resolve_with(
         ));
     }
     let mut env = BTreeMap::new();
-    if let Some(name) = profile.byok_env_var.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+    if let Some(name) = profile
+        .byok_env_var
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
         if let Some(value) = key(name).filter(|value| !value.trim().is_empty()) {
             env.insert(name.to_owned(), value);
         }
@@ -158,7 +176,14 @@ async fn resolve_with(
 mod tests {
     use super::*;
 
-    async fn register(pool: &SqlitePool, id: &str, kind: &str, command: &str, model: Option<&str>, key: Option<&str>) {
+    async fn register(
+        pool: &SqlitePool,
+        id: &str,
+        kind: &str,
+        command: &str,
+        model: Option<&str>,
+        key: Option<&str>,
+    ) {
         register_with(pool, id, kind, command, "[]", model, key).await;
     }
 
@@ -193,8 +218,24 @@ mod tests {
     #[tokio::test]
     async fn a_registered_harness_runs_with_its_model_and_key_and_a_custom_command_is_refused() {
         let pool = crate::storage::memory().await.unwrap();
-        register(&pool, "work-claude", "claude_code", "claude", Some("opus-test"), Some("FX_TEST_KEY")).await;
-        register(&pool, "mine", "custom", "/usr/local/bin/my-agent", None, None).await;
+        register(
+            &pool,
+            "work-claude",
+            "claude_code",
+            "claude",
+            Some("opus-test"),
+            Some("FX_TEST_KEY"),
+        )
+        .await;
+        register(
+            &pool,
+            "mine",
+            "custom",
+            "/usr/local/bin/my-agent",
+            None,
+            None,
+        )
+        .await;
         let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), |name| {
             (name == "FX_TEST_KEY").then(|| "secret-value".to_owned())
         })
@@ -202,22 +243,44 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.agent, "claude");
         assert_eq!(resolved.model.as_deref(), Some("opus-test"));
-        assert_eq!(resolved.env.get("FX_TEST_KEY").map(String::as_str), Some("secret-value"));
+        assert_eq!(
+            resolved.env.get("FX_TEST_KEY").map(String::as_str),
+            Some("secret-value")
+        );
 
         let chosen = SessionChoice {
             model: Some("sonnet-test".into()),
             ..SessionChoice::agent("work-claude")
         };
         let resolved = resolve_with(&pool, &chosen, |_| None).await.unwrap();
-        assert_eq!(resolved.model.as_deref(), Some("sonnet-test"), "the session's own model wins");
-        assert!(resolved.env.is_empty(), "no key on this computer, none handed over");
+        assert_eq!(
+            resolved.model.as_deref(),
+            Some("sonnet-test"),
+            "the session's own model wins"
+        );
+        assert!(
+            resolved.env.is_empty(),
+            "no key on this computer, none handed over"
+        );
 
-        let refused = check(&pool, &SessionChoice::agent("mine")).await.unwrap_err();
+        let refused = check(&pool, &SessionChoice::agent("mine"))
+            .await
+            .unwrap_err();
         assert_eq!(refused.code, HARNESS_REFUSED);
-        assert!(refused.message.contains("mine profile"), "{}", refused.message);
-        assert!(refused.message.contains("/usr/local/bin/my-agent"), "{}", refused.message);
+        assert!(
+            refused.message.contains("mine profile"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            refused.message.contains("/usr/local/bin/my-agent"),
+            "{}",
+            refused.message
+        );
 
-        let plain = resolve(&pool, &SessionChoice::agent("codex")).await.unwrap();
+        let plain = resolve(&pool, &SessionChoice::agent("codex"))
+            .await
+            .unwrap();
         assert_eq!(plain.agent, "codex");
         assert!(plain.env.is_empty());
         assert!(plain.args.is_empty());
@@ -229,7 +292,16 @@ mod tests {
     async fn a_registered_harness_keeps_its_arguments_but_not_the_one_shot_ones() {
         let pool = crate::storage::memory().await.unwrap();
         let args = r#"["--add-dir","/srv/shared","-p","--output-format","stream-json","--verbose","--input-format=text"]"#;
-        register_with(&pool, "work-claude", "claude_code", "claude", args, None, None).await;
+        register_with(
+            &pool,
+            "work-claude",
+            "claude_code",
+            "claude",
+            args,
+            None,
+            None,
+        )
+        .await;
         let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), |_| None)
             .await
             .unwrap();

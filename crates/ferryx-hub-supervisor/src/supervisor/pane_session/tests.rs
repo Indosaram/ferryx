@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::supervisor::core_tools::Registry;
 use crate::supervisor::ensure_identity;
@@ -40,9 +39,7 @@ pub(crate) async fn rig_on(pool: SqlitePool) -> Rig {
     );
     registry.install(Arc::new(router));
     let tools = PaneTools::new(pool.clone(), Arc::clone(&runtime), registry, root.0.clone())
-        .with_admission(Arc::new(move |principal| {
-            principal == MEMBER
-        }));
+        .with_admission(Arc::new(move |principal| principal == MEMBER));
     let (tools, _) = pane_tools::install(tools).await.unwrap();
     let host = Arc::new(FakeHost::default());
     let launcher = Arc::new(launcher(&pool, &dir, Arc::clone(&host)));
@@ -118,7 +115,10 @@ async fn a_failed_resume_starts_a_seeded_conversation() {
     assert_ne!(again.pane, first.pane);
     let launches = rig.host.state().launches.clone();
     let last = launches.last().unwrap();
-    assert!(last.resume.is_none(), "the fallback starts a new conversation");
+    assert!(
+        last.resume.is_none(),
+        "the fallback starts a new conversation"
+    );
     assert!(last.prompt.is_some(), "and seeds it");
 }
 
@@ -170,7 +170,10 @@ async fn a_webhook_session_runs_read_only_without_tools_and_never_resumes() {
     for launch in &launches {
         assert_eq!(launch.permission, Some(PanePermission::ReadOnly));
         assert!(launch.mcp_servers.is_empty(), "webhook text gets no tools");
-        assert!(launch.resume.is_none(), "a webhook session is never resumed");
+        assert!(
+            launch.resume.is_none(),
+            "a webhook session is never resumed"
+        );
         assert!(!launch.vault);
     }
 }
@@ -193,7 +196,10 @@ async fn a_webhook_session_is_refused_for_an_agent_without_a_read_only_launch() 
         .await
         .unwrap_err();
 
-    assert_eq!(refused.code, crate::supervisor::pane_host::AGENT_UNSUPPORTED);
+    assert_eq!(
+        refused.code,
+        crate::supervisor::pane_host::AGENT_UNSUPPORTED
+    );
     assert!(rig.host.state().launches.is_empty());
     let row = rig.sessions.load("webhook:ci").await.unwrap();
     assert_eq!(row.state, SessionState::Refused);
@@ -242,7 +248,10 @@ async fn a_channels_persona_and_route_model_reach_its_pane() {
     };
     assert_eq!(launches[0].model.as_deref(), Some("route-model-1"));
     assert!(read(0).contains("Wawa, the release desk"), "{}", read(0));
-    assert!(read(0).contains("[ferryx-turn-rules"), "the channel rules stay first");
+    assert!(
+        read(0).contains("[ferryx-turn-rules"),
+        "the channel rules stay first"
+    );
     assert_eq!(launches[1].model, None);
     assert!(!read(1).contains("Wawa"));
 }
@@ -280,10 +289,24 @@ async fn a_registered_harness_is_launched_and_a_custom_command_is_refused_by_nam
         .choose("default", &SessionChoice::agent("my-script"))
         .await
         .unwrap_err();
-    assert_eq!(refused.code, crate::supervisor::registered_harness::HARNESS_REFUSED);
-    assert!(refused.message.contains("my-script harness"), "{}", refused.message);
-    assert!(refused.message.contains("/opt/bin/agent.sh"), "{}", refused.message);
-    assert_eq!(rig.sessions.load("default").await.unwrap().wanted.agent, DEFAULT_AGENT);
+    assert_eq!(
+        refused.code,
+        crate::supervisor::registered_harness::HARNESS_REFUSED
+    );
+    assert!(
+        refused.message.contains("my-script harness"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        refused.message.contains("/opt/bin/agent.sh"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        rig.sessions.load("default").await.unwrap().wanted.agent,
+        DEFAULT_AGENT
+    );
 
     rig.sessions
         .choose("default", &SessionChoice::agent("my-maho"))
@@ -291,7 +314,10 @@ async fn a_registered_harness_is_launched_and_a_custom_command_is_refused_by_nam
         .unwrap();
     rig.sessions.ensure("default", wanted()).await.unwrap();
     let launch = rig.host.state().launches.last().cloned().unwrap();
-    assert_eq!(launch.agent, DEFAULT_AGENT, "the registered mhc kind runs as the maho pane agent");
+    assert_eq!(
+        launch.agent, DEFAULT_AGENT,
+        "the registered mhc kind runs as the maho pane agent"
+    );
     assert_eq!(launch.model.as_deref(), Some("registered-model"));
 }
 
@@ -312,12 +338,21 @@ async fn only_owner_sessions_carry_the_owners_memory() {
     use crate::supervisor::pane_host::AgentMemory;
     assert_eq!(launches[0].memory, AgentMemory::Owner);
     assert!(!launches[0].env.contains_key("MAHO_MEMORY_HOME"));
-    let home = |index: usize| launches[index].env.get("MAHO_MEMORY_HOME").cloned().unwrap();
+    let home = |index: usize| {
+        launches[index]
+            .env
+            .get("MAHO_MEMORY_HOME")
+            .cloned()
+            .unwrap()
+    };
     assert!(matches!(launches[1].memory, AgentMemory::Session(_)));
     assert!(matches!(launches[2].memory, AgentMemory::Session(_)));
     assert_ne!(home(1), home(2));
     for index in [1, 2] {
         assert!(home(index).contains("sessions"), "{}", home(index));
-        assert_ne!(launches[index].cwd, launches[0].cwd, "never the owner's memory home");
+        assert_ne!(
+            launches[index].cwd, launches[0].cwd,
+            "never the owner's memory home"
+        );
     }
 }

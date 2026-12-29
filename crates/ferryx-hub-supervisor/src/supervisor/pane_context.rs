@@ -555,10 +555,17 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         note(&pool, "Deploy the billing service only on weekdays").await;
         note(&pool, "The garden hose leaks near the north fence").await;
-        let sent = typed(&pool, turn(SessionKind::Owner, ASK, Compaction::Marked(None))).await;
+        let sent = typed(
+            &pool,
+            turn(SessionKind::Owner, ASK, Compaction::Marked(None)),
+        )
+        .await;
         let block = inside(&sent);
         assert!(block.contains("only on weekdays"), "{sent}");
-        assert!(!block.contains("garden hose"), "an unrelated fact stays out: {sent}");
+        assert!(
+            !block.contains("garden hose"),
+            "an unrelated fact stays out: {sent}"
+        );
         assert!(sent.ends_with(ASK), "{sent}");
     }
 

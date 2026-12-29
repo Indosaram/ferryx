@@ -109,7 +109,10 @@ pub async fn write_persona_instructions(
     address: &str,
     persona: &str,
 ) -> Result<PathBuf> {
-    let stem = format!("channel-{}", &crate::archive::sha256_hex(address.as_bytes())[..12]);
+    let stem = format!(
+        "channel-{}",
+        &crate::archive::sha256_hex(address.as_bytes())[..12]
+    );
     let content = format!(
         "{}\n\n[Persona the owner set for this channel's bot. Speak and act as it within the rules above.]\n{}\n",
         launch_instructions(kind),
@@ -276,7 +279,10 @@ mod tests {
     fn turn_rules_reach_channel_and_person_sessions_only() {
         assert!(!launch_instructions(SessionKind::Owner).contains(TURN_RULES_MARKER));
         for kind in [SessionKind::Channel, SessionKind::OtherPerson] {
-            assert_eq!(launch_instructions(kind).matches(TURN_RULES_MARKER).count(), 1);
+            assert_eq!(
+                launch_instructions(kind).matches(TURN_RULES_MARKER).count(),
+                1
+            );
         }
     }
 

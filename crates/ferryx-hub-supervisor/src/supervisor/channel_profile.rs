@@ -37,7 +37,10 @@ pub fn install(routes: ProfileRouter) {
 }
 
 fn routes() -> Option<Arc<ProfileRouter>> {
-    ROUTES.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    ROUTES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The profile of the chat `key`: the matching profile route first, else the profile of the bot
@@ -135,7 +138,10 @@ mod tests {
     async fn a_channel_gets_its_bots_profile_or_the_inherited_persona() {
         let pool = crate::storage::memory().await.unwrap();
         let mut key = SessionKey::new("slack", Some("T1"), "C1", None::<String>, "");
-        assert_eq!(of_chat(&pool, &key).await.unwrap(), ChannelProfile::default());
+        assert_eq!(
+            of_chat(&pool, &key).await.unwrap(),
+            ChannelProfile::default()
+        );
 
         sqlx::query(
             "INSERT INTO sessions (session_key, platform, channel_id, user_id, state_json, updated_at)
@@ -161,7 +167,12 @@ mod tests {
 
         remember(&pool, "slack:T1:C1", &bot).await.unwrap();
         assert_eq!(at(&pool, "slack:T1:C1").await.unwrap(), bot);
-        remember(&pool, "slack:T1:C1", &ChannelProfile::default()).await.unwrap();
-        assert_eq!(at(&pool, "slack:T1:C1").await.unwrap(), ChannelProfile::default());
+        remember(&pool, "slack:T1:C1", &ChannelProfile::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            at(&pool, "slack:T1:C1").await.unwrap(),
+            ChannelProfile::default()
+        );
     }
 }

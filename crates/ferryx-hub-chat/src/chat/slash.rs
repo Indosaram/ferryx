@@ -247,7 +247,10 @@ async fn stop_slack(
         bot_user: String::new(),
     };
     let text = match super::slack_turn::stop_conversation(env.pool, &admitted).await {
-        Ok(Some(_)) => crate::locale::text("🛑 진행 중인 턴을 멈췄습니다.", "🛑 Stopped the running turn."),
+        Ok(Some(_)) => crate::locale::text(
+            "🛑 진행 중인 턴을 멈췄습니다.",
+            "🛑 Stopped the running turn.",
+        ),
         Ok(None) => crate::locale::text(
             "🛑 이 대화에서 진행 중인 턴이 없습니다.",
             "🛑 No turn is running in this conversation.",
@@ -1200,8 +1203,16 @@ mod tests {
         };
         let key = SessionKey::new("slack", Some("T1"), "C1", Some("1.1"), "UOWNER");
         let inv = invocation("/omo-retry", "");
-        assert!(retry(&env, &inv, &key).await.unwrap().text.contains("No previous"));
-        for (role, text) in [("user", "first ask"), ("assistant", "an answer"), ("user", "second ask")] {
+        assert!(retry(&env, &inv, &key)
+            .await
+            .unwrap()
+            .text
+            .contains("No previous"));
+        for (role, text) in [
+            ("user", "first ask"),
+            ("assistant", "an answer"),
+            ("user", "second ask"),
+        ] {
             crate::chat::transcript::record(&pool, &key.storage_key(), role, text)
                 .await
                 .unwrap();

@@ -695,8 +695,8 @@ impl PaneSessions {
             match self.launcher.host().read(&pane).await? {
                 Some(reading) if reading.agent_alive() => {
                     let conversation = reading.conversation.clone().or(row.conversation.clone());
-                    let restart = demand.idle
-                        && (row.wanted != row.current || demand.fresh_process);
+                    let restart =
+                        demand.idle && (row.wanted != row.current || demand.fresh_process);
                     if !restart {
                         if conversation != row.conversation || row.state != SessionState::Live {
                             self.mark_live(session, &pane, conversation.as_deref())
@@ -998,8 +998,10 @@ impl PaneSessions {
                 )
                 .await
             }
-            _ => instructions::write_launch_instructions(&self.data_dir, row.kind.instructions())
-                .await,
+            _ => {
+                instructions::write_launch_instructions(&self.data_dir, row.kind.instructions())
+                    .await
+            }
         }
         .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
         // A registered harness runs as its pane agent, with its model and its own key.
@@ -1090,7 +1092,11 @@ impl PaneSessions {
     ) -> Result<LaunchedGuarded, SessionError> {
         let launch_request = match (&row.launch_request, row.state, reuse) {
             (Some(id), SessionState::Starting, true) => id.clone(),
-            _ => format!("supervisor-{}-{}", row.session, uuid::Uuid::new_v4().simple()),
+            _ => format!(
+                "supervisor-{}-{}",
+                row.session,
+                uuid::Uuid::new_v4().simple()
+            ),
         };
         sqlx::query(
             "UPDATE supervisor_pane_sessions

@@ -52,7 +52,9 @@ fn decline_index(options: &[String]) -> Option<usize> {
         let refuses = REFUSALS.iter().any(|refusal| {
             lowered.strip_prefix(refusal).is_some_and(|rest| {
                 // A whole word: "no" is not "now" or "note".
-                rest.chars().next().is_none_or(|next| !next.is_alphanumeric())
+                rest.chars()
+                    .next()
+                    .is_none_or(|next| !next.is_alphanumeric())
             })
         });
         let offers = crate::spend_guard::spend_offer(&serde_json::json!({ "title": option }));

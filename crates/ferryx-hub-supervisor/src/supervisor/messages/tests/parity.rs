@@ -1,8 +1,8 @@
 //! origin/main behaviour of owner turns that the pane route restores (rows P1-P11 of the parity
 //! audit), through the real route over the fake daemon.
 
-use super::*;
 use super::super::parity::{insert_fallback, kept_line, read_fallback, Fallback};
+use super::*;
 use crate::supervisor::core_agent::{save_settings, CoreChoice, CoreSettings};
 use crate::supervisor::turns::TurnRecord;
 
@@ -52,7 +52,11 @@ async fn only_the_owners_own_first_words_teach_his_memory() {
         .await
         .unwrap();
     route
-        .submit(in_thread_from(MEMBER, "m1", "I prefer npm for every project"))
+        .submit(in_thread_from(
+            MEMBER,
+            "m1",
+            "I prefer npm for every project",
+        ))
         .await
         .unwrap();
     route
@@ -76,10 +80,17 @@ async fn a_claim_with_nothing_stored_is_corrected_and_a_failure_names_what_was_k
         .await
         .unwrap();
     route.tick().await.unwrap();
-    settle(&route, &rig.host, "o1", finished("On it, I started work on the release.")).await;
+    settle(
+        &route,
+        &rig.host,
+        "o1",
+        finished("On it, I started work on the release."),
+    )
+    .await;
     let told = outbox(&rig.pool).await;
     assert!(
-        told.iter().any(|(_, text)| text.contains(crate::chat::owner_reply::NO_GOAL_NOTICE)),
+        told.iter()
+            .any(|(_, text)| text.contains(crate::chat::owner_reply::NO_GOAL_NOTICE)),
         "{told:?}"
     );
 
@@ -136,8 +147,15 @@ async fn quick_owner_messages_each_end_answered_without_a_continuation() {
     .unwrap();
     assert_eq!(open, 0, "no message is left for a continuation to answer");
     let told = outbox(&rig.pool).await;
-    assert!(told.iter().any(|(_, text)| text.contains("built and linted")), "{told:?}");
-    assert!(told.iter().any(|(_, text)| text.contains("deployed")), "{told:?}");
+    assert!(
+        told.iter()
+            .any(|(_, text)| text.contains("built and linted")),
+        "{told:?}"
+    );
+    assert!(
+        told.iter().any(|(_, text)| text.contains("deployed")),
+        "{told:?}"
+    );
 }
 
 /// P4: an owner messenger message opens its obligation (holding and progress lines), which runs
@@ -150,22 +168,44 @@ async fn an_owner_messenger_message_holds_an_obligation_answered_once() {
         .submit(in_thread_from(OWNER, "o1", "check the deploy"))
         .await
         .unwrap();
-    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(false));
+    assert_eq!(
+        obligation(&rig.pool, "o1")
+            .await
+            .map(|(answered, _)| answered),
+        Some(false)
+    );
     route.tick().await.unwrap();
     assert_eq!(
-        obligation(&rig.pool, "o1").await.map(|(_, status)| status).as_deref(),
+        obligation(&rig.pool, "o1")
+            .await
+            .map(|(_, status)| status)
+            .as_deref(),
         Some("running")
     );
     settle(&route, &rig.host, "o1", finished("the deploy is green")).await;
-    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(true));
+    assert_eq!(
+        obligation(&rig.pool, "o1")
+            .await
+            .map(|(answered, _)| answered),
+        Some(true)
+    );
     let told = outbox(&rig.pool).await;
     assert_eq!(
-        told.iter().filter(|(_, text)| text.contains("the deploy is green")).count(),
+        told.iter()
+            .filter(|(_, text)| text.contains("the deploy is green"))
+            .count(),
         1,
         "{told:?}"
     );
-    route.submit(in_thread_from(MEMBER, "m1", "and me?")).await.unwrap();
-    assert_eq!(obligation(&rig.pool, "m1").await, None, "another person's message holds none");
+    route
+        .submit(in_thread_from(MEMBER, "m1", "and me?"))
+        .await
+        .unwrap();
+    assert_eq!(
+        obligation(&rig.pool, "m1").await,
+        None,
+        "another person's message holds none"
+    );
 }
 
 async fn drop_obligation(pool: &SqlitePool, source: &str) {
@@ -191,7 +231,12 @@ async fn an_obligation_opened_after_its_answer_is_answered_at_once() {
     settle(&route, &rig.host, "o1", finished("the deploy is green")).await;
     let row = route.row("o1").await.unwrap().unwrap();
     route.open_obligation(&row).await;
-    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(true));
+    assert_eq!(
+        obligation(&rig.pool, "o1")
+            .await
+            .map(|(answered, _)| answered),
+        Some(true)
+    );
 }
 
 /// P4: a crash between a message's store and its obligation does not lose the obligation.
@@ -209,9 +254,19 @@ async fn an_obligation_a_crash_left_unopened_is_opened_by_the_next_pass() {
         .await
         .unwrap();
     route.tick().await.unwrap();
-    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(false));
+    assert_eq!(
+        obligation(&rig.pool, "o1")
+            .await
+            .map(|(answered, _)| answered),
+        Some(false)
+    );
     settle(&route, &rig.host, "o1", finished("the deploy is green")).await;
-    assert_eq!(obligation(&rig.pool, "o1").await.map(|(answered, _)| answered), Some(true));
+    assert_eq!(
+        obligation(&rig.pool, "o1")
+            .await
+            .map(|(answered, _)| answered),
+        Some(true)
+    );
 }
 
 /// P5: each conversation turn is one model call, which role health reads.
@@ -283,12 +338,21 @@ async fn the_owners_fallback_answers_a_failed_message_and_says_so() {
     route.tick().await.unwrap();
     settle(&route, &rig.host, "o1", agent_failed()).await;
 
-    assert!(route.message("o1:fallback").await.unwrap().is_some(), "the fallback got the message");
+    assert!(
+        route.message("o1:fallback").await.unwrap().is_some(),
+        "the fallback got the message"
+    );
     route.tick().await.unwrap();
     assert!(handed_ids(&rig.host).contains(&"o1:fallback".to_owned()));
     let launched = rig.host.state().launches.last().cloned().unwrap();
     assert_eq!(launched.model.as_deref(), Some("backup-model"));
-    settle(&route, &rig.host, "o1:fallback", finished("here is the summary")).await;
+    settle(
+        &route,
+        &rig.host,
+        "o1:fallback",
+        finished("here is the summary"),
+    )
+    .await;
 
     let told = outbox(&rig.pool).await;
     let answer = told
@@ -307,13 +371,22 @@ async fn the_owners_fallback_answers_a_failed_message_and_says_so() {
     // The app and the phone show one message answered by the other agent, not a failure and a
     // second copy.
     let shown = route.recent(&session, 20).await.unwrap();
-    let ids: Vec<&str> = shown.iter().map(|message| message.request_id.as_str()).collect();
+    let ids: Vec<&str> = shown
+        .iter()
+        .map(|message| message.request_id.as_str())
+        .collect();
     assert_eq!(ids, ["o1"], "{ids:?}");
     assert_eq!(shown[0].state, MessageState::Finished);
     let reply = shown[0].reply.clone().unwrap_or_default();
-    assert!(reply.contains("here is the summary") && reply.contains("backup-model"), "{reply}");
+    assert!(
+        reply.contains("here is the summary") && reply.contains("backup-model"),
+        "{reply}"
+    );
     assert!(!reply.contains("upstream 500"), "{reply}");
-    assert_eq!(route.message("o1").await.unwrap().unwrap().reply.as_deref(), Some(reply.as_str()));
+    assert_eq!(
+        route.message("o1").await.unwrap().unwrap().reply.as_deref(),
+        Some(reply.as_str())
+    );
 }
 
 fn backup_choice() -> SessionChoice {
@@ -361,24 +434,51 @@ async fn a_crash_after_the_fallback_was_handed_over_reuses_it() {
     let route = route_of(&rig);
     let (leader, session) = typed(&rig, &route, "o1").await;
     let original = session.wanted.clone();
-    assert!(route.fall_back(&leader, &agent_failed(), None, Some(&session)).await.is_some());
+    assert!(route
+        .fall_back(&leader, &agent_failed(), None, Some(&session))
+        .await
+        .is_some());
     // The settle that handed it over never committed; the hub settles the turn again.
     settle(&route, &rig.host, "o1", agent_failed()).await;
 
     assert_eq!(copies(&rig.pool, "o1").await, 1);
-    assert_eq!(ladder(&rig.pool, "o1").await, 0, "no resume besides the fallback");
-    let kept = read_fallback(&rig.pool, "o1:fallback").await.unwrap().unwrap();
-    assert_eq!(kept.original, original, "the owner's choice is not replaced by the fallback's");
-    route.tick().await.unwrap();
-    settle(&route, &rig.host, "o1:fallback", finished("here is the summary")).await;
-    let told = outbox(&rig.pool).await;
-    assert!(!told.iter().any(|(_, text)| text.contains("upstream 500")), "{told:?}");
     assert_eq!(
-        told.iter().filter(|(_, text)| text.contains("here is the summary")).count(),
+        ladder(&rig.pool, "o1").await,
+        0,
+        "no resume besides the fallback"
+    );
+    let kept = read_fallback(&rig.pool, "o1:fallback")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        kept.original, original,
+        "the owner's choice is not replaced by the fallback's"
+    );
+    route.tick().await.unwrap();
+    settle(
+        &route,
+        &rig.host,
+        "o1:fallback",
+        finished("here is the summary"),
+    )
+    .await;
+    let told = outbox(&rig.pool).await;
+    assert!(
+        !told.iter().any(|(_, text)| text.contains("upstream 500")),
+        "{told:?}"
+    );
+    assert_eq!(
+        told.iter()
+            .filter(|(_, text)| text.contains("here is the summary"))
+            .count(),
         1,
         "{told:?}"
     );
-    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, original);
+    assert_eq!(
+        rig.sessions.load(&leader.session).await.unwrap().wanted,
+        original
+    );
 }
 
 /// P7: a restart right after the fallback was recorded hands that record over and never writes
@@ -400,16 +500,33 @@ async fn a_crash_after_the_fallback_was_recorded_keeps_its_owners_choice() {
         choice: backup_choice(),
         original: his.clone(),
     };
-    insert_fallback(&rig.pool, "o1:fallback", &recorded).await.unwrap();
+    insert_fallback(&rig.pool, "o1:fallback", &recorded)
+        .await
+        .unwrap();
     settle(&route, &rig.host, "o1", agent_failed()).await;
 
     assert_eq!(copies(&rig.pool, "o1").await, 1);
-    let kept = read_fallback(&rig.pool, "o1:fallback").await.unwrap().unwrap();
+    let kept = read_fallback(&rig.pool, "o1:fallback")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.original, his);
-    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, backup_choice());
+    assert_eq!(
+        rig.sessions.load(&leader.session).await.unwrap().wanted,
+        backup_choice()
+    );
     route.tick().await.unwrap();
-    settle(&route, &rig.host, "o1:fallback", finished("here is the summary")).await;
-    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, his);
+    settle(
+        &route,
+        &rig.host,
+        "o1:fallback",
+        finished("here is the summary"),
+    )
+    .await;
+    assert_eq!(
+        rig.sessions.load(&leader.session).await.unwrap().wanted,
+        his
+    );
 }
 
 /// P7: a fallback cancelled before it ran puts the owner's choice back too.
@@ -425,14 +542,26 @@ async fn a_fallback_cancelled_while_it_waits_puts_the_owners_choice_back() {
         .await
         .unwrap();
     settle(&route, &rig.host, "o1", agent_failed()).await;
-    assert_eq!(state_of(&route, "o1:fallback").await, MessageState::Accepted);
-    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, backup_choice());
+    assert_eq!(
+        state_of(&route, "o1:fallback").await,
+        MessageState::Accepted
+    );
+    assert_eq!(
+        rig.sessions.load(&leader.session).await.unwrap().wanted,
+        backup_choice()
+    );
     route
         .cancel("o1:fallback", &SenderIn::Person(OWNER.to_owned()))
         .await
         .unwrap();
-    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, session.wanted);
-    assert!(read_fallback(&rig.pool, "o1:fallback").await.unwrap().is_none());
+    assert_eq!(
+        rig.sessions.load(&leader.session).await.unwrap().wanted,
+        session.wanted
+    );
+    assert!(read_fallback(&rig.pool, "o1:fallback")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// P7: when the owner picks another agent while the fallback runs, his pick stays.
@@ -449,8 +578,17 @@ async fn the_owners_own_change_during_a_fallback_wins() {
     };
     rig.sessions.choose(&leader.session, &his).await.unwrap();
     route.tick().await.unwrap();
-    settle(&route, &rig.host, "o1:fallback", finished("here is the summary")).await;
-    assert_eq!(rig.sessions.load(&leader.session).await.unwrap().wanted, his);
+    settle(
+        &route,
+        &rig.host,
+        "o1:fallback",
+        finished("here is the summary"),
+    )
+    .await;
+    assert_eq!(
+        rig.sessions.load(&leader.session).await.unwrap().wanted,
+        his
+    );
 }
 
 /// P7: a second message failing while the first one's fallback runs keeps the owner's own
@@ -472,8 +610,14 @@ async fn a_second_fallback_keeps_the_owners_choice_not_the_first_fallbacks() {
     let mut ran = rig.sessions.load(&second.session).await.unwrap();
     assert_eq!(ran.wanted, backup_choice());
     ran.current = original.clone();
-    assert!(route.fall_back(&second, &agent_failed(), None, Some(&ran)).await.is_some());
-    let kept = read_fallback(&rig.pool, "o2:fallback").await.unwrap().unwrap();
+    assert!(route
+        .fall_back(&second, &agent_failed(), None, Some(&ran))
+        .await
+        .is_some());
+    let kept = read_fallback(&rig.pool, "o2:fallback")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.original, original);
 }
 
@@ -514,7 +658,13 @@ async fn an_unknown_outcome_or_no_setting_never_falls_back() {
         .await
         .unwrap();
     route.tick().await.unwrap();
-    settle(&route, &rig.host, "o3", TurnOutcome::Unknown { reason: None }).await;
+    settle(
+        &route,
+        &rig.host,
+        "o3",
+        TurnOutcome::Unknown { reason: None },
+    )
+    .await;
     assert!(
         route.message("o3:fallback").await.unwrap().is_none(),
         "a message whose outcome is unknown is never run again by the fallback"
@@ -533,14 +683,18 @@ async fn a_messenger_exchange_is_written_to_the_transcript() {
     route.tick().await.unwrap();
     settle(&route, &rig.host, "o1", finished("three merges")).await;
     let key = SessionKey::new("slack", Some("T1"), "C1", Some("1.1"), "").storage_key();
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT role, content FROM messages WHERE session_key = ? ORDER BY sequence")
-            .bind(key)
-            .fetch_all(&rig.pool)
-            .await
-            .unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT role, content FROM messages WHERE session_key = ? ORDER BY sequence",
+    )
+    .bind(key)
+    .fetch_all(&rig.pool)
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0], ("user".to_owned(), "what changed today?".to_owned()));
+    assert_eq!(
+        rows[0],
+        ("user".to_owned(), "what changed today?".to_owned())
+    );
     assert_eq!(rows[1].0, "assistant");
     assert!(rows[1].1.contains("three merges"), "{rows:?}");
 }
@@ -586,5 +740,8 @@ async fn a_failed_answer_shows_the_open_question_again() {
         .iter()
         .find(|(_, text)| text.contains("upstream 500"))
         .unwrap_or_else(|| panic!("{told:?}"));
-    assert!(failure.1.contains("web") && failure.1.contains("api"), "{failure:?}");
+    assert!(
+        failure.1.contains("web") && failure.1.contains("api"),
+        "{failure:?}"
+    );
 }

@@ -1762,7 +1762,11 @@ async fn hub_opened(pool: &SqlitePool) {
 fn spend_offer(id: &str) -> PendingPrompt {
     PendingPrompt {
         options: vec!["Yes, purchase credits".to_owned(), "No".to_owned()],
-        ..question(id, "Your quota is used up. Purchase credits to continue?", None)
+        ..question(
+            id,
+            "Your quota is used up. Purchase credits to continue?",
+            None,
+        )
     }
 }
 
@@ -1783,19 +1787,42 @@ async fn a_spend_offer_in_a_hub_pane_is_refused_and_recorded_never_answered_or_c
         hub_opened(&fixture.pool).await;
         for n in 0..3 {
             let prompt = spend_offer(&format!("t{n}"));
-            fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
-            fixture.autonomy.owner_answered("s1", &prompt.prompt_id, 0).await;
+            fixture
+                .autonomy
+                .observe(&session(Some(prompt.clone())))
+                .await;
+            fixture
+                .autonomy
+                .owner_answered("s1", &prompt.prompt_id, 0)
+                .await;
         }
         ferryx_hub_engine::control::set_paused(&fixture.pool, paused)
             .await
             .unwrap();
-        fixture.autonomy.observe(&session(Some(spend_offer("p4")))).await;
+        fixture
+            .autonomy
+            .observe(&session(Some(spend_offer("p4"))))
+            .await;
 
         let calls = fixture.control.calls();
-        assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
-        assert!(calls.contains(&format!("stop {}", SessionRef::new("mac", "s1"))), "{calls:?}");
-        assert_eq!(fixture.frames.count("decision mac:s1 open"), 0, "{:?}", fixture.frames.events());
-        assert!(spend_offers(&fixture.pool).await >= 4, "every offer is recorded");
+        assert!(
+            calls.iter().all(|call| !call.starts_with("answer")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&format!("stop {}", SessionRef::new("mac", "s1"))),
+            "{calls:?}"
+        );
+        assert_eq!(
+            fixture.frames.count("decision mac:s1 open"),
+            0,
+            "{:?}",
+            fixture.frames.events()
+        );
+        assert!(
+            spend_offers(&fixture.pool).await >= 4,
+            "every offer is recorded"
+        );
     }
 }
 
@@ -1807,22 +1834,46 @@ async fn a_spend_offer_in_the_owners_own_pane_is_his_decision_never_stopped_or_a
         let fixture = fixture().await;
         for n in 0..3 {
             let prompt = spend_offer(&format!("t{n}"));
-            fixture.autonomy.observe(&session(Some(prompt.clone()))).await;
-            fixture.autonomy.owner_answered("s1", &prompt.prompt_id, 0).await;
+            fixture
+                .autonomy
+                .observe(&session(Some(prompt.clone())))
+                .await;
+            fixture
+                .autonomy
+                .owner_answered("s1", &prompt.prompt_id, 0)
+                .await;
         }
         ferryx_hub_engine::control::set_paused(&fixture.pool, paused)
             .await
             .unwrap();
-        fixture.autonomy.observe(&session(Some(spend_offer("p4")))).await;
+        fixture
+            .autonomy
+            .observe(&session(Some(spend_offer("p4"))))
+            .await;
 
         let calls = fixture.control.calls();
-        assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
-        assert!(calls.iter().all(|call| !call.starts_with("stop")), "{calls:?}");
-        let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+        assert!(
+            calls.iter().all(|call| !call.starts_with("answer")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| !call.starts_with("stop")),
+            "{calls:?}"
+        );
+        let open = fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap();
         assert_eq!(open.len(), 1, "{open:?}");
         assert_eq!(open[0].prompt.prompt_id, "p4");
         assert_eq!(open[0].recommended_index, Some(1), "the card recommends No");
-        assert_eq!(spend_offers(&fixture.pool).await, 0, "his own pane is not fenced");
+        assert_eq!(
+            spend_offers(&fixture.pool).await,
+            0,
+            "his own pane is not fenced"
+        );
     }
 }
 
@@ -1841,14 +1892,26 @@ async fn a_spend_card_recommends_only_a_real_refusal_or_nothing() {
         let fixture = fixture().await;
         let prompt = PendingPrompt {
             options: options.iter().map(|option| (*option).to_owned()).collect(),
-            ..question("p1", "Your quota is used up. Purchase credits to continue?", None)
+            ..question(
+                "p1",
+                "Your quota is used up. Purchase credits to continue?",
+                None,
+            )
         };
         fixture.autonomy.observe(&session(Some(prompt))).await;
-        let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+        let open = fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap();
         assert_eq!(open.len(), 1, "{options:?}");
         assert_eq!(open[0].recommended_index, recommended, "{options:?}");
         let calls = fixture.control.calls();
-        assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
+        assert!(
+            calls.iter().all(|call| !call.starts_with("answer")),
+            "{calls:?}"
+        );
     }
     let card = serde_json::to_value(Escalation {
         session_ref: SessionRef::new("mac", "s1"),
