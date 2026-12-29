@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::fap_host::McpServer;
+use super::orchestration::McpServer;
 use super::pane_tools::PaneTools;
 use super::request::RequestFailure;
 use crate::supervisor::scope::ConversationScope;

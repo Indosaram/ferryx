@@ -9,7 +9,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify};
 
 use super::core_agent::{save_settings, AgentCore, CoreChoice, CoreSettings};
-use super::fap_host::{CoreHost, McpServer};
+use super::fap_host::CoreHost;
+use super::orchestration::McpServer;
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::SupervisorRuntime;
 use crate::error::{HubError, Result};

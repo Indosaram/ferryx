@@ -27,7 +27,7 @@ use sqlx::SqlitePool;
 
 use super::command_guard::pane::{self as guard, GuardLaunch, PaneSpec};
 use super::command_guard::LiveRequest;
-use super::fap_host::McpServer;
+use super::orchestration::McpServer;
 use super::orchestration::HarnessInfo;
 
 /// A launch refused because the pane's command guard could not be armed.

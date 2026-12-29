@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::supervisor::fap_host::{McpServer, EFFORT_UNSUPPORTED, PERMISSION_UNSUPPORTED};
-use crate::supervisor::orchestration::{AgentHost, HarnessInfo};
+use crate::supervisor::fap_host::{EFFORT_UNSUPPORTED, PERMISSION_UNSUPPORTED};
+use crate::supervisor::orchestration::{AgentHost, HarnessInfo, McpServer};
 use crate::supervisor_chat::cancel::TurnCancellationRegistry;
 
 /// Replays the scripted events of one run and records what it was asked.
