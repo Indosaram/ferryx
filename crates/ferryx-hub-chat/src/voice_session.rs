@@ -7,7 +7,9 @@
 //! A voice channel is in a server, so other people can hear the answer. While anyone but the
 //! owner (and the bot) is in it, the utterance goes to that voice channel's own session, which
 //! holds none of the owner's private conversation; with the owner alone it goes to his default
-//! session.
+//! session. An answer can take minutes: if someone joined meanwhile, an answer of the default
+//! session is not read out; the room hears only that it is in the owner's supervisor chat, where
+//! the message route stored it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,23 +54,57 @@ pub enum Listeners {
     Shared,
 }
 
+/// An answer to speak, and whether it came from the owner's private session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spoken {
+    pub text: String,
+    pub private: bool,
+}
+
+/// Said instead of a private answer when someone else is in the room.
+pub fn answer_kept_private() -> String {
+    crate::locale::text(
+        "다른 사람이 있어서 답은 읽지 않았어요. 수퍼바이저 채팅에 있어요.",
+        "Someone else is here, so the answer is not read out. It is in your supervisor chat.",
+    )
+}
+
+/// Who is in `voice_channel` now; an unbound channel counts as shared.
+pub fn listeners_now(voice_channel: u64) -> Listeners {
+    match bound(voice_channel) {
+        Ok(bound) if !crate::discord_voice::others_in(bound.guild, voice_channel, bound.owner) => {
+            Listeners::Owner
+        }
+        _ => Listeners::Shared,
+    }
+}
+
+/// What may be spoken of `spoken` in `voice_channel` now.
+pub fn sayable(voice_channel: u64, spoken: &Spoken) -> String {
+    sayable_to(spoken, listeners_now(voice_channel))
+}
+
+fn sayable_to(spoken: &Spoken, listeners: Listeners) -> String {
+    if spoken.private && listeners == Listeners::Shared {
+        answer_kept_private()
+    } else {
+        spoken.text.clone()
+    }
+}
+
 /// What to say to one transcript heard on `voice_channel`; `None` when there is nothing to say.
 pub async fn respond_bound(
     voice_channel: u64,
     speaker: Option<u64>,
     transcript: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Spoken>> {
     let (Some(pool), Some(messages)) = (CONTEXT.get(), crate::supervisor::messages::installed())
     else {
         return Err(HubError::message("no supervisor session is running"));
     };
-    let bound = bound(voice_channel)?;
+    bound(voice_channel)?;
     // Read for every utterance: people come and go while the bot stays.
-    let listeners = if crate::discord_voice::others_in(bound.guild, voice_channel, bound.owner) {
-        Listeners::Shared
-    } else {
-        Listeners::Owner
-    };
+    let listeners = listeners_now(voice_channel);
     respond(&messages, &pool, voice_channel, speaker, transcript, listeners).await
 }
 
@@ -85,7 +121,7 @@ pub async fn respond(
     speaker: Option<u64>,
     transcript: &str,
     listeners: Listeners,
-) -> Result<Option<String>> {
+) -> Result<Option<Spoken>> {
     let Bound { guild, owner } = bound(voice_channel)?;
     // Anyone else in the channel is heard by the microphone, not taken as an order.
     if speaker != Some(owner) {
@@ -133,7 +169,11 @@ pub async fn respond(
         .map_err(failed)?;
     Ok(settled
         .and_then(|message| message.reply)
-        .filter(|said| !said.trim().is_empty() && !crate::chat::reply::is_explicit_silence(said)))
+        .filter(|said| !said.trim().is_empty() && !crate::chat::reply::is_explicit_silence(said))
+        .map(|text| Spoken {
+            text,
+            private: listeners == Listeners::Owner,
+        }))
 }
 
 #[cfg(test)]
@@ -157,11 +197,13 @@ mod tests {
         let alone = respond(&scripted.route, &pool, 77, Some(5), "status?", Listeners::Owner)
             .await
             .unwrap();
-        assert!(alone.is_some_and(|said| said.starts_with("answer: ")));
+        let alone = alone.unwrap();
+        assert!(alone.private && alone.text.starts_with("answer: "));
         let shared = respond(&scripted.route, &pool, 77, Some(5), "status?", Listeners::Shared)
             .await
             .unwrap();
-        assert!(shared.is_some_and(|said| said.starts_with("answer: ")));
+        let shared = shared.unwrap();
+        assert!(!shared.private && shared.text.starts_with("answer: "));
         let sessions: Vec<String> = sqlx::query_scalar(
             "SELECT session FROM supervisor_messages ORDER BY seq",
         )
@@ -175,5 +217,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(other, None);
+    }
+
+    /// Someone who joined while the answer was on its way never hears the owner's private one;
+    /// an answer of the room's own session is read out whoever is there.
+    #[test]
+    fn a_private_answer_is_not_read_out_to_someone_who_joined() {
+        let private = Spoken { text: "your schedule".into(), private: true };
+        assert_eq!(sayable_to(&private, Listeners::Owner), "your schedule");
+        assert_eq!(sayable_to(&private, Listeners::Shared), answer_kept_private());
+        let room = Spoken { text: "build is green".into(), private: false };
+        assert_eq!(sayable_to(&room, Listeners::Shared), "build is green");
+    }
+
+    /// The room is read again when the answer is spoken: a channel nobody bound, or one whose
+    /// voice states are not known, is shared.
+    #[test]
+    fn the_room_is_read_again_before_speaking() {
+        let spoken = Spoken { text: "your schedule".into(), private: true };
+        assert_eq!(sayable(4501, &spoken), answer_kept_private(), "unbound channel");
+        bind(4502, 4503, 5);
+        assert_eq!(sayable(4503, &spoken), answer_kept_private(), "no voice states known");
     }
 }

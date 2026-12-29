@@ -120,16 +120,19 @@ pub fn observe(frame: &Value) {
     let _ = notices().send(update);
 }
 
-/// Whether anyone but `owner` and the bot is in `voice_channel` of `guild` now, as the gateway's
-/// voice states last said.
+/// Whether anyone but `owner` and the bot may be in `voice_channel` of `guild` now, as the
+/// gateway's voice states last said. States that do not show the owner in that channel (none
+/// read yet, or lost with a gateway reconnect) are not known, and unknown counts as others.
 pub fn others_in(guild: u64, voice_channel: u64, owner: u64) -> bool {
     let bot = BOT_USER.get();
     STATES.with(|states| {
-        states.get(&guild).is_some_and(|users| {
-            users.iter().any(|(user, channel)| {
+        let Some(users) = states.get(&guild) else {
+            return true;
+        };
+        users.get(&owner) != Some(&voice_channel)
+            || users.iter().any(|(user, channel)| {
                 *channel == voice_channel && *user != owner && Some(*user) != bot
             })
-        })
     })
 }
 
@@ -537,18 +540,20 @@ async fn speak_turn(
     {
         return;
     }
-    let response =
+    let spoken =
         match crate::voice_session::respond_bound(voice_channel_id, utterance.user_id, &transcript)
             .await
         {
             // Nothing to say: not the owner, an empty reply, or one an earlier utterance speaks.
             Ok(None) => return,
-            Ok(Some(text)) => text,
+            Ok(Some(spoken)) => spoken,
             Err(error) => {
                 tracing::warn!(%error, "voice turn failed");
                 return;
             }
         };
+    // The answer took its time: who is in the room is read again before it is spoken.
+    let mut response = crate::voice_session::sayable(voice_channel_id, &spoken);
     if spoken_text(&response).is_empty()
         || generation.load(Ordering::Acquire) != epoch
         || turn.load(Ordering::Acquire) != mine
@@ -556,13 +561,25 @@ async fn speak_turn(
         return;
     }
     let voice = settings.tts_voice().to_owned();
-    let pcm = match crate::voice::synthesize_pcm(&tts, &voice, &response).await {
+    let mut pcm = match crate::voice::synthesize_pcm(&tts, &voice, &response).await {
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::warn!(%error, "failed to play the voice reply");
             return;
         }
     };
+    // And once more after synthesis, right before it is played.
+    let now = crate::voice_session::sayable(voice_channel_id, &spoken);
+    if now != response {
+        response = now;
+        pcm = match crate::voice::synthesize_pcm(&tts, &voice, &response).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(%error, "failed to play the voice reply");
+                return;
+            }
+        };
+    }
     if pcm.is_empty()
         || generation.load(Ordering::Acquire) != epoch
         || turn.load(Ordering::Acquire) != mine
@@ -597,6 +614,25 @@ fn pcm_f32_bytes(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Voice states that do not show the owner in the channel are unknown and count as others;
+    /// only the owner alone (with the bot) is private.
+    #[test]
+    fn unknown_voice_states_count_as_others_in_the_room() {
+        let (guild, channel, owner) = (4401, 77, 5);
+        assert!(others_in(guild, channel, owner), "no states read for the guild");
+        STATES.with(|states| states.entry(guild).or_default().insert(9, channel));
+        assert!(others_in(guild, channel, owner), "the owner's own state is missing");
+        STATES.with(|states| {
+            let users = states.entry(guild).or_default();
+            users.remove(&9);
+            users.insert(owner, channel);
+        });
+        assert!(!others_in(guild, channel, owner), "the owner alone");
+        STATES.with(|states| states.entry(guild).or_default().insert(6, channel));
+        assert!(others_in(guild, channel, owner), "someone joined");
+        STATES.with(|states| states.remove(&guild));
+    }
 
     /// A call whose driver never lets go of its lock does not hold up the hub that closes.
     #[tokio::test(start_paused = true)]
