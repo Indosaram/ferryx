@@ -316,7 +316,11 @@ impl PaneTools {
     }
 
     /// Records the pane `session` runs in, so its supervisor never answers its own prompts.
-    pub async fn set_pane(&self, session: &str, pane: &SessionRef) -> Result<(), WorkToolRejection> {
+    pub async fn set_pane(
+        &self,
+        session: &str,
+        pane: &SessionRef,
+    ) -> Result<(), WorkToolRejection> {
         let updated =
             sqlx::query("UPDATE supervisor_pane_credentials SET pane = ? WHERE session = ?")
                 .bind(pane.as_str())
@@ -685,14 +689,14 @@ impl PaneWorkTools {
                 .bind(session)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|error| store(error))?;
+                .map_err(store)?;
         Ok(pane.flatten())
     }
 
     async fn of_this_session(&self, session: &str, goal_id: &str) -> Result<(), WorkToolRejection> {
         let origin = work_origin(&self.pool, goal_id)
             .await
-            .map_err(|error| store(error))?;
+            .map_err(store)?;
         match origin {
             Some(origin) if origin.session == session => Ok(()),
             _ => Err(WorkToolRejection::new(
@@ -713,7 +717,7 @@ impl PaneWorkTools {
                     .get(&token)
                     .map(|live| live.record.outcomes.clone())
             })
-            .ok_or_else(|| no_turn())?;
+            .ok_or_else(no_turn)?;
         let open: Vec<OpenGoal> = sqlx::query_as(
             "SELECT g.goal_id, l.title, g.run_state, g.state_detail, g.revision
                FROM supervisor_pane_work w
@@ -725,7 +729,7 @@ impl PaneWorkTools {
         .bind(session)
         .fetch_all(&self.pool)
         .await
-        .map_err(|error| store(error))?;
+        .map_err(store)?;
         let mut reply = json!({ "outcomes": outcomes });
         if !open.is_empty() {
             reply["openGoals"] = json!(open);
@@ -753,8 +757,8 @@ impl PaneWorkTools {
                     .get(&token)
                     .map(|live| live.request_id.clone())
             })
-            .ok_or_else(|| no_turn())?;
-        let requester = turns.requester(turn).ok_or_else(|| no_turn())?;
+            .ok_or_else(no_turn)?;
+        let requester = turns.requester(turn).ok_or_else(no_turn)?;
         sqlx::query(
             "INSERT INTO supervisor_pane_work (goal_id, session, request_id, requester_kind, requester)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT(goal_id) DO NOTHING",
@@ -766,7 +770,7 @@ impl PaneWorkTools {
         .bind(requester.principal())
         .execute(&self.pool)
         .await
-        .map_err(|error| store(error))?;
+        .map_err(store)?;
         Ok(())
     }
 }
@@ -775,12 +779,12 @@ impl PaneWorkTools {
 impl WorkToolHandler for PaneWorkTools {
     async fn handle(&self, request: WorkToolRequest) -> Result<Value, WorkToolRejection> {
         let session = session_of(&request.scope)
-            .ok_or_else(|| no_turn())?
+            .ok_or_else(no_turn)?
             .to_owned();
         let session = session.as_str();
         let channel = live_turn_channel(self.runtime.turns(), request.turn)
             .filter(|channel| channel.channel_key == request.scope.channel_key)
-            .ok_or_else(|| no_turn())?;
+            .ok_or_else(no_turn)?;
         match &request.call {
             WorkToolCall::AnswerPrompt { session_ref, .. } => {
                 if self.own_pane(session).await?.as_deref() == Some(session_ref.as_str()) {
