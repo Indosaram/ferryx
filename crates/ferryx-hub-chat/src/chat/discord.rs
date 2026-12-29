@@ -632,10 +632,9 @@ async fn apply_frame(
                     Intake::Ignored | Intake::Turn { .. } => {}
                 }
             }
-            // The owner's message is the supervisor's: his DM,
-            // a bound channel or thread, a mention of the bot, or (with an answer and an
-            // obligation) a message a profile addresses to a lane pane. Everything else, and
-            // every other author, keeps the routing below.
+            // The owner's message is the supervisor's: his DM, a bound channel or thread, a
+            // mention of the bot, or (answered with where it went) a message a profile addresses
+            // to a lane pane. Everything else, and every other author, keeps the routing below.
             if !owner_id.trim().is_empty() && inbound.user_id == owner_id {
                 let message = super::discord_supervisor::OwnerMessage {
                     inbound,
@@ -649,13 +648,7 @@ async fn apply_frame(
                         .map(|received| received.attachments)
                         .unwrap_or_default(),
                 };
-                let handled = super::discord_supervisor::handle(
-                    pool,
-                    message,
-                    &super::owner_turn::Engine::Installed,
-                    true,
-                )
-                .await;
+                let handled = super::discord_supervisor::handle(pool, message).await;
                 if handled != super::discord_supervisor::Handled::Legacy {
                     keep_taken(pool, inbound).await;
                     return Ok(parsed);

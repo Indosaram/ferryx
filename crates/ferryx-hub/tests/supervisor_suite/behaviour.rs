@@ -1398,7 +1398,7 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
 
 #[cfg(feature = "hub-telegram")]
 #[tokio::test]
-async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
+async fn s18_telegram_hands_the_owner_to_the_supervisor_and_ignores_anyone_else() {
     use std::sync::Arc;
 
     use ferryx_hub::chat::owner_turn::Engine;
@@ -1427,15 +1427,11 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
         (owner, stranger)
     })
     .await;
-    assert_eq!(owner, Handled::Conversed { posted: true });
+    // No message route runs in this test: the owner is told so, and the adapter's old engine
+    // never takes his words.
+    assert_eq!(owner, Handled::Refused);
     assert_eq!(stranger, Handled::Ignored);
-    let prompts = host.messages();
-    assert_eq!(
-        prompts.len(),
-        1,
-        "only the owner reached the core: {prompts:?}"
-    );
-    assert!(prompts[0].contains("what is running?"), "{prompts:?}");
+    assert!(host.messages().is_empty(), "{:?}", host.messages());
     let sent = calls_of(&calls, "sendMessage");
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["chat_id"], OWNER_ID.to_string());

@@ -219,6 +219,14 @@ fn submission(message: ToSupervisor) -> crate::supervisor::messages::Submission 
 }
 
 /// What a person is told when the route did not take their message.
+/// Posts the hub's own answer to a message (a command's reply, a refusal) in `session`, through
+/// the outbox: a post that fails stays queued for the outbox retry.
+pub async fn answer(pool: &SqlitePool, session: &super::session::SessionKey, text: &str) {
+    if let Err(error) = super::reply::queue_and_post(pool, session, text).await {
+        tracing::warn!(%error, platform = %session.platform, "an answer to a chat message was not queued");
+    }
+}
+
 pub fn refusal_text(error: &crate::supervisor::messages::MessageError) -> String {
     crate::locale::text(
         &format!("수퍼바이저가 이 메시지를 받지 못했습니다 ({}). 다시 보내 주세요.", error.message),

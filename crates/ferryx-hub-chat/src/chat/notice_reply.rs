@@ -120,7 +120,7 @@ fn click_failure_reply(message: &str) -> String {
 
 /// Posts one reply where the owner wrote it: in the notice's thread on Slack, and as a reply to
 /// the notice's own message on Discord and Telegram.
-pub(super) async fn post_reply(platform: &str, channel: &str, message_id: &str, text: &str) {
+async fn post_reply(platform: &str, channel: &str, message_id: &str, text: &str) {
     let Some(adapter) = super::adapter::adapter_for(platform) else {
         tracing::warn!(platform, "no messenger can post a notice reply here");
         return;
