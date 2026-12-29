@@ -284,7 +284,9 @@ pub fn classify_exit_without_report(ctx: &ChildExitContext) -> ExitWithoutReport
     if !ctx.instruction_confirmed || has_delivery_failure {
         return ExitWithoutReportReason::InstructionNotReceived;
     }
-    if ctx.terminated_by_signal || ctx.exit_code.is_some_and(|code| code != 0) || ctx.exited_mid_turn
+    if ctx.terminated_by_signal
+        || ctx.exit_code.is_some_and(|code| code != 0)
+        || ctx.exited_mid_turn
     {
         return ExitWithoutReportReason::ProcessExit;
     }
@@ -356,7 +358,10 @@ mod tests {
         assert_eq!(exited.validate(), Ok(()));
         let wire_exited = serde_json::to_value(&exited).unwrap();
         assert_eq!(wire_exited["status"], "exited_without_report");
-        assert_eq!(wire_exited["exitClassification"], "instruction_not_received");
+        assert_eq!(
+            wire_exited["exitClassification"],
+            "instruction_not_received"
+        );
     }
 
     #[test]
@@ -374,9 +379,11 @@ mod tests {
             .is_err());
 
         // NUL byte in summary
-        assert!(ChildResultReport::completed("c1", "p1", "bad\0text", vec![])
-            .validate()
-            .is_err());
+        assert!(
+            ChildResultReport::completed("c1", "p1", "bad\0text", vec![])
+                .validate()
+                .is_err()
+        );
 
         // Control char in artifact
         assert!(

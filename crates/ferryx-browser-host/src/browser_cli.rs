@@ -710,10 +710,7 @@ pub enum RemoteBrowserOperation {
         lease_epoch: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
-    RequestHelp {
-        browser_id: String,
-        reason: String,
-    },
+    RequestHelp { browser_id: String, reason: String },
     #[serde(rename_all = "camelCase")]
     DoneHandoff {
         browser_id: String,

@@ -143,7 +143,9 @@ pub async fn execute_local_quota(args: &QuotaToolArgs) -> Result<McpToolCallResu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{dispatch_tool_call, tool_definitions, McpBackend, McpToolFuture, UnavailableMcpBackend};
+    use crate::tools::{
+        dispatch_tool_call, tool_definitions, McpBackend, McpToolFuture, UnavailableMcpBackend,
+    };
     use ferryx_agent_accounts::{QuotaSnapshot, QuotaStatus, UpsertAccountRequest};
 
     #[tokio::test]
@@ -307,8 +309,18 @@ mod tests {
         assert_eq!(codex["resetsAtMs"], 1_750_000_000);
         assert_eq!(codex["status"], json!({ "state": "fresh" }));
 
-        for forbidden in ["sk-ant-", "sessionKey=", "/Users/bob", "/home/bob", "account-homes", "homeDirName"] {
-            assert!(!local_text.contains(forbidden), "local MCP leaked `{forbidden}`: {local_text}");
+        for forbidden in [
+            "sk-ant-",
+            "sessionKey=",
+            "/Users/bob",
+            "/home/bob",
+            "account-homes",
+            "homeDirName",
+        ] {
+            assert!(
+                !local_text.contains(forbidden),
+                "local MCP leaked `{forbidden}`: {local_text}"
+            );
         }
 
         let remote_res = dispatch_tool_call(
@@ -322,8 +334,16 @@ mod tests {
         let remote_val: Value = serde_json::from_str(remote_text).unwrap();
         assert_eq!(remote_val["host"], "omarchy");
         assert_eq!(remote_val["accounts"][0]["status"]["state"], "probeError");
-        for forbidden in ["ya29.", "access_token=", "C:\\\\Users\\\\dev", "homeDirName"] {
-            assert!(!remote_text.contains(forbidden), "remote MCP leaked `{forbidden}`: {remote_text}");
+        for forbidden in [
+            "ya29.",
+            "access_token=",
+            "C:\\\\Users\\\\dev",
+            "homeDirName",
+        ] {
+            assert!(
+                !remote_text.contains(forbidden),
+                "remote MCP leaked `{forbidden}`: {remote_text}"
+            );
         }
     }
 }

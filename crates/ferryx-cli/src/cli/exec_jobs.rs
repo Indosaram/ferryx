@@ -160,7 +160,8 @@ pub fn parse_exec_jobs_cli(args: &[String]) -> Result<ExecJobsCliCommand, String
         i += 1;
     }
 
-    let sub = subcommand.ok_or_else(|| format!("exec job subcommand is required\n{EXEC_JOBS_USAGE}"))?;
+    let sub =
+        subcommand.ok_or_else(|| format!("exec job subcommand is required\n{EXEC_JOBS_USAGE}"))?;
     let rest = &args[sub_index..];
 
     let action = match sub {
@@ -212,8 +213,9 @@ pub fn parse_exec_jobs_cli(args: &[String]) -> Result<ExecJobsCliCommand, String
                 }
                 j += 1;
             }
-            let start = cmd_start
-                .ok_or_else(|| format!("command is required for `exec start`\n{EXEC_JOBS_USAGE}"))?;
+            let start = cmd_start.ok_or_else(|| {
+                format!("command is required for `exec start`\n{EXEC_JOBS_USAGE}")
+            })?;
             let command = rest
                 .get(start)
                 .filter(|s| !s.trim().is_empty())
@@ -254,8 +256,9 @@ pub fn parse_exec_jobs_cli(args: &[String]) -> Result<ExecJobsCliCommand, String
                 }
                 j += 1;
             }
-            let job_id = job_id
-                .ok_or_else(|| format!("job_id is required for `exec status`\n{EXEC_JOBS_USAGE}"))?;
+            let job_id = job_id.ok_or_else(|| {
+                format!("job_id is required for `exec status`\n{EXEC_JOBS_USAGE}")
+            })?;
             if !valid_exec_job_id(&job_id) {
                 return Err(format!("invalid job id `{job_id}`\n{EXEC_JOBS_USAGE}"));
             }
@@ -278,16 +281,16 @@ pub fn parse_exec_jobs_cli(args: &[String]) -> Result<ExecJobsCliCommand, String
                     "--offset" => {
                         j += 1;
                         let val = rest.get(j).ok_or("--offset requires a value")?;
-                        offset = val
-                            .parse::<u64>()
-                            .map_err(|_| format!("invalid --offset `{val}` (expected non-negative integer)"))?;
+                        offset = val.parse::<u64>().map_err(|_| {
+                            format!("invalid --offset `{val}` (expected non-negative integer)")
+                        })?;
                     }
                     "--limit" => {
                         j += 1;
                         let val = rest.get(j).ok_or("--limit requires a value")?;
-                        let parsed = val
-                            .parse::<usize>()
-                            .map_err(|_| format!("invalid --limit `{val}` (expected positive integer)"))?;
+                        let parsed = val.parse::<usize>().map_err(|_| {
+                            format!("invalid --limit `{val}` (expected positive integer)")
+                        })?;
                         if parsed == 0 || parsed > EXEC_JOB_MAX_OUTPUT_LIMIT {
                             return Err(format!(
                                 "--limit must be between 1 and {EXEC_JOB_MAX_OUTPUT_LIMIT}"
@@ -299,9 +302,9 @@ pub fn parse_exec_jobs_cli(args: &[String]) -> Result<ExecJobsCliCommand, String
                     "--poll-ms" => {
                         j += 1;
                         let val = rest.get(j).ok_or("--poll-ms requires a value")?;
-                        let parsed = val
-                            .parse::<u64>()
-                            .map_err(|_| format!("invalid --poll-ms `{val}` (expected positive integer)"))?;
+                        let parsed = val.parse::<u64>().map_err(|_| {
+                            format!("invalid --poll-ms `{val}` (expected positive integer)")
+                        })?;
                         if parsed == 0 {
                             return Err("--poll-ms must be greater than 0".into());
                         }
@@ -371,13 +374,15 @@ pub fn parse_exec_jobs_cli(args: &[String]) -> Result<ExecJobsCliCommand, String
                 }
                 j += 1;
             }
-            let job_id = job_id
-                .ok_or_else(|| format!("job_id is required for `exec signal`\n{EXEC_JOBS_USAGE}"))?;
+            let job_id = job_id.ok_or_else(|| {
+                format!("job_id is required for `exec signal`\n{EXEC_JOBS_USAGE}")
+            })?;
             if !valid_exec_job_id(&job_id) {
                 return Err(format!("invalid job id `{job_id}`\n{EXEC_JOBS_USAGE}"));
             }
-            let signal = signal
-                .ok_or_else(|| format!("signal is required for `exec signal`\n{EXEC_JOBS_USAGE}"))?;
+            let signal = signal.ok_or_else(|| {
+                format!("signal is required for `exec signal`\n{EXEC_JOBS_USAGE}")
+            })?;
             ExecJobsAction::Signal { job_id, signal }
         }
         "delete" => {
@@ -406,8 +411,9 @@ pub fn parse_exec_jobs_cli(args: &[String]) -> Result<ExecJobsCliCommand, String
                 }
                 j += 1;
             }
-            let job_id = job_id
-                .ok_or_else(|| format!("job_id is required for `exec delete`\n{EXEC_JOBS_USAGE}"))?;
+            let job_id = job_id.ok_or_else(|| {
+                format!("job_id is required for `exec delete`\n{EXEC_JOBS_USAGE}")
+            })?;
             if !valid_exec_job_id(&job_id) {
                 return Err(format!("invalid job id `{job_id}`\n{EXEC_JOBS_USAGE}"));
             }
@@ -755,7 +761,8 @@ where
                         let _ = out.flush();
                         return EXIT_OK;
                     }
-                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&resp.data_base64)
+                    if let Ok(raw) =
+                        base64::engine::general_purpose::STANDARD.decode(&resp.data_base64)
                     {
                         combined_bytes.extend_from_slice(&raw);
                     }
@@ -894,12 +901,12 @@ mod tests {
     use crate::cli::host_ref::apply_host_prefix;
     use crate::paired_host::client::{map_operation_http_error, OperationResponse};
     use crate::paired_host::inventory::GrantScope;
+    use crate::remote::machine_protocol as m;
+    use crate::scoped_contracts::Epoch;
     use ferryx_daemon_client::remote::exec_api::{
         ExecJobDeleteResponse, ExecJobOutputChunk, ExecJobOutputResponse, ExecJobSignalResponse,
         ExecJobStatus, ExecJobSummary,
     };
-    use crate::remote::machine_protocol as m;
-    use crate::scoped_contracts::Epoch;
 
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
@@ -1325,10 +1332,7 @@ mod tests {
     async fn exec_jobs_logs_follow_splits_stdout_stderr_and_advances_cursor() {
         let mut step = 0usize;
         let (mut reader, mut writer, daemon) = fake_daemon(move |op| {
-            let Operation::ExecJobOutput {
-                job_id, offset, ..
-            } = op
-            else {
+            let Operation::ExecJobOutput { job_id, offset, .. } = op else {
                 panic!("unexpected op: {op:?}");
             };
             step += 1;

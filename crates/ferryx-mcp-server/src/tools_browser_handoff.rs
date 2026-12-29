@@ -84,18 +84,16 @@ fn require_non_empty<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpToolE
 /// Returns `None` if `name` is not a browser handoff tool.
 pub fn validate_browser_handoff_tool(name: &str, args: &Value) -> Option<Result<(), McpToolError>> {
     match name {
-        TOOL_BROWSER_REQUEST_HELP => Some(
-            require_non_empty(args, "browserId").and_then(|_| {
-                let reason = require_non_empty(args, "reason")?;
-                if reason.len() > MAX_REASON_BYTES {
-                    return Err(McpToolError::invalid_params(
-                        "INVALID_PARAMS",
-                        format!("`reason` exceeds maximum length of {MAX_REASON_BYTES} bytes"),
-                    ));
-                }
-                Ok(())
-            }),
-        ),
+        TOOL_BROWSER_REQUEST_HELP => Some(require_non_empty(args, "browserId").and_then(|_| {
+            let reason = require_non_empty(args, "reason")?;
+            if reason.len() > MAX_REASON_BYTES {
+                return Err(McpToolError::invalid_params(
+                    "INVALID_PARAMS",
+                    format!("`reason` exceeds maximum length of {MAX_REASON_BYTES} bytes"),
+                ));
+            }
+            Ok(())
+        })),
         TOOL_BROWSER_HANDOFF_STATUS => Some(require_non_empty(args, "browserId").map(|_| ())),
         _ => None,
     }

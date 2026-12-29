@@ -1547,7 +1547,10 @@ fn project_local_agent_accounts_file(
             sampled_at_ms,
             status,
         ) = if let Some(quota) = obj.get("lastQuota").and_then(Value::as_object) {
-            let sampled_at = quota.get("sampledAtMs").and_then(Value::as_u64).unwrap_or(0);
+            let sampled_at = quota
+                .get("sampledAtMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let raw_status = quota
                 .get("status")
                 .cloned()
@@ -1653,14 +1656,13 @@ async fn read_local_agent_accounts_quota(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     ferryx_foundation::blocking::run_blocking(move || {
-        let data_dir = ferryx_foundation::worktree_naming::data_dir_with_env(|key| {
-            std::env::var_os(key)
-        })
-        .ok_or_else(|| {
-            ferryx_foundation::ipc_error::IpcError::internal(
-                "LOCAL_STORAGE_UNAVAILABLE: could not resolve Ferryx data directory",
-            )
-        })?;
+        let data_dir =
+            ferryx_foundation::worktree_naming::data_dir_with_env(|key| std::env::var_os(key))
+                .ok_or_else(|| {
+                    ferryx_foundation::ipc_error::IpcError::internal(
+                        "LOCAL_STORAGE_UNAVAILABLE: could not resolve Ferryx data directory",
+                    )
+                })?;
         let store_path = data_dir.join("agent-accounts.json");
         let raw = match std::fs::read_to_string(&store_path) {
             Ok(text) => serde_json::from_str::<Value>(&text).map_err(|err| {
@@ -1716,9 +1718,7 @@ async fn agent_accounts_quota(
     };
 
     if let Some(route) = &context.account_quota {
-        let value = route
-            .read_quota(host, provider.as_deref())
-            .await?;
+        let value = route.read_quota(host, provider.as_deref()).await?;
         return Ok(sanitize_quota_payload_value(value));
     }
 
@@ -2133,8 +2133,9 @@ mod tests {
         // 23 with `message_context` (todo 22) and `apply_directive` (todo 23);
         // 28 with `browser.navigate`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
         // and `browser.upload`;
-        // 29 with `deliver_output`.
-        assert_eq!(tools.len(), 29);
+        // 29 with `deliver_output`;
+        // 30 with `ferryx_agent_accounts_quota`.
+        assert_eq!(tools.len(), 30);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(

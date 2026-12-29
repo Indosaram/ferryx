@@ -1285,31 +1285,55 @@ const API_USAGE: &str = "usage: ferryx-cli api list | ferryx-cli api describe <c
 fn subcommand_description(group: &str, sub: &str, group_summary: &str) -> String {
     let specific = match (group, sub) {
         ("agents", "list") => "List live agent sessions on this host or a paired remote host",
-        ("agents", "read") => "Read the current status, metadata, and recent output of an agent session",
-        ("agents", "send") => "Send text immediately to an agent session with optional conversation guard",
-        ("agents", "deliver") => "Deliver text to an agent session and observe turn start confirmation",
+        ("agents", "read") => {
+            "Read the current status, metadata, and recent output of an agent session"
+        }
+        ("agents", "send") => {
+            "Send text immediately to an agent session with optional conversation guard"
+        }
+        ("agents", "deliver") => {
+            "Deliver text to an agent session and observe turn start confirmation"
+        }
         ("agents", "queue") => "Schedule a message for delivery according to the selected mode",
         ("agents", "answer") => "Answer an active prompt card on an agent session",
         ("agents", "stop") => "Request interruption or stop of an active agent session",
         ("agents", "wait") => "Wait until a single agent session reaches the target state",
         ("agents", "wait-any") => "Wait until any listed agent session reaches the target state",
         ("agents", "wait-all") => "Wait until all listed agent sessions reach the target state",
-        ("agents", "follow") => "Optionally send a message, wait for the target state, and return nextAction hints",
-        ("agents", "events") => "Stream or read agent lifecycle events from an optional sequence cursor",
+        ("agents", "follow") => {
+            "Optionally send a message, wait for the target state, and return nextAction hints"
+        }
+        ("agents", "events") => {
+            "Stream or read agent lifecycle events from an optional sequence cursor"
+        }
         ("agents", "ack") => "Acknowledge pending state updates for an agent session",
         ("agents", "spawn") => "Spawn a new agent session in the specified working directory",
-        ("agent-accounts", "quota") => "Show remaining Claude and Codex account quotas without leaking credentials or paths",
-        ("exec", "") => "Run a one-shot non-interactive command over the relay with streamed output",
+        ("agent-accounts", "quota") => {
+            "Show remaining Claude and Codex account quotas without leaking credentials or paths"
+        }
+        ("exec", "") => {
+            "Run a one-shot non-interactive command over the relay with streamed output"
+        }
         ("exec", "start") => "Start a detached async remote command job that survives disconnects",
-        ("exec", "status") => "Inspect status, exit code, elapsed time, and output cursor for a remote job",
-        ("exec", "logs") => "Read incremental stdout/stderr output for a remote job from a byte offset",
+        ("exec", "status") => {
+            "Inspect status, exit code, elapsed time, and output cursor for a remote job"
+        }
+        ("exec", "logs") => {
+            "Read incremental stdout/stderr output for a remote job from a byte offset"
+        }
         ("exec", "signal") => "Send INT, TERM, KILL, HUP, or QUIT to a running remote job",
-        ("exec", "delete") => "Terminate a running remote job (if active) and reclaim its resources",
-        ("ask", "") => "Ask the user a structured question with optional choices, or request a sealed secret",
+        ("exec", "delete") => {
+            "Terminate a running remote job (if active) and reclaim its resources"
+        }
+        ("ask", "") => {
+            "Ask the user a structured question with optional choices, or request a sealed secret"
+        }
         ("vault", "mcp") => "Run the Ferryx Vault stdio JSON-RPC MCP server",
         ("vault", "mcp list") => "List Ferryx Vault MCP registration state for supported agents",
         ("vault", "mcp install") => "Register the Ferryx Vault MCP server for a supported agent",
-        ("vault", "mcp uninstall") => "Remove Ferryx-owned Vault MCP registrations for one or all agents",
+        ("vault", "mcp uninstall") => {
+            "Remove Ferryx-owned Vault MCP registrations for one or all agents"
+        }
         ("vault", "list") => "List vault item names and IDs",
         ("vault", "http") => "Send one HTTP request with an authorized vault header",
         ("vault", "exec") => "Run a command with an authorized vault secret injected via env var",
@@ -1323,7 +1347,9 @@ fn subcommand_description(group: &str, sub: &str, group_summary: &str) -> String
         ("vault", "add") => "Add an encrypted item to the vault",
         ("vault", "edit") => "Update an existing vault item's metadata or secret",
         ("vault", "rm") => "Delete a vault item",
-        ("vault", "set") => "Configure allowed hosts/header or external provider link for a vault item",
+        ("vault", "set") => {
+            "Configure allowed hosts/header or external provider link for a vault item"
+        }
         ("vault", "provider") => "Manage connected 1Password or Bitwarden vault providers",
         ("vault", "grant") => "Manage pre-approved bounded-use vault grants",
         ("vault", "reveal") => "Reveal a vault secret after OS user-presence confirmation",
@@ -1334,22 +1360,32 @@ fn subcommand_description(group: &str, sub: &str, group_summary: &str) -> String
         ("vault", "policy") => "Inspect, check, or apply signed vault policy",
         ("vault", "audit") => "Inspect or verify the signed vault audit chain",
         ("vault", "import") => "Import an external KDBX or Bitwarden vault export",
-        ("vault", "import-env") => "Migrate cloud provider keys from a plaintext env file into the vault",
+        ("vault", "import-env") => {
+            "Migrate cloud provider keys from a plaintext env file into the vault"
+        }
         ("vault", "devices") => "List enrolled vault devices",
         ("vault", "holder") => "Inspect or select which paired machine holds the active vault",
         ("vault", "approver") => "Manage mobile devices authorized to approve vault requests",
         ("vault", "join") => "Enroll this device with a vault host",
-        ("vault", "polkit-policy") => "Print the Linux polkit policy required for vault approval prompts",
+        ("vault", "polkit-policy") => {
+            "Print the Linux polkit policy required for vault approval prompts"
+        }
         ("core-tools", "list") => "List available supervisor core tools for the active turn",
-        ("core-tools", "call") => "Invoke one supervisor core tool with JSON arguments or stdin (`-`)",
+        ("core-tools", "call") => {
+            "Invoke one supervisor core tool with JSON arguments or stdin (`-`)"
+        }
         ("core-tools", "mcp") => "Serve the active turn's supervisor core tools over stdio MCP",
         ("api", "list") => "List all CLI command groups with binary and catalog schema versions",
-        ("api", "describe") => "Describe one CLI command group including flags, enums, examples, and outputSchema",
+        ("api", "describe") => {
+            "Describe one CLI command group including flags, enums, examples, and outputSchema"
+        }
         ("direct", "status") => "Show direct-path telemetry across paired routes",
         ("direct", "probe") => "Probe request latency over one pinned relay or direct route",
         ("direct", "nat") => "Classify this machine's NAT type",
         ("run", "") => "Run a command inside a heavy or quiet workload window",
-        ("notify", "diag") => "Inspect desktop notification permissions, identity, settings, and events",
+        ("notify", "diag") => {
+            "Inspect desktop notification permissions, identity, settings, and events"
+        }
         _ => "",
     };
     if !specific.is_empty() {
@@ -1527,9 +1563,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
         curr[0] = i + 1;
         for (j, &cb) in b_chars.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -1764,13 +1798,14 @@ mod tests {
                 );
             }
             assert!(
-                entry["examples"]
-                    .as_array()
-                    .is_some_and(|ex| !ex.is_empty() && ex.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))),
+                entry["examples"].as_array().is_some_and(|ex| !ex.is_empty()
+                    && ex.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()))),
                 "{group} missing workflow examples"
             );
             assert!(
-                entry["outputSchema"]["type"].as_str().is_some_and(|t| !t.is_empty()),
+                entry["outputSchema"]["type"]
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty()),
                 "{group} missing outputSchema.type"
             );
             assert!(
@@ -1793,14 +1828,19 @@ mod tests {
         for name in extract_quoted_after(bin_entry_src, "group == Some(\"") {
             dispatched.insert(name);
         }
-        for name in extract_quoted_after(bin_entry_src, "args.get(1).map(String::as_str) == Some(\"") {
+        for name in
+            extract_quoted_after(bin_entry_src, "args.get(1).map(String::as_str) == Some(\"")
+        {
             dispatched.insert(name);
         }
         for name in extract_shared_dispatch_groups(dispatch_src) {
             dispatched.insert(name);
         }
         assert!(dispatched.contains("vault"), "parity scan must find vault");
-        assert!(dispatched.contains("core-tools"), "parity scan must find core-tools");
+        assert!(
+            dispatched.contains("core-tools"),
+            "parity scan must find core-tools"
+        );
         for group in dispatched {
             assert!(
                 CLI_GROUPS.contains(&group.as_str()),
@@ -2067,14 +2107,7 @@ mod tests {
             .iter()
             .filter_map(|entry| entry["name"].as_str())
             .collect();
-        for expected in [
-            "wait",
-            "deliver",
-            "queue",
-            "wait-any",
-            "wait-all",
-            "follow",
-        ] {
+        for expected in ["wait", "deliver", "queue", "wait-any", "wait-all", "follow"] {
             assert!(
                 subcommands.contains(&expected),
                 "agents catalog missing subcommand `{expected}`: {subcommands:?}"

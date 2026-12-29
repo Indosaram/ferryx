@@ -854,8 +854,7 @@ pub struct RemoteGatewayState {
     pub forwarded_controller_audit: Arc<crate::remote::browser_agent_ws::ForwardedControllerAudit>,
     pub admission_controller: Arc<AdmissionController>,
     /// Active and recently resolved browser handoff records keyed by `browser_id`.
-    browser_handoffs:
-        RwLock<HashMap<String, crate::remote::server::BrowserHandoffRecord>>,
+    browser_handoffs: RwLock<HashMap<String, crate::remote::server::BrowserHandoffRecord>>,
     /// The daemon-owned remote desktop host behind `/api/v1/remote-desktop/*`.
     #[cfg(feature = "remote-desktop")]
     pub remote_desktop: Arc<crate::remote::remote_desktop::RemoteDesktopHost>,

@@ -608,6 +608,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                     generation: host_view.generation,
                     operation: Operation::AgentControl {
                         op: ferryx_agent_control_proto::AgentControlOp::Send {
+                            expected_conversation_id: None,
                             session_id: session.target.session_id.clone(),
                             text: "echo ferryx-agent-control".into(),
                             request_id: Some("relay-agent-send-1".into()),

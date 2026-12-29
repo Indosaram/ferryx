@@ -677,6 +677,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "referenceComposerControlV1",
             "dagStreamingV1",
             "execV1",
+            "execJobsV1",
             "tcp_forward_v1",
             "ssh_v1",
             "agentControlV1",
@@ -685,14 +686,18 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "agentControlReceiptsV1",
             "agentControlAckV1",
             "agentControlEpisodeAckV1",
+            "agentControlConversationGuardV1",
             "supervisorFenceV1",
             "supervisorBotsV1",
             "agentControlSpawnV1",
+            "agentControlWaitMultiV1",
+            "agentControlChildResultV1",
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",
             "browserAgentV1",
             "browserLoginHandoffV1",
+            "browserHandoffV1",
         ];
         // Socket forwarding is advertised only where it is implemented (unix sockets).
         #[cfg(unix)]

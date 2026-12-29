@@ -1968,7 +1968,10 @@ mod tests {
         fx.worker.drain().await;
 
         // 0 bytes delivered; row failed with CONVERSATION_MISMATCH.
-        assert!(fx.deliveries().is_empty(), "must deliver 0 bytes on mismatch");
+        assert!(
+            fx.deliveries().is_empty(),
+            "must deliver 0 bytes on mismatch"
+        );
         assert_eq!(fx.fake.interrupts.load(SeqCst), 0);
         let row = fx.row("req-rot-1");
         assert!(
