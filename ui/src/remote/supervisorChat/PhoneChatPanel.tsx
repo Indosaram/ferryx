@@ -10,6 +10,7 @@ import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supe
 import { OverflowMenu, type MenuItem } from "../../components/supervisorPanel/controls";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { VoiceCallPort } from "../../lib/voiceCall";
@@ -175,9 +176,11 @@ function PhoneChatView({
     </button>
   ) : null;
   // The phone screen is only the chat: that the holder is away is a message.
-  const routeMessage = `I can't reach ${holderLabel} right now. Nothing can be sent until it's back.${
-    routing.queueMachine && routing.queued > 0 ? ` ${routing.queued} queued on ${routing.queueMachine.label} still wait.` : ""
-  }`;
+  const ko = resolveMailLanguage() === "ko";
+  const stillQueued = routing.queueMachine && routing.queued > 0 ? routing.queueMachine.label : null;
+  const routeMessage = ko
+    ? `지금 ${holderLabel}에 연결할 수 없습니다. 보낸 메시지는 보관했다가 연결되면 보냅니다.${stillQueued ? ` ${stillQueued}에 ${routing.queued}개가 대기 중입니다.` : ""}`
+    : `I can't reach ${holderLabel} right now. What you send is kept and goes when it's back.${stillQueued ? ` ${routing.queued} queued on ${stillQueued} still wait.` : ""}`;
   const routeText = chatRouteText(routing);
   const [routeSeen, setRouteSeen] = useState<{ text: string; atMs: number } | null>(() =>
     !wide && fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,
@@ -196,7 +199,7 @@ function PhoneChatView({
           atMs: routeNoticeAtMs,
           open: true,
           node: (
-            <SupervisorEvent touch label="heads up" tone="warning" atMs={routeNoticeAtMs}>
+            <SupervisorEvent touch label={ko ? "알림" : "heads up"} tone="warning" atMs={routeNoticeAtMs}>
               <p role="status" data-testid="phone-chat-route" data-reachable="false" className="text-phone-body text-chat-foreground">
                 {routeMessage}
               </p>
@@ -247,7 +250,7 @@ function PhoneChatView({
           threadId={activeThreadId}
           onThreadChange={handleThreadChange}
           onTitleChange={setSessionTitle}
-          holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. Nothing can be sent until it's back.`}
+          holderUnavailableReason={routing.holderReachable ? null : routeMessage}
           feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
           headerActions={fill ? (
             <>
