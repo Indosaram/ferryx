@@ -4076,19 +4076,9 @@ impl DaemonServer {
             }
             _ => None,
         };
-        let peer_refusal = if vault_refused {
-            Some(DaemonResponse::Error {
-                code: Some("denied".into()),
-                message: "a pane whose vault is off may not make this request".into(),
-                details: None,
-            })
-        } else if let Some(refused) = answer_refusal {
-            Some(DaemonResponse::Error {
-                code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
-                message: refused.into(),
-                details: None,
-            })
-        } else if owner_decision && !own_pane_tool_call {
+        // A request no pane may make is refused the same way to every pane, vault on or off, so
+        // clients that read FORBIDDEN (or a mail owner refusal) keep understanding it.
+        let refused_to_every_pane = if owner_decision && !own_pane_tool_call {
             self.supervisor_peer_refusal(origin)
                 .await
                 .map(|message| DaemonResponse::Error {
@@ -4108,6 +4098,23 @@ impl DaemonServer {
             })
         } else {
             None
+        };
+        let peer_refusal = if vault_refused {
+            refused_to_every_pane.or_else(|| {
+                Some(DaemonResponse::Error {
+                    code: Some("denied".into()),
+                    message: "a pane whose vault is off may not make this request".into(),
+                    details: None,
+                })
+            })
+        } else if let Some(refused) = answer_refusal {
+            Some(DaemonResponse::Error {
+                code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
+                message: refused.into(),
+                details: None,
+            })
+        } else {
+            refused_to_every_pane
         };
         PaneGates {
             peer_refusal,

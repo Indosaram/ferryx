@@ -337,6 +337,15 @@ impl Vault {
 async fn a_detached_descendant_of_a_barred_pane_is_never_silently_allowed() {
     let vault = Vault::start().await;
     let known = daemon_knows_its_own_spawns();
+    // Read in the run log: which of the two rules this system executed.
+    eprintln!(
+        "C1-11 branch: {}",
+        if known {
+            "known spawns, refused outright"
+        } else {
+            "unknown spawns, owner asked"
+        }
+    );
 
     let barred = vault.pane("detacher", false, &[(DETACH, "1")]).await;
 

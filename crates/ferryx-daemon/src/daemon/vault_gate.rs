@@ -138,7 +138,7 @@ impl DaemonVaultGate {
         let Ok(barred) = self.launch_profiles.barred_pids() else {
             return PeerStanding::Barred;
         };
-        if within(barred) {
+        if within(barred.clone()) {
             return PeerStanding::Barred;
         }
 
@@ -164,6 +164,13 @@ impl DaemonVaultGate {
             }
         }
         drop(recorded);
+        // The recorded panes whose vault is on.
+        #[cfg(windows)]
+        let vault_on: HashSet<u32> = panes
+            .iter()
+            .copied()
+            .filter(|pid| !barred.contains(pid))
+            .collect();
         if let Some(own) = own {
             return if within(vec![own]) {
                 PeerStanding::Open
@@ -174,6 +181,8 @@ impl DaemonVaultGate {
         if within(panes) {
             return PeerStanding::Open;
         }
+        #[cfg(windows)]
+        let membership = table.pane_job_of(peer);
         // Spawned by this daemon but not recorded yet, while a vault-off spawn is under way.
         if self.barred_spawns.load(Ordering::SeqCst) > 0 {
             let daemon = PaneSet {
@@ -187,23 +196,24 @@ impl DaemonVaultGate {
         // A detached pane process: on Windows it stays in its pane's job; elsewhere it gave up
         // the terminal it had.
         #[cfg(windows)]
-        let detached = {
-            use super::supervisor_peer_win::WinProcTable as _;
-            table.in_pane_job(peer) != Ok(false)
-        };
+        let detached = membership != Ok(super::supervisor_peer_win::sys::JobMembership::Outside);
         #[cfg(not(windows))]
         let detached = table.info(peer.pid).map_or(true, |info| info.tty.is_none());
         if !detached {
             return PeerStanding::Open;
         }
-        // A pane's descendant that left its pane (C1-11): on Windows it is still in a pane's
+        // A pane's descendant that left its pane (C1-11): on Windows it is still in its pane's
         // job; elsewhere the kernel still ties it to this daemon, while its parent chain no
         // longer reaches the daemon (it was reparented when it left). It is held to what a
-        // vault-off pane may do. What the daemon itself starts and still parents (the hub's
-        // headless model call and its MCP tools, helper commands), the owner's app and other
-        // processes stay Detached and are asked for.
+        // vault-off pane may do, unless (Windows, where the job names the pane) the pane it left
+        // is a recorded one whose vault is on. What the daemon itself starts and still parents
+        // (the hub's headless model call and its MCP tools, helper commands), the owner's app,
+        // a vault-on pane's leaver and other processes stay Detached and are asked for.
         #[cfg(windows)]
-        let left_a_pane = true;
+        let left_a_pane = !matches!(
+            membership,
+            Ok(super::supervisor_peer_win::sys::JobMembership::Pane(pane)) if vault_on.contains(&pane)
+        );
         #[cfg(not(windows))]
         let left_a_pane = supervisor_peer::spawned_by_this_daemon(peer.pid)
             && supervisor_peer::descends_from(peer.pid, std::process::id(), &table) != Some(true);

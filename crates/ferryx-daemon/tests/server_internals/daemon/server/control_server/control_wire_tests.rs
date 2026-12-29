@@ -1690,6 +1690,8 @@ async fn windows_loopback_peers_are_told_apart_by_their_owning_process() {
         .unwrap()
         .pid()
         .expect("pane pid");
+    // A pane as the daemon records every pane it spawns; its vault is on (no vault-off mark).
+    record_windows_pane(&server, &pane_id, root.path());
     let mut guard = PaneGuard {
         pids: vec![pane_pid],
     };
@@ -1715,6 +1717,12 @@ async fn windows_loopback_peers_are_told_apart_by_their_owning_process() {
             .as_deref()
             .is_some_and(|why| why.contains("Ferryx pane")),
         "{refusal:?}"
+    );
+    // The agent of an ordinary, vault-on pane is that pane's own process for the vault and the
+    // pane gates: never held to what a vault-off pane may do.
+    assert_eq!(
+        windows_standing(&server, pane_origin).await,
+        ferryx_vault::peer_gate::PeerStanding::Open
     );
     match peer_exchange(&server, pane_origin).await {
         DaemonResponse::Error { code, .. } => assert_eq!(code.as_deref(), Some("FORBIDDEN")),
@@ -1836,6 +1844,174 @@ async fn windows_every_pane_joins_a_pane_job_when_the_daemon_runs_in_a_job() {
 #[cfg(windows)]
 struct PaneGuard {
     pids: Vec<u32>,
+}
+
+/// Records `pane_id` the way the daemon records every pane it spawns.
+#[cfg(windows)]
+fn record_windows_pane(server: &Arc<DaemonServer>, pane_id: &str, cwd: &std::path::Path) {
+    use crate::daemon::session_service::{SpawnRequestFingerprint, StoredSessionMeta};
+    server.session_service.session_metadata.write().insert(
+        pane_id.to_owned(),
+        StoredSessionMeta {
+            created_at_unix_ms: None,
+            launch_profile: None,
+            pane_name: None,
+            lineage: None,
+            spawned_agent: None,
+            client_request_id: pane_id.to_owned(),
+            machine_session: None,
+            workspace_id: "windows-peers".into(),
+            worktree: None,
+            cwd: cwd.to_path_buf(),
+            provider_claim: None,
+            spawn_fingerprint: SpawnRequestFingerprint {
+                workspace_id: "windows-peers".into(),
+                worktree: None,
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                provider_claim: None,
+                startup: None,
+                requested_session_id: None,
+            },
+        },
+    );
+}
+
+/// Where `origin` stands for the vault and the pane gates of `server`.
+#[cfg(windows)]
+async fn windows_standing(
+    server: &Arc<DaemonServer>,
+    origin: crate::daemon::supervisor_peer::PeerOrigin,
+) -> ferryx_vault::peer_gate::PeerStanding {
+    let gate = crate::daemon::vault_gate::DaemonVaultGate {
+        terminal_service: Arc::clone(&server.terminal_service),
+        session_metadata: Arc::clone(&server.session_service.session_metadata),
+        launch_profiles: crate::daemon::launch_profiles::LaunchProfileStore::beside(
+            &server.remote_sessions_path,
+        ),
+        barred_spawns: server.vault.barred_spawns(),
+    };
+    tokio::task::spawn_blocking(move || gate.standing(origin, None))
+        .await
+        .unwrap()
+}
+
+/// A recorded pane that runs `powershell` and, through a `cmd` that exits at once, leaves a
+/// process behind that connects to `port`: a pane's descendant whose parent chain is gone.
+/// Returns the pane, its child's pid and the accepted connection.
+#[cfg(windows)]
+async fn windows_pane_with_leaver(
+    server: &Arc<DaemonServer>,
+    root: &std::path::Path,
+    listener: &tokio::net::TcpListener,
+) -> (String, u32, tokio::net::TcpStream) {
+    use base64::Engine as _;
+    let port = listener.local_addr().unwrap().port();
+    let connect =
+        format!("$c=[Net.Sockets.TcpClient]::new('127.0.0.1',{port}); Start-Sleep -Seconds 120");
+    let utf16: Vec<u8> = connect.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let script = format!(
+        "Start-Process -NoNewWindow -FilePath cmd.exe -ArgumentList '/D','/C','start','/B','powershell','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; Start-Sleep -Seconds 120"
+    );
+    let mut command = portable_pty::CommandBuilder::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let (pane_id, _pump) = server
+        .terminal_service
+        .spawn_resolved_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            command,
+            80,
+            24,
+            crate::terminal::pty::ResolvedSpawnContext {
+                root: root.to_owned(),
+                cwd: root.to_owned(),
+                managed_workspace_id: None,
+            },
+        )
+        .expect("spawn a pane");
+    record_windows_pane(server, &pane_id, root);
+    let pane_pid = server
+        .terminal_service
+        .get_session(&pane_id)
+        .unwrap()
+        .pid()
+        .expect("pane pid");
+    let stream = tokio::time::timeout(std::time::Duration::from_secs(90), listener.accept())
+        .await
+        .expect("the leaver connected")
+        .unwrap()
+        .0;
+    (pane_id, pane_pid, stream)
+}
+
+/// A process that left its pane (its parent chain is gone, it stays in the pane's job) is held
+/// to what a vault-off pane may do only when that pane's vault is off: the leaver of a vault-on
+/// pane is merely unverified (the owner is asked), the leaver of a vault-off pane is barred, and
+/// both are refused a supervisor change with FORBIDDEN, as every pane process is.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_pane_leavers_are_barred_only_when_their_pane_is_vault_off() {
+    use crate::daemon::supervisor_peer::PeerOrigin;
+    use crate::daemon::supervisor_peer_win::sys;
+    use ferryx_vault::peer_gate::PeerStanding;
+
+    let server = Arc::new(DaemonServer::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut guard = PaneGuard { pids: Vec::new() };
+    let mut leavers = Vec::new();
+    for vault_off in [false, true] {
+        let (pane_id, pane_pid, stream) =
+            windows_pane_with_leaver(&server, root.path(), &listener).await;
+        guard.pids.push(pane_pid);
+        if vault_off {
+            crate::daemon::launch_profiles::LaunchProfileStore::beside(
+                &server.remote_sessions_path,
+            )
+            .bar(&pane_id, pane_pid)
+            .unwrap();
+        }
+        let origin = sys::identify(stream.peer_addr().unwrap(), stream.local_addr().unwrap());
+        let PeerOrigin::Process(peer) = origin else {
+            panic!("the leaver's connection owner was not resolved: {origin:?}");
+        };
+        guard.pids.push(peer.pid);
+        let table = tokio::task::spawn_blocking(|| sys::SystemWinProcs::snapshot().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::daemon::supervisor_peer::descends_from(peer.pid, pane_pid, &table),
+            Some(false),
+            "the leaver's parent chain no longer reaches its pane"
+        );
+        assert_eq!(
+            table.pane_job_of(peer),
+            Ok(sys::JobMembership::Pane(pane_pid)),
+            "the leaver stays in its pane's job"
+        );
+        leavers.push((pane_id, stream, origin, vault_off));
+    }
+    for (_, _, origin, vault_off) in &leavers {
+        let expected = if *vault_off {
+            PeerStanding::Barred
+        } else {
+            PeerStanding::Detached
+        };
+        assert_eq!(windows_standing(&server, *origin).await, expected);
+        match peer_exchange(&server, *origin).await {
+            DaemonResponse::Error { code, message, .. } => {
+                assert_eq!(code.as_deref(), Some("FORBIDDEN"), "{message}")
+            }
+            other => panic!("a pane leaver changed the supervisor: {other:?}"),
+        }
+    }
+    drop(guard);
+    for (pane_id, ..) in leavers {
+        let _ = server.terminal_service.close_session(&pane_id).await;
+    }
 }
 
 #[cfg(windows)]

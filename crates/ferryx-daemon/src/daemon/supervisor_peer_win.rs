@@ -346,12 +346,29 @@ pub mod sys {
     /// process that already runs in a job (the daemon inherits its launcher's job, and every pane
     /// child inherits the daemon's) can only join an empty job, so one job shared by every pane
     /// takes the first pane and refuses the next with ERROR_ACCESS_DENIED.
-    static PANE_JOBS: Mutex<Vec<OwnedHandle>> = Mutex::new(Vec::new());
+    static PANE_JOBS: Mutex<Vec<PaneJob>> = Mutex::new(Vec::new());
     /// Set once a live pane could not be placed in the job: from then on no peer can be told
     /// apart from a pane descendant, so every gated request is refused.
     static ADOPTION_FAILED: AtomicBool = AtomicBool::new(false);
 
-    fn pane_jobs() -> MutexGuard<'static, Vec<OwnedHandle>> {
+    /// A pane's job and the pid its pane child had when it was placed there.
+    struct PaneJob {
+        pane: Option<u32>,
+        job: OwnedHandle,
+    }
+
+    /// Which pane job a process is in.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum JobMembership {
+        /// In no pane job.
+        Outside,
+        /// In the job of the pane whose child, still in that job, runs as this pid.
+        Pane(u32),
+        /// In a pane job whose pane child is gone or unknown.
+        UnknownPane,
+    }
+
+    fn pane_jobs() -> MutexGuard<'static, Vec<PaneJob>> {
         PANE_JOBS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -402,8 +419,11 @@ pub mod sys {
                     Some(unsafe { GetLastError() })
                 } else {
                     let mut jobs = pane_jobs();
-                    jobs.retain(|job| !job_is_empty(job));
-                    jobs.push(job);
+                    jobs.retain(|entry| !job_is_empty(&entry.job));
+                    jobs.push(PaneJob {
+                        pane: child.process_id(),
+                        job,
+                    });
                     None
                 }
             }
@@ -464,34 +484,54 @@ pub mod sys {
         }
     }
 
-    impl WinProcTable for SystemWinProcs {
-        fn in_pane_job(&self, peer: PeerProcess) -> Result<bool, String> {
+    /// Whether `process` is in `job`; `Err` when that cannot be read.
+    fn in_job(process: &OwnedHandle, job: &OwnedHandle) -> Result<bool, String> {
+        let mut inside = 0;
+        // SAFETY: both handles are valid for the call; `inside` is a valid out pointer.
+        let ok = unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside) };
+        if ok == 0 {
+            return Err("its job membership could not be read".into());
+        }
+        Ok(inside != 0)
+    }
+
+    impl SystemWinProcs {
+        /// Which pane job `peer` (still the process created at `peer.start`) is in, and whose.
+        /// `Err` when that cannot be told.
+        pub fn pane_job_of(&self, peer: PeerProcess) -> Result<JobMembership, String> {
             if ADOPTION_FAILED.load(Ordering::SeqCst) {
                 return Err("a pane could not be placed in the pane job".into());
             }
             let jobs = pane_jobs();
             if jobs.is_empty() {
-                return Ok(false);
+                return Ok(JobMembership::Outside);
             }
             let process =
                 open(peer.pid).map_err(|_| "the process could not be opened".to_string())?;
             if creation_time(&process) != Some(peer.start) {
                 return Err("its pid was reused".into());
             }
-            for job in jobs.iter() {
-                let mut inside = 0;
-                // SAFETY: both handles are valid for the call; `inside` is a valid out pointer.
-                let ok = unsafe {
-                    IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside)
-                };
-                if ok == 0 {
-                    return Err("its job membership could not be read".into());
+            for entry in jobs.iter() {
+                if !in_job(&process, &entry.job)? {
+                    continue;
                 }
-                if inside != 0 {
-                    return Ok(true);
-                }
+                // The pane child's pid names that pane only while the child is in this job: a
+                // reused pid is another process, outside it.
+                let pane = entry.pane.filter(|pane| {
+                    open(*pane)
+                        .ok()
+                        .is_some_and(|child| in_job(&child, &entry.job) == Ok(true))
+                });
+                return Ok(pane.map_or(JobMembership::UnknownPane, JobMembership::Pane));
             }
-            Ok(false)
+            Ok(JobMembership::Outside)
+        }
+    }
+
+    impl WinProcTable for SystemWinProcs {
+        fn in_pane_job(&self, peer: PeerProcess) -> Result<bool, String> {
+            self.pane_job_of(peer)
+                .map(|membership| membership != JobMembership::Outside)
         }
     }
 }
