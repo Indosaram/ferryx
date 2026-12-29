@@ -112,12 +112,6 @@ try {
     New-Item -ItemType Directory -Force -Path $fixtureScripts | Out-Null
     Copy-Item -LiteralPath $buildMsixScript -Destination (Join-Path $fixtureScripts "build-msix.ps1")
     $buildMsixScript = Join-Path $fixtureScripts "build-msix.ps1"
-    $fixtureMhc = Join-Path $fixtureRoot "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc"
-    New-Item -ItemType Directory -Force -Path (Join-Path $fixtureMhc "mhc/skills"), (Join-Path $fixtureMhc "bun") | Out-Null
-    [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "fetch.json"), '{"mhc":{},"bun":{}}')
-    [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "mhc/mhc.exe"), 'fixture-mhc')
-    [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "mhc/skills/SKILL.md"), 'fixture-skill')
-    [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "bun/bun.exe"), 'fixture-bun')
     $fixtureEngine = Join-Path $fixtureRoot "src-tauri/resources/browser-engine/payload/windows-x86_64"
     New-Item -ItemType Directory -Force -Path $fixtureEngine | Out-Null
     $fixtureEngineZip = Join-Path $fixtureEngine "engine.zip"
@@ -373,7 +367,7 @@ try {
         $packOutDir = Join-Path $scratchDir "pack_out"
         New-Item -ItemType Directory -Force -Path $packOutDir | Out-Null
 
-        & powershell.exe -NoProfile -NonInteractive -Command "& '$buildMsixScript' -ExePath '$validExe' -Version 'v2026.09.08.1' -OutputDir '$packOutDir' -ManifestTemplate '$templatePath' -IconsDir '$iconsDir' -SkipSigning -BundleMhc"
+        & powershell.exe -NoProfile -NonInteractive -Command "& '$buildMsixScript' -ExePath '$validExe' -Version 'v2026.09.08.1' -OutputDir '$packOutDir' -ManifestTemplate '$templatePath' -IconsDir '$iconsDir' -SkipSigning"
         if ($LASTEXITCODE -ne 0) {
             throw "build-msix.ps1 exited with non-zero exit code $LASTEXITCODE"
         }
@@ -387,9 +381,6 @@ try {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($expectedMsix)
         try {
             $expectedResources = @{
-                "mhc/x86_64-pc-windows-msvc/mhc/mhc.exe" = (Join-Path $fixtureMhc "mhc/mhc.exe")
-                "mhc/x86_64-pc-windows-msvc/mhc/skills/SKILL.md" = (Join-Path $fixtureMhc "mhc/skills/SKILL.md")
-                "mhc/x86_64-pc-windows-msvc/bun/bun.exe" = (Join-Path $fixtureMhc "bun/bun.exe")
                 "browser-engine/windows-x86_64/engine.zip" = $fixtureEngineZip
                 "legal/THIRD_PARTY_NOTICES.md" = $fixtureNotices
                 "legal/abseil-cpp-20240722.0-LICENSE.txt" = $fixtureAbseil
@@ -543,7 +534,7 @@ try {
         } "Packaged manifest Identity ProcessorArchitecture.*does not match expected 'x64'"
     }
 
-    foreach ($relative in @("src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/fetch.json", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/mhc/mhc.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/bun/bun.exe", "THIRD_PARTY_NOTICES.md", "docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt")) {
+    foreach ($relative in @("THIRD_PARTY_NOTICES.md", "docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt")) {
         Run-Test "Missing required resource fails before packaging: $relative" {
             $resource = Join-Path $fixtureRoot $relative
             $saved = [System.IO.File]::ReadAllBytes($resource)
@@ -551,7 +542,7 @@ try {
             try {
                 Remove-Item -LiteralPath $resource
                 Assert-Throws {
-                    & $buildMsixScript -ExePath (Join-Path $scratchDir "ferryx.exe") -Version "2026.908.1" -OutputDir $out -ManifestTemplate (Join-Path $scratchDir "AppxManifest.xml") -IconsDir (Join-Path $scratchDir "icons") -SkipSigning -BundleMhc
+                    & $buildMsixScript -ExePath (Join-Path $scratchDir "ferryx.exe") -Version "2026.908.1" -OutputDir $out -ManifestTemplate (Join-Path $scratchDir "AppxManifest.xml") -IconsDir (Join-Path $scratchDir "icons") -SkipSigning
                 } ([regex]::Escape([System.IO.Path]::GetFileName($resource)))
                 if (Test-Path (Join-Path $out "Ferryx_2026.908.1_x64.msix")) { throw "Missing resource produced a package" }
             } finally {

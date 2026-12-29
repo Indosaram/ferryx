@@ -2,9 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  MHC_INSTALL_FAILED,
   normalizeSetupStatus,
-  RUNTIME_DOWNLOAD_NOTICE,
   type SetupActions,
   type SetupNextAction,
   type SetupStatus,
@@ -70,31 +68,6 @@ describe("SupervisorSetupBanner", () => {
       fireEvent.click(screen.getByTestId("supervisor-setup-primary"));
     });
     expect(screen.getByTestId("supervisor-setup-notice")).toHaveTextContent("FORBIDDEN: view device");
-  });
-
-  it("says the first run may download the runtime while it runs, and explains a failed download", async () => {
-    const acts = actions();
-    let finish: (value: unknown) => void = () => undefined;
-    acts.run.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
-    render(<SupervisorSetupBanner surface="desktop" status={status("create_owner")} actions={acts} />);
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("supervisor-setup-primary"));
-    });
-    expect(screen.getByTestId("supervisor-setup-notice")).toHaveTextContent(RUNTIME_DOWNLOAD_NOTICE);
-    await act(async () => finish({ kind: "error", code: MHC_INSTALL_FAILED, message: "github.com unreachable" }));
-    const notice = screen.getByTestId("supervisor-setup-notice");
-    expect(notice).toHaveAttribute("data-tone", "error");
-    expect(notice).toHaveTextContent("Couldn't download the agent runtime");
-    expect(notice).toHaveTextContent("github.com unreachable");
-  });
-
-  it("shows the last failed runtime install from the status", () => {
-    const failed = normalizeSetupStatus({
-      nextAction: "create_owner",
-      mhcInstall: { code: MHC_INSTALL_FAILED, message: "sha256 mismatch" },
-    })!;
-    render(<SupervisorSetupBanner surface="desktop" status={failed} actions={actions()} />);
-    expect(screen.getByTestId("supervisor-setup-runtime-fault")).toHaveTextContent("Couldn't download the agent runtime");
   });
 
   it("adopts earlier jobs and summarises the result", async () => {

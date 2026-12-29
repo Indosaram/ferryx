@@ -1184,7 +1184,9 @@ mod tests {
         let due = watch.observe_parent("parent-1", ParentPresence::Idle, t2);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].result.as_ref(), Some(&completed));
-        assert!(due[0].text.contains("worker-a completed: Implemented parser and tests"));
+        assert!(due[0]
+            .text
+            .contains("worker-a completed: Implemented parser and tests"));
         assert!(due[0].text.contains("src/parser.rs"));
 
         // Once-per-episode: duplicate submission of identical report is silent.

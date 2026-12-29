@@ -330,7 +330,7 @@ describe("desktop and remote sidebar parity", () => {
       if (!button) throw new Error("no actions button on the remote rows");
       fireEvent.click(button);
       await waitFor(() => expect(menus).toHaveLength(1));
-      expect(menus[0]?.items.map((item) => (item.kind === "item" ? item.id : item.kind))).toEqual(["open", "copy-path"]);
+      expect(menus[0]?.items.map((item) => (item.kind === "item" ? item.id : item.kind))).toEqual(["open", "copy-path", "copy-branch"]);
       dismissActiveDomContextMenu();
     } finally {
       unsubscribe();

@@ -1010,7 +1010,7 @@ pub const SCHEMA_MAJOR: u32 = 1;
 /// The canonical tokens the schema fingerprint is computed from: every team-machine capability
 /// and every wire field the team-machine contract added, with `?` marking an optional field.
 /// Never build timestamps, paths or compiler output, so equal sources give equal fingerprints.
-const WIRE_SCHEMA_FIELD_TOKENS: [&str; 27] = [
+const WIRE_SCHEMA_FIELD_TOKENS: [&str; 24] = [
     "agentStateReport.files?",
     "agentStateReport.lastAction?",
     "agentStateReport.degradedPolicyReason?",
@@ -1032,9 +1032,6 @@ const WIRE_SCHEMA_FIELD_TOKENS: [&str; 27] = [
     "mutationFailed.code",
     "mutationFailed.message",
     "mutationFailed.rollbackRevision?",
-    "gitWriteReceipt.requestId",
-    "gitWriteReceipt.op",
-    "gitWriteReceipt.status",
     "canonicalDeliveryState.sent|queued|failed|unknown",
     "deepLink.panel=decision|session",
     "deepLink.session",
@@ -1141,47 +1138,6 @@ pub struct MutationFailedEvent {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_revision: Option<u64>,
-}
-
-/// The git write a receipt records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GitWriteOp {
-    Commit,
-    Push,
-    Land,
-}
-
-/// How a git write ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GitWriteStatus {
-    Applied,
-    /// Refused before writing: the head or branch was not the expected one, or the remote
-    /// rejected the push.
-    Rejected,
-    /// The write may have happened; the receipt is held until the head is re-read.
-    Unknown,
-}
-
-/// The durable record of one git write, fenced by the head the caller expected.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitWriteReceipt {
-    #[serde(deserialize_with = "required")]
-    pub request_id: String,
-    pub op: GitWriteOp,
-    #[serde(deserialize_with = "required")]
-    pub repo_id: String,
-    pub branch: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_head: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resulting_head: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_ref: Option<String>,
-    pub status: GitWriteStatus,
-    pub recorded_at_ms: u64,
 }
 
 /// The panel a canonical deep link opens.

@@ -695,6 +695,119 @@ describe("mobile terminal input lifecycle", () => {
     });
   });
 
+  describe("desktop parity", () => {
+    type Line = { index: number; text: string; wrapped?: boolean };
+    const deliver = (lines: Line[], extra: Record<string, unknown> = {}, cols = 80) => {
+      act(() => Socket.latest.onmessage?.({ data: JSON.stringify({
+        type: "grid", cols, rows: 20,
+        cursor: { x: 0, y: 1, visible: true, blinking: false, wideTail: false, visualStyle: "block" },
+        lines: lines.map(({ index, text, wrapped }) => ({
+          index, wrapped, runs: [{ text, fg: null, bg: null, attrs: 0 }],
+        })),
+        ...extra,
+      }) } as MessageEvent));
+    };
+    const message = (value: unknown) => {
+      act(() => Socket.latest.onmessage?.({ data: JSON.stringify(value) } as MessageEvent));
+    };
+    const tapCell = (col: number, row: number) => {
+      const at = [{ clientX: col * 10 + 5, clientY: row * 20 + 10 }];
+      fireEvent.touchStart(grid(), { touches: at });
+      fireEvent.touchEnd(grid(), { touches: [], changedTouches: at });
+    };
+    const controls = () => Socket.latest.send.mock.calls.flatMap(([data]) =>
+      typeof data === "string" ? [JSON.parse(data) as Record<string, unknown>] : []);
+    const searchControls = () => controls().filter(({ type }) => type === "search" || type === "searchJump");
+    const openFind = (query: string) => {
+      fireEvent.click(screen.getByTestId("remote-terminal-menu-button"));
+      fireEvent.click(screen.getByTestId("remote-terminal-find"));
+      fireEvent.change(screen.getByTestId("remote-terminal-search-input"), { target: { value: query } });
+    };
+    const activeMatch = () => grid().querySelector('[data-search-active="true"]')?.textContent ?? null;
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const cell = this.hasAttribute("data-terminal-cell-measure");
+        return { left: 0, top: 0, width: cell ? 10 : 800, height: cell ? 20 : 400 } as DOMRect;
+      });
+    });
+
+    it.each([
+      ["a URL", [{ index: 0, text: "see https://example.com/docs" }], 80, 8, 0],
+      ["a URL continued on a soft-wrapped row", [
+        { index: 0, text: "see https://exam", wrapped: true },
+        { index: 1, text: "ple.com/docs" },
+      ], 16, 3, 1],
+    ])("opens %s when tapped", (_name, lines, cols, col, row) => {
+      const open = vi.spyOn(window, "open").mockReturnValue(null);
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      deliver(lines, {}, cols);
+
+      tapCell(col, row);
+
+      expect(open).toHaveBeenCalledWith("https://example.com/docs", "_blank", "noopener,noreferrer");
+    });
+
+    it("searches the host's history, follows a match and returns to the live screen", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      deliver([{ index: 0, text: "live needle" }], { search: true });
+      openFind("needle");
+      const [request] = searchControls();
+      expect(request).toMatchObject({ type: "search", query: "needle", caseSensitive: false });
+      const matches = [
+        { row: 3, startCol: 0, endCol: 5, text: "needle in history" },
+        { row: 40, startCol: 5, endCol: 10, text: "live needle" },
+      ];
+
+      message({ type: "searchResult", id: Number(request.id) - 1, matches: [matches[0]], truncated: false });
+      expect(searchControls()).toHaveLength(1);
+
+      message({ type: "searchResult", id: request.id, matches, truncated: false });
+      expect(screen.getByTestId("remote-terminal-search-count")).toHaveTextContent("2 of 2");
+      expect(searchControls().at(-1)).toEqual({ type: "searchJump", row: 40, text: "live needle" });
+
+      fireEvent.click(screen.getByTestId("remote-terminal-search-prev"));
+      expect(searchControls().at(-1)).toEqual({ type: "searchJump", row: 3, text: "needle in history" });
+      deliver([{ index: 0, text: "needle in history" }], { search: true });
+      message({ type: "searchView", row: 3, viewportRow: 0 });
+      expect(activeMatch()).toBe("needle");
+
+      deliver([{ index: 0, text: "unrelated output" }], { search: true });
+      expect(activeMatch()).toBeNull();
+
+      fireEvent.click(screen.getByTestId("remote-terminal-search-close"));
+      expect(searchControls().at(-1)).toEqual({ type: "searchJump", row: null, text: "" });
+    });
+
+    it("searches only the loaded rows on a host without history search", () => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      deliver([{ index: 0, text: "live needle" }]);
+      openFind("needle");
+
+      expect(activeMatch()).toBe("needle");
+      expect(screen.getByTestId("remote-terminal-search-count")).toHaveTextContent("1 of 1");
+      expect(searchControls()).toEqual([]);
+    });
+
+    it.each([
+      ["a single line without the mode", false, "ls", "ls"],
+      ["a single line with the mode", true, "ls", "\u001b[200~ls\u001b[201~"],
+      ["several lines and a tab without the mode", false, "a\tb\r\nc", "\u001b[200~a\tb\nc\u001b[201~"],
+      ["a nested terminator", true, "a\u001b[20\u001b[201~1~b", "\u001b[200~a [20 [201~1~b\u001b[201~"],
+    ])("pastes %s", (_name, bracketedPaste, clipboard, expected) => {
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      deliver([], { bracketedPaste });
+
+      fireEvent.paste(grid(), { clipboardData: { getData: () => clipboard } });
+
+      expect(Socket.latest.send.mock.calls.map(([data]) => new TextDecoder().decode(data as Uint8Array)))
+        .toEqual([expected]);
+    });
+  });
+
   describe("file links", () => {
     const showLine = (text: string) => {
       act(() => Socket.latest.onmessage?.({ data: JSON.stringify({
@@ -723,9 +836,9 @@ describe("mobile terminal input lifecycle", () => {
       sink().blur();
 
       tapCell(12, 0);
-      expect(onOpenFile).toHaveBeenLastCalledWith("src/main.rs", 42);
+      expect(onOpenFile).toHaveBeenLastCalledWith("src/main.rs", 42, 7);
       tapCell(34, 0);
-      expect(onOpenFile).toHaveBeenLastCalledWith("README.md", undefined);
+      expect(onOpenFile).toHaveBeenLastCalledWith("README.md", undefined, undefined);
       expect(document.activeElement).not.toBe(sink());
     });
 
@@ -762,7 +875,7 @@ describe("mobile terminal input lifecycle", () => {
       // A clean primary click opens the file link.
       fireEvent.pointerDown(grid(), { pointerId: 5, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
       fireEvent.pointerUp(grid(), { pointerId: 5, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
-      expect(onOpenFile).toHaveBeenCalledWith("src/main.rs", 42);
+      expect(onOpenFile).toHaveBeenCalledWith("src/main.rs", 42, undefined);
     });
   });
 

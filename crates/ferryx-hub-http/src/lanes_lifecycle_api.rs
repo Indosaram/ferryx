@@ -79,6 +79,7 @@ fn internal(error: HubError) -> Reply {
 fn model_value(model: &LaneLifecycleModel) -> Value {
     json!({
         "sections": model.sections,
+        "archived": model.archived,
         "revision": model.revision,
         "keyFormat": lifecycle::KEY_FORMAT,
     })
@@ -88,8 +89,7 @@ fn row_value(row: &LaneLifecycle) -> Value {
     json!(row)
 }
 
-/// `GET /api/lanes/lifecycle`: every live row in render order. Archived rows are left out; a
-/// row's own state stays readable one at a time through the same read's `archived` write answer.
+/// `GET /api/lanes/lifecycle`: every live row in render order, and the archived rows apart.
 async fn read(State(state): State<HttpState>) -> Reply {
     match lifecycle::model(&state.pool, &lifecycle::now()).await {
         Ok(model) => (StatusCode::OK, Json(model_value(&model))),
@@ -487,6 +487,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (_, body) = call(&app, "GET", "", "").await;
         assert_eq!(body["sections"].as_array().unwrap().len(), 0);
+        assert_eq!(body["archived"][0]["worktreeKey"], "p:ferryx/a");
+        assert_eq!(body["archived"][0]["effectiveState"], "archived");
+        assert!(body["revision"].as_i64().unwrap() > revision);
     }
 
     #[tokio::test]

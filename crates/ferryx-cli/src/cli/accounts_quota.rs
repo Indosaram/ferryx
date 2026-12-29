@@ -94,9 +94,7 @@ pub fn parse_agent_accounts_cli(args: &[String]) -> Result<AgentAccountsQuotaCom
                 i += 1;
             }
             other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown flag `{other}`\n{AGENT_ACCOUNTS_USAGE}"
-                ));
+                return Err(format!("unknown flag `{other}`\n{AGENT_ACCOUNTS_USAGE}"));
             }
             other => {
                 if subcommand.is_none() {
@@ -194,16 +192,20 @@ fn write_quota_output<WOut: Write>(
         }
     } else {
         if quota.accounts.is_empty() {
-            let _ = writeln!(out, "No agent accounts configured on host `{}`.", quota.host);
+            let _ = writeln!(
+                out,
+                "No agent accounts configured on host `{}`.",
+                quota.host
+            );
             return EXIT_OK;
         }
-        let _ = writeln!(
-            out,
-            "Agent account quotas (host: {}):",
-            quota.host
-        );
+        let _ = writeln!(out, "Agent account quotas (host: {}):", quota.host);
         for account in &quota.accounts {
-            let enabled = if account.enabled { "enabled" } else { "disabled" };
+            let enabled = if account.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
             let blocked = if account.quota_blocked {
                 " [quota-blocked]"
             } else {
@@ -653,12 +655,7 @@ mod tests {
         assert!(serialized.contains("\"fiveHourRemainingPct\":55.0"));
         assert!(serialized.contains("\"state\":\"fresh\""));
         assert!(serialized.contains("\"state\":\"probeError\""));
-        for forbidden in [
-            "sk-ant-",
-            "/home/dev",
-            "C:\\\\Users\\\\dev",
-            "homeDirName",
-        ] {
+        for forbidden in ["sk-ant-", "/home/dev", "C:\\\\Users\\\\dev", "homeDirName"] {
             assert!(
                 !serialized.contains(forbidden),
                 "remote quota JSON leaked `{forbidden}`: {serialized}"

@@ -911,6 +911,82 @@ const MobileChatWorkspaceBody: React.FC<
       ? "idle"
       : undefined;
 
+  // The header's branch and pull-request chips; the phone, whose top bar replaces the header, draws them in a row.
+  const checkoutChips = (
+    <>
+    {headerBranch ? (
+      <span
+        data-testid="chat-header-branch"
+        title={headerBranch}
+        className="inline-flex h-6 max-w-[10rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] text-chat-foreground-secondary"
+      >
+        <GitBranch aria-hidden="true" className="size-3 shrink-0" />
+        <span className="truncate">{headerBranch}</span>
+      </span>
+    ) : null}
+
+    {headerPr ? (() => {
+      const prText = headerPr.label?.trim() || `#${headerPr.number}`;
+      const safeUrl = headerPr.url ? safeExternalUrl(headerPr.url) : null;
+      const prTone =
+        headerPr.state === "merged"
+          ? "text-chat-primary"
+          : headerPr.state === "closed"
+            ? "text-chat-foreground-tertiary"
+            : "text-status-success";
+      const prClass = cn(
+        "inline-flex h-6 max-w-[9rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] transition-colors",
+        prTone,
+        !desktop && safeUrl && "min-h-11",
+        safeUrl && "hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+      );
+      if (safeUrl && onOpenExternal) {
+        return (
+          <button
+            type="button"
+            data-testid="chat-header-pr"
+            data-pr-state={headerPr.state}
+            title={prText}
+            onClick={() => onOpenExternal(safeUrl)}
+            className={prClass}
+          >
+            <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
+            <span className="truncate">{prText}</span>
+          </button>
+        );
+      }
+      if (safeUrl) {
+        return (
+          <a
+            data-testid="chat-header-pr"
+            data-pr-state={headerPr.state}
+            href={safeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={handleExternalLinkClick}
+            title={prText}
+            className={prClass}
+          >
+            <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
+            <span className="truncate">{prText}</span>
+          </a>
+        );
+      }
+      return (
+        <span
+          data-testid="chat-header-pr"
+          data-pr-state={headerPr.state}
+          title={prText}
+          className={prClass}
+        >
+          <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
+          <span className="truncate">{prText}</span>
+        </span>
+      );
+    })() : null}
+    </>
+  );
+
   return (
     <div
       data-testid="mobile-chat-workspace"
@@ -1000,75 +1076,7 @@ const MobileChatWorkspaceBody: React.FC<
             </div>
           )}
 
-          {desktop && headerBranch ? (
-            <span
-              data-testid="chat-header-branch"
-              title={headerBranch}
-              className="inline-flex h-6 max-w-[10rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] text-chat-foreground-secondary"
-            >
-              <GitBranch aria-hidden="true" className="size-3 shrink-0" />
-              <span className="truncate">{headerBranch}</span>
-            </span>
-          ) : null}
-
-          {desktop && headerPr ? (() => {
-            const prText = headerPr.label?.trim() || `#${headerPr.number}`;
-            const safeUrl = headerPr.url ? safeExternalUrl(headerPr.url) : null;
-            const prTone =
-              headerPr.state === "merged"
-                ? "text-chat-primary"
-                : headerPr.state === "closed"
-                  ? "text-chat-foreground-tertiary"
-                  : "text-status-success";
-            const prClass = cn(
-              "inline-flex h-6 max-w-[9rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] transition-colors",
-              prTone,
-              safeUrl && "hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            );
-            if (safeUrl && onOpenExternal) {
-              return (
-                <button
-                  type="button"
-                  data-testid="chat-header-pr"
-                  data-pr-state={headerPr.state}
-                  title={prText}
-                  onClick={() => onOpenExternal(safeUrl)}
-                  className={prClass}
-                >
-                  <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
-                  <span className="truncate">{prText}</span>
-                </button>
-              );
-            }
-            if (safeUrl) {
-              return (
-                <a
-                  data-testid="chat-header-pr"
-                  data-pr-state={headerPr.state}
-                  href={safeUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={handleExternalLinkClick}
-                  title={prText}
-                  className={prClass}
-                >
-                  <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
-                  <span className="truncate">{prText}</span>
-                </a>
-              );
-            }
-            return (
-              <span
-                data-testid="chat-header-pr"
-                data-pr-state={headerPr.state}
-                title={prText}
-                className={prClass}
-              >
-                <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
-                <span className="truncate">{prText}</span>
-              </span>
-            );
-          })() : null}
+          {desktop ? checkoutChips : null}
 
           {tokenUsage !== null ? (
             <span
@@ -1117,6 +1125,12 @@ const MobileChatWorkspaceBody: React.FC<
         </div>
       </header>
       )}
+
+      {!showHeader && !desktop && (headerBranch || headerPr) ? (
+        <div data-testid="chat-checkout-row" className="flex shrink-0 items-center gap-1.5 border-b border-chat-border px-3 py-1">
+          {checkoutChips}
+        </div>
+      ) : null}
 
       {banner ? <div className="shrink-0">{banner}</div> : null}
 

@@ -1,31 +1,27 @@
-import { Copy, Search, ChevronDown, ChevronUp, Columns, FileText, Image as ImageIcon, Link2, List, Minus, Plus, WrapText } from "lucide-react";
+import { Copy, Search, ChevronDown, ChevronUp, Columns, FileText, Link2, List, Minus, Plus, WrapText } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 
 import { cn } from "../lib/cn";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
-  filePreviewErrorReason,
-  type FilePreviewChildAsset,
   type FilePreviewMarkdownCapability,
   type FilePreviewTextProps,
 } from "../lib/filePreviewTypes";
 import {
-  classifyPreviewImage,
   classifyPreviewLink,
   clampPreviewTarget,
   findPreviewMatches,
   previewAnchorId,
-  remarkLiteralHtml,
   splitPreviewLines,
   type PreviewCaret,
   type PreviewMatch,
   type PreviewRejectionReason,
 } from "../lib/previewMarkdown";
+import { desktopAssetReader } from "../lib/previewAssetsDesktop";
 import { highlightLines, languageForPath } from "../lib/previewHighlight";
+import { DocumentImage, keepDocumentUrl, useAssetLoader } from "./preview/documentAssets";
 import { extractMarkdownHeadingIndex, type MarkdownHeadingIndex } from "../lib/markdownToc";
 import { useLineWindow } from "../lib/useLineWindow";
 import {
@@ -36,6 +32,8 @@ import {
   saveMarkdownFontSize,
   saveMarkdownWide,
 } from "../lib/filePreviewReadingSettings";
+import { HEADING_CLASS } from "./markdown/documentComponents";
+import { MarkdownDocument } from "./markdown/MarkdownDocument";
 
 const NO_MATCHES: readonly PreviewMatch[] = [];
 const EMPTY_HEADING_INDEX: MarkdownHeadingIndex = { headings: [], slugByLine: new Map() };
@@ -66,14 +64,13 @@ function scrollToFragmentIn(host: HTMLElement | null, id: string): void {
  * Read-only text and Markdown renderer for the file-preview modal (plan task 3).
  *
  * Everything here is display-only: no textarea, no `contentEditable`, no editor
- * package. Markdown goes through react-markdown + remark-gfm with raw HTML
- * literalized (see `remarkLiteralHtml`), so author markup is visible but inert.
- * Relative images and documents are resolved exclusively through the capability
- * the modal passes in; remote images and non-http(s) schemes never reach the DOM.
+ * package. Markdown goes through the shared `MarkdownDocument` with raw HTML
+ * literalized, so author markup is visible but inert.
+ * Local images are read by the backend, which checks that the document references them; links
+ * go through the capability the modal passes in, and unsafe schemes never reach the DOM.
  */
 export function FilePreviewText({
   payload,
-  generation,
   onFailure,
   target,
   sourceMode,
@@ -505,8 +502,8 @@ export function FilePreviewText({
           >
             <PreviewMarkdownDocument
               source={text}
+              handle={payload.handle}
               capability={markdown}
-              generation={generation}
               containerRef={documentRef}
               slugByLine={headingIndex.slugByLine}
             />
@@ -725,8 +722,8 @@ function renderMatchSegments(
 
 type PreviewMarkdownDocumentProps = {
   source: string;
+  handle: string;
   capability: FilePreviewMarkdownCapability | null;
-  generation: number;
   containerRef: { current: HTMLDivElement | null };
   /** TOC slug per 1-based source line, so each heading's id never depends on render order. */
   slugByLine: ReadonlyMap<number, string>;
@@ -734,11 +731,13 @@ type PreviewMarkdownDocumentProps = {
 
 function PreviewMarkdownDocument({
   source,
+  handle,
   capability,
-  generation,
   containerRef,
   slugByLine,
 }: PreviewMarkdownDocumentProps) {
+  const readAsset = useMemo(() => desktopAssetReader(handle), [handle]);
+  const assets = useAssetLoader(readAsset);
   const scrollToFragment = useCallback(
     (id: string) => scrollToFragmentIn(containerRef.current, id),
     [containerRef],
@@ -755,19 +754,8 @@ function PreviewMarkdownDocument({
           {children}
         </PreviewAnchor>
       ),
-      img: ({ src, alt }) => (
-        <PreviewImageNode
-          src={typeof src === "string" ? src : ""}
-          alt={typeof alt === "string" ? alt : ""}
-          capability={capability}
-          generation={generation}
-        />
-      ),
-      // GFM task lists would otherwise mount a checkbox; the preview is inert.
-      input: ({ checked }) => (
-        <span aria-hidden className="mr-1 text-muted-foreground">
-          {checked ? "[x]" : "[ ]"}
-        </span>
+      img: ({ src, alt, width }) => (
+        <DocumentImage src={typeof src === "string" ? src : ""} alt={alt ?? ""} width={width} loader={assets} />
       ),
       h1: ({ node, children }) => (
         <PreviewHeading level={1} slug={slugByLine.get(node?.position?.start.line ?? -1)}>{children}</PreviewHeading>
@@ -781,70 +769,12 @@ function PreviewMarkdownDocument({
       h4: (props) => <PreviewHeading level={4} {...props} />,
       h5: (props) => <PreviewHeading level={5} {...props} />,
       h6: (props) => <PreviewHeading level={6} {...props} />,
-      table: ({ children }) => (
-        <div className="my-3 overflow-x-auto rounded-md border border-worktree-sidebar-border">
-          <table className="w-full border-collapse text-[12px]">{children}</table>
-        </div>
-      ),
-      th: ({ children }) => (
-        <th className="border-b border-worktree-sidebar-border bg-background/60 px-2 py-1 text-left font-medium">
-          {children}
-        </th>
-      ),
-      td: ({ children }) => (
-        <td className="border-b border-worktree-sidebar-border/60 px-2 py-1 align-top">{children}</td>
-      ),
-      pre: ({ children }) => (
-        <pre className="my-3 overflow-x-auto rounded-md bg-background p-3 font-mono text-[12px] leading-5">
-          {children}
-        </pre>
-      ),
-      code: ({ children, className }) => (
-        <code
-          className={cn(
-            "font-mono text-[12px]",
-            className?.includes("language-") ? undefined : "rounded-sm bg-background px-1 py-0.5",
-          )}
-        >
-          {children}
-        </code>
-      ),
-      ul: ({ children }) => <ul className="my-2 list-disc pl-5">{children}</ul>,
-      ol: ({ children }) => <ol className="my-2 list-decimal pl-5">{children}</ol>,
-      p: ({ children }) => <p className="my-2">{children}</p>,
-      blockquote: ({ children }) => (
-        <blockquote className="my-3 border-l-2 border-worktree-sidebar-ring pl-3 text-muted-foreground">
-          {children}
-        </blockquote>
-      ),
-      hr: () => <hr className="my-4 border-worktree-sidebar-border" />,
     }),
-    [capability, generation, scrollToFragment, slugByLine],
+    [capability, assets, scrollToFragment, slugByLine],
   );
 
-  return (
-    <Markdown
-      components={components}
-      remarkPlugins={[remarkGfm, remarkLiteralHtml]}
-      // Raw HTML is already literalized; this list is belt-and-braces for any
-      // element an upstream plugin change could introduce.
-      disallowedElements={["script", "iframe", "object", "embed", "form", "style", "link", "meta", "audio", "video"]}
-      unwrapDisallowed
-      urlTransform={(url) => url}
-    >
-      {source}
-    </Markdown>
-  );
+  return <MarkdownDocument text={source} components={components} urlTransform={keepDocumentUrl} />;
 }
-
-const HEADING_CLASS: Record<number, string> = {
-  1: "mt-4 mb-2 text-[20px] font-semibold",
-  2: "mt-4 mb-2 text-[17px] font-semibold",
-  3: "mt-3 mb-1.5 text-[15px] font-semibold",
-  4: "mt-3 mb-1.5 text-[13px] font-semibold",
-  5: "mt-2 mb-1 text-[12px] font-semibold uppercase tracking-wide text-muted-foreground",
-  6: "mt-2 mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground",
-};
 
 function PreviewHeading({
   level,
@@ -949,124 +879,5 @@ function PreviewAnchor({ href, capability, onFragment, children }: PreviewAnchor
       {children}
       <Link2 aria-hidden className="ml-0.5 inline size-3 align-[-2px]" />
     </button>
-  );
-}
-
-type PreviewImageNodeProps = {
-  src: string;
-  alt: string;
-  capability: FilePreviewMarkdownCapability | null;
-  generation: number;
-};
-
-type ImageState =
-  | { status: "idle" }
-  | { status: "loading" }
-  | { status: "ready"; url: string }
-  | { status: "error"; label: string };
-
-/**
- * Images exist only as capability URLs. A rejected source never becomes a
- * `src`, so a hostile document cannot make the preview touch the network.
- */
-function PreviewImageNode({ src, alt, capability, generation }: PreviewImageNodeProps) {
-  const classified = useMemo(() => classifyPreviewImage(src), [src]);
-  const [state, setState] = useState<ImageState>({ status: "idle" });
-  // The budget only blocks nodes that never issued a request: once this node is loading or
-  // loaded, the handle it holds counts toward the budget, so hitting 0 must not hide it.
-  const budgetExhausted =
-    classified.kind === "local" && state.status === "idle" && (capability?.remainingChildHandles ?? 0) <= 0;
-  // R1: acquire each image at most once per generation. The in-flight request lives in a ref,
-  // so a StrictMode effect replay (or a capability identity change) re-subscribes to the same
-  // promise instead of opening a second child handle. The capability has no per-handle release;
-  // filePreview.ts releases every child handle together with its parent.
-  const requestRef = useRef<{
-    generation: number;
-    path: string;
-    promise: Promise<FilePreviewChildAsset>;
-  } | null>(null);
-
-  useEffect(() => {
-    if (classified.kind !== "local" || !capability) return;
-    let request = requestRef.current;
-    if (!request || request.generation !== generation || request.path !== classified.relativePath) {
-      if (capability.remainingChildHandles <= 0) return;
-      request = {
-        generation,
-        path: classified.relativePath,
-        promise: capability.requestImage(classified.relativePath),
-      };
-      requestRef.current = request;
-    }
-    let cancelled = false;
-    setState({ status: "loading" });
-    request.promise.then(
-      (asset) => {
-        if (!cancelled) setState({ status: "ready", url: asset.mediaUrl });
-      },
-      (error: unknown) => {
-        if (cancelled) return;
-        setState({ status: "error", label: filePreviewErrorReason(error) ?? errorMessage(error) });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-    // `generation` is a dependency on purpose: a superseded request must not
-    // paint, and a reload must re-acquire its child handle.
-  }, [capability, classified, generation]);
-
-  if (classified.kind === "rejected" || budgetExhausted) {
-    const label = budgetExhausted
-      ? "Image limit reached for this document"
-      : REJECTION_TEXT[(classified as { reason: PreviewRejectionReason }).reason];
-    return (
-      <span
-        data-testid="file-preview-rejected-image"
-        data-reason={budgetExhausted ? "child-handle-limit" : (classified as { reason: string }).reason}
-        className="my-1 inline-flex items-center gap-1.5 rounded-md border border-dashed border-worktree-sidebar-border px-2 py-1 text-[11px] text-muted-foreground"
-      >
-        <ImageIcon aria-hidden className="size-3.5" />
-        {label}
-        {alt ? <span className="text-muted-foreground/70">{`— ${alt}`}</span> : null}
-      </span>
-    );
-  }
-
-  if (state.status === "error") {
-    return (
-      <span
-        data-testid="file-preview-image-error"
-        className="my-1 inline-flex items-center gap-1.5 rounded-md border border-dashed border-status-warning/60 px-2 py-1 text-[11px] text-status-warning"
-      >
-        <ImageIcon aria-hidden className="size-3.5" />
-        {`Image unavailable (${state.label})`}
-        {alt ? <span className="text-muted-foreground">{`— ${alt}`}</span> : null}
-      </span>
-    );
-  }
-
-  if (state.status !== "ready") {
-    return (
-      <span
-        data-testid="file-preview-image-loading"
-        className="my-1 inline-flex items-center gap-1.5 rounded-md border border-worktree-sidebar-border px-2 py-1 text-[11px] text-muted-foreground"
-      >
-        <ImageIcon aria-hidden className="size-3.5" />
-        {alt || "Loading image"}
-      </span>
-    );
-  }
-
-  return (
-    <img
-      data-testid="file-preview-image"
-      src={state.url}
-      alt={alt}
-      loading="lazy"
-      decoding="async"
-      referrerPolicy="no-referrer"
-      className="my-2 block h-auto max-w-full rounded-md border border-worktree-sidebar-border"
-    />
   );
 }

@@ -109,14 +109,14 @@ export const PURE_RUST_CRATES = new Set([
   "ferryx-hub-chat", "ferryx-hub-lanes", "ferryx-hub-ops", "ferryx-hub-policy", "ferryx-hub-supervisor",
   "ferryx-hub-checkpoint", "ferryx-hub-core", "ferryx-hub-engine", "ferryx-hub-http",
   "ferryx-hub-proto", "ferryx-hub-sync", "ferryx-hub-voice", "ferryx-mail", "ferryx-mail-core",
-  "ferryx-mail-proto", "ferryx-mcp-server", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
+  "ferryx-mail-proto", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
   "ferryx-ptykeeper", "ferryx-relay", "ferryx-remote-chat", "ferryx-remote-core",
   "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "session-core",
 ]);
 
 export const VT_RUST_CRATES = new Set([
   "ferryx-agent-accounts", "ferryx-agent-control", "ferryx-browser-host", "ferryx-cloud-host",
-  "ferryx-daemon-client", "ferryx-dag", "ferryx-file-preview", "ferryx-native-vt",
+  "ferryx-daemon-client", "ferryx-dag", "ferryx-file-preview", "ferryx-mcp-server", "ferryx-native-vt",
   "ferryx-paired-host-runtime", "ferryx-reference-chat", "ferryx-remote-direct",
   "ferryx-remote-relay-client", "ferryx-remote-ssh-server", "ferryx-scope", "ferryx-session",
   "ferryx-terminal-runtime", "ferryx-vault", "ferryx-worktree",

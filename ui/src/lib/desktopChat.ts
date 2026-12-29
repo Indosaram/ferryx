@@ -52,7 +52,7 @@ export interface DesktopChatRequests {
   readonly resolvePrompt: { readonly params: { readonly promptId: string; readonly screenRevision: string }; readonly data: unknown };
   readonly control: { readonly params: DesktopChatControlParams; readonly data: unknown };
   readonly payload: { readonly params: { readonly ref: string }; readonly data: ReferencePayloadResult };
-  readonly image: { readonly params: { readonly ref: string }; readonly data: ReferenceImageResponse };
+  readonly image: { readonly params: { readonly ref: string; readonly thumbnail: boolean }; readonly data: ReferenceImageResponse };
   readonly workspaceFiles: { readonly params: { readonly q: string; readonly limit: number }; readonly data: ReferenceWorkspaceFilesResponse };
 }
 
@@ -307,6 +307,8 @@ export async function desktopChatMutate(run: () => Promise<DesktopChatResult<unk
 }
 
 export const DESKTOP_CHAT_SEND_FAILED = "That message was not delivered. It is back in the message box.";
+/** The one action, on both clients, that releases a message whose delivery was never confirmed. */
+export const CHAT_ALLOW_RESEND_LABEL = "Allow sending again";
 export const DESKTOP_CHAT_OUTCOME_UNKNOWN =
   "That message may have reached the session, but it was not confirmed. It is back in the message box and won't be sent again on its own.";
 export const DESKTOP_CHAT_VIEW_ONLY = "This session is view-only here, so that message wasn't sent. It is back in the message box.";

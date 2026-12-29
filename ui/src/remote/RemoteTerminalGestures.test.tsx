@@ -98,6 +98,8 @@ function pinch(
 
 describe("RemoteTerminal touch gestures", () => {
   beforeEach(() => {
+    // The pinched text size is stored; it must not reach the next test.
+    window.localStorage.clear();
     vi.stubGlobal("WebSocket", MockWebSocket);
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this.hasAttribute("data-terminal-cell-measure")) {

@@ -5,11 +5,8 @@ import {
   appearanceModeOf,
   clearThemeDraftPreview,
   DEFAULT_APPEARANCE_CONTRAST,
-  DEFAULT_GLASS_OPACITY,
   MAX_APPEARANCE_CONTRAST,
-  MAX_GLASS_OPACITY,
   MIN_APPEARANCE_CONTRAST,
-  MIN_GLASS_OPACITY,
   useAppearanceSettings,
   usePublishedEnvironmentThemes,
   useResolvedTheme,
@@ -72,7 +69,6 @@ export function AppearanceSection() {
         ? "No OS accent color was detected; using the active theme accent."
         : "Override the active theme accent with your operating system accent color.";
   const appearanceMode = appearanceModeOf(settings.theme);
-  const glassOpacity = settings.glassOpacity ?? DEFAULT_GLASS_OPACITY;
   const appearanceContrast = settings.appearanceContrast ?? DEFAULT_APPEARANCE_CONTRAST;
 
   return (
@@ -162,36 +158,6 @@ export function AppearanceSection() {
               disabled={!tauriRuntime}
               onCheckedChange={(checked) => updateSettings({ syncSystemAccent: checked })}
             />
-          </div>
-        </SettingRow>
-        <SettingRow
-          label="Glass opacity"
-          description="Controls translucency for frosted glass themes and wallpaper backdrops."
-        >
-          <div className="flex items-center gap-2">
-            <input
-              type="range"
-              aria-label="Glass opacity"
-              min={MIN_GLASS_OPACITY}
-              max={MAX_GLASS_OPACITY}
-              step={1}
-              value={glassOpacity}
-              onChange={(event) => updateSettings({ glassOpacity: Number(event.target.value) })}
-              className="h-2 w-28 accent-primary"
-            />
-            <span className="w-10 text-right font-mono text-[13px] text-muted-foreground">
-              {glassOpacity}%
-            </span>
-            {glassOpacity !== DEFAULT_GLASS_OPACITY ? (
-              <MicroButton
-                type="button"
-                variant="ghost"
-                aria-label="Reset glass opacity"
-                onClick={() => updateSettings({ glassOpacity: DEFAULT_GLASS_OPACITY })}
-              >
-                <RotateCcw className="size-3" aria-hidden="true" />
-              </MicroButton>
-            ) : null}
           </div>
         </SettingRow>
         <SettingRow

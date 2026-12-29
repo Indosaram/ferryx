@@ -41,7 +41,6 @@ export type FilePreviewEncoding = (typeof FILE_PREVIEW_ENCODINGS)[number];
 /** Tauri command names owned by `src-tauri/src/ipc/file_preview.rs` (task 1). */
 export const FILE_PREVIEW_COMMANDS = {
   open: "cmd_file_preview_open",
-  openChild: "cmd_file_preview_open_child",
   close: "cmd_file_preview_close",
 } as const;
 export type FilePreviewCommand = (typeof FILE_PREVIEW_COMMANDS)[keyof typeof FILE_PREVIEW_COMMANDS];
@@ -56,8 +55,6 @@ export const FILE_PREVIEW_LIMITS = {
   imageMaxBytes: 32 * 1024 * 1024,
   /** Decoded image ceiling: 40 megapixels per frame. */
   imageMaxPixels: 40_000_000,
-  /** Markdown child image handles per main handle. */
-  maxChildHandles: 32,
   /** Concurrent capability media requests per process before 429. */
   maxConcurrentMediaRequests: 8,
   /** HTTP streaming chunk size. */
@@ -162,16 +159,6 @@ export type FilePreviewPayload = {
   readonly resolvedPath: string | null;
 };
 
-/** `cmd_file_preview_open_child` result: a child capability with no document body. */
-export type FilePreviewChildAsset = {
-  readonly handle: FilePreviewHandle;
-  readonly displayName: string;
-  readonly kind: FilePreviewKind;
-  readonly byteLength: number;
-  readonly mediaType: string;
-  readonly mediaUrl: string;
-};
-
 /** Structured `details` payload of a preview `IpcError`. */
 export type FilePreviewErrorDetails = {
   readonly reason: FilePreviewErrorReason;
@@ -224,14 +211,10 @@ export function isFilePreviewErrorReason(value: unknown): value is FilePreviewEr
  * and non-http(s) anchor schemes are rejected before this API is reached.
  */
 export type FilePreviewMarkdownCapability = {
-  /** Resolves a Markdown-relative image to a child capability URL, or rejects with a reason. */
-  readonly requestImage: (relativePath: string) => Promise<FilePreviewChildAsset>;
   /** Escalates a Markdown-relative document link into a new top-level preview request. */
   readonly requestDocument: (relativePath: string) => void;
   /** Opens an http(s) anchor in the external browser; never navigates the modal. */
   readonly openExternalUrl: (url: string) => void;
-  /** Remaining child image handles for this parent (starts at `FILE_PREVIEW_LIMITS.maxChildHandles`). */
-  readonly remainingChildHandles: number;
 };
 
 /** Props every renderer receives from `FilePreviewDialog`. */
@@ -264,6 +247,8 @@ export type FilePreviewTextProps = FilePreviewRendererProps & {
  * point of the kind; the source view is the escape hatch when a page is broken.
  */
 export type FilePreviewHtmlProps = FilePreviewRendererProps & {
+  /** Reads a local asset the page references; without it the page renders as written. */
+  readonly readAsset?: import("./previewAssets").ReadAsset;
   readonly sourceMode: boolean;
   readonly onSourceModeChange: (sourceMode: boolean) => void;
 };

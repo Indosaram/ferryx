@@ -1407,10 +1407,12 @@ impl WorktreeManager {
         let pruned = self.remove_worktree_locked(worktree_path, destructive, !destructive)?;
         if let Some(branch) = branch {
             if !missing {
+                // The same path can have been retired before; this removal's receipt is the newest.
                 let receipt = self
                     .retired_worktrees()?
                     .into_iter()
-                    .find(|row| row.original_path == record.path)
+                    .filter(|row| row.original_path == record.path)
+                    .max_by_key(|row| row.retired_at_ms)
                     .ok_or_else(|| {
                         WorktreeError::ParseError("Missing retirement receipt".into())
                     })?;

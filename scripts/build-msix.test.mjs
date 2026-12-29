@@ -161,19 +161,3 @@ test("build-msix.ps1: ships every license notice the Tauri bundles ship", () => 
     assert.ok(scriptContent.includes(`"${source.replace("../", "")}"`), `build-msix.ps1 copies ${source}`);
   }
 });
-
-test("build-msix.ps1: stages the verified mhc + bun under mhc/<triple> only with -BundleMhc", () => {
-  assert.match(scriptContent, /\[switch\]\$BundleMhc = \$false/);
-  const optIn = scriptContent.indexOf("if ($BundleMhc) {");
-  assert.ok(optIn > 0, "the mhc payload is behind the -BundleMhc opt-in");
-  for (const needle of ['$mhcSource = Join-Path', '(Join-Path $mhcSource "fetch.json")', 'Copy-Item -LiteralPath $mhcSource']) {
-    const at = scriptContent.indexOf(needle);
-    assert.ok(at > optIn, `${needle} sits inside the opt-in`);
-  }
-  assert.equal(scriptContent.match(/\$mhcSource = Join-Path/g).length, 1, "no unconditional mhc requirement remains");
-  assert.match(scriptContent, /"fetch\.json"/);
-  assert.match(scriptContent, /\$mhcTriple = "x86_64-pc-windows-msvc"/);
-  assert.match(scriptContent, /"mhc\/mhc\.exe"/);
-  assert.match(scriptContent, /"bun\/bun\.exe"/);
-  assert.match(scriptContent, /Copy-Item -LiteralPath \$mhcSource -Destination \(Join-Path \$stagingDir "mhc\/\$mhcTriple"\) -Recurse/);
-});

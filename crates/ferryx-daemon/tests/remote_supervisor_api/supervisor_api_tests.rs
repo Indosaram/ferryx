@@ -521,6 +521,7 @@ async fn supervisor_input_is_published_as_a_machine_event() {
     let _refused = agent_control_service::handle_as(
         gateway.state(),
         AgentControlOp::Send {
+            expected_conversation_id: None,
             session_id: "missing-pane".into(),
             text: "go".into(),
             request_id: None,
@@ -742,6 +743,48 @@ async fn setup_routes_read_for_any_machine_device_and_mutate_only_for_admitted_c
     let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
     let (status, _, _) = gateway.get("/api/v1/supervisor/setup", &mirror).await;
     assert_eq!(status, 403);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn the_settings_routes_serve_only_an_admitted_control_device() {
+    let gateway = Gateway::start().await;
+    let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
+    populate(&gateway).await;
+    let (status, cache, body) = gateway
+        .get("/api/v1/supervisor/project-memory", &token)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(cache.as_deref(), Some("no-store"));
+    assert!(body["projects"].is_array(), "{body}");
+    let (status, _, body) = gateway
+        .post_to(
+            "/api/v1/supervisor/project-memory",
+            &token,
+            r#"{"repoIdentity":"nobody/none","enabled":true}"#,
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+
+    let view = gateway.token(DevicePermission::View, DeviceAccessScope::Mirror);
+    let (status, _, _) = gateway
+        .get("/api/v1/supervisor/project-memory", &view)
+        .await;
+    assert_eq!(status, 403);
+    for (path, request) in [
+        (
+            "/api/v1/supervisor/project-memory",
+            r#"{"repoIdentity":"nobody/none","enabled":true}"#,
+        ),
+        (
+            "/api/v1/supervisor/cron",
+            r#"{"method":"GET","path":"/api/cron/jobs"}"#,
+        ),
+    ] {
+        let (status, _, body) = gateway.post_to(path, &view, request).await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "FORBIDDEN");
+    }
     gateway.stop().await;
 }
 

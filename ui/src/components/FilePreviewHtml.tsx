@@ -1,8 +1,11 @@
 import { Code2, Eye } from "lucide-react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { cn } from "../lib/cn";
 import type { FilePreviewHtmlProps } from "../lib/filePreviewTypes";
+import { assetFailureReason } from "../lib/previewAssets";
+import { hasLocalHtmlAssets, inlineHtmlAssets, type InlinedHtml } from "../lib/previewHtmlAssets";
+import { useAssetLoader } from "./preview/documentAssets";
 import { splitPreviewLines } from "../lib/previewMarkdown";
 import { useLineWindow, LINE_WINDOW_ROW_ATTRIBUTE } from "../lib/useLineWindow";
 import { HTML_RENDER_SANDBOX } from "../remote/chat/messages/htmlRenderFrame";
@@ -30,8 +33,24 @@ const SOURCE_LINE_HEIGHT = 20;
  * as every other text kind, so a file past the 2 MiB ceiling is refused by the
  * backend instead of being streamed through the frame.
  */
-export function FilePreviewHtml({ payload, sourceMode, onSourceModeChange }: FilePreviewHtmlProps) {
+export function FilePreviewHtml({ payload, sourceMode, onSourceModeChange, readAsset }: FilePreviewHtmlProps) {
   const html = payload.text ?? "";
+  const needsAssets = useMemo(() => Boolean(readAsset) && hasLocalHtmlAssets(html), [readAsset, html]);
+  const loader = useAssetLoader(needsAssets && !sourceMode ? (readAsset ?? null) : null);
+  const [inlined, setInlined] = useState<(InlinedHtml & { readonly source: string }) | null>(null);
+  useEffect(() => {
+    if (!loader) return;
+    let alive = true;
+    inlineHtmlAssets(html, loader).then(
+      (result) => alive && setInlined({ ...result, source: html }),
+      (error: unknown) => alive && setInlined({ source: html, html, skipped: [assetFailureReason(error)] }),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [html, loader]);
+  // The page is mounted once, with its assets, so its scripts do not run twice.
+  const page = !needsAssets ? { html, skipped: [] } : inlined?.source === html ? inlined : null;
   const lines = useMemo(() => splitPreviewLines(html), [html]);
 
   const lineWindow = useLineWindow({
@@ -128,18 +147,32 @@ export function FilePreviewHtml({ payload, sourceMode, onSourceModeChange }: Fil
             ) : null}
           </div>
         </div>
+      ) : page === null ? (
+        <p role="status" className="px-4 py-6 text-sm text-muted-foreground">Loading page assets…</p>
       ) : (
+        <>
+        {page.skipped.length > 0 ? (
+          <details data-testid="file-preview-html-skipped" className="shrink-0 px-2 py-1 text-[11px] text-muted-foreground">
+            <summary>{page.skipped.length} asset(s) not loaded</summary>
+            <ul>
+              {page.skipped.map((entry) => (
+                <li key={entry}>{entry}</li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
         <iframe
           data-testid="file-preview-html-frame"
           // Scripts may run inside the page, but never with this window's origin:
           // no `allow-same-origin`, so the frame has an opaque origin and no path
           // to the app's session data or IPC bridge.
           sandbox={HTML_RENDER_SANDBOX}
-          srcDoc={html}
+          srcDoc={page.html}
           title={payload.displayName}
           referrerPolicy="no-referrer"
           className="min-h-0 w-full flex-1 border-0 bg-white"
         />
+        </>
       )}
     </div>
   );

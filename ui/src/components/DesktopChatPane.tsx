@@ -12,6 +12,7 @@ import { chatHostRefusalOf } from "../lib/chatHostRefusal";
 import { ChatHostRefusalBanner } from "../remote/chat/ChatHostRefusalBanner";
 import { answerAttachSeam, composerControlsFromCapabilities } from "../remote/chat/workspace/seams";
 import { referenceTargetKey } from "../remote/chat/referenceTypes";
+import { referenceFileLimitMessage } from "../remote/chat/referenceFiles";
 import { referenceAnswerAttachmentStore } from "../remote/chat/promptAttach/referencePromptAttach";
 import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 import { imageActionHandlers } from "../remote/chat/messages/imageActions";
@@ -154,7 +155,7 @@ export function DesktopChatPane({
   const answerScope = lane.target === null ? null : referenceTargetKey(lane.target);
   // A file refusal that names the owning host is shown in the host banner, not twice.
   const attachError = lane.attachError !== null && chatHostRefusalOf(lane.attachError) === null
-    ? lane.attachError.message
+    ? referenceFileLimitMessage(lane.attachError.code) ?? lane.attachError.message
     : null;
 
   // A host that refuses the very first read leaves nothing to chat in: the pane shows the refusal

@@ -49,7 +49,6 @@ function createReadyController(displayName: string, text: string): FilePreviewCo
       target: null,
       resolvedPath: `/repo/${displayName}`,
     },
-    remainingChildHandles: 32,
     notice: null,
   };
 

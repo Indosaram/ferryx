@@ -391,6 +391,7 @@ fn history_measurements() {
             RetentionBudget {
                 text_bytes: 512 * 1024,
                 image_bytes: image_budget,
+                image_borrows_text: false,
             },
         );
         drop(hub.register_session("measure"));
@@ -466,6 +467,7 @@ fn reconstruction_64k_measurements() {
         RetentionBudget {
             text_bytes: 512 * 1024,
             image_bytes: image_budget,
+            image_borrows_text: false,
         },
     );
     drop(hub.register_session("measure"));
@@ -544,6 +546,7 @@ fn verify_8m_fixture() {
         RetentionBudget {
             text_bytes: 512 * 1024,
             image_bytes: image_budget,
+            image_borrows_text: false,
         },
     );
     drop(hub.register_session("measure"));

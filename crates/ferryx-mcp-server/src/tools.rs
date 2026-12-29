@@ -656,7 +656,9 @@ mod tests {
                                     "CONVERSATION_IDENTITY_UNKNOWN",
                                     "active conversation unknown",
                                 )
-                                .with_details(json!({ "expected": expected, "actual": Value::Null })));
+                                .with_details(
+                                    json!({ "expected": expected, "actual": Value::Null }),
+                                ));
                             }
                             Some(actual) if actual != expected => {
                                 return Err(McpToolError::internal(

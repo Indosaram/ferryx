@@ -8,7 +8,6 @@ import {
 import {
   FILE_PREVIEW_COMMANDS,
   FILE_PREVIEW_LIMITS,
-  type FilePreviewChildAsset,
   type FilePreviewOpenRequest,
   type FilePreviewPayload,
   type FilePreviewSource,
@@ -66,17 +65,6 @@ function markdownPayload(handle: string): FilePreviewPayload {
     ...textPayload(handle),
     displayName: `${handle}.md`,
     kind: "markdown",
-  };
-}
-
-function childAsset(handle: string): FilePreviewChildAsset {
-  return {
-    handle,
-    displayName: `${handle}.png`,
-    kind: "image",
-    byteLength: 10,
-    mediaType: "image/png",
-    mediaUrl: `http://127.0.0.1:1/${handle}`,
   };
 }
 
@@ -143,7 +131,6 @@ describe("filePreview controller", () => {
         return { localPath: "/cache/one.md", remotePath: request.remote.path };
       }
       if (command === FILE_PREVIEW_COMMANDS.open) return markdownPayload("original");
-      if (command === FILE_PREVIEW_COMMANDS.openChild) return childAsset("image");
       return null;
     });
     await h.controller.open(SOURCE, request);
@@ -154,7 +141,10 @@ describe("filePreview controller", () => {
     refresh.reject(new Error("offline"));
     await pending;
     expect(h.controller.getState()).toMatchObject({ status: "ready", refreshing: false, refreshFailure: { message: "offline" } });
-    await expect(capability?.requestImage("image.png")).resolves.toMatchObject({ handle: "image" });
+    const opened = vi.fn();
+    window.addEventListener("ferryx:open-file-preview", opened, { once: true });
+    capability?.requestDocument("next.md");
+    expect(opened).toHaveBeenCalledTimes(1);
     expect(h.closedHandles()).toEqual([]);
   });
 
@@ -439,64 +429,6 @@ describe("filePreview controller", () => {
     await md.controller.open(SOURCE, { ...REQUEST, path: "/tmp/readme.md" });
     const capability = md.controller.markdownCapability();
     expect(capability).not.toBeNull();
-    expect(capability?.remainingChildHandles).toBe(FILE_PREVIEW_LIMITS.maxChildHandles);
-  });
-
-  it("refuses child image requests past the per-parent handle budget without calling the backend", async () => {
-    const h = harness();
-    let childIndex = 0;
-    h.invoke.mockImplementation(async (command: string) => {
-      if (command === FILE_PREVIEW_COMMANDS.open) return markdownPayload("handle-md");
-      if (command === FILE_PREVIEW_COMMANDS.openChild) return childAsset(`child-${childIndex++}`);
-      return null;
-    });
-    await h.controller.open(SOURCE, { ...REQUEST, path: "/tmp/readme.md" });
-
-    for (let i = 0; i < FILE_PREVIEW_LIMITS.maxChildHandles; i++) {
-      await h.controller.markdownCapability()!.requestImage(`img-${i}.png`);
-    }
-    expect(h.controller.markdownCapability()!.remainingChildHandles).toBe(0);
-
-    const childCallsBefore = h.invoke.mock.calls.filter(
-      (call) => call[0] === FILE_PREVIEW_COMMANDS.openChild,
-    ).length;
-    await expect(h.controller.markdownCapability()!.requestImage("overflow.png")).rejects.toThrow();
-    const childCallsAfter = h.invoke.mock.calls.filter(
-      (call) => call[0] === FILE_PREVIEW_COMMANDS.openChild,
-    ).length;
-    expect(childCallsAfter).toBe(childCallsBefore);
-  });
-
-  it("releases every child handle when the preview closes", async () => {
-    const h = harness();
-    h.invoke.mockImplementation(async (command: string) => {
-      if (command === FILE_PREVIEW_COMMANDS.open) return markdownPayload("handle-md");
-      if (command === FILE_PREVIEW_COMMANDS.openChild) return childAsset("child-0");
-      return null;
-    });
-    await h.controller.open(SOURCE, { ...REQUEST, path: "/tmp/readme.md" });
-    await h.controller.markdownCapability()!.requestImage("a.png");
-    await h.controller.close();
-
-    expect([...h.closedHandles()].sort()).toEqual(["child-0", "handle-md"]);
-  });
-
-  it("revokes a child capability that resolves after the preview was replaced", async () => {
-    const h = harness();
-    const child = deferred<FilePreviewChildAsset>();
-    h.invoke.mockImplementation(async (command: string) => {
-      if (command === FILE_PREVIEW_COMMANDS.open) return markdownPayload("handle-md");
-      if (command === FILE_PREVIEW_COMMANDS.openChild) return child.promise;
-      return null;
-    });
-    await h.controller.open(SOURCE, { ...REQUEST, path: "/tmp/readme.md" });
-
-    const pendingChild = h.controller.markdownCapability()!.requestImage("late.png");
-    await h.controller.close();
-    child.resolve(childAsset("child-late"));
-
-    await expect(pendingChild).rejects.toThrow();
-    expect([...h.closedHandles()].sort()).toEqual(["child-late", "handle-md"]);
   });
 
   it("reports the missing child-document command instead of opening an unbounded path", async () => {

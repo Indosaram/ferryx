@@ -29,6 +29,8 @@ use ferryx_native_vt::{
 /// reconstruction that a full attach and a handover carry. The reference-chat screen cache bounds
 /// its reconstructions with the same row count (`RemoteTerminalMirror::for_screen_reads`).
 pub const MIRROR_SCROLLBACK_LINES: usize = 2_000;
+/// Decoded image bytes each screen of the mirror keeps between feeds.
+pub(crate) const MIRROR_IMAGE_BYTES: usize = 512 * 1024;
 /// The mirror never reports pixels; any non-zero cell size satisfies the parser.
 const CELL_WIDTH_PX: u32 = 8;
 const CELL_HEIGHT_PX: u32 = 16;
@@ -87,6 +89,35 @@ pub struct MirrorFrame {
     pub rows: u16,
     pub cursor: ferryx_native_vt::CursorSnapshot,
     pub lines: Vec<Arc<Vec<ferryx_native_vt::CellSnapshot>>>,
+    /// Per row of `lines`: whether the terminal soft-wrapped it into the next row.
+    pub wrapped: Vec<bool>,
+    pub bracketed_paste: bool,
+}
+
+/// Longest search query a viewer may send, in characters.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 256;
+/// Newest matches one search returns.
+pub const MAX_SEARCH_MATCHES: usize = 200;
+/// Characters of a matched row carried with a match, so a viewer can tell the row still holds it.
+pub const MAX_SEARCH_ROW_CHARS: usize = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSearchMatch {
+    /// Screen row (scrollback first) the match starts on.
+    pub row: u32,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSearch {
+    /// Oldest first.
+    pub matches: Vec<MirrorSearchMatch>,
+    /// Older matches were dropped, or history reached the mirror's depth and older rows are gone.
+    pub truncated: bool,
 }
 
 /// Longest title kept, in bytes: libghostty's own cap for OSC 0/2, so the title a reader sees
@@ -365,6 +396,11 @@ impl ScreenMirror {
         if let Err(error) = self.terminal.feed(bytes) {
             tracing::warn!(%error, "screen mirror feed failed");
         }
+        // Nothing the mirror hands out carries pixels; an image matters here only for the cells
+        // it moved the cursor over, which stay.
+        if let Err(error) = self.terminal.trim_images(MIRROR_IMAGE_BYTES) {
+            tracing::warn!(%error, "screen mirror image trim failed");
+        }
         // Reconstruction and visible rows must agree, even for empty titles or partial ST. A
         // chunk with no title command anywhere in it left both titles as they were.
         if self.title.feed(bytes) {
@@ -579,11 +615,20 @@ impl ScreenMirror {
         }
         // Rows the terminal reports clean are shared from its previous capture.
         let snapshot = self.terminal.shared_grid_snapshot();
+        let first = top.saturating_sub(back);
+        let wrapped: Result<Vec<bool>, _> = match &snapshot {
+            Ok(snapshot) => (first..first + usize::from(snapshot.rows))
+                .map(|row| self.terminal.screen_row_wraps(row))
+                .collect(),
+            Err(_) => Ok(Vec::new()),
+        };
         if back > 0 {
             self.terminal
                 .scroll_viewport(ferryx_native_vt::ScrollViewport::Bottom)?;
         }
         let snapshot = snapshot?;
+        let wrapped = wrapped?;
+        let bracketed_paste = self.terminal.bracketed_paste_enabled()?;
         let frame = MirrorFrame {
             generation: self.generation,
             epoch: self.epoch,
@@ -591,11 +636,82 @@ impl ScreenMirror {
             rows: snapshot.rows,
             cursor: snapshot.cursor,
             lines: snapshot.grid,
+            wrapped,
+            bracketed_paste,
         };
         if back == 0 {
             self.grid_cache = Some(frame.clone());
         }
         Ok(frame)
+    }
+
+    pub fn bracketed_paste_enabled(&self) -> Result<bool, NativeTerminalError> {
+        self.terminal.bracketed_paste_enabled()
+    }
+
+    /// Searches the active screen and its scrollback with the desktop search's matching rules
+    /// (case folding, soft wraps, wide glyphs). Reading history decompresses it, so idle
+    /// compression is re-armed.
+    pub fn search(
+        &mut self,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Result<MirrorSearch, NativeTerminalError> {
+        if query.is_empty() || query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            return Ok(MirrorSearch::default());
+        }
+        let found = if ferryx_native_vt::ghostty_search_eligible(query, case_sensitive) {
+            self.terminal.search_with_ghostty(query, case_sensitive)?
+        } else {
+            self.terminal.search_grid(query, case_sensitive)?
+        };
+        let seam: String = GAP_SEAM_TEXT.split_whitespace().collect();
+        let mut result = MirrorSearch {
+            matches: Vec::new(),
+            truncated: self.terminal.scrollback_rows()? >= MIRROR_SCROLLBACK_LINES,
+        };
+        // Newest first until the cap, then restored to screen order.
+        for &(row, start_col, end_col) in found.iter().rev() {
+            let text = self.search_row_text(usize::from(row))?;
+            if text.split_whitespace().collect::<String>() == seam {
+                continue;
+            }
+            if result.matches.len() == MAX_SEARCH_MATCHES {
+                result.truncated = true;
+                break;
+            }
+            result.matches.push(MirrorSearchMatch {
+                row: u32::from(row),
+                start_col,
+                end_col,
+                text,
+            });
+        }
+        result.matches.reverse();
+        self.mark_activity();
+        Ok(result)
+    }
+
+    fn search_row_text(&self, row: usize) -> Result<String, NativeTerminalError> {
+        let text = self.terminal.screen_row_text(row)?;
+        Ok(text.trim_end().chars().take(MAX_SEARCH_ROW_CHARS).collect())
+    }
+
+    /// Where the row a search reported as `row` with `text` is now. Eviction only moves rows toward
+    /// the top, so earlier rows are tried before later ones. `None` once the row is gone.
+    pub fn locate_search_row(
+        &self,
+        row: u32,
+        text: &str,
+    ) -> Result<Option<usize>, NativeTerminalError> {
+        let total = self.terminal.scrollback_rows()? + usize::from(self.terminal.rows()?);
+        let start = usize::try_from(row).unwrap_or(usize::MAX).min(total);
+        for candidate in (0..total.min(start + 1)).rev().chain(start + 1..total) {
+            if self.search_row_text(candidate)? == text {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
     }
 
     /// Copies the visible screen's rows plus a few scrollback rows above them (see
@@ -656,6 +772,33 @@ impl Drop for ScreenMirror {
 mod tests {
     use super::*;
     use ferryx_native_vt::compression::COMPRESSION_IDLE_DELAY;
+
+    #[test]
+    fn a_large_image_leaves_its_cells_but_not_its_pixels() {
+        use base64::Engine as _;
+        let pixels = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 600 * 600 * 4]);
+        let image = format!("\x1b_Ga=T,f=32,s=600,v=600,i=7,c=10,r=3;{pixels}\x1b\\after");
+        let mut plain = NativeTerminal::new(80, 24).unwrap();
+        plain.feed(image.as_bytes()).unwrap();
+        assert!(!plain.render_snapshot().unwrap().images.is_empty());
+
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed(image.as_bytes());
+        assert!(mirror.terminal.render_snapshot().unwrap().images.is_empty());
+        let cursor = mirror.grid_frame(0).unwrap().cursor;
+        assert!(cursor.y >= 2, "the text after the image did not move up");
+    }
+
+    #[test]
+    fn a_small_image_split_across_reads_is_kept() {
+        use base64::Engine as _;
+        let pixels = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 60 * 60 * 4]);
+        let (head, tail) = pixels.split_at(4096);
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed(format!("\x1b_Ga=T,f=32,s=60,v=60,i=7,c=10,r=3,m=1;{head}\x1b\\").as_bytes());
+        mirror.feed(format!("\x1b_Gm=0;{tail}\x1b\\").as_bytes());
+        assert_eq!(mirror.terminal.render_snapshot().unwrap().images.len(), 1);
+    }
 
     #[test]
     fn grid_export_copies_only_changed_rows() {

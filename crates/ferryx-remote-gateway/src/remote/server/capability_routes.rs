@@ -93,6 +93,9 @@ pub fn gateway_capability_names(
             "directoryBrowseV1",
             "machineWorkspaceV1",
             "managedWorktreesV1",
+            "worktreeRetireV1",
+            "agentStateResetV1",
+            "sshWorktreeDeleteV1",
             "pairedPasteUploadV1",
             "pairedPasteUploadV2",
             crate::paired_host::file_read::PAIRED_FILE_READ_CAPABILITY,
@@ -112,8 +115,6 @@ pub fn gateway_capability_names(
         capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
         capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
-        capabilities.push(crate::remote_ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
-        capabilities.push(GIT_ROOT_CHECKOUT_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
@@ -160,6 +161,7 @@ pub fn gateway_capability_names(
         // Dedicated browser handoff wire routes (`request-help`, `done-handoff`, `handoff-status`).
         capabilities.push(BROWSER_HANDOFF_CAPABILITY);
         if supervisor {
+            capabilities.push("worktreeLaneActionsV1");
             capabilities.extend_from_slice(
                 crate::supervisor_bridge::supervisor_gateway_bridge().supervisor_capabilities(),
             );
@@ -172,22 +174,25 @@ pub fn gateway_capability_names(
     capabilities
 }
 
-pub fn reference_chat_read_capabilities() -> [&'static str; 4] {
+pub fn reference_chat_read_capabilities() -> [&'static str; 5] {
     [
         reference_types::REFERENCE_HISTORY_DELTA_V1,
         reference_types::REFERENCE_PAYLOAD_V1,
         reference_types::REFERENCE_IMAGE_V1_CAPABILITY,
         reference_types::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+        crate::remote::worktree_file_read::WORKTREE_FILE_READ_V2_CAPABILITY,
     ]
 }
 
-pub fn reference_chat_control_capabilities() -> [&'static str; 5] {
-    let [history, payload, image, workspace_files] = reference_chat_read_capabilities();
+pub fn reference_chat_control_capabilities() -> [&'static str; 6] {
+    let [history, payload, image, workspace_files, file_read_v2] =
+        reference_chat_read_capabilities();
     [
         history,
         payload,
         image,
         workspace_files,
+        file_read_v2,
         reference_control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
     ]
 }

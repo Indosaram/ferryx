@@ -12,23 +12,8 @@ pub fn ipc_refusal(error: ferryx_foundation::ipc_error::IpcError) -> Response {
         | Code::WorkspaceNotFound
         | Code::WorktreeNotFound
         | Code::SessionNotFound => StatusCode::NOT_FOUND,
-        Code::RequestConflict
-        | Code::GitNothingToCommit
-        | Code::GitPushRejected
-        | Code::DirtyWorktree => StatusCode::CONFLICT,
+        Code::RequestConflict | Code::DirtyWorktree => StatusCode::CONFLICT,
         Code::Timeout | Code::OperationOutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
-        Code::Custom(code)
-            if code == crate::remote_ipc::github_pr_write::APPROVAL_RECEIPT_INVALID
-                || code == crate::remote_ipc::github_pr_write::AUTONOMOUS_MERGE_FORBIDDEN =>
-        {
-            StatusCode::FORBIDDEN
-        }
-        Code::Custom(code)
-            if code == crate::remote_ipc::github_pr_write::CONFIRMATION_DIGEST_MISMATCH
-                || code == crate::remote_ipc::github_pr_write::REQUEST_IN_PROGRESS =>
-        {
-            StatusCode::CONFLICT
-        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let details = match error.details {
@@ -239,6 +224,44 @@ pub async fn agent_history_search_route(
                 limit,
             },
         )
+    })
+    .await;
+    match page {
+        Ok(page) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
+        Err(error) => ipc_refusal(error),
+    }
+}
+
+/// `GET /api/v1/agent-history/read`: one paginated page of a past conversation by `entryKey`.
+pub async fn agent_history_read_route(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+) -> Response {
+    let device = match authenticate_machine_request(&state, &headers) {
+        Ok(device) => device,
+        Err(response) => return *response,
+    };
+    if device.access_scope != DeviceAccessScope::Machine {
+        return machine_error(StatusCode::FORBIDDEN, "MACHINE_ACCESS_REQUIRED");
+    }
+    let (mut entry_key, mut cursor, mut limit) = (None::<String>, None::<String>, 20usize);
+    for (key, value) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "entryKey" => entry_key = Some(value.into_owned()),
+            "cursor" => cursor = Some(value.into_owned()),
+            "limit" => match value.parse::<usize>() {
+                Ok(parsed) => limit = parsed.clamp(1, HISTORY_SEARCH_PAGE_MAX),
+                Err(_) => return machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"),
+            },
+            _ => {}
+        }
+    }
+    let Some(entry_key) = entry_key.filter(|k| !k.trim().is_empty()) else {
+        return machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    };
+    let page = ferryx_foundation::blocking::run_blocking(move || {
+        crate::remote_ipc::agent_history::read_for_remote(&entry_key, cursor.as_deref(), limit)
     })
     .await;
     match page {

@@ -60,7 +60,7 @@ describe("RemoteFileViewerSheet", () => {
     render(<Harness initial={{ sessionId: SESSION, path: "/home/me/wt/src/app.ts", line: 42 }} send={send} />);
 
     const current = await screen.findByTestId("file-viewer-current-line");
-    expect(JSON.parse(send.mock.calls[0]![0])).toEqual({ sessionId: SESSION, path: "/home/me/wt/src/app.ts", line: 42 });
+    expect(JSON.parse(send.mock.calls[0]![0])).toEqual({ sessionId: SESSION, path: "/home/me/wt/src/app.ts", includeBinary: true, line: 42 });
     expect(current).toHaveAttribute("data-line", "42");
     expect(current).toHaveAttribute("aria-current", "location");
     expect(current).toHaveTextContent("const line42 = 42;");
@@ -79,7 +79,7 @@ describe("RemoteFileViewerSheet", () => {
     const send = vi.fn<FileReadSend>(async () => ok({ relPath: "README", text: "hello\n", language: null, line: null }));
     render(<Harness initial={{ sessionId: SESSION, path: "README" }} send={send} />);
     expect(await screen.findByText("hello")).toBeInTheDocument();
-    expect(JSON.parse(send.mock.calls[0]![0])).toEqual({ sessionId: SESSION, path: "README" });
+    expect(JSON.parse(send.mock.calls[0]![0])).toEqual({ sessionId: SESSION, path: "README", includeBinary: true });
     expect(screen.queryByTestId("file-viewer-current-line")).toBeNull();
     expect(screen.getByTestId("file-viewer-code")).toHaveAttribute("data-highlighted", "false");
   });
@@ -212,7 +212,7 @@ describe("RemoteFileViewerSheet", () => {
     const send = vi.fn<FileReadSend>(async () => ok({ relPath: "README.md", text: "hi\n", language: "md", line: null }));
     render(<Harness initial={{ worktreeId: "ws1/feat", path: "README.md", line: 99_999_999_999 }} send={send} />);
     expect(await screen.findByText("hi")).toBeInTheDocument();
-    expect(JSON.parse(send.mock.calls[0]![0])).toEqual({ worktreeId: "ws1/feat", path: "README.md" });
+    expect(JSON.parse(send.mock.calls[0]![0])).toEqual({ worktreeId: "ws1/feat", path: "README.md", includeBinary: true });
   });
 
   it("never flashes a previous file when switched directly to a new target", async () => {
@@ -424,5 +424,50 @@ describe("RemoteFileViewerSheet", () => {
       rejectAborted(httpAborted);
     });
     expect(screen.queryByTestId("file-viewer-error")).toBeNull();
+  });
+
+  it("renders markdown with rendered/source toggle, TOC, find-in-file, and opens source when line is given", async () => {
+    const md = "# Title\n\n## Section\n\nHello world\n";
+    const send = vi.fn<FileReadSend>(async () => ok({ relPath: "README.md", text: md, language: "markdown", line: null }));
+    render(<Harness initial={{ sessionId: SESSION, path: "README.md" }} send={send} />);
+
+    expect(await screen.findByTestId("file-viewer-markdown")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("file-viewer-toc-toggle"));
+    expect(screen.getByTestId("file-viewer-toc")).toHaveTextContent("Section");
+
+    fireEvent.click(screen.getByTestId("file-viewer-find-toggle"));
+    fireEvent.change(screen.getByLabelText("Find in file", { selector: "input" }), { target: { value: "Hello" } });
+    expect(screen.getByTestId("file-viewer-find-bar")).toHaveTextContent("1 match");
+
+    fireEvent.click(screen.getByTestId("file-viewer-toggle-source"));
+    expect(await screen.findByTestId("file-viewer-code")).toBeInTheDocument();
+  });
+
+  it("renders binary image preview when v2 payload returns kind and dataBase64", async () => {
+    const send = vi.fn<FileReadSend>(async () =>
+      ok({
+        relPath: "logo.png",
+        text: "",
+        language: null,
+        line: null,
+        kind: "image",
+        mediaType: "image/png",
+        size: 4,
+        offset: 0,
+        bytesRead: 4,
+        eof: true,
+        dataBase64: "AQIDBA==",
+      }),
+    );
+    render(<Harness initial={{ sessionId: SESSION, path: "logo.png" }} send={send} />);
+    expect(await screen.findByRole("img")).toBeInTheDocument();
+  });
+
+  it("shows clear copy for FILE_NOT_SHOWN_IN_SESSION", async () => {
+    const send = vi.fn<FileReadSend>(async () => refusal(403, "FILE_NOT_SHOWN_IN_SESSION"));
+    render(<Harness initial={{ sessionId: SESSION, path: "/etc/hosts" }} send={send} />);
+    const alert = await screen.findByTestId("file-viewer-error");
+    expect(alert).toHaveAttribute("data-code", "FILE_NOT_SHOWN_IN_SESSION");
+    expect(alert).toHaveTextContent(FILE_READ_ERROR_COPY.FILE_NOT_SHOWN_IN_SESSION!);
   });
 });

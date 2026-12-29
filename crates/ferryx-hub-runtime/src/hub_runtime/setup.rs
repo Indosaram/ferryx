@@ -1,6 +1,5 @@
 //! Automatic supervisor setup: the one owner action that records the owner's setup choices,
-//! installs the bundled agent runtime, creates the owner identity and maps the requested
-//! projects. A hub generation whose supervisor core did not start is restarted in-process (never
+//! creates the owner identity and maps the requested projects. A hub generation whose supervisor core did not start is restarted in-process (never
 //! the daemon, so PTY sessions stay up). Every step is idempotent; the answer is the shared
 //! SetupStatus.
 use std::future::Future;
@@ -43,9 +42,6 @@ pub enum SetupError {
     Standby(ferryx_hub::supervisor::request::RequestFailure),
     #[error("{0}")]
     Supervisor(#[from] SupervisorError),
-    /// The supervisor runtime (mhc) was missing and could not be installed.
-    #[error("the supervisor runtime (mhc) was not installed: {0}")]
-    MhcInstall(String),
     /// Deterministic test/resume hook (`FERRYX_SETUP_STOP_AFTER`) halted setup after a step.
     #[error("setup stopped after step '{0}' as requested by FERRYX_SETUP_STOP_AFTER")]
     StoppedAfterStep(&'static str),
@@ -63,7 +59,6 @@ impl SetupError {
             Self::SlackTeamUnresolved(_) => SLACK_TEAM_UNRESOLVED,
             Self::Standby(_) => ferryx_hub::holder::SUPERVISOR_STANDBY,
             Self::Supervisor(error) => error.code(),
-            Self::MhcInstall(_) => setup::MHC_INSTALL_FAILED,
             Self::StoppedAfterStep(_) => "SETUP_STOPPED_AFTER_STEP",
         }
     }
@@ -123,7 +118,7 @@ async fn off_runtime<T: Send + 'static>(
         .map_err(|error| SetupError::EnvFile(format!("blocking task failed: {error}")))
 }
 
-/// Whose home setup keeps its resumable state and runtime in: this user's, or (tests) the
+/// Whose home setup keeps its resumable state in: this user's, or (tests) the
 /// folder of a given file.
 #[derive(Debug, Clone)]
 pub enum HubEnv {
@@ -135,12 +130,6 @@ pub enum HubEnv {
 }
 
 impl HubEnv {
-    /// Whether setup installs the supervisor runtime into this user's home (never for a test
-    /// env file, which must not download anything).
-    fn installs_runtime(&self) -> bool {
-        matches!(self, Self::Live)
-    }
-
     /// Directory holding this bot's resumable `<bot_home>/setup-state.json`, if known.
     fn setup_state_home(&self) -> Option<PathBuf> {
         match self {
@@ -370,17 +359,13 @@ async fn map_projects(
     results
 }
 
-fn setup_step_specs(installs_runtime: bool) -> Vec<setup::SetupStepSpec> {
-    let mut specs = vec![
+fn setup_step_specs() -> Vec<setup::SetupStepSpec> {
+    vec![
         setup::SetupStepSpec::new("provision_owner").with_consumers(["map_projects"]),
         setup::SetupStepSpec::new("setup_flags"),
         setup::SetupStepSpec::new("map_projects"),
-    ];
-    if installs_runtime {
-        specs.push(setup::SetupStepSpec::new("ensure_runtime"));
-    }
-    specs.push(setup::SetupStepSpec::new("restart_generation"));
-    specs
+        setup::SetupStepSpec::new("restart_generation"),
+    ]
 }
 
 fn load_setup_state_opt(state_home: Option<&Path>) -> setup::SetupState {
@@ -425,7 +410,7 @@ pub async fn run_setup_on(
     core: CoreReading,
 ) -> Result<Value, SetupError> {
     let state_home = env.setup_state_home();
-    let specs = setup_step_specs(env.installs_runtime());
+    let specs = setup_step_specs();
     let mut resume_state = {
         let dir = state_home.clone();
         off_runtime(move || load_setup_state_opt(dir.as_deref())).await?
@@ -472,16 +457,6 @@ pub async fn run_setup_on(
     if setup::stop_after_hook_matches("map_projects") {
         return Err(SetupError::StoppedAfterStep("map_projects"));
     }
-    if env.installs_runtime() && should_run("ensure_runtime") {
-        ensure_runtime(pool).await?;
-        record_mhc_models(pool).await;
-        resume_state.mark_completed("ensure_runtime");
-        let (dir, snapshot) = (state_home.clone(), resume_state.clone());
-        off_runtime(move || save_setup_state_opt(dir.as_deref(), &snapshot)).await?;
-        if setup::stop_after_hook_matches("ensure_runtime") {
-            return Err(SetupError::StoppedAfterStep("ensure_runtime"));
-        }
-    }
     let mut restarted = false;
     let mut seed_due = false;
     if should_run("restart_generation") {
@@ -516,7 +491,7 @@ pub async fn run_setup_on(
 
 /// Asks mhc which default model and fallback chain it is configured with and records the
 /// answer for the hub dashboard.
-async fn record_mhc_models(pool: &ferryx_hub::goals::SqlitePool) {
+pub async fn record_mhc_models(pool: ferryx_hub::goals::SqlitePool) {
     let outcome = ferryx_hub::model_policy::probe().await;
     match &outcome {
         Ok(models) => tracing::info!(
@@ -527,65 +502,9 @@ async fn record_mhc_models(pool: &ferryx_hub::goals::SqlitePool) {
         ),
         Err(error) => tracing::warn!(%error, "mhc resolved no default model"),
     }
-    if let Err(error) = ferryx_hub::model_policy::record(pool, &outcome).await {
+    if let Err(error) = ferryx_hub::model_policy::record(&pool, &outcome).await {
         tracing::warn!(%error, "the mhc model probe was not recorded");
     }
-}
-
-/// Installs the pinned supervisor runtime when neither `FERRYX_HUB_MHC_BIN`, a bundled mhc nor an
-/// installed one exists, and records the outcome so `hub setup --status` and `hub status` name a
-/// failure as `MHC_INSTALL_FAILED`. A user's own mhc on PATH is left alone and not used by
-/// setup's check: the hub prefers the pinned one it installs.
-async fn ensure_runtime(pool: &ferryx_hub::goals::SqlitePool) -> Result<(), SetupError> {
-    match crate::mhc_install::ensure().await {
-        Ok(ensured) => {
-            tracing::info!(?ensured, "supervisor runtime is in place");
-            setup::record_mhc_install(pool, None).await?;
-            Ok(())
-        }
-        Err(error) => {
-            let reason = error.to_string();
-            tracing::warn!(%reason, "supervisor runtime install failed");
-            setup::record_mhc_install(pool, Some(&reason)).await?;
-            Err(SetupError::MhcInstall(reason))
-        }
-    }
-}
-
-/// The upgrade path at hub start: an installation whose hub resolves no mhc at all, not even on
-/// PATH, installs the pinned runtime once per process in the background. The core and per-turn
-/// children resolve mhc at each launch, so it takes effect without a restart. A PATH mhc is
-/// looked up the way the hub launches it (`PATHEXT` on Windows, so `mhc.exe` counts). An attempt
-/// cancelled with its generation (hub stop, handover) does not count as the one try: the
-/// install removes its staging dir and the next generation tries again. Either way it then
-/// records mhc's models ([`record_mhc_models`]).
-pub async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool) {
-    static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    /// Clears [`TRIED`] unless the attempt ran to the end.
-    struct Attempt(bool);
-    impl Drop for Attempt {
-        fn drop(&mut self) {
-            if !self.0 {
-                TRIED.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-    }
-    let resolves =
-        ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
-            ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin())
-                .is_some()
-        }))
-        .await
-        .unwrap_or(true);
-    if resolves || TRIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        record_mhc_models(&pool).await;
-        return;
-    }
-    let mut attempt = Attempt(false);
-    // The error is recorded for `hub status`; the hub keeps running without it.
-    let _ = ensure_runtime(&pool).await;
-    attempt.0 = true;
-    record_mhc_models(&pool).await;
 }
 
 /// How often [`auto_setup`] reads the core's readiness.
@@ -1183,13 +1102,6 @@ fn print_human(value: &Value) {
     if let Some(fault) = value["fault"].as_object() {
         println!(
             "fault            {} {}",
-            fault["code"].as_str().unwrap_or(""),
-            fault["message"].as_str().unwrap_or("")
-        );
-    }
-    if let Some(fault) = value["mhcInstall"].as_object() {
-        println!(
-            "mhc install      {} {}",
             fault["code"].as_str().unwrap_or(""),
             fault["message"].as_str().unwrap_or("")
         );
@@ -1828,7 +1740,7 @@ mod tests {
         assert!(readings.borrow().is_empty());
     }
 
-    /// An engine stand-in that answers a teach as the pinned mhc 2026.11.x does: `persisted`.
+    /// An engine stand-in that answers a teach as mhc 2026.11.x does: `persisted`.
     struct PersistingMemory;
 
     #[async_trait::async_trait]

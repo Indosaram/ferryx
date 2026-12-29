@@ -287,6 +287,16 @@ env -u TAURI_SIGNING_PRIVATE_KEY \
 
 ## Per-release procedure
 
+The version goes to `main` before anything ships, including builds installed only on this Mac:
+
+```bash
+bun scripts/sync-version.mjs --tag vYYYY.MMDD.N   # Cargo.toml, tauri.conf.json, Cargo.lock
+git commit -am "chore(release): bump the app version to YYYY.MMDD.N" && git push origin HEAD:main
+```
+
+`build-notarized-local.mjs` (with and without `--finalize-only`) and `release-local.mjs publish`
+refuse a version newer than the one on `origin/main`.
+
 Run all coordinator commands from the configured Ferryx repository on `macbook`. Choose paths
 that are new and dedicated to this release:
 
@@ -298,31 +308,6 @@ export RUN="$HOME/ferryx-release-runs/$TAG"
 ```
 
 Do not export secret values into shell tracing, command transcripts, or shared terminal logs.
-
-### 0. Move the pinned mhc to the latest release
-
-Every desktop build runs the supervisor runtime mhc at the version pinned in
-`src-tauri/resources/mhc/pin.json`: Windows packages bundle it, and macOS and Linux installs
-download that release at hub setup. `prepare` refuses a commit whose pin is behind the latest
-[Indosaram/mhc](https://github.com/Indosaram/mhc) release, so bump the pin before choosing
-`$COMMIT`:
-
-```bash
-bun scripts/bump-mhc.mjs --check   # exit 0 = pin is the latest release
-bun scripts/bump-mhc.mjs           # verify the latest release with the pinned minisign key, re-pin
-git add src-tauri/resources/mhc/pin.json && git commit -m "chore(mhc): pin <tag>"
-```
-
-The bump verifies every asset's signature against the pinned public key (a release signed with
-another key fails; rotating the key is a separate, reviewed edit of `pin.json`) and records the
-new sha256 values. Triples the new release no longer publishes are dropped from the pin with a
-warning; a release missing `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` or
-`x86_64-pc-windows-msvc` fails the bump. Run the hub tests on the bump commit like any change.
-
-To ship the pinned mhc anyway (a hotfix, or the latest mhc is known bad), pass
-`--allow-stale-mhc "<reason>"` to `prepare`; the reason is recorded under `mhc` in
-`source-inputs.json`. `prepare` also refuses when it cannot look the latest release up (`gh
-release view`), unless that flag is given.
 
 ### 1. Prepare an immutable release identity
 
@@ -354,42 +339,11 @@ Omitting `--nsis-migration` creates a Store-only Windows plan: it requires MSIX 
 NSIS artifact nor a `windows-x86_64` updater entry. Such a manifest does **not** update legacy
 NSIS clients. Use Store-only only after a separately approved end to legacy updater support.
 
-### Supervisor runtime (mhc): installed on demand, bundled on Windows
-
-macOS and Linux release packages do not bundle mhc or its bun. `ferryx hub setup` installs the pinned runtime
-(`src-tauri/resources/mhc/pin.json`) into `~/.ferryx/hub/runtime/mhc/<triple>/{mhc,bun}` with the
-same checks `scripts/fetch-mhc.mjs` makes (mhc sha256 + minisign signature with the pinned key
-and tag; bun sha256 + `SHASUMS256.txt`). A failed install shows as `MHC_INSTALL_FAILED` in
-`ferryx hub setup --status` and `ferryx hub status`.
-
-Windows release packages bundle it, because the Microsoft Store forbids an app from downloading
-executables: the Windows build in `scripts/lib/release-platforms.mjs` runs
-`fetch-mhc.mjs --target x86_64-pc-windows-msvc`, adds the `mhc` resource to the NSIS overlay and
-packages the MSIX with `-BundleMhc`. The macOS and Linux release builds and the local notarized
-build (`scripts/build-notarized-local.mjs`) download and package no mhc.
-
-For an offline package that ships the runtime, build with the overlay config, which restores the
-`fetch-mhc.mjs` step in `beforeBuildCommand` and the `mhc` resource. The `--config` path is
-relative to the repository root, so run the command from the repository root (not from
-`src-tauri/`):
-
-```bash
-# from the repository root
-cargo tauri build --config src-tauri/tauri.offline-mhc.conf.json
-```
-
-The matching opt-ins elsewhere: `bun scripts/build-notarized-local.mjs <worktree> --offline-mhc`
-(fetches the runtime first and passes the same `--config`), and `scripts/build-msix.ps1
--BundleMhc` (requires `src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc`, from
-`bun scripts/fetch-mhc.mjs --target x86_64-pc-windows-msvc`, and copies it into the package).
-
-The hub prefers a bundled mhc over the installed one, so an offline package never downloads.
-
 ### Agent runtime (Bun + fap-drivers): bundled on macOS and Linux
 
 The macOS arm64 and Linux apps ship a pinned Bun (1.5.0 or newer) and
-`sisyphuslabs/fap-drivers` at a pinned commit (`src-tauri/resources/fap/pin.json`), so users
-install nothing. Windows packages ship neither. `scripts/fetch-fap.mjs` verifies the sha256 of
+`sisyphuslabs/fap-drivers` at a pinned commit (`src-tauri/resources/fap/pin.json`), which drive the
+agent the user installed. No agent is bundled. Windows packages ship neither. `scripts/fetch-fap.mjs` verifies the sha256 of
 the source archive, the Bun zip (also against `SHASUMS256.txt`) and Bun's licence; the release
 builds run it themselves, so there is no manual step. The build hosts need access to github.com
 and raw.githubusercontent.com.
@@ -398,7 +352,7 @@ Release checks, all of which fail the build:
 
 - macOS: a Developer ID finalize refuses an app without the whole runtime and its licence files,
   and signs the nested `Resources/fap/<triple>/bun/bun` with
-  `src-tauri/resources/mhc/bun.entitlements.plist` before sealing the app.
+  `src-tauri/resources/fap/bun.entitlements.plist` before sealing the app.
 - Linux: `fetch-fap.mjs --verify-linux` checks that the `.deb` lists every file and that the Bun
   extracted from the AppImage runs and reports the pinned version.
 
@@ -1095,11 +1049,13 @@ updater manifest; stores update the app.
 
 ## Browser engine (Chromium) release
 
-The Chromium engine that browser tabs use (`crates/ferryx-browser-engine`) is not inside
-Ferryx: the app downloads it on demand from Settings > Browser > Chromium Engine. It ships as
-its own GitHub release, `browser-engine-<ENGINE_VERSION>`, separate from the app tags (it does
-not use the `vYYYY.MMDD.N` scheme and never becomes "latest"). Like every release it is built,
-signed and published locally with `scripts/browser-engine/release-engine.mjs`; no hosted
+The Chromium engine that browser tabs use (`crates/ferryx-browser-engine`) is built apart from
+Ferryx. Each release app bundles the published engine of its own platform
+(`scripts/browser-engine/stage-engine.mjs`); a build without it downloads the engine on demand
+from Settings > Browser > Chromium Engine. The engine ships as its own GitHub release,
+`browser-engine-<ENGINE_VERSION>`, separate from the app tags (it does not use the
+`vYYYY.MMDD.N` scheme and never becomes "latest"). Like every release it is built, signed and
+published locally with `scripts/browser-engine/release-engine.mjs`; no hosted
 workflow may run it.
 
 What the app checks before it installs an engine (`src-tauri/src/browser/engine_install.rs`):

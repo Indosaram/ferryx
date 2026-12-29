@@ -719,6 +719,73 @@ async fn machine_terminal_preserves_raw_mode_and_rejects_scroll() {
     fixture.stop().await;
 }
 
+async fn read_json_of_type<S>(stream: &mut S, kind: &str) -> serde_json::Value
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(msg) = stream.next().await {
+            if let Message::Text(text) = msg.expect("ws stream message") {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json frame");
+                if value["type"] == kind {
+                    return value;
+                }
+            }
+        }
+        panic!("stream ended without a {kind} frame");
+    })
+    .await
+    .expect("bounded frame read")
+}
+
+#[tokio::test]
+async fn machine_terminal_search_needs_the_read_access_and_generation_of_its_socket() {
+    let fixture = MachineTestFixture::new().await;
+    fixture
+        .owner
+        .terminal_service()
+        .output_hub()
+        .publish(&fixture.session_id, b"\r\nSEARCH_TARGET\r\n".to_vec())
+        .expect("publish output");
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+        fixture.session_id, fixture.epoch
+    );
+    assert_eq!(ws_status(fixture.server.addr, &path, None).await, 401);
+
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let Attached::Attached { generation, .. } = read_attached_frame(&mut socket).await;
+    let search = |generation: u64| {
+        Message::Text(
+            serde_json::json!({
+                "type": "search",
+                "generation": generation.to_string(),
+                "id": 7,
+                "query": "search_target",
+            })
+            .to_string()
+            .into(),
+        )
+    };
+    socket
+        .send(search(generation.0 + 1))
+        .await
+        .expect("send stale search");
+    let error = read_error_control_matching(&mut socket).await;
+    assert_eq!(error["code"], "INVALID_CONTROL_OR_GENERATION");
+
+    socket
+        .send(search(generation.0))
+        .await
+        .expect("send search");
+    let result = read_json_of_type(&mut socket, "searchResult").await;
+    assert_eq!(result["id"], 7);
+    assert_eq!(result["matches"][0]["text"], "SEARCH_TARGET");
+
+    let _ = socket.close(None).await;
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn machine_terminal_tags_only_acknowledgement_rejections() {
     let fixture = MachineTestFixture::new().await;
@@ -1313,4 +1380,67 @@ async fn machine_output_gap_replays_and_charges_full_history() {
     drop(full_permit);
 
     drop(attachment);
+}
+
+/// Publishes Kitty images worth several output budgets without yielding, so the socket's writer
+/// cannot take any of them before the budget overflows, then one marker line.
+fn flood_with_images(fixture: &MachineTestFixture, marker: &str) {
+    use crate::terminal::machine_output::MACHINE_OUTPUT_BYTES;
+    let hub = fixture.owner.terminal_service().output_hub();
+    let image = format!("\x1b_Ga=t,q=2,f=100,i=1;{}\x1b\\", "A".repeat(48 * 1024));
+    for _ in 0..4 * MACHINE_OUTPUT_BYTES / image.len() {
+        hub.publish(&fixture.session_id, image.clone().into_bytes())
+            .expect("publish image");
+    }
+    hub.publish(
+        &fixture.session_id,
+        format!("\r\n{marker}\r\n").into_bytes(),
+    )
+    .expect("publish marker");
+}
+
+#[tokio::test]
+async fn an_image_flood_resynchronizes_a_raw_viewer_on_the_same_socket() {
+    use crate::remote::terminal_wire::{decode_frame, Metadata, HARD_RESET};
+    let fixture = MachineTestFixture::new().await;
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}",
+        fixture.session_id, fixture.epoch
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let _ = read_attached_frame(&mut socket).await;
+    for marker in ["FLOOD_ONE_END", "FLOOD_TWO_END"] {
+        flood_with_images(&fixture, marker);
+        let frame = read_binary_frame_matching(&mut socket, |bytes| {
+            bytes
+                .windows(marker.len())
+                .any(|part| part == marker.as_bytes())
+        })
+        .await;
+        let frame = decode_frame(&frame).expect("output frame");
+        assert!(matches!(
+            frame.metadata,
+            Metadata::Output { gap: Some(_), .. }
+        ));
+        assert!(frame.terminal_bytes.starts_with(HARD_RESET));
+    }
+    socket.close(None).await.expect("close socket");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn an_image_flood_keeps_a_grid_viewer_on_the_same_socket() {
+    let fixture = MachineTestFixture::new().await;
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+        fixture.session_id, fixture.epoch
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let _ = read_attached_frame(&mut socket).await;
+    for marker in ["GRID_ONE_END", "GRID_TWO_END"] {
+        flood_with_images(&fixture, marker);
+        read_grid_frame_matching(&mut socket, |frame| frame_contains_text(frame, marker)).await;
+    }
+    socket.close(None).await.expect("close socket");
+    fixture.stop().await;
 }

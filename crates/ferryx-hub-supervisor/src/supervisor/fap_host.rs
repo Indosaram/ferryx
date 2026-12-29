@@ -31,10 +31,6 @@ use crate::vault_pass::{RunPass, ThreadPasses};
 /// The `hub_meta` key of the owner's binary per harness id.
 pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
 
-/// A configured binary of this value is the agent runtime that ships with the hub, wherever this
-/// install put it.
-pub(super) const BUNDLED_BIN: &str = "@bundled";
-
 /// The error code of a thread refused because its agent takes no MCP server.
 pub const MCP_UNSUPPORTED: &str = "HARNESS_MCP_UNSUPPORTED";
 /// The error code of a run asking for a permission mode its harness does not offer.
@@ -122,23 +118,31 @@ impl FapHostConfig {
     }
 }
 
+/// What the shipped data says about one harness.
+#[derive(Debug, Deserialize)]
+struct ShippedHarness {
+    usage: String,
+    /// The program looked for on this computer before the driver looks for its own.
+    #[serde(default)]
+    program: Option<String>,
+}
+
+fn shipped_harnesses() -> Result<BTreeMap<String, ShippedHarness>> {
+    #[derive(Deserialize)]
+    struct Shipped {
+        harnesses: BTreeMap<String, ShippedHarness>,
+    }
+    serde_json::from_str::<Shipped>(SHIPPED)
+        .map(|shipped| shipped.harnesses)
+        .map_err(|error| failure("HARNESS_HOST_FAILED", format!("the shipped data: {error}")))
+}
+
 /// The harnesses the shipped data marks `usage: "session_total"`; the event protocol itself does
 /// not say which kind of amount a driver reports.
 fn session_total_harnesses() -> Result<HashSet<String>> {
-    #[derive(Deserialize)]
-    struct Shipped {
-        harnesses: BTreeMap<String, Reports>,
-    }
-    #[derive(Deserialize)]
-    struct Reports {
-        usage: String,
-    }
-    let shipped: Shipped = serde_json::from_str(SHIPPED)
-        .map_err(|error| failure("HARNESS_HOST_FAILED", format!("the shipped data: {error}")))?;
-    Ok(shipped
-        .harnesses
+    Ok(shipped_harnesses()?
         .into_iter()
-        .filter(|(_, reports)| reports.usage == "session_total")
+        .filter(|(_, shipped)| shipped.usage == "session_total")
         .map(|(id, _)| id)
         .collect())
 }
@@ -157,48 +161,56 @@ async fn turn_amount(totals: &Path, thread: &str, total: u64) -> std::io::Result
     Ok(total.checked_sub(last).unwrap_or(total))
 }
 
-/// [`BUNDLED_BIN`] entries as the runtime's path; without one the entry is dropped and the driver
-/// locates a binary itself.
-fn resolve_bins(
+/// Adds the shipped program of every harness the owner set no binary for. One that is not
+/// installed is left out, and the driver locates a binary itself.
+fn with_shipped_programs(
     mut bins: BTreeMap<String, String>,
-    bundled: impl FnOnce() -> Option<String>,
+    shipped: BTreeMap<String, ShippedHarness>,
+    installed: impl Fn(&str) -> Option<PathBuf>,
 ) -> BTreeMap<String, String> {
-    if bins.values().any(|bin| bin == BUNDLED_BIN) {
-        let bundled = bundled();
-        bins.retain(|_, bin| match (bin.as_str(), &bundled) {
-            (BUNDLED_BIN, Some(path)) => {
-                bin.clone_from(path);
-                true
-            }
-            (BUNDLED_BIN, None) => false,
-            _ => true,
-        });
+    for (harness, ShippedHarness { program, .. }) in shipped {
+        if bins.contains_key(&harness) {
+            continue;
+        }
+        if let Some(path) = program.and_then(|program| installed(&program)) {
+            bins.insert(harness, path.to_string_lossy().into_owned());
+        }
     }
     bins
 }
 
-/// The configured binaries as they are now, so one installed after the hub started is used.
+fn installed_program(program: &str) -> Option<PathBuf> {
+    match program {
+        "mhc" => crate::meta::supervisor::installed_mhc(),
+        other => crate::child_env::resolve_executable(other),
+    }
+}
+
+/// The binaries as they are now, so one installed after the hub started is used.
 async fn current_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
     let bins = load_bins(pool).await?;
+    let shipped = shipped_harnesses()?;
     crate::running_bot::spawn_blocking(move || {
-        resolve_bins(bins, crate::meta::supervisor::local_mhc_bin)
+        with_shipped_programs(bins, shipped, installed_program)
     })
     .await
     .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))
 }
 
-/// The model the owner configured in the agent settings, which only the bundled runtime reads.
-async fn bundled_default_model(pool: &SqlitePool, harness: &str) -> Option<String> {
-    let bins = match load_bins(pool).await {
-        Ok(bins) => bins,
-        Err(error) => {
+/// The model the owner configured in the agent settings, which the shipped program reads; a
+/// binary the owner set has its own.
+async fn shipped_default_model(pool: &SqlitePool, harness: &str) -> Option<String> {
+    let (bins, shipped) = match (load_bins(pool).await, shipped_harnesses()) {
+        (Ok(bins), Ok(shipped)) => (bins, shipped),
+        (Err(error), _) | (_, Err(error)) => {
             tracing::warn!(harness, %error, "the harness binaries were not read");
             return None;
         }
     };
-    if bins.get(harness).map(String::as_str) != Some(BUNDLED_BIN) {
+    if bins.contains_key(harness) {
         return None;
     }
+    shipped.get(harness)?.program.as_ref()?;
     let settings = crate::meta::supervisor::agent_dir()?.join("settings.json");
     let (provider, model) = crate::model_policy::configured_default(&settings).await?;
     Some(format!("{provider}/{model}"))
@@ -919,7 +931,7 @@ impl CoreHost for FapHost {
     }
 
     async fn default_model(&self, harness: &str) -> Option<String> {
-        bundled_default_model(&self.config.pool, harness).await
+        shipped_default_model(&self.config.pool, harness).await
     }
 
     async fn program(&self, harness: &str) -> Option<String> {
@@ -1205,11 +1217,21 @@ mod bin_tests {
     use super::*;
 
     #[test]
-    fn a_runtime_installed_later_is_used_by_the_next_call() {
-        let bins = BTreeMap::from([("core".to_owned(), BUNDLED_BIN.to_owned())]);
-        assert!(resolve_bins(bins.clone(), || None).is_empty());
-        let installed = resolve_bins(bins, || Some("/opt/agent".to_owned()));
-        assert_eq!(installed["core"], "/opt/agent");
+    fn the_shipped_program_is_used_once_installed_and_never_over_the_owner_s() {
+        let resolve = |bins: BTreeMap<String, String>, installed: Option<&str>| {
+            with_shipped_programs(bins, shipped_harnesses().unwrap(), |program| {
+                assert_eq!(program, "mhc");
+                installed.map(PathBuf::from)
+            })
+        };
+        assert!(resolve(BTreeMap::new(), None).is_empty());
+        let installed = resolve(BTreeMap::new(), Some("/opt/mhc"));
+        assert_eq!(
+            installed,
+            BTreeMap::from([("omo-compatible".to_owned(), "/opt/mhc".to_owned())])
+        );
+        let owner = BTreeMap::from([("omo-compatible".to_owned(), "/opt/omo".to_owned())]);
+        assert_eq!(resolve(owner.clone(), Some("/opt/mhc")), owner);
     }
 }
 

@@ -500,7 +500,6 @@ mod status {
                 "fault",
                 "intake",
                 "memoryImport",
-                "mhcInstall",
                 "modelRequired",
                 "nextAction",
                 "owner",
@@ -510,7 +509,6 @@ mod status {
                 "supervisorHealthy",
             ]
         );
-        assert!(value["mhcInstall"].is_null());
         assert_eq!(value["nextAction"], "wait_core");
         assert_eq!(value["core"]["available"], false);
         assert!(value["owner"].is_null() && value["fault"].is_null());
@@ -540,27 +538,6 @@ mod status {
             daily_keys,
             ["cap", "day", "inputTokens", "reached", "unknownCalls"]
         );
-    }
-
-    #[tokio::test]
-    async fn a_failed_runtime_install_is_the_fault_until_one_succeeds() {
-        let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::setup::record_mhc_install(&pool, Some("bad signature"))
-            .await
-            .unwrap();
-        let status = setup_status(&pool, CoreReading::default()).await.unwrap();
-        let fault = status.mhc_install.clone().expect("install fault");
-        assert_eq!(
-            fault.code,
-            ferryx_hub::supervisor::setup::MHC_INSTALL_FAILED
-        );
-        assert!(fault.message.contains("bad signature"), "{}", fault.message);
-        assert_eq!(status.fault, Some(fault));
-        ferryx_hub::supervisor::setup::record_mhc_install(&pool, None)
-            .await
-            .unwrap();
-        let status = setup_status(&pool, CoreReading::default()).await.unwrap();
-        assert_eq!((status.mhc_install, status.fault), (None, None));
     }
 
     /// One recorded engine turn of this installation, `minutes_ago` minutes old.

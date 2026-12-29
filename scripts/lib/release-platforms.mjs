@@ -1121,25 +1121,21 @@ if ($foreignWaitSeen) {
 
 /**
  * POSIX stage of the bundled Chromium engine: the pinned, ed25519-signed per-platform payload
- * (scripts/browser-engine/stage-engine.mjs), staged for every manifest platform the run packages
- * into `src-tauri/resources/browser-engine/payload/<platform>/`, which tauri.conf.json's bundle
- * resources copy into the app. A stale, corrupted or wrongly signed payload fails the assemble
- * here instead of reaching a shipped bundle.
+ * (scripts/browser-engine/stage-engine.mjs), staged for the platform the host packages into
+ * `src-tauri/resources/browser-engine/payload/<platform>/`, which tauri.conf.json's bundle
+ * resources copy into the app; an app only ever reads its own platform's payload. A stale,
+ * corrupted or wrongly signed payload fails the assemble here instead of reaching a shipped bundle.
  */
 export function browserEnginePreludePosix() {
   return `export FERRYX_ENGINE_STAGED=1
-for engine_platform in linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64; do
-  bun "$source_dir/scripts/browser-engine/stage-engine.mjs" --target "$engine_platform"
-done
+bun "$source_dir/scripts/browser-engine/stage-engine.mjs" --target linux-x86_64
 `;
 }
 
 /** PowerShell half of [`browserEnginePreludePosix`], for the Windows build host. */
 export function browserEnginePreludePowerShell() {
   return `$env:FERRYX_ENGINE_STAGED = '1'
-foreach ($enginePlatform in @('linux-x86_64', 'linux-aarch64', 'macos-aarch64', 'windows-x86_64')) {
-  bun (Join-Path $sourceDir 'scripts/browser-engine/stage-engine.mjs') --target $enginePlatform; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+bun (Join-Path $sourceDir 'scripts/browser-engine/stage-engine.mjs') --target windows-x86_64; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 `;
 }
 
@@ -1216,7 +1212,22 @@ chmod -R a+rX "$source_dir"
 for dir in "$CARGO_TARGET_DIR" "$HOME/.cache/tauri"; do
   if [ -d "$dir" ]; then chmod -R a+rX "$dir"; fi
 done
-(umask 022 && ${tauriBuild})
+# linuxdeploy rewrites the rpath of every ELF file it packs, which corrupts the bundled Bun (its
+# program is appended to the executable). Bun needs only glibc, so its rpath edits are skipped.
+system_patchelf="$(command -v patchelf)"
+cat > "$workspace/patchelf" <<PATCHELF_WRAPPER
+#!/bin/sh
+for arg in "\\$@"; do
+  case "\\$arg" in
+    --set-rpath | --remove-rpath | --force-rpath) edit=1 ;;
+    */fap/*/bun/bun) bun=1 ;;
+  esac
+done
+if [ -n "\\$edit" ] && [ -n "\\$bun" ]; then exit 0; fi
+exec "$system_patchelf" "\\$@"
+PATCHELF_WRAPPER
+chmod 700 "$workspace/patchelf"
+(umask 022 && PATCHELF="$workspace/patchelf" ${tauriBuild})
 # The desktop artifacts above stay native. The distributable headless CLI is cross-compiled
 # against glibc 2.28 with zig so it starts on the oldest supported servers: Ubuntu 24.04 ships
 # glibc 2.39, and a native build there died on SLES 15 / RHEL 8-9 / Debian 12 / Ubuntu 22.04
@@ -1467,9 +1478,6 @@ $ffmpegPayload = Join-Path $sourceDir '${FFMPEG_PAYLOAD_REL}/x86_64-pc-windows-m
 $env:FFMPEG_DIR = Join-Path $ffmpegPayload 'sdk'
 $nsisConfig = Get-Content -LiteralPath (Join-Path $ffmpegPayload 'tauri.ffmpeg.conf.json') -Raw | ConvertFrom-Json
 $nsisConfig | Add-Member -NotePropertyName build -NotePropertyValue ([PSCustomObject]@{ beforeBuildCommand = '' }) -Force
-# Windows packages ship the verified mhc + bun (the Microsoft Store forbids downloading executables):
-# the same resource tauri.offline-mhc.conf.json adds, merged into the NSIS overlay.
-$nsisConfig.bundle.resources | Add-Member -NotePropertyName 'resources/mhc/payload' -NotePropertyValue 'mhc' -Force
 $nsisConfigPath = Join-Path $workspace 'tauri.nsis.ffmpeg.conf.json'
 [System.IO.File]::WriteAllText($nsisConfigPath, ($nsisConfig | ConvertTo-Json -Depth 10))
 # The FerryxMic driver ships only from the verified Microsoft-signed package; without one the
@@ -1527,7 +1535,6 @@ Remove-Item -LiteralPath (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recu
 Copy-Item -LiteralPath $ghosttyDir -Destination (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recurse
 node (Join-Path $sourceDir 'scripts/sync-version.mjs') --tag ${quotePowerShell(plan.tag)}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun install --cwd (Join-Path $sourceDir 'ui') --frozen-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-bun (Join-Path $sourceDir 'scripts/fetch-mhc.mjs') --target x86_64-pc-windows-msvc --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${enginePrelude}${targetLock}${foreignWait}${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
 ${targetDirCode}
 $env:SOURCE_DATE_EPOCH = ${quotePowerShell(String(plan.sourceDateEpoch))}
@@ -1580,7 +1587,7 @@ $rdMissing = @($rdStaged | Where-Object { $rdEntries -notcontains $_ })
 if ($rdMissing.Count -gt 0) { throw "The RD client zip is missing: $($rdMissing -join ', ')" }
 if ($rdEntries.Count -ne $rdStaged.Count) { throw "The RD client zip carries $($rdEntries.Count) entries, expected $($rdStaged.Count)" }
 if ((Get-Item -LiteralPath $rdZip).Length -le 0) { throw 'The RD client zip is empty' }
-& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload -BundleMhc
+& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload
 if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${nsisBuild}${headlessCli}Pop-Location
 $msix = @(Get-ChildItem -Path $outDir -Filter '*.msix' -File)
@@ -1937,9 +1944,9 @@ export function finalizeMacosBundle({
 }
 
 /**
- * Entitlements the committed plist grants a bundled bun runtime (mhc's eval kernel and the fap-drivers host): JavaScriptCore
+ * Entitlements the committed plist grants a bundled bun runtime (the fap-drivers host): JavaScriptCore
  * needs JIT and unsigned executable memory under the hardened runtime, the same set Oven signs its
- * own release with. Kept in src-tauri/resources/mhc/bun.entitlements.plist.
+ * own release with. Kept in src-tauri/resources/fap/bun.entitlements.plist.
  */
 export const BUN_ENTITLEMENTS = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -1947,18 +1954,18 @@ export const BUN_ENTITLEMENTS = resolve(
   "..",
   "src-tauri",
   "resources",
-  "mhc",
+  "fap",
   "bun.entitlements.plist",
 );
 
 /**
  * Per-binary entitlements for a loose Mach-O inside the app: a bundled bun
- * (Contents/Resources/{mhc,fap}/<triple>/bun/bun) gets BUN_ENTITLEMENTS; every other
- * file, including the bundled mhc binaries, is signed without entitlements.
+ * (Contents/Resources/fap/<triple>/bun/bun) gets BUN_ENTITLEMENTS; every other file is signed
+ * without entitlements.
  */
 export function machoEntitlements(appPath, itemPath) {
   const relative = itemPath.slice(appPath.length).replace(/\\/g, "/");
-  return /^\/Contents\/Resources\/(mhc|fap)\/[^/]+\/bun\/bun$/.test(relative) ? BUN_ENTITLEMENTS : null;
+  return /^\/Contents\/Resources\/fap\/[^/]+\/bun\/bun$/.test(relative) ? BUN_ENTITLEMENTS : null;
 }
 
 /** Nested bundles under Contents/Helpers, in a stable order. */
@@ -2646,9 +2653,6 @@ export async function buildHost({
           stdio: "pipe",
         });
 
-        // No mhc payload: macOS packages ship without the supervisor runtime, which
-        // `ferryx hub setup` installs on demand (crates/ferryx-hub-runtime/src/mhc_install.rs). Only Windows
-        // packages and an offline build bundle it (src-tauri/tauri.offline-mhc.conf.json, LOCAL_RELEASE_RUNBOOK.md).
         mkdirSync(cargoTargetDir, { recursive: true });
 
         buildEnv = {

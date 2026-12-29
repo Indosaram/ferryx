@@ -658,6 +658,54 @@ pub async fn handle_terminal_grid_socket(
                                 }
                             }
                             ClientControlMessage::Ping => {}
+                            ClientControlMessage::Search {
+                                id,
+                                query,
+                                case_sensitive,
+                            } => {
+                                // A private parser has no search; its frames never offer it.
+                                let answer = recv_mirror
+                                    .lock()
+                                    .shared_mut()
+                                    .map(|mirror| mirror.search(&query, case_sensitive));
+                                let message = match answer {
+                                    Some(Ok(found)) => {
+                                        Message::Text(search_result_text(id, &found).into())
+                                    }
+                                    Some(Err(error)) => {
+                                        tracing::warn!(session_id = session_id_clone, %error, "terminal search failed");
+                                        input_error_message("SEARCH_FAILED")
+                                    }
+                                    None => input_error_message("SEARCH_UNAVAILABLE"),
+                                };
+                                if !send_bounded_grid_message(&recv_tx, message).await {
+                                    break;
+                                }
+                            }
+                            ClientControlMessage::SearchJump { row, text } => {
+                                let jumped = recv_mirror.lock().shared_mut().map(|mirror| {
+                                    mirror.search_jump(row.map(|row| (row, text.as_str())))
+                                });
+                                let messages = match jumped {
+                                    Some(Ok((frame, viewport_row))) => vec![
+                                        grid_text_message(frame),
+                                        Message::Text(search_view_text(row, viewport_row).into()),
+                                    ],
+                                    Some(Err(error)) => {
+                                        tracing::warn!(session_id = session_id_clone, %error, "terminal search jump failed");
+                                        vec![input_error_message("SEARCH_FAILED")]
+                                    }
+                                    None => vec![input_error_message("SEARCH_UNAVAILABLE")],
+                                };
+                                let mut open = true;
+                                for message in messages {
+                                    open =
+                                        open && send_bounded_grid_message(&recv_tx, message).await;
+                                }
+                                if !open {
+                                    break;
+                                }
+                            }
                             ClientControlMessage::Scroll { rows } => {
                                 let clamped_rows = rows.clamp(-50, 50);
                                 if clamped_rows != 0

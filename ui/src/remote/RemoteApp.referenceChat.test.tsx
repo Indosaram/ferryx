@@ -25,6 +25,7 @@ import {
 } from "./RemoteApp";
 import { buildSessionAgentLaunchStartup, resolveLaunchModel } from "../lib/chatLaunchTypes";
 import { referenceDrafts } from "./chat/referenceDraft";
+import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
 import { referenceQueues } from "./chat/referenceQueue";
 import type { ReferenceTargetRef } from "./chat/referenceTypes";
 import { bindReferencePayloadRoute } from "./chat/referencePayload";
@@ -483,7 +484,7 @@ describe("reference chat lane (task 12)", () => {
     const link = await screen.findByTestId("markdown-file-link");
     const read = harness.whenCalled("/api/v1/workspace/worktree-file-read", 2000, "POST");
     fireEvent.click(link);
-    expect((await read).body).toEqual({ sessionId: SESSION_ID, path: "src/app.ts", line: 42 });
+    expect((await read).body).toEqual({ sessionId: SESSION_ID, registryId: "claude", path: "src/app.ts", includeBinary: true, line: 42 });
     expect(await screen.findByTestId("file-viewer-current-line")).toHaveTextContent("line 42");
     expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
   });
@@ -2817,19 +2818,22 @@ describe("reference chat lane review fixes", () => {
   it("ui-workspace-wiring-r7-2: an identity refusal that resolves after a pane switch leaves the new pane alone", async () => {
     const identity = deferred<Response>();
     let capabilityReads = 0;
+    let expired = false;
     installLane(({ url }) => {
       if (url.includes("/api/v1/capabilities")) {
+        if (!expired) return undefined;
         capabilityReads += 1;
-        return capabilityReads === 1 ? undefined : identity.promise;
+        return identity.promise;
       }
       if (url.includes("/history") && url.includes(SESSION_ID)) {
+        expired = true;
         return jsonResponse({ error: { code: "TARGET_EXPIRED" } }, false, 410);
       }
       return undefined;
     });
     render(<RemoteApp />);
     await waitFor(() => {
-      expect(capabilityReads).toBe(2);
+      expect(capabilityReads).toBeGreaterThan(0);
     });
 
     await switchToSecondTab();
@@ -4107,6 +4111,12 @@ describe("reference chat lane review fixes", () => {
       });
       expect(calls.filter((call) => call.url.includes("/submit"))).toHaveLength(1);
       expect(referenceDrafts.isUnknownHeld(begin.mock.calls[0][0])).toBe(true);
+      // The person releases it: nothing is posted, and the text is theirs to send or discard.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: CHAT_ALLOW_RESEND_LABEL }));
+      });
+      expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).disabled).toBe(false);
+      expect(calls.filter((call) => call.url.includes("/submit"))).toHaveLength(1);
     } finally {
       for (const [target] of begin.mock.calls) referenceDrafts.end(target);
       begin.mockRestore();

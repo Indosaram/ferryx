@@ -138,4 +138,79 @@ describe("RemoteSearchSheet", () => {
     render(<RemoteSearchSheet open={false} available search={vi.fn()} onOpenHit={vi.fn()} onClose={vi.fn()} />);
     expect(screen.queryByTestId("remote-search-sheet")).toBeNull();
   });
+
+  it("reads a live conversation in-sheet and resumes it on click", async () => {
+    const search = vi.fn(async () => ({
+      items: [{
+        key: "claude\u0000prov-1\u0000msg-7",
+        entryKey: null,
+        provider: "claude",
+        providerSessionId: "prov-1",
+        messageId: "msg-7",
+        role: "assistant",
+        snippet: { text: "hello world", matches: [] as Array<readonly [number, number]> },
+        timestampMs: null,
+      }],
+      nextCursor: null,
+      partial: false,
+      coverage: { indexedSources: 1, excludedRootCount: 0, capReached: false },
+    }));
+    const readConversation = vi.fn(async () => [
+      { id: "msg-7", role: "assistant" as const, content: "hello world" },
+    ]);
+    const onOpenHit = vi.fn();
+    render(
+      <RemoteSearchSheet
+        open
+        available
+        search={search}
+        resolveSessionId={() => "sess-1"}
+        readConversation={readConversation}
+        onOpenHit={onOpenHit}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.submit(screen.getByRole("search"));
+    fireEvent.click(await screen.findByTestId("remote-search-hit"));
+
+    await waitFor(() => expect(readConversation).toHaveBeenCalledWith("sess-1", expect.any(AbortSignal)));
+    expect(await screen.findByText("hello world")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("remote-search-open-session"));
+    expect(onOpenHit).toHaveBeenCalledWith(expect.objectContaining({ messageId: "msg-7", providerSessionId: "prov-1" }));
+  });
+
+  it("shows an unavailable message when a past conversation is not open in a live session", async () => {
+    const search = vi.fn(async () => ({
+      items: [{
+        key: "claude\u0000prov-closed\u0000msg-9",
+        entryKey: null,
+        provider: "claude",
+        providerSessionId: "prov-closed",
+        messageId: "msg-9",
+        role: "user",
+        snippet: { text: "old message", matches: [] as Array<readonly [number, number]> },
+        timestampMs: null,
+      }],
+      nextCursor: null,
+      partial: false,
+      coverage: { indexedSources: 1, excludedRootCount: 0, capReached: false },
+    }));
+    render(
+      <RemoteSearchSheet
+        open
+        available
+        search={search}
+        resolveSessionId={() => null}
+        readConversation={vi.fn()}
+        onOpenHit={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.submit(screen.getByRole("search"));
+    fireEvent.click(await screen.findByTestId("remote-search-hit"));
+    expect(await screen.findByTestId("remote-search-detail-unavailable")).toBeInTheDocument();
+  });
 });

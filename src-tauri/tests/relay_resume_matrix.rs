@@ -805,6 +805,7 @@ impl Terminal {
         let written = ask(
             &self.client,
             DaemonRequest::Write {
+                expected_conversation_id: None,
                 session_id: self.session_id.clone(),
                 data: command.into_bytes(),
             },

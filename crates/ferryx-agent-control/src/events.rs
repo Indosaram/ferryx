@@ -693,9 +693,9 @@ impl ConversationGuardError {
             Self::IdentityUnknown { expected } => format!(
                 "active conversation identity is unknown; refused delivery expecting `{expected}`"
             ),
-            Self::Mismatch { expected, actual } => format!(
-                "active conversation `{actual}` does not match expected `{expected}`"
-            ),
+            Self::Mismatch { expected, actual } => {
+                format!("active conversation `{actual}` does not match expected `{expected}`")
+            }
         }
     }
 
@@ -1002,7 +1002,10 @@ impl AgentEventBus {
     /// PTY session. Populated from agent hooks and session discovery probes.
     pub fn set_provider_session_id(&self, session_id: &str, provider_session_id: Option<&str>) {
         let mut sessions = self.provider_sessions.lock();
-        match provider_session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        match provider_session_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
             Some(id) => {
                 sessions.insert(session_id.to_string(), id.to_string());
             }
@@ -2331,7 +2334,9 @@ pub fn derive_next_action_hint(
             AgentControlState::Working => NextActionHint {
                 action: "wait_or_queue".into(),
                 reason: format!("session {session_id} is still working"),
-                suggested_command: Some(format!("ferryx-cli agents wait {session_id} --until idle")),
+                suggested_command: Some(format!(
+                    "ferryx-cli agents wait {session_id} --until idle"
+                )),
             },
             AgentControlState::Unknown => NextActionHint {
                 action: "inspect_session".into(),

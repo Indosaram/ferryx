@@ -205,7 +205,12 @@ pub struct LaneLifecycleSection {
 #[serde(rename_all = "camelCase")]
 pub struct LaneLifecycleModel {
     pub sections: Vec<LaneLifecycleSection>,
-    /// Sum of the rows' revisions, so a client can tell "unchanged" from "re-read it".
+    /// Archived rows, outside the rendered order: a client that did not archive them itself
+    /// marks its own checkout row with these and offers the way back.
+    #[serde(default)]
+    pub archived: Vec<LaneLifecycle>,
+    /// Sum of every row's revision, archived included, so it never goes back when a row is
+    /// archived and a client can tell "unchanged" from "re-read it".
     pub revision: i64,
 }
 
@@ -384,8 +389,20 @@ pub async fn model(pool: &SqlitePool, now: &str) -> Result<LaneLifecycleModel> {
                 _ => 3,
             });
     }
+    let archived: Vec<LaneLifecycle> = sqlx::query_as::<_, Row>(&format!(
+        "SELECT {COLUMNS} FROM lane_lifecycles
+          WHERE state = 'archived'
+          ORDER BY workspace_id ASC, worktree_key ASC"
+    ))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|row| row.into_lifecycle(now, None))
+    .collect();
+    total += archived.iter().map(|row| row.revision).sum::<i64>();
     Ok(LaneLifecycleModel {
         sections,
+        archived,
         revision: total,
     })
 }

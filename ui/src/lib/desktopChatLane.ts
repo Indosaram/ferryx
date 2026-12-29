@@ -46,6 +46,7 @@ import {
   DESKTOP_CHAT_AMBIGUOUS,
   DESKTOP_CHAT_EXITED,
   DESKTOP_CHAT_HELD,
+  CHAT_ALLOW_RESEND_LABEL,
   DESKTOP_CHAT_NO_TARGET,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_PROMPT_CHANGED,
@@ -1147,7 +1148,7 @@ export function useDesktopChat({
     });
   }, [answerPrompt, isCurrent, patch, read]);
 
-  const loadImage = useCallback(async (image: ReferenceImageRef, signal: AbortSignal) => {
+  const loadImage = useCallback(async (image: ReferenceImageRef, signal: AbortSignal, original: boolean) => {
     const t = targetRef.current;
     if (t === null || signal.aborted) return null;
     const result = await transportRef.current(
@@ -1156,7 +1157,7 @@ export function useDesktopChat({
         requestId: newDesktopChatRequestId(),
         target: t,
         registryId: registryRef.current,
-        params: { ref: image.ref },
+        params: { ref: image.ref, thumbnail: !original },
       },
       signal,
     );
@@ -1392,7 +1393,7 @@ export function useDesktopChat({
         : unknownHeld
           ? DESKTOP_CHAT_OUTCOME_UNKNOWN
           : null,
-    composerWarningAction: unknownHeld && !exited ? { label: "Allow sending again", onAction: releaseUnknown } : null,
+    composerWarningAction: unknownHeld && !exited ? { label: CHAT_ALLOW_RESEND_LABEL, onAction: releaseUnknown } : null,
     hostRefusal: live.hostRefusal ?? chatHostRefusalOf(live.attachError),
     historyLoaded: live.page !== null,
     retryHost,

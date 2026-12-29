@@ -37,8 +37,6 @@ pub mod linux_file_drop;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_file_drop;
 pub mod mcp;
-#[cfg(feature = "hub")]
-pub use ferryx_hub_runtime::mhc_install;
 pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
@@ -3019,8 +3017,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::cloud_host::cli::cmd_cloud_host_delete,
         crate::ipc::remote_desktop::cmd_rd_supported,
         crate::ipc::file_preview::cmd_file_preview_open,
-        crate::ipc::file_preview::cmd_file_preview_open_child,
         crate::ipc::file_preview::cmd_file_preview_open_child_document,
+        crate::ipc::file_preview::cmd_file_preview_open_asset,
         crate::ipc::file_preview::cmd_file_preview_close,
         crate::ipc::file_preview::cmd_file_preview_resolve,
         crate::ipc::file_preview::cmd_file_preview_changed,

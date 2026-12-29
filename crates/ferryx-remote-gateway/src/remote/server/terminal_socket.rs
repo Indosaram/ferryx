@@ -348,7 +348,10 @@ pub async fn handle_terminal_socket(
                     };
                     output_rx = recovered.receiver;
                     let snapshot = recovered.snapshot;
-                    let frame = encode_remote_terminal_snapshot_frame(&snapshot, true);
+                    // Without a gap this is a delta that continues what the client shows; a reset
+                    // would erase everything before it.
+                    let frame =
+                        encode_remote_terminal_snapshot_frame(&snapshot, snapshot.gap.is_some());
                     if sender.send(Message::Binary(frame.into())).await.is_err() {
                         break;
                     }
@@ -520,7 +523,10 @@ pub async fn handle_terminal_socket(
                                 }
                             }
                             ClientControlMessage::Ping => {}
-                            ClientControlMessage::Scroll { .. } => {}
+                            // Raw-byte viewers hold their own history: these are grid-only.
+                            ClientControlMessage::Scroll { .. }
+                            | ClientControlMessage::Search { .. }
+                            | ClientControlMessage::SearchJump { .. } => {}
                         }
                     }
                 }

@@ -115,6 +115,8 @@ export type PhoneSupervisorHomeProps = {
   } | null;
   /** The bot switcher, drawn beside the title. */
   readonly switcher?: ReactNode;
+  /** Project-decision switches and automations of the panel host, shown with the rules. */
+  readonly settings?: ReactNode;
   /** The shown bot and its computer: the screen is remounted when it changes. */
   readonly botScope?: string;
   /** No call for the shown bot: its computer is not the one a call would reach. */
@@ -943,6 +945,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                     </div>
                     <SupervisorRulesList touch rules={snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
                   </section>
+                  {props.settings}
                   {props.transcript && props.transcript.messages.length > 0 ? (
                     <TranscriptSection touch messages={props.transcript.messages} onExport={props.transcript.exportFile} />
                   ) : null}
@@ -1124,6 +1127,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <div data-testid="phone-supervisor-subview" className={cn("flex flex-col gap-3.5", SUBVIEW_ENTER)}>
                 <SubviewHeader title={SUPERVISOR_COPY.rules} onBack={back} />
                 <SupervisorRulesList touch rules={snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
+                {props.settings}
               </div>
             ) : null}
           </div>

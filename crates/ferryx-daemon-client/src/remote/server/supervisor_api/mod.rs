@@ -5,6 +5,10 @@ pub mod peer;
 /// Capability a machine Control device sees while this daemon has the hub open.
 pub const SUPERVISOR_CAPABILITY: &str = "supervisorV1";
 
+/// Capability of a machine whose owner devices read and change the per-project decision switches
+/// and the cron automations (`supervisor/project-memory`, `supervisor/cron`).
+pub const SUPERVISOR_SETTINGS_CAPABILITY: &str = "supervisorSettingsV1";
+
 /// Capability of a holder that applies a standby's pane observations (`POST supervisor/observe`).
 pub const SUPERVISOR_OBSERVE_CAPABILITY: &str = "supervisorObserveV1";
 

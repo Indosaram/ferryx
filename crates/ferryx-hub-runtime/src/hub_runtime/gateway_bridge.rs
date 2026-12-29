@@ -33,6 +33,7 @@ const SUPERVISOR_CAPABILITIES: &[&str] = &[
     supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY,
     supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY,
     supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
+    supervisor_api::SUPERVISOR_SETTINGS_CAPABILITY,
 ];
 
 /// Hub-specific per-gateway state stored in [`RemoteGatewayState::supervisor_ext`].
@@ -219,6 +220,18 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
                 get(supervisor_api::http_setup_status)
                     .post(supervisor_api::http_setup_run)
                     .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/api/v1/supervisor/project-memory",
+                get(supervisor_api::http_project_memory)
+                    .post(supervisor_api::http_set_project_memory)
+                    .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/api/v1/supervisor/cron",
+                post(supervisor_api::http_cron).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
             )
             .route(
                 "/api/v1/supervisor/adopt-all",
@@ -487,6 +500,17 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
     fn lane_lifecycle_read<'a>(&'a self) -> BoxFuture<'a, Result<(u16, Value), String>> {
         Box::pin(async {
             super::lane_lifecycle_local("read", Value::Null)
+                .await
+                .map_err(|failure| format!("{}: {}", failure.code, failure.message))
+        })
+    }
+
+    fn lane_lifecycle_apply<'a>(
+        &'a self,
+        request: Value,
+    ) -> BoxFuture<'a, Result<(u16, Value), String>> {
+        Box::pin(async move {
+            super::lane_lifecycle("apply", request)
                 .await
                 .map_err(|failure| format!("{}: {}", failure.code, failure.message))
         })

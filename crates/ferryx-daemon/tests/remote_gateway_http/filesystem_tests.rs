@@ -649,6 +649,9 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "directoryBrowseV1",
             "machineWorkspaceV1",
             "managedWorktreesV1",
+            "worktreeRetireV1",
+            "agentStateResetV1",
+            "sshWorktreeDeleteV1",
             "pairedPasteUploadV1",
             "pairedPasteUploadV2",
             "pairedFileReadV1",
@@ -662,8 +665,6 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "repoDiscoveryV1",
             "resourceUsageV1",
             "resourceProcessesV1",
-            "worktreeCommitStageAllV1",
-            "gitRootCheckout",
             "terminalCreateV1",
             "terminalStreamV1",
             "externalWorktreeSpawnV1",
@@ -674,9 +675,11 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "referencePayloadV1",
             "referenceImageV1",
             "referenceWorkspaceFilesV1",
+            "worktreeFileReadV2",
             "referenceComposerControlV1",
             "dagStreamingV1",
             "execV1",
+            "execJobsV1",
             "tcp_forward_v1",
             "ssh_v1",
             "agentControlV1",
@@ -685,14 +688,18 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "agentControlReceiptsV1",
             "agentControlAckV1",
             "agentControlEpisodeAckV1",
+            "agentControlConversationGuardV1",
             "supervisorFenceV1",
             "supervisorBotsV1",
             "agentControlSpawnV1",
+            "agentControlWaitMultiV1",
+            "agentControlChildResultV1",
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",
             "browserAgentV1",
             "browserLoginHandoffV1",
+            "browserHandoffV1",
         ];
         // Socket forwarding is advertised only where it is implemented (unix sockets).
         #[cfg(unix)]
@@ -718,6 +725,22 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             capabilities["capabilities"],
             serde_json::json!(expected_capabilities)
         );
+        // A machine Control device is told that the removed git writes are gone.
+        for path in [
+            "worktrees/commit",
+            "worktrees/push",
+            "worktrees/land",
+            "github/pr/create",
+            "github/pr/merge",
+        ] {
+            let response = client
+                .post(format!("http://{addr}/api/v1/{path}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::GONE, "{path}");
+        }
         // Subscribe before triggering work; revocation must win while enumeration is blocked.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let entered_tx = std::sync::Mutex::new(Some(entered_tx));

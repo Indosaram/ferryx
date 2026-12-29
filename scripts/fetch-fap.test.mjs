@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { bumpedPin, parseArgs as parseBumpArgs } from "./bump-fap.mjs";
 import { fetchTriple, readPin, resolveTargets } from "./fetch-fap.mjs";
-import { sha256 } from "./fetch-mhc.mjs";
+import { sha256 } from "./lib/pinned-archive.mjs";
 
 test("the pin ships bun 1.5.0 or newer for the macOS and Linux releases and nothing for Windows", () => {
   const pin = readPin();

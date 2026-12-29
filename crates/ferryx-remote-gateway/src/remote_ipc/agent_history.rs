@@ -111,6 +111,72 @@ pub fn search_local(query: IndexedSearchQuery<'_>) -> Result<IndexedSearchPage, 
 }
 
 /// Blocking adapter used by remote routes, which must invoke it through `run_blocking`.
+pub fn read_for_remote(
+    entry_key: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<ferryx_scope::history::Page<ferryx_scope::history::Message>, IpcError> {
+    let trimmed = entry_key.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            "entryKey must be a valid opaque history key",
+        ));
+    }
+    let store = history_store()?;
+    let guard = store
+        .lock()
+        .map_err(|_| IpcError::new(IpcErrorCode::InternalError, "history store mutex poisoned"))?;
+    let mut page = guard
+        .read(trimmed, cursor, limit)
+        .map_err(map_history_error)?;
+    sanitize_remote_read_page(&mut page);
+    Ok(page)
+}
+
+fn sanitize_remote_read_page(
+    page: &mut ferryx_scope::history::Page<ferryx_scope::history::Message>,
+) {
+    use ferryx_remote_core::browser_security::sanitize_public_string;
+    for msg in &mut page.items {
+        msg.role = sanitize_public_string(&msg.role);
+        msg.text = sanitize_public_string(&msg.text);
+        msg.id = msg.id.as_deref().map(sanitize_public_string);
+        msg.parent_id = msg.parent_id.as_deref().map(sanitize_public_string);
+    }
+    for warning in &mut page.warnings {
+        *warning = sanitize_public_string(warning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_for_remote_rejects_empty_and_path_like_keys() {
+        for bad in ["", "   ", "../etc/passwd", "foo/bar", "foo\\bar"] {
+            let err = read_for_remote(bad, None, 20).expect_err("path-like key must fail");
+            assert_eq!(err.code, IpcErrorCode::InvalidRequest);
+        }
+    }
+
+    #[test]
+    fn read_for_remote_rejects_unknown_key() {
+        let err = read_for_remote("nonexistent-opaque-key-12345", None, 20)
+            .expect_err("unknown key must fail");
+        assert!(matches!(
+            err.code,
+            IpcErrorCode::NotFound | IpcErrorCode::InvalidRequest | IpcErrorCode::InternalError
+        ));
+    }
+}
+
+/// Blocking adapter used by remote routes, which must invoke it through `run_blocking`.
 pub fn search_for_remote(query: IndexedSearchQuery<'_>) -> Result<IndexedSearchPage, IpcError> {
     let terms = query.query.to_owned();
     let mut page = search_local(query)?;
