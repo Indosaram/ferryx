@@ -218,6 +218,8 @@ async fn start_pane_sessions(
     }
     // Decision L: the panes the previous hub left are resumed before the route takes messages.
     supervisor_move::resume_role_panes(Arc::clone(route.sessions())).await;
+    // A message that waited here while its files were staged on another computer never runs without them.
+    supervisor_pane_files::fail_left_behind(&route).await;
     messages::install(Some(Arc::clone(&route)));
     (launcher, route)
 }

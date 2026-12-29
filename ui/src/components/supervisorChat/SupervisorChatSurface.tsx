@@ -15,6 +15,7 @@ import {
   originLabel,
   recordsByRow,
   sessionStatusText,
+  supervisorPaneFailureNote,
   supervisorPaneFileStaging,
   supervisorPaneIdentity,
   supervisorPaneSession,
@@ -209,8 +210,8 @@ export function SupervisorChatSurface({
   const ownSession = current ? current.kind === "owner" : selected === DEFAULT_PANE_SESSION;
   const filesNow: SupervisorPaneFiles = holderUnavailableReason !== null ? "away" : files;
   const fileStaging = useMemo(
-    () => (readOnly || !ownSession ? undefined : supervisorPaneFileStaging(client, selected, filesNow, language)),
-    [client, filesNow, language, ownSession, readOnly, selected],
+    () => (readOnly || !ownSession ? undefined : supervisorPaneFileStaging(client, selected, filesNow, language, hostId ?? client.computer ?? null)),
+    [client, filesNow, hostId, language, ownSession, readOnly, selected],
   );
 
   const decorate = useCallback(
@@ -226,7 +227,8 @@ export function SupervisorChatSurface({
           footerSlot: (
             <span className="flex flex-col self-end px-1 text-[11px] text-chat-foreground-secondary">
               {mine.map((record) => {
-                const note = record.state === "failed" ? labels.failed : record.state === "uncertain" ? labels.uncertain : null;
+                const why = record.state === "failed" ? supervisorPaneFailureNote(record.detail, language) : null;
+                const note = record.state === "failed" ? (why ? `${labels.failed} · ${why}` : labels.failed) : record.state === "uncertain" ? labels.uncertain : null;
                 return (
                   <span
                     key={record.requestId}
@@ -262,7 +264,7 @@ export function SupervisorChatSurface({
       }
       return merged as Row[];
     },
-    [feed, focusRequest, labels, records],
+    [feed, focusRequest, labels, language, records],
   );
 
   const openSession = async () => {

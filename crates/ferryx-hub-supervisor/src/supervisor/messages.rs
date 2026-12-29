@@ -1985,6 +1985,44 @@ impl Messages {
         self.after_commit(&row.session, posted.into_iter().collect()).await
     }
 
+    /// The messages that wait to be handed over, as `(request id, session, text)`, in arrival order.
+    pub async fn waiting(&self) -> Result<Vec<(String, String, String)>, MessageError> {
+        Ok(sqlx::query_as(
+            "SELECT request_id, session, text FROM supervisor_messages
+              WHERE state = 'accepted' ORDER BY seq",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Fails a message that still waits to be handed over, telling its person `detail`: for one
+    /// that must not run as it is, such as one naming files this computer does not have. `false`
+    /// when it no longer waits.
+    pub async fn fail_waiting(&self, request_id: &str, detail: &str) -> Result<bool, MessageError> {
+        let Some(row) = self.row(request_id).await? else {
+            return Ok(false);
+        };
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+        let failed = sqlx::query(&format!(
+            "UPDATE supervisor_messages SET state = 'failed', detail = ?, settled_at = {NOW}
+              WHERE request_id = ? AND state = 'accepted'"
+        ))
+        .bind(detail)
+        .bind(request_id)
+        .execute(&mut *tx)
+        .await?;
+        if failed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let mut seen = HashSet::new();
+        let posted = post(&mut tx, &row, MessageState::Failed, None, Some(detail), &mut seen).await?;
+        tx.commit().await?;
+        self.after_commit(&row.session, posted.into_iter().collect()).await?;
+        Ok(true)
+    }
+
     /// Ends the turn of `leader` with `outcome`: closes it, stores the result for it and every
     /// message it shares the turn with, queues one reply per origin, settles their questions and
     /// records the usage. Then the replies are posted.

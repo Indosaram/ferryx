@@ -407,6 +407,36 @@ async fn an_edit_replaces_a_waiting_message_whole_or_not_at_all() {
 }
 
 #[tokio::test]
+async fn a_waiting_message_that_must_not_run_is_failed_with_its_reason_once() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let member = || SenderIn::Person(MEMBER.to_owned());
+    route
+        .submit(from(
+            member(),
+            "m1",
+            "see the file",
+            app(Place::Channel {
+                address: "slack:T1:C1".to_owned(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let waiting = route.waiting().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].0, "m1");
+    assert_eq!(waiting[0].2, "see the file");
+
+    assert!(route.fail_waiting("m1", "its files stayed behind").await.unwrap());
+    let failed = route.message("m1").await.unwrap().unwrap();
+    assert_eq!(failed.state, MessageState::Failed);
+    assert_eq!(failed.detail.as_deref(), Some("its files stayed behind"));
+    assert!(route.waiting().await.unwrap().is_empty());
+    assert!(!route.fail_waiting("m1", "again").await.unwrap(), "a settled message is left as it is");
+    assert!(!route.fail_waiting("unknown", "x").await.unwrap());
+}
+
+#[tokio::test]
 async fn without_an_owner_a_persons_message_progresses_and_owner_work_waits() {
     let rig = rig(false).await;
     let route = route_of(&rig);
