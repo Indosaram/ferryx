@@ -7,9 +7,9 @@ import {
 } from "../lib/pairedDaemonProject";
 import { extractBrowserErrorCode, navigateBrowser } from "../lib/browserTauri";
 import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
-import { isPaneEnded, OWNER_ENDED_REASON, paneContinuitySupport } from "../lib/paneContinuity";
+import { isPaneEnded, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
-import { followOwnerSession, ownerSessionIdOf } from "../lib/pairedPaneRebind";
+import { followOwnerSession, ownerPaneState, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
 import { layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach } from "../lib/tauri";
@@ -501,7 +501,7 @@ export function useLayoutSync({
     /** Only an owner that restores panes takes a worktree's first document from here. */
     const canSeed = (): boolean | null =>
       !wireKey || !hostId ? false : paneContinuitySupport(hostId) ?? null;
-    const ownerSessions = async (): Promise<OwnerSessionList | null> => {
+    const ownerSessions = async (asked: ReadonlySet<string>): Promise<OwnerSessionList | null> => {
       if (!isPaired) {
         const listed = await listTerminalInventory();
         return {
@@ -520,10 +520,17 @@ export function useLayoutSync({
       if (!adapter || !remoteWorkspaceId) return null;
       const listed = await adapter.sessions(remoteWorkspaceId);
       const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
-      return {
-        rows: ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees),
-        complete: listed.completeness === "complete",
-      };
+      const rows = ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees);
+      const there = new Set(rows.flatMap((row) => (row.running || row.held ? [row.sessionId, row.recoveredFrom] : [])));
+      // An owner that lost its records misses panes nobody closed: only a recorded end closes one here.
+      const ended = new Set<string>();
+      await Promise.all([...asked].filter((id) => !there.has(id)).map(async (id) => {
+        const epoch = listed.sessions.find((row) => row.target.sessionId === id)?.target.daemonEpoch;
+        // An owner that cannot say leaves the pane open; the loop asks again.
+        const state = await ownerPaneState(adapter, id, epoch).catch(() => "present" as const);
+        if (state === "exited" || state === "closed") ended.add(id);
+      }));
+      return { rows, complete: listed.completeness === "complete", ended };
     };
     let received = 0;
     // The local tabs when the oldest still-waiting document arrived.
@@ -675,8 +682,13 @@ export function useLayoutSync({
     prevLayoutRef.current = stateRef.current.layout;
     recordPublishedIds(stateRef.current.sessions, prevIdsRef.current);
     void loop.start();
+    // The owner may take its first document from here now, which no newer revision announces.
+    const stopWatchingSupport = onPaneContinuityGained((gained) => {
+      if (isPaired && gained === hostId) loop.localChanged();
+    });
     return () => {
       cancelled = true;
+      stopWatchingSupport();
       loopRef.current = null;
       prevLayoutRef.current = null;
       prevIdsRef.current.clear();

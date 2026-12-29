@@ -1255,6 +1255,8 @@ describe("useLayoutSync paired panes the document cannot name yet", () => {
         completeness: list.completeness,
         sessions: list.running.map((id) => ({ ...hostSessionRow(id).sessions[0], continuity: null })),
       }),
+      // Whatever does not run was closed there.
+      session: async () => { throw { code: "SESSION_NOT_FOUND", message: "closed", details: { paneEnded: "closed" } }; },
     } as unknown as PairedDaemonProjectAdapter;
     return { adapter, list, save, stored: () => stored };
   }

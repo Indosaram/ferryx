@@ -3772,6 +3772,9 @@ function WorkspaceApp({
   // restart) while un-restored initial empty renders remain blocked from clobbering disk.
   const hadTabsByWorkspaceRef = useRef<Set<string>>(new Set());
 
+  // The panes shown with a session of their own when the layout was last looked at.
+  const openedPanesRef = useRef<{ owner: string; ids: ReadonlySet<string> } | null>(null);
+
   useEffect(() => {
     const hasTabs =
       state.layout.tabs.length > 0 ||
@@ -3779,6 +3782,18 @@ function WorkspaceApp({
     const owner = state.workspaceId ?? activeProject.workspaceId;
     if (hasTabs) {
       hadTabsByWorkspaceRef.current.add(owner);
+    }
+    let openedNow = false;
+    if (workspaceRestoreStatus === "restored" && owner === activeProject.workspaceId) {
+      const ids = new Set(Object.values(state.layout.layoutsByTabId ?? {})
+        .flatMap((tab) => Object.values(tab.sessionIdsByLeafId))
+        .filter((id) => {
+          const backendSessionId = state.sessions[id]?.backendSessionId;
+          return Boolean(backendSessionId && !isStandbyBackendSessionId(backendSessionId));
+        }));
+      const before = openedPanesRef.current;
+      openedNow = before?.owner === owner && [...ids].some((id) => !before.ids.has(id));
+      openedPanesRef.current = { owner, ids };
     }
     if (state.worktrees.length === 0 || (!hasTabs && !hadTabsByWorkspaceRef.current.has(owner))) return;
     // On the render that switches projects, `state` still holds the outgoing
@@ -3790,11 +3805,17 @@ function WorkspaceApp({
       if (outgoing) void persistSession(owner, outgoing.repoRoot, stateRef.current);
       return;
     }
-    const timer = setTimeout(() => {
+    const save = () => {
       const snapshot = stateRef.current;
       if (snapshot.workspaceId !== undefined && snapshot.workspaceId !== activeProject.workspaceId) return;
       void persistSession(activeProject.workspaceId, activeProject.repoRoot, snapshot);
-    }, 500);
+    };
+    // Until it is saved, nothing brings a new pane back if the app ends now.
+    if (openedNow) {
+      save();
+      return;
+    }
+    const timer = setTimeout(save, 500);
     return () => clearTimeout(timer);
   }, [
     activeProject.repoRoot,
@@ -3806,6 +3827,7 @@ function WorkspaceApp({
     state.worktrees,
     state.activeWorktreePath,
     state.workspaceId,
+    workspaceRestoreStatus,
   ]);
 
   const [isAddProjectOpen, setIsAddProjectOpen] = useState(false);
