@@ -485,7 +485,6 @@ async fn listen(
 #[allow(clippy::too_many_arguments)]
 async fn speak_turn(
     driver: Arc<Mutex<songbird::Driver>>,
-    text_channel: String,
     settings: VoiceSettings,
     utterance: Utterance,
     voice_channel_id: u64,
