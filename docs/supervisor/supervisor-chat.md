@@ -36,7 +36,9 @@ put anything private in those files.
   conversation where the agent supports resuming it.
 
 In a Discord voice channel only the speech of the person who ran `/voice join` (you) is taken. The
-reply is spoken there and is not posted to a text channel.
+reply is spoken there and is not posted to a text channel. While you are alone in that voice
+channel it is your default session; while anyone else is in it, it is that voice channel's own
+session, so nothing of your private conversation is spoken to them.
 
 ## Work without a message from you
 
@@ -59,28 +61,24 @@ The holder can be asleep, offline or out of reach of the relay. While it is:
 
 | What | Works? | Notes |
 |------|--------|-------|
-| Send a message in an existing thread | Yes, queued | The machine you are on stores it in its **offline outbox** and shows it as "Queued, will be delivered automatically". On a phone, the first reachable standby keeps the queue, and the chat pill reads `<holder> unreachable · N queued on <standby>`. The holder banner on a desktop standby counts the queued messages. |
-| Discard a failed message | Yes | A message the holder refused stays in the outbox, marked failed with the reason, until you discard it from its row. |
+| Send a message | Yes, held | The app or phone you typed it on keeps the message and shows it as held. While that app runs it offers held messages to the holder again every 15 seconds, also with the chat closed, and sends them in the order you typed them. A message the holder accepted once is never stored twice: it keeps its request id. |
 | Read and edit synced memory | Yes | Every machine has its own memory store (see below). |
-| Start a new thread, read a thread's history | No | Threads live on the holder. Thread creation is disabled with a reason until the holder answers. |
+| Open a session, read its history | No | Sessions live on the holder. |
 | Change harnesses | No | Harnesses are set up on the holder, and only there. |
 
-The outbox lives in the standby daemon's data directory, outside the hub directory, so it
-survives restarts and a takeover. It holds up to 200 messages or 1 MiB, failed messages
-included. When it is full, new sends are refused until a message is delivered or discarded.
+Held messages live on the device that holds them, not on a standby daemon: a message typed on a
+phone waits on that phone, and is sent once the phone can reach the holder again. Closing the app
+pauses the retries until it is opened again; nothing is lost.
 
-Queued messages are delivered one at a time, in the order you sent them; a message that cannot
-be delivered yet holds back the ones after it:
+### Messages queued by an earlier version
 
-- **The holder comes back.** The standby forwards each queued message to it. If the connection
-  drops before the answer arrives, the standby sends the message again; the holder runs each
-  `requestId` at most once and answers a repeat with the result it already has, so a message
-  never runs twice.
-- **This machine takes over.** If the standby becomes the holder, it runs the queued messages
-  itself after it has imported the old holder's checkpoint.
-
-A message the holder refuses for good (for example, its thread no longer exists) stays in the
-outbox marked as failed, with the reason, until you discard it.
+Before the supervisor moved to panes, a standby kept unsent app messages in its **offline
+outbox** (`<data>/supervisor-chat/chat-outbox.json`). After the update, each daemon hands every
+message still queued there to the holder once, in order, as your message in the default session
+and under its original request id, so a message that already arrived is not run twice. It keeps
+trying every 30 seconds while the holder cannot be reached. A message the holder refuses for good
+stays in that file marked as failed with the reason; the file is removed once all its messages
+were delivered.
 
 ## Memory
 
@@ -100,8 +98,8 @@ The holder writes a checkpoint of its hub every 300 seconds and when it releases
 the holder is lost and a standby takes over automatically, the new holder starts from the latest
 checkpoint it has. Messages the old holder handled after that checkpoint are not in it, so
 **up to 300 seconds of the most recent exchange can be missing** after an automatic takeover.
-Every other supervisor table has the same window. Synced memory and messages still queued in an
-outbox are not affected.
+Every other supervisor table has the same window. Synced memory and messages still held on your
+devices are not affected.
 
 Nothing forces an automatic takeover; it happens only when the lease rules allow it. A planned
 move through `ferryx hub move-here` releases the lease with a fresh checkpoint, so nothing is lost.
