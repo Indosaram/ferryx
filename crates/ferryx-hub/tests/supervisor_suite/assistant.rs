@@ -198,7 +198,7 @@ fn private(chat: i64, message_id: i64, text: &str) -> Value {
 }
 
 /// The messages the core was asked to answer whose turn is tagged `tag`.
-fn tagged(host: &FakeCoreHost, tag: &str) -> Vec<String> {
+fn tagged(host: &ScriptedPane, tag: &str) -> Vec<String> {
     let mut messages = host.messages();
     messages.retain(|message| message.contains(tag));
     messages
