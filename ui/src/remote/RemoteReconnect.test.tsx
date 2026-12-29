@@ -504,11 +504,22 @@ it("names the project of a pane picked with no desktop and starts the next termi
   await pickFromSheet("s-away");
   await screen.findByRole("button", { name: "Retry" });
 
-  expect(screen.getByRole("button", { name: "Change workspace context" }).textContent).toContain("fix");
-  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+  expectPhoneTitle("fix");
+  await askForTerminal();
 
   expect(terminalsAsked()).toEqual([expect.objectContaining({ workspaceId: "ws-other", worktreeSlug: "fix" })]);
 });
+
+/** The phone's top bar names what is open beside its picker button, which is only an icon. */
+function expectPhoneTitle(title: string) {
+  within(screen.getByTestId("mobile-top-bar")).getByText(title);
+}
+
+/** A phone has no tab strip: New terminal is in the More actions sheet. */
+async function askForTerminal() {
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "More actions" })); });
+  await act(async () => { fireEvent.click(screen.getByTestId("overflow-action-new-terminal")); });
+}
 
 /** The bodies of every new terminal asked for. */
 function terminalsAsked() {
@@ -531,10 +542,10 @@ it("asks for the next terminal in the picked project again after an unconfirmed 
   await screen.findByRole("button", { name: "Retry" });
   vi.useFakeTimers();
 
-  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+  await askForTerminal();
   await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
-  expect(screen.getByRole("button", { name: "Change workspace context" }).textContent).toContain("fix");
-  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+  expectPhoneTitle("fix");
+  await askForTerminal();
 
   const there = expect.objectContaining({ workspaceId: "ws-other", worktreeSlug: "fix" });
   expect(terminalsAsked()).toEqual([there, there]);
@@ -543,12 +554,14 @@ it("asks for the next terminal in the picked project again after an unconfirmed 
 it("starts the next terminal in the external worktree of a picked published tab", async () => {
   await openWithoutDesktop();
   act(() => { openRemoteSessionSwitcher(); });
-  const tab = await within(await screen.findByRole("dialog", { name: "Sessions" }))
-    .findByTestId("session-switcher-tab-s-external");
-  await act(async () => { tab.click(); });
+  const sheet = within(await screen.findByRole("dialog", { name: "Sessions" }));
+  // This row needs the worktree list, which also holds the picked tab's folder.
+  await sheet.findByTestId("session-switcher-tab-session:s-away");
+  await act(async () => { sheet.getByTestId("session-switcher-tab-s-external").click(); });
   await screen.findByText("s-external", { selector: "[data-testid=session]" });
+  expectPhoneTitle("outside");
 
-  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+  await askForTerminal();
 
   expect(terminalsAsked()).toEqual([
     expect.objectContaining({ workspaceId: "ws-direct", worktreePath: "/elsewhere/outside" }),
@@ -579,7 +592,8 @@ it("starts a chat from a picked pane in its own project and shows the new pane",
 
   fireEvent.change(await screen.findByTestId("chat-composer-textarea"), { target: { value: "explain this repo" } });
   await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
-  await waitFor(() => { expect(agentsStarted()).toHaveLength(1); });
+  await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
+  await waitFor(() => { expect(screen.queryByTestId("remote-chat-launch-status")).toBeNull(); });
   act(() => { openRemoteTerminalView(); });
 
   await screen.findByText("s-started", { selector: "[data-testid=session]" });
