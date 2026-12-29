@@ -27,13 +27,15 @@ describe("local grid input", () => {
       return Promise.resolve("stream");
     });
     terminalInputQueue.markInputLost("swapped");
-    const socket = createLocalGridSocket("swapped");
+    const onInputLost = vi.fn();
+    const socket = createLocalGridSocket("swapped", onInputLost);
     socket.send("tail");
     socket.send("\r");
     socket.send("next");
     await nextSent.promise;
     socket.close();
     expect(writes).toEqual(["next"]);
+    expect(onInputLost.mock.calls).toEqual([[true], [true], [false]]);
   });
 
   it("serializes writes across sockets for the same session without blocking other sessions", async () => {

@@ -887,6 +887,35 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     }
   });
 
+  it("drops the rest of the line after a busy refusal only if it was typed before the attach", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const pane = await renderUnattachedPane(({ fresh }) => ({ kind: "ready", session: fresh }));
+      const answer = tauriInvoke.getMockImplementation()!;
+      let isBusy = true;
+      tauriInvoke.mockImplementation(async (command, args) => {
+        if (command === "cmd_native_terminal_send_input" && isBusy) {
+          isBusy = false;
+          throw { code: "INTERNAL_ERROR", message: "busy", details: { kind: "busy", inputWritten: false } };
+        }
+        return answer(command, args);
+      });
+      await pane.type("a", "b");
+      await pane.elapse(250);
+      await pane.press({ key: "Enter", code: "Enter" });
+      expect(pane.sent).toEqual([]);
+
+      isBusy = true;
+      await pane.type("c", "d");
+      expect(pane.sent).toEqual([["held-input", "d"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("gives up everything typed behind a key that waited too long, and says so", async () => {
     vi.useFakeTimers();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);

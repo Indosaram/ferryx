@@ -334,6 +334,34 @@ describe("NativeTerminalInputQueueManager", () => {
     expect(queue.isTailOfLostLine("session-1", "next")).toBe(false);
   });
 
+  it.each([
+    ["with recovery", { recover: async () => false }],
+    ["without recovery", undefined],
+  ] as const)("loses only the refused input when the daemon of an attached pane is busy (%s)", async (_what, options) => {
+    const busy = { code: "INTERNAL_ERROR", message: "busy", details: { kind: "busy", inputWritten: false } };
+    const later = vi.fn(async () => undefined);
+    const refused = queue.enqueue("session-1", null, 1, async () => { throw busy; }, undefined, "input", undefined, options);
+    const next = queue.enqueue("session-1", null, 1, later);
+    await expect(refused).rejects.toBe(busy);
+    await next;
+    expect(later).toHaveBeenCalledTimes(1);
+    expect(queue.isTailOfLostLine("session-1", "typed on")).toBe(false);
+  });
+
+  it("ends a lost line by one rule for keys and text, and not while the pane is being attached", () => {
+    const enter = { keyEvent: { key: "Enter", action: "Press", modifiers: { shift: false, ctrl: false, alt: false, superKey: false } } };
+    for (const end of ["\r", enter]) {
+      queue.setAttachPending("session-1", true);
+      queue.markInputLost("session-1");
+      expect(queue.isTailOfLostLine("session-1", end)).toBe(true);
+      expect(queue.isTailOfLostLine("session-1", "tail")).toBe(true);
+
+      queue.setAttachPending("session-1", false);
+      expect(queue.isTailOfLostLine("session-1", end)).toBe(true);
+      expect(queue.isTailOfLostLine("session-1", "next")).toBe(false);
+    }
+  });
+
   it("loses no line when only an IME preview or a mouse event is discarded", async () => {
     const pending = createDeferred<void>();
     const preedit = queue.enqueuePreedit("session-1", null, 1, () => pending.promise);
