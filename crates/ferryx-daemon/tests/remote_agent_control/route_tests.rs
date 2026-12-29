@@ -672,9 +672,7 @@ impl ReferenceRouteFixture {
             .split_once('_')
             .expect("the marker names a prefix and a suffix the shell joins");
         let command = if cfg!(windows) {
-            format!(
-                "[Console]::WriteLine('{prefix}_' + '{suffix}'); [Threading.Thread]::Sleep(-1)"
-            )
+            format!("[Console]::WriteLine('{prefix}_' + '{suffix}'); [Threading.Thread]::Sleep(-1)")
         } else {
             format!("printf '{prefix}_%s\\n' '{suffix}'; sleep 100000")
         };

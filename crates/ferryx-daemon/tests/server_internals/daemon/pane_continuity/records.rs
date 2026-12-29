@@ -531,11 +531,8 @@ async fn close_from_phone(
 #[tokio::test]
 async fn a_failed_close_with_remove_panes_keeps_every_leaf_and_the_process() {
     let daemon = Daemon::new();
-    let mut command = portable_pty::CommandBuilder::new(if cfg!(windows) {
-        "cmd.exe"
-    } else {
-        "/bin/sh"
-    });
+    let mut command =
+        portable_pty::CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
     if cfg!(unix) {
         command.args(["-c", "exec sleep 60"]);
     }
