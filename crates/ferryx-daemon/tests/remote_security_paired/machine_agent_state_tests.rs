@@ -1836,7 +1836,8 @@ async fn a_list_of_this_machines_own_panes_does_not_read_the_pending_closes() {
         std::fs::create_dir_all(path.parent().expect("parent"))?;
         std::fs::write(&path, b"{")?;
 
-        let listed = crate::remote::backend::RemoteSessionBackend::list_sessions(sessions.as_ref()).await;
+        let listed =
+            crate::remote::backend::RemoteSessionBackend::list_sessions(sessions.as_ref()).await;
         anyhow::ensure!(listed == [own], "{listed:?}");
         anyhow::ensure!(std::fs::read(&path)? == b"{");
         Ok::<_, anyhow::Error>(())
