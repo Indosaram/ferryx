@@ -296,7 +296,11 @@ async fn a_question_asked_between_two_readings_is_not_a_start_dialog() {
         pane.follow(Some(START_DIALOG_BOUND * 3)).await.unwrap(),
         Ended::TimedOut
     );
-    assert_eq!(host.state().handed.len(), 1, "asking the queue queues nothing");
+    assert_eq!(
+        host.state().handed.len(),
+        1,
+        "asking the queue queues nothing"
+    );
 }
 
 /// B-B2: a later attempt on the kept pane of one that ended on a start dialog follows the
@@ -313,9 +317,12 @@ async fn a_resumed_attempt_follows_the_work_its_kept_pane_still_holds() {
     let guard = first.guard_id().to_owned();
     first.keep();
     let mut again = spec("run-2");
-    again.reuse = Some((session.clone(), guard));
+    again.reuse = Some((session, guard));
     again.queued = Some("run-1".to_owned());
-    let opened = open(&launcher, again).await.ok().expect("the kept pane is taken");
+    let opened = open(&launcher, again)
+        .await
+        .ok()
+        .expect("the kept pane is taken");
     let mut pane = started(follow_queued(opened, "run-1".to_owned()));
     assert_eq!(pane.request(), "run-1");
     host.set_result(

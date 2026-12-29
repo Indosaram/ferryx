@@ -434,7 +434,7 @@ async fn a_stop_that_leaves_background_work_restarts_the_pane_and_the_next_messa
         .pane
         .expect("the typed turn's pane");
     let mut working = rig.host.state().panes[&pane].clone();
-    working.activity = PaneActivity::Working;
+    working.activity = crate::supervisor::pane_host::PaneActivity::Working;
     rig.host.set_reading(&pane, Some(working));
     let launches = rig.host.state().launches.len();
 

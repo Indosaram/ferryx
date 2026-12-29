@@ -740,7 +740,8 @@ impl SupervisorCore for AgentCore {
         // A judgment has no reply to carry the reason to the owner: a limit, or a harness that
         // refuses every judgment, is kept for the owner's waiting lines (a grading's is told once
         // a day with its task, and forgotten once a judgment runs again).
-        self.note_check((refused || lasting).then_some(why.as_str())).await;
+        self.note_check((refused || lasting).then_some(why.as_str()))
+            .await;
         Err(HubError::Agent {
             code,
             message: format!("the supervisor core cannot run: {why}"),
