@@ -21,8 +21,8 @@
 //!
 //! Not caught by these three signals: a pane process that both calls `setsid` and gives up the
 //! pane's terminal (or takes a new one) and is then reparented away from the pane. The daemon's
-//! pane gates and the vault hold such a process by its [`Kinship`] instead (`vault_gate`): one
-//! that may have left a pane is served only what a vault-off pane may have.
+//! pane gates and the vault hold such a process by the [`PaneMark`] it took from a vault-off
+//! pane instead (`vault_gate`).
 //!
 //! What is gated (see `server.rs`): `SupervisorRequestV1` (including every write
 //! `ferryx-cli mcp` forwards: submit, adopt, a message with work, goal control, memory), a
@@ -42,74 +42,29 @@
 //! gated request with `FORBIDDEN`, like an `Unknown` peer. Reads stay served.
 use std::collections::HashSet;
 
-/// How a process outside every pane is related to this daemon, by a record the kernel keeps for
-/// it across `setsid`, a new or dropped terminal and reparenting, so a process that left a pane
-/// cannot shed it (decision 7, C1-11, B2-3): on Linux its cgroup, on macOS the process launchd or
-/// the kernel holds responsible for it. A terminal says nothing here: a pane's descendant can take
-/// a new one (`tmux`, `script`). Windows keeps such a process in its pane's job instead.
+/// The mark a process carries from the vault-off pane it came from, which it keeps across
+/// `setsid`, a new or dropped terminal, `script`, `tmux` and any reparenting (decision 7, C1-11,
+/// B2-3): a vault-off pane child takes it before its program runs (`terminal::pty`
+/// `mark_vault_off`). Only positive evidence restricts: a process without a mark is the owner's,
+/// whoever started it and wherever it runs.
 ///
-/// Escaping the record takes a broker that starts the process for it (`systemd-run`, a cgroup
-/// write, `launchctl`, a spawn that disclaims responsibility): the deliberate escape this module
-/// documents, as on Windows.
+/// Leaving the mark takes a deliberate act this boundary does not cover: asking another service of
+/// the same user to start the process (`systemd-run --user`, `launchctl`, `at`), writing one's
+/// own pid to another cgroup, or a spawn that disclaims responsibility again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kinship {
-    /// Its record differs from the daemon's: it was not started below this daemon (the owner's
-    /// app, a terminal of his, an ssh login).
-    Separate,
-    /// It shares the daemon's record and that record is the daemon's own (its systemd unit, or
-    /// launchd made it responsible for itself): only a process started below this daemon has it.
-    Descendant,
-    /// It shares the daemon's record, which is not the daemon's own (the daemon was started from a
-    /// shell or by another program, with which it shares it), or a record could not be read: it
-    /// may be the owner's process as well as one that left a pane.
-    Unknown,
+pub enum PaneMark {
+    /// No mark, or none that could be read.
+    None,
+    /// Linux: it runs in a vault-off pane's cgroup.
+    VaultOffCgroup,
+    /// macOS: the kernel holds this other process responsible for it; when that is a vault-off
+    /// pane child (started with responsibility disclaimed), it came from that pane.
+    Responsible(u32),
 }
 
-/// [`Kinship`] of `pid` (never this daemon itself). Blocking.
-pub fn kinship(pid: u32) -> Kinship {
-    kin::of(pid)
-}
-
-/// Whether `pid`'s parent chain still reaches `ancestor`: `Some(true)` for a process the daemon
-/// started itself and still parents (the hub's headless model call, its MCP tools, a helper
-/// command), `Some(false)` for one reparented away from it (an orphan that left its pane), `None`
-/// when the chain could not be read to the end.
-pub fn descends_from(pid: u32, ancestor: u32, table: &impl ProcTable) -> Option<bool> {
-    let mut current = pid;
-    for _ in 0..MAX_ANCESTRY {
-        if current == ancestor {
-            return Some(true);
-        }
-        if current <= 1 {
-            return Some(false);
-        }
-        let parent = table.info(current).ok()?.ppid;
-        if parent == current {
-            return Some(false);
-        }
-        current = parent;
-    }
-    None
-}
-
-/// Whether `cgroup` (a `/proc/<pid>/cgroup` path) is the daemon's own systemd unit: the one
-/// `supervisor_linux` writes for the daemon of `base`, `<base>.service` or
-/// `<base>-<generation key>.service`. Any other unit, even one whose name starts with `ferryx`
-/// (a QA script's, a relay's), is not: whoever started the daemon in it may share it (LV-2).
-#[cfg(unix)]
-pub fn is_daemon_unit(cgroup: &str, base: &str) -> bool {
-    let Some(unit) = cgroup
-        .rsplit('/')
-        .next()
-        .and_then(|unit| unit.strip_suffix(".service"))
-    else {
-        return false;
-    };
-    unit == base
-        || unit
-            .strip_prefix(base)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(crate::daemon::supervisor_linux::is_generation_key)
+/// [`PaneMark`] of `pid`. Blocking.
+pub fn pane_mark(pid: u32) -> PaneMark {
+    mark::of(pid)
 }
 
 /// Whether `pid` runs below a pane child the daemon has started and not recorded yet: its
@@ -153,71 +108,79 @@ pub fn below_unrecorded_session(
 }
 
 #[cfg(target_os = "linux")]
-mod kin {
-    use super::Kinship;
+mod mark {
+    use super::PaneMark;
 
-    fn cgroup(process: &str) -> Option<String> {
-        std::fs::read_to_string(format!("/proc/{process}/cgroup"))
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
-    }
-
-    pub(super) fn of(pid: u32) -> Kinship {
-        let (Some(own), Some(peer)) = (cgroup("self"), cgroup(&pid.to_string())) else {
-            return Kinship::Unknown;
+    pub(super) fn of(pid: u32) -> PaneMark {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+            return PaneMark::None;
         };
-        if own != peer {
-            return Kinship::Separate;
-        }
-        let base = crate::daemon::supervisor_linux::unit_name(
-            std::env::var_os(crate::daemon::supervisor::SUPERVISOR_NAME_ENV).as_deref(),
-        )
-        .unwrap_or_else(|_| crate::daemon::supervisor_linux::DEFAULT_UNIT_NAME.to_owned());
-        if super::is_daemon_unit(&own, &base) {
-            Kinship::Descendant
+        let marked = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("0::"))
+            .flat_map(|path| path.split('/'))
+            .any(|part| part.starts_with(crate::terminal::pty::VAULT_OFF_CGROUP_PREFIX));
+        if marked {
+            PaneMark::VaultOffCgroup
         } else {
-            Kinship::Unknown
+            PaneMark::None
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-mod kin {
-    use super::Kinship;
+mod mark {
+    use super::PaneMark;
 
     extern "C" {
-        // libSystem; the process launchd or the kernel holds responsible for `pid`.
+        // libSystem; the process the kernel holds responsible for `pid`.
         fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
     }
 
-    fn responsible(pid: u32) -> Option<u32> {
+    pub(super) fn responsible(pid: u32) -> Option<u32> {
         let pid = libc::pid_t::try_from(pid).ok()?;
         // SAFETY: a plain query by pid; it reads no caller memory.
         let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
         u32::try_from(responsible).ok().filter(|pid| *pid > 0)
     }
 
-    pub(super) fn of(pid: u32) -> Kinship {
-        let own = std::process::id();
-        let (Some(daemon), Some(peer)) = (responsible(own), responsible(pid)) else {
-            return Kinship::Unknown;
-        };
-        if peer != daemon {
-            Kinship::Separate
-        } else if daemon == own {
-            Kinship::Descendant
-        } else {
-            Kinship::Unknown
+    pub(super) fn of(pid: u32) -> PaneMark {
+        match responsible(pid) {
+            Some(responsible) if responsible != pid => PaneMark::Responsible(responsible),
+            _ => PaneMark::None,
         }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-mod kin {
-    pub(super) fn of(_pid: u32) -> super::Kinship {
-        super::Kinship::Unknown
+mod mark {
+    pub(super) fn of(_pid: u32) -> super::PaneMark {
+        super::PaneMark::None
     }
+}
+
+/// Whether a live process still names the exited pane child `pane` as responsible for it: a
+/// process that left a vault-off pane outlives the pane (macOS). Blocking.
+#[cfg(target_os = "macos")]
+pub fn responsible_for_any(pane: u32) -> bool {
+    // SAFETY: a null buffer asks for the number of pids.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return false;
+    };
+    let mut pids = vec![0 as libc::pid_t; count + 64];
+    let bytes = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>())
+        .unwrap_or(libc::c_int::MAX);
+    // SAFETY: `pids` is writable for `bytes` bytes.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    let filled = usize::try_from(filled).unwrap_or(0).min(pids.len());
+    pids[..filled].iter().any(|pid| {
+        u32::try_from(*pid)
+            .ok()
+            .filter(|pid| *pid != pane)
+            .and_then(mark::responsible)
+            == Some(pane)
+    })
 }
 
 /// How deep a parent chain is followed before the walk gives up (and refuses).
@@ -457,23 +420,45 @@ impl PaneSet {
 
 /// Why a peer may not mutate supervisor state, or `None` when it may.
 pub fn refusal(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> Option<String> {
+    match position(origin, panes, table) {
+        Position::Inside(why) | Position::Unknown(why) => Some(why),
+        Position::Outside => None,
+    }
+}
+
+/// Whether `origin` provably runs inside one of `panes`: its process is a pane process, in a
+/// pane's session or terminal, or below a pane process. A process that cannot be read is not.
+pub fn inside(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> bool {
+    matches!(position(origin, panes, table), Position::Inside(_))
+}
+
+/// Where a peer stands towards `panes`, each with the reason a gated request is refused.
+enum Position {
+    Inside(String),
+    Outside,
+    /// It could not be told (an unidentified connection, an unreadable or reused pid, a parent
+    /// chain that changed or is too deep).
+    Unknown(String),
+}
+
+fn position(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> Position {
     let peer = match origin {
         PeerOrigin::TokenAuthenticated => {
-            return Some("this connection proved only the transport token, which a Ferryx pane process can read too, and the daemon cannot identify its process, so it may not change the supervisor".into())
+            return Position::Unknown("this connection proved only the transport token, which a Ferryx pane process can read too, and the daemon cannot identify its process, so it may not change the supervisor".into())
         }
         PeerOrigin::Unknown => {
-            return Some("the daemon cannot identify this connection's process, so it may not change the supervisor".into())
+            return Position::Unknown("the daemon cannot identify this connection's process, so it may not change the supervisor".into())
         }
         PeerOrigin::Process(peer) => peer,
     };
     let pid = peer.pid;
     let info = match table.info(pid) {
         Ok(info) if info.start == peer.start => info,
-        Ok(_) => return Some(format!("process {pid} is not the process that connected (its pid was reused); it may not change the supervisor")),
-        Err(_) => return Some(format!("process {pid} could not be read; it may not change the supervisor")),
+        Ok(_) => return Position::Unknown(format!("process {pid} is not the process that connected (its pid was reused); it may not change the supervisor")),
+        Err(_) => return Position::Unknown(format!("process {pid} could not be read; it may not change the supervisor")),
     };
     let inside = |why: String| {
-        Some(format!("process {pid} runs inside a Ferryx pane ({why}); a pane process may not change the supervisor"))
+        Position::Inside(format!("process {pid} runs inside a Ferryx pane ({why}); a pane process may not change the supervisor"))
     };
     if panes.pids.contains(&pid) {
         return inside(format!("pane process {pid}"));
@@ -490,25 +475,25 @@ pub fn refusal(origin: PeerOrigin, panes: &PaneSet, table: &impl ProcTable) -> O
     let mut current = info.ppid;
     for _ in 0..MAX_ANCESTRY {
         if current <= 1 {
-            return None;
+            return Position::Outside;
         }
         if panes.pids.contains(&current) {
             return inside(format!("pane process {current}"));
         }
         match table.info(current) {
-            Ok(next) if next.ppid == current => return None,
+            Ok(next) if next.ppid == current => return Position::Outside,
             Ok(next) => current = next.ppid,
             // Another uid's process (a root sshd or login): pane descendants of another uid
             // were already caught by session and terminal.
-            Err(ProcError::Unreadable) => return None,
+            Err(ProcError::Unreadable) => return Position::Outside,
             Err(ProcError::Vanished) => {
-                return Some(format!(
+                return Position::Unknown(format!(
                     "the parent chain of process {pid} changed while it was checked (process {current} exited); retry"
                 ))
             }
         }
     }
-    Some(format!(
+    Position::Unknown(format!(
         "the parent chain of process {pid} is deeper than {MAX_ANCESTRY}"
     ))
 }

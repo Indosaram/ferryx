@@ -240,6 +240,7 @@ impl PtyFd {
 
         let mut cmd = builder.as_command()?;
         let controlling_tty = builder.get_controlling_tty();
+        let mark = mark::Prepared::new(&builder, &cmd)?;
 
         unsafe {
             cmd.stdin(self.as_stdio()?)
@@ -289,7 +290,8 @@ impl PtyFd {
                         libc::umask(mask);
                     }
 
-                    Ok(())
+                    // Last: on macOS it replaces this process with the program itself.
+                    mark.apply()
                 })
         };
 
@@ -305,6 +307,212 @@ impl PtyFd {
         child.stderr.take();
 
         Ok(child)
+    }
+}
+
+/// The [`crate::cmdbuilder::InheritedMark`] of a spawn, prepared before the fork so that the
+/// child only makes async-signal-safe calls between fork and exec.
+mod mark {
+    use crate::cmdbuilder::{CommandBuilder, InheritedMark};
+    use std::io;
+
+    pub(super) struct Prepared(Kind);
+
+    enum Kind {
+        None,
+        #[cfg(target_os = "linux")]
+        Cgroup(std::ffi::CString),
+        #[cfg(target_os = "linux")]
+        Subreaper,
+        #[cfg(target_os = "macos")]
+        Disclaim(Box<Disclaim>),
+    }
+
+    // SAFETY: the raw pointers below point into buffers this value owns; they are only read, in
+    // the forked child, where no other thread exists.
+    unsafe impl Send for Prepared {}
+    unsafe impl Sync for Prepared {}
+
+    impl Prepared {
+        pub(super) fn new(
+            builder: &CommandBuilder,
+            cmd: &std::process::Command,
+        ) -> io::Result<Self> {
+            let _ = cmd;
+            Ok(Prepared(match &builder.mark {
+                None => Kind::None,
+                #[cfg(target_os = "linux")]
+                Some(InheritedMark::Cgroup(dir)) => {
+                    use std::os::unix::ffi::OsStrExt;
+                    let procs = dir.join("cgroup.procs");
+                    Kind::Cgroup(
+                        std::ffi::CString::new(procs.as_os_str().as_bytes())
+                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+                    )
+                }
+                #[cfg(target_os = "linux")]
+                Some(InheritedMark::Subreaper) => Kind::Subreaper,
+                #[cfg(target_os = "macos")]
+                Some(InheritedMark::DisclaimResponsibility) => {
+                    Kind::Disclaim(Box::new(Disclaim::new(builder, cmd)?))
+                }
+                #[allow(unreachable_patterns)]
+                Some(other) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{other:?} is not available on this system"),
+                    ))
+                }
+            }))
+        }
+
+        /// Takes the mark. Runs between fork and exec.
+        pub(super) fn apply(&self) -> io::Result<()> {
+            match &self.0 {
+                Kind::None => Ok(()),
+                #[cfg(target_os = "linux")]
+                Kind::Cgroup(procs) => {
+                    // SAFETY: open, write and close are async-signal-safe; `procs` is a valid
+                    // NUL-terminated path owned by `self`.
+                    let joined = unsafe {
+                        let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                        let written = fd >= 0 && libc::write(fd, b"0".as_ptr().cast(), 1) == 1;
+                        if fd >= 0 {
+                            libc::close(fd);
+                        }
+                        written
+                    };
+                    if joined {
+                        Ok(())
+                    } else {
+                        subreaper()
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Kind::Subreaper => subreaper(),
+                #[cfg(target_os = "macos")]
+                Kind::Disclaim(disclaim) => disclaim.exec(),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn subreaper() -> io::Result<()> {
+        // SAFETY: prctl is a plain syscall, async-signal-safe.
+        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// The program, its arguments and environment, and spawn attributes that set
+    /// `POSIX_SPAWN_SETEXEC` and disclaim responsibility: `posix_spawn` with them replaces the
+    /// calling process like `execve`, with responsibility disclaimed (std's `Command` execs with
+    /// `execvp`, which cannot disclaim).
+    #[cfg(target_os = "macos")]
+    struct Disclaim {
+        program: std::ffi::CString,
+        _strings: Vec<std::ffi::CString>,
+        argv: Vec<*mut libc::c_char>,
+        envp: Vec<*mut libc::c_char>,
+        attr: libc::posix_spawnattr_t,
+    }
+
+    #[cfg(target_os = "macos")]
+    extern "C" {
+        // libSystem (private, stable since macOS 10.14; used the same way by Terminal-style apps).
+        fn responsibility_spawnattrs_setdisclaim(
+            attr: *mut libc::posix_spawnattr_t,
+            disclaim: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Disclaim {
+        fn new(builder: &CommandBuilder, cmd: &std::process::Command) -> io::Result<Self> {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let cstring = |bytes: &[u8]| {
+                CString::new(bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+            };
+            let program = cstring(cmd.get_program().as_bytes())?;
+            let mut strings = vec![cstring(builder.arg0().as_bytes())?];
+            for arg in cmd.get_args() {
+                strings.push(cstring(arg.as_bytes())?);
+            }
+            let argc = strings.len();
+            // `as_command` clears the environment, so the explicit variables are all of it.
+            for (key, value) in cmd.get_envs() {
+                if let Some(value) = value {
+                    let mut entry = key.as_bytes().to_vec();
+                    entry.push(b'=');
+                    entry.extend_from_slice(value.as_bytes());
+                    strings.push(cstring(&entry)?);
+                }
+            }
+            let pointers = |range: &[CString]| {
+                range
+                    .iter()
+                    .map(|string| string.as_ptr() as *mut libc::c_char)
+                    .chain(std::iter::once(std::ptr::null_mut()))
+                    .collect::<Vec<_>>()
+            };
+            let argv = pointers(&strings[..argc]);
+            let envp = pointers(&strings[argc..]);
+            let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+            // SAFETY: `attr` is a valid out-pointer; it is destroyed in `Drop` once initialised.
+            let failed = unsafe { libc::posix_spawnattr_init(&mut attr) };
+            if failed != 0 {
+                return Err(io::Error::from_raw_os_error(failed));
+            }
+            let disclaim = Disclaim {
+                program,
+                _strings: strings,
+                argv,
+                envp,
+                attr,
+            };
+            let mut attr = disclaim.attr;
+            // SAFETY: `attr` was initialised above.
+            let failed = unsafe {
+                match libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_SETEXEC as _) {
+                    0 => responsibility_spawnattrs_setdisclaim(&mut attr, 1),
+                    failed => failed,
+                }
+            };
+            if failed != 0 {
+                return Err(io::Error::from_raw_os_error(failed));
+            }
+            Ok(disclaim)
+        }
+
+        /// Replaces the forked child with the program. Returns only on failure.
+        fn exec(&self) -> io::Result<()> {
+            let mut pid: libc::pid_t = 0;
+            // SAFETY: every pointer points into `self`, NUL-terminated and null-terminated
+            // arrays; with `POSIX_SPAWN_SETEXEC` this is the `execve` system call.
+            let failed = unsafe {
+                libc::posix_spawn(
+                    &mut pid,
+                    self.program.as_ptr(),
+                    std::ptr::null(),
+                    &self.attr,
+                    self.argv.as_ptr(),
+                    self.envp.as_ptr(),
+                )
+            };
+            Err(io::Error::from_raw_os_error(failed))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Disclaim {
+        fn drop(&mut self) {
+            // SAFETY: initialised in `new` and destroyed once, here.
+            unsafe { libc::posix_spawnattr_destroy(&mut self.attr) };
+        }
     }
 }
 

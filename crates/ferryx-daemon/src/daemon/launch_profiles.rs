@@ -299,19 +299,30 @@ impl LaunchProfileStore {
     /// The running vault-off panes of every daemon. An unreadable marker is an error, never
     /// "not barred". Blocking.
     pub fn barred_pids(&self) -> Result<Vec<u32>, String> {
-        let mut pids = Vec::new();
+        Ok(self
+            .barred_records()?
+            .into_iter()
+            .filter(|(pid, started)| {
+                started.is_some() && ferryx_foundation::util::process_start_time(*pid) == *started
+            })
+            .map(|(pid, _)| pid)
+            .collect())
+    }
+
+    /// Every vault-off pane child on record, as its pid and start time: the running ones, and the
+    /// exited ones whose mark a process that left the pane still carries (see [`Self::sweep`]).
+    /// Blocking.
+    pub fn barred_records(&self) -> Result<Vec<(u32, Option<u64>)>, String> {
+        let mut records = Vec::new();
         for entry in entries(&self.barred()) {
             if entry.path().extension() != Some("json".as_ref()) {
                 continue;
             }
-            let Some((pid, started)) = read_json::<(u32, Option<u64>)>(&entry.path())? else {
-                continue;
-            };
-            if started.is_some() && ferryx_foundation::util::process_start_time(pid) == started {
-                pids.push(pid);
+            if let Some(record) = read_json::<(u32, Option<u64>)>(&entry.path())? {
+                records.push(record);
             }
         }
-        Ok(pids)
+        Ok(records)
     }
 
     /// Writes a file only the current user can read, in directories only they can enter.
@@ -595,13 +606,28 @@ impl LaunchProfileStore {
     }
 
     /// Ends the sessions whose marked process is gone: a pane that exited, or a spawn whose
-    /// daemon died, while nobody was there to remove the files. Blocking.
+    /// daemon died, while nobody was there to remove the files. A vault-off pane's record stays
+    /// while a process that left the pane still carries its mark and the record is what names it:
+    /// on macOS a live process the exited pane child is responsible for, its pid not reused; on
+    /// Windows the pane's job, which still holds a process. Linux needs no record for it (the
+    /// pane's cgroup says vault-off by name) and removes the empty cgroups. Blocking.
     pub fn sweep(&self) {
+        #[cfg(target_os = "linux")]
+        crate::terminal::pty::remove_empty_vault_off_cgroups();
         for entry in entries(&self.barred()) {
             let Ok(Some((pid, started))) = read_json::<(u32, Option<u64>)>(&entry.path()) else {
                 continue;
             };
-            if started.is_none() || ferryx_foundation::util::process_start_time(pid) != started {
+            let now = ferryx_foundation::util::process_start_time(pid);
+            #[cfg(target_os = "macos")]
+            let left_behind = started.is_some()
+                && now.is_none()
+                && super::supervisor_peer::responsible_for_any(pid);
+            #[cfg(windows)]
+            let left_behind = super::supervisor_peer_win::sys::pane_job_holds_processes(pid);
+            #[cfg(not(any(target_os = "macos", windows)))]
+            let left_behind = false;
+            if (started.is_none() || now != started) && !left_behind {
                 if let Err(error) = std::fs::remove_file(entry.path()) {
                     tracing::warn!(%error, "Failed to remove a vault-off marker");
                 }

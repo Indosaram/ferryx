@@ -1982,11 +1982,6 @@ async fn windows_pane_leavers_are_barred_only_when_their_pane_is_vault_off() {
             .await
             .unwrap();
         assert_eq!(
-            crate::daemon::supervisor_peer::descends_from(peer.pid, pane_pid, &table),
-            Some(false),
-            "the leaver's parent chain no longer reaches its pane"
-        );
-        assert_eq!(
             table.pane_job_of(peer),
             Ok(sys::JobMembership::Pane(pane_pid)),
             "the leaver stays in its pane's job"

@@ -213,9 +213,150 @@ pub fn apply_profile_env(
         for key in inherited {
             cmd.env_remove(key);
         }
+        mark_vault_off(cmd);
     }
     for (key, value) in env {
         cmd.env(key, value);
+    }
+}
+
+/// The variables of the daemon's own environment a pane that runs for someone other than the owner
+/// still gets: where programs and temporary files are, the locale, and on Windows the system's own
+/// folders. Everything else of the owner's stays out (his ssh agent, git and GitHub credentials,
+/// API keys, cloud and session bus access, display); what the pane needs beyond this the daemon
+/// and the hub set on it themselves.
+const NEUTRAL_OWNER_ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "USERNAME",
+    // Windows: the system's folders and what every process expects to find.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "COMPUTERNAME",
+    "USERDOMAIN",
+];
+
+/// Keeps a pane that runs for someone other than the owner (`HubPaneEnv::private_agent` or
+/// `isolated`) from inheriting the owner's credentials through the daemon's environment: of the
+/// variables the daemon itself was started with, only [`NEUTRAL_OWNER_ENV`] and `LC_*` are passed
+/// on. Variables the daemon or the hub set on `cmd` stay.
+pub fn keep_only_neutral_owner_env(cmd: &mut CommandBuilder) {
+    cmd.retain_base_env(|key| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
+    });
+}
+
+/// The name every vault-off pane's cgroup starts with (Linux). A process in such a cgroup, or below
+/// one, came from a vault-off pane: the pane child joined it before its program ran, and its
+/// descendants stay in it across `setsid`, a new terminal and reparenting.
+pub const VAULT_OFF_CGROUP_PREFIX: &str = "ferryx-vault-off-";
+
+/// Gives a vault-off pane a mark its descendants keep after they leave the pane, so the daemon can
+/// prove later that a process came from it: Windows already places every pane child in a job of
+/// its own (`daemon::supervisor_peer_win`); macOS runs it with responsibility disclaimed, so it is
+/// the process its descendants name as responsible; Linux places it in a cgroup of its own below
+/// the daemon's, or, where the daemon may not create one, makes it a child subreaper so its
+/// orphans stay below it while it lives. Blocking (Linux creates a directory).
+fn mark_vault_off(cmd: &mut CommandBuilder) {
+    #[cfg(target_os = "macos")]
+    cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::DisclaimResponsibility));
+    #[cfg(target_os = "linux")]
+    cmd.set_inherited_mark(Some(vault_off_cgroup().map_or(
+        portable_pty::cmdbuilder::InheritedMark::Subreaper,
+        portable_pty::cmdbuilder::InheritedMark::Cgroup,
+    )));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = cmd;
+}
+
+/// A new, empty cgroup v2 directory below this process's own one, which this process may move a
+/// child into, or `None` when it may not (no cgroup v2, a cgroup tree it may not write, as in many
+/// containers and under WSL).
+#[cfg(target_os = "linux")]
+fn vault_off_cgroup() -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let own = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::to_owned))?;
+    let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+    let writable = |path: &Path| {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            // SAFETY: a valid NUL-terminated path; access only reads it.
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
+    };
+    // Moving a process between cgroups takes write access to both and to their common ancestor,
+    // which is this one.
+    if !writable(&own.join("cgroup.procs")) {
+        return None;
+    }
+    let dir = own.join(format!(
+        "{VAULT_OFF_CGROUP_PREFIX}{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).ok()?;
+    if writable(&dir.join("cgroup.procs")) {
+        Some(dir)
+    } else {
+        let _ = std::fs::remove_dir(&dir);
+        None
+    }
+}
+
+/// Removes the empty vault-off cgroups below this process's own cgroup: those of panes whose every
+/// process has exited, and of spawns that failed. A cgroup that still holds a process (a pane, or a
+/// process that left it) is busy and stays. Blocking.
+#[cfg(target_os = "linux")]
+pub fn remove_empty_vault_off_cgroups() {
+    let Some(own) = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|text| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+    }) else {
+        return;
+    };
+    let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+    let Ok(entries) = std::fs::read_dir(&own) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(VAULT_OFF_CGROUP_PREFIX)
+        {
+            // rmdir of a cgroup fails with EBUSY while it holds a process.
+            let _ = std::fs::remove_dir(entry.path());
+        }
     }
 }
 
@@ -505,6 +646,34 @@ mod vault_env_tests {
             .iter_full_env_as_str()
             .filter(|(key, _)| is_keyferryx_env_name(std::ffi::OsStr::new(key)))
             .all(|(key, _)| key == "KEYFERRYX_SOCKET" || key == "KEYFERRYX_SESSION_TOKEN"));
+    }
+
+    /// A pane for someone else keeps only neutral variables of the daemon's environment; what is
+    /// set on the pane (the hub's private HOME, set after the filter) stays.
+    #[test]
+    fn a_pane_for_someone_else_inherits_no_owner_variable() {
+        let mut cmd = CommandBuilder::new("shell");
+        let inherited: Vec<String> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, _)| key.to_owned())
+            .collect();
+        cmd.env("FERRYX_GUARD_RUN", "guard-1");
+        keep_only_neutral_owner_env(&mut cmd);
+        let mut profile = std::collections::BTreeMap::new();
+        profile.insert("HOME".to_owned(), "/private/home".to_owned());
+        apply_profile_env(&mut cmd, true, &profile);
+        let neutral = |key: &str| {
+            let key = key.to_ascii_uppercase();
+            key.starts_with("LC_") || NEUTRAL_OWNER_ENV.contains(&key.as_str())
+        };
+        for key in inherited.iter().filter(|key| !neutral(key) && *key != "HOME") {
+            assert!(cmd.get_env(key).is_none(), "{key} reached the pane");
+        }
+        assert_eq!(cmd.get_env("HOME").unwrap(), "/private/home");
+        assert_eq!(cmd.get_env("FERRYX_GUARD_RUN").unwrap(), "guard-1");
+        if std::env::var_os("PATH").is_some() {
+            assert!(cmd.get_env("PATH").is_some(), "PATH is neutral");
+        }
     }
 
     #[test]

@@ -183,11 +183,12 @@ impl DaemonServer {
     }
 
     /// Whether the process behind this connection is served only what a vault-off pane may have:
-    /// it runs in a vault-off pane or below one, or it is outside every pane and the daemon cannot
-    /// tell whether it left one ([`Placement::restricted`]). A peer the daemon cannot identify is
-    /// not one: paired and relay frames have no local process.
+    /// there is positive evidence that it came from a vault-off pane (it runs in or below one, or
+    /// it carries the mark of one it left; [`DaemonVaultGate::standing`]). A process the daemon
+    /// cannot place is not one, and neither is a peer it cannot identify: paired and relay frames
+    /// have no local process.
     ///
-    /// [`Placement::restricted`]: crate::daemon::vault_gate::Placement::restricted
+    /// [`DaemonVaultGate::standing`]: crate::daemon::vault_gate::DaemonVaultGate::standing
     pub(super) async fn peer_is_vault_barred(
         &self,
         origin: crate::daemon::supervisor_peer::PeerOrigin,
@@ -197,9 +198,11 @@ impl DaemonServer {
             return false;
         }
         let gate = self.vault_gate();
-        ferryx_foundation::task::spawn_blocking(move || gate.placement(origin, None).restricted())
-            .await
-            .unwrap_or(true)
+        ferryx_foundation::task::spawn_blocking(move || {
+            gate.standing(origin, None) == ferryx_vault::peer_gate::PeerStanding::Barred
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Raw daemon frames admitted over a paired/relay connection must never acquire

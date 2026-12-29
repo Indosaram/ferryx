@@ -364,8 +364,9 @@ pub mod sys {
         Outside,
         /// In the job of the pane whose child, still in that job, runs as this pid.
         Pane(u32),
-        /// In a pane job whose pane child is gone or unknown.
-        UnknownPane,
+        /// In the job of a pane whose child is gone, with the pid that child had (`None` when it
+        /// was not known).
+        ExitedPane(Option<u32>),
     }
 
     fn pane_jobs() -> MutexGuard<'static, Vec<PaneJob>> {
@@ -496,6 +497,15 @@ pub mod sys {
         Ok(inside != 0)
     }
 
+    /// Whether the job of the pane whose child had `pane` as its pid still holds a process: the
+    /// pane, or a process that left it. Jobs live in this daemon only; after a handover or a
+    /// restart the successor has none of its predecessor's.
+    pub fn pane_job_holds_processes(pane: u32) -> bool {
+        pane_jobs()
+            .iter()
+            .any(|entry| entry.pane == Some(pane) && !job_is_empty(&entry.job))
+    }
+
     impl SystemWinProcs {
         /// Which pane job `peer` (still the process created at `peer.start`) is in, and whose.
         /// `Err` when that cannot be told.
@@ -518,12 +528,15 @@ pub mod sys {
                 }
                 // The pane child's pid names that pane only while the child is in this job: a
                 // reused pid is another process, outside it.
-                let pane = entry.pane.filter(|pane| {
+                let running = entry.pane.filter(|pane| {
                     open(*pane)
                         .ok()
                         .is_some_and(|child| in_job(&child, &entry.job) == Ok(true))
                 });
-                return Ok(pane.map_or(JobMembership::UnknownPane, JobMembership::Pane));
+                return Ok(running.map_or(
+                    JobMembership::ExitedPane(entry.pane),
+                    JobMembership::Pane,
+                ));
             }
             Ok(JobMembership::Outside)
         }
