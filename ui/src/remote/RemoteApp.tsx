@@ -2745,8 +2745,9 @@ export const RemoteHostConnection: React.FC<{
   const [directHostRows, setDirectHostRows] = useState<{ connection: string; inventory: RemoteSessionInventory } | null>(null);
   const directHostRowsRef = useRef(directHostRows);
   /** A direct connection's pick of a held pane. `desktop` is where the desktop stood when it was
-      made (or since it reached the pane), so a later report elsewhere means it moved on. */
-  const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string;
+      made (or since it reached the pane), so a later report elsewhere means it moved on.
+      `started` marks a pane begun here that no session list names yet. */
+  const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string; started?: true;
     place: { workspaceId: string; worktreeSlug: string | null; worktreeLabel: string | null; worktreePath: string | null } } | null>(null);
   /** What this device shows. With no desktop window the owner's context stays where it was, so a
       held pick names the project itself: the header, the tab strip and New terminal follow it. */
@@ -2766,7 +2767,7 @@ export const RemoteHostConnection: React.FC<{
         daemonEpoch: entry?.daemonEpoch ?? publishedModel.context.daemonEpoch,
         activeTerminal: {
           sessionId: heldPick.sessionId,
-          running: entry?.running ?? false,
+          running: entry?.running ?? heldPick.started === true,
           title: entry?.title ?? "Terminal",
           workspaceId,
           worktreeLabel,
@@ -3969,6 +3970,8 @@ export const RemoteHostConnection: React.FC<{
           setInitialAccountTarget(null);
         }
       }
+      // The new terminal takes over from the pane held here while it was awaited.
+      if (creating) setHeldPick(null);
       clearPendingSelection(true);
     }
   }, [clearPendingSelection, refreshWorkspace]);
@@ -4754,7 +4757,26 @@ export const RemoteHostConnection: React.FC<{
           daemonEpoch: epoch,
           agentType: resolvedAgentType,
         });
-        const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? modelRef.current.context.worktreeLabel ?? "main";
+        const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? model.context.worktreeLabel ?? "main";
+        // No desktop will follow a launch beside a held pane, so the new pane is held in its place.
+        if (heldPickRef.current && !modelRef.current.context.activeTabId) {
+          setHeldPick({
+            ...heldPickRef.current,
+            sessionId: created.sessionId,
+            tabId: null,
+            started: true,
+            place: {
+              workspaceId: option.workspaceId,
+              worktreeSlug: option.worktreeSlug,
+              worktreeLabel: contextLabel,
+              worktreePath: directWorktreePath,
+            },
+          });
+          setCreationError(null);
+          clearPendingSelection(true);
+          scheduleInventoryRefreshRef.current();
+          return true;
+        }
         const active: RemoteTerminalItem = {
           sessionId: created.sessionId,
           running: true,
@@ -4887,7 +4909,8 @@ export const RemoteHostConnection: React.FC<{
      A pathless slugless pick that names a session of this checkout (an inventory row of the tab
      strip or Sessions sheet) is this checkout, not the repository root. */
   const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
-    setHeldPick(null);
+    // A start may never be confirmed: the header, and so the next start, keep the held pane's place.
+    if (!createTerminal) setHeldPick(null);
     let picked = requestedOption.sessionId;
     // No desktop will answer for a tapped worktree row: open one of its panes here, a running one first.
     if (!picked && source === "explicit" && !createTerminal && !activeTunnelConnection &&
@@ -4901,6 +4924,11 @@ export const RemoteHostConnection: React.FC<{
     if (held && isListedPane(held) && (!held.running || !model.context.activeTabId)) {
       // Shown here whether or not a desktop window takes the selection; one that does focuses its tab.
       setCreationError(null);
+      // A published tab may leave out its external worktree's folder; the worktree list knows it.
+      const listed = held.worktreeSlug || requestedOption.worktreePath ? undefined
+        : listedWorktreeSessions(sidebarSectionsRef.current[0], { workspaceId: null, worktreeSlug: null })?.targetOf(held);
+      const external = listed && listed.node.workspaceId === held.workspaceId && listed.node.worktreeSlug === null &&
+        !listed.node.root ? listed.node : null;
       setHeldPick({
         sessionId: held.sessionId,
         tabId: requestedOption.tabId
@@ -4909,8 +4937,8 @@ export const RemoteHostConnection: React.FC<{
         place: {
           workspaceId: held.workspaceId,
           worktreeSlug: held.worktreeSlug,
-          worktreeLabel: held.worktreeLabel ?? requestedOption.worktreeLabel ?? null,
-          worktreePath: held.worktreeSlug ? null : requestedOption.worktreePath ?? null,
+          worktreeLabel: held.worktreeLabel ?? external?.label ?? requestedOption.worktreeLabel ?? null,
+          worktreePath: held.worktreeSlug ? null : requestedOption.worktreePath ?? external?.path ?? null,
         },
       });
       setOptimisticSessionId(null);
@@ -5909,7 +5937,10 @@ export const RemoteHostConnection: React.FC<{
       }
     : model;
 
-  const activeObservedTab = effectiveModel.context.terminalTabs?.find((tab) => tab.id === model.context.activeTabId);
+  // With no desktop window a held pick has no active tab; its tab carries the session's own id.
+  const activeObservedTab = effectiveModel.context.terminalTabs?.find(
+    (tab) => tab.id === (model.context.activeTabId ?? heldPick?.sessionId),
+  );
   // The pane's own agent first; a session no pane shows (an inventory row) or a pane published
   // without one still names its agent through the machine's session row.
   const activeChatSessionId = activeObservedTab?.sessionId ?? model.context.activeTerminal?.sessionId ?? null;
@@ -8106,7 +8137,9 @@ export const RemoteHostConnection: React.FC<{
     const affordance = continuationAffordance;
     const startup = affordance?.startup(mode) ?? null;
     const sourceSessionId = chatSessionIdRef.current;
-    const workspaceId = modelRef.current.context.workspaceId;
+    // Where the header says the conversation is; a held pick differs from the published context.
+    const { workspaceId, worktreeSlug, worktreeLabel, worktreePath: shownPath } = model.context;
+    const besideHeldPick = heldPickRef.current !== null && !modelRef.current.context.activeTabId;
     const bearer = chatTokenRef.current;
     if (!startup || !sourceSessionId || !workspaceId || !bearer) return;
     if (continuationUnknownHeld(startup) || continuationFlightRef.current) return;
@@ -8114,12 +8147,9 @@ export const RemoteHostConnection: React.FC<{
     const requestId = newChatRequestId();
     continuationFlightRef.current = true;
     setContinuationBusy(true);
-    const worktreeSlug = modelRef.current.context.worktreeSlug;
     const worktreePath =
-      !worktreeSlug &&
-      modelRef.current.context.worktreePath &&
-      chatGateway?.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
-        ? modelRef.current.context.worktreePath
+      !worktreeSlug && shownPath && chatGateway?.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
+        ? shownPath
         : null;
     const payload = {
       requestId,
@@ -8165,13 +8195,21 @@ export const RemoteHostConnection: React.FC<{
           sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
           setSessionEpochs((prev) => ({ ...prev, [created.sessionId]: created.daemonEpoch as string }));
         }
+        if (besideHeldPick) {
+          // Unless another pane was picked meanwhile, the new pane is held in the source's place.
+          setHeldPick((pick) => pick?.sessionId === sourceSessionId
+            ? { ...pick, sessionId: created.sessionId, tabId: null, started: true }
+            : pick);
+          scheduleInventoryRefreshRef.current();
+          return;
+        }
         const tabId = `continue-${created.sessionId}`;
         const active: RemoteTerminalItem = {
           sessionId: created.sessionId,
           running: true,
           title: "Continued",
           workspaceId,
-          worktreeLabel: modelRef.current.context.worktreeLabel,
+          worktreeLabel,
           ...(created.daemonEpoch ? { daemonEpoch: created.daemonEpoch } : {}),
         };
         independentSessionRef.current = true;
@@ -8207,7 +8245,7 @@ export const RemoteHostConnection: React.FC<{
       continuationFlightRef.current = false;
       setContinuationBusy(false);
     });
-  }, [activeTunnelConnection, chatGateway?.capabilities, continuationAffordance]);
+  }, [activeTunnelConnection, chatGateway?.capabilities, continuationAffordance, model.context]);
 
   /**
    * A prompt's answer files: the same host route and receipt as the composer's, with none of the

@@ -1,5 +1,5 @@
-import { openRemoteTerminalView, openRemoteSessionSwitcher } from "./testOpenTerminal";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { openRemoteChatView, openRemoteTerminalView, openRemoteSessionSwitcher } from "./testOpenTerminal";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { RemoteApp } from "./RemoteApp";
@@ -385,7 +385,9 @@ async function openWithoutDesktop(restoreRefused = true) {
     row("s-away", { ...elsewhere, running: false, continuity: { state: "failed", owned: true } }),
     // A worktree whose ended pane is listed before its running one.
     row("s-mix-ended", { ...mixed, running: false, continuity: { state: "failed", owned: true } }),
-    row("s-mix-running", { ...mixed, running: true })];
+    row("s-mix-running", { ...mixed, running: true, agentType: "claude", providerSession: { key: "session_id", id: "prov-mix" } }),
+    // A pane of a worktree Ferryx does not manage; its published tab leaves the folder out.
+    row("s-external", { running: true, cwd: "/elsewhere/outside" })];
   const project = (workspaceId: string, repoRoot: string) => ({ workspaceId, repoRoot, gitRoot: repoRoot,
     gitCommonDir: null, gitRemote: null, gitBranch: "main", gitHead: "111", availability: "ready", revision: "1" });
   const worktree = (workspaceId: string, path: string, slug: string | null) => ({ workspaceId,
@@ -397,9 +399,13 @@ async function openWithoutDesktop(restoreRefused = true) {
     if (path.endsWith("/restore") && restoreRefused) return json({ error: { code: "PANE_NOT_RESTORABLE",
       message: "This pane cannot be restored.", retryable: false, requestId: "req-1",
       details: { survivorPid: 4242, survivorCommand: "codex" } } }, 409);
+    if (init?.method === "POST" && path === "/api/v1/sessions") {
+      return json({ sessionId: "s-started", daemonEpoch: "7", running: true }, 201);
+    }
     if (init?.method === "POST") return json({});
     if (path === "/api/v1/capabilities") return json({ apiVersion: 1, schemaMajor: 1, daemonEpoch: "7", platform: "linux",
-      accessScope: "machine", permission: "control", machineId: "direct-host", capabilities: ["paneContinuityV1"] });
+      accessScope: "machine", permission: "control", machineId: "direct-host",
+      capabilities: ["paneContinuityV1", "terminalContinueV1", "externalWorktreeSpawnV1", "sessionAgentLaunchV1"] });
     if (path === "/api/v1/sessions") return json({
       revision: "1", completeness: "complete", sessions: rows, unavailableWorkspaceIds: [],
     });
@@ -413,12 +419,14 @@ async function openWithoutDesktop(restoreRefused = true) {
       worktrees: url.searchParams.get("workspaceId") === "ws-other"
         ? [worktree("ws-other", "/other", null), worktree("ws-other", elsewhere.cwd, "fix"),
           worktree("ws-other", mixed.cwd, "mix"), worktree("ws-other", "/other/.ferryx-worktrees/ws-other/empty", "empty")]
-        : [worktree("ws-direct", "/repo", null)],
+        : [worktree("ws-direct", "/repo", null),
+          { ...worktree("ws-direct", "/elsewhere/outside", null), branch: "outside", root: false }],
     });
     if (path === "/api/v1/workspace/state") return json({
       projects: [{ workspaceId: "ws-direct", worktrees: [{ worktreeSlug: null, worktreeLabel: "main" }] }],
       activeContext: { workspaceId: "ws-direct", sessionId: "s-live", attentionInventory: [],
-        terminalTabs: [{ id: "s-live", sessionId: "s-live", label: "Terminal" }] },
+        terminalTabs: [{ id: "s-live", sessionId: "s-live", label: "Terminal" },
+          { id: "s-external", sessionId: "s-external", label: "Outside" }] },
       activeWorkspaceId: "ws-direct", worktrees: [], sessions: [],
     });
     return json({}, 404);
@@ -499,11 +507,85 @@ it("names the project of a pane picked with no desktop and starts the next termi
   expect(screen.getByRole("button", { name: "Change workspace context" }).textContent).toContain("fix");
   await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
 
-  const created = vi.mocked(fetch).mock.calls.flatMap(([, init]) => {
-    const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
-    return body.createTerminal === true ? [body] : [];
-  });
-  expect(created).toEqual([expect.objectContaining({ workspaceId: "ws-other", worktreeSlug: "fix" })]);
+  expect(terminalsAsked()).toEqual([expect.objectContaining({ workspaceId: "ws-other", worktreeSlug: "fix" })]);
+});
+
+/** The bodies of every new terminal asked for. */
+function terminalsAsked() {
+  return postedBodies().filter((body) => body.createTerminal === true);
+}
+
+/** The bodies of every agent started. */
+function agentsStarted() {
+  return postedBodies().filter((body) => body.startup !== undefined);
+}
+
+function postedBodies() {
+  return vi.mocked(fetch).mock.calls.flatMap(([, init]) =>
+    typeof init?.body === "string" ? [JSON.parse(init.body) as Record<string, unknown>] : []);
+}
+
+it("asks for the next terminal in the picked project again after an unconfirmed one", async () => {
+  const { pickFromSheet } = await openWithoutDesktop();
+  await pickFromSheet("s-away");
+  await screen.findByRole("button", { name: "Retry" });
+  vi.useFakeTimers();
+
+  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  expect(screen.getByRole("button", { name: "Change workspace context" }).textContent).toContain("fix");
+  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+
+  const there = expect.objectContaining({ workspaceId: "ws-other", worktreeSlug: "fix" });
+  expect(terminalsAsked()).toEqual([there, there]);
+});
+
+it("starts the next terminal in the external worktree of a picked published tab", async () => {
+  await openWithoutDesktop();
+  act(() => { openRemoteSessionSwitcher(); });
+  const tab = await within(await screen.findByRole("dialog", { name: "Sessions" }))
+    .findByTestId("session-switcher-tab-s-external");
+  await act(async () => { tab.click(); });
+  await screen.findByText("s-external", { selector: "[data-testid=session]" });
+
+  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+
+  expect(terminalsAsked()).toEqual([
+    expect.objectContaining({ workspaceId: "ws-direct", worktreePath: "/elsewhere/outside" }),
+  ]);
+});
+
+it("continues a picked conversation in its own project and shows the new pane", async () => {
+  const { pickFromSheet } = await openWithoutDesktop();
+  await pickFromSheet("s-mix-running");
+  await screen.findByText("s-mix-running", { selector: "[data-testid=session]" });
+  act(() => { openRemoteChatView(); });
+
+  const fork = await screen.findByTestId("continue-in-new-pane-fork");
+  await act(async () => { fork.click(); });
+  act(() => { openRemoteTerminalView(); });
+
+  await screen.findByText("s-started", { selector: "[data-testid=session]" });
+  expect(agentsStarted()).toEqual([
+    expect.objectContaining({ workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "mix" } }),
+  ]);
+});
+
+it("starts a chat from a picked pane in its own project and shows the new pane", async () => {
+  const { pickFromSheet } = await openWithoutDesktop();
+  await pickFromSheet("s-away");
+  await screen.findByRole("button", { name: "Retry" });
+  act(() => { openRemoteChatView(); });
+
+  fireEvent.change(await screen.findByTestId("chat-composer-textarea"), { target: { value: "explain this repo" } });
+  await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
+  await waitFor(() => { expect(agentsStarted()).toHaveLength(1); });
+  act(() => { openRemoteTerminalView(); });
+
+  await screen.findByText("s-started", { selector: "[data-testid=session]" });
+  expect(agentsStarted()).toEqual([
+    expect.objectContaining({ workspaceId: "ws-other", worktree: { wsId: "ws-other", slug: "fix" } }),
+  ]);
 });
 
 async function findDrawerRow(workspaceId: string, slug: string) {
