@@ -27,7 +27,7 @@ pub fn occupant(
     let Some(services) = state.machine_services.as_ref() else {
         return PaneOccupant::Unverified;
     };
-    if crate::agent_control::resume_hold::is_held(session_id) {
+    if ferryx_agent_control::resume_hold::is_held(session_id) {
         return PaneOccupant::Resuming;
     }
     if state.terminal_service.remote().contains(session_id)
@@ -177,7 +177,7 @@ pub async fn wait_admissible(
         // A starting pane may turn admissible with no new reading: its screen goes quiet, or the
         // daemon resumes it. Look again after the quiet time.
         let recheck = matches!(refusal, GateRefusal::Booting)
-            .then(|| now + crate::agent_control::delivery::UNVERIFIED_BOOT_QUIET);
+            .then(|| now + ferryx_agent_control::delivery::UNVERIFIED_BOOT_QUIET);
         let wake = bus
             .input_settles_at(session_id, input_settle_horizon())
             .filter(|at| *at > now)
