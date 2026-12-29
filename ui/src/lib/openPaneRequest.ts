@@ -2,7 +2,11 @@
 // desktop app focuses or adopts it as a tab; the phone app opens it once its computer lists it.
 const OPEN_PANE_EVENT = "ferryx:open-pane";
 
-export type OpenPaneRequest = { readonly sessionId: string };
+export type OpenPaneRequest = {
+  readonly sessionId: string;
+  /** The pane's folder: the desktop opens the project that holds it when the open one cannot. */
+  readonly cwd?: string;
+};
 
 export function requestOpenPane(request: OpenPaneRequest): void {
   window.dispatchEvent(new CustomEvent<OpenPaneRequest>(OPEN_PANE_EVENT, { detail: request }));

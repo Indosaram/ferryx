@@ -1122,14 +1122,19 @@ fn installed_agents() -> Vec<&'static crate::agent_detect::registry::AgentSpec> 
     ids.sort_by_key(|id| *id != ferryx_hub::supervisor::pane_session::DEFAULT_AGENT);
     ids.into_iter()
         .filter_map(registry::by_id)
-        .filter(|spec| {
-            spec.command_names.first().is_some_and(|command| {
-                ferryx_scope::agent_discovery::detect_agents(&[(*command).to_owned()])
-                    .first()
-                    .is_some_and(|found| found.available)
-            })
-        })
+        .filter(|spec| agent_presence(spec) == ferryx_scope::agent_discovery::AgentPresence::Found)
         .collect()
+}
+
+/// Whether `spec` is on this computer, by the app's agent-list detection: the command a pane
+/// spawn of the agent runs, looked up on the search path. Blocks on the login shell once.
+fn agent_presence(
+    spec: &crate::agent_detect::registry::AgentSpec,
+) -> ferryx_scope::agent_discovery::AgentPresence {
+    use ferryx_scope::agent_discovery::{agent_presence, AgentPresence};
+    spec.command_names
+        .first()
+        .map_or(AgentPresence::Missing, |command| agent_presence(command))
 }
 
 /// One installed agent as delegated work sees it: unavailable with the reason
@@ -1255,12 +1260,13 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         let spec = crate::agent_detect::registry::by_id(&launch.agent).ok_or_else(|| {
             PaneError::new(AGENT_UNSUPPORTED, format!("{} is not an agent Ferryx knows", launch.agent))
         })?;
-        let installed = |command: &str| {
-            crate::ipc::agents::resolve_binary(command, &crate::terminal::shell::legacy_search_paths())
-                .is_some()
-        };
+        // Refused only on a sure miss: when the login shell's PATH is not known, the pane opens
+        // and its shell decides.
         if launch.role == ferryx_hub::supervisor::pane_host::PaneRole::Ordinary
-            && !spec.command_names.first().is_some_and(|command| installed(command))
+            && tokio::task::spawn_blocking(move || agent_presence(spec))
+                .await
+                .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
+                == ferryx_scope::agent_discovery::AgentPresence::Missing
         {
             return Err(PaneError::new(
                 ferryx_hub::supervisor::pane_host::AGENT_NOT_INSTALLED,

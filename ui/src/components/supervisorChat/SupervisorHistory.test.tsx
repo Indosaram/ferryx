@@ -61,7 +61,7 @@ describe("supervisor history", () => {
     const note = await screen.findByTestId("chat-history-continued");
     stop();
     expect(ops.filter((op) => op.op === "continueThread")).toEqual([{ op: "continueThread", threadId: "t1" }]);
-    expect(opened).toEqual([{ sessionId: "pane-7" }]);
+    expect(opened).toEqual([{ sessionId: "pane-7", cwd: "/work/app" }]);
     expect(note.textContent).toContain("claude");
     expect(note.textContent).toContain("3");
   });
