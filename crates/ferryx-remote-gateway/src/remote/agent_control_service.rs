@@ -39,9 +39,16 @@ pub fn note_human_keystrokes(session_id: &str) {
 /// them: a held draft holds supervisor and queued input until Enter or a clear.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn note_human_keystrokes_bytes(session_id: &str, bytes: &[u8]) {
-    reference_chat_runtime()
-        .input
-        .observe_human_input(session_id, bytes);
+    let input = &reference_chat_runtime().input;
+    // The Escape key by itself arrives as one write of the lone byte (an escape sequence comes
+    // whole in its write). Fed as stream bytes it left the tracker waiting for the rest of a
+    // sequence, read as an unknown draft that held every queued message after the owner
+    // pressed Escape in the pane (sps-iv4: HUMAN_DRAFT_UNKNOWN for minutes).
+    if bytes == [0x1b] {
+        input.observe_human_key_frame(session_id, bytes);
+    } else {
+        input.observe_human_input(session_id, bytes);
+    }
     note_human_keystrokes(session_id);
 }
 

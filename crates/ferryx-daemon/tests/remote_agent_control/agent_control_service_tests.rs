@@ -1463,6 +1463,29 @@ fn a_held_human_draft_refuses_supervisor_input_with_its_code() {
         .observe_human_key_frame("draft-pane-global", b"\x1b");
 }
 
+/// sps-iv4: the owner pressed Escape in a supervisor pane (one write of the lone byte) and every
+/// queued message after it was held as HUMAN_DRAFT_UNKNOWN. Escape alone is a key that clears
+/// the draft, not the start of a sequence still to come.
+#[test]
+fn escape_pressed_alone_leaves_no_unknown_draft() {
+    note_human_keystrokes_bytes("escape-pane-global", b"\x1b");
+    assert_eq!(
+        reference_chat_runtime()
+            .input
+            .check_human_draft_before_write("escape-pane-global"),
+        Ok(())
+    );
+    note_human_keystrokes_bytes("escape-pane-global", b"half");
+    note_human_keystrokes_bytes("escape-pane-global", b"\x1b");
+    assert_eq!(
+        reference_chat_runtime()
+            .input
+            .check_human_draft_before_write("escape-pane-global"),
+        Ok(()),
+        "Escape clears what was typed, as the agent's own input line does"
+    );
+}
+
 #[test]
 fn the_switch_governs_every_team_op_but_ask() {
     use crate::agent_control::{AskPayload, ScheduledSendPayload, SendMode};
