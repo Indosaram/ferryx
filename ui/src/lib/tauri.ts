@@ -1778,7 +1778,8 @@ export interface AgentPrompt {
   kind: AgentPromptKind;
   /** An option answer goes out only after a confirm. Absent from older daemons: treat as true. */
   needsConfirmation?: boolean;
-  answerStatus?: "outcomeUnknown";
+  /** `terminalOnly`: a dialog is open but cannot be read; it is answered in the terminal. */
+  answerStatus?: "outcomeUnknown" | "terminalOnly";
 }
 
 /** Exactly one of an option's key or free text. */

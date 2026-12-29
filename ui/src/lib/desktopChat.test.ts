@@ -152,7 +152,7 @@ describe("desktopChat", () => {
       await extended({ kind: "payload", requestId: "p2", target, registryId: "claude", params: { ref: "pay-1" } }, signal),
     ).toMatchObject({ ok: true, data: { status: "loaded", body: "full" } });
     expect(
-      await extended({ kind: "image", requestId: "i2", target, registryId: "claude", params: { ref: "img-1" } }, signal),
+      await extended({ kind: "image", requestId: "i2", target, registryId: "claude", params: { ref: "img-1", thumbnail: true } }, signal),
     ).toEqual({ ok: true, data: { mediaType: "image/png", contentBase64: "AAAA", byteLength: 3 } });
     expect(
       await extended({ kind: "workspaceFiles", requestId: "w2", target, registryId: "claude", params: { q: "App", limit: 20 } }, signal),

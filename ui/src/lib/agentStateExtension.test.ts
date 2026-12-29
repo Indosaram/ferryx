@@ -12,7 +12,7 @@ const EXTENSION_PATH = path.resolve(
   "../../../src-tauri/resources/agent-extensions/ferryx-agent-state.ts",
 );
 
-type Captured = { state: string; detail?: string; agent?: string };
+type Captured = { state: string; detail?: string; agent?: string; permissions?: unknown[] };
 
 const captured: Captured[] = [];
 let moduleCounter = 0;
@@ -110,9 +110,9 @@ describe("ferryx-agent-state extension", () => {
       socket.on("close", () => {
         for (const line of buffer.split("\n")) {
           if (line.trim().length === 0) continue;
-          const payload = JSON.parse(line) as { type?: string; state?: string; detail?: string; agent?: string };
+          const payload = JSON.parse(line) as { type?: string; state?: string; detail?: string; agent?: string; permissions?: unknown[] };
           if (payload.type === "agentState" && typeof payload.state === "string") {
-            recordCapture({ state: payload.state, detail: payload.detail, agent: payload.agent });
+            recordCapture({ state: payload.state, detail: payload.detail, agent: payload.agent, permissions: payload.permissions });
           }
         }
       });
@@ -186,14 +186,24 @@ describe("ferryx-agent-state extension", () => {
     h.emit("agent_start", h.tuiCtx);
     await waitFor(() => captured.length >= 1);
 
-    h.bus("permission_asked", { id: "per-1", permission: "bash", metadata: { command: "rm -rf build" } });
+    const metadata = { command: "rm -rf build", toolName: "bash" };
+    h.bus("permission_asked", { id: "per-1", sessionID: "s-1", permission: "bash", metadata });
 
     await waitFor(() => captured.at(-1)?.state === "blocked");
     expect(captured.at(-1)?.detail).toBe("Allow bash: rm -rf build");
+    expect(captured.at(-1)?.permissions).toEqual([
+      { id: "per-1", sessionId: "s-1", permission: "bash", tool: "bash", input: metadata },
+    ]);
+
+    // A second request leaves the state blocked, and must still be reported.
+    h.bus("permission_asked", { id: "per-2", sessionID: "s-1", permission: "read", metadata: {} });
+    await waitFor(() => captured.at(-1)?.permissions?.length === 2);
+    h.bus("permission_replied", { requestID: "per-2", reply: "once" });
 
     h.bus("permission_replied", { requestID: "per-1", reply: "once" });
 
     await waitFor(() => captured.at(-1)?.state === "working");
+    expect(captured.at(-1)?.permissions).toEqual([]);
   });
 
   it("a question the agent keeps working through never publishes blocked", async () => {

@@ -67,7 +67,7 @@ describe("desktop chat IPC", () => {
 
     ipc.invoke.mockResolvedValueOnce({ status: 502, body: null });
     expect(
-      await desktopChatIpcTransport({ kind: "image", requestId: "i-1", target, registryId: "claude", params: { ref: "img-1" } }, signal),
+      await desktopChatIpcTransport({ kind: "image", requestId: "i-1", target, registryId: "claude", params: { ref: "img-1", thumbnail: true } }, signal),
     ).toMatchObject({ ok: false, code: "INTERNAL" });
 
     ipc.invoke.mockResolvedValueOnce({ status: 200, body: { files: ["ui/src/App.tsx"] } });

@@ -911,13 +911,14 @@ impl AuthorityState {
         self.reclaimed.insert(browser_id.to_string());
     }
 
-    pub fn is_reclaimed(&self, browser_id: &str) -> bool {
-        self.reclaimed.contains(browser_id)
-    }
-
     /// The desktop user hands a reclaimed tab back to agents.
     pub fn resume(&mut self, browser_id: &str) {
         self.reclaimed.remove(browser_id);
+    }
+
+    /// Whether the desktop user holds a tab that agents get back only on resume.
+    pub fn is_reclaimed(&self, browser_id: &str) -> bool {
+        self.reclaimed.contains(browser_id)
     }
 
     pub fn release_tab(&mut self, browser_id: &str) {
@@ -931,7 +932,7 @@ impl AuthorityState {
         browser_id: &str,
         now: Instant,
     ) -> Result<(), AuthorityError> {
-        if self.reclaimed.contains(browser_id) {
+        if self.is_reclaimed(browser_id) {
             return Err(AuthorityError::Forbidden {
                 tool: None,
                 reason: "the desktop user took control of this tab; it returns to agents only when the user resumes it",
@@ -973,7 +974,7 @@ impl AuthorityState {
     ) -> Result<(u64, Duration), AuthorityError> {
         self.require_active(controller)?;
         self.expire(now);
-        if self.reclaimed.contains(browser_id) {
+        if self.is_reclaimed(browser_id) {
             return Err(AuthorityError::TabLeaseReclaimed);
         }
         if let Some(lease) = self.leases.get(browser_id) {

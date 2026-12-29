@@ -151,6 +151,7 @@ async fn desktop_reference_chat_file_route(
                 cursor_stream: None,
                 after: None,
                 payload_ref: None,
+                thumbnail: None,
                 q: None,
             };
             reference_chat_delete_file(
@@ -317,6 +318,8 @@ pub fn desktop_reference_read_query(
         #[serde(default, rename = "ref", alias = "payloadRef", alias = "imageRef")]
         payload_ref: Option<String>,
         #[serde(default)]
+        thumbnail: Option<bool>,
+        #[serde(default)]
         q: Option<String>,
     }
     let params = match &request.params {
@@ -346,6 +349,7 @@ pub fn desktop_reference_read_query(
         cursor_stream: params.cursor.map(|cursor| cursor.stream_id),
         after,
         payload_ref: params.payload_ref,
+        thumbnail: params.thumbnail,
         q: params.q,
     })
 }

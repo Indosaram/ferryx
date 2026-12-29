@@ -119,6 +119,8 @@ use remote::machine_protocol;
 mod api_catalog;
 #[path = "remote_gateway_unit_suites/machine_output_writer.rs"]
 mod machine_output_writer;
+#[path = "remote_gateway_unit_suites/reference_image_thumbnail_tests.rs"]
+mod reference_image_thumbnail_tests;
 #[path = "remote_gateway_unit_suites/server.rs"]
 mod server;
 #[path = "remote_gateway_unit_suites/state.rs"]

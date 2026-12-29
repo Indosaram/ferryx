@@ -98,7 +98,8 @@ use super::prompt_codex::{
 };
 use super::prompt_omo::{
     omo_answer_plan, omo_approval_card, omo_card_for_screen, omo_dialog_on_screen,
-    omo_form_is_trusted, omo_form_on_screen, omo_reads_forms, omo_runtime_agent, open_omo_asks,
+    omo_form_is_trusted, omo_form_on_screen, omo_reads_forms, omo_runtime_agent, omo_verified_agent,
+    open_omo_asks,
     pending_omo_ask, OmoCard, OmoResponder,
 };
 use super::prompt_omp::{detect_omp_prompt_card, remember_omp_prompt, OmpPromptCard};
@@ -107,7 +108,7 @@ use super::prompt_pi::{
 };
 use super::types::{
     ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer, ReferencePromptDetector,
-    ReferencePromptKind, ReferencePromptOption,
+    PendingPermission, ReferencePromptKind, ReferencePromptOption,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -578,6 +579,8 @@ pub struct ReferencePromptSession<'a> {
     /// The pane's status as the caller observed it. A pane herdr names `claude` is OmO's only
     /// while it is blocked (`omo_form_is_trusted`).
     pub agent_status: Option<&'a str>,
+    /// The permission requests the agent holds open (its state extension's report).
+    pub permissions: &'a [PendingPermission],
 }
 
 #[derive(Debug, Default)]
@@ -1033,12 +1036,12 @@ pub fn omo_card(
     screen: &str,
     session: &ReferencePromptSession<'_>,
 ) -> Option<OmoCard> {
-    if !omo_reads_forms(agent) {
+    // A pane with no agent name is not verified as anything, so it gets no card.
+    if agent.is_empty() || !omo_reads_forms(agent) {
         return None;
     }
-    // claude draws its own permission menu, so its pane is never read as OmO's.
-    if agent != super::prompt_claude::REFERENCE_CLAUDE_AGENT {
-        if let Some(card) = omo_approval_card(screen, session.session_jsonl) {
+    if omo_verified_agent(agent) {
+        if let Some(card) = omo_approval_card(screen, session.permissions) {
             return Some(card);
         }
     }
@@ -1064,7 +1067,40 @@ pub enum ReferenceOpenPrompt {
     /// A prompt that can be answered through its card.
     Card(Box<ReferencePrompt>),
     /// A dialog is on screen that no card can be read from, so only the terminal can answer it.
-    Unreadable,
+    /// The prompt says so, has no options and no typed answer, and is what reads and events show.
+    Unreadable(Box<ReferencePrompt>),
+}
+
+impl ReferenceOpenPrompt {
+    pub fn into_prompt(self) -> ReferencePrompt {
+        match self {
+            Self::Card(prompt) | Self::Unreadable(prompt) => *prompt,
+        }
+    }
+}
+
+/// The `answerStatus` of a prompt only the terminal can answer.
+pub const REFERENCE_PROMPT_TERMINAL_ONLY: &str = "terminalOnly";
+
+fn terminal_only_prompt(agent: &str, screen: &str) -> ReferencePrompt {
+    let digest = Sha256::digest(screen.as_bytes());
+    let id: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
+    let text = "Answer this dialog in the terminal".to_string();
+    ReferencePrompt {
+        id: format!("terminal-{id}"),
+        agent: agent.to_string(),
+        kind: ReferencePromptKind::Approval,
+        title: text.clone(),
+        question: text,
+        body: None,
+        options: Vec::new(),
+        multi_select: false,
+        custom_option_index: None,
+        queued: None,
+        steps: Vec::new(),
+        fallback: Some(true),
+        answer_status: Some(REFERENCE_PROMPT_TERMINAL_ONLY.to_string()),
+    }
 }
 
 /// Is a prompt open on this pane? The typing gate's one question.
@@ -1080,8 +1116,10 @@ pub fn reference_open_prompt(
     if let Some(prompt) = detect_reference_prompt_in_session(agent, screen, session) {
         return Some(ReferenceOpenPrompt::Card(Box::new(prompt)));
     }
-    (omo_runtime_agent(agent) && omo_dialog_on_screen(screen))
-        .then_some(ReferenceOpenPrompt::Unreadable)
+    (omo_runtime_agent(agent) && omo_dialog_on_screen(screen)).then(|| {
+        let revision = crate::screen::reference_screen_revision(0, 0, screen);
+        ReferenceOpenPrompt::Unreadable(Box::new(terminal_only_prompt(agent, &revision)))
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

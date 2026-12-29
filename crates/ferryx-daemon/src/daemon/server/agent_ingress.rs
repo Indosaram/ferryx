@@ -895,6 +895,10 @@ impl DaemonServer {
                 })
                 .and_then(|observation| observation.last_action);
             let session_id = state.session_id.clone();
+            // Stored first: the publish makes the observer read the pane's dialog again.
+            if let Some(pending) = line.as_ref().and_then(|line| line.permissions.clone()) {
+                self.remote_state.agent_events.set_permissions(&session_id, pending);
+            }
             states.publish_canonical_with_action(state, last_action);
             if let Some(current) = states.current(&session_id) {
                 self.remote_state.agent_events.set_provider_session_id(

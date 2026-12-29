@@ -7522,7 +7522,7 @@ export const RemoteHostConnection: React.FC<{
       Boolean(chatAgentType) &&
       chatReferenceTarget !== null,
     targetKey: chatTargetKey,
-    loadImage: async (image: ReferenceImageRef, signal: AbortSignal): Promise<ReferenceImageResponse | null> => {
+    loadImage: async (image: ReferenceImageRef, signal: AbortSignal, original: boolean): Promise<ReferenceImageResponse | null> => {
       const live = chatTargetRef.current;
       const sessionId = chatSessionIdRef.current;
       const bearer = chatTokenRef.current;
@@ -7530,6 +7530,7 @@ export const RemoteHostConnection: React.FC<{
       if (!live || !sessionId || !bearer || !registryId || signal.aborted) return null;
       const params = new URLSearchParams(referenceChatReadQuery(live, canonicalReferenceRegistryId(registryId)));
       params.set("ref", image.ref);
+      if (!original) params.set("thumbnail", "true");
       const path = `${referenceChatRoute(sessionId, "image")}?${params.toString()}`;
       const response = await remoteFetch(chatBaseUrlRef.current, path, {
         headers: { Authorization: `Bearer ${bearer}` },
@@ -7542,6 +7543,7 @@ export const RemoteHostConnection: React.FC<{
         mediaType: typeof body.mediaType === "string" && body.mediaType ? body.mediaType : image.mediaType,
         contentBase64: body.contentBase64,
         byteLength: typeof body.byteLength === "number" ? body.byteLength : 0,
+        thumbnail: body.thumbnail === true,
       };
     },
   });

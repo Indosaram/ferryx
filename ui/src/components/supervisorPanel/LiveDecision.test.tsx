@@ -67,6 +67,21 @@ describe('LiveDecision', () => {
     expect(screen.getByTestId('decision-card-error')).toHaveTextContent(STALE_DECISION_MESSAGE);
   });
 
+  it('takes a reply of several lines and shows a command of several lines in full', async () => {
+    const panel = actions();
+    const command = 'Command: $ git fetch\ngit push --force origin main';
+    render(<LiveDecision decision={{ ...approval, command }} actions={panel} />);
+    expect(screen.getByRole('button', { name: 'Collapse the command' }).textContent).toBe(command);
+    const field = screen.getByRole('textbox', { name: 'Deny with feedback Release notes' });
+    expect(field.tagName).toBe('TEXTAREA');
+    fireEvent.change(field, { target: { value: 'not main\nuse a branch' } });
+    fireEvent.keyDown(field, { key: 'Enter', shiftKey: true });
+    expect(panel.reply).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: 'Enter' });
+    await sendQueuedNow();
+    expect(panel.reply).toHaveBeenCalledWith(target, 'not main\nuse a branch');
+  });
+
   it('offers no reply field where the surface cannot send text', () => {
     render(<LiveDecision decision={approval} actions={actions({ reply: undefined })} />);
     expect(screen.queryByRole('textbox')).toBeNull();
