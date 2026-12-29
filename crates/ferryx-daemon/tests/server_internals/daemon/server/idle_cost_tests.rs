@@ -109,7 +109,8 @@ async fn an_unknown_answer_asks_for_two_more_listings_and_no_more() {
             .unwrap_or_else(|_| panic!("listing {listing} of a pane with an unknown foreground"))
             .unwrap();
     }
-    // The absence of a listing is the behavior under test: observed over a window longer than
+    // This pane's output does not pass through the hub, so a late prompt wakes nothing. The
+    // absence of a listing is the behavior under test: observed over a window longer than
     // the 2 s between two listings of one pane.
     assert!(
         tokio::time::timeout(Duration::from_secs(5), listed.recv())
