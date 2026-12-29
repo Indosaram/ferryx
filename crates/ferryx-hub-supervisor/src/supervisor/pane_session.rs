@@ -1123,9 +1123,8 @@ impl PaneSessions {
                 }
             }
         }
-        let seed = self.seed(row).await?;
         let launch = PaneLaunch {
-            prompt: Some(seed),
+            prompt: self.seed(row).await?,
             ..base
         };
         match self.launch(row, launch, attempt_error.is_none()).await {
@@ -1206,8 +1205,9 @@ impl PaneSessions {
     }
 
     /// What a new conversation of `row` starts with: the session's recent exchange and, for the
-    /// owner's sessions alone, the open task records.
-    async fn seed(&self, row: &SessionRow) -> Result<String, SessionError> {
+    /// owner's sessions alone, the open task records. `None` when there is nothing to carry (a new
+    /// install): the conversation then starts with the next message itself.
+    async fn seed(&self, row: &SessionRow) -> Result<Option<String>, SessionError> {
         let exchange: Vec<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT sender, text, json_extract(result_json, '$.text') FROM (
                  SELECT sender, text, result_json, seq FROM supervisor_messages
@@ -1220,19 +1220,24 @@ impl PaneSessions {
         .bind(SEED_MESSAGES)
         .fetch_all(&self.pool)
         .await?;
+        let tasks = if row.kind == SessionKind::Owner {
+            super::pane_context::task_lines(&self.pool)
+                .await
+                .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?
+        } else {
+            Vec::new()
+        };
+        if tasks.is_empty() && exchange.is_empty() {
+            return Ok(None);
+        }
         let mut seed = String::from(
             "This is a new conversation of a supervisor session that ran before. Do not act on \
              anything below by itself: it is what the session knew. Wait for the next message.\n",
         );
-        if row.kind == SessionKind::Owner {
-            let tasks = super::pane_context::task_lines(&self.pool)
-                .await
-                .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
-            if !tasks.is_empty() {
-                seed.push_str("\nOpen tasks:\n");
-                for (goal, line) in tasks {
-                    seed.push_str(&format!("- {goal}: {line}\n"));
-                }
+        if !tasks.is_empty() {
+            seed.push_str("\nOpen tasks:\n");
+            for (goal, line) in tasks {
+                seed.push_str(&format!("- {goal}: {line}\n"));
             }
         }
         if !exchange.is_empty() {
@@ -1244,7 +1249,7 @@ impl PaneSessions {
                 }
             }
         }
-        Ok(seed)
+        Ok(Some(seed))
     }
 
     /// The folder `row`'s pane works in (R2A-2). An owner session keeps its own; a channel,
