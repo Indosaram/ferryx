@@ -776,6 +776,10 @@ pub struct AgentEventBus {
     machine_events: Mutex<Option<Arc<dyn MachineEventSink>>>,
     local_sequence: Mutex<u64>,
     inputs: Mutex<InputLedger>,
+    /// Per pane, the reading a turn-over proof covers: the agent reported itself working, but the
+    /// transcript shows that turn ended, so it takes input while only background work goes on
+    /// ([`AgentEventBus::note_turn_over`]).
+    turn_over: Mutex<HashMap<String, i64>>,
     /// How often the per-session readers (`latest`, `state_of`) took the log lock.
     #[cfg(any(test, feature = "test-support"))]
     reader_locks: std::sync::atomic::AtomicU64,
@@ -1000,6 +1004,7 @@ impl AgentEventBus {
             machine_events: Mutex::new(None),
             local_sequence: Mutex::new(0),
             inputs: Mutex::new(InputLedger::default()),
+            turn_over: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             reader_locks: std::sync::atomic::AtomicU64::new(0),
             instance: OnceLock::new(),
@@ -1420,6 +1425,39 @@ impl AgentEventBus {
 
     pub fn latest(&self, session_id: &str) -> Option<AgentObservation> {
         self.reader_log().latest.get(session_id).cloned()
+    }
+
+    /// Records that the turn behind `reading` (a working report of the agent's own) is over: the
+    /// agent's transcript ends it (its final answer, or the interrupt) and only work it left in
+    /// the background goes on. Agents such as maho keep reporting working while a background
+    /// shell or monitor runs, which held every message for as long as that work ran. The proof
+    /// covers that working episode (its `state_since_ms`), and the reading is sent again so every
+    /// waiter re-judges the pane.
+    pub fn note_turn_over(&self, reading: &AgentObservation) {
+        let Some(since) = reading.state_since_ms else {
+            return;
+        };
+        if reading.state != AgentControlState::Working
+            || reading.state_source != AgentStateSource::Provider
+        {
+            return;
+        }
+        let previous = self
+            .turn_over
+            .lock()
+            .insert(reading.session_id.clone(), since);
+        if previous != Some(since) {
+            let _ = self.tx.send(reading.clone());
+        }
+    }
+
+    /// Whether `reading` is a working report of a turn its transcript showed over
+    /// ([`Self::note_turn_over`]).
+    pub fn turn_over_covers(&self, reading: &AgentObservation) -> bool {
+        reading.state == AgentControlState::Working
+            && reading.state_source == AgentStateSource::Provider
+            && reading.state_since_ms.is_some()
+            && self.turn_over.lock().get(&reading.session_id) == reading.state_since_ms.as_ref()
     }
 
     /// The session's current state, without copying its reading.
