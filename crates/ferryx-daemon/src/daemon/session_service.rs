@@ -6309,7 +6309,7 @@ impl DaemonSessionService {
                 }
             }
         }
-        Ok(cwds
+        let mut panes: Vec<_> = cwds
             .into_iter()
             .map(
                 |(id, cwd)| ferryx_remote_gateway::machine_backend::WorkspacePane {
@@ -6319,10 +6319,15 @@ impl DaemonSessionService {
                         .descriptor(&id)
                         .map(|descriptor| descriptor.target.session_id),
                     id,
-                    cwd,
+                    cwd: cwd.filter(|cwd| !cwd.as_os_str().is_empty()),
+                    worktree_slug: None,
                 },
             )
-            .collect())
+            .collect();
+        if panes.iter().any(|pane| pane.cwd.is_none()) {
+            self.locate_ssh_panes(workspace_id, &mut panes).await;
+        }
+        Ok(panes)
     }
 
     /// Ends a pane of this daemon for a user and removes it from every layout.

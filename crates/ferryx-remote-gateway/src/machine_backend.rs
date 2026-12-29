@@ -238,8 +238,10 @@ pub struct MachineClose<'a> {
 /// A pane of one project, with or without a process.
 pub struct WorkspacePane {
     pub id: String,
-    /// Where the pane was opened; unknown for an SSH pane that only its durable record names.
+    /// Where the pane was opened. Unknown for an SSH pane whose target did not answer.
     pub cwd: Option<PathBuf>,
+    /// The managed worktree it was opened in, when its owner's list or a saved layout names one.
+    pub worktree_slug: Option<String>,
     /// The session of an SSH target's own daemon behind the pane, when it is known.
     pub owner_session_id: Option<String>,
 }

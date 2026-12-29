@@ -38,7 +38,7 @@ pub struct CloseIntent {
 
 impl CloseIntent {
     /// Whether a layout leaf named `id` shows the session being closed.
-    fn names(&self, id: &str) -> bool {
+    pub(super) fn names(&self, id: &str) -> bool {
         id == self.session_id
             || self.local_ids.iter().any(|local| local == id)
             || id == super::ssh_layouts::pending_id(&self.host_id, &self.session_id)

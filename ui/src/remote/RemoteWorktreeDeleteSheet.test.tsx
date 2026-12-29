@@ -102,7 +102,7 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     const send = vi.fn(async (_machineId: string | null, path: string, init: { method: "GET" | "DELETE"; body?: string }) => {
       calls.push({ path, method: init.method, body: init.body });
       return init.method === "GET"
-        ? { status: 200, body: JSON.stringify({ dirtyCount: 1, liveSessionIds: [], branchDeletion: { merged: true } }) }
+        ? { status: 200, body: JSON.stringify({ dirtyCount: 1, liveSessionIds: ["pane-1", "pane-2"], branchDeletion: { merged: true } }) }
         : { status: 204, body: "" };
     });
     const onDeleted = vi.fn();
@@ -119,7 +119,7 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     await waitFor(() => expect(onDeleted).toHaveBeenCalledTimes(1));
     const removal = calls.find((call) => call.method === "DELETE");
     expect(removal?.path).toBe("/api/v1/workspace/ssh-worktrees");
-    expect(JSON.parse(removal?.body ?? "null")).toEqual({ workspaceId: "ssh:abc", wsId: "ssh-abc", slug: "feat-x", destructive: true });
+    expect(JSON.parse(removal?.body ?? "null")).toEqual({ workspaceId: "ssh:abc", wsId: "ssh-abc", slug: "feat-x", destructive: true, sessionIds: ["pane-1", "pane-2"] });
   });
 
   it("names the terminals a delete ends and a lock held elsewhere", async () => {
@@ -133,5 +133,14 @@ describe("RemoteWorktreeDeleteSheet for an SSH worktree", () => {
     fireEvent.click(screen.getByTestId("delete-worktree-confirm"));
     expect((await screen.findByRole("alert")).textContent).toContain("another computer or window");
     expect(onDeleted).not.toHaveBeenCalled();
+  });
+
+  it("says why it cannot delete when a terminal's folder is unknown", async () => {
+    const send = vi.fn(async (_machineId: string | null, _path: string, _init: { method: "GET" | "DELETE" }) => (
+      { status: 409, body: JSON.stringify({ error: { code: "WORKTREE_PANES_UNKNOWN" } }) }));
+    render(<RemoteWorktreeDeleteSheet target={{ ...TARGET, workspaceId: "ssh:abc", wsId: "ssh-abc" }} send={send} onClose={vi.fn()} onDeleted={vi.fn()} />);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("nothing was closed or deleted");
+    expect((screen.getByTestId("delete-worktree-confirm") as HTMLButtonElement).disabled).toBe(true);
   });
 });

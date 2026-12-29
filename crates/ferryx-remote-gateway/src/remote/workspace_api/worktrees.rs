@@ -1,4 +1,5 @@
 use super::*;
+use crate::machine_backend::MachineServices;
 use crate::worktree::{CreateWorktreeOptions, WorkspaceRegistry, WorktreeError, WorktreeManager};
 use serde::Deserialize;
 
@@ -396,18 +397,42 @@ pub fn sessions(state: &RemoteGatewayState, path: &std::path::Path) -> Result<Ve
 /// the deletion, but one waiting for its restore would come back in a folder that is gone.
 async fn end_left_panes(services: Arc<MachineServices>, workspace: String, path: PathBuf) {
     let sessions = &services.sessions;
-    let ended = async {
-        for pane in sessions.workspace_panes(&workspace).await? {
-            let cwd = pane.cwd.as_deref();
-            if cwd.is_some_and(|cwd| path_is_within_worktree(cwd, &path)) {
-                sessions.end_pane(&pane.id).await?;
-            }
+    let mut panes = match sessions.workspace_panes(&workspace).await {
+        Ok(panes) => panes,
+        Err(error) => {
+            tracing::warn!(%error, "panes of a deleted worktree are left open");
+            return;
         }
-        Ok::<_, String>(())
     };
-    if let Err(error) = ended.await {
-        tracing::warn!(%error, "panes of a deleted worktree are left open");
+    panes.retain(|pane| {
+        let cwd = pane.cwd.as_deref();
+        cwd.is_some_and(|cwd| path_is_within_worktree(cwd, &path))
+    });
+    let ids: Vec<String> = panes.into_iter().map(|pane| pane.id).collect();
+    close_each(&ids, |id| sessions.end_pane(id)).await;
+}
+
+/// Gives every pane its close even when another one fails. False when any of them did.
+pub(super) async fn close_each<'a, F>(
+    panes: &'a [String],
+    mut close: impl FnMut(&'a str) -> F,
+) -> bool
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let mut closes = Vec::with_capacity(panes.len());
+    for id in panes {
+        closes.push(close(id));
     }
+    let mut all = true;
+    let answers = futures_util::future::join_all(closes).await;
+    for (id, answer) in panes.iter().zip(answers) {
+        if let Err(error) = answer {
+            tracing::warn!(session_id = %id, %error, "a pane of a deleted worktree could not be closed");
+            all = false;
+        }
+    }
+    all
 }
 
 pub async fn read(

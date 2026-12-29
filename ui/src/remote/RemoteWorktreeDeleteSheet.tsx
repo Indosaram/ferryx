@@ -31,7 +31,7 @@ export type WorktreeSend = (
 type Preview = {
   readonly revision: unknown;
   readonly dirtyCount: number | null;
-  readonly liveSessions: number;
+  readonly liveSessionIds: readonly string[];
   readonly branchMerged: boolean | null;
 };
 
@@ -58,6 +58,9 @@ const REFUSAL_COPY: Record<string, string> = {
 const SSH_REFUSAL_COPY: Record<string, string> = {
   WORKTREE_BUSY: "A terminal of another computer or window still uses this worktree. Close it there, then try again.",
   WORKTREE_LOCKED: "This worktree is locked on the SSH host. Unlock it there, then try again.",
+  WORKTREE_PANES_UNKNOWN: "Your computer can't tell where one of this project's terminals runs, so nothing was closed or deleted. Check that the SSH host is reachable, or close that terminal, then try again.",
+  WORKTREE_PANES_CHANGED: "The terminals in this worktree changed since you opened this sheet, so it wasn't deleted. Open it again to see them.",
+  WORKTREE_PANE_CLOSE_FAILED: "Some terminals in this worktree couldn't be closed, so it wasn't deleted. Check that the SSH host is reachable, then try again.",
 };
 
 function errorCode(body: string): string | null {
@@ -79,7 +82,8 @@ function parsePreview(body: string): Preview | null {
     return {
       revision: value.revision ?? null,
       dirtyCount: typeof value.dirtyCount === "number" ? value.dirtyCount : null,
-      liveSessions: Array.isArray(value.liveSessionIds) ? value.liveSessionIds.length : 0,
+      liveSessionIds: Array.isArray(value.liveSessionIds)
+        ? value.liveSessionIds.filter((id): id is string => typeof id === "string") : [],
       branchMerged: typeof branch?.merged === "boolean" ? branch.merged : null,
     };
   } catch (error) {
@@ -158,6 +162,11 @@ export function RemoteWorktreeDeleteSheet({
         if (!alive) return;
         const parsed = response && response.status === 200 ? parsePreview(response.body) : null;
         setPreview(parsed ? { kind: "ready", preview: parsed } : { kind: "unavailable" });
+        // An SSH delete stays blocked without this answer, so the reason is shown.
+        const code = parsed || !response || !target.workspaceId.startsWith("ssh:") ? null : errorCode(response.body);
+        if (code) {
+          setError(SSH_REFUSAL_COPY[code] ?? REFUSAL_COPY[code] ?? userFacingError({ status: response?.status, code }, { action: "check the worktree" }));
+        }
       })
       .catch((reason: unknown) => {
         console.warn("Worktree status read failed", reason);
@@ -170,7 +179,7 @@ export function RemoteWorktreeDeleteSheet({
 
   const ready = preview.kind === "ready" ? preview.preview : null;
   const dirty = ready?.dirtyCount ?? 0;
-  const live = ready?.liveSessions ?? 0;
+  const live = ready?.liveSessionIds.length ?? 0;
   const branchUnmerged = ready?.branchMerged === false;
   const ssh = target?.workspaceId.startsWith("ssh:") ?? false;
   const needsArchive = ssh ? dirty > 0 : retireCapable && (dirty > 0 || (deleteBranch && branchUnmerged));
@@ -193,6 +202,7 @@ export function RemoteWorktreeDeleteSheet({
           wsId: target.wsId,
           slug: target.slug,
           destructive: archiveConfirm,
+          sessionIds: ready?.liveSessionIds ?? [],
         } : {
           requestId: crypto.randomUUID(),
           workspaceId: target.workspaceId,

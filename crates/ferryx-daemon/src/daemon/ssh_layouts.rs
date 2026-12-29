@@ -16,9 +16,10 @@ use crate::paired_host::client::{
 use crate::paired_host::service::PairedHostService;
 use crate::remote::machine_protocol as m;
 use ferryx_foundation::ipc_error::IpcError;
-use ferryx_remote_gateway::machine_backend::MachineSpawnFailure;
+use ferryx_remote_gateway::machine_backend::{MachineSpawnFailure, WorkspacePane};
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -178,7 +179,125 @@ fn rename_backend_ids(tabs: &mut [m::SharedTab], names: &HashMap<String, String>
     }
 }
 
+/// `cwd` as the target means it. A session its owner started can name a directory relative to the
+/// repository, and the target's platform decides what is absolute, not this one's.
+fn target_path(repo_root: &str, cwd: &str) -> PathBuf {
+    let absolute = cwd.starts_with(['/', '\\']) || cwd.as_bytes().get(1) == Some(&b':');
+    if absolute {
+        return PathBuf::from(cwd);
+    }
+    let relative = cwd.strip_prefix("./").unwrap_or(cwd);
+    if relative == "." {
+        return PathBuf::from(repo_root);
+    }
+    PathBuf::from(format!(
+        "{}/{relative}",
+        repo_root.trim_end_matches(['/', '\\'])
+    ))
+}
+
 impl DaemonSessionService {
+    /// Finds where the panes without a folder run: in the session list of the daemon behind them,
+    /// else in the layout they were saved in. After a restart of this daemon, and for a pane
+    /// adopted from another desktop, nothing here recorded it. A pane that is being closed, or
+    /// that its target's complete list no longer has, is over and left out; one that stays
+    /// unknown keeps no folder.
+    pub(super) async fn locate_ssh_panes(
+        &self,
+        workspace_id: &str,
+        panes: &mut Vec<WorkspacePane>,
+    ) {
+        let closing = self.close_intents().await;
+        panes.retain(|pane| !closing.iter().any(|intent| intent.names(&pane.id)));
+        let (store, workspace) = (self.ssh_store_path.clone(), workspace_id.to_owned());
+        let repo_root = ferryx_foundation::blocking::run_blocking(move || {
+            crate::ssh::projects::resolve(&store, &workspace)
+        })
+        .await
+        .ok()
+        .map(|(project, _)| project.repo_root);
+        let service = self.paired_hosts.lock().clone();
+        let mut lists: HashMap<(String, u64), Option<Arc<m::Sessions>>> = HashMap::new();
+        let mut over = HashSet::new();
+        for pane in panes.iter_mut() {
+            if pane.cwd.is_some() {
+                continue;
+            }
+            let (Some(service), Some(descriptor)) = (
+                service.as_ref(),
+                self.terminal_service.paired().descriptor(&pane.id),
+            ) else {
+                continue;
+            };
+            let host = (descriptor.host_id, descriptor.generation.0);
+            let known = lists.get(&host).cloned();
+            let listed = match known {
+                Some(listed) => listed,
+                None => {
+                    let listed = crate::ssh::daemon_route::list_target_sessions(
+                        service,
+                        &host.0,
+                        descriptor.generation,
+                    )
+                    .await;
+                    lists.insert(host, listed.clone());
+                    listed
+                }
+            };
+            let Some(listed) = listed else {
+                continue;
+            };
+            let own = &descriptor.target.session_id;
+            let row = listed
+                .sessions
+                .iter()
+                .find(|row| row.target.session_id == *own)
+                .or_else(|| {
+                    listed.sessions.iter().find(|row| {
+                        row.continuity.as_ref().is_some_and(|continuity| {
+                            continuity.recovered_from.as_ref() == Some(own)
+                        })
+                    })
+                });
+            let Some(row) = row else {
+                if listed.completeness == m::Completeness::Complete
+                    && listed.unavailable_workspace_ids.is_empty()
+                {
+                    over.insert(pane.id.clone());
+                }
+                continue;
+            };
+            pane.owner_session_id = Some(row.target.session_id.clone());
+            pane.worktree_slug = row.worktree.as_ref().map(|worktree| worktree.slug.clone());
+            pane.cwd = repo_root
+                .as_deref()
+                .filter(|_| !row.cwd.is_empty())
+                .map(|root| target_path(root, &row.cwd));
+        }
+        panes.retain(|pane| !over.contains(&pane.id));
+
+        let saved = self.pane_continuity.layouts();
+        for layout in saved
+            .layouts
+            .iter()
+            .filter(|layout| layout.workspace_id == workspace_id)
+        {
+            // An external checkout travels as a digest, which names no folder.
+            let (cwd, slug) = match layout.worktree_key.as_deref() {
+                Some("main") => (repo_root.as_deref().map(PathBuf::from), None),
+                Some(key) => (None, key.strip_prefix("wt:").map(str::to_owned)),
+                None => (None, None),
+            };
+            let shown = backend_ids(&mut layout.tabs.clone());
+            for pane in panes.iter_mut().filter(|pane| {
+                pane.cwd.is_none() && pane.worktree_slug.is_none() && shown.contains(&pane.id)
+            }) {
+                pane.cwd.clone_from(&cwd);
+                pane.worktree_slug.clone_from(&slug);
+            }
+        }
+    }
+
     /// The daemon that owns the documents of `workspace_id`. Only a workspace that no paired host
     /// serves is kept here: a lookup that fails must not open a second writable copy.
     async fn ssh_target(&self, workspace_id: &str) -> Forwarded<Target> {

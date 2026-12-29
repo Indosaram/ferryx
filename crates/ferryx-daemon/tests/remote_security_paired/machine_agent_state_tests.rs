@@ -4648,3 +4648,334 @@ async fn ssh_layout_follows_a_target_pane_that_has_no_process_yet() {
     fixture.close().await;
     outcome.unwrap();
 }
+
+/// An SSH host whose commands run on this machine: `ssh` is a script that answers for its name only.
+#[cfg(unix)]
+const LOCAL_SSH_HOSTNAME: &str = "ssh-worktree-target.invalid";
+
+#[cfg(unix)]
+fn run_ssh_commands_here() {
+    use std::os::unix::fs::PermissionsExt;
+    ferryx_ssh::exec::SSH_PROGRAM_FOR_TEST.get_or_init(|| {
+        // Every test of the process shares the script, so it is never removed.
+        let script = tempfile::tempdir().unwrap().keep().join("ssh");
+        let text = r#"#!/bin/sh
+socket=
+for arg; do
+  case "$arg" in ControlPath=*) socket=${arg#ControlPath=} ;; esac
+done
+case "$1" in
+  -M) : > "$socket"; exit 0 ;;
+  -O) exit 0 ;;
+esac
+while [ $# -gt 2 ]; do shift; done
+[ "$1" = "HOST" ] || exit 255
+exec sh -c "$2"
+"#;
+        std::fs::write(&script, text.replace("HOST", LOCAL_SSH_HOSTNAME)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    });
+}
+
+/// The worktree `feat` of an SSH project, and the phone's route on the desktop that shows it.
+#[cfg(unix)]
+struct SshCheckout {
+    host: crate::paired_host::inventory::HostView,
+    desktop: DaemonServer,
+    ssh_id: String,
+    remote_id: String,
+    path: std::path::PathBuf,
+    url: String,
+    token: String,
+}
+
+#[cfg(unix)]
+impl SshCheckout {
+    async fn new(fixture: &Fixture, root: &Path) -> anyhow::Result<Self> {
+        run_ssh_commands_here();
+        let repo = ssh_target_project(root);
+        let path = repo.join(".ferryx-worktrees/ssh-ab/feat");
+        let checkout = path.to_string_lossy().into_owned();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+            vec![
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "ferryx/ssh-ab/feat",
+                &checkout,
+            ],
+        ] {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(&args)
+                .output()?;
+            anyhow::ensure!(done.status.success(), "git {args:?}: {done:?}");
+        }
+
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &repo).await?;
+        // The host stays unlinked: its layouts are the ones this desktop saved.
+        let (desktop, ssh_id) = ssh_desktop(fixture, &root.join("phone-desktop"), &repo);
+        let store = desktop.session_service().ssh_store_path_for_test();
+        let hosts = std::fs::read_to_string(&store)?;
+        std::fs::write(&store, hosts.replace("target.invalid", LOCAL_SSH_HOSTNAME))?;
+
+        let state = Arc::clone(desktop.remote_state());
+        *state.ssh_store_path.write() = Some(store);
+        let pin = state
+            .auth_manager
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "phone")
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!(
+            "http://{}/api/v1/workspace/ssh-worktrees",
+            listener.local_addr()?
+        );
+        let router = crate::remote::server::create_remote_router(state);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok(Self {
+            host,
+            desktop,
+            ssh_id,
+            remote_id,
+            path,
+            url,
+            token,
+        })
+    }
+
+    /// A pane of the project on `target`, as a restart of this daemon leaves it: nothing but its
+    /// descriptor and the project it belongs to.
+    async fn restarted_pane(&self, target: m::RemoteTerminalTarget) -> anyhow::Result<String> {
+        let terminal = self.desktop.terminal_service();
+        let proxy = Proxy::new(
+            Descriptor {
+                host_id: self.host.host_id.clone(),
+                generation: self.host.generation,
+                target,
+                after_sequence: None,
+            },
+            terminal.output_hub().clone(),
+        )
+        .map_err(|error| anyhow::anyhow!("proxy: {error:?}"))?;
+        let id = terminal
+            .paired()
+            .install(proxy)
+            .map_err(anyhow::Error::msg)?;
+        let sessions = self.desktop.session_service();
+        sessions.record_ssh_paired_pane_for_test(&id, &self.ssh_id);
+        terminal
+            .paired()
+            .detach(&id)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        sessions.forget_in_memory_ownership_for_test(&id);
+        Ok(id)
+    }
+
+    /// A terminal on the host in `cwd` of the project, and this desktop's restarted pane of it.
+    async fn terminal_in(
+        &self,
+        fixture: &Fixture,
+        cwd: Option<&str>,
+    ) -> anyhow::Result<(String, String)> {
+        let created = MachineClient::new()
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: self.host.host_id.clone(),
+                    generation: self.host.generation,
+                    operation: Operation::CreateSession {
+                        request: m::CreateSessionRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id: self.remote_id.clone(),
+                            worktree: None,
+                            worktree_path: None,
+                            cols: 80,
+                            rows: 24,
+                            inherit_from_session_id: None,
+                            cwd_relative: cwd.map(str::to_owned),
+                            startup: m::Startup::Shell,
+                            shell: None,
+                            opener: None,
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+        let OperationResult::CreateSession(session) = created.result else {
+            anyhow::bail!("expected a session, got {:?}", created.result);
+        };
+        let remote = session.target.session_id.clone();
+        Ok((self.restarted_pane(session.target).await?, remote))
+    }
+
+    async fn answer(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let response = request.bearer_auth(&self.token).send().await?;
+        let status = response.status().as_u16();
+        let body = response.text().await?;
+        Ok((status, serde_json::from_str(&body).unwrap_or_default()))
+    }
+
+    async fn status(&self) -> anyhow::Result<(u16, serde_json::Value)> {
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let query = [
+            ("workspaceId", self.ssh_id.as_str()),
+            ("wsId", "ssh-ab"),
+            ("slug", "feat"),
+        ];
+        self.answer(client.get(format!("{}/status", self.url)).query(&query))
+            .await
+    }
+
+    async fn delete(&self, named: &[&str]) -> anyhow::Result<(u16, serde_json::Value)> {
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let body = serde_json::json!({
+            "workspaceId": self.ssh_id,
+            "wsId": "ssh-ab",
+            "slug": "feat",
+            "destructive": false,
+            "sessionIds": named,
+        });
+        self.answer(client.delete(&self.url).body(body.to_string()))
+            .await
+    }
+}
+
+#[cfg(unix)]
+const FEAT: Option<&str> = Some(".ferryx-worktrees/ssh-ab/feat");
+
+/// Two restarted panes hold the checkout. The status names both and no pane elsewhere, a delete
+/// that names one of them ends none, and the confirmed one ends exactly those two.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_phones_ssh_delete_names_and_ends_every_pane_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let checkout = SshCheckout::new(&fixture, root.path()).await?;
+        let (first, first_remote) = checkout.terminal_in(&fixture, FEAT).await?;
+        let (second, second_remote) = checkout.terminal_in(&fixture, FEAT).await?;
+        let (elsewhere, elsewhere_remote) = checkout.terminal_in(&fixture, None).await?;
+        let running = || fixture.host.terminal_service().list_sessions();
+
+        let (status, shown) = checkout.status().await?;
+        anyhow::ensure!(status == 200, "{status}: {shown}");
+        let mut named: Vec<&str> = shown["liveSessionIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|id| id.as_str())
+            .collect();
+        named.sort_unstable();
+        let mut inside = [first.as_str(), second.as_str()];
+        inside.sort_unstable();
+        assert_eq!(named, inside);
+
+        let (status, refused) = checkout.delete(&[&first]).await?;
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(refused["error"]["code"], "WORKTREE_PANES_CHANGED");
+        for remote in [&first_remote, &second_remote, &elsewhere_remote] {
+            assert!(running().contains(remote), "a refused delete ended a pane");
+        }
+        assert!(checkout.path.is_dir());
+
+        let (status, body) = checkout.delete(&named).await?;
+        assert_eq!(status, 204, "{body}");
+        assert!(!checkout.path.exists());
+        let left = running();
+        assert!(!left.contains(&first_remote) && !left.contains(&second_remote));
+        assert!(left.contains(&elsewhere_remote));
+        let paired = checkout.desktop.terminal_service();
+        assert!(paired.paired().descriptor(&elsewhere).is_some());
+        let durable = checkout
+            .desktop
+            .session_service()
+            .durable_ssh_panes_for_test();
+        assert_eq!(durable.keys().collect::<Vec<_>>(), [&elsewhere]);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// A pane whose host answers nothing refuses the delete before anything is closed, until the
+/// saved layout tells which worktree it was in.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_phones_ssh_delete_refuses_while_a_panes_folder_is_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let mut checkout = SshCheckout::new(&fixture, root.path()).await?;
+        let (known, known_remote) = checkout.terminal_in(&fixture, FEAT).await?;
+        let reachable = std::mem::replace(
+            &mut checkout.host.host_id,
+            "https://relay.invalid/host/forgotten".into(),
+        );
+        let lost = checkout
+            .restarted_pane(m::RemoteTerminalTarget {
+                machine_id: "forgotten".into(),
+                daemon_epoch: crate::scoped_contracts::Epoch(1),
+                session_id: uuid::Uuid::new_v4().to_string(),
+            })
+            .await?;
+        checkout.host.host_id = reachable;
+
+        for (status, body) in [
+            checkout.status().await?,
+            checkout.delete(&[&known, &lost]).await?,
+        ] {
+            assert_eq!(status, 409, "{body}");
+            assert_eq!(body["error"]["code"], "WORKTREE_PANES_UNKNOWN");
+        }
+        assert!(checkout.path.is_dir());
+        assert!(fixture
+            .host
+            .terminal_service()
+            .list_sessions()
+            .contains(&known_remote));
+        let sessions = checkout.desktop.session_service();
+        assert_eq!(sessions.durable_ssh_panes_for_test().len(), 2);
+
+        sessions
+            .put_layout_for(&checkout.ssh_id, Some("wt:feat"), 0, one_leaf(&lost))
+            .await
+            .map_err(|error| anyhow::anyhow!("layout: {error:?}"))?;
+        let (status, shown) = checkout.status().await?;
+        assert_eq!(status, 200, "{shown}");
+        let named = shown["liveSessionIds"].as_array().unwrap();
+        assert_eq!(named.len(), 2, "{shown}");
+        assert!(named.contains(&lost.as_str().into()) && named.contains(&known.as_str().into()));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
