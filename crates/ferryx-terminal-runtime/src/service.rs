@@ -2330,11 +2330,14 @@ mod paste_cancel_tests {
     }
 
     /// Drives `paste` only on its own wakeups until it is parked on a master the kernel reports
-    /// unwritable (the tty input queue is full): `Ok(None)`, or until it finishes: `Ok(Some(out))`.
+    /// unwritable (the tty input queue is full) or `full` says so: `Ok(None)`, or until it
+    /// finishes: `Ok(Some(out))`. The kernel may move bytes on right after it refused a write, so
+    /// the master polls writable again, but wakes the writer only once the program reads.
     #[cfg(target_os = "linux")]
     async fn drive_until_parked<F>(
         paste: &mut std::pin::Pin<Box<F>>,
         master_fd: i32,
+        full: impl Fn() -> bool,
     ) -> Result<Option<F::Output>, ()>
     where
         F: std::future::Future,
@@ -2353,7 +2356,7 @@ mod paste_cancel_tests {
             std::time::Duration::from_secs(30),
             std::future::poll_fn(|cx| match paste.as_mut().poll(cx) {
                 Poll::Ready(out) => Poll::Ready(Some(out)),
-                Poll::Pending if !writable() => Poll::Ready(None),
+                Poll::Pending if !writable() || full() => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             }),
         )
@@ -2392,7 +2395,11 @@ mod paste_cancel_tests {
                 .await
         });
         let parked = if ready {
-            drive_until_parked(&mut paste, master_fd).await
+            // More than the 4096 bytes the line discipline holds for a program that reads nothing.
+            let key = (id.clone(), registered.clone());
+            let accepted = Arc::clone(&service.pastes.records.lock()[&key].accepted);
+            let full = || accepted.load(std::sync::atomic::Ordering::Acquire) > 4096;
+            drive_until_parked(&mut paste, master_fd, full).await
         } else {
             Err(())
         };
@@ -2495,7 +2502,7 @@ mod paste_cancel_tests {
                 .await
         });
         let parked = if ready {
-            drive_until_parked(&mut paste, master_fd).await
+            drive_until_parked(&mut paste, master_fd, || false).await
         } else {
             Err(())
         };
