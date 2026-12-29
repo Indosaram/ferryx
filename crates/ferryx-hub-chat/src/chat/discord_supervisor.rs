@@ -84,11 +84,15 @@ impl MessageFacts {
             .is_some_and(|snapshots| !snapshots.is_empty());
         let replied = data.get("referenced_message").and_then(|replied| {
             let author = replied.pointer("/author/id").and_then(Value::as_str)?;
-            if bot.as_deref() == Some(author) {
-                return None;
-            }
             let text = replied.get("content").and_then(Value::as_str)?;
-            Some((format!("<@{author}>"), text.to_owned()))
+            // A post of this bot is quoted too: a scheduled report the hub posted is not in the
+            // session's conversation.
+            let author = if bot.as_deref() == Some(author) {
+                super::intake::OWN_POST_AUTHOR.to_owned()
+            } else {
+                format!("<@{author}>")
+            };
+            Some((author, text.to_owned()))
         });
         Self {
             mentions_bot,
@@ -335,6 +339,7 @@ async fn submit(
         text,
         reply_to: inbound.reply_to_message_id.clone(),
         cwd,
+        forwarded: facts.forwarded,
     })
     .await;
     match submitted {

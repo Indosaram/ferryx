@@ -1038,17 +1038,16 @@ impl Telegram {
                             owner_authored,
                         } => (prompt, owner_authored),
                     };
-                let replied = reply_to
-                    .as_ref()
-                    .filter(|replied| {
-                        replied.from_id.map(|id| id.to_string()).as_deref() != Some(bot.as_str())
-                    })
-                    .map(|replied| {
-                        let author = replied
-                            .from_id
-                            .map_or_else(|| "someone".to_owned(), |id| format!("user {id}"));
-                        (author, replied.text.clone())
-                    });
+                // A post of this bot is quoted too: a scheduled (cron) report or a notice the hub
+                // posted is not in the session's conversation, and "fix it" must say what.
+                let replied = reply_to.as_ref().map(|replied| {
+                    let author = match replied.from_id {
+                        Some(id) if id.to_string() == bot => super::intake::OWN_POST_AUTHOR.to_owned(),
+                        Some(id) => format!("user {id}"),
+                        None => "someone".to_owned(),
+                    };
+                    (author, replied.text.clone())
+                });
                 if let Some(notice) = reply_to.filter(|_| owner_authored) {
                     if let Err(error) = name_notice(&self.pool, &bot, &chat, &notice).await {
                         tracing::warn!(%error, "a notice stored without its bot was not read");
@@ -1183,6 +1182,7 @@ impl Telegram {
             ),
             reply_to: message.reply_to.clone(),
             cwd: None,
+            forwarded: !message.owner_authored,
         })
         .await;
         match submitted {
@@ -1798,6 +1798,11 @@ impl ChannelAdapter for TelegramAdapter {
 
     fn owner_words_teach(&self) -> bool {
         false
+    }
+
+    /// A group's chat id is negative; a private chat's is the user's own id.
+    fn is_private(&self, chat: &str) -> bool {
+        !chat.is_empty() && !chat.starts_with('-')
     }
 
     fn available(&self) -> bool {
@@ -3210,7 +3215,7 @@ pub mod stub_tests {
                     .unwrap();
                 let mut update = yes_to(123_456, 0, text);
                 update["message"]["date"] = json!(chrono::Utc::now().timestamp() - 60);
-                let (base, _) = serve_stub(vec![(
+                let (base, calls) = serve_stub(vec![(
                     "getUpdates",
                     vec![(200, json!({"ok": true, "result": [update]}))],
                 )])
@@ -3220,7 +3225,11 @@ pub mod stub_tests {
                     telegram.poll_once(&Api::current().unwrap()).await.unwrap()
                 })
                 .await;
-                assert_eq!(turns.len(), taken, "{text}");
+                // A message that is no notice reply goes to the supervisor's route at once, not
+                // into the notice queue; without a running supervisor it is answered with the
+                // refusal. Taken again = handed on, so exactly one answer; skipped = none.
+                assert!(turns.is_empty(), "{text}");
+                assert_eq!(calls_of(&calls, "sendMessage").len(), taken, "{text}");
             }
         }
 

@@ -60,6 +60,28 @@ pub fn strip_reply(text: &str) -> (String, Vec<ExtractedClaim>) {
     }
 }
 
+/// Records the claims of a supervisor reply posted to `session` (the raw text, markers still in)
+/// and re-measures each allowed one after [`delay`], as omo did for its Slack replies. Only
+/// Slack has the correction post, so the claims of a reply elsewhere go with their markers.
+pub async fn measure_reply(pool: &SqlitePool, session: &super::session::SessionKey, reply: &str) {
+    if session.platform != super::slack::PLATFORM {
+        return;
+    }
+    let (_, claims) = strip_reply(reply);
+    if claims.is_empty() {
+        return;
+    }
+    let target = Target {
+        session_key: session.storage_key(),
+        channel: session.channel_id.clone(),
+        thread: session.thread_id.clone(),
+        cwd: crate::hub_env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    };
+    record_and_schedule(pool, &target, claims, delay()).await;
+}
+
 /// Where a correction goes.
 #[derive(Clone, Debug)]
 pub struct Target {

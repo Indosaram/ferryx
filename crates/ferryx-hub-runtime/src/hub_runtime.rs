@@ -30,14 +30,18 @@ pub mod chat_seams;
 pub mod chat_tokens;
 pub use chat_tokens::chat_token_request;
 pub mod group_holder;
+pub mod legacy_chat_outbox;
 pub mod memory_sync;
 
-/// Daemon start, every lease role: opens this machine's memory store and starts the memory
-/// exchange driver for the daemon's lifetime.
+/// Daemon start, every lease role: opens this machine's memory store, starts the memory
+/// exchange driver for the daemon's lifetime and hands on sends an earlier build queued.
 pub fn spawn_chat_runtime(state: &Arc<RemoteGatewayState>) {
     // Held weakly, as every other task the daemon starts with its gateway: a dropped daemon
     // drops its gateway (and the machine services the parent-notice watcher waits on).
     memory_sync::register_gateway(Arc::downgrade(state));
+    // A test daemon never reads the real data dir's outbox files.
+    #[cfg(not(any(test, feature = "test-support")))]
+    legacy_chat_outbox::spawn(Arc::downgrade(state));
     ferryx_foundation::task::spawn(async move {
         if let Err(failure) = memory_sync::reload_active_bot().await {
             tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");

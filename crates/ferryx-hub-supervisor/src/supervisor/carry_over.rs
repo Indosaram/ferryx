@@ -310,13 +310,7 @@ fn private_place(adapter: &str, channel: Option<&str>) -> bool {
     let Some(channel) = channel.filter(|channel| !channel.is_empty()) else {
         return false;
     };
-    match adapter {
-        // A Telegram group's chat id is negative; a private chat's is the user's own id.
-        "telegram" => !channel.starts_with('-'),
-        // Slack names direct-message conversations `D...`.
-        "slack" => channel.starts_with('D'),
-        _ => false,
-    }
+    crate::chat::adapter::adapter_for(adapter).is_some_and(|messenger| messenger.is_private(channel))
 }
 
 /// The request id an owner request keeps: the app's own id, else the adapter's message id.

@@ -20,6 +20,8 @@ struct TestMessenger {
     abilities: Abilities,
     /// The daemon posts here through the outbox and attaches tables, as on Slack.
     primary: bool,
+    /// The messenger's rule for a one-person conversation.
+    private: fn(&str) -> bool,
 }
 
 pub(super) static MESSENGERS: &[&dyn ChannelAdapter] = &[
@@ -35,6 +37,7 @@ pub(super) static MESSENGERS: &[&dyn ChannelAdapter] = &[
             unit: LengthUnit::Bytes,
         },
         primary: true,
+        private: |chat| chat.starts_with('D'),
     },
     &TestMessenger {
         id: "discord",
@@ -48,6 +51,7 @@ pub(super) static MESSENGERS: &[&dyn ChannelAdapter] = &[
             unit: LengthUnit::Chars,
         },
         primary: false,
+        private: |_| false,
     },
     &TestMessenger {
         id: "telegram",
@@ -61,6 +65,7 @@ pub(super) static MESSENGERS: &[&dyn ChannelAdapter] = &[
             unit: LengthUnit::Utf16,
         },
         primary: false,
+        private: |chat| !chat.is_empty() && !chat.starts_with('-'),
     },
 ];
 
@@ -105,6 +110,10 @@ impl ChannelAdapter for TestMessenger {
     fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
         let platform = scope.channel_key.split_once(':')?.0;
         (platform == self.id).then_some(ScopeOwner::LiveTurn)
+    }
+
+    fn is_private(&self, chat: &str) -> bool {
+        (self.private)(chat)
     }
 
     fn available(&self) -> bool {

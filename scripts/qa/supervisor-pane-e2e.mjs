@@ -141,7 +141,7 @@ class Machine {
   async setup() {
     await this.call('git', { cwd: 'home', args: ['init', '-q', 'code/alpha'] });
     const dir = (await this.call('prepare')).dir;
-    await this.cli('supervisor', 'setup', '--owner', 'psl', '--project', 'ALPHA', '--repo-identity', 'github.com/psl-qa/alpha', '--host', 'local', '--git-common-dir', `${dir}/home/code/alpha/.git`, '--json');
+    await this.cli('supervisor', 'setup', '--owner', 'slack:TPSL:UPSLOWNER', '--project', 'ALPHA', '--repo-identity', 'github.com/psl-qa/alpha', '--host', 'local', '--git-common-dir', `${dir}/home/code/alpha/.git`, '--json');
     await this.cli('hub', 'start');
   }
   /** One owner message of the app; resolves with the reply text of its turn. */
@@ -221,8 +221,13 @@ async function slack({ channel, user = 'UPSLOWNER', type = 'im', text }) {
   const event = { type: 'event_callback', event_id: `Ev${run}${slackSequence}`, team_id: 'TPSL', event: { type: type === 'im' ? 'message' : 'app_mention', channel, channel_type: type, user, text, ts, event_ts: ts } };
   const { createHash } = await import('node:crypto');
   const token = createHash('sha256').update(SLACK.app).digest('hex').slice(0, 12);
-  const sent = await (await fetch(`http://127.0.0.1:${CHAT_PORT}/_qa/inject`, { method: 'POST', body: JSON.stringify({ token, payload: event }) })).json();
-  need(sent.sent === 1, `the hub holds ${sent.sent} Slack sockets`);
+  // A hub that just (re)started has not opened its Socket Mode connection yet: an event nobody
+  // receives is not delivered, so it is offered again until one socket takes it.
+  const sent = await until('a Slack socket of the hub', async () => {
+    const answer = await (await fetch(`http://127.0.0.1:${CHAT_PORT}/_qa/inject`, { method: 'POST', body: JSON.stringify({ token, payload: event }) })).json();
+    return answer.sent > 0 ? answer.sent : null;
+  }, 120);
+  need(sent === 1, `the hub holds ${sent} Slack sockets`);
 }
 const postedIn = (channel, marker, seconds = TURN_SECONDS) =>
   until(`a reply with ${marker} in ${channel}`, async () => (await posts()).find((body) => body.channel === channel && String(body.text ?? '').includes(marker)), seconds);
