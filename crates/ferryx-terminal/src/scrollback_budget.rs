@@ -441,35 +441,35 @@ mod tests {
     // expectations each is responsible for.
 
     #[test]
-    fn admission_limit_follows_the_budget_and_session_193_is_refused_by_name() {
+    fn admission_limit_follows_the_budget_and_one_more_session_is_refused_by_name() {
         let mut budget = ScrollbackBudget::new(DEFAULT_SCROLLBACK_BUDGET_BYTES);
         assert_eq!(budget.admission_limit(), MAX_CONCURRENT_SESSIONS);
-        assert_eq!(MAX_CONCURRENT_SESSIONS, 192);
+        assert_eq!(MAX_CONCURRENT_SESSIONS, 307);
 
-        for index in 0..192 {
+        for index in 0..307 {
             budget
                 .admit(&format!("s{index}"))
                 .expect("admit within limit");
         }
 
-        let error = budget.admit("s192").expect_err("session 193 is refused");
+        let error = budget.admit("s307").expect_err("session 308 is refused");
         assert!(
             matches!(
                 error,
-                PtyError::SessionCapacityExhausted { limit: 192, budget_bytes, min_session_bytes }
+                PtyError::SessionCapacityExhausted { limit: 307, budget_bytes, min_session_bytes }
                     if budget_bytes == DEFAULT_SCROLLBACK_BUDGET_BYTES
                         && min_session_bytes == MIN_SESSION_HISTORY_BYTES
             ),
             "expected a typed capacity refusal, got: {error:?}"
         );
         assert!(error.to_string().contains("SESSION_CAPACITY_EXHAUSTED"));
-        assert!(error.to_string().contains("192 concurrent sessions"));
-        assert_eq!(budget.live_sessions(), 192);
+        assert!(error.to_string().contains("307 concurrent sessions"));
+        assert_eq!(budget.live_sessions(), 307);
 
         // A reduced budget yields a proportionally lower limit, not an undefined state.
         assert_eq!(
             ScrollbackBudget::new(256 * 1024 * 1024).admission_limit(),
-            32
+            51
         );
     }
 
@@ -479,7 +479,7 @@ mod tests {
         // A lone session's share is the whole budget, held to the per-session cap.
         assert_eq!(budget.ceiling_bytes(), MAX_SESSION_HISTORY_BYTES);
         assert_eq!(
-            session_ceiling_bytes(DEFAULT_SCROLLBACK_BUDGET_BYTES, 192),
+            session_ceiling_bytes(DEFAULT_SCROLLBACK_BUDGET_BYTES, 307),
             MIN_SESSION_HISTORY_BYTES
         );
         assert_eq!(
@@ -488,10 +488,9 @@ mod tests {
         );
         // Below the cap the share is the budget divided by the live sessions.
         assert_eq!(
-            session_ceiling_bytes(DEFAULT_SCROLLBACK_BUDGET_BYTES, 48),
-            DEFAULT_SCROLLBACK_BUDGET_BYTES / 48
+            session_ceiling_bytes_within(1 << 30, 64, 1 << 20, 64 << 20),
+            16 << 20
         );
-        assert!(DEFAULT_SCROLLBACK_BUDGET_BYTES / 48 < MAX_SESSION_HISTORY_BYTES);
         // Below the floor the ceiling is the floor, and it always clears libghostty's default.
         assert_eq!(session_ceiling_bytes(1024, 4), MIN_SESSION_HISTORY_BYTES);
         assert!(session_ceiling_bytes(1024, 4) > super::super::native_scrollback_floor_bytes());

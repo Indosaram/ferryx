@@ -953,3 +953,80 @@ async fn an_attachment_that_falls_silent_is_detached_after_45_seconds() {
         ResumeReply::Accepted
     );
 }
+
+/// An upload writes no further than its channel's budget until the tunnel takes a frame, so many
+/// large images do not pile up in memory, and a dead tunnel fails the waiting writer.
+#[tokio::test]
+async fn a_client_writer_over_its_budget_waits_for_the_tunnel() {
+    let queue = FairQueue::new();
+    let chunk = vec![0u8; RELAY_MUX_SEGMENT];
+    let budget = || std::future::poll_fn(|cx| queue.poll_budget(1, cx));
+    let fill = || async {
+        while futures_util::poll!(std::pin::pin!(budget())).is_ready() {
+            assert!(queue.push_data(1, &chunk));
+        }
+    };
+    fill().await;
+    let mut waiting = Box::pin(budget());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert!(queue.pop_next().await.is_some());
+    assert!(tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("draining a frame wakes the writer"));
+
+    fill().await;
+    let mut waiting = Box::pin(budget());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    queue.mark_dead();
+    assert!(!tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("a dead queue wakes the writer"));
+}
+
+/// A client stream nobody reads is reset at its hard cap; the tunnel and its other streams go on.
+#[tokio::test]
+async fn an_unread_client_stream_is_reset_without_closing_the_tunnel() {
+    let (client_secure, mut host) = encrypted_pair().await;
+    let (mux, ()) = tokio::join!(
+        async {
+            RelayMuxClient::handshake(
+                client_secure,
+                Duration::from_secs(300),
+                Duration::from_secs(900),
+            )
+            .await
+            .expect("mux handshake")
+        },
+        async {
+            assert_eq!(host.recv_frame().await.unwrap(), RELAY_MUX_HELLO);
+            host.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+        }
+    );
+    let unread = mux.open_stream().unwrap();
+    let mut other = mux.open_stream().unwrap();
+    let exchange = async {
+        let chunk = vec![b'x'; RELAY_MUX_SEGMENT];
+        for _ in 0..CHANNEL_INBOUND_MAX / RELAY_MUX_SEGMENT + 8 {
+            host.send_frame(&encode_mux_frame(unread.channel, MuxKind::Data, &chunk))
+                .await
+                .unwrap();
+        }
+        host.send_frame(&encode_mux_frame(other.channel, MuxKind::Data, b"after"))
+            .await
+            .unwrap();
+        let mut received = [0u8; 5];
+        other.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"after");
+        loop {
+            let frame = host.recv_frame().await.unwrap();
+            if let Some((channel, MuxKind::Close, _)) = decode_mux_frame(&frame) {
+                assert_eq!(channel, unread.channel);
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), exchange)
+        .await
+        .expect("an unread stream must not block the tunnel");
+    assert!(mux.is_live());
+}

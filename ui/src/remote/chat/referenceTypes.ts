@@ -61,6 +61,8 @@ export interface ReferenceImageResponse {
   readonly mediaType: string;
   readonly contentBase64: string;
   readonly byteLength: number;
+  /** A preview of a larger picture; anything else, an older host's answer too, is the original. */
+  readonly thumbnail?: boolean;
 }
 
 /** Wire reply for `GET /api/v1/reference-chat/{sessionId}/workspace-files?q=&limit=`. */

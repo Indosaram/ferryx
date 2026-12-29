@@ -37,8 +37,11 @@ function safeRevokeObjectUrl(url: string | null | undefined): void {
 export interface UseReferenceImageCacheArgs {
   readonly enabled: boolean;
   readonly targetKey: string | null;
-  readonly loadImage: (image: ReferenceImageRef, signal: AbortSignal) => Promise<ReferenceImageResponse | null>;
+  readonly loadImage: (image: ReferenceImageRef, signal: AbortSignal, original: boolean) => Promise<ReferenceImageResponse | null>;
 }
+
+/** The preview of `image`, or with `original` the full picture; `null` until it has loaded. */
+export type ReferenceImageResolver = (image: ReferenceImageRef, original?: boolean) => string | null;
 
 /**
  * Resolves `ReferenceImageRef` items through an authenticated loader into bounded LRU `blob:`
@@ -51,13 +54,15 @@ export function useReferenceImageCache({
   enabled,
   targetKey,
   loadImage,
-}: UseReferenceImageCacheArgs): (image: ReferenceImageRef) => string | null {
+}: UseReferenceImageCacheArgs): ReferenceImageResolver {
   const [version, setVersion] = useState(0);
   const cacheRef = useRef<Map<string, string>>(new Map());
   const inFlightRef = useRef<Set<string>>(new Set());
   const failedRef = useRef<Set<string>>(new Set());
   /** The keys asked for since the render that first used `version`. */
   const requestedRef = useRef<{ version: number; keys: Set<string> }>({ version: 0, keys: new Set() });
+  /** Preview keys the host answered with the original picture. */
+  const wholeRef = useRef<Set<string>>(new Set());
   const abortRef = useRef<AbortController | null>(null);
   const loadImageRef = useRef(loadImage);
   loadImageRef.current = loadImage;
@@ -71,6 +76,7 @@ export function useReferenceImageCache({
     cacheRef.current.clear();
     inFlightRef.current.clear();
     failedRef.current.clear();
+    wholeRef.current.clear();
   }, []);
 
   useEffect(() => {
@@ -94,9 +100,11 @@ export function useReferenceImageCache({
   }, [version]);
 
   return useCallback(
-    (image: ReferenceImageRef): string | null => {
+    (image: ReferenceImageRef, original = false): string | null => {
       if (!enabled || !targetKey || !image.ref) return null;
-      const cacheKey = `${targetKey}\0${image.ref}`;
+      const previewKey = `${targetKey}\0${image.ref}`;
+      const wantsOriginal = original && !(wholeRef.current.has(previewKey) && cacheRef.current.has(previewKey));
+      const cacheKey = wantsOriginal ? `${previewKey}\0original` : previewKey;
       // `version` also refreshes the callback identity when a newly resolved blob lands.
       if (version > requestedRef.current.version) {
         requestedRef.current = { version, keys: new Set() };
@@ -116,7 +124,7 @@ export function useReferenceImageCache({
       if (!controller || controller.signal.aborted) return null;
       inFlightRef.current.add(cacheKey);
       void loadImageRef
-        .current(image, controller.signal)
+        .current(image, controller.signal, wantsOriginal)
         .then((response) => {
           inFlightRef.current.delete(cacheKey);
           if (controller.signal.aborted) return;
@@ -131,6 +139,7 @@ export function useReferenceImageCache({
             return;
           }
           cacheRef.current.set(cacheKey, objectUrl);
+          if (response.thumbnail !== true) wholeRef.current.add(cacheKey);
           setVersion((current) => current + 1);
         })
         .catch(() => {
