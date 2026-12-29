@@ -19,8 +19,9 @@ use crate::remote::state::RemoteGatewayState;
 
 pub(super) const ORCHESTRATION_ACTION: &str = "orchestration";
 
-/// Gives "stop everything" the agent host of the core's own turns. The owner's views list the
-/// agents that run in panes ([`harnesses`]), not this host's harnesses.
+/// Gives "stop everything" the harness host, which alone can stop a run an earlier build started
+/// on it. The owner's views list the agents that run in panes ([`harnesses`]), not this host's
+/// harnesses.
 pub fn install_orchestration_host(host: Arc<dyn AgentHost>) {
     owner_commands::install_agent_host(host);
 }

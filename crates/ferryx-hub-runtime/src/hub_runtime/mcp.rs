@@ -545,11 +545,6 @@ pub fn run_mcp(args: &[String]) -> i32 {
         eprintln!("ferryx mcp: {message}\nusage: ferryx-cli mcp [--bot <id>]");
         return 2;
     }
-    if let Some(credential) = crate::cli::core_tools::credential() {
-        return run_core_mcp(crate::cli::core_tools::CredentialSource::Environment(
-            credential,
-        ));
-    }
     let requested = crate::cli::supervisor_bots::named_bot();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

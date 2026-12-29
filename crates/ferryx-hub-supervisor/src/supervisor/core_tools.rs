@@ -20,8 +20,6 @@ use crate::supervisor::work_call::{
     parse_work_call, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
 
-/// The environment variable a thread's credential travels in.
-pub const CREDENTIAL_ENV: &str = "FERRYX_CORE_CREDENTIAL";
 /// The `core-tools` option naming the private file a pane session's credential is read from, at
 /// each call.
 pub const CREDENTIAL_FILE_FLAG: &str = "--credential-file";
@@ -282,40 +280,14 @@ pub fn install(handler: Arc<dyn WorkToolHandler>) {
     HUB.install(handler);
 }
 
-/// A secret for a new core thread. The caller keeps it in private storage, because the harness
-/// is handed the same value again whenever its runner is restarted.
+/// A secret for a pane session's tools. The caller keeps it in a private file the session's agent
+/// reads at each call.
 pub fn new_credential() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
-}
-
-/// Makes `credential` the only one of `scope`'s conversation; an earlier thread's ends.
-pub fn bind(credential: &str, scope: &ConversationScope, actor: &str) {
-    HUB.bind(credential, scope, actor);
-}
-
-/// Lets the conversation's credential act in the live turn `turn` until [`end_turn`].
-pub fn begin_turn(scope: &ConversationScope, turn: u64, grants: Grants) {
-    HUB.begin_turn(scope, turn, grants);
-}
-
-pub fn end_turn(turn: u64) {
-    HUB.end_turn(turn);
-}
-
-/// Tells the work handler that the core ran the turn `turn` of `scope` to its end
-/// ([`WorkToolHandler::finish_turn`]).
-pub async fn finish_turn(scope: &ConversationScope, turn: u64) {
-    HUB.finish_turn(scope, turn).await;
-}
-
-/// How `credential` is handed to a harness.
-pub fn tools(credential: &str) -> IssuedTools {
-    let env = vec![(CREDENTIAL_ENV.to_owned(), credential.to_owned())];
-    issued(Vec::new(), env)
 }
 
 /// How a pane session's credential, kept in the private file `file`, is handed to its agent:
@@ -436,7 +408,7 @@ impl Registry {
         self.state().panes.clone()
     }
 
-    /// [`finish_turn`] on this registry's handler.
+    /// [`WorkToolHandler::finish_turn`] on this registry's handler.
     pub async fn finish_turn(&self, scope: &ConversationScope, turn: u64) {
         let handler = self.state().handler.clone();
         if let Some(handler) = handler {
