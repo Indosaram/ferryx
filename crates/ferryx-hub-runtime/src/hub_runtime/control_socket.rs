@@ -138,10 +138,8 @@ pub const CONTROL_BIND_BOUND: std::time::Duration = std::time::Duration::from_se
 pub async fn control_ready(bound: std::time::Duration) -> bool {
     let mut listening = control_listening();
     serve_control();
-    matches!(
-        tokio::time::timeout(bound, listening.wait_for(|listening| *listening)).await,
-        Ok(Ok(_))
-    )
+    let ready = tokio::time::timeout(bound, listening.wait_for(|listening| *listening)).await;
+    matches!(ready, Ok(Ok(_)))
 }
 
 /// Answers the one control line of `stream`.
