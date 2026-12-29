@@ -1,13 +1,17 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMachineOffline, noteMachineFailure, onMachineReturned, resetMachineContactForTests, sshMachineKey } from "../lib/machineContact";
 import { OWNER_ENDED_REASON } from "../lib/paneContinuity";
-import type { RegisteredProject, TerminalSession } from "../lib/types";
+import { pairedRecoveryStatus } from "../lib/sshRecovery";
+import type { PairedSessionStatus, RegisteredProject, TerminalSession } from "../lib/types";
 import { watchSshPaneContact } from "./sshPaneContact";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
-import type { WorkspaceState } from "./workspaceStore";
+import { createInitialState, workspaceReducer, type WorkspaceAction, type WorkspaceState } from "./workspaceStore";
 
 const project: RegisteredProject = { workspaceId: "ssh:repo", repoRoot: "/srv/repo", gitRoot: "/srv/repo", target: { kind: "ssh", hostId: "build" } };
+const noAnswer = { code: "IO_ERROR", message: "SSH operation timed out", details: { stage: "transport" } };
+const listWorktrees = vi.fn<(workspaceId: string) => Promise<unknown>>();
 let stop = () => {};
+beforeEach(() => { listWorktrees.mockReset().mockRejectedValue(noAnswer); });
 afterEach(() => { stop(); clearWorkspaceSnapshot(); resetMachineContactForTests(); });
 
 function show(...states: NonNullable<TerminalSession["remoteConnectionState"]>[]) {
@@ -17,7 +21,7 @@ function show(...states: NonNullable<TerminalSession["remoteConnectionState"]>[]
 }
 
 it("takes an SSH machine as offline from the loss of its last connected pane until a pane is back", () => {
-  stop = watchSshPaneContact(() => [project]);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
   const isOffline = () => isMachineOffline(sshMachineKey("build"));
   show("reconnecting", "reconnecting");
   expect(isOffline()).toBe(false);
@@ -36,7 +40,7 @@ it.each<[string, Partial<TerminalSession>, boolean]>([
   ["no word of the machine", { remoteConnectionState: "reconnecting" }, true],
   ["a session the local daemon misses", { lifecycle: "exited", remoteConnectionState: undefined, remoteFailure: { kind: "missing", message: "" } }, true],
 ])("after the only SSH pane lost its connection, %s decides whether the machine is offline", (_name, after, offline) => {
-  stop = watchSshPaneContact(() => [project]);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
   show("connected");
   show("reconnecting");
   expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
@@ -47,7 +51,7 @@ it.each<[string, Partial<TerminalSession>, boolean]>([
 });
 
 it("takes the machine as offline for a second pane that drops after another one ended", () => {
-  stop = watchSshPaneContact(() => [project]);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
   const isOffline = () => isMachineOffline(sshMachineKey("build"));
   const ended = { id: "pane-0", backendSessionId: null, lifecycle: "exited", remoteConnectionState: "expired" };
   const other = (remoteConnectionState: string) => setWorkspaceSnapshot(project.workspaceId, { sessions: {
@@ -62,7 +66,7 @@ it("takes the machine as offline for a second pane that drops after another one 
 });
 
 it("takes no pane that was never connected for the loss of the machine after another one ended", () => {
-  stop = watchSshPaneContact(() => [project]);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
   show("connected");
   setWorkspaceSnapshot(project.workspaceId, { sessions: {
     "pane-0": { id: "pane-0", backendSessionId: null, lifecycle: "exited", remoteConnectionState: "expired" },
@@ -72,7 +76,7 @@ it("takes no pane that was never connected for the loss of the machine after ano
 });
 
 it("keeps a machine with a connected pane online when a listing there runs out of time", () => {
-  stop = watchSshPaneContact(() => [project]);
+  stop = watchSshPaneContact(() => [project], listWorktrees);
   const returned = vi.fn();
   const stopReturned = onMachineReturned(returned);
   const key = sshMachineKey("build");
@@ -85,4 +89,80 @@ it("keeps a machine with a connected pane online when a listing there runs out o
   show("reconnecting");
   expect(isMachineOffline(key)).toBe(true);
   stopReturned();
+});
+
+const pane = { sessionId: "pane-0", backendSessionId: "daemon-session:0" };
+const status = (paired: Partial<PairedSessionStatus>): WorkspaceAction => ({
+  type: "SESSION_REMOTE_STATUS",
+  status: pairedRecoveryStatus(pane.backendSessionId, { state: "expired", generation: 1, failure: null, ...paired }),
+});
+const refused = (message: string) => ({ kind: "disconnected" as const, message });
+
+/** Shows the only pane of the project as the real store leaves it after each action. */
+function openOnlyPane() {
+  let state: WorkspaceState = { ...createInitialState([], project.workspaceId), sessions: {
+    "pane-0": { id: "pane-0", workspaceId: project.workspaceId, cwd: "/srv/repo", backendSessionId: pane.backendSessionId, lifecycle: "running" } as TerminalSession,
+  } };
+  const apply = (action: WorkspaceAction) => {
+    state = workspaceReducer(state, action);
+    setWorkspaceSnapshot(project.workspaceId, state);
+  };
+  apply(status({ state: "connected" }));
+  return { apply, session: () => state.sessions["pane-0"] };
+}
+
+it.each<[string, WorkspaceAction]>([
+  ["the exit its machine tells", status({})],
+  ["an attach its machine refuses because the session is over", status({ failure: { kind: "expired", message: "SESSION_EXPIRED" } })],
+  ["an end its machine recorded", status({ failure: refused("SESSION_NOT_FOUND"), endedOnTarget: "ended" })],
+  ["a restore that failed", status({ failure: refused("SESSION_NOT_FOUND"), continuity: { state: "failed", owned: true } })],
+  ["the exit of an older owner", { type: "REMOTE_SESSION_EXITED", ...pane }],
+  ["the recorded end in the machine's list", { type: "REMOTE_SESSION_GONE", ...pane, endRecorded: true }],
+  ["another desktop that controls it", status({ state: "disconnected", failure: refused("CONTROL_CONFLICT") })],
+])("shows the machine as reachable after %s", (_name, end) => {
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const only = openOnlyPane();
+  only.apply(status({ state: "reconnecting" }));
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+  only.apply(end);
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
+  expect(listWorktrees).not.toHaveBeenCalled();
+});
+
+it("keeps the machine offline when the way to it fails for good", () => {
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  const only = openOnlyPane();
+  only.apply(status({ state: "reconnecting" }));
+  only.apply(status({ state: "disconnected", failure: { kind: "network", message: "No route to host" } }));
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+});
+
+it("takes an ended pane for the machine's answer while another one still waits", () => {
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  show("connected", "connected");
+  show("reconnecting", "reconnecting");
+  show("expired", "reconnecting");
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
+});
+
+it.each([["answers", true], ["does not answer", false]] as const)(
+  "asks a machine whose last lost pane was closed, and it %s", async (_name, isThere) => {
+    const answer = isThere ? Promise.resolve([]) : Promise.reject(noAnswer);
+    listWorktrees.mockReturnValue(answer);
+    stop = watchSshPaneContact(() => [project], listWorktrees);
+    show("connected");
+    show("reconnecting");
+    show();
+    expect(listWorktrees).toHaveBeenCalledExactlyOnceWith(project.workspaceId);
+    expect(isMachineOffline(sshMachineKey("build"))).toBe(true);
+    await answer.catch(() => undefined);
+    expect(isMachineOffline(sshMachineKey("build"))).toBe(!isThere);
+  });
+
+it("says nothing about a machine whose pane had ended before the first contact", () => {
+  stop = watchSshPaneContact(() => [project], listWorktrees);
+  show("reconnecting");
+  show("expired");
+  expect(isMachineOffline(sshMachineKey("build"))).toBe(false);
+  expect(listWorktrees).not.toHaveBeenCalled();
 });

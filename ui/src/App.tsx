@@ -2593,7 +2593,7 @@ function WorkspaceApp({
 
   // A pane or another project of the same SSH machine can notice its return first.
   useEffect(() => {
-    const stopWatching = watchSshPaneContact(() => projectsRef.current);
+    const stopWatching = watchSshPaneContact(() => projectsRef.current, listWorktrees);
     const stopReturned = onMachineReturned((key) => {
       const { target } = activeProjectRef.current;
       if (target?.kind === "ssh" && sshMachineKey(target.hostId) === key) retryRegistration(true);
