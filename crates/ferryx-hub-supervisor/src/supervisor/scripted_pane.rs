@@ -21,6 +21,7 @@ pub struct ScriptedPane {
     replies: Mutex<Vec<(String, String)>>,
     held: Mutex<Vec<String>>,
     failing: AtomicBool,
+    asked: tokio::sync::Notify,
     host: Arc<FakeHost>,
 }
 
@@ -40,6 +41,11 @@ impl ScriptedPane {
         self.lock(&self.held).push(marker.to_owned());
     }
 
+    /// Waits until a message is handed to the agent (one wait per message).
+    pub async fn asked(&self) {
+        self.asked.notified().await;
+    }
+
     /// Every later message fails.
     pub fn fail_runs(&self) {
         self.failing.store(true, Ordering::SeqCst);
@@ -50,6 +56,7 @@ impl ScriptedPane {
     }
 
     fn answer(&self, text: &str) -> Option<TurnOutcome> {
+        self.asked.notify_one();
         if self.lock(&self.held).iter().any(|marker| text.contains(marker)) {
             return None;
         }

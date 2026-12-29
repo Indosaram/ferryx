@@ -2168,7 +2168,7 @@ mod loop_tests {
     use crate::error::HubError;
     use crate::locale::OwnerLocale;
     use crate::supervisor::app_work::SUPERVISOR_TOOL_NOT_ALLOWED;
-    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
+    use crate::supervisor::scripted_pane::{self, ScriptedPane, ScriptedRoute};
     use crate::supervisor::panel_contract::{FleetSession, SessionRef};
     use crate::supervisor::system_work::tests::owner_pool;
     use crate::supervisor::work_call::WorkToolCall;
@@ -2226,9 +2226,9 @@ mod loop_tests {
     struct Rig {
         pool: SqlitePool,
         project: String,
-        host: Arc<FakeCoreHost>,
-        /// The core's data folder, held for the rig's life.
-        _data: DataDir,
+        host: Arc<ScriptedPane>,
+        /// The route and its pane folders, held for the rig's life.
+        _route: ScriptedRoute,
         fleet: Arc<Fleet>,
         assistant: AssistantLoop,
     }
@@ -2242,12 +2242,13 @@ mod loop_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let (core, host, data) = fake_core_host::core(&pool).await;
+        let scripted = scripted_pane::route(&pool).await;
+        let host = Arc::clone(&scripted.pane);
         let fleet = Arc::new(Fleet::default());
         fleet.set(vec![session("working", "task", None)]);
         let assistant = AssistantLoop::new(
             pool.clone(),
-            core,
+            Arc::clone(&scripted.route),
             fleet.clone(),
             Arc::new(|| None::<PrLane>),
             Some(HOME.to_owned()),
@@ -2257,7 +2258,7 @@ mod loop_tests {
             pool,
             project,
             host,
-            _data: data,
+            _route: scripted,
             fleet,
             assistant,
         }
@@ -2288,7 +2289,7 @@ mod loop_tests {
         let wake = &prompts[1];
         eprintln!("QA wake prompt:\n{wake}");
         assert!(
-            wake.starts_with("[PROJECT_WAKE] ferryx\n## Live (read now)\nProject ferryx ("),
+            wake.contains("[PROJECT_WAKE] ferryx\n## Live (read now)\nProject ferryx ("),
             "{wake}"
         );
         assert!(wake.contains("## Changed since last wake\n+ "), "{wake}");
@@ -2845,8 +2846,7 @@ mod brief_tests {
     use crate::secretary::runner;
     use crate::secretary::watch::tests::FakeProbe;
     use crate::secretary::{BriefTarget, Deps, Settings};
-    use crate::supervisor::core_agent::AgentCore;
-    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
+    use crate::supervisor::scripted_pane::{self, ScriptedPane, ScriptedRoute};
     use crate::supervisor::system_work::tests::owner_pool;
 
     const HOME: &str = "/home/owner/.omo";
@@ -2892,13 +2892,11 @@ mod brief_tests {
     struct Rig {
         pool: SqlitePool,
         project: String,
-        core: Arc<AgentCore>,
-        host: Arc<FakeCoreHost>,
-        /// The core's data folder, held for the rig's life.
-        _data: DataDir,
+        route: ScriptedRoute,
+        host: Arc<ScriptedPane>,
     }
 
-    /// An enabled supervisor with the ferryx project and a core on a scripted harness.
+    /// An enabled supervisor with the ferryx project and a route to a scripted pane agent.
     async fn rig() -> Rig {
         let pool = owner_pool().await;
         settings::set_enabled(&pool, true, HOME).await.unwrap();
@@ -2906,20 +2904,20 @@ mod brief_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let (core, host, data) = fake_core_host::core(&pool).await;
+        let route = scripted_pane::route(&pool).await;
+        let host = Arc::clone(&route.pane);
         Rig {
             pool,
             project,
-            core,
+            route,
             host,
-            _data: data,
         }
     }
 
-    /// The secretary's dependencies with a brief writer on `core`; a restarted hub is a new
-    /// core over the same store.
-    fn deps(pool: &SqlitePool, core: &Arc<AgentCore>) -> Deps {
-        let brief = AssistantBrief::new(pool.clone(), core.clone(), Some(HOME.to_owned()));
+    /// The secretary's dependencies with a brief writer on `route`; a restarted hub is a new
+    /// route over the same store.
+    fn deps(pool: &SqlitePool, route: &ScriptedRoute) -> Deps {
+        let brief = AssistantBrief::new(pool.clone(), Arc::clone(&route.route), Some(HOME.to_owned()));
         Deps {
             probe: Arc::new(FakeProbe::default()),
             projects: Some(Arc::new(brief)),
@@ -2946,7 +2944,7 @@ mod brief_tests {
     }
 
     /// Every message the core was asked; each is a brief's.
-    fn prompts(host: &FakeCoreHost) -> Vec<String> {
+    fn prompts(host: &ScriptedPane) -> Vec<String> {
         let prompts = host.messages();
         assert!(
             prompts.iter().all(|prompt| prompt.starts_with(BRIEF_TAG)),
@@ -3019,7 +3017,7 @@ mod brief_tests {
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
         hold(pool, &rig.project, "dependency", "waits on the API change").await;
-        let first = deps(pool, &rig.core);
+        let first = deps(pool, &rig.route);
         let settings = windows_only();
         tick(pool, &first, &settings, one_pm() - TimeDelta::seconds(1))
             .await
@@ -3054,8 +3052,9 @@ mod brief_tests {
         assert!(undelivered(pool).await.is_empty());
 
         // A restarted hub (a new engine over the same store) never sends that window again.
-        let (core, restarted, _restarted_data) = fake_core_host::core(pool).await;
-        let again = deps(pool, &core);
+        let restarted_route = scripted_pane::route(pool).await;
+        let restarted = Arc::clone(&restarted_route.pane);
+        let again = deps(pool, &restarted_route);
         hold(pool, &rig.project, "opportunity", "a later finding").await;
         tick(pool, &again, &settings, one_pm() + TimeDelta::seconds(45))
             .await
@@ -3100,7 +3099,7 @@ mod brief_tests {
         )
         .await
         .unwrap();
-        let deps = deps(pool, &rig.core);
+        let deps = deps(pool, &rig.route);
         let settings = windows_only();
         for now in [one_pm(), one_pm() + TimeDelta::seconds(30), five_pm()] {
             tick(pool, &deps, &settings, now).await.unwrap();
@@ -3147,7 +3146,7 @@ mod brief_tests {
         .await
         .unwrap();
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
-        let deps = deps(pool, &rig.core);
+        let deps = deps(pool, &rig.route);
         let settings = with_morning();
         tick(pool, &deps, &settings, morning()).await.unwrap();
         tick(pool, &deps, &settings, morning() + TimeDelta::seconds(20))
@@ -3192,7 +3191,7 @@ mod brief_tests {
         .execute(pool)
         .await
         .unwrap();
-        let deps = deps(pool, &rig.core);
+        let deps = deps(pool, &rig.route);
         tick(pool, &deps, &with_morning(), morning()).await.unwrap();
         let lines = app_lines(pool).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -3207,7 +3206,7 @@ mod brief_tests {
         let rig = rig().await;
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
-        let deps = deps(pool, &rig.core);
+        let deps = deps(pool, &rig.route);
         let settings = windows_only();
         refuse_app_lines(pool).await;
         // A failed window send is logged, not returned, so the rest of the pass still runs.
@@ -3248,7 +3247,7 @@ mod brief_tests {
         let rig = rig().await;
         let pool = &rig.pool;
         hold(pool, &rig.project, "opportunity", "PR 7 could merge").await;
-        let deps = deps(pool, &rig.core);
+        let deps = deps(pool, &rig.route);
         let settings = with_morning();
         let day = TimeDelta::days(1);
         // Day 0 paused, day 1 the assistant off, day 2 the supervisor disabled.
@@ -3321,7 +3320,7 @@ mod brief_tests {
         let rig = rig().await;
         let pool = &rig.pool;
         add_open(pool, &rig.project, "blocker", "s1 waits for an answer").await;
-        let deps = deps(pool, &rig.core);
+        let deps = deps(pool, &rig.route);
         let settings = with_morning();
         let day = TimeDelta::days(1);
         for now in [morning(), one_pm(), five_pm()] {

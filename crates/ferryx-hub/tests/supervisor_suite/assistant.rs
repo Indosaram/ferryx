@@ -19,7 +19,7 @@ use ferryx_hub::secretary::{runner, BriefTarget, Deps, Settings};
 use ferryx_hub::supervisor::assistant::{
     self, AssistantBrief, AssistantLoop, Outcome, BRIEF_TAG, WAKE_TAG,
 };
-use ferryx_hub::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
+use ferryx_hub::supervisor::scripted_pane::{self, ScriptedPane, ScriptedRoute};
 use ferryx_hub::supervisor::panel_contract::FleetSession;
 use ferryx_hub::supervisor::pr_lane::{CheckState, PrLane, PrLaneKind, PullRequest};
 use ferryx_hub::supervisor::project_record::{self, Kind, BLOCK_HEADER, PICTURE_HEADER};
@@ -90,9 +90,9 @@ fn session(id: &str, state: &str, branch: &str) -> FleetSession {
 struct Rig {
     pool: SqlitePool,
     project: String,
-    host: Arc<FakeCoreHost>,
-    /// The core's data folder, held for the rig's life.
-    _data: DataDir,
+    host: Arc<ScriptedPane>,
+    /// The route and its pane folders, held for the rig's life.
+    _route: ScriptedRoute,
     fleet: Arc<Fleet>,
     prs: Arc<Mutex<Option<PrLane>>>,
     assistant: AssistantLoop,
@@ -101,8 +101,8 @@ struct Rig {
 }
 
 /// An enabled supervisor with the ferryx project and one working session s1 on `main`, wired as
-/// the hub wires it: one core on a scripted harness serving the wake loop, the brief windows and
-/// owner turns.
+/// the hub wires it: one route to a scripted pane agent serving the wake loop and the brief
+/// windows.
 async fn rig() -> Rig {
     let pool = owner_pool().await;
     settings::set_enabled(&pool, true, HOME).await.unwrap();
@@ -110,21 +110,21 @@ async fn rig() -> Rig {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let (core, host, data) = fake_core_host::core(&pool).await;
+    let scripted = scripted_pane::route(&pool).await;
+    let host = Arc::clone(&scripted.pane);
     let fleet = Arc::new(Fleet::default());
     fleet.set(vec![session("s1", "working", "main")]);
-    core.set_fleet(fleet.clone());
     let prs: Arc<Mutex<Option<PrLane>>> = Arc::default();
     let lane = Arc::clone(&prs);
     let assistant = AssistantLoop::new(
         pool.clone(),
-        core.clone(),
+        Arc::clone(&scripted.route),
         fleet.clone(),
         Arc::new(move || lane.lock().unwrap().clone()),
         Some(HOME.to_owned()),
         None,
     );
-    let brief = AssistantBrief::new(pool.clone(), core.clone(), Some(HOME.to_owned()));
+    let brief = AssistantBrief::new(pool.clone(), Arc::clone(&scripted.route), Some(HOME.to_owned()));
     let deps = Deps {
         probe: Arc::new(FakeProbe::default()),
         projects: Some(Arc::new(brief)),
@@ -134,7 +134,7 @@ async fn rig() -> Rig {
         pool,
         project,
         host,
-        _data: data,
+        _route: scripted,
         fleet,
         prs,
         assistant,
