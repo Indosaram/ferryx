@@ -10,8 +10,7 @@ use async_trait::async_trait;
 
 use super::super::super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::super::super::pane_host::{
-    Handover, LaunchedPane, PaneActivity, PaneError, PaneHost, PaneLaunch, PaneReading,
-    TurnOutcome,
+    Handover, LaunchedPane, PaneActivity, PaneError, PaneHost, PaneLaunch, PaneReading, TurnOutcome,
 };
 
 #[derive(Default)]
@@ -20,9 +19,22 @@ struct State {
     by_request: HashMap<String, String>,
     panes: HashMap<String, Pane>,
     results: HashMap<String, TurnOutcome>,
+    /// A request steered into a pane's running turn, with that pane: its result is the turn's.
+    steered: HashMap<String, String>,
     interrupts: Vec<(String, String)>,
     closed: Vec<String>,
     lose_handovers: usize,
+}
+
+impl State {
+    /// The result of `request_id`; a request steered into a running turn has that turn's.
+    fn result(&self, request_id: &str) -> Option<TurnOutcome> {
+        match self.steered.get(request_id) {
+            Some(session_id) => self.results.get(&format!("turn:{session_id}")),
+            None => self.results.get(request_id),
+        }
+        .cloned()
+    }
 }
 
 struct Pane {
@@ -77,10 +89,15 @@ impl AgentPanes {
         self.settled.notify_waiters();
     }
 
-    fn follow(&self, session_id: String, request_id: String, mut events: tokio::sync::mpsc::Receiver<RunEvent>) {
+    fn follow(
+        &self,
+        session_id: String,
+        request_id: String,
+        mut events: tokio::sync::mpsc::Receiver<RunEvent>,
+    ) {
         let state = Arc::clone(&self.state);
         let settled = Arc::clone(&self.settled);
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let mut usage = None;
             let outcome = loop {
                 let Some(event) = events.recv().await else {
@@ -115,12 +132,12 @@ impl AgentPanes {
                     RunEvent::Text(_) | RunEvent::Tool { .. } => {}
                 }
             };
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .results
-                .entry(request_id)
-                .or_insert(outcome);
+                .insert(format!("turn:{session_id}"), outcome.clone());
+            state.results.entry(request_id).or_insert(outcome);
+            drop(state);
             settled.notify_waiters();
         });
     }
@@ -232,7 +249,9 @@ impl PaneHost for AgentPanes {
                 model: pane.launch.model.clone(),
                 cwd: pane.launch.cwd.clone(),
                 prompt: text.to_owned(),
-                thread: conversation.map(str::to_owned).or_else(|| pane.thread.clone()),
+                thread: conversation
+                    .map(str::to_owned)
+                    .or_else(|| pane.thread.clone()),
                 image_paths: Vec::new(),
                 env: pane
                     .launch
@@ -260,7 +279,7 @@ impl PaneHost for AgentPanes {
     async fn steer(
         &self,
         session_id: &str,
-        _request_id: &str,
+        request_id: &str,
         text: &str,
         _conversation: Option<&str>,
     ) -> Handover {
@@ -276,7 +295,15 @@ impl PaneHost for AgentPanes {
             };
         };
         match self.host.steer(&thread, text).await {
-            Ok(()) => Handover::Typed,
+            Ok(()) => {
+                let mut state = self.state();
+                // The running turn's result is still to come; an earlier turn's is not it.
+                state.results.remove(&format!("turn:{session_id}"));
+                state
+                    .steered
+                    .insert(request_id.to_owned(), session_id.to_owned());
+                Handover::Typed
+            }
             Err(error) => Handover::Refused {
                 code: "STEER_REFUSED".to_owned(),
                 message: error.to_string(),
@@ -287,9 +314,7 @@ impl PaneHost for AgentPanes {
     async fn turn_result(&self, request_id: &str) -> Result<TurnOutcome, PaneError> {
         Ok(self
             .state()
-            .results
-            .get(request_id)
-            .cloned()
+            .result(request_id)
             .unwrap_or(TurnOutcome::Running))
     }
 
@@ -304,8 +329,8 @@ impl PaneHost for AgentPanes {
         settled.as_mut().enable();
         {
             let state = self.state();
-            if let Some(outcome) = state.results.get(request_id) {
-                return Ok(outcome.clone());
+            if let Some(outcome) = state.result(request_id) {
+                return Ok(outcome);
             }
             if !state.panes.contains_key(session_id) {
                 return Ok(TurnOutcome::PaneGone);
@@ -315,8 +340,8 @@ impl PaneHost for AgentPanes {
             return Ok(TurnOutcome::Running);
         }
         let state = self.state();
-        Ok(match state.results.get(request_id) {
-            Some(outcome) => outcome.clone(),
+        Ok(match state.result(request_id) {
+            Some(outcome) => outcome,
             None if !state.panes.contains_key(session_id) => TurnOutcome::PaneGone,
             None => TurnOutcome::Running,
         })
@@ -346,10 +371,7 @@ impl PaneHost for AgentPanes {
         let thread = {
             let mut state = self.state();
             state.closed.push(session_id.to_owned());
-            state
-                .panes
-                .remove(session_id)
-                .and_then(|pane| pane.thread)
+            state.panes.remove(session_id).and_then(|pane| pane.thread)
         };
         self.settled.notify_waiters();
         if let Some(thread) = thread {
@@ -362,13 +384,53 @@ impl PaneHost for AgentPanes {
     }
 }
 
+/// Serves a hub control socket in `dir` for this test process and names it to the command
+/// guard, as the hub daemon does before it launches panes: without one every pane launch is
+/// refused with `GUARD_UNAVAILABLE`. It only accepts connections; no test runs a guarded command.
+pub fn serve_control(dir: &std::path::Path) {
+    use super::super::super::command_guard;
+    std::fs::create_dir_all(dir).expect("the control socket's folder");
+    let socket = dir.join("c.sock");
+    // A fixture that builds its workers more than once serves the same socket: the first
+    // listener keeps answering.
+    #[cfg(unix)]
+    match std::os::unix::net::UnixListener::bind(&socket) {
+        Ok(listener) => {
+            std::thread::spawn(crate::running_bot::carry_blocking(move || {
+                for connection in listener.incoming() {
+                    drop(connection);
+                }
+            }));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+        Err(error) => panic!("a test control socket: {error}"),
+    }
+    #[cfg(windows)]
+    {
+        let pipe = command_guard::windows::ControlPipe::new(&socket).expect("a test control pipe");
+        // The first instance of an existing pipe is refused: that pipe already answers.
+        if let Ok(mut server) = pipe.instance(true) {
+            crate::running_bot::spawn(async move {
+                while server.connect().await.is_ok() {
+                    match pipe.instance(false) {
+                        Ok(next) => server = next,
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    }
+    command_guard::set_control(socket, std::env::current_exe());
+}
+
 /// [`super::super::Workers`] over `host`, whose panes run on [`AgentPanes`] with guards in
-/// `state_dir`.
+/// `state_dir`, under a control socket there ([`serve_control`]).
 pub fn workers(
     host: Arc<dyn AgentHost>,
     pool: &sqlx::SqlitePool,
     state_dir: &std::path::Path,
 ) -> (super::super::Workers, Arc<AgentPanes>) {
+    serve_control(state_dir);
     let panes = Arc::new(AgentPanes::new(host));
     let launcher = super::super::super::pane_host::PaneLauncher::new(
         Arc::clone(&panes) as Arc<dyn PaneHost>,

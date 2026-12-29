@@ -102,9 +102,6 @@ pub async fn request_harness(
     Ok(())
 }
 
-/// The environment variable naming a worker's session to the hub tools.
-const SESSION_ENV: &str = "FERRYX_SESSION_ID";
-
 fn response_key(goal_id: &str) -> String {
     format!("run_response:{goal_id}")
 }
@@ -220,6 +217,12 @@ pub enum RunAdmission {
     Waiting(String),
 }
 
+/// The failure of a run given up because its pane's command guard could not be armed (no hub
+/// control socket yet). Temporary: it is no failed attempt, and says nothing about the agent.
+pub const GUARD_WAIT: &str = "the command guard is not ready yet; the goal waits: ";
+/// How long a goal waits after [`GUARD_WAIT`] before it is started again.
+const GUARD_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
 enum Outcome {
     /// With the harness's final response.
     Succeeded(String),
@@ -251,7 +254,11 @@ impl Workers {
     /// The agents installed on this computer, or why none can be listed now.
     pub async fn agents(&self) -> Result<Vec<HarnessInfo>, String> {
         let launcher = self.launcher().ok_or_else(|| NO_PANES.to_owned())?;
-        launcher.host().agents().await.map_err(|error| error.to_string())
+        launcher
+            .host()
+            .agents()
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -331,7 +338,9 @@ impl RunQueue {
             .close(session)
             .await
             .map_err(|error| error.to_string())?;
-        self.pane_closed(session).await.map_err(|error| error.to_string())
+        self.pane_closed(session)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Records that the pane `session` is gone.
@@ -471,6 +480,11 @@ impl RunQueue {
         }
         if let Some(reason) = self.slot_hold(&harness_id, &account).await? {
             return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
+        }
+        if self.guard_waiting(&goal.goal_id).await? {
+            return Ok(RunAdmission::Waiting(format!(
+                "{RUN_QUEUED}: the command guard of a new pane cannot be armed yet"
+            )));
         }
         if let Some(sibling) = self.writing_sibling(&goal.goal_id).await? {
             return Ok(RunAdmission::Waiting(format!(
@@ -642,6 +656,30 @@ impl RunQueue {
         Ok(None)
     }
 
+    /// Whether the goal's latest run was given up within [`GUARD_RETRY`] because its pane's
+    /// command guard could not be armed: it starts again only after that pause.
+    async fn guard_waiting(&self, goal_id: &str) -> Result<bool, SupervisorError> {
+        let ended: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT failure, ended_at FROM supervisor_goal_runs
+              WHERE goal_id = ? AND state <> 'queued' AND instr(run_id, 'review:') <> 1
+              ORDER BY attempt DESC LIMIT 1",
+        )
+        .bind(goal_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((Some(failure), Some(ended_at))) = ended else {
+            return Ok(false);
+        };
+        if !failure.starts_with(GUARD_WAIT) {
+            return Ok(false);
+        }
+        let Ok(ended_at) = chrono::DateTime::parse_from_rfc3339(&ended_at) else {
+            return Ok(false);
+        };
+        let since = chrono::Utc::now().signed_duration_since(ended_at);
+        Ok(since.to_std().map_or(true, |since| since < GUARD_RETRY))
+    }
+
     /// A running sibling of the same parent whose write scope overlaps this goal's.
     async fn writing_sibling(&self, goal_id: &str) -> Result<Option<String>, SupervisorError> {
         let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -781,10 +819,9 @@ impl RunQueue {
             .await
             .map_err(guard_error)?,
         };
-        // Who the worker is to `lane_report` and `lane_ask`, which also refuse the owner's own
-        // actions to anything that names a session.
-        let mut env = BTreeMap::from([(SESSION_ENV.to_owned(), run.run_id.clone())]);
-        env.extend(run.account_env.iter().cloned());
+        // The daemon names the pane to `lane_report` and `lane_ask` (`FERRYX_SESSION_ID`, its own
+        // session id), which the run records as its pane before the work is handed over.
+        let env: BTreeMap<String, String> = run.account_env.iter().cloned().collect();
         let (reuse, resume) = self.continued(run).await?;
         let owner_ordered = vault_for(&self.pool, &run.goal.goal_id).await?;
         let spec = pane::WorkerSpec {
@@ -817,7 +854,13 @@ impl RunQueue {
         if !run.harness.resume {
             return Ok((None, None));
         }
-        type Last = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+        type Last = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let last: Option<Last> = sqlx::query_as(
             "SELECT harness_id, fap_thread, pane_guard, pane_conversation, pane_state
                FROM supervisor_goal_runs
@@ -898,14 +941,37 @@ impl RunQueue {
                 "the launch was not recorded: {error}"
             )));
         }
-        // The last check; the start follows with no other await in between.
-        if let Err(error) =
-            confirm_claim_before_transmit(&self.pool, &self.runtime, &run.dispatch.request_id).await
-        {
-            return Some(Outcome::Stopped(error.to_string()));
-        }
-        let mut pane = match pane::start(&launcher, spec, &prompt).await {
+        let start = match pane::open(&launcher, spec).await {
+            Ok(opened) => {
+                // A hub that stops from here on finds the pane by its record ([`Self::recover`]).
+                if let Err(error) = self.opened(run, opened.pane()).await {
+                    opened.discard().await;
+                    return Some(Outcome::Failed(format!(
+                        "the pane was not recorded: {error}"
+                    )));
+                }
+                // The last check; the hand-over follows with no other await in between.
+                if let Err(error) = confirm_claim_before_transmit(
+                    &self.pool,
+                    &self.runtime,
+                    &run.dispatch.request_id,
+                )
+                .await
+                {
+                    opened.discard().await;
+                    return Some(Outcome::Stopped(error.to_string()));
+                }
+                pane::hand(opened, &prompt).await
+            }
+            Err(start) => start,
+        };
+        let mut pane = match start {
             pane::Start::Started(pane) => pane,
+            // No hub control socket yet (a hub that is still starting): the run is given up
+            // without counting against the goal or its agent, and the goal waits its turn again.
+            pane::Start::Refused(error) if error.code == super::pane_host::GUARD_UNAVAILABLE => {
+                return Some(Outcome::Stopped(format!("{GUARD_WAIT}{error}")))
+            }
             pane::Start::Refused(error) => return Some(Outcome::Failed(error.to_string())),
             pane::Start::Uncertain { pane, why } => {
                 if let Some(pane) = pane {
@@ -925,7 +991,9 @@ impl RunQueue {
                     "the start was not recorded ({error}) and the worker was not stopped ({stop})"
                 )));
             }
-            return Some(Outcome::Failed(format!("the start was not recorded: {error}")));
+            return Some(Outcome::Failed(format!(
+                "the start was not recorded: {error}"
+            )));
         }
         let outcome = self.follow(run, &mut pane).await;
         run.pane = Some(pane);
@@ -948,7 +1016,8 @@ impl RunQueue {
                 Ok(Ok(None)) => {
                     if pane.conversation() != conversation.as_deref() {
                         conversation = pane.conversation().map(str::to_owned);
-                        self.note_conversation(&run.run_id, conversation.as_deref()).await;
+                        self.note_conversation(&run.run_id, conversation.as_deref())
+                            .await;
                     }
                 }
                 Ok(Ok(Some(ended))) => {
@@ -1017,10 +1086,9 @@ impl RunQueue {
                 run.run_id,
                 reason.as_deref().unwrap_or("no reason given")
             )),
-            pane::Ended::Settled(TurnOutcome::Running | TurnOutcome::PaneGone) => Outcome::Uncertain(format!(
-                "run {} reported no end",
-                run.run_id
-            )),
+            pane::Ended::Settled(TurnOutcome::Running | TurnOutcome::PaneGone) => {
+                Outcome::Uncertain(format!("run {} reported no end", run.run_id))
+            }
             pane::Ended::Gone(why) => Outcome::Failed(format!("{}: {why}", pane::PANE_GONE)),
             pane::Ended::TimedOut => {
                 Outcome::Failed(format!("run {} passed its deadline", run.run_id))
@@ -1045,7 +1113,8 @@ impl RunQueue {
                 },
                 None => None,
             };
-            if let Err(error) = record_turn(&self.pool, earlier, goal, &run.harness.id, tokens).await
+            if let Err(error) =
+                record_turn(&self.pool, earlier, goal, &run.harness.id, tokens).await
             {
                 tracing::warn!(%error, request = %earlier, "the usage of a run's turn was not recorded");
             }
@@ -1058,11 +1127,12 @@ impl RunQueue {
     }
 
     async fn note_conversation(&self, run_id: &str, conversation: Option<&str>) {
-        let noted = sqlx::query("UPDATE supervisor_goal_runs SET pane_conversation = ? WHERE run_id = ?")
-            .bind(conversation)
-            .bind(run_id)
-            .execute(&self.pool)
-            .await;
+        let noted =
+            sqlx::query("UPDATE supervisor_goal_runs SET pane_conversation = ? WHERE run_id = ?")
+                .bind(conversation)
+                .bind(run_id)
+                .execute(&self.pool)
+                .await;
         if let Err(error) = noted {
             tracing::warn!(%error, run_id, "the conversation of a worker was not recorded");
         }
@@ -1087,23 +1157,35 @@ impl RunQueue {
         Ok(())
     }
 
-    async fn started(
+    /// Records the pane opened for the run before the work is handed to it, so a hub that stops in
+    /// between finds it again: [`Self::recover`] stops a turn it may have started and closes it,
+    /// or holds the goal for the owner.
+    async fn opened(
         &self,
         run: &AdmittedRun,
         pane: &pane::WorkerPane,
     ) -> Result<(), SupervisorError> {
-        let generation = run.dispatch.generation;
-        let session = pane.session_id();
-        attach_session(&self.pool, &run.goal.goal_id, generation, session).await?;
         let mut tx = self.pool.begin_write().await?;
-        // A kept pane handed this attempt's work belongs to this run now.
+        Self::own_pane(&mut tx, run, pane).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Makes `pane` the open pane of `run`: a kept pane handed this attempt's work belongs to
+    /// this run now.
+    async fn own_pane(
+        conn: &mut SqliteConnection,
+        run: &AdmittedRun,
+        pane: &pane::WorkerPane,
+    ) -> Result<(), SupervisorError> {
+        let session = pane.session_id();
         sqlx::query(
             "UPDATE supervisor_goal_runs SET pane_state = 'closed'
               WHERE fap_thread = ? AND run_id <> ? AND pane_state = 'kept'",
         )
         .bind(session)
         .bind(&run.run_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_guard = ?, pane_state = 'open',
@@ -1114,8 +1196,21 @@ impl RunQueue {
         .bind(pane.guard_id())
         .bind(pane.conversation())
         .bind(&run.run_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
+        Ok(())
+    }
+
+    async fn started(
+        &self,
+        run: &AdmittedRun,
+        pane: &pane::WorkerPane,
+    ) -> Result<(), SupervisorError> {
+        let generation = run.dispatch.generation;
+        let session = pane.session_id();
+        attach_session(&self.pool, &run.goal.goal_id, generation, session).await?;
+        let mut tx = self.pool.begin_write().await?;
+        Self::own_pane(&mut tx, run, pane).await?;
         tx.commit().await?;
         record_start(
             &self.pool,
@@ -1189,7 +1284,12 @@ impl RunQueue {
                 Handover::Typed | Handover::Queued { .. } | Handover::Unknown { .. } => {
                     if let Handover::Unknown { code, message } = &handed {
                         // It may be in the turn: it is never typed again, and its result counts.
-                        tracing::warn!(code, message, request_id, "a correction may not have reached the run");
+                        tracing::warn!(
+                            code,
+                            message,
+                            request_id,
+                            "a correction may not have reached the run"
+                        );
                     }
                     run.earlier.extend(earlier);
                     let mut tx = self.pool.begin_write().await?;
@@ -1213,11 +1313,13 @@ impl RunQueue {
                     .bind(&request_id)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query("UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?")
-                        .bind(&request_id)
-                        .bind(&run.run_id)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?",
+                    )
+                    .bind(&request_id)
+                    .bind(&run.run_id)
+                    .execute(&mut *tx)
+                    .await?;
                     let steered = super::require_dispatch(&mut tx, &request_id).await?;
                     tx.commit().await?;
                     self.runtime.revocations().forget(&run.dispatch.request_id);
@@ -1513,8 +1615,10 @@ impl RunQueue {
 
     /// Settles what an earlier process left running, before the first dispatch.
     ///
-    /// - A run that never named its session may have a pane (its launch request is stored); it is
-    ///   closed, and restart reconciliation holds its claim as an uncertain delivery, never
+    /// - A run records its pane before the work is handed to it ([`Self::opened`]), so a pane
+    ///   opened just before a restart is settled below like any pane run. A run with a launch
+    ///   request but no recorded pane may still have one the daemon opened: its goal is held for
+    ///   the owner, and restart reconciliation holds its claim as an uncertain delivery, never
     ///   started again.
     /// - A pane run whose turn ended meanwhile is recorded as it ended, and its pane closed or kept
     ///   as for a run that ended here. One still running is stopped (interrupt, then the pane's
@@ -1523,15 +1627,23 @@ impl RunQueue {
     /// - The thread of a run an earlier build started is stopped as before.
     /// - Every kept pane's guard is taken over by this hub; a pane gone meanwhile is recorded.
     pub async fn recover(&self) -> Result<(), SupervisorError> {
-        type Left = (String, String, String, Option<String>, Option<String>, Option<String>);
+        type Left = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let rows: Vec<Left> = sqlx::query_as(
-            "SELECT run_id, goal_id, harness_id, fap_thread, pane_state, pane_request
+            "SELECT run_id, goal_id, harness_id, fap_thread, pane_state, pane_request, pane_launch
                FROM supervisor_goal_runs
               WHERE state = 'running' AND instr(run_id, 'review:') <> 1",
         )
         .fetch_all(&self.pool)
         .await?;
-        for (run_id, goal_id, harness, thread, pane_state, request) in rows {
+        for (run_id, goal_id, harness, thread, pane_state, request, launch) in rows {
             let Some(thread) = thread else {
                 let mut conn = self.pool.acquire().await?;
                 end_run(
@@ -1541,6 +1653,12 @@ impl RunQueue {
                     Some("the hub restarted before the run reported a thread"),
                 )
                 .await?;
+                drop(conn);
+                // The daemon may have opened its pane without the answer reaching this record: a
+                // live agent nobody follows, so the owner decides.
+                if launch.is_some() {
+                    self.unconfirmed_left(&run_id, &goal_id).await?;
+                }
                 continue;
             };
             let request_id: Option<String> = sqlx::query_scalar(
@@ -1562,8 +1680,13 @@ impl RunQueue {
                 self.unconfirmed_left(&run_id, &goal_id).await?;
                 continue;
             }
-            self.interrupt(&run_id, &goal_id, &request_id, "the hub restarted during the run")
-                .await?;
+            self.interrupt(
+                &run_id,
+                &goal_id,
+                &request_id,
+                "the hub restarted during the run",
+            )
+            .await?;
         }
         self.adopt_kept().await?;
         // No run of an earlier process takes an answer any more.
@@ -1618,7 +1741,12 @@ impl RunQueue {
                     .map_err(guard_error)?;
                 self.pane_closed(session).await?;
                 return self
-                    .interrupt(run_id, goal_id, request_id, "the hub restarted during the run")
+                    .interrupt(
+                        run_id,
+                        goal_id,
+                        request_id,
+                        "the hub restarted during the run",
+                    )
                     .await;
             }
             TurnOutcome::Finished { text, .. } => Outcome::Succeeded(text),
@@ -1785,7 +1913,8 @@ pub(super) async fn vault_for(pool: &SqlitePool, goal_id: &str) -> Result<bool, 
                 .bind(&origin.session)
                 .fetch_optional(pool)
                 .await?;
-        let owner_session = kind.as_deref() == Some(super::pane_session::SessionKind::Owner.as_str());
+        let owner_session =
+            kind.as_deref() == Some(super::pane_session::SessionKind::Owner.as_str());
         let person = matches!(origin.requester, super::turns::Requester::Person(_));
         if !(owner_session && person) {
             return Ok(false);

@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use super::super::command_guard::LiveRequest;
 use super::super::pane_host::{
-    AgentMemory, Handover, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole, TurnOutcome,
-    AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
+    AgentMemory, Handover, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
+    TurnOutcome, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
 };
 
 /// The longest one wait for a turn result lasts before the pane itself is read again.
@@ -38,9 +38,13 @@ pub const PANE_RESULT_UNREADABLE: &str = "PANE_RESULT_UNREADABLE";
 
 /// Whether `failure` says the agent cannot run here at all, so the same agent is not tried again.
 pub fn refused_agent(failure: &str) -> bool {
-    [AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED, GUARD_UNAVAILABLE]
-        .iter()
-        .any(|code| failure.contains(code))
+    [
+        AGENT_UNSUPPORTED,
+        LAUNCH_CHOICE_UNSUPPORTED,
+        GUARD_UNAVAILABLE,
+    ]
+    .iter()
+    .any(|code| failure.contains(code))
 }
 
 /// The daemon spawn request id of the launch of `request_id`.
@@ -116,20 +120,55 @@ fn live_cell(request: &str) -> (Arc<Mutex<Option<String>>>, LiveRequest) {
     (cell, live)
 }
 
-/// Starts `spec` with `prompt` as its one message.
+/// Starts `spec` with `prompt` as its one message: [`open`], then [`hand`].
 pub async fn start(launcher: &Arc<PaneLauncher>, spec: WorkerSpec, prompt: &str) -> Start {
+    match open(launcher, spec).await {
+        Ok(opened) => hand(opened, prompt).await,
+        Err(start) => start,
+    }
+}
+
+/// A pane opened (or the previous attempt's, reused) for a piece of work that is not handed to it
+/// yet, so its owner can record it before anything is typed.
+pub struct Opened {
+    pane: WorkerPane,
+    /// Opened for this work, not reused.
+    fresh: bool,
+}
+
+impl Opened {
+    pub fn pane(&self) -> &WorkerPane {
+        &self.pane
+    }
+
+    /// Gives the pane up without handing it anything: one opened for this work is closed, a reused
+    /// one stays as it was.
+    pub async fn discard(self) {
+        if self.fresh {
+            if let Err(error) = self.pane.close().await {
+                tracing::warn!(%error, session = %self.pane.session_id, "an unused worker pane was not closed");
+            }
+        } else {
+            self.pane.end_turn();
+        }
+    }
+}
+
+/// Opens the pane of `spec`, or takes the previous attempt's live pane it names. `Err` is how the
+/// start ended without a pane to hand the work to.
+pub async fn open(launcher: &Arc<PaneLauncher>, spec: WorkerSpec) -> Result<Opened, Start> {
     let (live, live_request) = live_cell(&spec.request_id);
     let (session_id, guard_id, fresh, conversation) = match &spec.reuse {
         Some((session, guard)) => {
             let conversation = match launcher.host().read(session).await {
                 Ok(Some(reading)) if reading.agent_alive() => reading.conversation,
                 Ok(_) => {
-                    return Start::Refused(PaneError::new(
+                    return Err(Start::Refused(PaneError::new(
                         PANE_GONE,
                         format!("the pane {session} of the previous attempt has no agent any more"),
-                    ))
+                    )))
                 }
-                Err(error) => return Start::Refused(error),
+                Err(error) => return Err(Start::Refused(error)),
             };
             (session.clone(), guard.clone(), false, conversation)
         }
@@ -154,9 +193,9 @@ pub async fn start(launcher: &Arc<PaneLauncher>, spec: WorkerSpec, prompt: &str)
             };
             match launch_once(launcher, launch, spec.goal_id.clone(), live_request).await {
                 Ok((session, guard)) => (session, guard, true, None),
-                Err(LaunchFailure::Refused(error)) => return Start::Refused(error),
+                Err(LaunchFailure::Refused(error)) => return Err(Start::Refused(error)),
                 Err(LaunchFailure::Unknown(why)) => {
-                    return Start::Uncertain { pane: None, why };
+                    return Err(Start::Uncertain { pane: None, why });
                 }
             }
         }
@@ -170,30 +209,31 @@ pub async fn start(launcher: &Arc<PaneLauncher>, spec: WorkerSpec, prompt: &str)
         live,
         closed: AtomicBool::new(false),
     };
-    let handed = launcher
+    Ok(Opened { pane, fresh })
+}
+
+/// Hands `prompt`, the work's one message, to the pane `opened`.
+pub async fn hand(opened: Opened, prompt: &str) -> Start {
+    let handed = opened
+        .pane
+        .launcher
         .host()
         .hand_over(
-            &pane.session_id,
-            &spec.request_id,
+            &opened.pane.session_id,
+            &opened.pane.request,
             prompt,
-            pane.conversation.as_deref(),
+            opened.pane.conversation.as_deref(),
         )
         .await;
     match handed {
-        Handover::Typed | Handover::Queued { .. } => Start::Started(pane),
+        Handover::Typed | Handover::Queued { .. } => Start::Started(opened.pane),
         Handover::Refused { code, message } => {
             // A pane opened for this work that took nothing is closed; a reused one stays.
-            if fresh {
-                if let Err(error) = pane.close().await {
-                    tracing::warn!(%error, session = %pane.session_id, "an unused worker pane was not closed");
-                }
-            } else {
-                pane.end_turn();
-            }
+            opened.discard().await;
             Start::Refused(PaneError::new(&code, message))
         }
         Handover::Unknown { code, message } => Start::Uncertain {
-            pane: Some(pane),
+            pane: Some(opened.pane),
             why: format!("{code}: {message}"),
         },
     }

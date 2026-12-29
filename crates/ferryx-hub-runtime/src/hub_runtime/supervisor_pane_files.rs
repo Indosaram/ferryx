@@ -99,7 +99,10 @@ mod convert {
                 )
             }?;
             if png.length() as u64 <= max {
-                return Some(Converted { bytes: png.to_vec(), extension: "png" });
+                return Some(Converted {
+                    bytes: png.to_vec(),
+                    extension: "png",
+                });
             }
             let mut smallest = None;
             for quality in [0.85, 0.7, 0.5, 0.35] {
@@ -110,10 +113,14 @@ mod convert {
                 // for the process; the dictionary maps it to an NSNumber, the type JPEG encoding
                 // reads for it, and `rep` is the live representation decoded above.
                 let jpeg = unsafe {
-                    let properties = NSDictionary::from_slices(&[NSImageCompressionFactor], &[value]);
+                    let properties =
+                        NSDictionary::from_slices(&[NSImageCompressionFactor], &[value]);
                     rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
                 }?;
-                let converted = Converted { bytes: jpeg.to_vec(), extension: "jpg" };
+                let converted = Converted {
+                    bytes: jpeg.to_vec(),
+                    extension: "jpg",
+                };
                 if converted.bytes.len() as u64 <= max {
                     return Some(converted);
                 }
@@ -156,8 +163,11 @@ pub fn limits() -> Value {
 }
 
 fn root() -> PathBuf {
-    ferryx_hub::supervisor_home::supervisor_home_in(&super::home_dir(), &super::hosted_bot_or_default())
-        .join(PANE_FILES_DIR)
+    ferryx_hub::supervisor_home::supervisor_home_in(
+        &super::home_dir(),
+        &super::hosted_bot_or_default(),
+    )
+    .join(PANE_FILES_DIR)
 }
 
 fn digest16(value: &str) -> String {
@@ -303,7 +313,9 @@ fn unsent(base: &Path) -> (usize, u64) {
     staged_dirs(base)
         .iter()
         .filter(|dir| !dir.join(SENT_MARKER).exists())
-        .fold((0, 0), |(count, bytes), dir| (count + 1, bytes + dir_bytes(dir)))
+        .fold((0, 0), |(count, bytes), dir| {
+            (count + 1, bytes + dir_bytes(dir))
+        })
 }
 
 fn converted_path(dir: &Path, name: &str, extension: &str) -> PathBuf {
@@ -347,7 +359,9 @@ fn stage_in(
     let base = staging::reference_staging_base_dir(&dir);
     staging::reference_prune_staging_root(&base, staging::reference_unreferenced_ttl_ms());
     let (files, bytes) = unsent(&base);
-    if files + 1 > MAX_PANE_FILES || bytes.saturating_add(payload.size_bytes) > MAX_PANE_MESSAGE_BYTES {
+    if files + 1 > MAX_PANE_FILES
+        || bytes.saturating_add(payload.size_bytes) > MAX_PANE_MESSAGE_BYTES
+    {
         return Err(Refused::Scope(ScopeErrorCode::PayloadTooLarge));
     }
     let (receipt, _preview) =
@@ -391,7 +405,9 @@ fn stage_in(
     // this session never stages again.
     if let Some(ledger) = ledger {
         if staging::reference_record_staging_base(ledger, &base).is_err() {
-            tracing::warn!("supervisor pane files: a staging folder was not recorded for the sweep");
+            tracing::warn!(
+                "supervisor pane files: a staging folder was not recorded for the sweep"
+            );
         }
     }
     Ok(receipt)
@@ -413,12 +429,13 @@ pub async fn stage(
     client: &str,
     params: &Value,
 ) -> Result<Value, RequestFailure> {
-    let payload: ReferenceFileStagePayload = serde_json::from_value(params.clone()).map_err(|_| {
-        failure(
-            ScopeErrorCode::InvalidRequest,
-            "only images, text files and PDFs can be attached",
-        )
-    })?;
+    let payload: ReferenceFileStagePayload =
+        serde_json::from_value(params.clone()).map_err(|_| {
+            failure(
+                ScopeErrorCode::InvalidRequest,
+                "only images, text files and PDFs can be attached",
+            )
+        })?;
     if payload.size_bytes == 0 {
         return Err(failure(ScopeErrorCode::InvalidRequest, "the file is empty"));
     }
@@ -486,7 +503,10 @@ fn keep_in(base: &Path, client: &str, keep: &HashSet<String>) -> Vec<Value> {
     let mut kept = Vec::new();
     for dir in staged_dirs(base) {
         if dir.join(SENT_MARKER).exists()
-            || std::fs::read_to_string(dir.join(CLIENT_MARKER)).ok().as_deref() != Some(tag.as_str())
+            || std::fs::read_to_string(dir.join(CLIENT_MARKER))
+                .ok()
+                .as_deref()
+                != Some(tag.as_str())
         {
             continue;
         }
@@ -558,6 +578,13 @@ fn id_and_name(word: &str) -> Option<(String, String)> {
         .then(|| (id.to_owned(), name.to_owned()))
 }
 
+/// The word an unquoted mention at the start of `rest` names: up to the first whitespace, without
+/// the punctuation that ends the sentence around it (`see @…/a.png, then`).
+fn unquoted_word(rest: &str) -> &str {
+    let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+    word.trim_end_matches([',', ';', ':', '!', '?', '.'])
+}
+
 /// The staged files `text` names: the composer's relative mentions and, for a message stored
 /// before, the local paths of `base`, quoted or not.
 fn mentions(base: &Path, text: &str) -> Vec<Mention> {
@@ -565,14 +592,23 @@ fn mentions(base: &Path, text: &str) -> Vec<Mention> {
     let local = base.display().to_string();
     let mut found = Vec::new();
     for (at, prefix) in text.match_indices(&relative) {
-        let rest = &text[at + prefix.len()..];
-        let word = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+        let word = unquoted_word(&text[at + prefix.len()..]);
         if let Some((id, name)) = id_and_name(word) {
-            found.push(Mention { start: at, end: at + prefix.len() + word.len(), relative: true, id, name });
+            found.push(Mention {
+                start: at,
+                end: at + prefix.len() + word.len(),
+                relative: true,
+                id,
+                name,
+            });
         }
     }
     for quoted in [false, true] {
-        let prefix = if quoted { format!("@\"{local}") } else { format!("@{local}") };
+        let prefix = if quoted {
+            format!("@\"{local}")
+        } else {
+            format!("@{local}")
+        };
         for (at, _) in text.match_indices(&prefix) {
             let rest = &text[at + prefix.len()..];
             let Some(rest) = rest.strip_prefix(is_separator) else {
@@ -584,11 +620,17 @@ fn mentions(base: &Path, text: &str) -> Vec<Mention> {
                 };
                 (&rest[..close], 1)
             } else {
-                (&rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())], 0)
+                (unquoted_word(rest), 0)
             };
             if let Some((id, name)) = id_and_name(word) {
                 let end = at + prefix.len() + 1 + word.len() + tail;
-                found.push(Mention { start: at, end, relative: false, id, name });
+                found.push(Mention {
+                    start: at,
+                    end,
+                    relative: false,
+                    id,
+                    name,
+                });
             }
         }
     }
@@ -611,12 +653,11 @@ fn names_missing_in(root: &Path, session: &str, text: &str) -> bool {
         };
         let quoted = text[start + 1..].starts_with('"');
         let tail = &text[start + 1 + usize::from(quoted)..];
-        let end = if quoted {
-            tail.find('"')
+        let token = if quoted {
+            &tail[..tail.find('"').unwrap_or(tail.len())]
         } else {
-            tail.find(char::is_whitespace)
+            unquoted_word(tail)
         };
-        let token = &tail[..end.unwrap_or(tail.len())];
         let Some(offset) = token.find(marker) else {
             continue;
         };
@@ -680,7 +721,10 @@ fn mention_of(path: &Path) -> String {
 fn agent_text_in(base: &Path, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for mention in mentions(base, text).into_iter().filter(|mention| mention.relative) {
+    for mention in mentions(base, text)
+        .into_iter()
+        .filter(|mention| mention.relative)
+    {
         let dir = base.join(&mention.id);
         let path = converted_file(&dir, &mention.name).unwrap_or_else(|| dir.join(&mention.name));
         out.push_str(&text[last..mention.start]);
@@ -822,8 +866,10 @@ fn release(dir: &Path, keep: impl Fn(&str) -> bool) {
     let Ok(ids) = std::fs::read_to_string(&marker) else {
         return;
     };
-    let (kept, gone): (Vec<&str>, Vec<&str>) =
-        ids.lines().filter(|id| !id.is_empty()).partition(|id| keep(id));
+    let (kept, gone): (Vec<&str>, Vec<&str>) = ids
+        .lines()
+        .filter(|id| !id.is_empty())
+        .partition(|id| keep(id));
     for id in gone {
         let _ = std::fs::remove_file(uncertain_marker(dir, id));
     }
@@ -886,7 +932,10 @@ pub async fn sweep(messages: &Messages) {
         return;
     };
     for folder in folders {
-        let Some(name) = folder.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+        let Some(name) = folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
             continue;
         };
         let lock = lock_of(&name);
@@ -905,8 +954,11 @@ async fn release_settled_in(messages: &Messages, folder: PathBuf) {
         for dir in staged_dirs(&base) {
             let marker = dir.join(staging::REFERENCE_STAGING_HELD_MARKER);
             if let Ok(ids) = std::fs::read_to_string(&marker) {
-                let ids: Vec<String> =
-                    ids.lines().filter(|id| !id.is_empty()).map(str::to_owned).collect();
+                let ids: Vec<String> = ids
+                    .lines()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect();
                 found.push((dir, ids));
             }
         }
@@ -923,7 +975,10 @@ async fn release_settled_in(messages: &Messages, folder: PathBuf) {
                 continue;
             }
             if let Ok(message) = messages.message(id).await {
-                states.insert(id.clone(), message.map_or(Keep::Release, |m| keep_for(m.state)));
+                states.insert(
+                    id.clone(),
+                    message.map_or(Keep::Release, |m| keep_for(m.state)),
+                );
             }
         }
     }

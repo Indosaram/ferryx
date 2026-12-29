@@ -219,9 +219,20 @@ fn a_waiting_message_naming_files_this_computer_lacks_is_found() {
     let base = base_of(&root, "default");
     let id = receipt.receipt.attachment_id.clone();
     let here = agent_text_in(&base, &format!("see {}", receipt.mention_text.trim_end()));
-    assert!(!names_missing_in(&root, "default", &here), "a local path that is here");
-    assert!(!names_missing_in(&root, "default", receipt.mention_text.trim_end()));
-    assert!(!names_missing_in(&root, "default", "plain text, @someone and .ferryx-reference-chat-files"));
+    assert!(
+        !names_missing_in(&root, "default", &here),
+        "a local path that is here"
+    );
+    assert!(!names_missing_in(
+        &root,
+        "default",
+        receipt.mention_text.trim_end()
+    ));
+    assert!(!names_missing_in(
+        &root,
+        "default",
+        "plain text, @someone and .ferryx-reference-chat-files"
+    ));
 
     let other = uuid::Uuid::new_v4();
     for stranded in [

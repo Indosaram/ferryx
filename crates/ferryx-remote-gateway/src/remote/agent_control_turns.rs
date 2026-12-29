@@ -1204,6 +1204,28 @@ mod tests {
                 "content": [{"type": "text", "text": text}]}})
     }
 
+    /// The pane's agent has started and reports itself idle, as a hooked agent does once it is
+    /// up. This gateway cannot see the pane's process (no machine services), so only a reading
+    /// decides; a screen-only idle reading of such a pane counts only once the screen has been
+    /// quiet for `UNVERIFIED_BOOT_QUIET`, which a fake that sends at once never waits for.
+    fn reports_idle(state: &RemoteGatewayState) {
+        state
+            .agent_events
+            .publish(crate::agent_control::events::ObservationDraft {
+                session_id: PANE.to_string(),
+                state: AgentControlState::Idle,
+                state_source: AgentStateSource::Provider,
+                tier: AgentTier::Native,
+                prompt_id: None,
+                kind: None,
+                screen_revision: None,
+                workspace_id: None,
+                outcome: None,
+                interrupted: false,
+                lease_expires_at_ms: None,
+            });
+    }
+
     struct Host {
         dir: tempfile::TempDir,
         state: Arc<RemoteGatewayState>,
@@ -1234,22 +1256,7 @@ mod tests {
             state
                 .agent_events
                 .set_provider_session_id(PANE, Some(CONVERSATION));
-            // The pane's agent has started and reads idle: the typing gate lets a message in.
-            state
-                .agent_events
-                .publish(crate::agent_control::events::ObservationDraft {
-                    session_id: PANE.to_string(),
-                    state: AgentControlState::Idle,
-                    state_source: AgentStateSource::Screen,
-                    tier: AgentTier::Screen,
-                    prompt_id: None,
-                    kind: None,
-                    screen_revision: None,
-                    workspace_id: None,
-                    outcome: None,
-                    interrupted: false,
-                    lease_expires_at_ms: None,
-                });
+            reports_idle(&state);
             Self { dir, state }
         }
 
@@ -1451,21 +1458,7 @@ mod tests {
     #[tokio::test]
     async fn a_delivery_is_recorded_and_finishes() {
         let host = Host::new(vec![user("go"), answer("delivered")]);
-        host.state
-            .agent_events
-            .publish(crate::agent_control::events::ObservationDraft {
-                session_id: PANE.to_string(),
-                state: AgentControlState::Idle,
-                state_source: AgentStateSource::Screen,
-                tier: AgentTier::Screen,
-                prompt_id: None,
-                kind: None,
-                screen_revision: None,
-                workspace_id: None,
-                outcome: None,
-                interrupted: false,
-                lease_expires_at_ms: None,
-            });
+        reports_idle(&host.state);
 
         host.run(AgentControlOp::Deliver {
             session_id: PANE.to_string(),

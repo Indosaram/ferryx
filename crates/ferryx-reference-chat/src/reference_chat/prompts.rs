@@ -9,10 +9,11 @@ use ferryx_foundation::scoped_contracts::{
 };
 
 use super::input::{
-    answer_record_key, reference_fingerprint, shape_reference_submit, Claim, ReferenceDraftGateOutcome,
-    ReferenceInputClock, ReferenceInputOutcome, ReferenceInputQueue, ReferenceInputRecords,
-    ReferenceInputWriter, RefusalCode, SettleOnDrop, REFERENCE_CALLER_GONE_MESSAGE,
-    REFERENCE_REQUEST_CONFLICT_MESSAGE, REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
+    answer_record_key, reference_fingerprint, shape_reference_submit, Claim,
+    ReferenceDraftGateOutcome, ReferenceInputClock, ReferenceInputOutcome, ReferenceInputQueue,
+    ReferenceInputRecords, ReferenceInputWriter, RefusalCode, SettleOnDrop,
+    REFERENCE_CALLER_GONE_MESSAGE, REFERENCE_REQUEST_CONFLICT_MESSAGE,
+    REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
 };
 use super::prompt_omo::{
     omo_input_open, omo_runtime_agent, OmoResponder, REFERENCE_OMO_OPEN_FORM_KEY,
@@ -604,12 +605,7 @@ impl ReferencePromptAnswers {
         // The keys before a typed answer open its field on these cards.
         let opens_field = answer.custom_text.is_some()
             && matches!(&card, ReferencePromptCard::Omo(card) if matches!(card.responder, OmoResponder::Question | OmoResponder::Approval));
-        let planned = match plan_answer_keys(
-            &card,
-            &prompt,
-            &answer,
-            Some(screen_text.as_str()),
-        ) {
+        let planned = match plan_answer_keys(&card, &prompt, &answer, Some(screen_text.as_str())) {
             Ok(Some(planned)) => planned,
             Ok(None) => {
                 return if opened {
@@ -737,6 +733,28 @@ impl ReferencePromptAnswers {
             &request.payload.prompt_id,
             &request.payload.screen_revision,
         );
+        // OmO (maho) moves a form answered with typed text to its Submit tab, where it waits for
+        // one more Enter; an option it submits by itself. The typed answer is only given once the
+        // review it opened is submitted.
+        if let (Some(text), ReferencePromptCard::Omo(answered)) =
+            (&request.payload.answer.custom_text, &card)
+        {
+            if answered.responder == OmoResponder::Question {
+                if let Err(outcome) = submit_review_of_typed_answer(
+                    request,
+                    step,
+                    screen,
+                    clock,
+                    &mut keys,
+                    &answered.prompt.id,
+                    text,
+                )
+                .await
+                {
+                    return outcome;
+                }
+            }
+        }
         ReferenceInputOutcome::Accepted {
             receipt: DeliveryReceipt {
                 request_id: request.request_id.to_string(),
@@ -789,6 +807,98 @@ async fn wait_for_open_form(
         }
         clock.sleep_ms(REFERENCE_PROMPT_OPEN_POLL_MS).await;
     }
+}
+
+/// After a typed answer to an OmO question: when the screen next shows that form's review with
+/// every question answered and this answer among them, submit it. Anything else the screen moves
+/// on to (the next question, the agent's work, no form at all) is left as it is, and so is the
+/// question still showing when the settle window ends.
+async fn submit_review_of_typed_answer(
+    request: &ReferenceAnswerRequest<'_>,
+    step: &dyn ReferencePaneStep,
+    screen: &dyn ReferenceAnswerScreenReader,
+    clock: &dyn ReferenceInputClock,
+    keys: &mut AnswerKeys<'_, '_>,
+    answered_id: &str,
+    text: &str,
+) -> Result<(), ReferenceInputOutcome> {
+    let deadline = clock.now_ms().saturating_add(REFERENCE_PROMPT_SETTLE_MS);
+    let review = loop {
+        if !(request.alive)() || clock.now_ms() >= deadline {
+            return Ok(());
+        }
+        if let Ok(snapshot) = screen.read_screen(request.target).await {
+            if snapshot.is_answerable() {
+                match detect_reference_prompt_card_in_session(
+                    request.agent,
+                    &snapshot.text,
+                    &request.session,
+                ) {
+                    // The answered question (or its typed field) still shows: not moved yet.
+                    Some(ReferencePromptCard::Omo(card))
+                        if card.prompt.id == answered_id
+                            || card.responder == OmoResponder::Typing => {}
+                    Some(ReferencePromptCard::Omo(card))
+                        if card.responder == OmoResponder::Review =>
+                    {
+                        break card;
+                    }
+                    _ => return Ok(()),
+                }
+            }
+        }
+        clock.sleep_ms(REFERENCE_PROMPT_OPEN_POLL_MS).await;
+    };
+    if !omo_review_submits_answer(&review.prompt, text) {
+        return Ok(());
+    }
+    let Some(plan) = review.option_plans.first() else {
+        return Ok(());
+    };
+    let Ok(bytes) = plan
+        .iter()
+        .map(reference_key_step_bytes)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return Ok(());
+    };
+    if let Err(error) = (request.authorize)() {
+        return Err(keys.revoked(error));
+    }
+    if let Err(code) = step.check_before_write(request.target) {
+        return Err(keys.draft_refused(code));
+    }
+    for (index, key) in bytes.iter().enumerate() {
+        if index > 0 {
+            clock.sleep_ms(REFERENCE_PROMPT_STEP_GAP_MS).await;
+        }
+        keys.write(key).await?;
+    }
+    Ok(())
+}
+
+/// Whether an OmO review is the one a typed answer `text` opened: its first row is Submit, every
+/// question is answered (`Submit (n/n answered)`), and one answer row reads the typed text.
+fn omo_review_submits_answer(review: &ReferencePrompt, text: &str) -> bool {
+    let all_answered = review
+        .question
+        .strip_prefix("Submit (")
+        .and_then(|rest| rest.strip_suffix(" answered)"))
+        .and_then(|counts| counts.split_once('/'))
+        .is_some_and(|(done, total)| done.trim() == total.trim() && !done.trim().is_empty());
+    let first_line = text.lines().next().unwrap_or_default().trim();
+    all_answered
+        && review
+            .options
+            .first()
+            .is_some_and(|option| option.label == "Submit")
+        && !first_line.is_empty()
+        && review.options.iter().skip(1).any(|option| {
+            option
+                .label
+                .split_once(": ")
+                .is_some_and(|(_, shown)| shown.trim().starts_with(first_line))
+        })
 }
 
 /// Read the pane until the field the answer's keys opened is showing: text typed without it
@@ -2265,8 +2375,11 @@ mod tests {
             .replace("→ Allow once", "  Allow once")
             .replace("  Deny with feedback", "→ Deny with feedback");
         let field = "Why?\n> \n enter submit  esc/ctrl+c cancel\n\n────────────\n~/proj\n";
-        for (session_id, last, typed) in [("field-opens", field, true), ("no-field", &*moved, false)] {
-            let prompt = detect_reference_prompt_in_session("maho", MENU, &session).expect("a card");
+        for (session_id, last, typed) in
+            [("field-opens", field, true), ("no-field", &*moved, false)]
+        {
+            let prompt =
+                detect_reference_prompt_in_session("maho", MENU, &session).expect("a card");
             let target = target(session_id);
             let writer = RecordingWriter::new();
             let clock = ManualClock::default();
@@ -2293,8 +2406,156 @@ mod tests {
             let answers = ReferencePromptAnswers::new();
             answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
             let pasted = "\u{1b}[200~not that\rstop\u{1b}[201~".to_string();
-            assert_eq!(writer.text().contains(&pasted), typed, "{:?}", writer.text());
+            assert_eq!(
+                writer.text().contains(&pasted),
+                typed,
+                "{:?}",
+                writer.text()
+            );
         }
+    }
+
+    /// E2E-8: maho moves a question answered with typed text to its Submit tab and waits there.
+    /// The typed answer is given only once that review is submitted, as an option answer is.
+    #[tokio::test]
+    async fn a_typed_answer_to_a_maho_question_submits_the_review_it_opens() {
+        const ASK: &str = include_str!(
+            "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/maho-ask.screen"
+        );
+        const ASK_SESSION: &str = include_str!(
+            "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/maho-ask.jsonl"
+        );
+        const ROWS: &str = " → 1. sqlite\n      Embedded file-based SQL database\n   2. postgres\n      Client-server PostgreSQL database\n   Type your own answer...\n";
+        const HINT: &str =
+            " ↑↓ move  1-9 select  space select  enter next  tab next question  c comment  esc cancel";
+        assert!(
+            ASK.contains(ROWS) && ASK.contains(HINT),
+            "the fixture's form"
+        );
+        let on_own_row = ASK.replace(
+            ROWS,
+            "   1. sqlite\n      Embedded file-based SQL database\n   2. postgres\n      Client-server PostgreSQL database\n → Type your own answer...\n",
+        );
+        let typing = ASK
+            .replace(
+                ROWS,
+                "   1. sqlite\n      Embedded file-based SQL database\n   2. postgres\n      Client-server PostgreSQL database\n   Your answer (enter to save, ↑↓ back to options, esc to discard)\n   > \n",
+            )
+            .replace(
+                HINT,
+                " enter save and next  ↑↓ back to options  tab next question  esc discard",
+            );
+        let review = |answered: &str| {
+            ASK.replace(" → Database    Submit\n", "   Database ✓  → Submit\n")
+                .replace(
+                    " Which database would you like to use?\n",
+                    " Review your answers\n",
+                )
+                .replace(
+                    ROWS,
+                    " → Database: GAMMA\n\n Comment (optional; unanswered questions are reported)\n >\n",
+                )
+                .replace(" Submit (0/1 answered) — Enter advances\n", answered)
+                .replace(HINT, " enter submit  ↑↓ move  tab next question  esc back")
+        };
+        let submitted = |screens: Vec<String>| async move {
+            let session = session(ASK_SESSION);
+            let prompt =
+                detect_reference_prompt_in_session("maho", ASK, &session).expect("a question card");
+            let target = target("maho-review");
+            let writer = RecordingWriter::new();
+            let clock = ManualClock::default();
+            let step = SharedStep::default();
+            let reader =
+                ScriptedScreen::many(screens.iter().map(|screen| Ok(snapshot(screen))).collect());
+            let payload = payload(
+                &prompt.id,
+                REVISION,
+                ReferencePromptAnswer {
+                    custom_text: Some("GAMMA".to_string()),
+                    ..Default::default()
+                },
+            );
+            let request = ReferenceAnswerRequest {
+                target: &target,
+                request_id: "maho-review",
+                agent: "maho",
+                payload: &payload,
+                session,
+                authorize: &allow(),
+                alive: &alive(),
+            };
+            let answers = ReferencePromptAnswers::new();
+            let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
+            assert!(outcome.is_typed(), "{outcome:?}");
+            let text = writer.text();
+            let typed = text
+                .iter()
+                .position(|key| key == "GAMMA")
+                .unwrap_or_else(|| panic!("the answer was typed: {text:?}"));
+            text[typed + 1..].iter().filter(|key| *key == "\r").count()
+        };
+
+        let all_answered = review(" Submit (1/1 answered)\n");
+        assert_eq!(
+            submitted(vec![
+                ASK.to_string(),
+                on_own_row.clone(),
+                typing.clone(),
+                all_answered
+            ])
+            .await,
+            2,
+            "the Enter that saves the answer, then the one that submits the review"
+        );
+        // A review that still misses an answer is the owner's to finish: nothing more is pressed.
+        let missing = review(" Submit (0/1 answered)\n");
+        assert_eq!(
+            submitted(vec![ASK.to_string(), on_own_row, typing, missing]).await,
+            1
+        );
+    }
+
+    #[test]
+    fn only_a_complete_review_naming_the_typed_answer_is_submitted() {
+        let review = |question: &str, rows: &[&str]| ReferencePrompt {
+            id: "review".to_string(),
+            agent: "omo".to_string(),
+            kind: ReferencePromptKind::Menu,
+            title: "Review your answers".to_string(),
+            question: question.to_string(),
+            body: None,
+            options: rows
+                .iter()
+                .map(|label| super::super::types::ReferencePromptOption {
+                    label: (*label).to_string(),
+                    description: None,
+                })
+                .collect(),
+            multi_select: false,
+            custom_option_index: None,
+            queued: None,
+            steps: Vec::new(),
+            fallback: None,
+            answer_status: None,
+        };
+        let rows = ["Submit", "Code word: GAMMA", "Comment"];
+        assert!(omo_review_submits_answer(
+            &review("Submit (1/1 answered)", &rows),
+            "GAMMA"
+        ));
+        assert!(!omo_review_submits_answer(
+            &review("Submit (1/2 answered)", &rows),
+            "GAMMA"
+        ));
+        assert!(!omo_review_submits_answer(
+            &review("Submit (1/1 answered)", &rows),
+            "DELTA"
+        ));
+        assert!(!omo_review_submits_answer(
+            &review("Submit (1/1 answered)", &["Code word: GAMMA", "Submit"]),
+            "GAMMA"
+        ));
     }
 
     #[tokio::test]

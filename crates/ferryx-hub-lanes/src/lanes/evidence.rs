@@ -316,13 +316,14 @@ async fn worker_lane_cwd(
     .bind(&reporter.session_id)
     .fetch_one(pool)
     .await?;
-    // A worker the run queue started names its run; a resumed harness may still carry the id of
-    // an earlier run of the same thread.
+    // A worker pane the run queue opened is named by the daemon's own session id, which the run
+    // records as its pane (`fap_thread`); a harness started by an earlier build may still carry
+    // the id of its run, or of an earlier run of the same thread.
     let run: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs r
            JOIN supervisor_goals g ON g.goal_id = r.goal_id
            JOIN supervisor_goal_runs live ON live.goal_id = r.goal_id AND live.state = 'running'
-          WHERE g.lane_key = ? AND r.run_id = ?
+          WHERE g.lane_key = ?1 AND (r.run_id = ?2 OR r.fap_thread = ?2)
             AND (live.run_id = r.run_id OR live.fap_thread = r.fap_thread))",
     )
     .bind(lane_key)
