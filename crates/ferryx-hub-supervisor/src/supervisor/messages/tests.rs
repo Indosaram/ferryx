@@ -1766,14 +1766,23 @@ async fn a_channel_named_by_its_id_takes_its_real_name_when_a_message_brings_it(
         submission
     };
     let first = route.submit(in_c3("n1", None)).await.unwrap();
-    assert_eq!(rig.sessions.load(&first.session).await.unwrap().title, "Slack #C3");
+    assert_eq!(
+        rig.sessions.load(&first.session).await.unwrap().title,
+        "Slack #C3"
+    );
 
     let named = route.submit(in_c3("n2", Some("#design"))).await.unwrap();
     assert_eq!(named.session, first.session);
-    assert_eq!(rig.sessions.load(&first.session).await.unwrap().title, "#design");
+    assert_eq!(
+        rig.sessions.load(&first.session).await.unwrap().title,
+        "#design"
+    );
 
     route.submit(in_c3("n3", Some("#renamed"))).await.unwrap();
-    assert_eq!(rig.sessions.load(&first.session).await.unwrap().title, "#design");
+    assert_eq!(
+        rig.sessions.load(&first.session).await.unwrap().title,
+        "#design"
+    );
 }
 
 #[test]

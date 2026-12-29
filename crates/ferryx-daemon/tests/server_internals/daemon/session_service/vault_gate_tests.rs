@@ -515,7 +515,11 @@ impl Vault {
         BufReader::new(read).read_line(&mut line).await.unwrap();
         let pid: u32 = line.trim().parse().unwrap();
         let info = ferryx_daemon::daemon::supervisor_peer::proc_info(pid).unwrap();
-        assert_eq!(info.tty.is_some(), terminal, "{name}: the case this run exercises");
+        assert_eq!(
+            info.tty.is_some(),
+            terminal,
+            "{name}: the case this run exercises"
+        );
         (session, pid, hold)
     }
 }
@@ -561,7 +565,11 @@ async fn a_process_that_left_an_owners_pane_keeps_its_requests() {
     let other = vault.owners_pane().await;
     let mut sessions = vec![other.clone()];
     for terminal in [false, true] {
-        let name = if terminal { "owner-tmux" } else { "owner-setsid" };
+        let name = if terminal {
+            "owner-tmux"
+        } else {
+            "owner-setsid"
+        };
         let (session, pid, hold) = vault.leaver(name, true, terminal).await;
         sessions.push(session);
         assert_ne!(
@@ -598,7 +606,10 @@ async fn the_daemons_starter_is_not_restricted_and_may_prepare_a_handover() {
         let code = vault
             .request_as(pid, owner_requests(&other).swap_remove(0).1)
             .await;
-        assert!(code != "denied" && code != "FORBIDDEN", "process {pid}: {code}");
+        assert!(
+            code != "denied" && code != "FORBIDDEN",
+            "process {pid}: {code}"
+        );
     }
     let code = vault
         .request_as(starter, json!({"type": "prepareHandover"}))
@@ -621,7 +632,11 @@ async fn the_hubs_own_helper_and_the_owners_terminal_keep_their_requests() {
         .spawn()
         .unwrap();
     let standing = vault.standing(helper.id()).await;
-    assert_ne!(standing, ferryx_vault::peer_gate::PeerStanding::Barred, "the hub's helper");
+    assert_ne!(
+        standing,
+        ferryx_vault::peer_gate::PeerStanding::Barred,
+        "the hub's helper"
+    );
     let code = vault.request_as(helper.id(), read(&other)).await;
     assert!(
         code != "denied" && code != "FORBIDDEN",
@@ -640,7 +655,10 @@ async fn the_hubs_own_helper_and_the_owners_terminal_keep_their_requests() {
                 "the owner's terminal"
             );
             let code = vault.request_as(pid, read(&other)).await;
-            assert!(code != "denied" && code != "FORBIDDEN", "the owner's terminal: {code}");
+            assert!(
+                code != "denied" && code != "FORBIDDEN",
+                "the owner's terminal: {code}"
+            );
             drop(terminal);
         }
         None => eprintln!(
@@ -765,7 +783,10 @@ async fn a_vault_off_spawn_under_way_bars_only_the_new_pane() {
         let _ = child.kill();
         let _ = child.wait();
     }
-    assert_ne!(helper_standing, ferryx_vault::peer_gate::PeerStanding::Barred);
+    assert_ne!(
+        helper_standing,
+        ferryx_vault::peer_gate::PeerStanding::Barred
+    );
     assert_eq!(pane_standing, ferryx_vault::peer_gate::PeerStanding::Barred);
     vault.close(&[]).await;
 }

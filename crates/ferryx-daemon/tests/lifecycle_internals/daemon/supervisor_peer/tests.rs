@@ -189,4 +189,3 @@ fn the_peer_pid_of_a_socketpair_is_this_process() {
     let (left, _right) = std::os::unix::net::UnixStream::pair().expect("pair");
     assert_eq!(peer_pid(left.as_raw_fd()), Some(std::process::id()));
 }
-

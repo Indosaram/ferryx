@@ -353,7 +353,11 @@ pub fn sync(owner: &Path, pane: &Path) -> std::io::Result<SyncReport> {
 pub fn no_login(report: &SyncReport, agent: &Path, model: Option<&str>) -> Option<String> {
     let (from_models, models_not) = models_logins(agent)?;
     let usable = |provider: &str| {
-        report.shared.iter().chain(&from_models).any(|name| name == provider)
+        report
+            .shared
+            .iter()
+            .chain(&from_models)
+            .any(|name| name == provider)
     };
     let provider = model
         .and_then(|model| model.split_once('/'))
@@ -596,12 +600,17 @@ mod tests {
         assert_eq!(report.from_env, ["anthropic"]);
         assert!(report.shared.is_empty());
         let reason = no_login(&report, &pane, None).expect("no login to start on");
-        assert!(reason.contains("anthropic") && reason.contains("environment variable"), "{reason}");
+        assert!(
+            reason.contains("anthropic") && reason.contains("environment variable"),
+            "{reason}"
+        );
 
         // No stored login at all (maho then reads only its environment): refused, and said so.
         let empty = tempfile::tempdir().unwrap();
         let none = sync(empty.path(), &pane).unwrap();
-        assert!(no_login(&none, &pane, None).unwrap().contains("environment variable"));
+        assert!(no_login(&none, &pane, None)
+            .unwrap()
+            .contains("environment variable"));
     }
 
     /// Passes run while maho holds its lock wait for it, and passes from several threads at once
@@ -653,14 +662,23 @@ mod tests {
         let lock = owner.join(format!("{AUTH_FILE}.lock"));
         std::fs::write(&lock, "").unwrap();
         let old = std::time::SystemTime::now() - Duration::from_secs(120);
-        std::fs::File::options().write(true).open(&lock).unwrap().set_modified(old).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
 
         let started = Instant::now();
         let error = sync(&owner, &pane).unwrap_err();
 
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
         assert!(error.to_string().contains("cannot be removed"), "{error}");
-        assert!(started.elapsed() < LOCK_BUDGET + LOCK_MAX_DELAY, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < LOCK_BUDGET + LOCK_MAX_DELAY,
+            "{:?}",
+            started.elapsed()
+        );
         assert!(lock.is_file(), "nothing of another writer's is deleted");
     }
 
@@ -673,7 +691,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let staged = root.path().join("auth.json.1.tmp");
         super::super::agent_home::write_private(&staged, b"{}").unwrap();
-        assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     fn models(agent: &Path, value: Value) {
@@ -686,7 +707,10 @@ mod tests {
         let (_root, owner, pane) = folders();
         put(&owner, json!({}));
         let report = sync(&owner, &pane).unwrap();
-        models(&pane, json!({"providers": {"p": {"baseUrl": "https://x/v1", "apiKey": "sk-1$$"}}}));
+        models(
+            &pane,
+            json!({"providers": {"p": {"baseUrl": "https://x/v1", "apiKey": "sk-1$$"}}}),
+        );
         assert_eq!(no_login(&report, &pane, None), None);
         assert_eq!(no_login(&report, &pane, Some("p/sol")), None);
     }
@@ -697,7 +721,10 @@ mod tests {
         let (_root, owner, pane) = folders();
         put(&owner, json!({}));
         let report = sync(&owner, &pane).unwrap();
-        models(&pane, json!({"providers": {"local": {"baseUrl": "http://localhost:11434/v1"}}}));
+        models(
+            &pane,
+            json!({"providers": {"local": {"baseUrl": "http://localhost:11434/v1"}}}),
+        );
         assert_eq!(no_login(&report, &pane, None), None);
     }
 
@@ -716,7 +743,10 @@ mod tests {
             }}),
         );
         let reason = no_login(&report, &pane, None).expect("refused");
-        assert!(reason.contains("envp") && reason.contains("cmdp"), "{reason}");
+        assert!(
+            reason.contains("envp") && reason.contains("cmdp"),
+            "{reason}"
+        );
 
         models(
             &pane,
@@ -726,7 +756,8 @@ mod tests {
             }}),
         );
         assert_eq!(no_login(&report, &pane, None), None);
-        let reason = no_login(&report, &pane, Some("envp/m")).expect("its model's provider has none");
+        let reason =
+            no_login(&report, &pane, Some("envp/m")).expect("its model's provider has none");
         assert!(reason.contains("envp"), "{reason}");
     }
 

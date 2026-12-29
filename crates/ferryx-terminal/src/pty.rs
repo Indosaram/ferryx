@@ -308,7 +308,9 @@ pub const VAULT_OFF_CGROUP_PREFIX: &str = "ferryx-vault-off-";
 /// orphans stay below it while it lives. Blocking (Linux creates a directory).
 fn mark_vault_off(cmd: &mut CommandBuilder) {
     #[cfg(target_os = "macos")]
-    cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::DisclaimResponsibility));
+    cmd.set_inherited_mark(Some(
+        portable_pty::cmdbuilder::InheritedMark::DisclaimResponsibility,
+    ));
     #[cfg(target_os = "linux")]
     cmd.set_inherited_mark(Some(vault_off_cgroup().map_or(
         portable_pty::cmdbuilder::InheritedMark::Subreaper,
@@ -360,10 +362,13 @@ fn vault_off_cgroup() -> Option<PathBuf> {
 /// process that left it) is busy and stays. Blocking.
 #[cfg(target_os = "linux")]
 pub fn remove_empty_vault_off_cgroups() {
-    let Some(own) = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|text| {
-        text.lines()
-            .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
-    }) else {
+    let Some(own) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+        })
+    else {
         return;
     };
     let own = Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));

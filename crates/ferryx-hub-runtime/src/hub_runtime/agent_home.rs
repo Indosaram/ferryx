@@ -145,7 +145,10 @@ impl PrivateAgent {
             &["AppData", "Roaming"],
             &["AppData", "Local"],
         ] {
-            std::fs::create_dir_all(part.iter().fold(private_home.clone(), |path, part| path.join(part)))?;
+            std::fs::create_dir_all(
+                part.iter()
+                    .fold(private_home.clone(), |path, part| path.join(part)),
+            )?;
         }
         for dir in [parent, self.home.as_path(), private_home.as_path()] {
             owner_only(dir, 0o700)?;
@@ -243,7 +246,10 @@ fn write_settings(from: &Path, to: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     let staged = to.with_extension("ferryx-tmp");
-    write_private(&staged, serde_json::Value::Object(kept).to_string().as_bytes())?;
+    write_private(
+        &staged,
+        serde_json::Value::Object(kept).to_string().as_bytes(),
+    )?;
     std::fs::rename(&staged, to)
 }
 
@@ -401,14 +407,22 @@ mod tests {
         let new = ferryx_scope::agent_discovery::pi_session_dir(&agent.owner, "/hub/channels/a1");
         assert!(new.join("2026-12-01T00-00-00-000Z_c0ffee.jsonl").is_file());
         assert!(!old.join("2026-12-01T00-00-00-000Z_c0ffee.jsonl").exists());
-        assert!(new.join("2026-12-01T00-00-00-000Z_c0ffee-artifacts/tool-1.log").is_file());
-        assert!(!artifacts.exists(), "the transcript's artifacts move with it");
+        assert!(new
+            .join("2026-12-01T00-00-00-000Z_c0ffee-artifacts/tool-1.log")
+            .is_file());
+        assert!(
+            !artifacts.exists(),
+            "the transcript's artifacts move with it"
+        );
         assert!(old.join("2026-12-02T00-00-00-000Z_other.jsonl").is_file());
         let env = agent.env("/hub/channels/a1");
         assert_eq!(PathBuf::from(&env.agent_dir), agent.home);
         assert_eq!(PathBuf::from(&env.session_dir), new);
         // M3: the pane's home is its own, beside the agent folder, not the owner's.
-        assert_eq!(PathBuf::from(&env.home), agent.home.with_file_name(PRIVATE_HOME_DIR));
+        assert_eq!(
+            PathBuf::from(&env.home),
+            agent.home.with_file_name(PRIVATE_HOME_DIR)
+        );
         let variables = ferryx_agent_control_proto::HubPaneEnv {
             private_agent: Some(env.clone()),
             ..Default::default()
@@ -423,9 +437,15 @@ mod tests {
         for name in ferryx_agent_control_proto::AGENT_DIR_VARIABLES {
             assert_eq!(value(name), Some(agent.home.clone()), "{name}");
         }
-        assert_eq!(value("MAHO_CODING_AGENT_SESSION_DIR"), Some(PathBuf::from(&env.session_dir)));
+        assert_eq!(
+            value("MAHO_CODING_AGENT_SESSION_DIR"),
+            Some(PathBuf::from(&env.session_dir))
+        );
         assert_eq!(value("HOME"), Some(PathBuf::from(&env.home)));
-        assert_eq!(value("XDG_CONFIG_HOME"), Some(PathBuf::from(&env.home).join(".config")));
+        assert_eq!(
+            value("XDG_CONFIG_HOME"),
+            Some(PathBuf::from(&env.home).join(".config"))
+        );
         assert_eq!(
             value("LOCALAPPDATA"),
             Some(PathBuf::from(&env.home).join("AppData").join("Local"))

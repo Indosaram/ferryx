@@ -139,8 +139,7 @@ impl DaemonVaultGate {
         let table = supervisor_peer::SystemProcs;
 
         let within = |pids: Vec<u32>| {
-            !pids.is_empty()
-                && supervisor_peer::inside(origin, &PaneSet::of(pids, &table), &table)
+            !pids.is_empty() && supervisor_peer::inside(origin, &PaneSet::of(pids, &table), &table)
         };
         // An unreadable marker proves nothing; the cgroup (Linux) and job (Windows) marks do not
         // depend on it.
@@ -242,7 +241,6 @@ impl DaemonVaultGate {
             Detached
         }
     }
-
 }
 
 /// Whether a process with `mark` left a vault-off pane, from the vault-off panes' `records` (pane

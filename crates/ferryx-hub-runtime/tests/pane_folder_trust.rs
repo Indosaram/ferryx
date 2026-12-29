@@ -175,7 +175,10 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
     );
     assert_ne!(folder("HOME"), ferryx_hub::hub_env::home());
     // The hub's own tool servers still run as the owner.
-    for (name, value) in channel_env.iter().filter(|(name, _)| name.starts_with("mcp:")) {
+    for (name, value) in channel_env
+        .iter()
+        .filter(|(name, _)| name.starts_with("mcp:"))
+    {
         assert_eq!(
             Some(PathBuf::from(value)),
             ferryx_hub::hub_env::home(),

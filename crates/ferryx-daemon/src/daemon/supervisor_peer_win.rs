@@ -533,10 +533,9 @@ pub mod sys {
                         .ok()
                         .is_some_and(|child| in_job(&child, &entry.job) == Ok(true))
                 });
-                return Ok(running.map_or(
-                    JobMembership::ExitedPane(entry.pane),
-                    JobMembership::Pane,
-                ));
+                return Ok(
+                    running.map_or(JobMembership::ExitedPane(entry.pane), JobMembership::Pane)
+                );
             }
             Ok(JobMembership::Outside)
         }
