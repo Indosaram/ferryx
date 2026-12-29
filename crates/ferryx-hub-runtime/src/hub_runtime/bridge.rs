@@ -1198,6 +1198,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                     .unwrap_or_default(),
             );
         }
+        args.extend(launch.args.iter().cloned());
         let result = self
             .pane_control(AgentControlOp::Spawn {
                 agent: launch.agent.clone(),

@@ -265,6 +265,7 @@ pub fn plain_launch(request: &str) -> PaneLaunch {
         env: BTreeMap::from([("WORKER".to_owned(), "1".to_owned())]),
         vault: false,
         memory: AgentMemory::Folder,
+        args: Vec::new(),
         model: None,
         effort: None,
         resume: None,

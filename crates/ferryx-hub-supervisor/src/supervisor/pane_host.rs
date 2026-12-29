@@ -101,6 +101,8 @@ pub struct PaneLaunch {
     /// workers a non-owner ordered.
     pub vault: bool,
     pub memory: AgentMemory,
+    /// Appended to the agent's command line (a job's tool limits).
+    pub args: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     /// The provider conversation to continue; `None` starts a new one.
@@ -123,6 +125,7 @@ impl std::fmt::Debug for PaneLaunch {
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("vault", &self.vault)
             .field("memory", &self.memory)
+            .field("args", &self.args)
             .field("model", &self.model)
             .field("effort", &self.effort)
             .field("resume", &self.resume)

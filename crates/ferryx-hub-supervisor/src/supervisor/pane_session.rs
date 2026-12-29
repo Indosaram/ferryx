@@ -980,6 +980,7 @@ impl PaneSessions {
             env,
             vault: row.kind.vault(),
             memory: row.kind.memory(&row.session),
+            args: Vec::new(),
             model: choice.model.clone(),
             effort: choice.effort.clone(),
             resume: None,
