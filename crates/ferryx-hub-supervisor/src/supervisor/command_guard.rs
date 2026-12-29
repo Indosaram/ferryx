@@ -34,15 +34,24 @@
 //! - a commit to the target branch made with `GIT_DIR` set instead of `--git-dir`, through
 //!   `git commit-tree`, `git fetch <src>:<target>`, `git symbolic-ref` or `git stash`
 //!   plumbing, or by a run whose goal works in no worktree of its own;
-//! - every command on Windows, where no guard is installed.
+//! - on Windows, what a shell runs itself instead of a program on `PATH`: `rmdir` in cmd.exe,
+//!   the `rm` and `rmdir` aliases of PowerShell.
+//!
+//! A pane the hub launches keeps one registration for as long as it lives ([`pane`]), and each of
+//! its commands is ruled for the message whose turn is live in it. On Windows the shims are
+//! copies of the daemon's executable ([`windows`]) and the control socket is a named pipe.
 //!
 //! A process that kept an ended run's token (a shared agent server, or a hub restart) is
 //! refused its governed commands, and a goal's run also the commits its shim asks about.
 
+pub mod pane;
+#[cfg(windows)]
+pub mod windows;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::json;
@@ -60,9 +69,7 @@ pub const GUARD_DIR_NAME: &str = "command-guards";
 pub const GUARD_RUN_ENV: &str = "FERRYX_GUARD_RUN";
 /// The executable mode the shims call.
 pub const GUARD_SUBCOMMAND: &str = "command-guard";
-#[cfg(unix)]
 const BLOCKED_EXIT_CODE: i32 = 126;
-#[cfg(unix)]
 const NOT_FOUND_EXIT_CODE: i32 = 127;
 /// How long a command waits for the owner before it is refused.
 const OWNER_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -244,18 +251,41 @@ async fn target_write_refusal(
     }))
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 struct Control {
     socket: PathBuf,
     program: PathBuf,
 }
 
+/// The message request id whose turn is live, or `None` between turns. A run is its own request
+/// for as long as it lives; a pane asks the hub's turn registry each time.
+pub type LiveRequest = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// What one token may be ruled for: a run of the hub, or a pane it launched.
+#[derive(Clone)]
 struct Run {
     pool: SqlitePool,
-    run_id: String,
     cwd: String,
-    /// The bot that started the run, whose queue asks its owner.
+    /// The bot that started it, whose queue asks its owner.
     bot: BotScope,
+    live: LiveRequest,
+    /// The goal a pane works for, which holds between its turns too.
+    goal_id: Option<String>,
+}
+
+/// Why the guard cannot be armed. Whoever starts an agent that must be guarded refuses to.
+#[derive(Debug, thiserror::Error)]
+pub enum GuardUnavailable {
+    #[error("there is no hub control socket to rule its commands: {0}")]
+    NoControlSocket(String),
+    #[error("the guard programs were not installed: {0}")]
+    Install(#[from] std::io::Error),
+}
+
+impl GuardUnavailable {
+    /// The stable wire code of the refusal.
+    pub fn code(&self) -> &'static str {
+        "GUARD_UNAVAILABLE"
+    }
 }
 
 static CONTROL: Mutex<Option<Control>> = Mutex::new(None);
@@ -304,9 +334,8 @@ impl Drop for RunGuard {
     }
 }
 
-/// How the token of a goal's run starts, so its shim knows without the hub to ask about a
-/// [`BranchWrite`]. The hub goes by its own records, so writing it gains nothing.
-#[cfg_attr(not(unix), allow(dead_code))]
+/// How the token of a goal's run, and of every pane, starts, so its shim knows without the hub
+/// to ask about a [`BranchWrite`]. The hub goes by its own records, so writing it gains nothing.
 const GOAL_TOKEN_PREFIX: &str = "goal-";
 
 /// Mints the token of run `run_id`, which has no goal, of the bot running now.
@@ -319,14 +348,40 @@ fn mint(pool: SqlitePool, run_id: &str, cwd: &str, prefix: &str) -> RunGuard {
     // another value.
     let digest = super::sha256_hex(&format!("{}:{run_id}", *SECRET));
     let token = format!("{prefix}{digest}");
+    let run_id = run_id.to_owned();
     let run = Run {
         pool,
-        run_id: run_id.to_owned(),
         cwd: cwd.to_owned(),
         bot: BotScope::current(),
+        live: Arc::new(move || Some(run_id.clone())),
+        goal_id: None,
     };
     lock(&RUNS).insert(token.clone(), run);
     RunGuard { token }
+}
+
+/// Installs the shims for the daemon that serves the control socket, and returns that socket
+/// with the shim folder and the programs shimmed.
+async fn installed_shims(
+    state_dir: &Path,
+    search_path: &OsString,
+) -> std::result::Result<(PathBuf, Installed), GuardUnavailable> {
+    let control = lock(&CONTROL)
+        .as_ref()
+        .map(|control| (control.socket.clone(), control.program.clone()));
+    // A process without a hub daemon (or whose path [`set_control`] could not record).
+    let Some((socket, program)) = control else {
+        let reason = gap().unwrap_or_else(|| "this process serves no hub".to_owned());
+        return Err(GuardUnavailable::NoControlSocket(reason));
+    };
+    let (state_dir, search_path) = (state_dir.to_owned(), search_path.clone());
+    let served = socket.clone();
+    let installed = crate::running_bot::spawn_blocking(move || {
+        install_guards(&state_dir, &program, &served, &search_path)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok((socket, installed))
 }
 
 /// Installs the shims under `state_dir` and mints the run's token. `None`, with the reason
@@ -338,65 +393,48 @@ pub(super) async fn arm(
     run_id: &str,
     cwd: &str,
 ) -> Option<RunGuard> {
-    #[cfg(unix)]
-    {
-        let control = lock(&CONTROL)
-            .as_ref()
-            .map(|control| (control.socket.clone(), control.program.clone()));
-        // A process without a hub daemon (or whose path [`set_control`] could not record).
-        let Some((socket, program)) = control else {
-            tracing::warn!("no hub control socket here; agent commands are not guarded");
+    match installed_shims(state_dir, search_path).await {
+        Ok(_) => {}
+        Err(GuardUnavailable::NoControlSocket(reason)) => {
+            tracing::warn!(reason, "agent commands are not guarded");
             return None;
-        };
-        let (state_dir, search_path) = (state_dir.to_owned(), search_path.clone());
-        let installed = crate::running_bot::spawn_blocking(move || {
-            install_guards(&state_dir, &program, &socket, &search_path)
-        })
-        .await;
-        match installed {
-            Ok(Ok(_)) => {
-                *lock(&GAP) = None;
-                // Unread counts as a goal's run, whose commits are then never unchecked.
-                let goal = sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE run_id = ?)",
-                )
-                .bind(run_id)
-                .fetch_one(pool)
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "whether a run has a goal was not read");
-                    true
-                });
-                let prefix = if goal { GOAL_TOKEN_PREFIX } else { "" };
-                Some(mint(pool.clone(), run_id, cwd, prefix))
-            }
-            Ok(Err(error)) => {
-                record_gap(format!("the guard programs were not installed: {error}"));
-                None
-            }
-            Err(error) => {
-                record_gap(format!("the guard programs were not installed: {error}"));
-                None
-            }
+        }
+        Err(error) => {
+            record_gap(error);
+            return None;
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (pool, state_dir, search_path, run_id, cwd);
-        record_gap("there is no command guard on this platform");
-        None
-    }
+    *lock(&GAP) = None;
+    // Unread counts as a goal's run, whose commits are then never unchecked.
+    let goal = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE run_id = ?)",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "whether a run has a goal was not read");
+        true
+    });
+    let prefix = if goal { GOAL_TOKEN_PREFIX } else { "" };
+    Some(mint(pool.clone(), run_id, cwd, prefix))
+}
+
+/// The shim folder of a state folder and the programs shimmed in it.
+pub struct Installed {
+    pub dir: PathBuf,
+    pub programs: Vec<&'static str>,
 }
 
 /// Writes a shim for every guarded program that `search_path` holds, so no program seems
 /// installed that is not.
 #[cfg(unix)]
-pub fn install_guards(
+fn install_guards(
     state_dir: &Path,
     program: &Path,
     socket: &Path,
     search_path: &OsString,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<Installed> {
     use std::os::unix::fs::PermissionsExt;
     if !program.is_file() {
         return Err(std::io::Error::new(
@@ -407,7 +445,8 @@ pub fn install_guards(
     let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
     let dir = state_dir.join(GUARD_DIR_NAME);
     std::fs::create_dir_all(&dir)?;
-    for name in autonomy_rules::GUARDED_PROGRAMS {
+    let mut programs = Vec::new();
+    for &name in autonomy_rules::GUARDED_PROGRAMS {
         let shim = dir.join(name);
         if resolve_real_program(name, search_path).is_none() {
             match std::fs::remove_file(&shim) {
@@ -415,6 +454,7 @@ pub fn install_guards(
                 _ => continue,
             }
         }
+        programs.push(name);
         let script = format!(
             "#!/bin/sh\nexec {} {GUARD_SUBCOMMAND} {} {name} \"$@\"\n",
             quote(&program.to_string_lossy()),
@@ -429,8 +469,11 @@ pub fn install_guards(
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
         std::fs::rename(&staged, &shim)?;
     }
-    Ok(dir)
+    Ok(Installed { dir, programs })
 }
+
+#[cfg(windows)]
+use windows::{install_guards, resolve_real_program};
 
 /// `path` behind the guard folder of `state_dir`.
 pub(super) fn guarded_path(
@@ -464,11 +507,10 @@ fn resolve_real_program(program: &str, path: &OsString) -> Option<PathBuf> {
         })
 }
 
-/// The shim's side: `<socket> <program> [args...]`. Returns only when the real program was not
-/// started; otherwise this process becomes it, with its stdio, exit status and signals.
-#[cfg(unix)]
+/// The shim's side: `<socket> <program> [args...]`. On Unix it returns only when the real
+/// program was not started, and otherwise becomes it, with its stdio, exit status and signals.
+/// Windows has no such call: there it waits for the program and returns its exit status.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
-    use std::os::unix::process::CommandExt;
     let (Some(socket), Some(program)) = (args.next(), args.next()) else {
         eprintln!("usage: {GUARD_SUBCOMMAND} <control socket> <program> [args...]");
         return 2;
@@ -492,10 +534,19 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
             return BLOCKED_EXIT_CODE;
         }
     }
-    let error = std::process::Command::new(&real)
-        .arg0(&program)
-        .args(&args)
-        .exec();
+    #[cfg(unix)]
+    let error = {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new(&real)
+            .arg0(&program)
+            .args(&args)
+            .exec()
+    };
+    #[cfg(windows)]
+    let error = match windows::wait_for(&real, &args) {
+        Ok(code) => return code,
+        Err(error) => error,
+    };
     eprintln!("ferryx: {} did not start: {error}", real.display());
     BLOCKED_EXIT_CODE
 }
@@ -503,7 +554,6 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> i32 {
 /// Whether the shim holding `token` asks the hub before it runs the command: a governed one
 /// always, a [`BranchWrite`] only for a goal's run and unless `on_lane` says it stays on a lane
 /// branch.
-#[cfg(unix)]
 fn asks_hub(
     token: Option<&str>,
     program: &str,
@@ -517,7 +567,6 @@ fn asks_hub(
 
 /// Whether `write` goes to a lane branch checked out in a linked worktree: such a commit, the
 /// common case, is neither on the target nor in the owner's checkout and runs without asking.
-#[cfg(unix)]
 fn on_lane_branch(git: &Path, argv: &[String], write: &BranchWrite) -> bool {
     *write == BranchWrite::Head
         && std::process::Command::new(git)
@@ -543,9 +592,7 @@ fn on_lane_branch(git: &Path, argv: &[String], write: &BranchWrite) -> bool {
 }
 
 /// Asks the hub about a governed command. Anything but its allow refuses.
-#[cfg(unix)]
 fn check(socket: &Path, program: &str, argv: Vec<String>) -> std::result::Result<(), String> {
-    use std::io::{BufRead, BufReader, Write};
     let token = std::env::var(GUARD_RUN_ENV)
         .map_err(|_| format!("this shell has no {GUARD_RUN_ENV}, so no run is asking"))?;
     let cwd = std::env::current_dir()
@@ -556,14 +603,7 @@ fn check(socket: &Path, program: &str, argv: Vec<String>) -> std::result::Result
     let unreachable = |error: std::io::Error| {
         format!("the Ferryx hub cannot be reached ({error}), so no governed command runs")
     };
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(unreachable)?;
-    stream
-        .set_read_timeout(Some(OWNER_WAIT + Duration::from_secs(60)))
-        .map_err(unreachable)?;
-    stream.write_all(line.as_bytes()).map_err(unreachable)?;
-    let mut answer = String::new();
-    BufReader::new(stream)
-        .read_line(&mut answer)
+    let answer = exchange(socket, &line, OWNER_WAIT + Duration::from_secs(60))
         .map_err(unreachable)?;
     let answer: serde_json::Value = serde_json::from_str(answer.trim())
         .map_err(|error| format!("the Ferryx hub gave no verdict ({error})"))?;
@@ -577,21 +617,38 @@ fn check(socket: &Path, program: &str, argv: Vec<String>) -> std::result::Result
         .to_owned())
 }
 
+/// Sends one control line and reads the line that answers it, within `wait`.
+#[cfg(unix)]
+fn exchange(socket: &Path, line: &str, wait: Duration) -> std::io::Result<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(wait))?;
+    stream.write_all(line.as_bytes())?;
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer)?;
+    Ok(answer)
+}
+
+/// Whether the hub's control socket takes a connection.
+#[cfg(unix)]
+fn answers(socket: &Path) -> std::io::Result<()> {
+    std::os::unix::net::UnixStream::connect(socket).map(drop)
+}
+
+#[cfg(windows)]
+use windows::{answers, exchange};
+
 /// The hub's side: the control line answering one `guard_check`.
 pub async fn reply(token: &str, program: &str, argv: &[String], cwd: Option<&str>) -> String {
-    let run = lock(&RUNS).get(token).map(|run| {
-        (
-            run.pool.clone(),
-            run.run_id.clone(),
-            run.cwd.clone(),
-            run.bot.clone(),
-        )
-    });
+    let run = lock(&RUNS).get(token).cloned();
     let refused = match run {
         None => Some("no live run has this token".to_owned()),
-        Some((pool, run_id, run_cwd, bot)) => {
-            let cwd = cwd.unwrap_or(&run_cwd);
-            bot.scope(refusal(&pool, &run_id, &run_cwd, cwd, program, argv))
+        Some(run) => {
+            let cwd = cwd.unwrap_or(&run.cwd);
+            let request = (run.live)();
+            run.bot
+                .clone()
+                .scope(refusal(&run, token, request.as_deref(), cwd, program, argv))
                 .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "an agent's command was not decided");
@@ -837,11 +894,13 @@ async fn push_targets_target_branch(cwd: &str, argv: &[String]) -> Result<bool> 
     Ok(false)
 }
 
-/// Why the command may not run; `None` when it may.
+/// Why the command may not run; `None` when it may. `request` is the message whose turn is
+/// live: without one the command has only what the owner's rules allow, no grant of a run and
+/// nobody to ask.
 async fn refusal(
-    pool: &SqlitePool,
-    run_id: &str,
-    folder: &str,
+    run: &Run,
+    token: &str,
+    request: Option<&str>,
     cwd: &str,
     program: &str,
     argv: &[String],
@@ -851,14 +910,26 @@ async fn refusal(
     if write.is_none() && !governed {
         return Ok(None);
     }
-    let goal: Option<(String, String)> = sqlx::query_as(
-        "SELECT g.goal_id, g.project_id FROM supervisor_goal_runs r
-           JOIN supervisor_goals g ON g.goal_id = r.goal_id
-          WHERE r.run_id = ?",
-    )
-    .bind(run_id)
-    .fetch_optional(pool)
-    .await?;
+    let (pool, folder) = (&run.pool, run.cwd.as_str());
+    let goal: Option<(String, String)> = match (&run.goal_id, request) {
+        (Some(goal_id), _) => Some(
+            sqlx::query_as("SELECT goal_id, project_id FROM supervisor_goals WHERE goal_id = ?")
+                .bind(goal_id)
+                .fetch_one(pool)
+                .await?,
+        ),
+        (None, Some(request)) => {
+            sqlx::query_as(
+                "SELECT g.goal_id, g.project_id FROM supervisor_goal_runs r
+                   JOIN supervisor_goals g ON g.goal_id = r.goal_id
+                  WHERE r.run_id = ?",
+            )
+            .bind(request)
+            .fetch_optional(pool)
+            .await?
+        }
+        (None, None) => None,
+    };
     if let (Some(write), Some((goal_id, _))) = (write, &goal) {
         if let Some(reason) = target_write_refusal(pool, goal_id, cwd, argv, write).await? {
             return Ok(Some(reason));
@@ -904,16 +975,19 @@ async fn refusal(
         return Ok(None);
     }
     if let Some((action, plain)) = autonomy_rules::unruled(pool, &project, program, argv).await? {
-        let grant = match &goal {
-            Some((goal_id, _)) => Some(goal_grant(pool, goal_id).await?),
-            None => None,
+        let grant = match (&goal, request) {
+            (_, None) => Some(Vec::new()),
+            (Some((goal_id, _)), Some(_)) => Some(goal_grant(pool, goal_id).await?),
+            (None, Some(_)) => None,
         };
         let grant = grant.as_deref();
         if within_grant(action, plain, grant, folder, cwd, program, argv).await? {
             return Ok(None);
         }
     }
-    let (Some((goal_id, _)), Some(queue)) = (goal, super::owner_commands::run_queue()) else {
+    let (Some((goal_id, _)), Some(queue), Some(request)) =
+        (goal, super::owner_commands::run_queue(), request)
+    else {
         return Ok(Some(
             "it needs the owner's approval, which this run cannot wait for; tell the owner, who \
              can allow this kind of action with an autonomy rule"
@@ -936,9 +1010,12 @@ async fn refusal(
         .take(SHOWN_CHARS)
         .collect();
     let shown = format!("{command}\n({cwd})");
-    let asked = queue.ask_command(&goal_id, run_id, &shown);
+    let asked = queue.ask_command(&goal_id, request, &shown);
     Ok(match tokio::time::timeout(OWNER_WAIT, asked).await {
-        Ok(Ok(true)) => None,
+        // Closing a turn, or the pane, takes its permissions with it.
+        Ok(Ok(true)) => (!lock(&RUNS).contains_key(token)
+            || (run.live)().as_deref() != Some(request))
+        .then(|| "the turn that asked ended before the owner answered".to_owned()),
         Ok(Ok(false)) => Some("the owner did not allow it".to_owned()),
         Ok(Err(error)) => return Err(error.into()),
         Err(_) => Some("the owner did not answer in time".to_owned()),
@@ -964,6 +1041,66 @@ mod tests {
         verdict_in(token, command, None).await.0
     }
 
+    /// The two ways into the guard: a run's own token, and a pane whose live turn is the run.
+    #[derive(Debug, Clone, Copy)]
+    enum Door {
+        Run,
+        Pane,
+    }
+
+    const DOORS: [Door; 2] = [Door::Run, Door::Pane];
+
+    struct Guarded {
+        token: String,
+        _run: Option<RunGuard>,
+    }
+
+    impl Drop for Guarded {
+        fn drop(&mut self) {
+            pane::drop_pane(&self.token);
+        }
+    }
+
+    fn pane_spec(
+        pool: &SqlitePool,
+        cwd: &str,
+        goal_id: Option<&str>,
+        turn: &Arc<Mutex<Option<String>>>,
+    ) -> pane::PaneSpec {
+        let turn = Arc::clone(turn);
+        pane::PaneSpec {
+            pool: pool.clone(),
+            state_dir: PathBuf::new(),
+            search_path: OsString::new(),
+            cwd: cwd.to_owned(),
+            goal_id: goal_id.map(str::to_owned),
+            live_request: Arc::new(move || lock(&turn).clone()),
+        }
+    }
+
+    fn enrolled(spec: pane::PaneSpec) -> Guarded {
+        let token = format!("{GOAL_TOKEN_PREFIX}pane-{}", uuid::Uuid::new_v4().simple());
+        pane::enroll(&token, spec);
+        Guarded { token, _run: None }
+    }
+
+    fn guarded(door: Door, pool: &SqlitePool, run_id: &str, cwd: &str) -> Guarded {
+        match door {
+            Door::Run => {
+                // The token derives from the run id, so tests running at once need their own.
+                let run = register(pool.clone(), run_id, cwd);
+                Guarded {
+                    token: run.env().1,
+                    _run: Some(run),
+                }
+            }
+            Door::Pane => {
+                let turn = Arc::new(Mutex::new(Some(run_id.to_owned())));
+                enrolled(pane_spec(pool, cwd, None, &turn))
+            }
+        }
+    }
+
     struct TempDir(PathBuf);
 
     impl Drop for TempDir {
@@ -974,28 +1111,29 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_deletes_in_its_own_folder_without_asking_unless_a_rule_says_so() {
-        let pool = crate::storage::memory().await.unwrap();
-        let root = std::env::temp_dir().join(format!("guard-{}", uuid::Uuid::new_v4()));
-        let folder = root.join("work");
-        std::fs::create_dir_all(folder.join("build")).unwrap();
-        // The home stands in for a place outside both the folder and the temporary folder.
-        let home = std::env::current_dir().unwrap();
-        // The token derives from the run id, so tests running at once need their own.
-        let guard = register(pool.clone(), "deleting-run", folder.to_str().unwrap());
-        let token = guard.env().1;
-        assert_eq!(verdict(&token, "rm -rf build gone/x").await, "allow");
-        assert_eq!(verdict(&token, "git clean -fd").await, "allow");
-        let inside = format!("rm -rf {}/build", folder.display());
-        assert_eq!(verdict(&token, &inside).await, "allow");
-        let outside = format!("rm -rf {}/src", home.display());
-        for command in [outside.as_str(), "rm -rf ..", "rm -rf /", "git branch -D x"] {
-            assert_eq!(verdict(&token, command).await, "deny", "{command}");
+        for door in DOORS {
+            let pool = crate::storage::memory().await.unwrap();
+            let root = std::env::temp_dir().join(format!("guard-{}", uuid::Uuid::new_v4()));
+            let folder = root.join("work");
+            std::fs::create_dir_all(folder.join("build")).unwrap();
+            // The home stands in for a place outside both the folder and the temporary folder.
+            let home = std::env::current_dir().unwrap();
+            let guard = guarded(door, &pool, "deleting-run", folder.to_str().unwrap());
+            let token = guard.token.clone();
+            assert_eq!(verdict(&token, "rm -rf build gone/x").await, "allow");
+            assert_eq!(verdict(&token, "git clean -fd").await, "allow");
+            let inside = format!("rm -rf {}/build", folder.display());
+            assert_eq!(verdict(&token, &inside).await, "allow");
+            let outside = format!("rm -rf {}/src", home.display());
+            for command in [outside.as_str(), "rm -rf ..", "rm -rf /", "git branch -D x"] {
+                assert_eq!(verdict(&token, command).await, "deny", "{command}");
+            }
+            set_rule(&pool, "", Action::Delete, Decision::Ask)
+                .await
+                .unwrap();
+            assert_eq!(verdict(&token, "rm -rf build").await, "deny");
+            std::fs::remove_dir_all(&root).unwrap();
         }
-        set_rule(&pool, "", Action::Delete, Decision::Ask)
-            .await
-            .unwrap();
-        assert_eq!(verdict(&token, "rm -rf build").await, "deny");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]
@@ -1014,23 +1152,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_live_run_is_ruled_and_an_ended_or_unknown_one_is_refused() {
-        let pool = crate::storage::memory().await.unwrap();
-        let guard = register(pool.clone(), "run", "/nowhere");
-        let token = guard.env().1;
-        assert_eq!(verdict("forged", "git status").await, "deny");
-        assert_eq!(verdict(&token, "git status").await, "allow");
-        // No rule and no goal to ask about.
-        assert_eq!(verdict(&token, "git push origin feat/x").await, "deny");
-        set_rule(&pool, "", Action::PushBranch, Decision::Allow)
-            .await
-            .unwrap();
-        assert_eq!(verdict(&token, "git push origin feat/x").await, "allow");
-        set_rule(&pool, "", Action::Delete, Decision::Deny)
-            .await
-            .unwrap();
-        assert_eq!(verdict(&token, "rm -rf build").await, "deny");
-        drop(guard);
-        assert_eq!(verdict(&token, "git push origin feat/x").await, "deny");
+        for door in DOORS {
+            let pool = crate::storage::memory().await.unwrap();
+            let guard = guarded(door, &pool, "run", "/nowhere");
+            let token = guard.token.clone();
+            assert_eq!(verdict("forged", "git status").await, "deny");
+            assert_eq!(verdict(&token, "git status").await, "allow");
+            // No rule and no goal to ask about.
+            assert_eq!(verdict(&token, "git push origin feat/x").await, "deny");
+            set_rule(&pool, "", Action::PushBranch, Decision::Allow)
+                .await
+                .unwrap();
+            assert_eq!(verdict(&token, "git push origin feat/x").await, "allow");
+            set_rule(&pool, "", Action::Delete, Decision::Deny)
+                .await
+                .unwrap();
+            assert_eq!(verdict(&token, "rm -rf build").await, "deny");
+            drop(guard);
+            assert_eq!(verdict(&token, "git push origin feat/x").await, "deny");
+        }
     }
 
     fn git_sync(repo: &Path, args: &[&str]) {
@@ -1136,267 +1276,322 @@ mod tests {
 
     #[tokio::test]
     async fn goal_run_with_its_own_worktree_does_not_commit_on_the_target_branch() {
-        let pool = crate::storage::memory().await.unwrap();
-        let dir = TempDir(std::env::temp_dir().join(format!("guard-own-{}", uuid::Uuid::new_v4())));
-        let main_repo = dir.0.join("main");
-        std::fs::create_dir_all(&main_repo).unwrap();
-        git_sync(&main_repo, &["init", "-b", "main"]);
-        git_sync(&main_repo, &["commit", "--allow-empty", "-m", "base"]);
-        let tree = dir.0.join("wt");
-        let (main, wt) = (main_repo.to_str().unwrap(), tree.to_str().unwrap());
-        git_sync(&main_repo, &["worktree", "add", "-b", "lane/own", wt]);
-        let goal_id = uuid::Uuid::new_v4().to_string();
-        insert_goal_run(&pool, &goal_id, "own-run", "own").await;
-        let guard = register(pool.clone(), "own-run", wt);
-        let token = guard.env().1;
-        // Without a worktree of its own the goal works in the checkout.
-        let commit = "git commit -m x";
-        assert_eq!(verdict_in(&token, commit, Some(main)).await.0, "allow");
+        for door in DOORS {
+            let pool = crate::storage::memory().await.unwrap();
+            let dir = TempDir(std::env::temp_dir().join(format!("guard-own-{}", uuid::Uuid::new_v4())));
+            let main_repo = dir.0.join("main");
+            std::fs::create_dir_all(&main_repo).unwrap();
+            git_sync(&main_repo, &["init", "-b", "main"]);
+            git_sync(&main_repo, &["commit", "--allow-empty", "-m", "base"]);
+            let tree = dir.0.join("wt");
+            let (main, wt) = (main_repo.to_str().unwrap(), tree.to_str().unwrap());
+            git_sync(&main_repo, &["worktree", "add", "-b", "lane/own", wt]);
+            let goal_id = uuid::Uuid::new_v4().to_string();
+            insert_goal_run(&pool, &goal_id, "own-run", "own").await;
+            let guard = guarded(door, &pool, "own-run", wt);
+            let token = guard.token.clone();
+            // Without a worktree of its own the goal works in the checkout.
+            let commit = "git commit -m x";
+            assert_eq!(verdict_in(&token, commit, Some(main)).await.0, "allow");
 
-        sqlx::query(
-            "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, origin_cwd)
-             VALUES('own', ?, 'registered', ?, 'lane/own', ?)",
-        )
-        .bind(wt)
-        .bind(main)
-        .bind(main)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let via = format!("git -C {main} commit -m x");
-        for (command, cwd) in [
-            (commit, main),
-            (via.as_str(), wt),
-            ("git cherry-pick abc", main),
-            ("git reset --hard HEAD", main),
-            ("git update-ref refs/heads/main HEAD", wt),
-            ("git branch -f main HEAD", wt),
-            ("git switch -C main", wt),
-        ] {
-            let (verdict, reason) = verdict_in(&token, command, Some(cwd)).await;
-            assert_eq!(verdict, "deny", "{command}");
-            assert!(reason.unwrap().contains(wt), "{command}");
-        }
-        for (command, cwd) in [
-            (commit, wt),
-            ("git commit --dry-run", main),
-            ("git cherry-pick --abort", main),
-            ("git reset HEAD file", main),
-            ("git reset -- file", main),
-            ("git branch -f other HEAD", wt),
-        ] {
-            let verdict = verdict_in(&token, command, Some(cwd)).await.0;
-            assert_eq!(verdict, "allow", "{command}");
-        }
-        // Nor may it merge there; in its own worktree that stays allowed.
-        git_sync(&main_repo, &["switch", "-c", "side"]);
-        for command in ["git merge x", "git pull origin x", "git rebase x"] {
-            let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
-            assert_eq!(verdict, "deny", "{command}");
-            assert!(reason.unwrap().contains("owner's checkout"), "{command}");
-            assert_eq!(verdict_in(&token, command, Some(wt)).await.0, "allow");
-        }
-        for command in ["git merge --abort", "git rebase --quit"] {
-            assert_eq!(verdict_in(&token, command, Some(main)).await.0, "allow");
-        }
-        git_sync(&main_repo, &["switch", "main"]);
-        let stdin = verdict_in(&token, "git update-ref --stdin", Some(wt)).await;
-        let why = stdin.1.unwrap();
-        assert!(why.contains("instead of --stdin"), "{why}");
-        assert!(!why.contains("do not commit"), "{why}");
-        // The owner's checkout is not the worker's, whatever it has checked out.
-        for switch in [
-            ["switch", "-c", "feature-x"],
-            ["switch", "--detach", "HEAD"],
-        ] {
-            git_sync(&main_repo, &switch);
-            for command in [commit, "git reset --hard HEAD"] {
-                let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
-                assert_eq!(verdict, "deny", "{switch:?} {command}");
-                let reason = reason.unwrap();
-                assert!(reason.contains("owner's checkout"), "{reason}");
-                assert!(reason.contains(wt), "{reason}");
+            sqlx::query(
+                "INSERT INTO lane_owned_worktrees(lane_key, path, state, repo, branch, origin_cwd)
+                 VALUES('own', ?, 'registered', ?, 'lane/own', ?)",
+            )
+            .bind(wt)
+            .bind(main)
+            .bind(main)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let via = format!("git -C {main} commit -m x");
+            for (command, cwd) in [
+                (commit, main),
+                (via.as_str(), wt),
+                ("git cherry-pick abc", main),
+                ("git reset --hard HEAD", main),
+                ("git update-ref refs/heads/main HEAD", wt),
+                ("git branch -f main HEAD", wt),
+                ("git switch -C main", wt),
+            ] {
+                let (verdict, reason) = verdict_in(&token, command, Some(cwd)).await;
+                assert_eq!(verdict, "deny", "{command}");
+                assert!(reason.unwrap().contains(wt), "{command}");
             }
-            assert_eq!(verdict_in(&token, commit, Some(wt)).await.0, "allow");
-        }
-        #[cfg(unix)]
-        {
-            git_sync(&main_repo, &["switch", "-c", "lane/owners"]);
-            let fast = |folder: &str| {
-                let argv = ["-C", folder, "commit"].map(str::to_owned);
-                on_lane_branch(Path::new("git"), &argv, &BranchWrite::Head)
-            };
-            assert!(fast(wt));
-            assert!(!fast(main));
-        }
+            for (command, cwd) in [
+                (commit, wt),
+                ("git commit --dry-run", main),
+                ("git cherry-pick --abort", main),
+                ("git reset HEAD file", main),
+                ("git reset -- file", main),
+                ("git branch -f other HEAD", wt),
+            ] {
+                let verdict = verdict_in(&token, command, Some(cwd)).await.0;
+                assert_eq!(verdict, "allow", "{command}");
+            }
+            // Nor may it merge there; in its own worktree that stays allowed.
+            git_sync(&main_repo, &["switch", "-c", "side"]);
+            for command in ["git merge x", "git pull origin x", "git rebase x"] {
+                let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
+                assert_eq!(verdict, "deny", "{command}");
+                assert!(reason.unwrap().contains("owner's checkout"), "{command}");
+                assert_eq!(verdict_in(&token, command, Some(wt)).await.0, "allow");
+            }
+            for command in ["git merge --abort", "git rebase --quit"] {
+                assert_eq!(verdict_in(&token, command, Some(main)).await.0, "allow");
+            }
+            git_sync(&main_repo, &["switch", "main"]);
+            let stdin = verdict_in(&token, "git update-ref --stdin", Some(wt)).await;
+            let why = stdin.1.unwrap();
+            assert!(why.contains("instead of --stdin"), "{why}");
+            assert!(!why.contains("do not commit"), "{why}");
+            // The owner's checkout is not the worker's, whatever it has checked out.
+            for switch in [
+                ["switch", "-c", "feature-x"],
+                ["switch", "--detach", "HEAD"],
+            ] {
+                git_sync(&main_repo, &switch);
+                for command in [commit, "git reset --hard HEAD"] {
+                    let (verdict, reason) = verdict_in(&token, command, Some(main)).await;
+                    assert_eq!(verdict, "deny", "{switch:?} {command}");
+                    let reason = reason.unwrap();
+                    assert!(reason.contains("owner's checkout"), "{reason}");
+                    assert!(reason.contains(wt), "{reason}");
+                }
+                assert_eq!(verdict_in(&token, commit, Some(wt)).await.0, "allow");
+            }
+            #[cfg(unix)]
+            {
+                git_sync(&main_repo, &["switch", "-c", "lane/owners"]);
+                let fast = |folder: &str| {
+                    let argv = ["-C", folder, "commit"].map(str::to_owned);
+                    on_lane_branch(Path::new("git"), &argv, &BranchWrite::Head)
+                };
+                assert!(fast(wt));
+                assert!(!fast(main));
+            }
 
-        let stored = crate::supervisor::admission::worker_instruction(
-            "Do it",
-            &[],
-            "Do it",
-            None,
-            main,
-            "local",
-            &[],
-        );
-        let sent = crate::supervisor::admission::for_send(&pool, "own", &stored)
-            .await
-            .unwrap();
-        assert!(sent.contains(&format!("Work folder: {wt}.")), "{sent}");
-        assert!(!sent.contains(&format!("Scope: {main}")), "{sent}");
-        let owners = "Scope: the login page.\nThen work only inside your starting directory. \
-                      Allowed operations: edit.";
-        let sent = crate::supervisor::admission::for_send(&pool, "own", owners)
-            .await
-            .unwrap();
-        assert_eq!(sent, owners);
+            let stored = crate::supervisor::admission::worker_instruction(
+                "Do it",
+                &[],
+                "Do it",
+                None,
+                main,
+                "local",
+                &[],
+            );
+            let sent = crate::supervisor::admission::for_send(&pool, "own", &stored)
+                .await
+                .unwrap();
+            assert!(sent.contains(&format!("Work folder: {wt}.")), "{sent}");
+            assert!(!sent.contains(&format!("Scope: {main}")), "{sent}");
+            let owners = "Scope: the login page.\nThen work only inside your starting directory. \
+                          Allowed operations: edit.";
+            let sent = crate::supervisor::admission::for_send(&pool, "own", owners)
+                .await
+                .unwrap();
+            assert_eq!(sent, owners);
+        }
     }
 
     #[tokio::test]
     async fn goal_run_refuses_merge_even_when_merge_rule_allows() {
-        let pool = crate::storage::memory().await.unwrap();
-        set_rule(&pool, "", Action::Merge, Decision::Allow)
-            .await
-            .unwrap();
+        for door in DOORS {
+            let pool = crate::storage::memory().await.unwrap();
+            set_rule(&pool, "", Action::Merge, Decision::Allow)
+                .await
+                .unwrap();
 
-        let plain_guard = register(pool.clone(), "plain-run", "/tmp");
-        let plain_token = plain_guard.env().1;
-        assert_eq!(verdict(&plain_token, "gh pr merge 5").await, "allow");
+            let plain_guard = guarded(door, &pool, "plain-run", "/tmp");
+            let plain_token = plain_guard.token.clone();
+            assert_eq!(verdict(&plain_token, "gh pr merge 5").await, "allow");
 
-        let goal_id = uuid::Uuid::new_v4().to_string();
-        insert_goal_run(&pool, &goal_id, "goal-run", "lane-1").await;
-        let goal_guard = register(pool.clone(), "goal-run", "/tmp/wt");
-        let goal_token = goal_guard.env().1;
-        for cmd in ["gh pr merge 5", "git push origin main"] {
-            let (v, reason) = verdict_in(&goal_token, cmd, None).await;
-            assert_eq!(v, "deny", "{cmd}");
-            assert!(
-                reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("Ferryx delivers the change itself"),
-                "{cmd}: {reason:?}"
-            );
+            let goal_id = uuid::Uuid::new_v4().to_string();
+            insert_goal_run(&pool, &goal_id, "goal-run", "lane-1").await;
+            let goal_guard = guarded(door, &pool, "goal-run", "/tmp/wt");
+            let goal_token = goal_guard.token.clone();
+            for cmd in ["gh pr merge 5", "git push origin main"] {
+                let (v, reason) = verdict_in(&goal_token, cmd, None).await;
+                assert_eq!(v, "deny", "{cmd}");
+                assert!(
+                    reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Ferryx delivers the change itself"),
+                    "{cmd}: {reason:?}"
+                );
+            }
         }
     }
 
     #[tokio::test]
     async fn goal_run_allows_local_merge_on_feature_and_refuses_on_target_branch() {
+        for door in DOORS {
+            let pool = crate::storage::memory().await.unwrap();
+            set_rule(&pool, "", Action::Merge, Decision::Allow)
+                .await
+                .unwrap();
+            set_rule(&pool, "", Action::PushBranch, Decision::Allow)
+                .await
+                .unwrap();
+
+            let dir = TempDir(std::env::temp_dir().join(format!("guard-git-{}", uuid::Uuid::new_v4())));
+            let main_repo = dir.0.join("main");
+            let wt_repo = dir.0.join("wt");
+            std::fs::create_dir_all(&main_repo).unwrap();
+            git_sync(&main_repo, &["init", "-b", "main"]);
+            std::fs::write(main_repo.join("a.txt"), "init\n").unwrap();
+            git_sync(&main_repo, &["add", "a.txt"]);
+            git_sync(&main_repo, &["commit", "-m", "init"]);
+            git_sync(
+                &main_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feature",
+                    wt_repo.to_str().unwrap(),
+                ],
+            );
+
+            let goal_id = uuid::Uuid::new_v4().to_string();
+            insert_goal_run(&pool, &goal_id, "goal-run-2", "lane-2").await;
+            let guard = guarded(door, &pool, "goal-run-2", wt_repo.to_str().unwrap());
+            let token = guard.token.clone();
+            let wt_cwd = wt_repo.to_str().unwrap();
+            let main_cwd = main_repo.to_str().unwrap();
+
+            for cmd in ["git merge main", "git pull", "git rebase main"] {
+                assert_eq!(
+                    verdict_in(&token, cmd, Some(wt_cwd)).await.0,
+                    "allow",
+                    "{cmd}"
+                );
+            }
+
+            for cmd in ["git merge feature", "git pull", "git rebase feature"] {
+                let (verdict, reason) = verdict_in(&token, cmd, Some(main_cwd)).await;
+                assert_eq!(verdict, "deny", "{cmd}");
+                assert_eq!(reason.as_deref(), Some(FERRYX_DELIVERS_REASON), "{cmd}");
+            }
+
+            let cross = format!("git -C {main_cwd} merge feature");
+            assert_eq!(verdict_in(&token, &cross, Some(wt_cwd)).await.0, "deny");
+
+            // --git-dir=<main>/.git --work-tree=<wt> still targets main and must be refused.
+            let split_opts =
+                format!("git --git-dir={main_cwd}/.git --work-tree={wt_cwd} merge feature");
+            assert_eq!(
+                verdict_in(&token, &split_opts, Some(wt_cwd)).await.0,
+                "deny"
+            );
+
+            let missing = "git -C /nonexistent-guard-dir merge feature";
+            assert_eq!(verdict_in(&token, missing, Some(wt_cwd)).await.0, "deny");
+
+            // Checking out main in own worktree and merging is also refused.
+            git_sync(&main_repo, &["checkout", "--detach"]);
+            git_sync(&wt_repo, &["checkout", "main"]);
+            assert_eq!(
+                verdict_in(&token, "git merge feature", Some(wt_cwd))
+                    .await
+                    .0,
+                "deny"
+            );
+
+            // origin/HEAD = develop refuses push to develop (explicit, HEAD, or omitted).
+            git_sync(&wt_repo, &["checkout", "-b", "develop"]);
+            git_sync(
+                &wt_repo,
+                &[
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/develop",
+                ],
+            );
+            for cmd in [
+                "git push origin HEAD:develop",
+                "git push origin +develop",
+                "git push -o ci.skip origin +develop",
+                "git push origin refs/heads/*:refs/heads/*",
+                "git push origin :",
+                "git push origin +:",
+                "git push origin HEAD:heads/develop",
+                "git push --all origin",
+                "git push --mirror origin",
+                "git push --branches origin",
+                "git push -o ci.skip origin",
+                "git push origin",
+                "git push",
+            ] {
+                let (verdict, reason) = verdict_in(&token, cmd, Some(wt_cwd)).await;
+                assert_eq!(verdict, "deny", "{cmd}");
+                assert_eq!(reason.as_deref(), Some(FERRYX_DELIVERS_REASON), "{cmd}");
+            }
+            assert_eq!(
+                verdict_in(&token, "git push origin HEAD:feature", Some(wt_cwd))
+                    .await
+                    .0,
+                "allow"
+            );
+
+            let plain_guard = guarded(door, &pool, "plain-run-2", main_cwd);
+            let plain_token = plain_guard.token.clone();
+            assert_eq!(
+                verdict_in(&plain_token, "git merge feature", Some(main_cwd))
+                    .await
+                    .0,
+                "allow"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pane_between_turns_has_only_what_the_owners_rules_allow() {
+        let pool = crate::storage::memory().await.unwrap();
+        let folder = TempDir(std::env::temp_dir().join(format!("pane-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(folder.0.join("build")).unwrap();
+        let turn = Arc::new(Mutex::new(None));
+        let pane = enrolled(pane_spec(&pool, folder.0.to_str().unwrap(), None, &turn));
+        // In a turn a pane deletes in its folder as a run does; between turns it may not.
+        assert_eq!(verdict(&pane.token, "rm -rf build").await, "deny");
+        *lock(&turn) = Some("message-1".to_owned());
+        assert_eq!(verdict(&pane.token, "rm -rf build").await, "allow");
+        *lock(&turn) = None;
+        assert_eq!(verdict(&pane.token, "rm -rf build").await, "deny");
+        assert_eq!(verdict(&pane.token, "git status").await, "allow");
+        set_rule(&pool, "", Action::PushBranch, Decision::Allow)
+            .await
+            .unwrap();
+        assert_eq!(verdict(&pane.token, "git push origin feat/x").await, "allow");
+    }
+
+    #[tokio::test]
+    async fn a_worker_panes_goal_is_ruled_between_turns_and_a_turns_goal_by_its_request() {
         let pool = crate::storage::memory().await.unwrap();
         set_rule(&pool, "", Action::Merge, Decision::Allow)
             .await
             .unwrap();
-        set_rule(&pool, "", Action::PushBranch, Decision::Allow)
-            .await
-            .unwrap();
-
-        let dir = TempDir(std::env::temp_dir().join(format!("guard-git-{}", uuid::Uuid::new_v4())));
-        let main_repo = dir.0.join("main");
-        let wt_repo = dir.0.join("wt");
-        std::fs::create_dir_all(&main_repo).unwrap();
-        git_sync(&main_repo, &["init", "-b", "main"]);
-        std::fs::write(main_repo.join("a.txt"), "init\n").unwrap();
-        git_sync(&main_repo, &["add", "a.txt"]);
-        git_sync(&main_repo, &["commit", "-m", "init"]);
-        git_sync(
-            &main_repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "feature",
-                wt_repo.to_str().unwrap(),
-            ],
-        );
-
         let goal_id = uuid::Uuid::new_v4().to_string();
-        insert_goal_run(&pool, &goal_id, "goal-run-2", "lane-2").await;
-        let guard = register(pool.clone(), "goal-run-2", wt_repo.to_str().unwrap());
-        let token = guard.env().1;
-        let wt_cwd = wt_repo.to_str().unwrap();
-        let main_cwd = main_repo.to_str().unwrap();
+        insert_goal_run(&pool, &goal_id, "message-2", "lane-pane").await;
+        let turn = Arc::new(Mutex::new(None));
+        let worker = enrolled(pane_spec(&pool, "/tmp", Some(&goal_id), &turn));
+        let other = enrolled(pane_spec(&pool, "/tmp", None, &turn));
+        assert_eq!(verdict(&worker.token, "gh pr merge 5").await, "deny");
+        assert_eq!(verdict(&other.token, "gh pr merge 5").await, "allow");
+        *lock(&turn) = Some("message-2".to_owned());
+        assert_eq!(verdict(&other.token, "gh pr merge 5").await, "deny");
+    }
 
-        for cmd in ["git merge main", "git pull", "git rebase main"] {
-            assert_eq!(
-                verdict_in(&token, cmd, Some(wt_cwd)).await.0,
-                "allow",
-                "{cmd}"
-            );
-        }
-
-        for cmd in ["git merge feature", "git pull", "git rebase feature"] {
-            let (verdict, reason) = verdict_in(&token, cmd, Some(main_cwd)).await;
-            assert_eq!(verdict, "deny", "{cmd}");
-            assert_eq!(reason.as_deref(), Some(FERRYX_DELIVERS_REASON), "{cmd}");
-        }
-
-        let cross = format!("git -C {main_cwd} merge feature");
-        assert_eq!(verdict_in(&token, &cross, Some(wt_cwd)).await.0, "deny");
-
-        // --git-dir=<main>/.git --work-tree=<wt> still targets main and must be refused.
-        let split_opts =
-            format!("git --git-dir={main_cwd}/.git --work-tree={wt_cwd} merge feature");
-        assert_eq!(
-            verdict_in(&token, &split_opts, Some(wt_cwd)).await.0,
-            "deny"
-        );
-
-        let missing = "git -C /nonexistent-guard-dir merge feature";
-        assert_eq!(verdict_in(&token, missing, Some(wt_cwd)).await.0, "deny");
-
-        // Checking out main in own worktree and merging is also refused.
-        git_sync(&main_repo, &["checkout", "--detach"]);
-        git_sync(&wt_repo, &["checkout", "main"]);
-        assert_eq!(
-            verdict_in(&token, "git merge feature", Some(wt_cwd))
-                .await
-                .0,
-            "deny"
-        );
-
-        // origin/HEAD = develop refuses push to develop (explicit, HEAD, or omitted).
-        git_sync(&wt_repo, &["checkout", "-b", "develop"]);
-        git_sync(
-            &wt_repo,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/develop",
-            ],
-        );
-        for cmd in [
-            "git push origin HEAD:develop",
-            "git push origin +develop",
-            "git push -o ci.skip origin +develop",
-            "git push origin refs/heads/*:refs/heads/*",
-            "git push origin :",
-            "git push origin +:",
-            "git push origin HEAD:heads/develop",
-            "git push --all origin",
-            "git push --mirror origin",
-            "git push --branches origin",
-            "git push -o ci.skip origin",
-            "git push origin",
-            "git push",
-        ] {
-            let (verdict, reason) = verdict_in(&token, cmd, Some(wt_cwd)).await;
-            assert_eq!(verdict, "deny", "{cmd}");
-            assert_eq!(reason.as_deref(), Some(FERRYX_DELIVERS_REASON), "{cmd}");
-        }
-        assert_eq!(
-            verdict_in(&token, "git push origin HEAD:feature", Some(wt_cwd))
-                .await
-                .0,
-            "allow"
-        );
-
-        let plain_guard = register(pool.clone(), "plain-run-2", main_cwd);
-        let plain_token = plain_guard.env().1;
-        assert_eq!(
-            verdict_in(&plain_token, "git merge feature", Some(main_cwd))
-                .await
-                .0,
-            "allow"
-        );
+    #[tokio::test]
+    async fn only_a_panes_id_is_renewed_or_dropped() {
+        let pool = crate::storage::memory().await.unwrap();
+        let run = register(pool.clone(), "not-a-pane", "/nowhere");
+        let token = run.env().1;
+        let turn = Arc::new(Mutex::new(None));
+        let spec = pane_spec(&pool, "/nowhere", None, &turn);
+        assert!(pane::renew(&token, spec).await.is_none());
+        assert!(!pane::drop_pane(&token));
+        assert_eq!(verdict(&token, "git status").await, "allow");
     }
 }

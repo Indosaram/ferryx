@@ -52,6 +52,11 @@ pub fn run_internal_mode(program: Program) -> Option<i32> {
             std::env::args_os().skip(2),
         ));
     }
+    // On Windows a shim is a copy of this executable under the guarded program's name.
+    #[cfg(all(windows, feature = "hub"))]
+    if let Some(code) = ferryx_hub::supervisor::command_guard::windows::wrapper_exit_code() {
+        return Some(code);
+    }
     // Internal, like `agent-hook`: the managed git hooks ask it for the commit owner on every
     // commit, so it runs before any other setup.
     if is_mode(super::why::COMMIT_OWNER_SUBCOMMAND) {
