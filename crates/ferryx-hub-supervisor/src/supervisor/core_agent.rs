@@ -73,6 +73,17 @@ pub async fn load_settings(pool: &SqlitePool) -> Result<Option<CoreSettings>> {
     read_meta(pool, CORE_SETTINGS_KEY).await
 }
 
+/// `settings` with each harness named as the agent host knows it
+/// ([`ferryx_hub_proto::harness::host_harness`]).
+fn for_host(mut settings: CoreSettings) -> CoreSettings {
+    use ferryx_hub_proto::harness::host_harness;
+    settings.core.harness = host_harness(&settings.core.harness);
+    if let Some(fallback) = settings.fallback.as_mut() {
+        fallback.harness = host_harness(&fallback.harness);
+    }
+    settings
+}
+
 pub async fn save_settings(pool: &SqlitePool, settings: &CoreSettings) -> Result<()> {
     write_meta(pool, CORE_SETTINGS_KEY, settings).await
 }
@@ -516,9 +527,12 @@ impl AgentCore {
         }
     }
 
+    /// The saved core choice as this host knows its harnesses: a choice saved as a pane agent id
+    /// is read as the harness id the host registered it under.
     pub async fn settings(&self) -> Result<CoreSettings> {
         load_settings(&self.pool)
             .await?
+            .map(for_host)
             .ok_or_else(|| stopped("no core harness is configured"))
     }
 
@@ -1414,7 +1428,7 @@ impl SupervisorCore for AgentCore {
     }
 
     async fn readiness(&self) -> Result<CoreStatus> {
-        let Some(settings) = load_settings(&self.pool).await? else {
+        let Some(settings) = load_settings(&self.pool).await?.map(for_host) else {
             return Ok(CoreStatus {
                 harness: None,
                 available: false,

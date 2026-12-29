@@ -97,6 +97,7 @@ async fn a_job_runs_in_a_job_pane_of_its_folder_with_the_vault_off() {
     assert!(text.starts_with("all good"), "{text}");
     let launch = s.host.state().launches[0].clone();
     assert_eq!(launch.role, PaneRole::Job);
+    assert_eq!(launch.agent, "maho", "the core saved on the earlier harness id runs as its pane agent");
     assert!(!launch.vault);
     assert_eq!(launch.memory, AgentMemory::Folder);
     assert_eq!(launch.title, "digest", "the pane is named after the job");
