@@ -7,6 +7,39 @@ use crate::hub_runtime::lifecycle::{die_for_test, TakeoverStop, TAKEOVER_STOP};
 
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The longest a takeover may take as a whole, however often it talks to the relay.
+const TAKEOVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether `reached` ends within [`TAKEOVER_LIMIT`] and no [`LIMIT`] passes without a call of
+/// either machine: a takeover on a loaded host is slow, but each call shows it goes on.
+async fn before_silence(
+    reached: impl std::future::Future<Output = ()>,
+    mut a: tokio::sync::watch::Receiver<usize>,
+    mut b: tokio::sync::watch::Receiver<usize>,
+) -> bool {
+    let watched = async {
+        tokio::pin!(reached);
+        loop {
+            let step = async {
+                tokio::select! {
+                    biased;
+                    () = &mut reached => true,
+                    _ = a.changed() => false,
+                    _ = b.changed() => false,
+                }
+            };
+            match tokio::time::timeout(LIMIT, step).await {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
+    };
+    tokio::time::timeout(TAKEOVER_LIMIT, watched)
+        .await
+        .unwrap_or(false)
+}
+
 /// Stops the next takeover at `at`.
 fn stop_takeover(at: &'static str) -> Arc<TakeoverStop> {
     let stop = Arc::new(TakeoverStop {
@@ -52,6 +85,7 @@ impl Leased {
     /// Hosts `work`, whose takeover stops at `stop`.
     async fn host_until(&self, stop: &TakeoverStop) {
         let start = std::time::Instant::now();
+        let (a_calls, b_calls) = (self.relay.called(), self.other.called());
         let mut early = None;
         let reached = async {
             tokio::select! {
@@ -66,11 +100,12 @@ impl Leased {
             }
             stop.reached.notified().await;
         };
-        if tokio::time::timeout(LIMIT, reached).await.is_err() {
+        if !before_silence(reached, a_calls, b_calls).await {
             let state = self.takeover_state(start);
             panic!(
-                "the takeover did not reach '{}'; early answer: {early:?}; {state}",
-                stop.at
+                "the takeover did not reach '{}' in {:?}; early answer: {early:?}; {state}",
+                stop.at,
+                start.elapsed()
             );
         }
     }

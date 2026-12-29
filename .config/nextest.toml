@@ -9,6 +9,11 @@ dir = "target/nextest"
 # Virtual-mic / Linux audio selection tests talk to one shared PipeWire daemon (`with-pipewire.sh`).
 max-threads = 1
 
+[test-groups.pane-continuity]
+# Each scenario runs several daemons and their panes for up to minutes. Two at once leave half of
+# the smallest runner (4 vCPUs) to the tests beside them, which wait on wall-clock limits.
+max-threads = 2
+
 [profile.default]
 test-threads = "num-cpus"
 fail-fast = false
@@ -21,6 +26,12 @@ final-status-level = "flaky"
 [[profile.default.overrides]]
 filter = "test(/virtual_mic|audio_selection/)"
 test-group = "pipewire-session"
+
+# By test name and not by binary: every crate and workspace runs with this file, most without that
+# binary. `profile.ci` inherits the overrides.
+[[profile.default.overrides]]
+filter = "test(/^scenarios::scenario_/)"
+test-group = "pane-continuity"
 
 [profile.ci]
 test-threads = "num-cpus"

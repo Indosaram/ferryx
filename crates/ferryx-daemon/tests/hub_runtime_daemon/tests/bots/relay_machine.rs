@@ -173,6 +173,8 @@ pub(crate) struct RelayMachine {
     pub(crate) released: Mutex<Vec<SupervisorLeaseRelease>>,
     /// Every request of this machine and its answer, with when each came.
     calls: Mutex<Vec<(std::time::Instant, String)>>,
+    /// How many `calls` there are, sent at each one.
+    called: tokio::sync::watch::Sender<usize>,
     /// What the machine told the relay it hosts, each sent once the relay recorded it.
     hosting: tokio::sync::watch::Sender<Vec<String>>,
     capability: tokio::sync::watch::Sender<Option<bool>>,
@@ -192,6 +194,7 @@ impl RelayMachine {
                 release_fault: Default::default(),
                 released: Default::default(),
                 calls: Default::default(),
+                called: tokio::sync::watch::channel(0).0,
                 hosting: tokio::sync::watch::channel(Vec::new()).0,
                 capability: tokio::sync::watch::channel(Some(true)).0,
             })
@@ -210,6 +213,12 @@ impl RelayMachine {
 
     fn note(&self, call: String) {
         self.calls.lock().push((std::time::Instant::now(), call));
+        self.called.send_modify(|calls| *calls += 1);
+    }
+
+    /// Changes at each request of this machine and at each answer.
+    pub(crate) fn called(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.called.subscribe()
     }
 
     /// The requests and answers since `start`, one per line, for a failure message.
