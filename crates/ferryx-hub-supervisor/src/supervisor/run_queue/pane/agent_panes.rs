@@ -27,6 +27,17 @@ struct State {
     lose_handovers: usize,
 }
 
+impl State {
+    /// The result of `request_id`; a request steered into a running turn has that turn's.
+    fn result(&self, request_id: &str) -> Option<TurnOutcome> {
+        match self.steered.get(request_id) {
+            Some(session_id) => self.results.get(&format!("turn:{session_id}")),
+            None => self.results.get(request_id),
+        }
+        .cloned()
+    }
+}
+
 struct Pane {
     launch: PaneLaunch,
     thread: Option<String>,
@@ -82,7 +93,7 @@ impl AgentPanes {
     fn follow(&self, session_id: String, request_id: String, mut events: tokio::sync::mpsc::Receiver<RunEvent>) {
         let state = Arc::clone(&self.state);
         let settled = Arc::clone(&self.settled);
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let mut usage = None;
             let outcome = loop {
                 let Some(event) = events.recv().await else {
@@ -279,7 +290,10 @@ impl PaneHost for AgentPanes {
         };
         match self.host.steer(&thread, text).await {
             Ok(()) => {
-                self.state()
+                let mut state = self.state();
+                // The running turn's result is still to come; an earlier turn's is not it.
+                state.results.remove(&format!("turn:{session_id}"));
+                state
                     .steered
                     .insert(request_id.to_owned(), session_id.to_owned());
                 Handover::Typed
@@ -292,15 +306,9 @@ impl PaneHost for AgentPanes {
     }
 
     async fn turn_result(&self, request_id: &str) -> Result<TurnOutcome, PaneError> {
-        let state = self.state();
-        let key = match state.steered.get(request_id) {
-            Some(session_id) => format!("turn:{session_id}"),
-            None => request_id.to_owned(),
-        };
-        Ok(state
-            .results
-            .get(&key)
-            .cloned()
+        Ok(self
+            .state()
+            .result(request_id)
             .unwrap_or(TurnOutcome::Running))
     }
 
@@ -315,8 +323,8 @@ impl PaneHost for AgentPanes {
         settled.as_mut().enable();
         {
             let state = self.state();
-            if let Some(outcome) = state.results.get(request_id) {
-                return Ok(outcome.clone());
+            if let Some(outcome) = state.result(request_id) {
+                return Ok(outcome);
             }
             if !state.panes.contains_key(session_id) {
                 return Ok(TurnOutcome::PaneGone);
@@ -326,8 +334,8 @@ impl PaneHost for AgentPanes {
             return Ok(TurnOutcome::Running);
         }
         let state = self.state();
-        Ok(match state.results.get(request_id) {
-            Some(outcome) => outcome.clone(),
+        Ok(match state.result(request_id) {
+            Some(outcome) => outcome,
             None if !state.panes.contains_key(session_id) => TurnOutcome::PaneGone,
             None => TurnOutcome::Running,
         })
@@ -385,11 +393,11 @@ pub fn serve_control(dir: &std::path::Path) {
     #[cfg(unix)]
     match std::os::unix::net::UnixListener::bind(&socket) {
         Ok(listener) => {
-            std::thread::spawn(move || {
+            std::thread::spawn(crate::running_bot::carry_blocking(move || {
                 for connection in listener.incoming() {
                     drop(connection);
                 }
-            });
+            }));
         }
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
         Err(error) => panic!("a test control socket: {error}"),
@@ -399,7 +407,7 @@ pub fn serve_control(dir: &std::path::Path) {
         let pipe = command_guard::windows::ControlPipe::new(&socket).expect("a test control pipe");
         // The first instance of an existing pipe is refused: that pipe already answers.
         if let Ok(mut server) = pipe.instance(true) {
-            tokio::spawn(async move {
+            crate::running_bot::spawn(async move {
                 while server.connect().await.is_ok() {
                     match pipe.instance(false) {
                         Ok(next) => server = next,

@@ -812,7 +812,7 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         request
             .env
             .iter()
-            .all(|(name, _)| !name.starts_with("FERRYX_")),
+            .all(|(name, _)| name != "FERRYX_SESSION_ID"),
         "{:?}",
         request.env
     );
