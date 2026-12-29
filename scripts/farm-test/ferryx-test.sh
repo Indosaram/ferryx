@@ -31,7 +31,7 @@ classify_crate_mode() {
     ferryx-hub-voice|ferryx-mail|ferryx-mail-core|ferryx-mail-proto|ferryx-mcp-server|\
     ferryx-notify|ferryx-paired-host|ferryx-power|ferryx-ptykeeper|ferryx-relay|\
     ferryx-remote-chat|ferryx-remote-core|ferryx-remote-push|ferryx-terminal-types|\
-    ferryx-theme|fxsh|session-core)
+    ferryx-theme|fxsh|keyferryx|keyferryx-core|session-core)
       echo pure-rust ;;
     ferryx-agent-accounts|ferryx-agent-control|ferryx-browser-host|ferryx-cloud-host|\
     ferryx-daemon-client|ferryx-dag|ferryx-file-preview|ferryx-native-vt|\

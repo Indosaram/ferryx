@@ -6,7 +6,7 @@ import { listRemoteDevices } from "./tauri";
 /**
  * Bridge to the daemon-hosted keyferryx broker.
  *
- * The wire contract below is transcribed from keyferryx-core at the rev Ferryx pins
+ * The wire contract below is transcribed from keyferryx-core
  * (`crates/keyferryx-core/src/service/{owner,protocol}.rs`) and the daemon's
  * `VaultStatusV1` / `VaultOwnerV1` request pair. Field names are the ones that cross the
  * wire unchanged: `ApprovalInfo` and `ItemSummary` carry no serde rename, so they stay
@@ -62,6 +62,7 @@ export type VaultPurpose =
 /** Why the owner is being asked. */
 export type VaultApprovalKind =
   | { kind: "register_agent"; name: string }
+  | { kind: "list_items" }
   | { kind: "lease"; itemId: string; purpose: VaultPurpose; reason: string }
   | ({ kind: "need" } & VaultNeed);
 
@@ -317,6 +318,7 @@ type WirePurpose =
 
 type WireApprovalKind =
   | { kind: "register_agent"; name: string }
+  | { kind: "list_items" }
   | { kind: "lease"; item_id: string; purpose: WirePurpose; reason: string }
   | {
       kind: "need";
@@ -399,6 +401,8 @@ function toApprovalKind(wire: WireApproval): VaultApprovalKind {
       };
     case "register_agent":
       return { kind: "register_agent", name: kind.name };
+    case "list_items":
+      return { kind: "list_items" };
   }
 }
 
