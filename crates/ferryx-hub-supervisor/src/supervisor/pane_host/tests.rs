@@ -37,6 +37,8 @@ pub struct FakeState {
     pub accounts: HashMap<(String, String), Vec<(String, String)>>,
     /// Answers each handed message at once with what it returns; `None` leaves it running.
     pub scripted: Option<Script>,
+    /// The agent goes on working after its interrupt key: the turn does not end by it.
+    pub interrupt_ignored: bool,
 }
 
 /// A scripted pane agent: the outcome of one handed message's text.
@@ -252,9 +254,11 @@ impl PaneHost for FakeHost {
         state
             .interrupts
             .push((session_id.to_owned(), request_id.to_owned()));
-        state
-            .results
-            .insert(request_id.to_owned(), TurnOutcome::Stopped);
+        if !state.interrupt_ignored {
+            state
+                .results
+                .insert(request_id.to_owned(), TurnOutcome::Stopped);
+        }
         drop(state);
         self.changed.notify_waiters();
         Ok(())

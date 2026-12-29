@@ -88,6 +88,8 @@ pub const IDLE_PARK: Duration = Duration::from_secs(30 * 60);
 /// A turn that shows no progress for this long is ended and its pane restarted, as origin/main's
 /// core turn deadline did; a turn that keeps showing progress is never cut.
 pub const TURN_DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// How long a stop waits for the pane to say what became of the interrupted turn.
+const STOP_SETTLE_WAIT: Duration = Duration::from_secs(10);
 /// How long one wait for a turn result lasts before it is asked again.
 const WAIT_SLICE: Duration = Duration::from_secs(10 * 60);
 /// Results kept for a subscriber that falls behind.
@@ -547,6 +549,14 @@ fn detail_words(detail: &str) -> String {
 }
 
 /// Why a message did not start (`spend_guard::hold`'s reason), in the owner's language.
+/// What a stopped turn whose agent goes on working tells its sender.
+fn still_working_words() -> String {
+    crate::locale::text(
+        "멈춤을 보냈지만 에이전트가 아직 이 작업을 계속하고 있습니다. 답이 나오면 여기로 오고, 다음 메시지는 이 작업이 끝날 때까지 기다립니다.",
+        "Stop was sent, but the agent is still working on this. Its answer still comes here, and the next message waits until it ends.",
+    )
+}
+
 fn held_words(why: &str) -> String {
     if why == super::usage_limits::STOPPED {
         crate::locale::text(
@@ -1480,14 +1490,19 @@ impl Messages {
     pub async fn stop(&self, session: &str, by: &SenderIn) -> Result<Option<String>, MessageError> {
         let lock = self.step_lock(session);
         let _held = lock.lock().await;
-        self.stop_locked(session, by).await
+        self.stop_locked(session, by, false).await
     }
 
-    /// [`Self::stop`] under the session's step lock, held by the caller.
+    /// [`Self::stop`] under the session's step lock, held by the caller. The turn is settled from
+    /// what the pane did with the interrupt key, so the hub never calls a turn over while its
+    /// agent still works on it: one that answered anyway is delivered, and one that goes on
+    /// working stays open (its answer still comes, and later messages visibly wait for it). Only
+    /// a pane that is closed right after (`pane_closes`) is settled as stopped at once.
     async fn stop_locked(
         &self,
         session: &str,
         by: &SenderIn,
+        pane_closes: bool,
     ) -> Result<Option<String>, MessageError> {
         let owner = self.owner().await?;
         // Stop also ends the resumes still to come: the owner's all of the session's, anyone
@@ -1518,16 +1533,35 @@ impl Messages {
             ));
         }
         let row = self.sessions.load(session).await?;
+        let mut outcome = TurnOutcome::Stopped;
         if let Some(pane) = &row.pane {
-            self.sessions
-                .launcher()
-                .host()
-                .interrupt(pane, &leader.request_id)
-                .await?;
+            let host = self.sessions.launcher().host();
+            host.interrupt(pane, &leader.request_id).await?;
+            if !pane_closes {
+                outcome = host
+                    .wait_result(pane, &leader.request_id, STOP_SETTLE_WAIT)
+                    .await?;
+            }
         }
         self.tools().stop(session).await?;
-        self.settle(&leader, TurnOutcome::Stopped, TurnEnd::Stopped, None)
-            .await?;
+        match (outcome, &row.pane) {
+            (TurnOutcome::Running, _) => {
+                self.note(&leader.request_id, &still_working_words())
+                    .await?;
+            }
+            (
+                outcome @ (TurnOutcome::Finished { .. }
+                | TurnOutcome::Failed { .. }
+                | TurnOutcome::PaneGone),
+                Some(pane),
+            ) => {
+                self.conclude(&leader, outcome, pane, &row).await?;
+            }
+            _ => {
+                self.settle(&leader, TurnOutcome::Stopped, TurnEnd::Stopped, None)
+                    .await?;
+            }
+        }
         Ok(Some(leader.request_id))
     }
 
@@ -1540,7 +1574,7 @@ impl Messages {
         // of its turn and the close of its pane.
         let lock = self.step_lock(session);
         let _held = lock.lock().await;
-        self.stop_locked(session, by).await?;
+        self.stop_locked(session, by, true).await?;
         self.sessions.stop(session).await?;
         Ok(())
     }

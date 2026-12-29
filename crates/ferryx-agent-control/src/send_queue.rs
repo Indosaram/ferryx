@@ -243,7 +243,8 @@ pub struct QueuedSend {
     /// needs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat: bool,
-    /// "Send now": typed without waiting for the pane to be idle.
+    /// "Send now" or a [`SendMode::Now`] send: typed without waiting for the pane to be idle,
+    /// through the gates of a person's own send.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub immediate: bool,
     /// The conversation was not known when this was queued and was bound to the first one the
@@ -482,7 +483,9 @@ fn initial_reason(mode: SendMode, now_ms: u64) -> QueueReason {
     match mode {
         SendMode::AtMs(at) if at > now_ms => QueueReason::ScheduledTime,
         SendMode::NextWake => QueueReason::AwaitingNextWake,
-        SendMode::AtMs(_) | SendMode::Interrupt | SendMode::AfterTurn => QueueReason::AgentBusy,
+        SendMode::AtMs(_) | SendMode::Interrupt | SendMode::AfterTurn | SendMode::Now => {
+            QueueReason::AgentBusy
+        }
     }
 }
 
@@ -565,7 +568,9 @@ impl SendQueueStore {
             created_at_ms: now_ms,
             deliver_after_ms: match mode {
                 SendMode::AtMs(at) => Some(*at),
-                SendMode::Interrupt | SendMode::AfterTurn | SendMode::NextWake => None,
+                SendMode::Interrupt | SendMode::AfterTurn | SendMode::Now | SendMode::NextWake => {
+                    None
+                }
             },
             next_wake_epoch: (*mode == SendMode::NextWake).then_some(wake_epoch),
             attempts: 0,
@@ -576,7 +581,7 @@ impl SendQueueStore {
             attachment_ids: Vec::new(),
             staged_dirs: Vec::new(),
             chat: false,
-            immediate: false,
+            immediate: *mode == SendMode::Now,
             late_bound: false,
             agent_mark: None,
             registry_id: None,
@@ -587,17 +592,51 @@ impl SendQueueStore {
                 .get(&format!("{ROW_PREFIX}{request_id}"))
             {
                 let held = decode(slot)?;
-                let same = held.session_id == row.session_id
-                    && held.text == row.text
-                    && held.mode == row.mode
-                    && held.submitted_by_device_id == row.submitted_by_device_id
-                    && held.expected_conversation_id == row.expected_conversation_id;
-                return Ok(same.then_some(held));
+                // A `Now` send its pane could not take typed nothing and was handed back to its
+                // sender, who sends the same request again once the pane can take it.
+                let declined =
+                    held.mode == SendMode::Now && matches!(held.status, SendStatus::Failed { .. });
+                if !declined {
+                    let same = held.session_id == row.session_id
+                        && held.text == row.text
+                        && held.mode == row.mode
+                        && held.submitted_by_device_id == row.submitted_by_device_id
+                        && held.expected_conversation_id == row.expected_conversation_id;
+                    return Ok(same.then_some(held));
+                }
             }
             save(state, &row, now_ms)?;
             Ok(Some(row))
         })?;
         row.ok_or(SendQueueError::RequestConflict)
+    }
+
+    /// Fails a [`SendMode::Now`] row its pane could not take at once, with the reason, instead
+    /// of keeping it here: it typed nothing, and its sender keeps it as a message of its own. A
+    /// `Now` row left waiting would be typed later into whatever the pane does then, a turn
+    /// nobody follows. `None` when the row is not a waiting `Now` row.
+    pub fn decline_now(
+        &self,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        let mut declined = false;
+        let row = self.edit(request_id, now_ms, |row| {
+            let reason = match &row.status {
+                SendStatus::Queued { reason } if row.mode == SendMode::Now => *reason,
+                _ => return false,
+            };
+            row.status = SendStatus::Failed {
+                code: reason.wire().into(),
+                message: format!(
+                    "the agent cannot take this message now ({}); nothing was typed",
+                    reason.wire()
+                ),
+            };
+            declined = true;
+            true
+        })?;
+        Ok(row.filter(|_| declined))
     }
 
     /// Queues the answer of one inbox question for its pane, once.
@@ -1051,7 +1090,8 @@ impl SendQueueStore {
             // pane shows now.
             row.last_reason = None;
             row.attempts = 0;
-            row.immediate = false;
+            // A retried "Send now" waits for idle like a new message; a `Now` send stays one.
+            row.immediate = row.mode == SendMode::Now;
             // The new row owns the files now.
             old.status = SendStatus::Cancelled;
             old.staged_dirs = Vec::new();
@@ -1467,10 +1507,17 @@ impl SendQueueWorker {
         let epoch = self.wake_epoch(&payload.session_id);
         let request_id = payload.request_id.clone();
         let session_id = payload.session_id.clone();
+        let now_mode = payload.mode == SendMode::Now;
         self.blocking(move |queue| queue.enqueue(&payload, submitted_by_device_id, epoch, now))
             .await?;
         self.drain_sessions([session_id].into_iter().collect())
             .await;
+        if now_mode {
+            let id = request_id.clone();
+            let now = self.now();
+            self.blocking(move |queue| queue.decline_now(&id, now))
+                .await?;
+        }
         // The loop re-arms its timer for a scheduled row.
         self.wake.notify_one();
         self.blocking(move |queue| queue.get(&request_id))

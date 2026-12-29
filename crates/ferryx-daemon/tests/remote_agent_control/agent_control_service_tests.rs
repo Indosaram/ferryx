@@ -2820,6 +2820,84 @@ async fn a_stale_triage_undo_is_a_request_conflict_and_the_mark_persists() {
     assert_eq!((mark.revision, mark.settled_at_ms), (2, None));
 }
 
+/// R2A-1: the supervisor's steer (and "send now") as `DaemonBridge` sends it, through the daemon's
+/// own dispatch, send queue and dispatcher, into an agent that is working on a turn: the text is
+/// typed into that turn at once and the interrupt key is never pressed, so the running turn goes
+/// on and both messages get an answer.
+#[tokio::test]
+async fn a_supervisor_steer_types_into_the_working_turn_without_the_interrupt_key() {
+    let session_id = "team-steer";
+    let (backend, state, _dir) = team_pane(session_id);
+    state
+        .agent_events
+        .publish(reading(session_id, AgentControlState::Working, AgentStateSource::Provider));
+    let steered = handle(
+        &state,
+        ferryx_hub_runtime::hub_runtime::bridge::steer_request(
+            session_id,
+            "steer-1",
+            "also check the docs",
+            None,
+        ),
+    )
+    .await
+    .expect("the steer is accepted");
+    assert_eq!(steered["delivery"]["state"], "sent", "{steered}");
+    let writes = backend.writes.lock().expect("writes").clone();
+    assert!(
+        writes
+            .iter()
+            .all(|write| write.as_slice() != b"\x1b" && !write.contains(&0x03)),
+        "no interrupt key reaches a working turn: {writes:?}"
+    );
+    let typed = String::from_utf8_lossy(&writes.concat()).into_owned();
+    assert!(typed.contains("also check the docs"), "{typed:?}");
+    assert!(backend.signals.lock().expect("signals").is_empty());
+}
+
+/// R2A-1: a steer never types over an open prompt, and the daemon does not keep it to type it
+/// later into whatever the pane does then: it fails with the reason, typing nothing, and the hub's
+/// ordinary hand-over of the same message later is taken, not refused as a conflict.
+#[tokio::test]
+async fn a_supervisor_steer_into_an_open_prompt_is_handed_back_with_the_reason() {
+    use crate::agent_control::SendMode;
+    let session_id = "team-steer-prompt";
+    let (backend, state, _dir) = team_pane(session_id);
+    state.agent_events.publish(events::ObservationDraft {
+        prompt_id: Some("permission".into()),
+        ..reading(session_id, AgentControlState::Blocked, AgentStateSource::Provider)
+    });
+    let steered = handle(
+        &state,
+        ferryx_hub_runtime::hub_runtime::bridge::steer_request(
+            session_id,
+            "steer-2",
+            "also check the docs",
+            None,
+        ),
+    )
+    .await
+    .expect("the steer is answered");
+    assert_eq!(steered["delivery"]["state"], "failed", "{steered}");
+    assert_eq!(steered["delivery"]["code"], "PROMPT_OPEN", "{steered}");
+    assert!(backend.writes.lock().expect("writes").is_empty());
+
+    let handed = handle(
+        &state,
+        ferryx_hub_runtime::hub_runtime::bridge::pane_send_request(
+            session_id,
+            "steer-2",
+            "also check the docs",
+            None,
+            SendMode::AfterTurn,
+        ),
+    )
+    .await
+    .expect("the same message is taken as an ordinary hand-over");
+    assert_eq!(handed["delivery"]["state"], "queued", "{handed}");
+    assert!(backend.writes.lock().expect("writes").is_empty());
+}
+
 #[tokio::test]
 async fn a_scheduled_send_to_a_busy_pane_queues_and_types_nothing() {
     use crate::agent_control::{ClearUnknownDraftPayload, ScheduledSendPayload, SendMode};
