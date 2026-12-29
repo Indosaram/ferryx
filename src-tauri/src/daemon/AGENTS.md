@@ -124,8 +124,10 @@ Standalone background daemon managing persistent terminal PTY processes, session
 - **One controller per pane**: an attach refused with `CONTROL_CONFLICT` is not retried by itself. "Use
   here" makes one attach with `takeover=1`, only if the refusal offered it; the flag is never saved, so a
   reconnect or restart never takes a pane back. A press the owner did not answer, or that named a session it
-  replaced, is sent again by the window (`ui/src/lib/takeoverPresses.ts`) once the owner refuses the pane anew,
-  unless `takenGeneration` in the refusal says that the holder's user took the pane since.
+  replaced, is sent again by the window (`ui/src/lib/takeoverPresses.ts`, paired and SSH projects) once the owner
+  refuses the pane anew, for 60 s and while the pane stays shown and untouched. `takenGeneration` in the refusal
+  must rule out that the holder's user took the pane since: 0 is a holder that attached by itself, and a
+  refusal without it (an older daemon) is never answered again.
 - **Layouts and marks**: the records are the source of replaced ids, and every start applies them
   to the layouts again. `view.rs` keeps each workspace's worktree order and its panes' unread and
   needs-input marks. A mark is keyed by layout leaf, so it survives a new session id, and goes when

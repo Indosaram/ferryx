@@ -252,7 +252,8 @@ pub struct MachineController {
     pub cancelled: tokio::sync::watch::Sender<bool>,
     pub disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
     /// The generation at which this device's user took the session, kept over its reconnects;
-    /// `None` for a device that attached by itself. A refusal passes it on, so a client whose
+    /// `None` for a device that attached by itself. A refusal passes it on (as 0 for `None`, so
+    /// that only an owner too old to know leaves it out), so a client whose
     /// own "Use here" was not answered does not displace someone who took the session since.
     pub taken_generation: Option<u64>,
 }

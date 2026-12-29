@@ -6770,6 +6770,18 @@ function isTabVisible(state: WorkspaceState, tabId: string): boolean {
   return false;
 }
 
+/** Whether a pane of this session is on screen: in a visible tab and not covered by a zoomed pane. */
+export function isSessionShown(state: WorkspaceState, sessionId: string): boolean {
+  return state.layout.tabs.some((tab) => {
+    if (!isTerminalTab(tab) || !isTabVisible(state, tab.id)) return false;
+    const panes = state.layout.layoutsByTabId?.[tab.id];
+    if (!panes) return tab.sessionId === sessionId;
+    return panes.expandedLeafId
+      ? panes.sessionIdsByLeafId[panes.expandedLeafId] === sessionId
+      : Object.values(panes.sessionIdsByLeafId).includes(sessionId);
+  });
+}
+
 /**
  * Whether the user is genuinely looking at THIS session right now: its tab is
  * visible and, in a split tab, its leaf is the active one. A background split

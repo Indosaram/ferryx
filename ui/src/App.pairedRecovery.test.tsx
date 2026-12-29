@@ -1678,7 +1678,7 @@ describe("App paired recovery boundary", () => {
     const invoke = vi.spyOn((window as any).__TAURI_INTERNALS__, "invoke").mockImplementation(async (...args: unknown[]) =>
       args[0] === "cmd_terminal_remote_status"
         ? { type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "disconnected", generation: 0,
-            failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true } } }
+            failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true, takenGeneration: 0 } } }
         : undefined);
     native.pairedTerminalReattach.mockResolvedValue("paired-proxy-456");
     await renderRestoredApp();

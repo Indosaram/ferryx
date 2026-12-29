@@ -300,7 +300,7 @@ export type RemoteFailure = {
   holder?: string | null;
   /** The host lets the user take the pane over from its holder. */
   takeover?: boolean;
-  /** When the holder's user took the pane; absent when the holder attached by itself. */
+  /** When the holder's user took the pane: 0 when it attached by itself, absent when the owner is too old to say. */
   takenGeneration?: number | null;
 };
 export type RemoteReplayGap = { requestedAfterCursor: string; availableFromCursor: string };

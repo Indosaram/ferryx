@@ -214,7 +214,7 @@ pub async fn machine_terminal_upgrade(
                 );
                 taken_generation = controllers
                     .get(&target.session_id)
-                    .and_then(|controller| controller.taken_generation);
+                    .map(|controller| controller.taken_generation.unwrap_or(0));
                 return Err(code);
             }
         };

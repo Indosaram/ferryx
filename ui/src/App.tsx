@@ -368,7 +368,7 @@ import {
   type MailOpenTarget,
 } from "./mail/shellTransport";
 import { MailOtpBanner } from "./components/MailOtpBanner";
-import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
+import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, isSessionShown, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { activityStateOfGroup, groupOf, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/supervisorPanel/sessionAttention";
 
 export { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_OPEN_STORAGE_KEY };
@@ -2880,8 +2880,25 @@ function WorkspaceApp({
     [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, reportRuntimeError, runCoalescedAgentReconnect],
   );
 
+  // Set below, once the callbacks exist, and read through a ref because a press outlives their renewal.
+  const pressAccessRef = useRef<{
+    refresh: Parameters<typeof createTakeoverPresses>[0]["refresh"];
+    workspaceStateFor: (workspaceId: string) => WorkspaceState | null;
+  } | null>(null);
+  const takeoverPresses = useMemo(() => createTakeoverPresses({
+    getSession: (workspaceId, sessionId) => pressAccessRef.current?.workspaceStateFor(workspaceId)?.sessions[sessionId],
+    isShown: (workspaceId, sessionId) => {
+      const current = stateRef.current;
+      return (current.workspaceId ?? activeProjectRef.current.workspaceId) === workspaceId &&
+        activityModeRef.current === "worktrees" && !activeRemoteHostRef.current && isSessionShown(current, sessionId);
+    },
+    refresh: (sessionId, takeover, onResult) =>
+      pressAccessRef.current?.refresh(sessionId, takeover, onResult) ?? (() => {}),
+  }), [stateRef]);
+
   const handleOpenNewShell = useCallback(
     (sessionId: string) => {
+      takeoverPresses.drop(activeProject.workspaceId, sessionId);
       const session = stateRef.current.sessions[sessionId];
       const isAgent = Boolean(
         session?.agentType ||
@@ -2914,7 +2931,7 @@ function WorkspaceApp({
         },
       }, { clearAgent: isAgent, allowSshEscape: true }).then(() => undefined);
     },
-    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
+    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, takeoverPresses],
   );
 
   /**
@@ -2925,6 +2942,7 @@ function WorkspaceApp({
    */
   const runPaneRestart = useCallback(
     (sessionId: string, startup?: SpawnTerminalRequest["startup"], dropAgent?: boolean) => {
+      takeoverPresses.drop(activeProject.workspaceId, sessionId);
       const session = stateRef.current.sessions[sessionId];
       // An agent pane keeps its identity only when the restart continues its conversation; a
       // plain-shell restart is destructive and the dialog has already said so.
@@ -2967,7 +2985,7 @@ function WorkspaceApp({
         throw error;
       });
     },
-    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
+    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, takeoverPresses],
   );
 
   const handleRestartPane = useCallback(
@@ -3672,27 +3690,22 @@ function WorkspaceApp({
     [getOrCreateSshOwnerRetryOperation, dispatchToWorkspace, workspaceStateFor],
   );
 
-  // Read through a ref: an unanswered press outlives a project switch, which renews the callbacks.
-  const pressAccessRef = useRef({ refreshSessionIdentity, workspaceStateFor });
-  pressAccessRef.current = { refreshSessionIdentity, workspaceStateFor };
-  const takeoverPresses = useMemo(() => createTakeoverPresses({
-    getSession: (workspaceId, sessionId) => pressAccessRef.current.workspaceStateFor(workspaceId)?.sessions[sessionId],
-    refresh: (workspaceId, sessionId, takeover, onResult) =>
-      pressAccessRef.current.refreshSessionIdentity(sessionId, onResult, workspaceId, takeover),
-  }), []);
+  pressAccessRef.current = {
+    refresh: (sessionId, takeover, onResult) => refreshSessionIdentity(sessionId, onResult, undefined, takeover),
+    workspaceStateFor,
+  };
   useEffect(() => activity.subscribe(takeoverPresses.review), [activity, takeoverPresses]);
 
   const handleRefreshSessionIdentity = useCallback<typeof refreshSessionIdentity>(
     (sessionId, onResult, targetWorkspaceId, takeover = false) => {
       const workspaceId = targetWorkspaceId ?? activeProjectRef.current.workspaceId;
-      const session = takeover && isPairedWorkspaceId(workspaceId)
-        ? workspaceStateFor(workspaceId)?.sessions[sessionId] : undefined;
-      if (!session) return refreshSessionIdentity(sessionId, onResult, targetWorkspaceId, takeover);
+      const session = takeover ? workspaceStateFor(workspaceId)?.sessions[sessionId] : undefined;
+      if (!session || !(isPairedWorkspaceId(workspaceId) || isPairedProxySessionId(session.backendSessionId))) return refreshSessionIdentity(sessionId, onResult, targetWorkspaceId, takeover);
       const press = takeoverPresses.press(session, onResult);
       const stop = refreshSessionIdentity(sessionId, press.onResult, targetWorkspaceId, true);
       return () => {
-        press.release();
         stop();
+        press.release();
       };
     },
     [refreshSessionIdentity, takeoverPresses, workspaceStateFor],
@@ -4078,6 +4091,17 @@ function WorkspaceApp({
   // Read by the long-lived native shortcut subscription, which must not resubscribe per mode.
   const activityModeRef = useRef(activityMode);
   activityModeRef.current = activityMode;
+  useEffect(() => takeoverPresses.review(),
+    [activeProject.workspaceId, activeRemoteHost, activityMode, state.layout, takeoverPresses]);
+  // Any key or pointer press in a pane ends its unanswered "Use here"; the button's own click comes after these.
+  const handlePaneTouched = useCallback((event: { readonly target: EventTarget }) => {
+    const leaf = event.target instanceof Element ? event.target.closest("[data-tab-id][data-leaf-id]") : null;
+    const tabId = leaf?.getAttribute("data-tab-id");
+    const leafId = leaf?.getAttribute("data-leaf-id");
+    if (!tabId || !leafId) return;
+    const sessionId = stateRef.current.layout.layoutsByTabId?.[tabId]?.sessionIdsByLeafId[leafId];
+    if (sessionId) takeoverPresses.drop(activeProjectRef.current.workspaceId, sessionId);
+  }, [stateRef, takeoverPresses]);
   // Mount Mail mode on first visit (or immediately when restored into it), then keep it mounted
   // hidden across mode switches so drafts, scroll position, and unread badges survive.
   const [mailModeMounted, setMailModeMounted] = useState(() => activityMode === "mail");
@@ -8671,6 +8695,10 @@ function WorkspaceApp({
         data-testid="workspace-surface"
         data-slot="sidebar-inset"
         hidden={!workspaceSurfaceVisible}
+        onPointerDownCapture={handlePaneTouched}
+        onKeyDownCapture={(event) => {
+          if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) handlePaneTouched(event);
+        }}
         className={cn(
           "h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
           workspaceSurfaceVisible ? "flex" : "hidden",
