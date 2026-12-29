@@ -54,7 +54,12 @@ fn pane_prefix() -> String {
 const FREE_PANE_PREFIX: &str = "pane-";
 
 fn is_pane_id(pane_id: &str) -> bool {
-    pane_id.starts_with(&pane_prefix()) || pane_id.starts_with(FREE_PANE_PREFIX)
+    pane_id.starts_with(&pane_prefix()) || is_free_pane_id(pane_id)
+}
+
+/// A pane guarded without a goal: its commits are ruled by the ordinary rules alone.
+pub(super) fn is_free_pane_id(pane_id: &str) -> bool {
+    pane_id.starts_with(FREE_PANE_PREFIX)
 }
 
 /// Guards a pane that is about to start. An error means it must not start.

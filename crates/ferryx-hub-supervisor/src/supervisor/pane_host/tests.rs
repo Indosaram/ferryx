@@ -12,6 +12,8 @@ use super::*;
 #[derive(Default)]
 pub struct FakeHost {
     pub inner: Mutex<FakeState>,
+    /// Woken when a result is set or a pane goes, for [`PaneHost::wait_result`].
+    pub changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -43,11 +45,14 @@ impl FakeHost {
             Some(reading) => state.panes.insert(pane.to_owned(), reading),
             None => state.panes.remove(pane),
         };
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     /// Settles (or sets) the result of the message `request_id`.
     pub fn set_result(&self, request_id: &str, outcome: TurnOutcome) {
         self.state().results.insert(request_id.to_owned(), outcome);
+        self.changed.notify_waiters();
     }
 
     pub fn live_reading(conversation: Option<&str>) -> PaneReading {
@@ -170,16 +175,27 @@ impl PaneHost for FakeHost {
         &self,
         session_id: &str,
         request_id: &str,
-        _timeout: std::time::Duration,
+        timeout: std::time::Duration,
     ) -> Result<TurnOutcome, PaneError> {
-        let state = self.state();
-        if let Some(outcome) = state.results.get(request_id) {
-            return Ok(outcome.clone());
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the state is read, so a change in between is not missed.
+            changed.as_mut().enable();
+            {
+                let state = self.state();
+                if let Some(outcome) = state.results.get(request_id) {
+                    return Ok(outcome.clone());
+                }
+                if !state.panes.contains_key(session_id) {
+                    return Ok(TurnOutcome::PaneGone);
+                }
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return Ok(TurnOutcome::Running);
+            }
         }
-        if !state.panes.contains_key(session_id) {
-            return Ok(TurnOutcome::PaneGone);
-        }
-        Ok(TurnOutcome::Running)
     }
 
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError> {
@@ -190,6 +206,8 @@ impl PaneHost for FakeHost {
         state
             .results
             .insert(request_id.to_owned(), TurnOutcome::Stopped);
+        drop(state);
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -197,6 +215,8 @@ impl PaneHost for FakeHost {
         let mut state = self.state();
         state.panes.remove(session_id);
         state.closed.push(session_id.to_owned());
+        drop(state);
+        self.changed.notify_waiters();
         Ok(())
     }
 }
