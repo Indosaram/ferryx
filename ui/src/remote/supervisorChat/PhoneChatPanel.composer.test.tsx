@@ -37,21 +37,24 @@ const PROMPT = {
 
 const QUEUED = Array.from({ length: 6 }, (_, index) => ({ id: `q${index}`, text: `follow-up ${index}`, state: "queued" }));
 
+/** The holder's answer to one pane request, as the hub route sends it: the pane's own status and body. */
+const pane = (data: unknown) => json(200, { status: 200, body: { ok: true, data } });
+
 function holderRoutes() {
   return {
     [PANE]: (body: unknown) => {
       const op = body as { readonly op: string; readonly request?: { readonly kind: string } };
       if (op.op === "supervisorSessions") return json(200, { sessions: [paneSession()] });
-      if (op.op !== "supervisorPane") return json(200, { ok: true, data: null });
+      if (op.op !== "supervisorPane") return json(200, {});
       switch (op.request?.kind) {
         case "prompt":
-          return json(200, { ok: true, data: { prompt: PROMPT, screenRevision: "rev-1" } });
+          return pane({ prompt: PROMPT, screenRevision: "rev-1" });
         case "queue":
-          return json(200, { ok: true, data: { rows: QUEUED } });
+          return pane({ rows: QUEUED });
         case "history":
-          return json(200, { ok: true, data: { source: "claude-transcript", availability: "native", generation: "g", turns: [], hasMore: false } });
+          return pane({ source: "claude-transcript", availability: "native", generation: "g", turns: [], hasMore: false });
         default:
-          return json(200, { ok: true, data: null });
+          return pane(null);
       }
     },
   };

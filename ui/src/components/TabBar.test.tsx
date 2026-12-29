@@ -459,7 +459,7 @@ describe("TabBar", () => {
       />,
     );
 
-    fireEvent.contextMenu(getTab("main"));
+    fireEvent.contextMenu(getTab("fix login"));
     expect(findEntryRecursively(menuItems(), "reset-agent-state")).toBeUndefined();
   });
 
