@@ -301,8 +301,8 @@ impl TerminalOutputHub {
 /// The newest part of a full replay that fits `payload` bytes, led by the terminal state the
 /// dropped prefix established, with `ranges` remapped onto it.
 ///
-/// The cut lands just after a line feed or just before an escape, so it never splits a UTF-8
-/// character or starts inside a control sequence. A prelude too large for its reserve is
+/// The cut never splits a UTF-8 character, a control string or, where it can be avoided, a chunked
+/// image ([`super::vt_stream::replay_cut`]). A prelude too large for its reserve is
 /// dropped: the client resets before the tail and the deferred history restores the state.
 fn newest_tail(
     history: &[u8],
@@ -312,25 +312,19 @@ fn newest_tail(
     let earliest = history
         .len()
         .saturating_sub(payload.saturating_sub(TAIL_PRELUDE_RESERVE));
-    let cut = history[earliest..]
-        .iter()
-        .position(|&byte| byte == b'\n' || byte == 0x1b)
-        .map_or_else(
-            // No line or sequence boundary: settle for a character boundary.
-            || {
-                earliest
-                    + history[earliest..]
-                        .iter()
-                        .position(|&byte| byte & 0xc0 != 0x80)
-                        .unwrap_or(history.len() - earliest)
-            },
-            |at| earliest + at + usize::from(history[earliest + at] == b'\n'),
-        );
+    let super::vt_stream::ReplayCut {
+        at: cut,
+        reopen_string,
+    } = super::vt_stream::replay_cut(history, earliest);
     let mut recorder = super::vt_state::TerminalStateRecorder::new();
     recorder.observe(&history[..cut]);
     let mut tail = recorder.prelude().encode();
     if tail.len() > TAIL_PRELUDE_RESERVE {
         tail.clear();
+    }
+    if let Some(introducer) = reopen_string {
+        // Live output continues this string: reopen it, or its payload is drawn as text.
+        tail.extend_from_slice(&[0x1b, introducer]);
     }
     let prelude = tail.len();
     tail.extend_from_slice(&history[cut..]);
@@ -603,5 +597,23 @@ mod tests {
             .expect("open")
             .expect("live output after the degraded replay");
         assert_eq!(live.value.bytes.as_ref(), b"live");
+    }
+
+    #[test]
+    fn a_tail_that_would_start_inside_an_image_starts_after_it() {
+        let hub = TerminalOutputHub::new(4 * MACHINE_OUTPUT_BYTES);
+        hub.register_session("image");
+        hub.publish("image", b"\x1b_Ga=T,f=100;".to_vec());
+        for _ in 0..24 {
+            hub.publish("image", vec![b'A'; 64 * 1024]);
+        }
+        hub.publish("image", b"\x1b\\after\r\n".to_vec());
+        let attachment = hub
+            .subscribe_machine("image", None)
+            .expect("session exists")
+            .expect("attach admitted");
+        assert_eq!(attachment.snapshot.value.history, b"after\r\n");
+        let deferred = attachment.deferred.expect("the image is held back whole");
+        assert!(deferred.history.starts_with(b"\x1b_Ga=T,f=100;AAAA"));
     }
 }

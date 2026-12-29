@@ -8,10 +8,19 @@ use ferryx_foundation::scoped_contracts::RunTarget;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 pub const UPLOAD_CHUNK_BYTES: usize = 32 * 1024;
 pub const PAIRED_UPLOAD_PARALLELISM: usize = 4;
 pub const MAX_CHUNK_RETRIES: usize = 3;
+/// How long one chunk keeps asking a host whose write slots are full.
+const CAPACITY_RETRY_WINDOW: Duration = Duration::from_secs(30);
+
+/// Chunks in flight across every upload of this process. A host has eight write slots and refuses
+/// a ninth write at once, so several images pasted together must share one allowance instead of
+/// taking four slots each and starving the host's other writes.
+static CHUNK_SLOTS: Semaphore = Semaphore::const_new(PAIRED_UPLOAD_PARALLELISM);
 
 pub async fn resolve_paired_host_by_id<L: DaemonLifecycle>(
     daemon: &Arc<DaemonClient<L>>,
@@ -176,24 +185,12 @@ where
             total_bytes: None,
         };
 
-        let response = daemon
-            .paired_host_operation(OperationRequest {
-                host_id: host.host_id.clone(),
-                generation: host.generation,
-                operation: Operation::PasteUploadChunk { request },
-            })
-            .await
-            .map_err(|error| {
-                IpcError::internal(format!("{}: {:?}", error.code, error.machine_error))
-            })?;
-
+        // A legacy host appends what it receives, so a chunk it may already hold is not repeated.
+        let result = send_chunk(daemon, host, request, false).await?;
         sent += chunk.len() as u64;
         progress(sent);
-
-        if let OperationResult::PasteUploadChunk(result) = response.result {
-            if let Some(path) = result.remote_path {
-                final_remote_path = Some(path);
-            }
+        if let Some(path) = result.remote_path {
+            final_remote_path = Some(path);
         }
     }
 
@@ -252,6 +249,74 @@ pub fn is_retryable_client_error(err: &ClientError) -> bool {
     ) || err.ambiguous
 }
 
+/// Whether the host refused the write before starting it because every slot was busy.
+fn is_capacity_refusal(err: &ClientError) -> bool {
+    let code = err.machine_error.as_ref().map_or(&err.code, |m| &m.code);
+    code == "CAPACITY_EXCEEDED" && !err.ambiguous
+}
+
+/// When to send a failed chunk again; `None` gives up. A capacity refusal wrote nothing and
+/// passes as other writes finish, so it is waited out by time; any other transient failure gets
+/// [`MAX_CHUNK_RETRIES`] attempts, and only where the chunk may be repeated.
+fn chunk_retry_delay(
+    err: &ClientError,
+    attempts: usize,
+    elapsed: Duration,
+    repeatable: bool,
+) -> Option<Duration> {
+    if is_capacity_refusal(err) {
+        return (elapsed < CAPACITY_RETRY_WINDOW)
+            .then(|| Duration::from_millis(100 * attempts.min(10) as u64));
+    }
+    (repeatable && attempts < MAX_CHUNK_RETRIES && is_retryable_client_error(err))
+        .then(|| Duration::from_millis(100 * attempts as u64))
+}
+
+async fn send_chunk<L: DaemonLifecycle>(
+    daemon: &Arc<DaemonClient<L>>,
+    host: &HostView,
+    mut request: m::PasteUploadChunkRequest,
+    repeatable: bool,
+) -> Result<m::PasteUploadChunkResult, IpcError> {
+    let started = Instant::now();
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        request.request_id = uuid::Uuid::new_v4().to_string();
+        let result = {
+            let _slot = CHUNK_SLOTS
+                .acquire()
+                .await
+                .map_err(|_| IpcError::internal("Upload slots closed"))?;
+            daemon
+                .paired_host_operation(OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: Operation::PasteUploadChunk {
+                        request: request.clone(),
+                    },
+                })
+                .await
+        };
+        let err = match result {
+            Ok(response) => {
+                return match response.result {
+                    OperationResult::PasteUploadChunk(result) => Ok(result),
+                    _ => Err(IpcError::internal("Unexpected OperationResult kind")),
+                }
+            }
+            Err(err) => err,
+        };
+        let Some(delay) = chunk_retry_delay(&err, attempts, started.elapsed(), repeatable) else {
+            return Err(IpcError::internal(format!(
+                "Paired chunk {} upload failed after {} attempts: {}: {:?}",
+                request.chunk_index, attempts, err.code, err.machine_error
+            )));
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
 async fn upload_parallel_v2<L: DaemonLifecycle, F>(
     daemon: &Arc<DaemonClient<L>>,
     host: &HostView,
@@ -280,56 +345,20 @@ where
         let sent_counter = sent_counter.clone();
 
         async move {
-            let mut attempts = 0usize;
-            loop {
-                attempts += 1;
-                let request = m::PasteUploadChunkRequest {
-                    request_id: uuid::Uuid::new_v4().to_string(),
-                    upload_id: upload_id.clone(),
-                    file_name: file_name.clone(),
-                    chunk_index: spec.index,
-                    total_chunks,
-                    data: base64::engine::general_purpose::STANDARD.encode(&chunk_data),
-                    offset: Some(spec.offset),
-                    total_bytes: Some(total_bytes),
-                };
-
-                let result = daemon
-                    .paired_host_operation(OperationRequest {
-                        host_id: host.host_id.clone(),
-                        generation: host.generation,
-                        operation: Operation::PasteUploadChunk { request },
-                    })
-                    .await;
-
-                match result {
-                    Ok(response) => {
-                        let sent = sent_counter
-                            .fetch_add(chunk_data.len() as u64, Ordering::SeqCst)
-                            + chunk_data.len() as u64;
-                        progress(sent);
-
-                        if let OperationResult::PasteUploadChunk(res) = response.result {
-                            return Ok((spec.index, res.remote_path));
-                        } else {
-                            return Err(IpcError::internal("Unexpected OperationResult kind"));
-                        }
-                    }
-                    Err(err) => {
-                        if attempts < MAX_CHUNK_RETRIES && is_retryable_client_error(&err) {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                100 * attempts as u64,
-                            ))
-                            .await;
-                            continue;
-                        }
-                        return Err(IpcError::internal(format!(
-                            "Paired chunk {} upload failed after {} attempts: {}: {:?}",
-                            spec.index, attempts, err.code, err.machine_error
-                        )));
-                    }
-                }
-            }
+            let request = m::PasteUploadChunkRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                upload_id,
+                file_name,
+                chunk_index: spec.index,
+                total_chunks,
+                data: base64::engine::general_purpose::STANDARD.encode(&chunk_data),
+                offset: Some(spec.offset),
+                total_bytes: Some(total_bytes),
+            };
+            let result = send_chunk(&daemon, &host, request, true).await?;
+            let length = chunk_data.len() as u64;
+            progress(sent_counter.fetch_add(length, Ordering::SeqCst) + length);
+            Ok::<_, IpcError>(result.remote_path)
         }
     });
 
@@ -337,8 +366,7 @@ where
     let mut final_remote_path = None;
 
     while let Some(result) = buffered.next().await {
-        let (_index, path_opt) = result?;
-        if let Some(p) = path_opt {
+        if let Some(p) = result? {
             final_remote_path = Some(p);
         }
     }
@@ -406,6 +434,26 @@ mod tests {
             ambiguous: true,
         };
         assert!(is_retryable_client_error(&ambiguous_transport));
+    }
+
+    #[test]
+    fn a_full_host_is_waited_out_and_a_legacy_chunk_is_never_repeated() {
+        let error = |code: &str, ambiguous| ClientError {
+            code: code.into(),
+            machine_error: None,
+            request_id: None,
+            ambiguous,
+        };
+        let full = error("CAPACITY_EXCEEDED", false);
+        let late = CAPACITY_RETRY_WINDOW - Duration::from_millis(1);
+        for repeatable in [true, false] {
+            assert!(chunk_retry_delay(&full, MAX_CHUNK_RETRIES * 4, late, repeatable).is_some());
+            assert!(chunk_retry_delay(&full, 1, CAPACITY_RETRY_WINDOW, repeatable).is_none());
+        }
+        let lost = error("HOST_UNAVAILABLE", true);
+        assert!(chunk_retry_delay(&lost, 1, Duration::ZERO, true).is_some());
+        assert!(chunk_retry_delay(&lost, MAX_CHUNK_RETRIES, Duration::ZERO, true).is_none());
+        assert!(chunk_retry_delay(&lost, 1, Duration::ZERO, false).is_none());
     }
 
     #[test]

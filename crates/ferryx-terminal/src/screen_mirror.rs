@@ -29,6 +29,8 @@ use ferryx_native_vt::{
 /// reconstruction that a full attach and a handover carry. The reference-chat screen cache bounds
 /// its reconstructions with the same row count (`RemoteTerminalMirror::for_screen_reads`).
 pub const MIRROR_SCROLLBACK_LINES: usize = 2_000;
+/// Decoded image bytes each screen of the mirror keeps between feeds.
+pub(crate) const MIRROR_IMAGE_BYTES: usize = 512 * 1024;
 /// The mirror never reports pixels; any non-zero cell size satisfies the parser.
 const CELL_WIDTH_PX: u32 = 8;
 const CELL_HEIGHT_PX: u32 = 16;
@@ -361,6 +363,11 @@ impl ScreenMirror {
         if let Err(error) = self.terminal.feed(bytes) {
             tracing::warn!(%error, "screen mirror feed failed");
         }
+        // Nothing the mirror hands out carries pixels; an image matters here only for the cells
+        // it moved the cursor over, which stay.
+        if let Err(error) = self.terminal.trim_images(MIRROR_IMAGE_BYTES) {
+            tracing::warn!(%error, "screen mirror image trim failed");
+        }
         // Reconstruction and visible rows must agree, even for empty titles or partial ST. A
         // chunk with no title command anywhere in it left both titles as they were.
         if self.title.feed(bytes) {
@@ -652,6 +659,33 @@ impl Drop for ScreenMirror {
 mod tests {
     use super::*;
     use ferryx_native_vt::compression::COMPRESSION_IDLE_DELAY;
+
+    #[test]
+    fn a_large_image_leaves_its_cells_but_not_its_pixels() {
+        use base64::Engine as _;
+        let pixels = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 600 * 600 * 4]);
+        let image = format!("\x1b_Ga=T,f=32,s=600,v=600,i=7,c=10,r=3;{pixels}\x1b\\after");
+        let mut plain = NativeTerminal::new(80, 24).unwrap();
+        plain.feed(image.as_bytes()).unwrap();
+        assert!(!plain.render_snapshot().unwrap().images.is_empty());
+
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed(image.as_bytes());
+        assert!(mirror.terminal.render_snapshot().unwrap().images.is_empty());
+        let cursor = mirror.grid_frame(0).unwrap().cursor;
+        assert!(cursor.y >= 2, "the text after the image did not move up");
+    }
+
+    #[test]
+    fn a_small_image_split_across_reads_is_kept() {
+        use base64::Engine as _;
+        let pixels = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 60 * 60 * 4]);
+        let (head, tail) = pixels.split_at(4096);
+        let mut mirror = ScreenMirror::new(80, 24).unwrap();
+        mirror.feed(format!("\x1b_Ga=T,f=32,s=60,v=60,i=7,c=10,r=3,m=1;{head}\x1b\\").as_bytes());
+        mirror.feed(format!("\x1b_Gm=0;{tail}\x1b\\").as_bytes());
+        assert_eq!(mirror.terminal.render_snapshot().unwrap().images.len(), 1);
+    }
 
     #[test]
     fn grid_export_copies_only_changed_rows() {
