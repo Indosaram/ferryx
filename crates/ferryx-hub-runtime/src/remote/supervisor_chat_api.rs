@@ -392,6 +392,28 @@ pub async fn http_send_turn(
     respond(&state, &headers, true, bot_id, op).await
 }
 
+/// `POST /api/v1/supervisor/chat/threads/{id}/continue`: opens an ordinary agent pane on the
+/// holder that continues the History thread.
+pub async fn http_continue_thread(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(thread_id): AxumPath<String>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    respond(
+        &state,
+        &headers,
+        true,
+        bot_id,
+        Ok(ChatOp::ContinueThread { thread_id }),
+    )
+    .await
+}
+
 /// `POST /api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel`: idempotently requests
 /// cancellation of an in-flight turn.
 pub async fn http_cancel_turn(

@@ -1076,15 +1076,16 @@ pub fn pane_handover(
 /// The launch profile the daemon applies to a pane, from the hub's launch.
 pub fn pane_profile(
     launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
-) -> ferryx_agent_control_proto::LaunchProfile {
+) -> Option<ferryx_agent_control_proto::LaunchProfile> {
     use ferryx_agent_control_proto::{LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole};
     use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
-    LaunchProfile {
+    Some(LaunchProfile {
         role: match launch.role {
             PaneRole::Supervisor => LaunchRole::Supervisor,
             PaneRole::Channel => LaunchRole::Channel,
             PaneRole::Worker => LaunchRole::Worker,
             PaneRole::Job => LaunchRole::Job,
+            PaneRole::Ordinary => return None,
         },
         instructions_file: launch
             .instructions_file
@@ -1109,7 +1110,7 @@ pub fn pane_profile(
         }),
         env: launch.env.clone(),
         vault: launch.vault,
-    }
+    })
 }
 
 /// The agents installed on this computer, found the way the app's agent list finds them
@@ -1254,6 +1255,18 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         let spec = crate::agent_detect::registry::by_id(&launch.agent).ok_or_else(|| {
             PaneError::new(AGENT_UNSUPPORTED, format!("{} is not an agent Ferryx knows", launch.agent))
         })?;
+        let installed = |command: &str| {
+            crate::ipc::agents::resolve_binary(command, &crate::terminal::shell::legacy_search_paths())
+                .is_some()
+        };
+        if launch.role == ferryx_hub::supervisor::pane_host::PaneRole::Ordinary
+            && !spec.command_names.first().is_some_and(|command| installed(command))
+        {
+            return Err(PaneError::new(
+                ferryx_hub::supervisor::pane_host::AGENT_NOT_INSTALLED,
+                format!("{} is not installed on this computer", spec.display_name),
+            ));
+        }
         let workspace = self
             .lane_workspace(&launch.cwd)
             .await
@@ -1284,7 +1297,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 prompt: launch.prompt.clone(),
                 command,
                 args,
-                profile: Some(pane_profile(launch)),
+                profile: pane_profile(launch),
                 request_id: launch.launch_request.clone(),
             })
             .await?;

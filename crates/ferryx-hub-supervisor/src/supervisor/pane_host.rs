@@ -38,6 +38,8 @@ pub const AGENT_UNSUPPORTED: &str = "PANE_AGENT_UNSUPPORTED";
 pub const PANE_HOST_FAILED: &str = "PANE_HOST_FAILED";
 /// A model or effort the agent cannot be started with.
 pub const LAUNCH_CHOICE_UNSUPPORTED: &str = "PANE_LAUNCH_CHOICE_UNSUPPORTED";
+/// The agent's program is not on this computer.
+pub const AGENT_NOT_INSTALLED: &str = "PANE_AGENT_NOT_INSTALLED";
 
 /// What a pane is for. It decides the vault default and how the panes are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,6 +49,8 @@ pub enum PaneRole {
     Channel,
     Worker,
     Job,
+    /// No role: an agent pane like one the owner opens himself (a continued History thread).
+    Ordinary,
 }
 
 /// What the agent may do without asking.

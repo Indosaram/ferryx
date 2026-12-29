@@ -354,6 +354,10 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
                 post(supervisor_chat_api::http_cancel_turn),
             )
             .route(
+                "/api/v1/supervisor/chat/threads/{id}/continue",
+                post(supervisor_chat_api::http_continue_thread),
+            )
+            .route(
                 "/api/v1/supervisor/chat/outbox",
                 get(supervisor_chat_api::http_outbox_list),
             )
