@@ -10,17 +10,33 @@ const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime.
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// What a tool call's box starts with; its spinner is the next character.
+const TOOL_HEADER: &str = "╭─ ";
+
+/// `text` with every braille spinner frame in a tool header read as one frame.
+fn without_header_spinner(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let frame = line.trim_start().strip_prefix(TOOL_HEADER).and_then(|rest| rest.chars().next());
+            match frame {
+                Some(frame @ '\u{2800}'..='\u{28ff}') => Cow::Owned(line.replacen(frame, "\u{28ff}", 1)),
+                _ => Cow::Borrowed(line),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The revision an answer names, so a stale card can be refused.
 ///
 /// It changes whenever the visible screen content changes. The cursor is deliberately
 /// **excluded**: a blinking cursor changes pixels without changing what the pane is asking, and
 /// folding it in would let a blink invalidate a card the user is still reading. The same holds
 /// for a spinner still turning above an open OmO dialog (a tool call waits for its permission
-/// with its spinner running), so there every braille frame reads as one.
+/// with its spinner running), so there the frame in a tool header reads as one.
 pub fn reference_screen_revision(cols: u16, rows: u16, text: &str) -> String {
-    let spinner = |ch: char| ('\u{2800}'..='\u{28ff}').contains(&ch);
-    let text = if text.contains(spinner) && crate::prompt_omo::omo_dialog_on_screen(text) {
-        Cow::Owned(text.replace(spinner, "\u{28ff}"))
+    let text = if text.contains(TOOL_HEADER) && crate::prompt_omo::omo_dialog_on_screen(text) {
+        Cow::Owned(without_header_spinner(text))
     } else {
         Cow::Borrowed(text)
     };

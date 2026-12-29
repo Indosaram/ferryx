@@ -9,12 +9,14 @@ use ferryx_foundation::scoped_contracts::{
 };
 
 use super::input::{
-    answer_record_key, reference_fingerprint, Claim, ReferenceDraftGateOutcome,
+    answer_record_key, reference_fingerprint, shape_reference_submit, Claim, ReferenceDraftGateOutcome,
     ReferenceInputClock, ReferenceInputOutcome, ReferenceInputQueue, ReferenceInputRecords,
     ReferenceInputWriter, RefusalCode, SettleOnDrop, REFERENCE_CALLER_GONE_MESSAGE,
     REFERENCE_REQUEST_CONFLICT_MESSAGE, REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
 };
-use super::prompt_omo::REFERENCE_OMO_OPEN_FORM_KEY;
+use super::prompt_omo::{
+    omo_input_open, omo_runtime_agent, OmoResponder, REFERENCE_OMO_OPEN_FORM_KEY,
+};
 use super::prompt_pi::{parse_pi_prompt_after_moves, pi_prompt_content_id};
 use super::types::{
     reference_draft_key, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswerPayload,
@@ -448,7 +450,14 @@ impl ReferencePromptAnswers {
             .answer
             .custom_text
             .as_deref()
-            .is_some_and(|text| text.trim().chars().any(char::is_control))
+            // Checked as sent, not trimmed: a leading Enter is as much a key as one inside. Only
+            // the omo family's text fields take lines, as one bracketed paste.
+            .is_some_and(|text| {
+                text.chars().any(|ch| {
+                    ch.is_control()
+                        && !(matches!(ch, '\n' | '\r') && omo_runtime_agent(request.agent))
+                })
+            })
         {
             return refused(
                 ScopeErrorCode::InvalidRequest,
@@ -578,10 +587,27 @@ impl ReferencePromptAnswers {
         }
 
         let prompt = card.prompt().clone();
+        let mut answer = request.payload.answer.clone();
+        if let Some(text) = answer.custom_text.take() {
+            let text = text.trim();
+            answer.custom_text = Some(if text.contains(['\n', '\r']) {
+                match shape_reference_submit(text, true) {
+                    Ok(shaped) => shaped,
+                    Err(code) => {
+                        return refused(code, false, REFERENCE_PROMPT_INVALID_ANSWER_MESSAGE)
+                    }
+                }
+            } else {
+                text.to_string()
+            });
+        }
+        // The keys before a typed answer open its field on these cards.
+        let opens_field = answer.custom_text.is_some()
+            && matches!(&card, ReferencePromptCard::Omo(card) if matches!(card.responder, OmoResponder::Question | OmoResponder::Approval));
         let planned = match plan_answer_keys(
             &card,
             &prompt,
-            &request.payload.answer,
+            &answer,
             Some(screen_text.as_str()),
         ) {
             Ok(Some(planned)) => planned,
@@ -685,8 +711,16 @@ impl ReferencePromptAnswers {
         if let Err(outcome) = keys.write(&commit).await {
             return outcome;
         }
-        for bytes in follow.iter().filter(|bytes| !bytes.is_empty()) {
+        for (step, bytes) in planned.follow.iter().zip(&follow) {
+            if bytes.is_empty() {
+                continue;
+            }
             clock.sleep_ms(REFERENCE_PROMPT_STEP_GAP_MS).await;
+            if opens_field && step.text.is_some() {
+                if let Err(outcome) = wait_for_text_field(request, screen, clock, &keys).await {
+                    return outcome;
+                }
+            }
             if let Err(outcome) = keys.write(bytes).await {
                 return outcome;
             }
@@ -754,6 +788,32 @@ async fn wait_for_open_form(
             }
         }
         clock.sleep_ms(REFERENCE_PROMPT_OPEN_POLL_MS).await;
+    }
+}
+
+/// Read the pane until the field the answer's keys opened is showing: text typed without it
+/// would act on the menu instead.
+async fn wait_for_text_field(
+    request: &ReferenceAnswerRequest<'_>,
+    screen: &dyn ReferenceAnswerScreenReader,
+    clock: &dyn ReferenceInputClock,
+    keys: &AnswerKeys<'_, '_>,
+) -> Result<(), ReferenceInputOutcome> {
+    let deadline = clock
+        .now_ms()
+        .saturating_add(REFERENCE_PROMPT_CARET_BUDGET_MS);
+    loop {
+        if screen
+            .read_screen(request.target)
+            .await
+            .is_ok_and(|fresh| fresh.is_answerable() && omo_input_open(&fresh.text))
+        {
+            return Ok(());
+        }
+        if clock.now_ms() >= deadline {
+            return Err(keys.not_committed("the field for the typed answer did not open"));
+        }
+        clock.sleep_ms(REFERENCE_PROMPT_CARET_POLL_MS).await;
     }
 }
 
@@ -2181,6 +2241,58 @@ mod tests {
             "an observer that could see the card may end its asking"
         );
     }
+    #[tokio::test]
+    async fn a_typed_denial_waits_for_its_field_and_goes_as_one_paste() {
+        const MENU: &str = include_str!(
+            "../../../ferryx-remote-chat/src/fixtures/prompt-omo/maho-approval.screen"
+        );
+        let permissions = [ferryx_remote_chat::types::PendingPermission {
+            id: "permission-1".to_string(),
+            session_id: "s".to_string(),
+            permission: "todo".to_string(),
+            tool: "todo".to_string(),
+            input: serde_json::json!({ "op": "init" }),
+        }];
+        let session = ReferencePromptSession {
+            permissions: &permissions,
+            ..Default::default()
+        };
+        let moved = MENU
+            .replace("→ Allow once", "  Allow once")
+            .replace("  Deny with feedback", "→ Deny with feedback");
+        let field = "Why?\n> \n enter submit  esc/ctrl+c cancel\n\n────────────\n~/proj\n";
+        for (session_id, last, typed) in [("field-opens", field, true), ("no-field", &*moved, false)] {
+            let prompt = detect_reference_prompt_in_session("maho", MENU, &session).expect("a card");
+            let target = target(session_id);
+            let writer = RecordingWriter::new();
+            let clock = ManualClock::default();
+            let step = SharedStep::default();
+            let reader = ScriptedScreen::many(vec![
+                Ok(snapshot(MENU)),
+                Ok(snapshot(&moved)),
+                Ok(snapshot(last)),
+            ]);
+            let answer = ReferencePromptAnswer {
+                custom_text: Some("  not that\nstop\n".to_string()),
+                ..Default::default()
+            };
+            let payload = payload(&prompt.id, REVISION, answer);
+            let request = ReferenceAnswerRequest {
+                target: &target,
+                request_id: session_id,
+                agent: "maho",
+                payload: &payload,
+                session,
+                authorize: &allow(),
+                alive: &alive(),
+            };
+            let answers = ReferencePromptAnswers::new();
+            answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
+            let pasted = "\u{1b}[200~not that\rstop\u{1b}[201~".to_string();
+            assert_eq!(writer.text().contains(&pasted), typed, "{:?}", writer.text());
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_is_planned_from_the_card_and_written_to_the_original_pane() {
         let prompt = detect_reference_prompt("claude", CLAUDE_QUESTION).expect("a claude card");
