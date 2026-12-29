@@ -1,14 +1,16 @@
-//! The resident supervisor conversation on any configured harness, over [`AgentHost`](super::orchestration::AgentHost).
+//! The supervisor's one-shot judgment on the configured harness, over
+//! [`AgentHost`](super::orchestration::AgentHost), and what the app reads about it: the core
+//! setting ([`CoreSettings`]), its readiness and its harnesses' model catalogues.
 //!
-//! Which harness is the core is a hub setting ([`CoreSettings`]). One thread is kept per
-//! conversation scope while the harness can resume; otherwise every turn starts a thread that is
-//! handed the hub's task records and the recent exchange, which the hub keeps. A core that cannot
-//! run is reported with its reason; only the owner's configured fallback takes its place.
+//! A judgment ([`SupervisorCore::decide`]) is a fresh read-only thread with no tools and no
+//! history, closed when it answers; a question in place of a verdict fails it. The supervisor's
+//! conversations themselves run in its pane sessions ([`super::messages`]), never here. A core
+//! that cannot run is reported with its reason; only the owner's configured fallback takes its
+//! place.
 pub use super::owner_text::question_text;
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,35 +20,21 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 
-use super::core_tools::{self, Grants, IssuedTools};
-use super::fap_host::{CoreHost, FapHost, FapHostConfig, ListedModel, MCP_UNSUPPORTED};
+use super::fap_host::{CoreHost, FapHost, FapHostConfig, ListedModel};
 use super::harness_bins::{load_bins, save_bins};
-use super::orchestration::{AgentAccounts, AgentHost, McpServer, RunEnd, RunEvent, RunRequest};
-use super::pane_context::{project_pictures, task_lines};
-use super::session_tools::FleetSource;
+use super::orchestration::{AgentAccounts, AgentHost, RunEnd, RunEvent, RunRequest};
 use super::SupervisorRuntime;
 use crate::archive::write_private_file;
 use crate::error::{HubError, Result};
 use crate::running_bot::BotSlot;
-use crate::supervisor::instructions::core_instructions;
-use crate::supervisor::scope::ConversationScope;
 use crate::usage::ModelCall;
 
 /// The `hub_meta` key of [`CoreSettings`].
 pub const CORE_SETTINGS_KEY: &str = "supervisor_core";
-/// Prefix of the `hub_meta` key holding one scope's thread and recent exchange.
-const SCOPE_KEY_PREFIX: &str = "supervisor_core_scope:";
-const HISTORY_TURNS: usize = 6;
-const HISTORY_CHARS: usize = 4_000;
-const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a harness's model list is reused.
 const CATALOG_KEPT: Duration = Duration::from_secs(5 * 60);
 const CATALOGS_AT_ONCE: usize = 4;
 pub const CORE_STOPPED: &str = "CORE_STOPPED";
-/// What a harness says when it has no default model and none was named.
-const HARNESS_NEEDS_MODEL: &str = "model_required";
-const RESTARTED: &str = "The hub restarted while you were handling this message. Do not repeat \
-     anything you already did for it; finish it and answer.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,44 +105,6 @@ pub async fn write_meta<T: Serialize>(pool: &SqlitePool, key: &str, value: &T) -
     Ok(())
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ScopeState {
-    /// The harness `thread` belongs to; only kept for a harness that resumes.
-    harness: String,
-    thread: Option<String>,
-    /// Whether `thread` was created with the tools' MCP server, else with the CLI form.
-    #[serde(default)]
-    mcp: bool,
-    /// The work folder `thread` was created in.
-    #[serde(default)]
-    cwd: String,
-    /// The permission mode `thread` was created with.
-    #[serde(default)]
-    permission: Option<String>,
-    /// Owner message and reply, oldest first.
-    history: Vec<(String, String)>,
-    /// The turn that is running, so a restart finds it.
-    #[serde(default)]
-    running: Option<Running>,
-    /// The last answered message id and its reply.
-    #[serde(default)]
-    answered: Option<(String, TurnReply)>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Running {
-    request_id: Option<String>,
-    harness: String,
-    thread: String,
-    mcp: bool,
-    resume: bool,
-    cwd: String,
-    #[serde(default)]
-    permission: Option<String>,
-}
-
 /// Whether the configured core can take a turn, and why not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,106 +115,23 @@ pub struct CoreStatus {
     pub fallback: Option<String>,
 }
 
-/// The error code of a turn that ran past its deadline; never a cancellation.
+/// The error code of a judgment that ran past its deadline; never a cancellation.
 pub const TURN_TIMED_OUT: &str = "CORE_TURN_TIMEOUT";
-/// The error code of a turn refused because no model can be chosen for the core.
-pub const MODEL_REQUIRED: &str = "CORE_MODEL_REQUIRED";
-
-/// One owner turn as the conversation's caller describes it.
-#[derive(Debug, Clone)]
-pub struct TurnRequest {
-    /// The id of the owner's message. A turn repeated for the same id after a restart continues
-    /// the interrupted one, or returns the reply it already produced.
-    pub request_id: Option<String>,
-    pub message: String,
-    pub image_paths: Vec<String>,
-    /// Runs this turn on another harness than the configured core, with the same tools and memory.
-    pub harness: Option<String>,
-    /// Used instead of the configured core model.
-    pub model: Option<String>,
-    /// The work folder; the hub data folder when absent.
-    pub cwd: Option<String>,
-    /// The permission mode of the thread, one the harness offers; its default when absent.
-    pub permission: Option<String>,
-    /// Reasoning effort, one the harness takes; unchanged when absent.
-    pub effort: Option<String>,
-    /// Whether the agent may ask the vault to use a secret; not for a turn someone else started.
-    pub vault_access: bool,
-    /// How long the turn may run.
-    pub deadline: Duration,
-    /// Receives the run's text, tool and question events as they happen.
-    pub events: Option<mpsc::Sender<RunEvent>>,
-}
-
-impl TurnRequest {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            request_id: None,
-            message: message.into(),
-            image_paths: Vec::new(),
-            harness: None,
-            model: None,
-            cwd: None,
-            permission: None,
-            effort: None,
-            vault_access: true,
-            deadline: TURN_TIMEOUT,
-            events: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnReply {
-    pub text: String,
-    /// What the hub adds about the turn: that another core answered. Never the reply's own words.
-    #[serde(default)]
-    pub note: Option<String>,
-    /// The harness's question when the turn ended on one; `text` is its readable form. The
-    /// owner's next turn continues the same thread with the answer.
-    pub question: Option<Value>,
-}
-
-impl TurnReply {
-    /// What the owner reads: the text, then the note. A reply that says nothing stays silent.
-    pub fn shown(&self) -> String {
-        match &self.note {
-            Some(note)
-                if !self.text.trim().is_empty()
-                    && !crate::chat::reply::is_explicit_silence(&self.text) =>
-            {
-                format!("{}\n\n{note}", self.text)
-            }
-            _ => self.text.clone(),
-        }
-    }
-}
-
-/// What callers need from a supervisor conversation, whatever harness it runs on.
+/// What callers need from the supervisor's judgment, whatever harness it runs on.
 #[async_trait]
 pub trait SupervisorCore: Send + Sync {
-    /// One owner turn in `scope`; `token` is the live turn the orchestration tools act in.
-    async fn turn(
-        &self,
-        scope: &ConversationScope,
-        token: u64,
-        request: TurnRequest,
-    ) -> Result<TurnReply>;
     /// One judgment in a fresh thread, with no history and no tools, within `deadline`.
     async fn decide(&self, prompt: &str, deadline: Duration) -> Result<String>;
-    async fn stop(&self, scope: &ConversationScope) -> Result<()>;
     /// The models the configured core harness reports.
     async fn models(&self) -> Result<Vec<String>>;
     /// Whether the core can take a turn, and why not.
     async fn readiness(&self) -> Result<CoreStatus>;
 }
 
-/// A turn that did not produce a reply; `acted` when the agent had already used a tool, so
-/// running it again elsewhere could repeat the effect.
+/// A judgment that did not produce a verdict.
 struct Failure {
     code: &'static str,
     reason: String,
-    acted: bool,
     /// The run met a used-up quota or an offer to spend.
     limited: bool,
 }
@@ -274,16 +141,14 @@ impl Failure {
         Self {
             code: CORE_STOPPED,
             reason: reason.to_string(),
-            acted: false,
             limited: false,
         }
     }
 
-    fn timed_out(acted: bool) -> Self {
+    fn timed_out() -> Self {
         Self {
             code: TURN_TIMED_OUT,
-            reason: "the turn ran past its deadline and was stopped".to_owned(),
-            acted,
+            reason: "the judgment ran past its deadline and was stopped".to_owned(),
             limited: false,
         }
     }
@@ -294,17 +159,6 @@ struct Reply {
     thread: String,
     /// The harness's question, when the turn ended on one.
     question: Option<Value>,
-}
-
-/// What one attempt of a turn runs with.
-struct Attempt<'a> {
-    scope: &'a ConversationScope,
-    token: u64,
-    request: &'a TurnRequest,
-    cwd: &'a str,
-    deadline: tokio::time::Instant,
-    /// What the hub puts in front of the owner's message ([`AgentCore::owner_context`]).
-    context: &'a str,
 }
 
 /// One core call, recorded once in `supervisor_model_calls` however it ends: a call dropped
@@ -379,44 +233,17 @@ async fn write_call(pool: &SqlitePool, runtime: &SupervisorRuntime, call: &Model
     }
 }
 
-/// Lets the conversation's tool credential act until the turn ends, however it ends.
-struct LiveTurn(u64);
-
-impl LiveTurn {
-    fn begin(scope: &ConversationScope, token: u64) -> Self {
-        core_tools::begin_turn(scope, token, Grants::All);
-        Self(token)
-    }
-}
-
-impl Drop for LiveTurn {
-    fn drop(&mut self) {
-        core_tools::end_turn(self.0);
-    }
-}
-
 pub struct AgentCore {
     pub(super) pool: SqlitePool,
     host: Arc<dyn CoreHost>,
     runtime: Arc<SupervisorRuntime>,
     cwd: String,
-    scope_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The thread of each scope's running turn.
+    /// The thread of each judgment under way, so a stop reaches it.
     live: Mutex<HashMap<String, String>>,
-    /// Where a Project picture reads its live sessions from.
-    fleet: OnceLock<Arc<dyn FleetSource>>,
-    /// Set once an owner turn has been handed the last restart's recovery summary.
-    recovery_given: AtomicBool,
     /// What each harness listed and when: a listing starts a process.
     catalogs: tokio::sync::Mutex<HashMap<String, (tokio::time::Instant, Vec<ListedModel>)>>,
 }
 
-/// Where what a run reports goes as it is collected.
-struct RunSink<'a> {
-    events: Option<&'a mpsc::Sender<RunEvent>>,
-    state: Option<&'a mut ScopeState>,
-    log: &'a mut CallLog,
-}
 
 impl AgentCore {
     pub fn new(
@@ -430,10 +257,7 @@ impl AgentCore {
             host,
             runtime,
             cwd,
-            scope_locks: Mutex::default(),
             live: Mutex::default(),
-            fleet: OnceLock::new(),
-            recovery_given: AtomicBool::new(false),
             catalogs: tokio::sync::Mutex::default(),
         }
     }
@@ -466,34 +290,6 @@ impl AgentCore {
             .iter()
             .filter_map(|harness| Some((harness.clone(), kept.get(harness)?.1.clone())))
             .collect()
-    }
-
-    /// Installs the fleet an owner message's Project picture reads its live sessions from.
-    /// Without one the picture lists no sessions.
-    pub fn set_fleet(&self, fleet: Arc<dyn FleetSource>) {
-        if self.fleet.set(fleet).is_err() {
-            tracing::warn!("the core's fleet was already installed");
-        }
-    }
-
-    /// The summary of the work found open at the last restart, for the one owner turn that
-    /// takes it; a turn that fails gives it back.
-    async fn take_recovery(&self) -> Option<String> {
-        if self.recovery_given.swap(true, Ordering::SeqCst) {
-            return None;
-        }
-        match crate::lanes::reconcile::load_lead_recovery_summary(&self.pool).await {
-            Ok(Some(summary)) => Some(summary),
-            Ok(None) => {
-                self.recovery_given.store(false, Ordering::SeqCst);
-                None
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the recovery summary was not loaded");
-                self.recovery_given.store(false, Ordering::SeqCst);
-                None
-            }
-        }
     }
 
     /// The host every agent of this generation runs on.
@@ -538,7 +334,7 @@ impl AgentCore {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stops every turn under way, returning each one that could not be told to stop.
+    /// Stops every judgment under way, returning each one that could not be told to stop.
     pub async fn stop_running_turns(&self) -> Vec<String> {
         let threads: Vec<String> = self.live().values().cloned().collect();
         let mut failed = Vec::new();
@@ -550,74 +346,19 @@ impl AgentCore {
         failed
     }
 
-    fn live_thread(&self, scope: &ConversationScope) -> Result<String> {
-        self.live()
-            .get(&scope.key())
-            .cloned()
-            .ok_or_else(|| HubError::message("no turn is running in this conversation"))
-    }
-
-    /// The task records and recent exchange a new thread starts from.
-    async fn opening(
-        &self,
-        state: &ScopeState,
-        tools: &IssuedTools,
-        mcp: bool,
-        message: &str,
-    ) -> Result<String> {
-        let mut out = core_instructions();
-        if mcp {
-            let names: Vec<&str> = tools
-                .mcp
-                .iter()
-                .map(|server| server.name.as_str())
-                .collect();
-            out.push_str(&format!(
-                "Orchestration tools: MCP server {}.\n",
-                names.join(", ")
-            ));
-        } else {
-            out.push_str(&tools.cli_instructions);
-            out.push('\n');
-        }
-        let work = task_lines(&self.pool).await?;
-        if !work.is_empty() {
-            out.push_str("\n## Tasks on record\n");
-            for (_, line) in work {
-                out.push_str(&line);
-                out.push('\n');
-            }
-        }
-        if !state.history.is_empty() {
-            out.push_str("\n## Recent conversation\n");
-            for (owner, reply) in &state.history {
-                out.push_str(&format!("Owner: {owner}\nYou: {reply}\n"));
-            }
-        }
-        out.push_str("\n## The owner's message\n");
-        out.push_str(message);
-        Ok(out)
-    }
-
-    fn request(
-        &self,
-        choice: &CoreChoice,
-        cwd: &str,
-        thread: Option<String>,
-        prompt: String,
-        image_paths: Vec<String>,
-        env: Vec<(String, String)>,
-    ) -> RunRequest {
+    /// The run of one judgment: a new thread in the hub's folder, read-only, with no tools, no
+    /// environment of the hub's and no access to the vault.
+    fn judgment(&self, choice: &CoreChoice, prompt: &str) -> RunRequest {
         RunRequest {
             run_id: uuid::Uuid::new_v4().to_string(),
             harness_id: choice.harness.clone(),
             model: choice.model.clone(),
-            cwd: cwd.to_owned(),
-            prompt,
-            thread,
-            image_paths,
-            env,
-            permission: None,
+            cwd: self.cwd.clone(),
+            prompt: prompt.to_owned(),
+            thread: None,
+            image_paths: Vec::new(),
+            env: Vec::new(),
+            permission: Some("read-only".to_owned()),
             effort: None,
             vault_access: false,
         }
@@ -642,34 +383,6 @@ impl AgentCore {
             harness: choice.harness.clone(),
             model,
         }
-    }
-
-    /// Where the credential of a conversation's kept thread is stored, readable by the owner only.
-    fn credential_path(&self, scope_key: &str) -> PathBuf {
-        Path::new(&self.cwd)
-            .join("secrets")
-            .join("core-tools")
-            .join(scope_key)
-    }
-
-    async fn stored_credential(&self, scope_key: &str) -> Option<String> {
-        match tokio::fs::read_to_string(self.credential_path(scope_key)).await {
-            Ok(credential) => Some(credential),
-            Err(error) => {
-                tracing::warn!(%error, "the core thread's tool credential was not read");
-                None
-            }
-        }
-    }
-
-    async fn store_credential(&self, scope_key: &str, credential: String) -> Result<()> {
-        let path = self.credential_path(scope_key);
-        crate::running_bot::spawn_blocking(move || {
-            replace_private_file(&path, credential.as_bytes())
-        })
-        .await
-        .map_err(|error| HubError::message(format!("the tool credential: {error}")))??;
-        Ok(())
     }
 
     /// The guard every run passes before it starts, on any harness: `Err(why)` when a stop, a
@@ -765,230 +478,10 @@ impl AgentCore {
         }
     }
 
-    /// One turn on `choice`, continuing the scope's thread where it can.
-    async fn attempt(
-        &self,
-        choice: &CoreChoice,
-        turn: &Attempt<'_>,
-        state: &mut ScopeState,
-        log: &mut CallLog,
-    ) -> std::result::Result<Reply, Failure> {
-        log.ran_on(choice);
-        self.runnable()?;
-        let choice = &self.admit(choice, log).await?;
-        log.ran_on(choice);
-        let scope_key = turn.scope.key();
-        let _live = LiveTurn::begin(turn.scope, turn.token);
-        // A message cut off by a restart is finished, not started over.
-        let restarted = turn.request.request_id.is_some()
-            && state
-                .running
-                .as_ref()
-                .is_some_and(|running| running.request_id == turn.request.request_id);
-        // Every core gets the same owner memory, whatever it remembers itself.
-        let remembered =
-            super::owner_memory::conversation_message(&self.pool, &turn.request.message).await;
-        let memory = remembered
-            .strip_suffix(turn.request.message.as_str())
-            .unwrap_or_default();
-        let message = format!("{memory}{}{}", turn.context, turn.request.message);
-        let message = if restarted {
-            format!("{RESTARTED}\n\n{message}")
-        } else {
-            message
-        };
-        if state.harness == choice.harness
-            && state.cwd == turn.cwd
-            && state.permission == turn.request.permission
-        {
-            if let Some(thread) = state.thread.clone() {
-                if let Some(credential) = self.stored_credential(&scope_key).await {
-                    core_tools::bind(&credential, turn.scope, &choice.harness);
-                    let tools = core_tools::tools(&credential);
-                    let (servers, env): (&[McpServer], _) = if state.mcp {
-                        (&tools.mcp, Vec::new())
-                    } else {
-                        (&[], tools.env.clone())
-                    };
-                    let mut request = self.request(
-                        choice,
-                        turn.cwd,
-                        Some(thread.clone()),
-                        message.clone(),
-                        turn.request.image_paths.clone(),
-                        env,
-                    );
-                    request.effort.clone_from(&turn.request.effort);
-                    request.vault_access = turn.request.vault_access;
-                    let run = request.run_id.clone();
-                    match self.host.run_with_mcp(request, servers).await {
-                        Ok(receiver) => {
-                            let running = Running {
-                                request_id: turn.request.request_id.clone(),
-                                harness: choice.harness.clone(),
-                                thread: thread.clone(),
-                                mcp: state.mcp,
-                                resume: true,
-                                cwd: turn.cwd.to_owned(),
-                                permission: turn.request.permission.clone(),
-                            };
-                            return self.follow(turn, state, running, &run, receiver, log).await;
-                        }
-                        Err(error) => {
-                            // The harness lost the thread: a new one is opened from the records.
-                            tracing::warn!(%error, thread, "the core thread was not continued");
-                        }
-                    }
-                }
-                state.thread = None;
-            }
-        }
-        let info = self
-            .host
-            .listing()
-            .await
-            .map_err(Failure::before)?
-            .into_iter()
-            .find(|info| info.id == choice.harness)
-            .ok_or_else(|| Failure::before("the harness is not registered"))?;
-        if !info.available {
-            return Err(Failure::before(
-                info.unavailable_reason
-                    .unwrap_or_else(|| "the harness is unavailable".to_owned()),
-            ));
-        }
-        let credential = core_tools::new_credential();
-        core_tools::bind(&credential, turn.scope, &choice.harness);
-        let tools = core_tools::tools(&credential);
-        let mut mcp = info.mcp && !tools.mcp.is_empty();
-        let mut choice = self.chosen(choice).await;
-        log.ran_on(&choice);
-        let (run, receiver) = loop {
-            let prompt = self
-                .opening(state, &tools, mcp, &message)
-                .await
-                .map_err(Failure::before)?;
-            let (servers, env): (&[McpServer], _) = if mcp {
-                (&tools.mcp, Vec::new())
-            } else {
-                (&[], tools.env.clone())
-            };
-            let mut request = self.request(
-                &choice,
-                turn.cwd,
-                None,
-                prompt,
-                turn.request.image_paths.clone(),
-                env,
-            );
-            request.permission.clone_from(&turn.request.permission);
-            request.effort.clone_from(&turn.request.effort);
-            request.vault_access = turn.request.vault_access;
-            let run = request.run_id.clone();
-            match self.host.run_with_mcp(request, servers).await {
-                Ok(receiver) => break (run, receiver),
-                // This agent takes no MCP server after all: the same tools as commands.
-                Err(error) if mcp && error.code() == Some(MCP_UNSUPPORTED) => mcp = false,
-                Err(error)
-                    if choice.model.is_none()
-                        && error.to_string().contains(HARNESS_NEEDS_MODEL) =>
-                {
-                    let models = self.host.models(&choice.harness).await;
-                    let Some(model) = models.into_iter().next() else {
-                        // Setup asks the owner to choose one from this.
-                        if let Err(error) = write_meta(
-                            &self.pool,
-                            super::setup::MODEL_REQUIRED_KEY,
-                            &choice.harness,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%error, "the missing core model was not recorded");
-                        }
-                        return Err(Failure {
-                            code: MODEL_REQUIRED,
-                            reason: format!(
-                                "no model is set for the core harness {0}. In the Ferryx app, \
-                                 open the supervisor's orchestration settings and choose a model \
-                                 for the core {0}.",
-                                info.label
-                            ),
-                            acted: false,
-                            limited: false,
-                        });
-                    };
-                    choice.model = Some(model);
-                    log.ran_on(&choice);
-                }
-                Err(error) => return Err(Failure::before(error)),
-            }
-        };
-        let old = state.thread.take();
-        let running = Running {
-            request_id: turn.request.request_id.clone(),
-            harness: info.id.clone(),
-            thread: String::new(),
-            mcp,
-            resume: info.resume,
-            cwd: turn.cwd.to_owned(),
-            permission: turn.request.permission.clone(),
-        };
-        // Stored before the run is followed, so a restarted turn can continue this thread.
-        let kept = info.resume
-            && match self.store_credential(&scope_key, credential).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(%error, "the core thread cannot be continued");
-                    false
-                }
-            };
-        let reply = self.follow(turn, state, running, &run, receiver, log).await;
-        if let Some(old) = old {
-            self.close(&old).await;
-        }
-        let reply = reply?;
-        state.harness = info.id;
-        state.mcp = mcp;
-        state.cwd = turn.cwd.to_owned();
-        state.permission.clone_from(&turn.request.permission);
-        if kept {
-            state.thread = Some(reply.thread.clone());
-        } else {
-            self.close(&reply.thread).await;
-        }
-        Ok(reply)
-    }
-
-    /// Collects a conversation run, keeping the stored record of the running turn.
-    async fn follow(
-        &self,
-        turn: &Attempt<'_>,
-        state: &mut ScopeState,
-        running: Running,
-        run_id: &str,
-        receiver: mpsc::Receiver<RunEvent>,
-        log: &mut CallLog,
-    ) -> std::result::Result<Reply, Failure> {
-        let scope_key = turn.scope.key();
-        state.running = Some(running);
-        let events = turn.request.events.as_ref();
-        let sink = RunSink {
-            events,
-            state: Some(state),
-            log,
-        };
-        self.collect(&scope_key, run_id, receiver, turn.deadline, sink)
-            .await
-    }
-
     async fn close(&self, thread: &str) {
         if let Err(error) = self.host.close(thread).await {
             tracing::warn!(%error, thread, "a finished core thread was not closed");
         }
-    }
-
-    async fn save_state(&self, scope_key: &str, state: &ScopeState) -> Result<()> {
-        write_meta(&self.pool, &format!("{SCOPE_KEY_PREFIX}{scope_key}"), state).await
     }
 
     async fn collect(
@@ -997,15 +490,9 @@ impl AgentCore {
         run_id: &str,
         mut receiver: mpsc::Receiver<RunEvent>,
         deadline: tokio::time::Instant,
-        sink: RunSink<'_>,
+        log: &mut CallLog,
     ) -> std::result::Result<Reply, Failure> {
-        let RunSink {
-            events,
-            mut state,
-            log,
-        } = sink;
         let mut thread = String::new();
-        let mut acted = false;
         let mut question = None;
         let outcome = loop {
             let event = match tokio::time::timeout_at(deadline, receiver.recv()).await {
@@ -1013,34 +500,17 @@ impl AgentCore {
                 Ok(None) => break Err(Failure::before("the run ended without a result")),
                 Err(_) => {
                     self.interrupt(&thread).await;
-                    break Err(Failure::timed_out(acted));
+                    break Err(Failure::timed_out());
                 }
             };
-            if let Some(events) = events {
-                if events.send(event.clone()).await.is_err() {
-                    tracing::debug!("the turn's watcher is gone; the turn goes on");
-                }
-            }
             match event {
                 RunEvent::Started { thread: id } => {
                     self.live().insert(scope_key.to_owned(), id.clone());
-                    // A chat turn registers itself, so `/omo-steer` reaches this thread.
-                    if let Some(session) = crate::chat::turns::current_key() {
-                        crate::chat::turns::started(&session, &id, true);
-                    }
                     thread = id;
-                    if let Some(state) = state.as_deref_mut() {
-                        if let Some(running) = state.running.as_mut() {
-                            running.thread.clone_from(&thread);
-                        }
-                        if let Err(error) = self.save_state(scope_key, state).await {
-                            tracing::warn!(%error, "the running core turn was not recorded");
-                        }
-                    }
                 }
-                RunEvent::Tool { .. } => acted = true,
+                RunEvent::Tool { .. } => {}
                 RunEvent::NeedsAnswer { request_id, prompt } => {
-                    // The turn is ended here; the thread keeps the question for the answer.
+                    // A question ends the judgment: nobody answers it.
                     self.interrupt(&thread).await;
                     let offered = crate::spend_guard::observe_question(
                         &self.pool,
@@ -1052,7 +522,6 @@ impl AgentCore {
                         Ok(None) => {}
                         // A spend offer is never put to the owner.
                         Ok(Some(refusal)) => {
-                            acted = true;
                             break Err(Failure {
                                 limited: true,
                                 ..Failure::before(refusal.message())
@@ -1072,7 +541,6 @@ impl AgentCore {
                     });
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {
-                    acted = true;
                     log.stopped = true;
                     break Err(Failure::before("the turn was stopped"));
                 }
@@ -1081,7 +549,7 @@ impl AgentCore {
                     if let Err(error) =
                         super::usage_limits::record_usage(&self.pool, run_id, tokens).await
                     {
-                        tracing::warn!(%error, "the core turn's usage was not recorded");
+                        tracing::warn!(%error, "the judgment's usage was not recorded");
                     }
                 }
                 RunEvent::Text(_) => {}
@@ -1094,31 +562,13 @@ impl AgentCore {
                 thread,
                 question,
             }),
-            Err(failed) => Err(Failure { acted, ..failed }),
+            Err(failed) => Err(failed),
         }
     }
 
     async fn interrupt(&self, thread: &str) {
         if let Err(error) = self.host.stop(thread).await {
-            tracing::warn!(%error, thread, "a core turn was not stopped");
-        }
-    }
-
-    /// Stops the turn a restart left running and keeps its thread to continue.
-    async fn take_over(&self, state: &mut ScopeState) {
-        let Some(running) = state.running.clone() else {
-            return;
-        };
-        if running.thread.is_empty() {
-            return;
-        }
-        self.interrupt(&running.thread).await;
-        if running.resume {
-            state.thread = Some(running.thread);
-            state.harness = running.harness;
-            state.mcp = running.mcp;
-            state.cwd = running.cwd;
-            state.permission = running.permission;
+            tracing::warn!(%error, thread, "a judgment was not stopped");
         }
     }
 }
@@ -1141,181 +591,8 @@ fn stopped(reason: impl std::fmt::Display) -> HubError {
     }
 }
 
-fn clipped(text: &str) -> String {
-    text.chars().take(HISTORY_CHARS).collect()
-}
-
-impl AgentCore {
-    async fn run_turn(
-        &self,
-        scope: &ConversationScope,
-        token: u64,
-        request: TurnRequest,
-    ) -> Result<TurnReply> {
-        let settings = self.settings().await?;
-        let scope_key = scope.key();
-        let lock = self
-            .scope_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(scope_key.clone())
-            .or_default()
-            .clone();
-        let _turn = lock.lock().await;
-        let meta_key = format!("{SCOPE_KEY_PREFIX}{scope_key}");
-        let mut state: ScopeState = read_meta(&self.pool, &meta_key).await?.unwrap_or_default();
-        if let (Some(id), Some((answered, reply))) = (&request.request_id, &state.answered) {
-            if id == answered {
-                return Ok(reply.clone());
-            }
-        }
-        // A thread still recorded as running was cut off: nothing else holds this scope's lock.
-        self.take_over(&mut state).await;
-        let cwd = request.cwd.clone().unwrap_or_else(|| self.cwd.clone());
-        let deadline = tokio::time::Instant::now() + request.deadline;
-        // Text the hub wrote itself carries neither.
-        let mut context = String::new();
-        let mut recovery = false;
-        if super::assistant::is_owner_scope(scope) {
-            if let Some(summary) = self.take_recovery().await {
-                recovery = true;
-                context = format!("{}\n\n", summary.trim_end());
-            }
-            let fleet = self.fleet.get().map(Arc::as_ref);
-            for (_, picture) in project_pictures(&self.pool, fleet, &request.message).await {
-                context.push_str(&picture);
-                context.push_str("\n\n");
-            }
-        }
-        let attempt = Attempt {
-            scope,
-            token,
-            request: &request,
-            cwd: &cwd,
-            deadline,
-            context: &context,
-        };
-        // The named model, then the harness's default, then the owner's fallback core.
-        let harness = request
-            .harness
-            .clone()
-            .unwrap_or_else(|| settings.core.harness.clone());
-        // The configured model belongs to the configured harness only.
-        let configured = settings
-            .core
-            .model
-            .clone()
-            .filter(|_| harness == settings.core.harness);
-        let mut choices = vec![CoreChoice {
-            harness: harness.clone(),
-            model: request.model.clone().or(configured),
-        }];
-        if choices[0].model.is_some() {
-            choices.push(CoreChoice {
-                harness,
-                model: None,
-            });
-        }
-        choices.extend(settings.fallback.clone());
-        let mut failures: Vec<(CoreChoice, Failure)> = Vec::new();
-        let mut answer = None;
-        for choice in choices {
-            let mut log = self.call_log("conversation", &request.message);
-            let attempted = self.attempt(&choice, &attempt, &mut state, &mut log).await;
-            let outcome = log.outcome(attempted.as_ref().err());
-            log.end(outcome).await;
-            match attempted {
-                Ok(reply) => {
-                    answer = Some((choice, reply));
-                    break;
-                }
-                Err(failed) => {
-                    let last = failed.acted || failed.code == TURN_TIMED_OUT;
-                    tracing::warn!(
-                        core = choice.harness,
-                        reason = failed.reason,
-                        "a core turn failed"
-                    );
-                    failures.push((choice, failed));
-                    if last {
-                        break;
-                    }
-                }
-            }
-        }
-        state.running = None;
-        let described = |(choice, failed): &(CoreChoice, Failure)| match &choice.model {
-            Some(model) => format!("{} ({model}): {}", choice.harness, failed.reason),
-            None => format!("{}: {}", choice.harness, failed.reason),
-        };
-        let Some((choice, reply)) = answer else {
-            if recovery {
-                self.recovery_given.store(false, Ordering::SeqCst);
-            }
-            self.save_state(&scope_key, &state).await?;
-            // A missing model or a deadline is what the owner can act on.
-            let code = failures
-                .iter()
-                .map(|(_, failed)| failed.code)
-                .find(|code| *code != CORE_STOPPED)
-                .unwrap_or(CORE_STOPPED);
-            let reasons: Vec<String> = failures.iter().map(described).collect();
-            return Err(HubError::Agent {
-                code,
-                message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
-            });
-        };
-        let met_limit = failures.iter().any(|(_, failed)| failed.limited);
-        self.observe_succeeded(met_limit).await;
-        let note = failures.first().map(|first| {
-            format!(
-                "Core {} did not answer; {}{} answered.",
-                described(first),
-                choice.harness,
-                choice
-                    .model
-                    .as_deref()
-                    .map(|model| format!(" ({model})"))
-                    .unwrap_or_default(),
-            )
-        });
-        let reply = TurnReply {
-            text: reply.text,
-            note,
-            question: reply.question,
-        };
-        state
-            .history
-            .push((clipped(&request.message), clipped(&reply.text)));
-        let excess = state.history.len().saturating_sub(HISTORY_TURNS);
-        state.history.drain(..excess);
-        // The question a tool of the turn asked is taken back when the turn is cut off before its
-        // reply is out, so a repeat has to ask it again instead of getting this reply.
-        let asked = self.runtime.turns().asked(token);
-        let saved = request.request_id.clone().filter(|_| !asked);
-        state.answered = saved.map(|id| (id, reply.clone()));
-        self.save_state(&scope_key, &state).await?;
-        Ok(reply)
-    }
-}
-
 #[async_trait]
 impl SupervisorCore for AgentCore {
-    async fn turn(
-        &self,
-        scope: &ConversationScope,
-        token: u64,
-        request: TurnRequest,
-    ) -> Result<TurnReply> {
-        let streamed = request.events.is_some();
-        let reply = self.run_turn(scope, token, request).await;
-        // A failed streamed turn never runs again, so nothing of it is finished.
-        if reply.is_ok() || !streamed {
-            core_tools::finish_turn(scope, token).await;
-        }
-        reply
-    }
-
     async fn decide(&self, prompt: &str, deadline: Duration) -> Result<String> {
         let settings = self.settings().await?;
         let deadline = tokio::time::Instant::now() + deadline;
@@ -1335,25 +612,13 @@ impl SupervisorCore for AgentCore {
                 Ok(admitted) => {
                     let choice = self.chosen(&admitted).await;
                     log.ran_on(&choice);
-                    let mut request = self.request(
-                        &choice,
-                        &self.cwd,
-                        None,
-                        prompt.to_owned(),
-                        Vec::new(),
-                        Vec::new(),
-                    );
-                    // A judge only writes text. A harness without this mode refuses the run.
-                    request.permission = Some("read-only".to_owned());
+                    // A judge only writes text: a harness without the read-only mode refuses
+                    // the run, and no tool server is handed to it.
+                    let request = self.judgment(&choice, prompt);
                     let id = request.run_id.clone();
                     match self.host.run_with_mcp(request, &[]).await {
                         Ok(receiver) => {
-                            let sink = RunSink {
-                                events: None,
-                                state: None,
-                                log: &mut log,
-                            };
-                            self.collect(&key, &id, receiver, deadline, sink).await
+                            self.collect(&key, &id, receiver, deadline, &mut log).await
                         }
                         Err(error) => {
                             let failed = Failure::before(error);
@@ -1406,18 +671,6 @@ impl SupervisorCore for AgentCore {
             code,
             message: format!("the supervisor core cannot run: {why}"),
         })
-    }
-
-    async fn stop(&self, scope: &ConversationScope) -> Result<()> {
-        let thread = self.live_thread(scope)?;
-        self.host.stop(&thread).await?;
-        // The caller may drop the stopped turn, which then never takes itself off.
-        let key = scope.key();
-        let mut live = self.live();
-        if live.get(&key) == Some(&thread) {
-            live.remove(&key);
-        }
-        Ok(())
     }
 
     async fn models(&self) -> Result<Vec<String>> {
@@ -1563,46 +816,24 @@ pub async fn stop(runtime_id: u64) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use serde_json::json;
 
-    use super::super::orchestration::HarnessInfo;
+    use super::super::orchestration::{HarnessInfo, McpServer};
     use super::*;
-    use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
-    /// Accepts every tool call: which calls reach it is what the credential decides.
-    struct Accept;
-
-    #[async_trait]
-    impl WorkToolHandler for Accept {
-        async fn handle(
-            &self,
-            _: WorkToolRequest,
-        ) -> std::result::Result<Value, WorkToolRejection> {
-            Ok(json!({}))
-        }
-    }
-
-    fn submit(credential: &str) -> Value {
-        json!({"credential": credential, "tool": "supervisor_submit",
-            "arguments": {"title": "t", "requirements": ["r"]}})
-    }
-
-    /// Harness `down` is unavailable; every other id resumes, submits a task with the credential
-    /// it was handed, and answers with its prompt.
+    /// Harness `down` is unavailable; every other one answers with its prompt, asks a question,
+    /// or starts and never ends.
     #[derive(Default)]
     struct Echo {
-        credentials: Mutex<Vec<String>>,
         requests: Mutex<Vec<RunRequest>>,
+        /// The tool servers each run was handed.
+        servers: Mutex<Vec<usize>>,
         stopped: Mutex<Vec<String>>,
         /// Runs start and never end; their senders are kept here.
         hang: bool,
         open: Mutex<Vec<mpsc::Sender<RunEvent>>>,
-        /// A model whose runs fail.
-        dead_model: Option<String>,
-        /// Refuses a run that names no model.
-        needs_model: bool,
-        models: Vec<String>,
-        configured: Option<String>,
         unsupported: Option<String>,
         asks: bool,
     }
@@ -1618,23 +849,14 @@ mod tests {
                 mcp: true,
                 ..HarnessInfo::default()
             };
-            Ok(vec![
-                info("down", false),
-                info("up", true),
-                info("other", true),
-            ])
+            Ok(vec![info("down", false), info("up", true), info("other", true)])
         }
         async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
             let (events, receiver) = mpsc::channel(4);
             let started = RunEvent::Started {
                 thread: request.thread.unwrap_or(request.run_id),
             };
-            let ended = if request.model.is_some() && request.model == self.dead_model {
-                RunEvent::Ended(RunEnd::Failed {
-                    code: "dead".into(),
-                    message: "no answer".into(),
-                })
-            } else if self.asks {
+            let ended = if self.asks {
                 RunEvent::NeedsAnswer {
                     request_id: "q".into(),
                     prompt: json!({"question": "Which?", "options": ["a", "b"]}),
@@ -1675,30 +897,17 @@ mod tests {
             servers: &[McpServer],
         ) -> Result<mpsc::Receiver<RunEvent>> {
             self.requests.lock().expect("lock").push(request.clone());
-            if self.needs_model && request.model.is_none() {
-                return Err(HubError::Agent {
-                    code: "HARNESS_HOST_FAILED",
-                    message: "thread_create: model_required".into(),
-                });
-            }
-            if let Some(server) = servers.first() {
-                let credential = server.env[0].1.clone();
-                core_tools::hub()
-                    .dispatch(&submit(&credential))
-                    .await
-                    .expect("a running turn submits work");
-                self.credentials.lock().expect("lock").push(credential);
-            }
+            self.servers.lock().expect("lock").push(servers.len());
             self.run(request).await
         }
         fn unsupported(&self) -> Option<String> {
             self.unsupported.clone()
         }
         async fn models(&self, _: &str) -> Vec<String> {
-            self.models.clone()
+            Vec::new()
         }
         async fn default_model(&self, _: &str) -> Option<String> {
-            self.configured.clone()
+            None
         }
     }
 
@@ -1717,11 +926,8 @@ mod tests {
     }
 
     async fn agent_on(settings: CoreSettings, host: Echo) -> (AgentCore, Arc<Echo>, DataDir) {
-        static HANDLER: std::sync::Once = std::sync::Once::new();
-        HANDLER.call_once(|| core_tools::install(Arc::new(Accept)));
         let data = DataDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
         std::fs::create_dir_all(&data.0).expect("data folder");
-        // A file: aborting a turn can close its connection, which would drop a memory database.
         let pool = crate::storage::connect(&data.0.join("hub.db"))
             .await
             .expect("pool");
@@ -1751,14 +957,6 @@ mod tests {
         }
     }
 
-    /// Its own conversation per test: the tool registry is the process's.
-    fn scope() -> ConversationScope {
-        ConversationScope {
-            project_id: None,
-            channel_key: uuid::Uuid::new_v4().to_string(),
-        }
-    }
-
     fn only(harness: &str) -> CoreSettings {
         CoreSettings {
             core: choice(harness),
@@ -1766,197 +964,68 @@ mod tests {
         }
     }
 
-    fn models_run(host: &Echo) -> Vec<Option<String>> {
-        let requests = host.requests.lock().expect("lock");
-        requests
-            .iter()
-            .map(|request| request.model.clone())
-            .collect()
-    }
-
+    /// The one-shot path takes no tools and keeps no conversation: every judgment is a new
+    /// read-only thread without tool servers, environment or vault access.
     #[tokio::test]
-    async fn a_turn_carries_images_model_folder_and_streams_events() {
+    async fn a_judgment_is_a_new_read_only_thread_without_tools() {
         let (core, host, _data) = agent(only("up")).await;
-        let (events, mut seen) = mpsc::channel(8);
-        let request = TurnRequest {
-            image_paths: vec!["a.png".into()],
-            model: Some("m".into()),
-            cwd: Some("work".into()),
-            events: Some(events),
-            ..TurnRequest::new("look")
-        };
-        core.turn(&scope(), 1, request).await.expect("turn");
-        let sent = host.requests.lock().expect("lock")[0].clone();
-        assert_eq!(sent.image_paths, ["a.png"]);
-        assert_eq!(sent.model.as_deref(), Some("m"));
-        assert_eq!(sent.cwd, "work");
-        assert!(matches!(seen.try_recv(), Ok(RunEvent::Started { .. })));
+        for prompt in ["first", "second"] {
+            let verdict = core.decide(prompt, Duration::from_secs(5)).await.unwrap();
+            assert_eq!(verdict, prompt);
+        }
+        let requests = host.requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.thread, None);
+            assert_eq!(request.permission.as_deref(), Some("read-only"));
+            assert!(request.env.is_empty());
+            assert!(!request.vault_access);
+        }
+        assert_eq!(*host.servers.lock().expect("lock"), [0, 0]);
+        assert_eq!(
+            recorded(&core).await,
+            [("decision".into(), "ok".into()), ("decision".into(), "ok".into())]
+        );
     }
 
     #[tokio::test]
-    async fn a_turn_on_a_picked_harness_keeps_the_tools_and_the_conversation() {
-        let settings = CoreSettings {
-            core: CoreChoice {
-                harness: "up".into(),
-                model: Some("up-model".into()),
-            },
-            fallback: None,
-        };
-        let (core, host, _data) = agent(settings).await;
-        let scope = scope();
-        core.turn(&scope, 1, TurnRequest::new("first"))
-            .await
-            .expect("turn");
-        let picked = || TurnRequest {
-            harness: Some("other".into()),
-            ..TurnRequest::new("second")
-        };
-        core.turn(&scope, 2, picked()).await.expect("turn");
-        core.turn(&scope, 3, picked()).await.expect("turn");
-        let sent = host.requests.lock().expect("lock").clone();
-        let ran: Vec<&str> = sent.iter().map(|run| run.harness_id.as_str()).collect();
-        assert_eq!(ran, ["up", "other", "other"]);
-        // The configured model is the configured harness's own.
-        assert_eq!(sent[0].model.as_deref(), Some("up-model"));
-        assert_eq!(sent[1].model, None);
-        // A new thread is handed the exchange so far; the next turn continues it.
-        assert!(sent[1].thread.is_none() && sent[1].prompt.contains("Owner: first"));
-        assert!(sent[2].thread.is_some());
-        assert_eq!(host.credentials.lock().expect("lock").len(), 3);
-    }
-
-    #[tokio::test]
-    async fn a_picked_harness_that_cannot_run_says_why() {
-        let (core, _, _data) = agent(only("up")).await;
-        let request = TurnRequest {
-            harness: Some("down".into()),
-            ..TurnRequest::new("go")
-        };
-        let refused = core.turn(&scope(), 1, request).await.expect_err("down");
-        assert!(refused.to_string().contains("signed out"), "{refused}");
-    }
-
-    #[tokio::test]
-    async fn a_dropped_turn_is_recorded_as_cancelled_once() {
+    async fn a_question_in_place_of_a_verdict_fails_the_judgment() {
         let host = Echo {
-            hang: true,
+            asks: true,
             ..Echo::default()
         };
         let (core, _, _data) = agent_on(only("up"), host).await;
-        let core = Arc::new(core);
-        let (events, mut seen) = mpsc::channel(4);
-        let mut request = TurnRequest::new("go");
-        request.events = Some(events);
-        let turn = {
-            let core = core.clone();
-            tokio::spawn(async move { core.turn(&scope(), 1, request).await })
-        };
-        assert!(matches!(seen.recv().await, Some(RunEvent::Started { .. })));
-        turn.abort();
-        assert!(turn.await.expect_err("aborted").is_cancelled());
-        // The record is written by the task the drop spawned.
-        let rows = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let rows = recorded(&core).await;
-                if !rows.is_empty() {
-                    break rows;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the dropped call is recorded");
-        assert_eq!(rows, [("conversation".into(), "cancelled".into())]);
+        let error = core
+            .decide("judge", Duration::from_secs(5))
+            .await
+            .expect_err("a question is no verdict");
+        assert!(error.to_string().contains("asked a question"), "{error}");
+        assert_eq!(recorded(&core).await, [("decision".into(), "failed".into())]);
     }
 
     #[tokio::test]
-    async fn a_turn_over_the_usage_limit_does_not_start_and_says_so() {
+    async fn a_judgment_over_the_usage_limit_does_not_start() {
         let (core, host, _data) = agent(only("up")).await;
         crate::supervisor::usage_limits::use_up_today(&core.pool).await;
-        let refused = core
-            .turn(&scope(), 1, TurnRequest::new("go"))
-            .await
-            .expect_err("over the limit");
-        assert!(refused.to_string().contains("usage limit"), "{refused}");
         assert!(core.decide("judge", Duration::from_secs(5)).await.is_err());
         assert!(host.requests.lock().expect("lock").is_empty());
         assert!(recorded(&core).await.is_empty());
     }
 
     #[tokio::test]
-    async fn a_turn_past_its_deadline_is_a_timeout() {
+    async fn a_judgment_past_its_deadline_is_a_timeout() {
         let host = Echo {
             hang: true,
             ..Echo::default()
         };
         let (core, host, _data) = agent_on(only("up"), host).await;
-        let request = TurnRequest {
-            deadline: Duration::ZERO,
-            ..TurnRequest::new("slow")
-        };
-        let error = core.turn(&scope(), 1, request).await.expect_err("timeout");
+        let error = core
+            .decide("slow", Duration::ZERO)
+            .await
+            .expect_err("timeout");
         assert_eq!(error.code(), Some(TURN_TIMED_OUT));
         assert_eq!(host.stopped.lock().expect("lock").len(), 1);
-        assert_eq!(
-            recorded(&core).await,
-            [("conversation".into(), "timeout".into())]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_dead_model_falls_back_to_the_harness_default() {
-        let settings = CoreSettings {
-            core: CoreChoice {
-                harness: "up".into(),
-                model: Some("gone".into()),
-            },
-            fallback: Some(choice("other")),
-        };
-        let host = Echo {
-            dead_model: Some("gone".into()),
-            ..Echo::default()
-        };
-        let (core, host, _data) = agent_on(settings, host).await;
-        core.turn(&scope(), 1, TurnRequest::new("hi"))
-            .await
-            .expect("answered");
-        assert_eq!(models_run(&host), [Some("gone".to_owned()), None]);
-        assert_eq!(host.requests.lock().expect("lock")[1].harness_id, "up");
-        assert_eq!(
-            recorded(&core).await,
-            [
-                ("conversation".into(), "failed".into()),
-                ("conversation".into(), "ok".into())
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_fresh_install_picks_a_model_or_says_what_to_select() {
-        for (configured, expected) in [(Some("set"), "set"), (None, "first")] {
-            let host = Echo {
-                needs_model: true,
-                configured: configured.map(str::to_owned),
-                models: vec!["first".into()],
-                ..Echo::default()
-            };
-            let (core, host, _data) = agent_on(only("up"), host).await;
-            core.turn(&scope(), 1, TurnRequest::new("hi"))
-                .await
-                .expect("answered");
-            let used = models_run(&host).pop().flatten();
-            assert_eq!(used.as_deref(), Some(expected));
-        }
-        let host = Echo {
-            needs_model: true,
-            ..Echo::default()
-        };
-        let (core, _, _data) = agent_on(only("up"), host).await;
-        let error = core
-            .turn(&scope(), 1, TurnRequest::new("hi"))
-            .await
-            .expect_err("no model");
-        assert_eq!(error.code(), Some(MODEL_REQUIRED));
+        assert_eq!(recorded(&core).await, [("decision".into(), "timeout".into())]);
     }
 
     #[tokio::test]
@@ -1968,101 +1037,12 @@ mod tests {
         let (core, host, _data) = agent_on(only("up"), host).await;
         let status = core.readiness().await.expect("status");
         assert_eq!(status.reason.as_deref(), Some("unsupported here"));
-        core.turn(&scope(), 1, TurnRequest::new("hi"))
+        core.decide("judge", Duration::from_secs(5))
             .await
             .expect_err("unsupported");
         assert!(host.requests.lock().expect("lock").is_empty());
     }
 
-    #[tokio::test]
-    async fn a_restart_continues_the_thread_and_never_answers_twice() {
-        let (core, host, _data) = agent(only("up")).await;
-        let scope = scope();
-        let meta = format!("{SCOPE_KEY_PREFIX}{}", scope.key());
-        core.turn(&scope, 1, TurnRequest::new("first"))
-            .await
-            .expect("turn");
-        // What a hub killed during message `m` leaves behind.
-        let mut state: ScopeState = read_meta(&core.pool, &meta)
-            .await
-            .expect("read")
-            .expect("state");
-        let thread = state.thread.clone().expect("kept");
-        state.running = Some(Running {
-            request_id: Some("m".into()),
-            harness: "up".into(),
-            thread: thread.clone(),
-            mcp: true,
-            resume: true,
-            cwd: state.cwd.clone(),
-            permission: None,
-        });
-        write_meta(&core.pool, &meta, &state).await.expect("write");
-        let again = || TurnRequest {
-            request_id: Some("m".into()),
-            ..TurnRequest::new("do it")
-        };
-        let first = core.turn(&scope, 2, again()).await.expect("turn");
-        assert_eq!(
-            *host.stopped.lock().expect("lock"),
-            std::slice::from_ref(&thread)
-        );
-        let continued = host.requests.lock().expect("lock")[1].thread.clone();
-        assert_eq!(continued, Some(thread));
-        let second = core.turn(&scope, 3, again()).await.expect("turn");
-        assert_eq!(first, second);
-        assert_eq!(host.requests.lock().expect("lock").len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_question_ends_the_turn_with_its_options() {
-        let host = Echo {
-            asks: true,
-            ..Echo::default()
-        };
-        let (core, _, _data) = agent_on(only("up"), host).await;
-        let reply = core
-            .turn(&scope(), 1, TurnRequest::new("hi"))
-            .await
-            .expect("turn");
-        let prompt = reply.question.expect("question");
-        assert_eq!(prompt["options"], json!(["a", "b"]));
-    }
-
-    #[tokio::test]
-    async fn a_kept_thread_keeps_its_credential_until_the_core_is_swapped() {
-        let (core, host, _data) = agent(CoreSettings {
-            core: choice("up"),
-            fallback: None,
-        })
-        .await;
-        let scope = scope();
-        core.turn(&scope, 1, TurnRequest::new("first"))
-            .await
-            .expect("turn");
-        core.turn(&scope, 2, TurnRequest::new("second"))
-            .await
-            .expect("turn");
-        let held = host.credentials.lock().expect("lock").clone();
-        assert_eq!(held[0], held[1]);
-        let between = core_tools::hub().dispatch(&submit(&held[0])).await;
-        assert_eq!(between.expect_err("no turn").code, "UNAUTHORIZED");
-        let swapped = CoreSettings {
-            core: choice("other"),
-            fallback: None,
-        };
-        save_settings(&core.pool, &swapped).await.expect("swap");
-        core.turn(&scope, 3, TurnRequest::new("third"))
-            .await
-            .expect("turn");
-        core_tools::begin_turn(&scope, 4, Grants::All);
-        let old = core_tools::hub().dispatch(&submit(&held[0])).await;
-        assert_eq!(old.expect_err("revoked").code, "UNAUTHORIZED");
-        core_tools::end_turn(4);
-    }
-
-    /// A check that the fallback did was completed; the owner is told only of one that no core did,
-    /// also after a later one is done: nothing repeats the first.
     #[tokio::test]
     async fn a_check_is_missed_only_when_no_core_answered() {
         let settings = CoreSettings {
@@ -2118,34 +1098,5 @@ mod tests {
             assert_eq!(checks.len(), held, "{events:?}");
             assert!(checks.iter().all(|(_, line)| line.contains("429")));
         }
-    }
-
-    #[tokio::test]
-    async fn a_stopped_core_is_refused_unless_the_owner_set_a_fallback() {
-        let (alone, _, _data) = agent(CoreSettings {
-            core: choice("down"),
-            fallback: None,
-        })
-        .await;
-        let refused = alone
-            .turn(&scope(), 1, TurnRequest::new("hi"))
-            .await
-            .expect_err("stopped");
-        assert_eq!(refused.code(), Some("CORE_STOPPED"));
-        let (covered, _, _other) = agent(CoreSettings {
-            core: choice("down"),
-            fallback: Some(choice("up")),
-        })
-        .await;
-        let answered = covered
-            .turn(&scope(), 1, TurnRequest::new("hi"))
-            .await
-            .expect("fallback answers");
-        assert!(answered.note.is_some());
-        let silent = TurnReply {
-            text: "[SILENT]".to_owned(),
-            ..answered
-        };
-        assert_eq!(silent.shown(), silent.text);
     }
 }

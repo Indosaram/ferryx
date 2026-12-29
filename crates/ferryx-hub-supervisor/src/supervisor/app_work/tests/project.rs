@@ -666,36 +666,6 @@ async fn a_number_is_read_as_of_its_receipt() {
     }
 }
 
-/// A turn that asked the owner something and is run again asks anew: the core does not return the
-/// reply that showed the question its first run took back.
-#[tokio::test]
-async fn a_turn_that_asked_runs_again_in_full() {
-    use crate::supervisor::core_agent::{SupervisorCore, TurnRequest};
-    let pool = many_project_pool().await;
-    let (core, host, _data) = crate::supervisor::fake_core_host::core(&pool).await;
-    host.hold("고쳐줘");
-    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
-    let tools = t21_tools(&pool);
-    let request = || TurnRequest {
-        request_id: Some("req-twice1".into()),
-        ..TurnRequest::new("고쳐줘")
-    };
-    let scope = app_scope();
-    let first = AppTurnGuard::begin(runtime.turns(), "req-twice1", "고쳐줘");
-    let asks = async {
-        host.asked().await;
-        let asked = tools.handle(app(Some(first.token()), submit())).await;
-        assert_eq!(asked.unwrap()["missing"], "project");
-        host.finish_held("Which project?");
-    };
-    let (reply, ()) = tokio::join!(core.turn(&scope, first.token(), request()), asks);
-    assert!(reply.unwrap().text.contains("Which project?"));
-    drop(first);
-    let again = AppTurnGuard::begin(runtime.turns(), "req-twice1", "고쳐줘");
-    core.turn(&scope, again.token(), request()).await.unwrap();
-    assert_eq!(host.messages().len(), 2);
-}
-
 /// A later reply that shows the question again, by its id, keeps it the one a number answers. One
 /// that only lists the same projects does not.
 #[tokio::test]

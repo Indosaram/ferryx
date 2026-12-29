@@ -692,378 +692,47 @@ async fn s10_a_cron_job_that_recovers_on_its_own_cancels_its_goal_silently() {
     let _ = std::fs::remove_dir_all(checkout);
 }
 
-#[cfg(feature = "hub-slack")]
-mod slack {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
-    use serde_json::Value;
-
-    use super::*;
-    use ferryx_hub::chat::owner_turn::{Conversation, TEST_CONVERSATION};
-    use ferryx_hub::chat::slack::with_test_api;
-    use ferryx_hub::chat::slack_supervisor::route;
-    use ferryx_hub::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
-    use ferryx_hub::chat::slack_web::mock::{serve_scripted, Calls};
-    use ferryx_hub::chat::work_tools::ChatWorkTools;
-    use ferryx_hub::supervisor::admission::SUPERVISOR_GOAL_LIVE;
-    use ferryx_hub::supervisor::scope::ConversationScope;
-    use ferryx_hub::supervisor::work_call::{
-        WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
-    };
-    use ferryx_hub::supervisor::{bind_project_host, create_project, ensure_identity};
-
-    pub(super) fn config() -> SlackTurnConfig {
-        SlackTurnConfig {
-            owner: Some("UOWNER".into()),
-            allowed_users: vec!["UOWNER".into()],
-            free_channels: Vec::new(),
-            allowed_channels: Vec::new(),
-            ignored_channels: Vec::new(),
-            thread_require_mention: false,
-            auto_thread: true,
-            allow_bots: AllowBots::None,
-            allow_all_users: false,
-        }
-    }
-
-    /// A Slack installation: the owner `slack:T1:UOWNER` with one project on one host.
-    pub(super) async fn slack_pool() -> SqlitePool {
-        let pool = ferryx_hub::storage::memory().await.unwrap();
-        let identity = ensure_identity(&pool, "slack:T1:UOWNER").await.unwrap();
-        let project = create_project(
-            &pool,
-            &identity.supervisor_id,
-            "ferryx",
-            "github.com/example/ferryx",
-        )
-        .await
-        .unwrap();
-        bind_project_host(
-            &pool,
-            &project.project_id,
-            "host-a",
-            "/home/owner/code/ferryx/.git",
-        )
-        .await
-        .unwrap();
-        pool
-    }
-
-    fn mention(channel: &str, ts: &str, text: &str) -> Value {
-        json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
-            "type": "app_mention", "team": "T1", "user": "UOWNER",
-            "channel": channel, "ts": ts, "text": format!("<@UBOT> {text}")}})
-    }
-
-    fn in_thread(channel: &str, ts: &str, root: &str, text: &str) -> Value {
-        json!({"team_id": "T1", "authorizations": [{"user_id": "UBOT"}], "event": {
-            "type": "message", "team": "T1", "user": "UOWNER", "channel": channel,
-            "ts": ts, "thread_ts": root, "text": text}})
-    }
-
-    pub(super) fn posted(calls: &Calls) -> Vec<Value> {
-        calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(method, _)| method == "chat.postMessage")
-            .map(|(_, body)| body.clone())
-            .collect()
-    }
-
-    /// A conversation that follows the reply rules the way the engine is told to: it submits
-    /// the owner's work, and when the thread's goal still runs (`SUPERVISOR_GOAL_LIVE`) it
-    /// sends the message to that goal as `correct`.
-    struct FollowsUp {
-        tools: ChatWorkTools,
-        turns: AtomicUsize,
-        /// The one requirement of the work it submits.
-        requirement: &'static str,
-        /// Its first turn dies before it does anything.
-        first_turn_fails: bool,
-    }
-
-    #[async_trait]
-    impl Conversation for FollowsUp {
-        async fn converse(
-            &self,
-            scope: &ConversationScope,
-            turn: u64,
-            message: &str,
-        ) -> Result<String, String> {
-            let n = self.turns.fetch_add(1, Ordering::SeqCst);
-            if n == 0 && self.first_turn_fails {
-                return Err("ENGINE_CLOSED".into());
-            }
-            let request = |call: WorkToolCall| WorkToolRequest {
-                engine_corrects: true,
-                request_id: format!("req-{n}"),
-                scope: scope.clone(),
-                turn: Some(turn),
-                call,
-            };
-            let submit = WorkToolCall::Submit {
-                title: "Write result.txt".into(),
-                requirements: vec![self.requirement.into()],
-                worker: WorkerPreference::Any,
-                project: None,
-                cwd: None,
-                checks: Vec::new(),
-            };
-            match self.tools.handle(request(submit)).await {
-                Ok(_) => Ok("On it.".into()),
-                Err(refused) if refused.code == SUPERVISOR_GOAL_LIVE => {
-                    let goal_id = refused
-                        .message
-                        .strip_prefix("goal ")
-                        .and_then(|rest| rest.split_whitespace().next())
-                        .ok_or_else(|| refused.message.clone())?
-                        .to_owned();
-                    let correct = WorkToolCall::Correct {
-                        goal_id,
-                        text: message.to_owned(),
-                    };
-                    self.tools
-                        .handle(request(correct))
-                        .await
-                        .map_err(|refused| refused.message)?;
-                    Ok("Passed it on.".into())
-                }
-                Err(refused) => Err(refused.message),
-            }
-        }
-
-        fn runtime(&self) -> Arc<ferryx_hub::supervisor::SupervisorRuntime> {
-            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread()
-        }
-    }
-
-    #[tokio::test]
-    async fn s11_a_follow_up_in_a_bound_thread_corrects_the_running_goal() {
-        let pool = slack_pool().await;
-        let config = config();
-        let engine = Arc::new(FollowsUp {
-            tools: ChatWorkTools::new(
-                pool.clone(),
-                ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            ),
-            turns: AtomicUsize::new(0),
-            requirement: "result.txt contains READY | check: command [\"cargo\",\"test\"]",
-            first_turn_fails: false,
-        });
-        let conversation: Arc<dyn Conversation> = engine.clone();
-        let root = mention(
-            "CBHV11",
-            "8011.000001",
-            "Create result.txt containing READY. Run the verifier.",
-        );
-        let follow = in_thread(
-            "CBHV11",
-            "8011.000002",
-            "8011.000001",
-            "and make it say DONE instead",
-        );
-        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        let (first, second) = with_test_api(base, "xoxb-test".into(), async {
-            TEST_CONVERSATION
-                .scope(conversation, async {
-                    let first = admit(&config, &root, "UBOT", false).expect("owner mention");
-                    let first_route = route(&pool, &first).await.expect("owner-led thread");
-                    assert!(handle(&config, &pool, first).await);
-                    let known = known_thread(&pool, &follow).await;
-                    let second = admit(&config, &follow, "UBOT", known).expect("thread reply");
-                    let second_route = route(&pool, &second).await.expect("bound thread");
-                    assert!(handle(&config, &pool, second).await);
-                    (first_route, second_route)
-                })
-                .await
-        })
-        .await;
-        assert!(first.channel_binding_id.is_some());
-        assert_eq!(
-            first.channel_binding_id, second.channel_binding_id,
-            "one bound thread"
-        );
-        assert_eq!(engine.turns.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
-            1,
-            "no second goal"
-        );
-        assert_eq!(
-            count(&pool, "SELECT revision FROM supervisor_goals").await,
-            2,
-            "the follow-up corrected it"
-        );
-        let replies = posted(&calls);
-        assert_eq!(replies.len(), 2, "{replies:?}");
-        assert!(
-            replies
-                .iter()
-                .all(|reply| reply["thread_ts"] == "8011.000001"),
-            "{replies:?}"
-        );
-    }
-
-    /// The whole way of one owner message: its first turn dies, so he is told and the request
-    /// stays open; the turn runs again, hands the work to a worker and answers; the worker's
-    /// result is checked; and the finished goal is reported in the thread he wrote in.
-    #[tokio::test]
-    async fn s21_an_owner_message_ends_in_a_report_though_its_first_turn_died() {
-        use super::super::completion::{
-            close_claims, completion_scheduler, dispatcher, epoch, idle_control, settle,
-            use_clean_repo, ScriptedModel, ASSESS_COMPLETE, CONVERGED, PANE,
-        };
-        use ferryx_hub::supervisor::obligations::{take_due, Resume};
-
-        async fn open(pool: &SqlitePool) -> Vec<(String, Option<String>)> {
-            sqlx::query_as(
-                "SELECT turn_status, last_error FROM owner_answer_obligations
-                  WHERE answered_at IS NULL",
-            )
-            .fetch_all(pool)
-            .await
-            .unwrap()
-        }
-
-        let pool = slack_pool().await;
-        let config = config();
-        let engine = Arc::new(FollowsUp {
-            tools: ChatWorkTools::new(
-                pool.clone(),
-                ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            ),
-            turns: AtomicUsize::new(0),
-            requirement: r#"result.txt contains READY | check: command ["sh","verify.sh"]"#,
-            first_turn_fails: true,
-        });
-        let conversation: Arc<dyn Conversation> = engine.clone();
-        let message = mention(
-            "CBHV21",
-            "8021.000001",
-            "Create result.txt containing READY. Run the verifier.",
-        );
-        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-        with_test_api(base, "xoxb-test".into(), async {
-            TEST_CONVERSATION
-                .scope(conversation, async {
-                    let admitted = admit(&config, &message, "UBOT", false).expect("owner mention");
-                    assert!(handle(&config, &pool, admitted).await);
-                    assert_eq!(open(&pool).await.len(), 1, "a failure is not an answer");
-                    let bot = ferryx_hub::running_bot::BotScope::open(Default::default(), None);
-                    let due = bot
-                        .scope(async {
-                            ferryx_hub::chat::slack_turn::install(config.clone());
-                            take_due(&pool, Utc::now() + Duration::minutes(2)).await
-                        })
-                        .await
-                        .unwrap()
-                        .pop()
-                        .expect("the turn runs again");
-                    let Resume::Slack(admitted) = due.resume.clone() else {
-                        panic!("a Slack request");
-                    };
-                    let admitted = serde_json::from_value(admitted).unwrap();
-                    ferryx_hub::chat::slack_turn::run_admitted_turn(&config, &pool, admitted).await;
-                    assert_eq!(open(&pool).await, [], "answered");
-                })
-                .await;
-
-            let (goal, lane): (String, String) =
-                sqlx::query_as("SELECT goal_id, lane_key FROM supervisor_goals")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            let control = idle_control();
-            dispatcher(&pool, control.clone(), PANE).drain().await;
-            let _repo = use_clean_repo(&pool, &lane, "READY").await;
-            settle(&pool, PANE, 1_000).await;
-            let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
-            completion_scheduler(&pool, model, control)
-                .tick(epoch())
-                .await
-                .unwrap();
-            let settled = close_claims(&pool).await;
-            assert!(
-                settled.iter().all(|settlement| settlement.passed()),
-                "{settled:?}"
-            );
-            let goal = ferryx_hub::supervisor::goal_of(&pool, &goal)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(goal.run_state, RunState::Completed, "{goal:?}");
-            ferryx_hub::chat::reply::flush_pending(&pool).await.unwrap();
-        })
-        .await;
-        assert_eq!(engine.turns.load(Ordering::SeqCst), 2);
-        let posts = posted(&calls);
-        assert!(
-            posts.iter().all(|post| post["thread_ts"] == "8021.000001"),
-            "{posts:?}"
-        );
-        let texts: Vec<&str> = posts
-            .iter()
-            .map(|post| post["text"].as_str().unwrap_or_default())
-            .collect();
-        assert_eq!(texts.len(), 3, "failure, answer, report: {texts:?}");
-        assert!(texts[1].contains("On it."), "{texts:?}");
-        assert!(texts[2].contains("Write result.txt"), "{texts:?}");
-        assert_eq!(
-            count(
-                &pool,
-                "SELECT COUNT(*) FROM chat_outbox WHERE delivered_at IS NULL"
-            )
-            .await,
-            0
-        );
-    }
-}
-
-/// An app request run again is answered under its own request id, and the stored reply is
-/// announced to the open views.
+/// An app request run again is answered under its own request id through the supervisor's
+/// session, and the stored reply is announced to the open views.
 #[tokio::test]
 async fn an_app_request_run_again_is_answered_and_announced() {
     use ferryx_hub::supervisor::changes::Change;
-    use ferryx_hub::supervisor::core_agent;
     use ferryx_hub::supervisor::transcript::{by_request, resume, ConverseInput};
     use ferryx_hub::supervisor::ChannelProvider;
     let pool = owner_pool().await;
-    let (core, host, _data) = fake_core_host::core(&pool).await;
-    let mut changes = core.runtime().changes().subscribe();
+    let scripted = ferryx_hub::supervisor::scripted_pane::route(&pool).await;
     let bot = ferryx_hub::running_bot::BotScope::open(Default::default(), None);
-    bot.scope_sync(|| core_agent::install(core));
+    let runtime = bot.scope_sync(ferryx_hub::supervisor::SupervisorRuntime::current);
+    let mut changes = runtime.changes().subscribe();
     let input = ConverseInput {
         text: "how is it going?".into(),
         mentions: Vec::new(),
         request_id: "app-again-1".into(),
         question_id: None,
     };
-    bot.scope(resume(&pool, ChannelProvider::DESKTOP.as_str(), &input))
+    bot.scope(resume(&pool, &scripted.route, ChannelProvider::DESKTOP.as_str(), &input))
         .await;
     let reply = by_request(&pool, "reply:app-again-1")
         .await
         .unwrap()
         .expect("the request was answered");
     assert!(reply.text.starts_with("answer: "), "{}", reply.text);
-    assert_eq!(host.messages().len(), 1);
+    assert_eq!(scripted.pane.messages().len(), 1);
     let last = std::iter::from_fn(|| changes.try_recv().ok()).last();
     assert_eq!(last, Some(Change::Converse("app-again-1".into())));
 }
 
-/// The app conversation takes the owner's direct commands without the engine, so a stopped
-/// supervisor can be started again from the app.
+/// The app conversation takes the owner's direct commands without the supervisor's session, so
+/// a stopped supervisor can be started again from the app.
 #[tokio::test]
 async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
-    use ferryx_hub::supervisor::core_agent;
     use ferryx_hub::supervisor::owner_commands::is_stopped;
     use ferryx_hub::supervisor::transcript::{by_request, resume, ConverseInput};
     use ferryx_hub::supervisor::ChannelProvider;
     let pool = owner_pool().await;
-    let (core, host, _data) = fake_core_host::core(&pool).await;
+    let scripted = ferryx_hub::supervisor::scripted_pane::route(&pool).await;
     let bot = ferryx_hub::running_bot::BotScope::open(Default::default(), None);
-    bot.scope_sync(|| core_agent::install(core));
     for (id, text, stopped) in [
         ("app-stop", "stop everything", true),
         ("app-resume", "resume", false),
@@ -1074,7 +743,7 @@ async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
             request_id: id.into(),
             question_id: None,
         };
-        bot.scope(resume(&pool, ChannelProvider::DESKTOP.as_str(), &input))
+        bot.scope(resume(&pool, &scripted.route, ChannelProvider::DESKTOP.as_str(), &input))
             .await;
         assert_eq!(is_stopped(&pool).await.unwrap(), stopped, "{text}");
         assert!(by_request(&pool, &format!("reply:{id}"))
@@ -1082,7 +751,7 @@ async fn a_direct_command_in_the_app_works_while_everything_is_stopped() {
             .unwrap()
             .is_some());
     }
-    assert!(host.messages().is_empty(), "no command reached the core");
+    assert!(scripted.pane.messages().is_empty(), "no command reached the session");
 }
 
 #[tokio::test]

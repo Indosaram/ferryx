@@ -851,13 +851,16 @@ fn turn_key(request_id: &str) -> String {
 
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
 /// transcript, where every panel surface reads it, and is announced to the open ones.
-pub async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
-    let (Some(route), Ok(adapter)) = (
-        super::messages::installed(),
-        adapter.parse::<ChannelProvider>(),
-    ) else {
+pub async fn resume(
+    pool: &SqlitePool,
+    route: &std::sync::Arc<super::messages::Messages>,
+    adapter: &str,
+    input: &ConverseInput,
+) {
+    let Ok(adapter) = adapter.parse::<ChannelProvider>() else {
         return;
     };
+    let route = std::sync::Arc::clone(route);
     let runtime = crate::supervisor::SupervisorRuntime::current();
     let engine = RouteAppTurn {
         messages: route,

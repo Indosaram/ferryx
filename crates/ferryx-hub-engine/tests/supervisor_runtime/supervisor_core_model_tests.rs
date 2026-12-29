@@ -7,11 +7,10 @@ use ferryx_hub_engine::lanes::kibitzer::ModelTurn as _;
 use ferryx_hub_engine::supervisor::core_agent;
 use ferryx_hub_engine::supervisor::core_agent::SupervisorCore;
 use ferryx_hub_engine::supervisor::core_agent::TURN_TIMED_OUT;
-use ferryx_hub_engine::supervisor::core_agent::{CoreStatus, TurnReply, TurnRequest};
+use ferryx_hub_engine::supervisor::core_agent::CoreStatus;
 use ferryx_hub_engine::supervisor::core_model::*;
 use ferryx_hub_engine::supervisor::fault::TurnContext;
 use ferryx_hub_engine::supervisor::fault::TurnFault;
-use ferryx_hub_engine::supervisor::scope::ConversationScope;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,20 +22,12 @@ struct Failing {
 
 #[async_trait]
 impl SupervisorCore for Failing {
-    async fn turn(&self, _: &ConversationScope, _: u64, _: TurnRequest) -> Result<TurnReply> {
-        Err(HubError::message("this core only judges"))
-    }
-
     async fn decide(&self, _: &str, deadline: Duration) -> Result<String> {
         self.deadlines.lock().unwrap().push(deadline);
         Err(HubError::Agent {
             code: self.code,
             message: "no judgment".to_owned(),
         })
-    }
-
-    async fn stop(&self, _: &ConversationScope) -> Result<()> {
-        Ok(())
     }
 
     async fn models(&self) -> Result<Vec<String>> {

@@ -2823,10 +2823,6 @@ pub mod stub_tests {
 
     #[cfg(test)]
     mod cases {
-        use std::sync::Mutex;
-
-        use super::super::super::owner_turn::Conversation;
-
         use super::*;
         use crate::agent_control::{AgentOp, RecordingControl};
         use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on};
@@ -2838,44 +2834,6 @@ pub mod stub_tests {
                 self.poll_batch(api, &mut turns).await?;
                 Ok(turns)
             }
-        }
-
-        /// A conversation that answers `reply` and records what it was asked and the offset the
-        /// hub had stored by then.
-        struct Scripted {
-            pool: SqlitePool,
-            reply: String,
-            seen: Mutex<Vec<(String, String, Option<i64>)>>,
-        }
-
-        #[async_trait]
-        impl Conversation for Scripted {
-            async fn converse(
-                &self,
-                scope: &ConversationScope,
-                _turn: u64,
-                message: &str,
-            ) -> std::result::Result<String, String> {
-                let offset = stored_offset(&self.pool).await.unwrap();
-                self.seen.lock().unwrap().push((
-                    scope.channel_key.clone(),
-                    message.to_owned(),
-                    offset,
-                ));
-                Ok(self.reply.clone())
-            }
-
-            fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
-                crate::supervisor::SupervisorRuntime::of_test_thread()
-            }
-        }
-
-        fn scripted(pool: &SqlitePool, reply: &str) -> Arc<Scripted> {
-            Arc::new(Scripted {
-                pool: pool.clone(),
-                reply: reply.to_owned(),
-                seen: Mutex::new(Vec::new()),
-            })
         }
 
         fn card(prompt_id: &str) -> crate::sessions::watch::ApprovalCard {
@@ -2901,7 +2859,6 @@ pub mod stub_tests {
         async fn a_non_owner_message_is_ignored_and_answered_by_nobody() {
             let pool = owner_pool().await;
             let (base, calls) = serve_stub(Vec::new()).await;
-            let conversation = scripted(&pool, "should not run");
             let (telegram, _) = connector(&pool);
             let group = json!({"update_id": 3, "message": {"message_id": 5, "text": "hi bot",
             "chat": {"id": -100, "type": "group"}, "from": {"id": OWNER_ID, "is_bot": false}}});
@@ -2920,7 +2877,6 @@ pub mod stub_tests {
                 "{:?}",
                 calls.lock().unwrap()
             );
-            assert!(conversation.seen.lock().unwrap().is_empty());
             assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
             assert_eq!(
                 count(&pool, "SELECT COUNT(*) FROM supervisor_channel_bindings").await,
@@ -2940,7 +2896,6 @@ pub mod stub_tests {
                 vec![(200, update.clone()), (200, update)],
             )])
             .await;
-            let conversation = scripted(&pool, "should not run");
             let (telegram, _) = connector(&pool);
             with_test_api(base, TOKEN.into(), async {
                 let api = Api::current().unwrap();
@@ -2956,7 +2911,6 @@ pub mod stub_tests {
             })
             .await;
             assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
-            assert!(conversation.seen.lock().unwrap().is_empty());
             let sent = calls_of(&calls, "sendMessage");
             assert_eq!(sent.len(), 1, "{sent:?}");
             assert_eq!(sent[0]["chat_id"], "4242");

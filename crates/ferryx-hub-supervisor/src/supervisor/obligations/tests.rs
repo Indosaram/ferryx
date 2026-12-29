@@ -145,7 +145,7 @@ async fn a_refused_holding_line_is_dropped_and_the_next_slot_still_runs() {
 async fn a_queued_message_behind_a_running_turn_still_gets_its_60s_line() {
     let pool = memory_pool_long_timeout().await;
     let key = "slack|C_OBL_QUEUED|T_OBL_QUEUED";
-    let lock = crate::chat::owner_turn::session_lock(key);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
     let holding_turn = lock.lock().await;
     // The queued message opens its obligation before it waits on the lock, exactly as
     // `try_handle` does.

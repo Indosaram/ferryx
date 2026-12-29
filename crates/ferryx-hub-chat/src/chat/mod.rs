@@ -8,7 +8,6 @@ pub mod discord;
 pub mod discord_supervisor;
 pub mod intake;
 #[cfg(any(test, feature = "test-support"))]
-pub mod memory_adapter;
 pub mod notice_reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;
@@ -27,7 +26,6 @@ pub mod slack_turn;
 pub mod slack_web;
 pub mod slash;
 #[cfg(any(test, feature = "test-support"))]
-pub mod submitting_engine;
 pub mod telegram;
 #[cfg(feature = "hub-slack")]
 pub mod turn_status;
@@ -38,6 +36,4 @@ pub static ADAPTERS: &[&dyn adapter::ChannelAdapter] = &[
     &slack_transport::SlackChannel,
     &discord::DiscordAdapter,
     &telegram::TelegramAdapter,
-    #[cfg(any(test, feature = "test-support"))]
-    &memory_adapter::MemoryAdapter,
 ];

@@ -898,7 +898,13 @@ pub async fn run_again(
 ) {
     let (adapter, data) = match due.resume {
         Resume::App { adapter, input } => {
-            crate::supervisor::transcript::resume(pool, &adapter, &input).await;
+            // Only claimed while the route runs ([`take_due`]); a route gone since waits.
+            match crate::supervisor::messages::installed() {
+                Some(route) => {
+                    crate::supervisor::transcript::resume(pool, &route, &adapter, &input).await
+                }
+                None => tracing::debug!("an app request waits for the supervisor's route"),
+            }
             return;
         }
         Resume::Messenger { adapter, data } => (adapter, data),
