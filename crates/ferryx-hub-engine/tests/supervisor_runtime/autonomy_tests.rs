@@ -1799,14 +1799,17 @@ async fn spend_offers(pool: &SqlitePool) -> i64 {
         .unwrap()
 }
 
-/// A spend offer in a worker's or a job's pane is refused and recorded before any card or answer,
-/// as origin/main's runs were, even for a question the owner already answered yes three times,
-/// and even while the supervisor is paused.
+/// M-2: a spend offer in a job's pane is the owner's decision, as in a channel's: his card with
+/// No recommended, never answered by a rule, his learned answers or the judge, the pane not
+/// stopped, and nothing recorded against the harness, so no other goal or job is held. Paused or
+/// not. On the old code it was refused, recorded and stopped, and the repeated offers fenced the
+/// whole harness.
 #[tokio::test]
-async fn a_spend_offer_in_a_hub_pane_is_refused_and_recorded_never_answered_or_carded() {
+async fn a_spend_offer_in_a_job_pane_goes_to_the_owner_and_never_fences_the_harness() {
     for paused in [false, true] {
         let fixture = fixture().await;
         job_opened(&fixture.pool).await;
+        owner_set(&fixture.pool).await;
         for n in 0..3 {
             let prompt = spend_offer(&format!("t{n}"));
             fixture
@@ -1832,19 +1835,14 @@ async fn a_spend_offer_in_a_hub_pane_is_refused_and_recorded_never_answered_or_c
             "{calls:?}"
         );
         assert!(
-            calls.contains(&format!("stop {}", SessionRef::new("mac", "s1"))),
-            "{calls:?}"
+            calls.iter().all(|call| !call.starts_with("stop")),
+            "only this turn waits on the owner: {calls:?}"
         );
-        assert_eq!(
-            fixture.frames.count("decision mac:s1 open"),
-            0,
-            "{:?}",
-            fixture.frames.events()
-        );
-        assert!(
-            spend_offers(&fixture.pool).await >= 4,
-            "every offer is recorded"
-        );
+        let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].prompt.prompt_id, "p4");
+        assert_eq!(open[0].recommended_index, Some(1), "the card recommends No");
+        assert_eq!(spend_offers(&fixture.pool).await, 0, "no harness fence");
     }
 }
 
