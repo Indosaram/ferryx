@@ -2,9 +2,10 @@
 //! restart (todo 11), on the hub's side.
 //!
 //! A generation that hands the supervisor on (a move, a lost lease) ends in this order: intake
-//! stops, the supervisor, channel and job panes stop (and no new one starts here), then
-//! [`Generation::end`] aborts the tasks, ends the open pane turns as unknown and gives every pane
-//! session a new credential. Only after all of that does a move publish its checkpoint and
+//! stops ([`Generation::stop_intake`]: the message route and the other tasks end, and nothing more
+//! is handed to a pane), the supervisor, channel and job panes stop (and no new one starts here),
+//! then [`Generation::end`] ends the open pane turns as unknown and gives every pane session a new
+//! credential. Only after all of that does a move publish its checkpoint and
 //! release the lease ([`super::checkpoint::release_generation_to`]); a pane that would not stop
 //! aborts the move. Ordinary panes and delegated workers keep running: recovery tracks them.
 //!
@@ -69,8 +70,8 @@ pub fn resume_role_spawns() {
 impl Generation {
     /// The end of a generation that hands the supervisor on. See the module notes. Returns the
     /// role panes that still run.
-    pub async fn end_handing_on(self) -> Vec<(String, String)> {
-        self.supervisor.cancel_generation();
+    pub async fn end_handing_on(mut self) -> Vec<(String, String)> {
+        self.stop_intake().await;
         let unstopped = stop_role_panes().await;
         self.end().await;
         unstopped
@@ -140,24 +141,23 @@ pub fn fence_until_stopped(unstopped: Vec<(String, String)>) {
     }));
 }
 
-/// What a hub generation does at its start, once its pane sessions exist (decision A: SpsCore
-/// calls it after the reconcile): the guards of the panes an earlier hub process or daemon
-/// launched are taken over and renewed for this hub, and each session whose pane is gone is
-/// resumed from its stored conversation (into the pane's own session id, see the daemon's
-/// `role_panes`) or, failing that, started seeded from its records. A live pane is left as it
-/// is. Returns the sessions not resumed now, with why; the next message retries each under the
-/// session's backoff. `Err`: the stored sessions could not be read, and none was resumed.
-pub async fn resume_role_panes(
-    sessions: &ferryx_hub::supervisor::pane_session::PaneSessions,
-) -> Result<
-    Vec<(String, ferryx_hub::supervisor::pane_session::SessionError)>,
-    ferryx_hub::supervisor::pane_session::SessionError,
-> {
+/// A generation task started right after its pane sessions (`start_pane_sessions`, which took
+/// over the guards): each session whose pane is gone is resumed from its stored conversation
+/// (into the pane's own session id, see the daemon's `role_panes`) or, failing that, started
+/// seeded from its records, so what waited for it is delivered. A live pane is left as it is. A
+/// session not resumed now is retried by its next message under the session's backoff.
+pub async fn resume_role_panes_task(
+    sessions: Arc<ferryx_hub::supervisor::pane_session::PaneSessions>,
+) {
     use ferryx_hub::supervisor::pane_session::{Demand, SessionState};
-    // Each returned session is logged by `adopt_guards`; its next message starts a new guard.
-    sessions.adopt_guards().await?;
-    let mut failed = Vec::new();
-    for row in sessions.list().await? {
+    let rows = match sessions.list().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!(%error, "the supervisor pane sessions were not read; none is resumed before its next message");
+            return;
+        }
+    };
+    for row in rows {
         if row.pane.is_none()
             || matches!(
                 row.state,
@@ -182,12 +182,10 @@ pub async fn resume_role_panes(
             }
             Ok(_) => {}
             Err(error) => {
-                tracing::error!(session = %row.session, %error, "a supervisor pane was not resumed");
-                failed.push((row.session, error));
+                tracing::error!(session = %row.session, %error, "a supervisor pane was not resumed; its next message tries again");
             }
         }
     }
-    Ok(failed)
 }
 
 #[cfg(test)]
