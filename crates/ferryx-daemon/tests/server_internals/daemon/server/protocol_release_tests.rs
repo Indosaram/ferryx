@@ -497,6 +497,7 @@ fn hand_over_claude(server: &DaemonServer, id: &str) {
             transcript_path: None,
         },
         released: false,
+        reported_state: None,
     }]);
 }
 

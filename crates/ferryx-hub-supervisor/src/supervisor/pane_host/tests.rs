@@ -25,6 +25,8 @@ pub struct FakeState {
     pub steered: Vec<(String, String, String)>,
     pub answers: VecDeque<Handover>,
     pub results: HashMap<String, TurnOutcome>,
+    /// What [`PaneHost::later_answers`] names, by the message asked about.
+    pub later: HashMap<String, Vec<super::LaterAnswer>>,
     pub interrupts: Vec<(String, String)>,
     /// The prompt answers given, as `(pane, prompt id, answer, request id)`.
     pub prompt_answers: Vec<(String, String, serde_json::Value, String)>,
@@ -267,6 +269,15 @@ impl PaneHost for FakeHost {
             .get(request_id)
             .cloned()
             .unwrap_or(TurnOutcome::Running))
+    }
+
+    async fn later_answers(&self, request_id: &str) -> Result<Vec<super::LaterAnswer>, PaneError> {
+        Ok(self
+            .state()
+            .later
+            .get(request_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn wait_result(

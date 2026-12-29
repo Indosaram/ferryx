@@ -19,7 +19,7 @@ use ferryx_agent_control_proto::{
     MAX_TURN_RESULT_TEXT_CHARS, TURN_RESULT_AGENT_EXITED_CODE,
 };
 use ferryx_remote_chat::types::{
-    ReferencePart, ReferenceTextPhase, ReferenceTurn, ReferenceTurnRole,
+    ReferenceNativeHistoryKind, ReferencePart, ReferenceTextPhase, ReferenceTurn, ReferenceTurnRole,
 };
 
 use crate::events::AgentObservation;
@@ -400,6 +400,11 @@ pub struct TurnEvidence<'a> {
     /// turn of its own.
     pub slash_command: bool,
     pub agent_gone: bool,
+    /// The transcript's records as [`work_entries`] reads them; `None` for an agent whose
+    /// transcript records no background work.
+    pub work: Option<&'a [WorkEntry]>,
+    /// Now, on the clock the transcript's stamps use (epoch ms).
+    pub now_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,16 +481,33 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
         text,
         truncated,
         usage,
-        ..
+        at_ms,
     }) = located
     {
         let closed = ended || !evidence.working || evidence.agent_gone;
         if evidence.end == Some(TurnEnd::Completed) && closed {
-            return TurnVerdict::Settle(TurnResult::Finished {
-                text,
-                truncated,
-                usage,
+            let reply = evidence.work.map_or(OwnReply::Today, |work| {
+                own_reply(work, at_ms, evidence.now_ms)
             });
+            let finished = |text: String| {
+                TurnVerdict::Settle(TurnResult::Finished {
+                    truncated: text.chars().count() > MAX_TURN_RESULT_TEXT_CHARS,
+                    text: truncate_chars(&text, MAX_TURN_RESULT_TEXT_CHARS),
+                    usage,
+                })
+            };
+            return match reply {
+                OwnReply::Today => TurnVerdict::Settle(TurnResult::Finished {
+                    text,
+                    truncated,
+                    usage,
+                }),
+                OwnReply::Reply(own) | OwnReply::Lapsed(Some(own)) => finished(own),
+                OwnReply::Lapsed(None) => TurnVerdict::Settle(TurnResult::Unknown {
+                    reason: Some(BACKGROUND_REPLY_LAPSED.to_string()),
+                }),
+                OwnReply::Waiting => TurnVerdict::Pending(TurnResult::Running),
+            };
         }
     }
     if evidence.agent_gone {
@@ -507,6 +529,378 @@ pub const SLASH_COMMAND: &str = "a Claude slash command starts no turn to report
 /// A turn typed into a running one whose completion its transcript does not show yet: pending.
 pub const BUSY_WITHOUT_COMPLETION: &str =
     "typed while a turn was running, and the transcript records no completion for it";
+
+/// Why a message whose work went on in the background ended without a reply of its own.
+pub const BACKGROUND_REPLY_LAPSED: &str =
+    "its work went on in the background; the agent's reply comes when that work ends";
+
+/// How long a typed message waits, after the agent last wrote for it, for its reply to the
+/// notice of the work it moved to the background. Then it ends with what it has, and a later
+/// reply is delivered as one the agent started itself.
+pub const BACKGROUND_REPLY_BOUND_MS: u64 = 120_000;
+
+/// One transcript record as the background-work rules read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkEntry {
+    /// A message somebody typed, stamped as its user row is.
+    Typed {
+        started_at: Option<String>,
+        text: String,
+    },
+    /// Work the agent moved to the background, by the runtime's own task ids.
+    Started { tasks: Vec<String> },
+    /// The runtime woke the agent because background work ended. `tasks` is what it names;
+    /// empty when it names nothing this can match.
+    Notice { tasks: Vec<String> },
+    /// A final text the agent wrote: an assistant message that stopped for good.
+    Text { text: String, at: Option<String> },
+}
+
+/// Whose a final text is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextOwner {
+    /// The message typed at this index of the entries.
+    Typed(usize),
+    /// A reply to a notice whose work no typed message started, or text before any message.
+    Unmatched,
+}
+
+/// A final text and the message it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedText {
+    pub entry: usize,
+    pub text: String,
+    pub at: Option<String>,
+    pub owner: TextOwner,
+    /// Written in reply to a notice rather than to the typed message itself.
+    pub notice_reply: bool,
+}
+
+struct WorkTask {
+    id: String,
+    owner: TextOwner,
+    notice: Option<usize>,
+}
+
+/// The one mapping of transcript records to messages. A typed message opens a wake of its own;
+/// work moved to the background belongs to the wake it was started in; a notice opens a wake
+/// owned by whoever started the work it names, and one naming no known work is unmatched.
+fn walk(entries: &[WorkEntry]) -> (Vec<OwnedText>, Vec<WorkTask>) {
+    let mut owner = TextOwner::Unmatched;
+    let mut notice_reply = false;
+    let mut texts = Vec::new();
+    let mut tasks: Vec<WorkTask> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        match entry {
+            WorkEntry::Typed { .. } => {
+                owner = TextOwner::Typed(index);
+                notice_reply = false;
+            }
+            WorkEntry::Started { tasks: started } => {
+                tasks.extend(started.iter().map(|id| WorkTask {
+                    id: id.clone(),
+                    owner,
+                    notice: None,
+                }));
+            }
+            WorkEntry::Notice { tasks: named } => {
+                owner = TextOwner::Unmatched;
+                notice_reply = true;
+                for id in named {
+                    let Some(task) = tasks
+                        .iter_mut()
+                        .rev()
+                        .find(|task| &task.id == id && task.notice.is_none())
+                    else {
+                        continue;
+                    };
+                    task.notice = Some(index);
+                    if owner == TextOwner::Unmatched {
+                        owner = task.owner;
+                    }
+                }
+            }
+            WorkEntry::Text { text, at } => texts.push(OwnedText {
+                entry: index,
+                text: text.clone(),
+                at: at.clone(),
+                owner,
+                notice_reply,
+            }),
+        }
+    }
+    (texts, tasks)
+}
+
+/// Every final text the agent wrote, in order, each with the message it belongs to.
+pub fn text_owners(entries: &[WorkEntry]) -> Vec<OwnedText> {
+    walk(entries).0
+}
+
+enum OwnReply {
+    /// No background work touches the message: the located answer stands.
+    Today,
+    Waiting,
+    Reply(String),
+    /// The bound passed while its work was still out; the text it has, if any.
+    Lapsed(Option<String>),
+}
+
+/// The reply of the message whose user row is stamped `at_ms`. Its row stays open until the
+/// agent wrote a text of its own and answered the notice of every piece of work it moved to
+/// the background; a reply to another message's notice never closes it.
+fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
+    let stamped = |at: &Option<String>| stamp_of(at.as_deref());
+    let Some(typed) = typed_entry(entries, at_ms) else {
+        return OwnReply::Today;
+    };
+    let me = TextOwner::Typed(typed);
+    let next = entries[typed + 1..]
+        .iter()
+        .position(|entry| matches!(entry, WorkEntry::Typed { .. }))
+        .map_or(entries.len(), |offset| typed + 1 + offset);
+    let (texts, tasks) = walk(entries);
+    let tasks: Vec<&WorkTask> = tasks.iter().filter(|task| task.owner == me).collect();
+    let noticed = entries[typed + 1..next]
+        .iter()
+        .any(|entry| matches!(entry, WorkEntry::Notice { .. }));
+    if tasks.is_empty() && !noticed {
+        return OwnReply::Today;
+    }
+    let mine: Vec<&OwnedText> = texts.iter().filter(|text| text.owner == me).collect();
+    let outstanding = tasks.iter().any(|task| match task.notice {
+        None => true,
+        Some(notice) => !mine.iter().any(|text| text.entry > notice),
+    });
+    let last = mine.last().map(|text| text.text.clone());
+    if !outstanding {
+        if let Some(text) = last {
+            return OwnReply::Reply(text);
+        }
+    }
+    let since = mine.last().map_or_else(
+        || match &entries[typed] {
+            WorkEntry::Typed { started_at, .. } => stamped(started_at),
+            _ => None,
+        },
+        |text| stamped(&text.at),
+    );
+    match since {
+        Some(since) if now_ms.saturating_sub(since) < BACKGROUND_REPLY_BOUND_MS => {
+            OwnReply::Waiting
+        }
+        _ => OwnReply::Lapsed(last),
+    }
+}
+
+/// The epoch milliseconds of a transcript stamp.
+fn stamp_of(at: Option<&str>) -> Option<u64> {
+    let at = OffsetDateTime::parse(at?, &Rfc3339).ok()?;
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+/// The index of the typed entry whose user row is stamped `at_ms`, as [`locate_turn`] stamps a
+/// message's own row.
+pub fn typed_entry(entries: &[WorkEntry], at_ms: u64) -> Option<usize> {
+    entries.iter().position(|entry| {
+        matches!(entry, WorkEntry::Typed { started_at, .. }
+            if stamp_of(started_at.as_deref()) == Some(at_ms))
+    })
+}
+
+/// A final text the agent wrote that the result of no message carries: a turn the agent started
+/// itself, woken by the notice of work it had moved to the background, or a reply that came
+/// after its message's result was settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterAnswer {
+    pub text: String,
+    /// The text's own transcript stamp (epoch ms).
+    pub at_ms: u64,
+    /// The stamp of the record before it: input that reached the pane between the two may be a
+    /// person's, who then owns the turn.
+    pub after_ms: Option<u64>,
+    /// The message it belongs to; `None` for a reply to a notice no message's work explains,
+    /// which goes to the conversation of the last message.
+    pub request_id: Option<String>,
+}
+
+/// The later answers among `entries`. `typed` names the settled message each typed entry is
+/// (by its index); a typed entry it does not name was typed by someone else, and its texts are
+/// never delivered as anyone's answer. A message still running has none: its own result carries
+/// its reply. A finished message's answers are the texts it wrote after the one it finished
+/// with; one whose wait for its background work lapsed ([`BACKGROUND_REPLY_LAPSED`]) has all of
+/// its texts; a stopped one has none, and nothing comes after Stop.
+pub fn later_answers(entries: &[WorkEntry], typed: &[(usize, &TurnRecord)]) -> Vec<LaterAnswer> {
+    let texts = text_owners(entries);
+    let stamp_before = |entry: usize| {
+        entries[..entry]
+            .iter()
+            .rev()
+            .find_map(|earlier| match earlier {
+                WorkEntry::Typed { started_at, .. } => stamp_of(started_at.as_deref()),
+                WorkEntry::Text { at, .. } => stamp_of(at.as_deref()),
+                WorkEntry::Started { .. } | WorkEntry::Notice { .. } => None,
+            })
+    };
+    let mut later = Vec::new();
+    for text in &texts {
+        let Some(at_ms) = stamp_of(text.at.as_deref()) else {
+            continue;
+        };
+        let request_id = match text.owner {
+            TextOwner::Unmatched if text.notice_reply => None,
+            TextOwner::Unmatched => continue,
+            TextOwner::Typed(index) => {
+                let Some((_, record)) = typed.iter().find(|(entry, _)| *entry == index) else {
+                    continue;
+                };
+                let delivered = match &record.settled {
+                    Some(TurnResult::Finished { text: settled, .. }) => texts
+                        .iter()
+                        .rev()
+                        .find(|own| {
+                            own.owner == text.owner
+                                && truncate_chars(&own.text, MAX_TURN_RESULT_TEXT_CHARS) == *settled
+                        })
+                        .is_some_and(|answer| text.entry > answer.entry),
+                    Some(TurnResult::Unknown { reason })
+                        if reason.as_deref() == Some(BACKGROUND_REPLY_LAPSED) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if !delivered {
+                    continue;
+                }
+                Some(record.request_id.clone())
+            }
+        };
+        later.push(LaterAnswer {
+            text: text.text.clone(),
+            at_ms,
+            after_ms: stamp_before(text.entry),
+            request_id,
+        });
+    }
+    later
+}
+
+/// The records of an mhc, omo, omp or pi transcript that background work shows in:
+/// `work-custody` entries (`state: open` lists the work running in the background by id), the
+/// runtime's `custom_message` notices (`*:notification`, `omo-senpi:wake`), typed user rows and
+/// assistant messages that stopped for good. `None` for any other agent: its transcript shows
+/// no such notices, so its answers are located as before.
+pub fn work_entries(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<Vec<WorkEntry>> {
+    use serde_json::Value;
+    if !matches!(
+        kind,
+        ReferenceNativeHistoryKind::Omo
+            | ReferenceNativeHistoryKind::Omp
+            | ReferenceNativeHistoryKind::Pi
+    ) {
+        return None;
+    }
+    let texts = |content: &Value| -> String {
+        match content {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|part| part["type"] == "text")
+                .filter_map(|part| part["text"].as_str())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        }
+    };
+    let mut entries = Vec::new();
+    let mut running: Vec<String> = Vec::new();
+    // Work the custody record shows ended, not yet named by a notice.
+    let mut ended: Vec<String> = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let at = row["timestamp"].as_str().map(str::to_string);
+        match row["type"].as_str() {
+            Some("message") => {
+                let message = &row["message"];
+                let text = texts(&message["content"]);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                match message["role"].as_str() {
+                    Some("user") => entries.push(WorkEntry::Typed {
+                        started_at: at,
+                        text,
+                    }),
+                    Some("assistant") if message["stopReason"] == "stop" => {
+                        entries.push(WorkEntry::Text { text, at });
+                    }
+                    _ => {}
+                }
+            }
+            Some("custom")
+                if row["customType"] == "work-custody" && row["data"]["kind"] == "background" =>
+            {
+                let data = &row["data"];
+                let ids: Vec<String> = data["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["id"].as_str().map(str::to_string))
+                    .collect();
+                if data["state"] == "open" {
+                    let new: Vec<String> =
+                        ids.into_iter().filter(|id| !running.contains(id)).collect();
+                    if !new.is_empty() {
+                        running.extend(new.iter().cloned());
+                        entries.push(WorkEntry::Started { tasks: new });
+                    }
+                } else {
+                    for id in ids {
+                        if let Some(at) = running.iter().position(|open| *open == id) {
+                            running.remove(at);
+                            ended.push(id);
+                        }
+                    }
+                }
+            }
+            Some("custom_message") => {
+                let source = row["customType"].as_str().unwrap_or_default();
+                if !(source.ends_with(":notification") || source == "omo-senpi:wake") {
+                    continue;
+                }
+                // The work a notice names: its task ids, else the ids its text names, else the
+                // work the custody record showed ending since the last notice.
+                let mut named: Vec<String> = row["details"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|group| group["details"].as_array().into_iter().flatten())
+                    .filter_map(|task| task["task_id"].as_str().map(str::to_string))
+                    .collect();
+                if named.is_empty() {
+                    let content = texts(&row["content"]);
+                    named = content
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                        .filter(|word| running.iter().chain(&ended).any(|id| id.as_str() == *word))
+                        .map(str::to_string)
+                        .collect();
+                }
+                if named.is_empty() {
+                    named = std::mem::take(&mut ended);
+                }
+                ended.retain(|id| !named.contains(id));
+                running.retain(|id| !named.contains(id));
+                entries.push(WorkEntry::Notice { tasks: named });
+            }
+            _ => {}
+        }
+    }
+    Some(entries)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TurnStoreError {
@@ -563,6 +957,21 @@ impl TurnResultStore {
                 .values()
                 .find(|record| record.alias.as_deref() == Some(request_id))
         })
+    }
+
+    /// The settled records of messages typed into `conversation`.
+    pub fn settled_in(&self, conversation: &str) -> Vec<TurnRecord> {
+        self.records
+            .values()
+            .filter(|record| record.settled.is_some())
+            .filter(|record| {
+                record
+                    .typed
+                    .as_ref()
+                    .is_some_and(|typed| typed.conversation_id.as_deref() == Some(conversation))
+            })
+            .cloned()
+            .collect()
     }
 
     /// Settled records subscribers were not told of yet.
@@ -1468,5 +1877,240 @@ mod tests {
         evict(&mut records);
         assert_eq!(records.len(), MAX_RECORDS);
         assert!(!records.contains_key("newest-settled"));
+    }
+    /// mhc records of the sps-fix3-queue round on nirvana-build: `at` is the second of
+    /// 2026-12-29T22:15:00Z each record is stamped with.
+    #[derive(Clone, Copy)]
+    enum Mhc<'a> {
+        User(&'a str),
+        Text(&'a str),
+        Tool,
+        Custody(&'a str, &'a str),
+        Notice(&'a str),
+    }
+
+    fn mhc(rows: &[(u32, Mhc<'_>)]) -> String {
+        rows.iter()
+            .map(|(second, row)| {
+                let at = format!(
+                    "2026-12-29T22:{:02}:{:02}.000Z",
+                    15 + second / 60,
+                    second % 60
+                );
+                let message = |role: &str, content: Value, stop: &str| {
+                    json!({"type": "message", "timestamp": at, "message":
+                        {"role": role, "content": content, "stopReason": stop}})
+                };
+                match row {
+                    Mhc::User(text) => message("user", json!([{"type": "text", "text": text}]), ""),
+                    Mhc::Text(text) => {
+                        message("assistant", json!([{"type": "text", "text": text}]), "stop")
+                    }
+                    Mhc::Tool => message(
+                        "assistant",
+                        json!([{"type": "toolCall", "id": "t", "name": "eval", "arguments": {}}]),
+                        "toolUse",
+                    ),
+                    Mhc::Custody(state, id) => json!({"type": "custom", "timestamp": at,
+                        "customType": "work-custody", "data": {"kind": "background",
+                        "state": state, "items": [{"id": id}]}}),
+                    Mhc::Notice(id) => json!({"type": "custom_message", "timestamp": at,
+                        "customType": "senpi-terminal:notification", "display": false,
+                        "content": [{"type": "text", "text": format!(
+                            "<system-reminder>Background terminal session {id} finished: completed (exit code 0).</system-reminder>")}]}),
+                }
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The verdict on `sent`, typed after `before` rows, once the transcript holds `rows`,
+    /// `now` seconds after 22:15:00.
+    fn mhc_verdict(sent: &str, before: usize, rows: &[(u32, Mhc<'_>)], now: u64) -> TurnVerdict {
+        let page = |rows: &[(u32, Mhc<'_>)]| {
+            dispatch_reference_history(Kind::Omo, mhc(rows).as_bytes()).expect("fixture parses")
+        };
+        let mut message = typed();
+        message.anchor = TurnAnchor::of(&page(&rows[..before]), false);
+        let bytes = mhc(rows);
+        let turns = page(rows);
+        let work = work_entries(Kind::Omo, bytes.as_bytes()).expect("mhc records work");
+        let evidence = TurnEvidence {
+            work: Some(&work),
+            now_ms: 1_798_582_500_000 + now * 1000,
+            ..evidence(&turns)
+        };
+        judge_turn(sent, &message, &evidence)
+    }
+
+    #[test]
+    fn a_reply_to_another_message_s_background_notice_does_not_finish_this_one() {
+        use Mhc::*;
+        // r1-app moved its sleep to the background and ended with NO_REPLY; r2-long was typed,
+        // moved its own sleep to the background, and bash_1's notice woke the agent inside
+        // r2-long's turn: R1-DONE answers r1-app, not r2-long.
+        let mut rows = vec![
+            (20, User("r1-app")),
+            (23, Tool),
+            (29, Custody("open", "bash_1")),
+            (31, Text("NO_REPLY")),
+            (57, User("r2-long")),
+            (61, Tool),
+            (64, Custody("passive", "bash_1")),
+            (66, Custody("open", "bash_2")),
+            (66, Notice("bash_1")),
+            (68, Text("R1-DONE")),
+        ];
+        assert_eq!(
+            mhc_verdict("r2-long", 4, &rows, 70),
+            TurnVerdict::Pending(TurnResult::Running),
+            "R1-DONE replies to bash_1, which r1-app started"
+        );
+        rows.extend([
+            (86, Custody("passive", "bash_2")),
+            (86, Notice("bash_2")),
+            (88, Text("R2-DONE")),
+        ]);
+        assert_eq!(mhc_verdict("r2-long", 4, &rows, 90), finished("R2-DONE"));
+
+        let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
+        let owned = text_owners(&work);
+        let owners: Vec<(&str, TextOwner, bool)> = owned
+            .iter()
+            .map(|text| (text.text.as_str(), text.owner, text.notice_reply))
+            .collect();
+        assert_eq!(
+            owners,
+            [
+                ("NO_REPLY", TextOwner::Typed(0), false),
+                ("R1-DONE", TextOwner::Typed(0), true),
+                ("R2-DONE", TextOwner::Typed(3), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_whose_work_went_to_the_background_waits_for_its_notice_within_the_bound() {
+        use Mhc::*;
+        let started = [
+            (0, User("r1-app")),
+            (3, Tool),
+            (9, Custody("open", "bash_1")),
+            (11, Text("NO_REPLY")),
+        ];
+        assert_eq!(
+            mhc_verdict("r1-app", 0, &started, 12),
+            TurnVerdict::Pending(TurnResult::Running)
+        );
+        let bound = BACKGROUND_REPLY_BOUND_MS / 1000;
+        assert_eq!(
+            mhc_verdict("r1-app", 0, &started, 11 + bound),
+            finished("NO_REPLY"),
+            "past the bound it ends with what it has"
+        );
+        let mut answered = started.to_vec();
+        answered.extend([(50, Notice("bash_1")), (52, Text("R1-DONE"))]);
+        assert_eq!(mhc_verdict("r1-app", 0, &answered, 53), finished("R1-DONE"));
+    }
+
+    #[test]
+    fn a_notice_naming_no_known_work_never_closes_a_message() {
+        use Mhc::*;
+        let rows = [
+            (0, User("ping")),
+            (2, Tool),
+            (4, Notice("bash_9")),
+            (5, Text("STRAY")),
+        ];
+        assert_eq!(
+            mhc_verdict("ping", 0, &rows, 6),
+            TurnVerdict::Pending(TurnResult::Running)
+        );
+        let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
+        assert_eq!(text_owners(&work)[0].owner, TextOwner::Unmatched);
+        assert_eq!(
+            mhc_verdict("ping", 0, &rows, 1 + BACKGROUND_REPLY_BOUND_MS / 1000),
+            TurnVerdict::Settle(TurnResult::Unknown {
+                reason: Some(BACKGROUND_REPLY_LAPSED.to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn without_background_work_the_located_answer_stands() {
+        use Mhc::*;
+        let rows = [(0, User("ping")), (2, Tool), (3, Text("pong"))];
+        assert_eq!(mhc_verdict("ping", 0, &rows, 4), finished("pong"));
+        assert_eq!(work_entries(Kind::Claude, b"{}"), None);
+    }
+
+    fn finished_result(text: &str) -> TurnResult {
+        TurnResult::Finished {
+            text: text.into(),
+            truncated: false,
+            usage: None,
+        }
+    }
+
+    fn settled(id: &str, result: TurnResult) -> TurnRecord {
+        let mut held = record(id, "s", id);
+        held.settled = Some(result);
+        held
+    }
+
+    #[test]
+    fn a_reply_that_comes_after_its_message_settled_is_a_later_answer_of_that_message() {
+        use Mhc::*;
+        // "run sleep 40 then tell me DONE": the wait for bash_1's notice lapsed and the message
+        // finished with NO_REPLY; the agent's own turn on the notice says DONE afterwards.
+        let bound = u32::try_from(BACKGROUND_REPLY_BOUND_MS / 1000).unwrap();
+        let rows = [
+            (0, User("run sleep then DONE")),
+            (3, Tool),
+            (9, Custody("open", "bash_1")),
+            (11, Text("NO_REPLY")),
+            (11 + bound + 30, Custody("passive", "bash_1")),
+            (11 + bound + 30, Notice("bash_1")),
+            (11 + bound + 32, Text("DONE")),
+        ];
+        let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
+        let lapsed = settled("r1", finished_result("NO_REPLY"));
+        let later = later_answers(&work, &[(0, &lapsed)]);
+        assert_eq!(
+            later,
+            [LaterAnswer {
+                text: "DONE".into(),
+                at_ms: 1_798_582_500_000 + u64::from(11 + bound + 32) * 1000,
+                after_ms: Some(1_798_582_500_000 + 11_000),
+                request_id: Some("r1".into()),
+            }]
+        );
+        // Answered within the bound, the message finished with DONE: nothing comes later.
+        let answered = settled("r1", finished_result("DONE"));
+        assert!(later_answers(&work, &[(0, &answered)]).is_empty());
+        // A stopped message has none, and one still running carries its own reply.
+        assert!(later_answers(&work, &[(0, &settled("r1", TurnResult::Stopped))]).is_empty());
+        assert!(later_answers(&work, &[(0, &record("r1", "s", "r1"))]).is_empty());
+        // Typed by someone else, the turn is not any message's answer.
+        assert!(later_answers(&work, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_reply_to_a_notice_no_message_explains_goes_to_the_last_message() {
+        use Mhc::*;
+        let rows = [
+            (0, User("ping")),
+            (2, Text("pong")),
+            (40, Notice("bash_9")),
+            (42, Text("STRAY")),
+        ];
+        let work = work_entries(Kind::Omo, mhc(&rows).as_bytes()).unwrap();
+        let ping = settled("ping", finished_result("pong"));
+        let later = later_answers(&work, &[(0, &ping)]);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].text, "STRAY");
+        assert_eq!(later[0].request_id, None);
+        assert_eq!(later[0].after_ms, Some(1_798_582_500_000 + 2_000));
     }
 }

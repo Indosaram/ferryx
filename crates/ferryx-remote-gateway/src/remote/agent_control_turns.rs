@@ -10,8 +10,9 @@ use super::*;
 use crate::agent_control::delivery::pane_ready;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
-    exit_result, judge_turn, locate_turn, LocatedTurn, TurnAnchor, TurnEnd, TurnEvidence,
-    TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn, SLASH_COMMAND,
+    exit_result, judge_turn, later_answers, locate_turn, typed_entry, work_entries, LocatedTurn,
+    TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict,
+    TypedTurn, WorkEntry, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
 use ferryx_agent_control_proto::{
@@ -362,6 +363,8 @@ struct Transcript {
     page: Option<reference_types::ReferenceHistoryPage>,
     end: Option<TurnEnd>,
     fault: Option<(&'static str, String)>,
+    /// The records background work shows in, for an agent whose transcript has them.
+    work: Option<Vec<WorkEntry>>,
     /// Why this pane's transcript cannot be read, and whether no later read can either.
     unreadable: Option<(String, bool)>,
 }
@@ -391,6 +394,7 @@ fn snapshot(
         page,
         end: turn_end(stream.kind, bytes),
         fault: turn_fault(stream.kind, bytes).map(|fault| fault_wire(fault.health)),
+        work: work_entries(stream.kind, bytes),
         unreadable: None,
     }
 }
@@ -640,12 +644,74 @@ async fn evaluate(
         working,
         slash_command: is_claude_slash_command(&record.agent, &record.text),
         agent_gone: gone,
+        work: transcript.work.as_deref(),
+        now_ms: u64::try_from(state.agent_events.lease_deadline(0)).unwrap_or_default(),
     };
+    if typed_but_never_taken(state, &record, &typed, located.as_ref(), working, gone) {
+        let result = TurnResult::Failed {
+            code: TYPED_NOT_TAKEN.to_string(),
+            message: TYPED_NOT_TAKEN_MESSAGE.to_string(),
+        };
+        return settle(state, tracker, record.request_id, result).await;
+    }
     match judge_turn(&record.text, &typed, &evidence) {
-        TurnVerdict::Settle(result) => settle(state, tracker, record.request_id, result).await,
+        TurnVerdict::Settle(result) => {
+            if matches!(
+                located,
+                Some(LocatedTurn::Open { .. } | LocatedTurn::Answer { .. })
+            ) && !matches!(result, TurnResult::Running)
+                && (evidence.end.is_some() || matches!(result, TurnResult::Finished { .. }))
+            {
+                state
+                    .agent_events
+                    .note_input_answered(&record.session_id, &record.request_id);
+            }
+            settle(state, tracker, record.request_id, result).await
+        }
         TurnVerdict::Pending(result) => Ok(result),
     }
 }
+
+/// A message whose bytes went out while nothing ran, into an agent that has been ready for
+/// input for [`TYPED_NOT_TAKEN_BOUND`] since, with no turn of it in the transcript: the agent
+/// never took it (sps-fix3-queue, nirvana-build: the row stayed `typed` and every later message
+/// waited behind it). It is not typed again, so it can never run twice: the sender is told.
+fn typed_but_never_taken(
+    state: &Arc<RemoteGatewayState>,
+    record: &TurnRecord,
+    typed: &TypedTurn,
+    located: Option<&LocatedTurn>,
+    working: bool,
+    gone: bool,
+) -> bool {
+    if gone || working || typed.busy || typed.started || !typed.confirmed {
+        return false;
+    }
+    if located != Some(&LocatedTurn::NotWritten) {
+        return false;
+    }
+    let Some(reading) = state.agent_events.latest(&record.session_id) else {
+        return false;
+    };
+    if !ferryx_agent_control::delivery::reads_idle(&state.agent_events, &reading) {
+        return false;
+    }
+    let bound = i64::try_from(TYPED_NOT_TAKEN_BOUND.as_millis()).unwrap_or(i64::MAX);
+    let typed_at = i64::try_from(record.created_at_ms).unwrap_or(i64::MAX);
+    let ready_since = reading.state_since_ms.unwrap_or(typed_at).max(typed_at);
+    state
+        .agent_events
+        .lease_deadline(0)
+        .saturating_sub(ready_since)
+        >= bound
+}
+
+/// How long an agent may stay ready for input after a message was typed into it, with no turn
+/// of that message in its transcript, before the message counts as never taken.
+pub(crate) const TYPED_NOT_TAKEN_BOUND: std::time::Duration = std::time::Duration::from_secs(90);
+pub(crate) const TYPED_NOT_TAKEN: &str = "TYPED_NOT_TAKEN";
+const TYPED_NOT_TAKEN_MESSAGE: &str =
+    "the message was typed into the pane, but the agent never started a turn for it; it did not run, so send it again";
 
 /// `/name args`, which Claude runs itself; a path such as `/tmp/x` is an ordinary message.
 fn is_claude_slash_command(agent: &str, text: &str) -> bool {
@@ -771,19 +837,104 @@ pub(super) async fn query(
         .await
         .map_err(store_error)?;
     let session_id = record.as_ref().map(|record| record.session_id.clone());
-    let result = match (lost, record) {
+    let result = match (lost, record.clone()) {
         (Some(reason), _) => TurnResult::Unknown {
             reason: Some(reason),
         },
         (None, Some(record)) => evaluate(state, &tracker, record, false).await?,
         (None, None) => TurnResult::unknown(),
     };
-    serde_json::to_value(TurnResultEvent {
+    let later = match &record {
+        Some(record) if !matches!(result, TurnResult::Running) => {
+            later_in_conversation(state, &tracker, record).await
+        }
+        _ => Vec::new(),
+    };
+    let mut answer = serde_json::to_value(TurnResultEvent {
         request_id,
         session_id,
         result,
     })
-    .map_err(store_error)
+    .map_err(store_error)?;
+    if !later.is_empty() {
+        answer["laterAnswers"] = serde_json::Value::Array(later);
+    }
+    Ok(answer)
+}
+
+/// The later answers ([`later_answers`]) of the conversation the settled message `record` went
+/// to: what the agent said in turns it started itself, which no message's result carries. Each
+/// is keyed by its conversation and transcript stamp, so whoever delivers it can do so once.
+/// `outside` is true only when this daemon saw no input reach the pane between the record before
+/// the text and the text: a turn someone typed into the pane himself, or one this run cannot
+/// account for, is never posted beyond the owner's own app. Empty for an agent whose transcript
+/// records no background notices.
+async fn later_in_conversation(
+    state: &Arc<RemoteGatewayState>,
+    tracker: &Tracker,
+    record: &TurnRecord,
+) -> Vec<serde_json::Value> {
+    let Some(typed) = record.typed.as_ref() else {
+        return Vec::new();
+    };
+    let Some(conversation) = typed.conversation_id.clone() else {
+        return Vec::new();
+    };
+    let transcript = read_transcript(
+        state,
+        &record.session_id,
+        &record.agent,
+        &conversation,
+        typed.transcript_path.as_deref(),
+        false,
+    )
+    .await;
+    let (Some(work), Some(page)) = (transcript.work.as_deref(), transcript.page.as_ref()) else {
+        return Vec::new();
+    };
+    let held = {
+        let conversation = conversation.clone();
+        match tracker
+            .read(move |store| store.settled_in(&conversation))
+            .await
+        {
+            Ok(held) => held,
+            Err(error) => {
+                tracing::error!(%error, "turn records were not read for later answers");
+                return Vec::new();
+            }
+        }
+    };
+    let located: Vec<(usize, &TurnRecord)> = held
+        .iter()
+        .filter_map(|held| {
+            let anchor = &held.typed.as_ref()?.anchor;
+            let at_ms = match locate_turn(anchor, &held.text, &page.turns, page.has_more) {
+                LocatedTurn::Open { at_ms } | LocatedTurn::Answer { at_ms, .. } => at_ms,
+                LocatedTurn::NotWritten | LocatedTurn::Uncertain => return None,
+            };
+            Some((typed_entry(work, at_ms)?, held))
+        })
+        .collect();
+    later_answers(work, &located)
+        .into_iter()
+        .map(|later| {
+            let outside = later.after_ms.is_some_and(|after| {
+                state.agent_events.input_between(
+                    &record.session_id,
+                    i64::try_from(after).unwrap_or(i64::MAX),
+                    i64::try_from(later.at_ms).unwrap_or(i64::MAX),
+                ) == Some(false)
+            });
+            serde_json::json!({
+                "answerId": format!("{conversation}:{}", later.at_ms),
+                "text": later.text,
+                "atMs": later.at_ms,
+                "requestId": later.request_id,
+                "outside": outside,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn spawn_prompt_id(spawn_request_id: &str) -> String {
@@ -1344,6 +1495,45 @@ mod tests {
         })
         .await
         .expect("a settled result is published")
+    }
+
+    /// sps-fix3-queue (nirvana-build): a message typed into a ready agent that never took it
+    /// left its row `typed` for ever and every later message waited behind it. It now fails with
+    /// a reason once the agent stayed ready for the bound, and is never typed again.
+    #[tokio::test]
+    async fn a_typed_message_the_agent_never_took_fails_after_the_bound() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let transcript = Host::transcript(dir.path());
+        append(&transcript, &[]);
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(
+            i64::try_from(reference_input::SystemReferenceClock.now_ms()).expect("now"),
+        ));
+        let reader = Arc::clone(&clock);
+        let mut state = RemoteGatewayState::new(
+            Arc::new(crate::terminal::TerminalService::default()),
+            crate::worktree::WorkspaceRegistry::new(),
+        );
+        state.agent_events = Arc::new(crate::agent_control::events::AgentEventBus::with_clock(
+            256,
+            Box::new(move || reader.load(std::sync::atomic::Ordering::SeqCst)),
+        ));
+        state.session_backend = Arc::new(StandIn::new(transcript, Vec::new()));
+        *state.agent_history_home.write() = Some(dir.path().join("home"));
+        let state = Arc::new(state);
+        use_team_machine_store_for_test(&state, dir.path().join(TEAM_MACHINE_STATE_FILE));
+        state
+            .agent_events
+            .set_provider_session_id(PANE, Some(CONVERSATION));
+        reports_idle(&state);
+        let host = Host { dir, state };
+        host.send("r-lost").await;
+
+        assert_eq!(host.result("r-lost").await["status"], "running");
+        let bound = i64::try_from(TYPED_NOT_TAKEN_BOUND.as_millis()).expect("bound");
+        clock.fetch_add(bound + 1_000, std::sync::atomic::Ordering::SeqCst);
+        let result = host.result("r-lost").await;
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(result["code"], TYPED_NOT_TAKEN);
     }
 
     #[tokio::test]

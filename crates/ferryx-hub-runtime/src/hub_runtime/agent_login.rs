@@ -454,6 +454,16 @@ pub fn watch(owner: &Path, pane: &Path) -> notify::Result<()> {
     Ok(())
 }
 
+/// Stops keeping `pane` in step: its folder is being removed.
+pub fn unwatch(pane: &Path) {
+    if let Some(watched) = WATCHED.get() {
+        watched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(pane);
+    }
+}
+
 /// One pass for every private folder this hub keeps in step, as a pane ends. Blocking.
 pub fn sync_all(owner: &Path) {
     let panes: Vec<PathBuf> = WATCHED

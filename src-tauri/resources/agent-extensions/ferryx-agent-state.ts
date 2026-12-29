@@ -45,7 +45,34 @@ let sendChain: Promise<void> = Promise.resolve();
 // Why: the agent awaits extension handlers, so state delivery must never block a
 // turn. Failures are swallowed on purpose: a missing or stalled Ferryx receiver
 // must not surface as an agent-visible error.
+// A context the agent retired (after a reload or a session switch) throws on every read; the
+// identity then comes from the pane's environment, as when no session manager is handed over.
 function providerSessionFromContext(ctx): unknown {
+  try {
+    return providerSessionFromLiveContext(ctx);
+  } catch {
+    return providerSessionFromLiveContext(undefined);
+  }
+}
+
+// Whether `ctx` belongs to the interactive TUI session; a retired context answers no.
+function isTuiContext(ctx): boolean {
+  try {
+    return ctx?.mode === "tui";
+  } catch {
+    return false;
+  }
+}
+
+function contextIsIdle(ctx): boolean | undefined {
+  try {
+    return ctx?.isIdle?.();
+  } catch {
+    return undefined;
+  }
+}
+
+function providerSessionFromLiveContext(ctx): unknown {
   const explicit = ctx?.providerSession ?? ctx?.session?.providerSession;
   if (explicit && typeof explicit === "object") return explicit;
   // The real pi runtime exposes the agent's own session identity only through
@@ -157,14 +184,25 @@ export default function (pi): void {
   pi.on("session_start", (_event, ctx) => {
     // Only an interactive TUI session owns a pane Ferryx can decorate; RPC and
     // print modes are headless yet still report hasUI=true, so gate on mode.
-    if (ctx?.mode !== "tui") return;
+    // A reload (`reason: "reload"`) starts this instance inside a running session: it reports
+    // the state it finds at once, so the daemon never keeps a reading the retired copy left.
+    if (!isTuiContext(ctx)) return;
     rootSession = true;
-    agentActive = ctx?.isIdle?.() === false;
+    agentActive = contextIsIdle(ctx) === false;
     publishState(true, ctx);
   });
 
+  // An instance loaded after the session started (a reload whose `session_start` it did not see)
+  // takes the session from the first run event of the TUI session.
+  function joinsSession(ctx): boolean {
+    if (rootSession) return true;
+    if (!isTuiContext(ctx)) return false;
+    rootSession = true;
+    return true;
+  }
+
   pi.on("agent_start", (_event, ctx) => {
-    if (!rootSession) return;
+    if (!joinsSession(ctx)) return;
     agentActive = true;
     publishState(false, ctx);
   });
@@ -183,7 +221,7 @@ export default function (pi): void {
   // on it left a finished or stopped turn reading working until the background work ended, and
   // every message in the daemon's queue waited that long.
   pi.on("agent_settled", (_event, ctx) => {
-    if (!rootSession) return;
+    if (!joinsSession(ctx)) return;
     agentActive = false;
     dropPermissions();
     publishState(false, ctx);
@@ -194,7 +232,7 @@ export default function (pi): void {
   // `agent_end` without the field keeps relying on `agent_settled`. Both reaching idle is
   // harmless: publishState drops a repeated state.
   pi.on("agent_end", (event, ctx) => {
-    if (!rootSession || event?.willContinue !== false) return;
+    if (!joinsSession(ctx) || event?.willContinue !== false) return;
     agentActive = false;
     dropPermissions();
     publishState(false, ctx);

@@ -6,6 +6,7 @@ use crate::supervisor::pane_session::SessionState;
 use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::ChannelProvider;
 
+mod later;
 mod parity;
 mod prompt_answer;
 
