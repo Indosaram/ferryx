@@ -1342,29 +1342,29 @@ fn uncertain() -> TurnOutcome {
 #[tokio::test]
 async fn a_retry_press_and_the_routes_own_release_run_an_uncertain_message_once() {
     // The route's step first: it releases nothing while the message waits for a press.
-    let rig = rig(true).await;
-    let route = route_of(&rig);
+    let first = rig(true).await;
+    let route = route_of(&first);
     route
         .submit(in_thread_from(OWNER, "o1", "deploy it"))
         .await
         .unwrap();
     route.tick().await.unwrap();
-    settle(&route, &rig.host, "o1", uncertain()).await;
+    settle(&route, &first.host, "o1", uncertain()).await;
     route.tick().await.unwrap();
     assert!(
-        resumes_of(&rig.pool, "o1").await.is_empty(),
+        resumes_of(&first.pool, "o1").await.is_empty(),
         "never replayed by itself"
     );
-    assert!(claim_retry(&rig.pool, "o1").await.unwrap());
+    assert!(claim_retry(&first.pool, "o1").await.unwrap());
     route.tick().await.unwrap();
     route.tick().await.unwrap();
     assert!(
-        !claim_retry(&rig.pool, "o1").await.unwrap(),
+        !claim_retry(&first.pool, "o1").await.unwrap(),
         "a second press retries nothing"
     );
     route.tick().await.unwrap();
     assert_eq!(
-        resumes_of(&rig.pool, "o1").await,
+        resumes_of(&first.pool, "o1").await,
         vec!["o1:resume:0".to_owned()]
     );
 
