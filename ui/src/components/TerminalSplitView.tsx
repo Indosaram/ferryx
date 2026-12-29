@@ -2088,9 +2088,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const needsAttention = attentionFrameEnabled && (group === "needsYou" || group === "unread");
   const flashSessionId = content.kind === "terminal" ? session.id : null;
   const flashToken = usePaneFlashToken(flashSessionId);
-  // A browser pane draws its own toolbar (address bar) at the top of its content, so the pane
-  // toolbar is a permanent strip above it instead of an overlay that would cover those controls.
-  const toolbarInset = content.kind === "browser" ? PANE_TOOLBAR_PX : 0;
+  // Every non-terminal pane (browser, file, mail, remote desktop/browser, DAG) draws its own
+  // top controls, so keep the pane toolbar as a permanent strip above it instead of an overlay.
+  const hasPermanentToolbar = content.kind !== "terminal";
+  const toolbarInset = hasPermanentToolbar ? PANE_TOOLBAR_PX : 0;
   const continuation = content.kind === "terminal"
     ? getContinuationAffordance(session, {
         sessions,
@@ -2360,7 +2361,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
         {...draggable.attributes}
         {...draggable.listeners}
         className={`absolute inset-x-0 top-0 z-30 flex h-5 items-center justify-between overflow-visible border-b border-border/30 bg-background/85 px-2 text-[11px] text-muted-foreground transition-opacity duration-150 select-none cursor-grab touch-none active:cursor-grabbing ${
-          content.kind === "browser" || isHoveredTop || isFocusedWithin
+          hasPermanentToolbar || isHoveredTop || isFocusedWithin
             ? "pointer-events-auto opacity-100"
             : "pointer-events-none opacity-0"
         } ${draggable.isDragging ? "opacity-30" : ""}`}
@@ -2580,9 +2581,9 @@ const PaneLeafView = React.memo(function PaneLeafView({
         </div>
       </div>
 
-      {/* Browser panes keep their own toolbar at the top; clear the h-5 hover overlay off it. */}
+      {/* Non-terminal panes keep their own controls at the top; clear the h-5 toolbar strip off them. */}
       <div
-        className={`relative box-border h-full w-full min-h-0 flex-1 overflow-hidden ${content.kind === "browser" ? "pt-5" : ""}`}
+        className={`relative box-border h-full w-full min-h-0 flex-1 overflow-hidden ${hasPermanentToolbar ? "pt-5" : ""}`}
         style={toolbarInset > 0 ? { paddingTop: toolbarInset } : undefined}
         data-testid="pane-content"
         data-pane-content-kind={content.kind}

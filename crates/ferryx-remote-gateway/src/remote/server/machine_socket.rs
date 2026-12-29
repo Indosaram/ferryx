@@ -671,10 +671,7 @@ pub async fn handle_machine_terminal_socket(
             Ok(text) => text,
             Err(_) => return,
         };
-        let _permit = match output.try_charge(initial_text.len() + WS_HEADER_BYTES) {
-            Ok(permit) => permit,
-            Err(_) => return,
-        };
+        let _permit = output.try_charge(initial_text.len() + WS_HEADER_BYTES).ok();
         if machine_send(
             &mut sender,
             Message::Text(initial_text.into()),
@@ -760,10 +757,7 @@ pub async fn handle_machine_terminal_socket(
                         Ok(t) => t,
                         Err(_) => return,
                     };
-                    let _permit = match output.try_charge(text.len() + WS_HEADER_BYTES) {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    };
+                    let _permit = output.try_charge(text.len() + WS_HEADER_BYTES).ok();
                     if machine_send(&mut sender, Message::Text(text.into()), &mut termination).await.is_err() {
                         return;
                     }
@@ -858,6 +852,75 @@ pub async fn handle_machine_terminal_socket(
                     continue;
                 }
             };
+            if matches!(
+                next,
+                Err(crate::terminal::output_hub::machine_output::MachineOutputError::Overflow)
+            ) {
+                // The viewer fell more than the budget behind, as it does when images flood the
+                // session. It keeps its socket and is brought up to date from the hub.
+                // A grid viewer draws the shared mirror, so it needs no missed bytes.
+                let cursor = if send_mirror.is_some() {
+                    state
+                        .terminal_service
+                        .output_hub()
+                        .session_next_sequence(&target.session_id)
+                        .map(|next| next.saturating_sub(1))
+                } else {
+                    last
+                };
+                if let Some(Ok(attachment)) = services
+                    .sessions
+                    .attach_machine_output(&target.session_id, cursor)
+                {
+                    if services
+                        .sessions
+                        .validate_machine_target(target)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let attachment = if send_mirror.is_some() {
+                        attachment.without_history()
+                    } else {
+                        attachment
+                    };
+                    output = attachment.receiver;
+                    termination = output.termination();
+                    let snapshot = &attachment.snapshot.value;
+                    if send_mirror.is_some() {
+                        last = snapshot.history_end_sequence.or(cursor);
+                        send_grid_notify.notify_one();
+                    } else if !snapshot.history.is_empty() || snapshot.gap.is_some() {
+                        // An output frame, because a client takes a replay only after attaching.
+                        let end = snapshot.history_end_sequence.or(last);
+                        let Ok(frame) = encode_frame(
+                            Metadata::Output {
+                                sequence: end.unwrap_or(0),
+                                gap: snapshot.gap.as_ref().map(|g| ReplayGap {
+                                    requested_after_sequence: g.requested_after_sequence,
+                                    available_from_sequence: g.available_from_sequence,
+                                }),
+                            },
+                            &snapshot.history,
+                            false,
+                        ) else {
+                            return;
+                        };
+                        let Ok(frame) = machine_frame(frame, snapshot.history.len()) else {
+                            return;
+                        };
+                        if machine_send(&mut sender, frame, &mut termination)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        last = end;
+                    }
+                    continue;
+                }
+            }
             match next {
                 Ok(charged) => {
                     // Output already queued joins this chunk: one authority check, and for a grid
@@ -912,9 +975,7 @@ pub async fn handle_machine_terminal_socket(
                         let Ok(text) = machine_grid_text(&frame) else {
                             return;
                         };
-                        let Ok(_permit) = output.try_charge(text.len() + WS_HEADER_BYTES) else {
-                            return;
-                        };
+                        let _permit = output.try_charge(text.len() + WS_HEADER_BYTES).ok();
                         if machine_send(&mut sender, Message::Text(text.into()), &mut termination)
                             .await
                             .is_err()
@@ -975,10 +1036,8 @@ pub async fn handle_machine_terminal_socket(
                         }
                     }
                 }
-                Err(crate::terminal::output_hub::machine_output::MachineOutputError::Overflow) => {
-                    return
-                }
-                Err(crate::terminal::output_hub::machine_output::MachineOutputError::Closed) => {
+                // Closed, or overflowed in a session that has ended since.
+                Err(_) => {
                     let status = match services.sessions.machine_exit_status(&target.session_id) {
                         Some(crate::terminal::PtySessionState::Exited { code }) => {
                             serde_json::json!({"type":"exit","target":target,"exit":{"code":code,"signal":null}})

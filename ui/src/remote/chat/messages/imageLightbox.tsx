@@ -69,8 +69,10 @@ function handleMenuArrowKeys(
 export const ExpandedImageDialog: React.FC<{
   src: string;
   alt?: string;
+  /** `src` is a preview whose original has not arrived, so saving or copying it must wait. */
+  loadingOriginal?: boolean;
   onClose: () => void;
-}> = ({ src, alt, onClose }) => {
+}> = ({ src, alt, loadingOriginal = false, onClose }) => {
   const [zoom, setZoom] = useState(1);
   const [menuOpen, setMenuOpen] = useState(false);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -217,7 +219,8 @@ export const ExpandedImageDialog: React.FC<{
             role="menuitem"
             data-testid="image-save"
             onClick={handleSave}
-            className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+            disabled={loadingOriginal}
+            className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
           >
             <Download aria-hidden="true" className="size-4" />
             Save or Share
@@ -227,7 +230,8 @@ export const ExpandedImageDialog: React.FC<{
             role="menuitem"
             data-testid="image-copy"
             onClick={handleCopy}
-            className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+            disabled={loadingOriginal}
+            className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
           >
             <Copy aria-hidden="true" className="size-4" />
             Copy Image
@@ -253,12 +257,17 @@ export const ExpandedImageDialog: React.FC<{
  */
 export const ZoomableImage: React.FC<{
   src: string;
+  /** Loads the full picture `src` previews; asked for only while the image or its menu is open. */
+  originalSrc?: () => string | null;
   alt?: string;
   className?: string;
   thumbnailTestId?: string;
-}> = ({ src, alt, className, thumbnailTestId }) => {
+}> = ({ src, originalSrc, alt, className, thumbnailTestId }) => {
   const [expanded, setExpanded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const original = originalSrc && (expanded || menuOpen) ? originalSrc() : src;
+  const loadingOriginal = original === null;
+  const fullSrc = original ?? src;
   // The menu is drawn fixed at the thumbnail, because the chat clips and sizes the box it
   // sits in: an absolute menu inside it is cut off and unreachable.
   const [menuAt, setMenuAt] = useState<{ top: number; left: number } | null>(null);
@@ -337,8 +346,8 @@ export const ZoomableImage: React.FC<{
   };
 
   const handleSave = () => {
-    if (actions?.onSaveImage) actions.onSaveImage(src, alt);
-    else saveViaAnchor(src, alt);
+    if (actions?.onSaveImage) actions.onSaveImage(fullSrc, alt);
+    else saveViaAnchor(fullSrc, alt);
     setMenuOpen(false);
   };
 
@@ -405,8 +414,9 @@ export const ZoomableImage: React.FC<{
               type="button"
               role="menuitem"
               data-testid="image-save"
+              disabled={loadingOriginal}
               onClick={handleSave}
-              className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+              className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
             >
               <Download aria-hidden="true" className="size-4" />
               Save or Share
@@ -415,11 +425,12 @@ export const ZoomableImage: React.FC<{
               type="button"
               role="menuitem"
               data-testid="image-copy"
+              disabled={loadingOriginal}
               onClick={() => {
-                actions?.onCopyImage?.(src);
+                actions?.onCopyImage?.(fullSrc);
                 setMenuOpen(false);
               }}
-              className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+              className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
             >
               <Copy aria-hidden="true" className="size-4" />
               Copy Image
@@ -436,7 +447,7 @@ export const ZoomableImage: React.FC<{
           document.body,
         )}
       {expanded && (
-        <ExpandedImageDialog src={src} alt={alt} onClose={() => setExpanded(false)} />
+        <ExpandedImageDialog src={fullSrc} alt={alt} loadingOriginal={loadingOriginal} onClose={() => setExpanded(false)} />
       )}
     </>
   );

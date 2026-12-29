@@ -13,8 +13,8 @@ use super::scrollback_budget::{Eviction, ScrollbackBudget};
 use super::PtyError;
 
 const DEFAULT_BUFFER_CAPACITY: usize = 512 * 1024; // 512 KiB
-                                                   // Sequence-channel lag/backlog bound: 64 chunks x 64 KiB = ~4 MiB worst-case backlog vs
-                                                   // the 512 KiB ring = 8 chunks, still 8x headroom over ring coverage. A smaller bound only
+                                                   // Sequence-channel lag/backlog bound: 64 chunks x 16 KiB = ~1 MiB worst-case backlog vs
+                                                   // the 512 KiB ring = 32 chunks, still 2x headroom over ring coverage. A smaller bound only
                                                    // increases Lagged frequency, which ReplayGap recovery already handles by resyncing via
                                                    // snapshot_after. This is the only output broadcast: every subscriber gets sequenced chunks.
 const BROADCAST_CAPACITY: usize = 64;
@@ -25,6 +25,16 @@ const RESIZE_LEDGER_CAPACITY: usize = 4096;
 const BUDGET_ENFORCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Overshoot past a ceiling or the daemon budget that is enforced immediately, not deferred.
 const BUDGET_ENFORCE_SLACK_BYTES: usize = 1024 * 1024;
+/// The whole-session bound `MAX_SESSION_HISTORY_BYTES` documents.
+const _: () = assert!(
+    crate::preferences::MAX_SESSION_HISTORY_BYTES
+        + TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES
+        + 2 * crate::screen_mirror::MIRROR_IMAGE_BYTES
+        + DEFAULT_BUFFER_CAPACITY
+        + (BROADCAST_CAPACITY + crate::session::OUTPUT_QUEUE_CHUNKS)
+            * crate::session::pty_reader::READ_BUFFER
+        <= 10 * 1024 * 1024
+);
 pub type ExitStatusSlot = Arc<RwLock<Option<i32>>>;
 pub type TerminalAlertPublisher =
     Arc<dyn Fn(&str, super::screen_mirror::TerminalAlerts) + Send + Sync>;
@@ -989,6 +999,8 @@ pub fn segment_history(
 #[path = "machine_output.rs"]
 pub mod machine_output;
 
+#[path = "image_thumbnail.rs"]
+mod image_thumbnail;
 #[path = "retained_history.rs"]
 pub mod retained_history;
 
@@ -1831,11 +1843,11 @@ impl TerminalOutputHub {
         }
     }
 
-    pub const SCREEN_MIRROR_MAX_SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
+    pub const SCREEN_MIRROR_MAX_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
 
     /// The byte ceiling the session's screen mirror enforces for `ceiling`. The mirror only keeps
     /// `MIRROR_SCROLLBACK_LINES` (2,000) rows for full-attach seeds and visible-screen snapshots,
-    /// so capping its byte limit at `SCREEN_MIRROR_MAX_SCROLLBACK_BYTES` (8 MiB) bounds wide-line
+    /// so capping its byte limit at `SCREEN_MIRROR_MAX_SCROLLBACK_BYTES` (2 MiB) bounds wide-line
     /// or rich-style growth without prematurely pruning normal scrollback. A budgeted hub always
     /// applies the session's share capped at `NATIVE_SCROLLBACK_CEILING_BYTES` (and the mirror
     /// cap) -- including while only one session is live; an unbudgeted hub uses the capped
@@ -3434,6 +3446,7 @@ mod tests {
             retained_history::RetentionBudget {
                 text_bytes: 8 * 1024,
                 image_bytes: 8 * 1024,
+                image_borrows_text: false,
             },
         );
         hub.register_session("inflight");
@@ -5008,6 +5021,7 @@ mod tests {
             retained_history::RetentionBudget {
                 text_bytes: 1024,
                 image_bytes: 1024,
+                image_borrows_text: false,
             },
         );
         for seq in 1..=10u64 {
