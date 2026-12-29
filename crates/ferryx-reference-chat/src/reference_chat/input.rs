@@ -945,6 +945,12 @@ impl ReferenceInputQueue {
             );
         }
 
+        // A caller who is no longer authorized learns nothing about the pane and types nothing:
+        // the authorization is checked before the pane is judged, and again before the first byte.
+        if let Err(error) = request.authorize.authorize().await {
+            return ReferenceInputOutcome::NotTyped { error };
+        }
+
         // A message the chat types into a pane whose program is holding a menu is refused; the
         // explicit terminal is how the user answers it. The screen is read here, under the step,
         // so what is checked is the pane as it is now, not as it was when the request arrived.
@@ -2665,6 +2671,44 @@ mod tests {
             writer.writes().is_empty(),
             "a revoke before the first byte must type nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_caller_is_refused_before_the_pane_is_judged() {
+        let queue = ReferenceInputQueue::new();
+        let writer = RecordingWriter::new();
+        let clock = ManualClock::at(0);
+        let target = target("sess-a");
+        let payload = submit_payload("hello");
+        let authorize = || Err(refusal());
+        let probed = AtomicBool::new(false);
+        // A pane the gate would refuse anyway: the refusal still names the caller, not the pane.
+        let probe = || {
+            probed.store(true, Ordering::SeqCst);
+            std::future::ready(ReferencePromptProbe::Blocked("the pane is a shell".into()))
+        };
+
+        let request = ReferenceSubmitRequest {
+            target: &target,
+            request_id: "r1",
+            payload: &payload,
+            bracketed_paste: &paste_on,
+            blocked_prompt: None,
+            arrived_at_ms: 0,
+            last_typed_at_ms: None,
+            authorize: &authorize,
+        };
+        let outcome = queue
+            .submit_with_probe(&request, &probe, writer.as_ref(), &clock)
+            .await;
+
+        assert_eq!(
+            outcome.wire_code().as_deref(),
+            Some("UNAUTHORIZED"),
+            "{outcome:?}"
+        );
+        assert!(!probed.load(Ordering::SeqCst), "the pane is not judged");
+        assert!(writer.writes().is_empty());
     }
 
     #[tokio::test]
