@@ -7,6 +7,7 @@
 
 pub use crate::control_state::supervisor_stopped as is_stopped;
 pub use crate::runtime_signals::{announce_stop_change, stop_changes};
+use super::pane_host::PaneActivity;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -456,24 +457,17 @@ async fn left_working(
                 },
             )
             .await;
-        if let Ok(read) = read {
-            if !reads_working(&read) {
-                return true;
-            }
+        // Only a pane that reads idle or blocked has stopped; an unknown or misfit answer has not.
+        match read.map_err(|error| error.to_string()).and_then(|read| PaneActivity::of_read(&read)) {
+            Ok(PaneActivity::Idle | PaneActivity::Blocked) => return true,
+            Ok(PaneActivity::Working | PaneActivity::Unknown) => {}
+            Err(error) => tracing::error!(%error, session_id, "a stopped pane's state could not be read"),
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-}
-
-/// Whether a pane read says its agent works.
-fn reads_working(read: &serde_json::Value) -> bool {
-    let session = read.get("session").unwrap_or(read);
-    ["/state", "/agent/state", "/activity"]
-        .iter()
-        .any(|path| session.pointer(path).and_then(serde_json::Value::as_str) == Some("working"))
 }
 
 /// Lifts a stop, every harness fence known here and the quota block of every lane; returns whether
@@ -1022,11 +1016,15 @@ pub async fn handle(pool: &SqlitePool, text: &str) -> Option<String> {
 mod tests {
     #[test]
     fn an_owner_pane_stop_counts_only_once_the_pane_left_working() {
+        use super::PaneActivity;
         use serde_json::json;
-        assert!(super::reads_working(&json!({"session": {"state": "working"}})));
-        assert!(super::reads_working(&json!({"session": {"agent": {"state": "working"}}})));
-        assert!(!super::reads_working(&json!({"session": {"state": "idle"}})));
-        assert!(!super::reads_working(&json!({})));
+        let of = |reply| PaneActivity::of_read(&reply);
+        assert_eq!(of(json!({"session": {"state": "working"}})), Ok(PaneActivity::Working));
+        assert_eq!(of(json!({"session": {"state": "idle"}})), Ok(PaneActivity::Idle));
+        assert_eq!(of(json!({"session": {}})), Ok(PaneActivity::Unknown));
+        // A misfit answer is an error, which the stop counts as still working.
+        assert!(of(json!({"state": "idle"})).is_err());
+        assert!(of(json!({"session": {"state": 3}})).is_err());
     }
 
     use super::*;

@@ -1598,12 +1598,10 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
                 .unwrap_or(true),
             agent_present: entry.get("agentPresent").and_then(Value::as_bool),
             agent: text("agent"),
-            activity: match text("state").as_deref() {
-                Some("working") => PaneActivity::Working,
-                Some("blocked") => PaneActivity::Blocked,
-                Some("idle") => PaneActivity::Idle,
-                _ => PaneActivity::Unknown,
-            },
+            activity: PaneActivity::of_read(&reply).unwrap_or_else(|error| {
+                tracing::error!(%error, %session_id, "a pane's activity could not be read");
+                PaneActivity::Unknown
+            }),
             conversation: text("conversationId"),
             prompt_open: entry.get("promptId").is_some_and(|id| !id.is_null())
                 || entry
