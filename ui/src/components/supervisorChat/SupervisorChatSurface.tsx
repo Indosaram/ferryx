@@ -12,6 +12,8 @@ import type { HarnessView, SupervisorMessageRecord, SupervisorSession } from "..
 import { readModelFavorites, writeModelFavorites } from "../../lib/supervisorModelFavorites";
 import {
   DEFAULT_PANE_SESSION,
+  carryOldDrafts,
+  flushHeldMessages,
   originLabel,
   recordsByRow,
   sessionStatusText,
@@ -63,8 +65,6 @@ export type SupervisorChatSurfaceProps = {
   /** Names the open session for chrome outside the surface. */
   readonly onTitleChange?: (title: string) => void;
   readonly voicePort?: VoiceCallPort | null;
-  /** The machine id of the computer that serves the bot, where the mount knows it. */
-  readonly hostId?: string;
   /** Set while the supervisor holder is unreachable. */
   readonly holderUnavailableReason?: string | null;
   readonly readOnly?: boolean;
@@ -103,7 +103,6 @@ export function SupervisorChatSurface({
   onThreadChange,
   onTitleChange,
   voicePort = null,
-  hostId,
   holderUnavailableReason = null,
   readOnly = false,
   feed = EMPTY_FEED,
@@ -122,18 +121,22 @@ export function SupervisorChatSurface({
   const language = resolveMailLanguage();
   const labels = LABELS[language];
   const [sessions, setSessions] = useState<readonly SupervisorSession[]>([]);
-  const [selected, setSelected] = useState(DEFAULT_PANE_SESSION);
+  const linked = threadId?.startsWith("pane:") ? threadId.slice(5).split("/") : null;
+  const [selected, setSelected] = useState(linked?.[0] ?? DEFAULT_PANE_SESSION);
+  const focusRequest = linked?.[1] ?? null;
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const [historyOpen, setHistoryOpen] = useState(Boolean(threadId));
+  const [historyOpen, setHistoryOpen] = useState(Boolean(threadId) && linked === null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
   const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
 
   useEffect(() => {
-    if (threadId) setHistoryOpen(true);
+    if (!threadId) return;
+    if (threadId.startsWith("pane:")) setSelected(threadId.slice(5).split("/")[0]!);
+    setHistoryOpen(!threadId.startsWith("pane:"));
   }, [threadId]);
 
   useEffect(() => {
@@ -142,7 +145,10 @@ export function SupervisorChatSurface({
     const read = async () => {
       const [list, sent] = await Promise.all([client.supervisorSessions(), client.supervisorMessages(selected)]);
       if (!live) return;
-      if (list.ok) setSessions(list.value.sessions);
+      if (list.ok) {
+        setSessions(list.value.sessions);
+        await flushHeldMessages(client);
+      }
       if (sent.ok) setRecords(sent.value.messages);
       setError(!list.ok ? list.error.message : !sent.ok ? sent.error.message : null);
     };
@@ -169,8 +175,8 @@ export function SupervisorChatSurface({
   }, [client, pickerOpen]);
 
   const current = sessions.find((session) => session.session === selected) ?? null;
-  const draftHost = hostId ?? client.computer ?? "local";
-  const identity = useMemo(() => supervisorPaneIdentity(draftHost, client.botId), [client.botId, draftHost]);
+  const identity = useMemo(() => supervisorPaneIdentity(client.botId), [client.botId]);
+  useEffect(() => carryOldDrafts(window.localStorage, client.botId), [client.botId]);
   const transport = useMemo(() => supervisorPaneTransport(client, selected), [client, selected]);
   const agent = current?.current.agent ?? null;
   const paneSession = useMemo(() => supervisorPaneSession(selected, agent), [agent, selected]);
@@ -191,7 +197,7 @@ export function SupervisorChatSurface({
   }, [terminal]);
 
   const decorate = useCallback(
-    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly timestamp?: number | string }>(
+    <Row extends { readonly id: string; readonly role: string; readonly content: string; readonly requestId?: string; readonly timestamp?: number | string }>(
       rows: readonly Row[],
     ) => {
       const sent = recordsByRow(rows, records);
@@ -202,7 +208,7 @@ export function SupervisorChatSurface({
         return {
           ...row,
           footerSlot: (
-            <span data-testid="chat-message-origin" className="self-end px-1 text-[11px] text-chat-foreground-secondary">
+            <span data-testid="chat-message-origin" ref={record.requestId === focusRequest ? (node) => node?.scrollIntoView?.({ block: "center" }) : undefined} className="self-end px-1 text-[11px] text-chat-foreground-secondary">
               {labels.via} {originLabel(record.origin.surface)}
               {note ? ` · ${note}` : ""}
             </span>
@@ -229,7 +235,7 @@ export function SupervisorChatSurface({
       }
       return merged as Row[];
     },
-    [feed, labels, records],
+    [feed, focusRequest, labels, records],
   );
 
   const openSession = async () => {

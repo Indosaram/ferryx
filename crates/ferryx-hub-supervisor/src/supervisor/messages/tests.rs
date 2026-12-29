@@ -622,3 +622,87 @@ async fn orders_from_two_threads_each_report_to_their_own_thread() {
         assert!(!batched.iter().any(|id| id == other), "{leader} batched {batched:?}");
     }
 }
+
+fn in_channel(channel: &str) -> Origin {
+    Origin {
+        surface: ChannelProvider::DESKTOP,
+        place: Place::Channel {
+            address: format!("slack:T1:{channel}"),
+        },
+        reply: Reply::Messenger {
+            session: SessionKey::new("slack", Some("T1"), channel, Some("1.0"), ""),
+        },
+    }
+}
+
+fn member_in(channel: &str, request_id: &str, member: &str) -> Submission {
+    from(
+        SenderIn::Person(member.to_owned()),
+        request_id,
+        "please look",
+        in_channel(channel),
+    )
+}
+
+#[tokio::test]
+async fn each_channel_has_its_own_session_and_none_is_the_owners() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "hello")).await.unwrap();
+    route.submit(member_in("C1", "c1", MEMBER)).await.unwrap();
+    route.submit(member_in("C2", "c2", MEMBER)).await.unwrap();
+    route.submit(member_in("C1", "c1b", OWNER)).await.unwrap();
+    let session = |id: &'static str| {
+        let route = &route;
+        async move { route.message(id).await.unwrap().unwrap().session }
+    };
+    let (owner, c1, c2, c1b) = (session("o1").await, session("c1").await, session("c2").await, session("c1b").await);
+    assert_ne!(c1, c2);
+    assert_ne!(c1, owner);
+    assert_ne!(c2, owner);
+    assert_eq!(c1, c1b, "the owner's message in a channel goes to that channel's session");
+}
+
+#[tokio::test]
+async fn members_of_one_channel_are_handed_over_in_the_order_they_wrote() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.submit(member_in("C1", "m2", OWNER)).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned()]);
+    settle(&route, &rig.host, "m1", finished("done")).await;
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned(), "m2".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_held_prompt_in_a_channel_pane_waits_for_the_owner_and_no_member_answers_it() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    let session = route.message("m1").await.unwrap().unwrap().session;
+    let pane = rig.sessions.load(&session).await.unwrap().pane.unwrap();
+    {
+        let mut state = rig.host.state();
+        let reading = state.panes.get_mut(&pane).unwrap();
+        reading.prompt_open = true;
+        reading.prompt_id = Some("approve-deploy".to_owned());
+    }
+    let outbox = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap()
+    };
+    let before = outbox().await;
+    route.submit(member_in("C1", "m2", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+
+    assert_eq!(handed_ids(&rig.host), vec!["m1".to_owned()], "a member never answers the prompt");
+    assert!(rig.host.state().steered.is_empty());
+    assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
+    assert_eq!(outbox().await, before + 1, "the channel is told once that it waits for the owner");
+}

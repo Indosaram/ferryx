@@ -16,3 +16,8 @@ it("opens History and returns to the sessions", async () => {
   render(<SupervisorChatSurface client={createSupervisorChatClient(createFakeChatTransport())} variant="mobile" threadId="thr-old" />);
   expect(screen.queryByTestId("chat-session-list")).toBeNull();
 });
+
+it("opens the pane session a notification names, not History", () => {
+  render(<SupervisorChatSurface client={createSupervisorChatClient(createFakeChatTransport())} variant="mobile" threadId="pane:release/r1" />);
+  expect(screen.getByTestId("chat-session-list")).toBeInTheDocument();
+});

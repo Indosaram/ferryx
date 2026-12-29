@@ -34,7 +34,51 @@ pub fn spawn(
     let _ = supervisor;
     // Subscribe before spawning, so a turn sent right after the generation opens is not missed.
     let events = ferryx_hub::supervisor_chat::chat_bus().subscribe();
-    ferryx_foundation::task::spawn(forward(events, GatewaySink(Arc::downgrade(state))))
+    let sink = Arc::downgrade(state);
+    ferryx_foundation::task::spawn(async move {
+        tokio::join!(
+            forward(events, GatewaySink(sink.clone())),
+            forward_panes(GatewaySink(sink))
+        );
+    })
+}
+
+/// Pushes the replies of the pane sessions, which do not pass the chat bus.
+async fn forward_panes(sink: GatewaySink) {
+    use ferryx_hub::supervisor::messages::{installed, MessageEvent};
+    // The route is installed while the generation opens, possibly after this task starts.
+    let messages = loop {
+        match installed() {
+            Some(messages) => break messages,
+            None => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+        }
+    };
+    let mut events = messages.subscribe();
+    loop {
+        match events.recv().await {
+            Ok(MessageEvent::Delivered(delivery)) => {
+                if sink.panel_shown(Instant::now()) != Some(false) {
+                    continue;
+                }
+                sink.deliver(ChatReplyPush {
+                    thread_id: delivery.request_id.clone(),
+                    title: "Ferryx",
+                    body: "Your supervisor replied",
+                    url: ferryx_hub::supervisor::push_policy::pane_chat_deep_link(
+                        &delivery.session,
+                        &delivery.request_id,
+                    ),
+                    turn: std::time::Duration::ZERO,
+                })
+                .await;
+            }
+            Ok(MessageEvent::Progress(_)) => {}
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "supervisor pane push lagged");
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
 }
 
 /// Where reply pushes go: the gateway's phone subscriptions, a recorder in tests.

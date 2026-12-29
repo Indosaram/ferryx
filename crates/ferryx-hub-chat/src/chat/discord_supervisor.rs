@@ -55,10 +55,14 @@ pub fn observe_ready(frame: &Value) {
 
 /// What the raw `MESSAGE_CREATE` says beyond [`Inbound`]: whether it mentions the bot and
 /// whether it forwards someone else's message.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageFacts {
     pub mentions_bot: bool,
     pub forwarded: bool,
+    /// The author and text of an older message this one replies to, when the bot did not write
+    /// it: quoted to the supervisor as context.
+    #[serde(default)]
+    pub replied: Option<(String, String)>,
 }
 
 impl MessageFacts {
@@ -78,9 +82,18 @@ impl MessageFacts {
             .get("message_snapshots")
             .and_then(Value::as_array)
             .is_some_and(|snapshots| !snapshots.is_empty());
+        let replied = data.get("referenced_message").and_then(|replied| {
+            let author = replied.pointer("/author/id").and_then(Value::as_str)?;
+            if bot.as_deref() == Some(author) {
+                return None;
+            }
+            let text = replied.get("content").and_then(Value::as_str)?;
+            Some((format!("<@{author}>"), text.to_owned()))
+        });
         Self {
             mentions_bot,
             forwarded,
+            replied,
         }
     }
 }
@@ -171,7 +184,7 @@ pub fn session(channel: &str) -> SessionKey {
 }
 
 /// What the supervisor reads of `inbound`: a forward is marked as quoted.
-fn prompt(inbound: &Inbound, facts: MessageFacts) -> String {
+fn prompt(inbound: &Inbound, facts: &MessageFacts) -> String {
     if facts.forwarded {
         owner_turn::quote_forwarded("a Discord forward", &inbound.text)
     } else {
@@ -216,7 +229,7 @@ pub async fn handle(pool: &SqlitePool, message: OwnerMessage<'_>) -> Handled {
     let route = route(
         pool,
         inbound,
-        message.facts,
+        message.facts.clone(),
         message.profiles,
         message.meta_session_id,
     )
@@ -238,7 +251,9 @@ pub async fn handle(pool: &SqlitePool, message: OwnerMessage<'_>) -> Handled {
             post(pool, inbound, BIND_FAILED_NOTICE).await;
             Handled::Refused
         }
-        Route::Supervisor => submit(pool, inbound, message.facts, &message.files, &message_id).await,
+        Route::Supervisor => {
+            submit(pool, inbound, message.facts.clone(), &message.files, &message_id).await
+        }
     }
 }
 
@@ -303,7 +318,12 @@ async fn submit(
         },
         None => None,
     };
-    let text = prompt(inbound, facts);
+    let text = super::intake::with_context(
+        prompt(inbound, &facts),
+        facts.replied.as_ref().and_then(|replied| {
+            super::intake::quoted_context("the older message this replies to", std::slice::from_ref(replied))
+        }),
+    );
     let text = match super::adapter::adapter_for(PLATFORM) {
         Some(messenger) => owner_turn::name_files(messenger, text, files, message_id).await,
         None => text,

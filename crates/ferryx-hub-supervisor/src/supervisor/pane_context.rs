@@ -67,6 +67,8 @@ pub struct PaneMessage<'a> {
     pub conversation: &'a str,
     pub kind: SessionKind,
     pub message: &'a str,
+    /// Names the message in the transcript, so a chat can tell where each one came from.
+    pub request_id: &'a str,
     pub compaction: Compaction,
 }
 
@@ -162,8 +164,9 @@ pub async fn compose(
         .replace('\r', "\n");
     Ok(Composed {
         text: format!(
-            "{}\n{body}{}\n\n{}",
+            "{}\nrequest: {}\n{body}{}\n\n{}",
             context_open(&key),
+            turn.request_id,
             context_close(&key),
             without_block_tags(&message)
         ),
@@ -426,6 +429,7 @@ mod tests {
 
     fn turn(kind: SessionKind, message: &str, compaction: Compaction) -> PaneMessage<'_> {
         PaneMessage {
+            request_id: "r1",
             conversation: "c1",
             kind,
             message,
@@ -619,6 +623,7 @@ mod tests {
         .await;
         assert_eq!(inside(&text), "");
         let elsewhere = PaneMessage {
+            request_id: "r1",
             conversation: "c2",
             ..turn(SessionKind::Channel, "hi", Compaction::Unobservable)
         };

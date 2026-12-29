@@ -396,6 +396,7 @@ async fn telegram_request(pool: &SqlitePool, chat: &str, message_id: i64, text: 
             owner_authored: true,
             files: Vec::new(),
             reply_to: None,
+            replied: None,
             bot: String::new(),
         },
     ));
@@ -671,6 +672,7 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
                         owner_authored: true,
                         files: Vec::new(),
                         reply_to: None,
+                        replied: None,
                         bot: String::new(),
                     },
                 ))),

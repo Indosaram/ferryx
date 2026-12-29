@@ -29,14 +29,68 @@ use crate::daemon::launch_profiles::{conversation_file, conversation_of, startup
 use crate::daemon::protocol::TerminalStartup;
 use crate::daemon::proxy::legacy_peer_liveness::{probe_process, Liveness};
 
-/// The spawn would resume a conversation on a computer that may not run the supervisor now.
-pub const ROLE_PANE_STANDBY: &str = "ROLE_PANE_STANDBY";
-/// A process of an earlier pane of the conversation may still run. Transient.
-pub const ROLE_PANE_SURVIVOR: &str = "ROLE_PANE_SURVIVOR";
-/// Another spawn is resuming the conversation right now. Transient.
-pub const ROLE_PANE_CLAIMED: &str = "ROLE_PANE_CLAIMED";
-/// Only the hub resumes a role pane.
-pub const ROLE_PANE_HUB_ONLY: &str = "ROLE_PANE_HUB_ONLY";
+pub use ferryx_foundation::role_pane_codes::{
+    ROLE_PANE_BACKOFF, ROLE_PANE_CLAIMED, ROLE_PANE_HUB_ONLY, ROLE_PANE_STANDBY,
+    ROLE_PANE_SURVIVOR, ROLE_PANE_UNKNOWN_EXIT,
+};
+
+/// How long after the n-th consecutive exit by the agent itself its conversation may resume.
+pub const SELF_EXIT_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+];
+
+/// How a role pane's process ended, as the daemon read it when it reaped the child. A close this
+/// daemon ordered removes the record before the process ends, so it never appears here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PaneExit {
+    /// Killed by a signal nobody here ordered (Unix), or ended by an NTSTATUS failure such as an
+    /// access violation or a console close (Windows): resumed.
+    Killed { reason: String },
+    /// The agent exited with this code by itself: resumed after the backoff.
+    Exited { code: i32 },
+    /// No status could be read (a process this daemon adopted and never parented): resumed at
+    /// most once until a turn completes.
+    Unknown,
+}
+
+impl PaneExit {
+    /// The cause from a reaped status. Windows has no signals: a process another one ended with
+    /// `TerminateProcess` exits with the code that one chose (often 1), which reads as an exit
+    /// by the agent itself; only codes in the NTSTATUS failure range (0xC0000000 and above)
+    /// tell a crash or a console close apart.
+    pub fn from_status(code: Option<i32>, signal: Option<&str>) -> Self {
+        if let Some(signal) = signal {
+            return Self::Killed {
+                reason: signal.to_owned(),
+            };
+        }
+        match code {
+            None => Self::Unknown,
+            Some(code) if cfg!(windows) && (code as u32) >= 0xC000_0000 => Self::Killed {
+                reason: format!("NTSTATUS {:#010x}", code as u32),
+            },
+            Some(code) => Self::Exited { code },
+        }
+    }
+}
+
+/// How a recorded pane ended, and when.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneEnded {
+    pub exit: PaneExit,
+    pub at_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// How long the queued sends of a pane the daemon expects to be resumed wait for it.
 pub const RESUME_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -183,6 +237,17 @@ pub struct RolePaneRecord {
     pub pid: u32,
     /// `None`: the process had ended when it was recorded.
     pub started: Option<u64>,
+    /// How its process ended, once the daemon reaped it. `None` with the process gone: the
+    /// daemon that ran it ended first (a crash or a reboot), which is resumed.
+    #[serde(default)]
+    pub ended: Option<PaneEnded>,
+    /// Exits by the agent itself in a row, since the conversation's last completed turn.
+    #[serde(default)]
+    pub self_exits: u32,
+    /// The conversation was resumed once after an exit whose cause was unknown, since its last
+    /// completed turn.
+    #[serde(default)]
+    pub unknown_resumed: bool,
 }
 
 impl RolePaneRecord {
@@ -336,6 +401,40 @@ impl RolePanes {
         ferryx_agent_control::resume_hold::holds().release(session_id);
     }
 
+    /// The process of pane `session_id` was reaped with `exit`: the record keeps it for the
+    /// resume to judge, and the pane's held sends are released. Blocking.
+    pub fn exited(&self, session_id: &str, exit: PaneExit) -> Result<(), String> {
+        let written = match self.read(session_id)? {
+            Some(mut record) => {
+                if matches!(exit, PaneExit::Exited { .. }) {
+                    record.self_exits = record.self_exits.saturating_add(1);
+                }
+                record.ended = Some(PaneEnded {
+                    exit,
+                    at_ms: now_ms(),
+                });
+                self.write(&record)
+            }
+            None => Ok(()),
+        };
+        ferryx_agent_control::resume_hold::holds().release(session_id);
+        written
+    }
+
+    /// A turn of pane `session_id` completed: its conversation's exit count and unknown-exit
+    /// resume start over. Blocking.
+    pub fn turn_completed(&self, session_id: &str) -> Result<(), String> {
+        let Some(mut record) = self.read(session_id)? else {
+            return Ok(());
+        };
+        if record.self_exits == 0 && !record.unknown_resumed {
+            return Ok(());
+        }
+        record.self_exits = 0;
+        record.unknown_resumed = false;
+        self.write(&record)
+    }
+
     /// The agent of `session_id` reported conversation `id`. Blocking.
     pub fn bind(&self, session_id: &str, agent: &str, id: &str) -> Result<(), String> {
         let Some(mut record) = self.read(session_id)? else {
@@ -410,6 +509,8 @@ impl RolePanes {
                 conversation: None,
                 claim: None,
                 off_lease,
+                self_exits: 0,
+                unknown_resumed: false,
             }));
         };
         let key = conversation_file(&agent, &id);
@@ -420,13 +521,15 @@ impl RolePanes {
                 "this conversation is being resumed already",
             ));
         }
-        let spawn = RoleSpawn {
+        let mut spawn = RoleSpawn {
             panes: self.clone(),
             role,
             agent,
             conversation: Some(id),
             claim: Some(claim),
             off_lease,
+            self_exits: 0,
+            unknown_resumed: false,
         };
         let panes = self.clone();
         let (records, _) = ferryx_foundation::blocking::run_blocking(move || {
@@ -440,7 +543,27 @@ impl RolePanes {
             .filter(|record| record.conversation_key().as_deref() == Some(key.as_str()))
         {
             match survival(record.pid, record.started).await {
-                Survival::Gone => {}
+                Survival::Gone => match resume_verdict(record, now_ms()) {
+                    Ok((self_exits, unknown_resumed)) => {
+                        spawn.self_exits = spawn.self_exits.max(self_exits);
+                        spawn.unknown_resumed |= unknown_resumed;
+                    }
+                    Err(refusal) => {
+                        if matches!(&refusal.code, IpcErrorCode::Custom(code) if code == ROLE_PANE_UNKNOWN_EXIT)
+                        {
+                            // The conversation is not resumed again: its record would only hold
+                            // a pane nobody resumes.
+                            let panes = self.clone();
+                            let session_id = record.session_id.clone();
+                            ferryx_foundation::blocking::run_blocking(move || {
+                                panes.ended(&session_id);
+                                Ok(())
+                            })
+                            .await?;
+                        }
+                        return Err(refusal);
+                    }
+                },
                 Survival::Alive => {
                     return Err(refused(
                         ROLE_PANE_SURVIVOR,
@@ -510,6 +633,40 @@ impl RolePanes {
     }
 }
 
+/// Whether the conversation of `record`, whose process is gone, may resume now, and what the new
+/// pane carries on: the exits in a row and whether an unknown exit was resumed already. A message
+/// typed into the ended pane is never typed again: the hub closes its turn as unknown.
+pub fn resume_verdict(record: &RolePaneRecord, now_ms: u64) -> Result<(u32, bool), IpcError> {
+    let Some(ended) = &record.ended else {
+        return Ok((record.self_exits, record.unknown_resumed));
+    };
+    match &ended.exit {
+        PaneExit::Killed { .. } => Ok((record.self_exits, record.unknown_resumed)),
+        PaneExit::Exited { code } => {
+            let step = usize::try_from(record.self_exits.saturating_sub(1)).unwrap_or(usize::MAX);
+            let wait = SELF_EXIT_BACKOFF[step.min(SELF_EXIT_BACKOFF.len() - 1)];
+            let due = ended
+                .at_ms
+                .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            if now_ms < due {
+                return Err(refused(
+                    ROLE_PANE_BACKOFF,
+                    format!(
+                        "the agent exited by itself (code {code}); it resumes in {} s",
+                        (due - now_ms).div_ceil(1000)
+                    ),
+                ));
+            }
+            Ok((record.self_exits, record.unknown_resumed))
+        }
+        PaneExit::Unknown if record.unknown_resumed => Err(refused(
+            ROLE_PANE_UNKNOWN_EXIT,
+            "the pane ended for a reason that could not be read, and was resumed once already since its last completed turn",
+        )),
+        PaneExit::Unknown => Ok((record.self_exits, true)),
+    }
+}
+
 /// A role pane spawn admitted by [`RolePanes::admit`]. Dropped without [`Self::commit`], its
 /// claim on the conversation ends.
 pub struct RoleSpawn {
@@ -520,6 +677,9 @@ pub struct RoleSpawn {
     claim: Option<(PathBuf, String)>,
     /// A job pane this daemon's scheduler starts, which does not depend on the lease.
     off_lease: bool,
+    /// Carried from the pane it replaces: see [`RolePaneRecord::self_exits`].
+    self_exits: u32,
+    unknown_resumed: bool,
 }
 
 impl RoleSpawn {
@@ -552,6 +712,9 @@ impl RoleSpawn {
             conversation: self.conversation.clone(),
             pid,
             started: ferryx_foundation::util::process_start_time(pid),
+            ended: None,
+            self_exits: self.self_exits,
+            unknown_resumed: self.unknown_resumed,
         };
         self.panes
             .write(&record)

@@ -2272,6 +2272,30 @@ impl DaemonSessionService {
         crate::daemon::launch_profiles::LaunchProfileStore::beside(&self.remote_sessions_path)
     }
 
+    /// A role pane this daemon closes is never resumed: its record goes before its process is
+    /// ended, so neither a crash in between nor the exit's own cleanup can make it look killed.
+    async fn forget_role_pane_before_close(&self, session_id: &str) {
+        let role = self
+            .session_metadata
+            .read()
+            .get(session_id)
+            .and_then(|meta| meta.launch_profile.as_ref())
+            .is_some_and(|stored| crate::daemon::role_panes::is_role(stored.profile.role));
+        if !role {
+            return;
+        }
+        let panes = self.role_panes();
+        let id = session_id.to_owned();
+        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
+            panes.ended(&id);
+            Ok(())
+        })
+        .await
+        {
+            tracing::warn!(%error, session_id, "a closed role pane's record was not removed");
+        }
+    }
+
     pub(in crate::daemon) fn role_panes(&self) -> crate::daemon::role_panes::RolePanes {
         crate::daemon::role_panes::RolePanes::beside(&self.remote_sessions_path)
     }
@@ -2384,8 +2408,16 @@ impl DaemonSessionService {
                 return;
             };
             let last_state = states.retained_state(&session_id);
+            // An adopted pane's status is read when this daemon parents it, and not otherwise.
+            let exit = crate::daemon::role_panes::PaneExit::from_status(
+                match pty.state() {
+                    PtySessionState::Exited { code } => code,
+                    _ => None,
+                },
+                pty.exit_signal().as_deref(),
+            );
             let removed = ferryx_foundation::task::spawn_blocking(move || {
-                store.end_pane(&session_id, &stored, last_state.as_ref())
+                store.end_pane(&session_id, &stored, last_state.as_ref(), Some(exit))
             });
             if let Err(error) = removed.await {
                 tracing::warn!(%error, "Launch profile cleanup failed");
@@ -6483,11 +6515,22 @@ impl DaemonSessionService {
                         // A successor daemon still runs a handed-over pane and its files.
                         if let Some(stored) = meta.launch_profile.filter(|_| !handed_over) {
                             let ended_session = cleanup_session_id.clone();
+                            let exit = crate::daemon::role_panes::PaneExit::from_status(
+                                exited_pty.as_ref().and_then(|pty| match pty.state() {
+                                    PtySessionState::Exited { code } => code,
+                                    _ => None,
+                                }),
+                                exited_pty
+                                    .as_ref()
+                                    .and_then(|pty| pty.exit_signal())
+                                    .as_deref(),
+                            );
                             let ended = ferryx_foundation::task::spawn_blocking(move || {
                                 launch_profiles.end_pane(
                                     &ended_session,
                                     &stored,
                                     ended_state.as_ref(),
+                                    Some(exit),
                                 )
                             });
                             if let Err(error) = ended.await {
@@ -6570,6 +6613,7 @@ impl DaemonSessionService {
         // (GUI disconnect, reattach, drag) goes through `PairedTerminalDetach`, never here.
         let descriptor = self.paired_ssh_descriptor(session_id).await;
         let paired_ssh = descriptor.is_some();
+        self.forget_role_pane_before_close(session_id).await;
         let closed = self.terminal_service.close_session(session_id).await;
         let target_closed = match descriptor {
             Some(descriptor) => self.close_paired_ssh_target(session_id, descriptor).await,
@@ -6742,7 +6786,7 @@ impl DaemonSessionService {
                 let ended_state = self.agent_states.retained_state(session_id);
                 let ended_session = session_id.to_owned();
                 ferryx_foundation::task::spawn_blocking(move || {
-                    store.end_pane(&ended_session, &stored, ended_state.as_ref())
+                    store.end_pane(&ended_session, &stored, ended_state.as_ref(), None)
                 });
             }
             if let Some(claim) = meta.provider_claim {
