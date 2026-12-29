@@ -2134,6 +2134,11 @@ impl AgentEventBus {
                     }
                 }
             }
+            // A turn-over proof covers one working episode: any other state ends it, so a turn
+            // that starts later (even within the same millisecond) is never covered.
+            if draft.state != AgentControlState::Working {
+                self.turn_over.lock().remove(&draft.session_id);
+            }
             observation = AgentObservation {
                 sequence,
                 session_id: draft.session_id,
