@@ -7,7 +7,6 @@ pub mod debounce;
 pub mod discord;
 pub mod discord_supervisor;
 pub mod intake;
-#[cfg(any(test, feature = "test-support"))]
 pub mod notice_reply;
 #[cfg(feature = "hub-slack")]
 pub mod report_claims;
@@ -25,7 +24,6 @@ pub mod slack_turn;
 #[cfg(feature = "hub-slack")]
 pub mod slack_web;
 pub mod slash;
-#[cfg(any(test, feature = "test-support"))]
 pub mod telegram;
 #[cfg(feature = "hub-slack")]
 pub mod turn_status;
