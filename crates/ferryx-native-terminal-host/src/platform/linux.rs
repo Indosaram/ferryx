@@ -516,6 +516,9 @@ unsafe impl Sync for LinuxCompositorTarget {}
 impl LinuxCompositorTarget {
     /// Creates a compositor target for the given Tauri window.
     pub fn new<R: Runtime>(window: &Window<R>) -> Result<Self, NativeTerminalError> {
+        if window.window_handle().is_err() {
+            realize_x11_window(window);
+        }
         let window_handle = window.window_handle().map_err(|e| {
             NativeTerminalError::GpuPipelineError(format!("Failed to get window handle: {e}"))
         })?;
@@ -816,6 +819,21 @@ impl Drop for LinuxCompositorTarget {
     }
 }
 
+/// Creates the X11 window of a GTK window that was never shown, which GTK otherwise does on the first
+/// show. The main window starts hidden while its panes are restored, and a pane whose surface could
+/// not be created stays empty until it is clicked or its geometry changes.
+///
+/// A Wayland window is left alone: GTK gives its surface away with every hide.
+fn realize_x11_window<R: Runtime>(window: &Window<R>) {
+    use gtk::prelude::*;
+
+    if let Ok(window) = window.gtk_window() {
+        if window.display().backend().is_x11() {
+            window.realize();
+        }
+    }
+}
+
 /// Resolves the X11 client-area origin for a child parented to `parent`.
 ///
 /// The child window is created inside the window handle tao handed us. A window-manager frame is
@@ -943,6 +961,10 @@ mod tests {
             .visible(false)
             .build()
             .unwrap();
+        assert!(
+            window.window_handle().is_err(),
+            "GTK has no X window yet, as when panes are restored at the start"
+        );
         let target = LinuxCompositorTarget::new(&window).unwrap();
         let Some(LinuxChild::X11(child)) = &target.child else {
             panic!("the test needs GDK_BACKEND=x11");
