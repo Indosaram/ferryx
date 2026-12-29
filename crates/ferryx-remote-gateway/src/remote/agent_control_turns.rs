@@ -467,6 +467,22 @@ pub(crate) async fn rederive_busy(
     Rederived::Ready
 }
 
+/// Whether the pane's agent transcript shows a turn open: its newest work record is not a final
+/// text. An unreadable transcript, or one without such records, says nothing (`false`).
+pub(crate) async fn turn_open(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    registry: Option<&str>,
+) -> bool {
+    let (Some(registry), Some(conversation)) =
+        (registry, state.agent_events.provider_session_id(session_id))
+    else {
+        return false;
+    };
+    let transcript = read_transcript(state, session_id, registry, &conversation, None, true).await;
+    transcript.unreadable.is_none() && !work_settled(transcript.work.as_deref())
+}
+
 /// Whether the newest record is a final text with nothing typed after it: the turn is over (work
 /// it left in the background may go on; such an agent takes input). Agents whose transcript shows
 /// no such records pass on their turn's end record alone.
