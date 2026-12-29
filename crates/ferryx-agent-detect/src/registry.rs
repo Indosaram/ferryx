@@ -518,6 +518,10 @@ pub struct AgentLaunchCapabilities {
     pub question_prompts: LaunchCapabilityEntry,
     pub approval_prompts: LaunchCapabilityEntry,
     pub reported_agent_id: LaunchCapabilityEntry,
+    /// Flags that start the agent in a folder the hub made without its first-run question about
+    /// that folder, trusting it for this run only and recording nothing in the agent's own
+    /// configuration.
+    pub trust_folder: LaunchCapabilityEntry,
     /// `None` when no resume of this agent was probed.
     pub reapply_on_resume: Option<ReapplyOnResume>,
 }
@@ -532,6 +536,7 @@ pub enum LaunchCapability {
     QuestionPrompts,
     ApprovalPrompts,
     ReportedAgentId,
+    TrustFolder,
 }
 
 impl AgentLaunchCapabilities {
@@ -545,6 +550,7 @@ impl AgentLaunchCapabilities {
             LaunchCapability::QuestionPrompts => &self.question_prompts,
             LaunchCapability::ApprovalPrompts => &self.approval_prompts,
             LaunchCapability::ReportedAgentId => &self.reported_agent_id,
+            LaunchCapability::TrustFolder => &self.trust_folder,
         }
     }
 }

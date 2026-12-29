@@ -203,6 +203,13 @@
       ],
       "readOnlyArgv": [],
       "evidence": "maho 2026.12.25: resume without these flags started no MCP server and applied no instructions; passing them again restored both. Read-only on a resumed conversation was not observed"
+    },
+    "trustFolder": {
+      "supported": true,
+      "argv": [
+        "--approve"
+      ],
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): interactive launch with --append-system-prompt and --mcp-config in an untrusted folder holding .omo/omo.jsonc showed 'Trust project folder?' without the flag and no dialog with --approve; trust.json stayed absent (the trust holds for that run only, nothing is recorded)"
     }
   }
 }

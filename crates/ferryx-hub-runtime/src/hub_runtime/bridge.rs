@@ -1127,16 +1127,23 @@ pub async fn work_credential_pane(envelope: &Value) -> Option<String> {
 /// supervisor's sessions that work in it (the owner's memory folder, a channel's private folder),
 /// so no hub-internal folder becomes a project of its own (E2E-5); else the pane's own folder.
 fn pane_workspace_root(launch: &ferryx_hub::supervisor::pane_host::PaneLaunch) -> String {
-    use ferryx_hub::supervisor::pane_host::{self, PaneRole};
+    use ferryx_hub::supervisor::pane_host::PaneRole;
     if matches!(launch.role, PaneRole::Supervisor | PaneRole::Channel) {
-        if let Some(root) = pane_host::installed()
-            .map(|launcher| launcher.role_root())
-            .filter(|root| std::path::Path::new(&launch.cwd).starts_with(root))
-        {
+        if let Some(root) = hub_folder_root(launch) {
             return root.to_string_lossy().into_owned();
         }
     }
     launch.cwd.clone()
+}
+
+/// The hub's role-pane folder when `launch` works inside it: a folder the hub made and writes
+/// into, never the owner's own.
+fn hub_folder_root(
+    launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
+) -> Option<std::path::PathBuf> {
+    ferryx_hub::supervisor::pane_host::installed()
+        .map(|launcher| launcher.role_root())
+        .filter(|root| std::path::Path::new(&launch.cwd).starts_with(root))
 }
 
 /// The launch profile the daemon applies to a pane, from the hub's launch.
@@ -1147,7 +1154,10 @@ pub fn pane_profile(
         LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole,
     };
     use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
-    let (env, hub_env) = split_hub_env(&launch.env);
+    let (env, mut hub_env) = split_hub_env(&launch.env);
+    // LV-1: a folder the hub made starts its agent without the first-run question, trusted for
+    // this run only; any other folder keeps the agent's own question.
+    hub_env.trust_folder = hub_folder_root(launch).is_some();
     Some(LaunchProfile {
         role: match launch.role {
             PaneRole::Supervisor => LaunchRole::Supervisor,
