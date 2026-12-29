@@ -92,6 +92,11 @@ export type SupervisorChatSurfaceProps = {
   readonly compact?: boolean;
   readonly onOpenFile?: (path: string, line?: number) => void;
   readonly onOpenExternal?: (url: string) => void;
+  /**
+   * Shows a session's pane on this computer by its `local:<daemon session>` ref. Given only where
+   * the holder is this computer; the terminal-only card then offers "Open terminal".
+   */
+  readonly onOpenSession?: (sessionRef: string) => void;
   readonly className?: string;
 };
 
@@ -141,6 +146,7 @@ export function SupervisorChatSurface({
   compact = false,
   onOpenFile,
   onOpenExternal,
+  onOpenSession,
   className,
 }: SupervisorChatSurfaceProps) {
   const mobile = variant === "mobile";
@@ -505,6 +511,7 @@ export function SupervisorChatSurface({
             transport={transport}
             identity={identity}
             title={title}
+            onViewTerminal={onOpenSession && current?.terminalSession ? () => onOpenSession(`local:${current.terminalSession}`) : undefined}
             voicePort={readOnly ? null : voicePort}
             activityState={current?.activity === "working" ? "working" : null}
             headerActions={paneActions}

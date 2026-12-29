@@ -777,6 +777,7 @@ export function DesktopSupervisorWorkspace({
             banner={banner}
             feed={feed}
             decisionItems={decisionItems}
+            onOpenSession={readOnly ? undefined : actions.openSession}
             voicePort={chatVoicePort}
             active={visible}
             readOnly={false}
