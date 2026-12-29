@@ -862,4 +862,46 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn an_upgrade_drops_the_shipped_runtime_marker_and_keeps_the_owner_s_program() {
+        let pool = memory().await.unwrap();
+        for (stored, kept) in [
+            (
+                r#"{"omo-compatible":"@bundled","omp":"/opt/omp"}"#,
+                r#"{"omp":"/opt/omp"}"#,
+            ),
+            (
+                r#"{"omo-compatible":"/opt/omo"}"#,
+                r#"{"omo-compatible":"/opt/omo"}"#,
+            ),
+        ] {
+            sqlx::raw_sql(
+                "DELETE FROM hub_meta;
+                 INSERT INTO hub_meta(key, value) VALUES('supervisor_mhc_install_failed', 'x')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO hub_meta(key, value) VALUES('supervisor_harness_bins', ?)")
+                .bind(stored)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!(
+                "../migrations/0959_no_bundled_agent_runtime.sql"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM hub_meta")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows,
+                [("supervisor_harness_bins".to_owned(), kept.to_owned())]
+            );
+        }
+    }
 }

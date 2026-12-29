@@ -38,7 +38,7 @@ import {
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { hostTriple, sha256 } from "./fetch-mhc.mjs";
+import { hostTriple, sha256 } from "./lib/pinned-archive.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const TAURI_DIR = join(REPO_ROOT, "src-tauri");

@@ -30,12 +30,6 @@ use crate::supervisor::fault::SupervisorFault;
 /// `hub_meta` key: `1` when the owner opted in to seeding owner memory from earlier sessions.
 pub const MEMORY_IMPORT_KEY: &str = "supervisor_memory_import";
 
-/// `hub_meta` key: why the last on-demand install of the supervisor runtime failed; absent once
-/// one succeeded or an mhc is otherwise present.
-pub const MHC_INSTALL_KEY: &str = "supervisor_mhc_install_failed";
-/// `fault.code` of a failed on-demand install of the supervisor runtime.
-pub const MHC_INSTALL_FAILED: &str = "MHC_INSTALL_FAILED";
-
 /// `hub_meta` key: the harness whose last turn was refused because no model could be chosen.
 pub const MODEL_REQUIRED_KEY: &str = "supervisor_core_model_required";
 
@@ -155,9 +149,6 @@ pub struct SetupStatus {
     pub memory_import: MemoryImportStatus,
     pub adoptable: i64,
     pub next_action: NextAction,
-    /// The last on-demand install of the supervisor runtime failed ([`MHC_INSTALL_FAILED`]).
-    #[serde(default)]
-    pub mhc_install: Option<SetupFault>,
     /// Retired model keys the hub env file still sets; nothing reads them.
     #[serde(default)]
     pub retired_model_keys: Vec<String>,
@@ -296,44 +287,6 @@ async fn meta_flag(pool: &SqlitePool, key: &str) -> Result<bool, SupervisorError
     Ok(value.as_deref() == Some("1"))
 }
 
-/// Records the outcome of an on-demand supervisor runtime install: the reason it failed, or
-/// `None` once an mhc is in place.
-pub async fn record_mhc_install(
-    pool: &SqlitePool,
-    failure: Option<&str>,
-) -> Result<(), SupervisorError> {
-    match failure {
-        Some(reason) => {
-            sqlx::query(
-                "INSERT INTO hub_meta(key, value) VALUES(?, ?)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(MHC_INSTALL_KEY)
-            .bind(reason)
-            .execute(pool)
-            .await?;
-        }
-        None => {
-            sqlx::query("DELETE FROM hub_meta WHERE key = ?")
-                .bind(MHC_INSTALL_KEY)
-                .execute(pool)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-async fn mhc_install_fault(pool: &SqlitePool) -> Result<Option<SetupFault>, SupervisorError> {
-    let reason: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(MHC_INSTALL_KEY)
-        .fetch_optional(pool)
-        .await?;
-    Ok(reason.map(|reason| SetupFault {
-        code: MHC_INSTALL_FAILED.to_owned(),
-        message: format!("the supervisor runtime (mhc) was not installed: {reason}"),
-    }))
-}
-
 /// Legacy lanes the owner could adopt: queued or blocked, not admitted by the supervisor and
 /// not already adopted.
 const ADOPTABLE_WHERE: &str = "FROM lanes l
@@ -404,13 +357,7 @@ pub async fn setup_status(
             undelivered_answers.len()
         ),
     });
-    // A failed runtime install explains a missing or failing core better than anything else.
-    let mhc_install = mhc_install_fault(pool).await?;
-    let fault = mhc_install
-        .clone()
-        .or(recorded)
-        .or(undelivered)
-        .or(launch_fault);
+    let fault = recorded.or(undelivered).or(launch_fault);
     let retired_model_keys = match crate::hub_env::env_file_path() {
         Some(path) => tokio::fs::read_to_string(path)
             .await
@@ -497,7 +444,6 @@ pub async fn setup_status(
         memory_import,
         adoptable,
         next_action,
-        mhc_install,
         retired_model_keys,
     })
 }

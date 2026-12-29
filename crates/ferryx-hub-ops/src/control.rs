@@ -778,9 +778,6 @@ pub async fn status_report_with(
                 .unwrap_or("no model is chosen for it");
             problems.push(format!("the supervisor core is not ready: {why}"));
         }
-        if let Some(fault) = &setup.mhc_install {
-            problems.push(format!("{}: {}", fault.code, fault.message));
-        }
     }
     let judge_breakers = crate::judge::open_purpose_breakers(pool)
         .await
@@ -847,7 +844,6 @@ pub async fn status_report_with(
             "core_model": setup.core_model,
             "next_action": setup.next_action,
             "fault": setup.fault.as_ref().map(|fault| fault.code.clone()),
-            "mhc_install": setup.mhc_install.as_ref().map(|fault| json!({"code": fault.code, "message": fault.message})),
             "identity": setup.owner.is_some(),
             "intake": "unified",
         })),

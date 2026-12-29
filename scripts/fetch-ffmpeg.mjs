@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { hostTriple, sha256 } from "./fetch-mhc.mjs";
+import { hostTriple, sha256 } from "./lib/pinned-archive.mjs";
 import { FFMPEG_RESOURCE_DIR, assertLgplReceipt, osOf, readPin as readFfmpegPin } from "./stage-ffmpeg.mjs";
 
 export const DEFAULT_DEST = join(FFMPEG_RESOURCE_DIR, "sdk");

@@ -13,7 +13,6 @@ import {
   dismissSetupKind,
   loadDismissedSetupKinds,
   readiness,
-  RUNTIME_DOWNLOAD_NOTICE,
   SETUP_BANNER_DISMISSED_EVENT,
   setupErrorText,
   setupNeedsAttention,
@@ -87,7 +86,6 @@ export function SupervisorSetupBanner({
       const result = await actions.adopt();
       setNotice(result.kind === "ok" ? { tone: "info", text: adoptSummary(result) } : { tone: "error", text: setupErrorText(result) });
     } else {
-      setNotice({ tone: "info", text: RUNTIME_DOWNLOAD_NOTICE });
       const result = await actions.run({ importMemory, projects: [...projects] });
       setNotice(result.kind === "error" ? { tone: "error", text: setupErrorText(result) } : null);
     }
@@ -192,15 +190,6 @@ export function SupervisorSetupBanner({
         </p>
       ) : null}
 
-      {!notice && status.mhcInstall ? (
-        <p
-          data-testid="supervisor-setup-runtime-fault"
-          role="alert"
-          className={cn("break-words text-destructive", touch ? "pl-6" : "pl-[22px]")}
-        >
-          {setupErrorText(status.mhcInstall)}
-        </p>
-      ) : null}
       {notice ? (
         <p
           data-testid="supervisor-setup-notice"

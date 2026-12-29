@@ -7,7 +7,6 @@ import { join } from "node:path";
 import {
   DEFAULT_SIGNING_IDENTITY,
   main,
-  OFFLINE_MHC_CONFIG,
   parseArgs,
   preflight,
   updaterKeyFromEnv,
@@ -217,7 +216,6 @@ test("the build mode does spawn cargo tauri build, so the spy is not vacuous", a
   mkdirSync(join(worktree, "scripts"), { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
-  writeFileSync(join(worktree, "scripts", "fetch-mhc.mjs"), "");
   writeFileSync(join(worktree, "scripts", "stage-ffmpeg.mjs"), "");
   writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);
 
@@ -226,31 +224,6 @@ test("the build mode does spawn cargo tauri build, so the spy is not vacuous", a
 
   assert.equal(code, 1, "the failing build stops the run");
   assert.ok(calls.includes("cargo tauri build --bundles app"), `expected the build command, saw: ${calls.join("; ")}`);
-});
-
-test("a default build downloads no mhc; --offline-mhc fetches it and builds with the offline overlay", async () => {
-  const { root } = finalizeFixture();
-  const worktree = join(root, "worktree");
-  const repoDir = join(root, "repo");
-  mkdirSync(join(worktree, "src-tauri"), { recursive: true });
-  mkdirSync(join(worktree, "scripts"), { recursive: true });
-  mkdirSync(repoDir, { recursive: true });
-  writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
-  for (const script of ["fetch-mhc.mjs", "stage-ffmpeg.mjs"]) {
-    writeFileSync(join(worktree, "scripts", script), "");
-  }
-  writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);
-
-  const plain = recordingSpawn({ cargoTauriBuild: 1 });
-  assert.equal(await main([worktree], { ...finalizeDeps(), spawn: plain.spawn, repoDir }), 1);
-  assert.ok(!plain.calls.some((call) => call.includes("fetch-mhc")), `no fetch: ${plain.calls.join("; ")}`);
-  assert.ok(plain.calls.includes("cargo tauri build --bundles app"));
-
-  const offline = recordingSpawn({ cargoTauriBuild: 1 });
-  assert.equal(await main([worktree, "--offline-mhc"], { ...finalizeDeps(), spawn: offline.spawn, repoDir }), 1);
-  const fetchAt = offline.calls.findIndex((call) => call.includes("fetch-mhc.mjs --prune"));
-  const buildAt = offline.calls.indexOf(`cargo tauri build --bundles app --config ${OFFLINE_MHC_CONFIG}`);
-  assert.ok(fetchAt >= 0 && buildAt > fetchAt, `fetch, then the overlay build: ${offline.calls.join("; ")}`);
 });
 
 test("--finalize-only on a bundle without the FFmpeg payload fails before notarizing", async () => {
@@ -277,10 +250,8 @@ test("--finalize-only refuses an incomplete command line and a non-bundle path",
     "--check belongs to the build preflight",
   );
   assert.deepEqual(parseArgs(["--finalize-only", APP, "--ffmpeg-payload", "/p"]), {
-    ok: true, mode: "finalize-only", worktree: null, appPath: APP, ffmpegPayload: "/p", checkOnly: false, offlineMhc: false,
+    ok: true, mode: "finalize-only", worktree: null, appPath: APP, ffmpegPayload: "/p", checkOnly: false,
   });
-  assert.equal(parseArgs(["/wt", "--offline-mhc"]).offlineMhc, true);
-  assert.equal(parseArgs(["--finalize-only", APP, "--ffmpeg-payload", "/p", "--offline-mhc"]).ok, false, "--offline-mhc is a build option");
 
   const { spawn, calls } = recordingSpawn();
   const errors = [];

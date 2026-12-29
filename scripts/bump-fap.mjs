@@ -14,7 +14,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { PIN_PATH, bunAssetUrl, bunLicenseUrl, fapArchiveUrl, readPin } from "./fetch-fap.mjs";
-import { sha256, verifyBunArchive } from "./fetch-mhc.mjs";
+import { sha256, verifyBunArchive } from "./lib/pinned-archive.mjs";
 
 export function parseArgs(argv) {
   const options = { bunTag: null, fapCommit: null, dryRun: false };

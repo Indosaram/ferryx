@@ -7,7 +7,7 @@
 //! a reason the caller (the model, in the same turn) can fix. `owner_confirms` is the explicit
 //! last resort: nothing runs, the owner answers its question.
 //!
-//! A model engine that forwards only `requirements` (the pinned mhc engine's `submit` tool has
+//! A model engine that forwards only `requirements` (the mhc engine's `submit` tool has
 //! no `checks` field) states a requirement's check inline: `<text> | check: <spec>`, where
 //! `<spec>` is a JSON object with a `kind` or one of the one-line forms below.
 use std::path::{Component, Path};

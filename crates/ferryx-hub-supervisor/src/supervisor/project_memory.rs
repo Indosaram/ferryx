@@ -26,7 +26,7 @@ pub const MAX_ITEMS: usize = 8;
 pub const MAX_ITEM_CHARS: usize = 400;
 
 /// Receipt states of a successful teach or correction, as `memory.rs` stores them verbatim
-/// from the engine: `persisted` once the engine committed the item (what the pinned mhc
+/// from the engine: `persisted` once the engine committed the item (what mhc
 /// 2026.11.x answers a teach with), `applied` once a session used it. Its receipt fold
 /// (`memory-core` `receipts/owner.rs`, `fold_owner_receipts`) closes a view as `applied` when a
 /// session applied it, else `persisted` when committed, else `accepted`; the other states are

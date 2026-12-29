@@ -1,8 +1,8 @@
 #![recursion_limit = "512"]
 
 //! Always-on supervisor hub runtime, lease client/role state machine, checkpoint/move
-//! orchestration, on-demand `mhc` installer, supervisor HTTP/CLI surfaces, and hub-specific
-//! voice/calendar/mail/PR/fence adapters.
+//! orchestration, supervisor HTTP/CLI surfaces, and hub-specific voice/calendar/mail/PR/fence
+//! adapters.
 //!
 //! This crate is GUI-, account-server-, and relay-server-free: it never depends on `tauri`,
 //! `wgpu`, `winit`, `raw-window-handle`, `ferryx-account`, or `ferryx-relay`. Host daemon
@@ -20,7 +20,6 @@ pub mod hub_mail_source;
 pub mod hub_runtime;
 pub mod ipc_summary;
 pub mod ipc_supervisor;
-pub mod mhc_install;
 pub mod remote;
 pub mod supervisor_checkpoint;
 pub mod supervisor_final_release;
