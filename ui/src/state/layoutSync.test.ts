@@ -1537,6 +1537,19 @@ describe("layouts that converge", () => {
     }
   });
 
+  it.each([["an SSH project", false], ["an owner that places none", true]])("does not look again and again for panes of %s", async (_, isPaired) => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    owner.running.add("a");
+    const placesTabless = vi.fn(() => false);
+    const window = windowOn(owner, [paneTab("a")], undefined, { isPaired, canSeed: () => false, placesTabless });
+    void window.loop.start();
+    await settle();
+    placesTabless.mockClear();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(placesTabless).not.toHaveBeenCalled();
+    window.loop.stop();
+  });
+
   it("writes the first document without a supervisor's pane", async () => {
     const owner = ownerMock();
     const list = listingOf(owner, new Set(["a", "worker"]), new Set(["worker"]));

@@ -1835,6 +1835,7 @@ export function createLayoutSyncLoop({
   const named = new Set<string>(resume?.named);
   // When each pane still without a tab was first listed.
   let tablessSince = new Map<string, number>();
+  let hasRead = false;
   let placementTimer: ReturnType<typeof setTimeout> | null = null;
   let placementAt = 0;
   // The owner could not be read for a while, so an announcement may have been missed.
@@ -2208,7 +2209,7 @@ export function createLayoutSyncLoop({
 
   /** Looks once for panes without a tab, after `delayMs` or when an earlier look is due. */
   function placeLater(delayMs: number) {
-    if (stopped || !placesTabless) return;
+    if (stopped || !placesTabless?.()) return;
     const at = Date.now() + delayMs;
     if (placementTimer !== null) {
       if (placementAt <= at) return;
@@ -2217,8 +2218,9 @@ export function createLayoutSyncLoop({
     placementAt = at;
     placementTimer = setTimeout(() => {
       placementTimer = null;
-      if (!known || !placesTabless?.()) {
-        placeLater(known ? PLACEMENT_RETRY_MS : PLACEMENT_GRACE_MS);
+      if (!placesTabless?.()) return;
+      if (!known) {
+        placeLater(PLACEMENT_GRACE_MS);
         return;
       }
       placementDue = true;
@@ -2311,6 +2313,11 @@ export function createLayoutSyncLoop({
     }
     if (stopped || !doc) return false;
     unread = false;
+    // What the owner supports is known now, which a paired client learns with its first answer.
+    if (!hasRead) {
+      hasRead = true;
+      placeLater(PLACEMENT_GRACE_MS);
+    }
     // Any successful read proves the transport works, even when the document is unchanged.
     healthy();
     // The owner wakes long polls before it answers a put, so this may be the window's own write:
@@ -2342,7 +2349,6 @@ export function createLayoutSyncLoop({
   }
 
   async function start(): Promise<void> {
-    placeLater(PLACEMENT_GRACE_MS);
     while (!stopped) {
       // A poll that brought nothing either failed or timed out host-side; either way a
       // bounded pause keeps a broken transport from spinning.
