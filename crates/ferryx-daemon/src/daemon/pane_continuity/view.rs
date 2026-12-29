@@ -15,7 +15,6 @@ use crate::remote::machine_protocol::{
     validate_workspace_view_put, PaneMark, PaneMarkRead, PaneMarkState, SharedPane, WorkspaceView,
 };
 use ferryx_remote_gateway::machine_backend::{validate_layout_workspace_id, ViewPutError};
-use futures_util::future::BoxFuture;
 use parking_lot::RwLock;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -29,9 +28,6 @@ pub const MAX_WORKSPACE_VIEWS: usize = 256;
 
 /// How long after a refused or failed write the marks are read and written again.
 const MARKS_RETRY: Duration = Duration::from_secs(1);
-
-/// Whether a supervisor hub holds the worktree order of a workspace.
-pub type LaneOrderHolder = Arc<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// What the agent in one session is doing, as far as marks care.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,52 +57,6 @@ impl PaneReading {
             }
         }
     }
-}
-
-/// Whether the hub's lifecycle `model` orders any row of `workspace_id`. Sections and row keys
-/// may name the workspace alone or as `<machine>~<workspace>`.
-pub fn model_holds_order(model: &serde_json::Value, workspace_id: &str) -> bool {
-    let names = |segment: &str| {
-        segment == workspace_id
-            || segment
-                .rsplit_once('~')
-                .is_some_and(|(_, id)| id == workspace_id)
-    };
-    model["sections"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|section| {
-            let Some(rows) = section["rows"].as_array().filter(|rows| !rows.is_empty()) else {
-                return false;
-            };
-            section["workspaceId"].as_str().is_some_and(names)
-                || rows.iter().any(|row| {
-                    row["worktreeKey"]
-                        .as_str()
-                        .and_then(|key| key.get(2..))
-                        .and_then(|rest| rest.split_once('/'))
-                        .is_some_and(|(segment, _)| names(segment))
-                })
-        })
-}
-
-/// The supervisor hub's answer, forwarded to the lease holder on a standby. A holder that cannot
-/// be asked still owns the order. A parked or never-opened hub holds none and stays closed.
-#[cfg(feature = "hub")]
-pub(crate) fn hub_lane_order_holder() -> LaneOrderHolder {
-    const HUB_ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
-    Arc::new(|workspace_id| {
-        Box::pin(async move {
-            let read = crate::hub_runtime::lane_model_without_opening();
-            match tokio::time::timeout(HUB_ANSWER_TIMEOUT, read).await {
-                Ok(Ok(Some((200, model)))) => model_holds_order(&model, &workspace_id),
-                Ok(Ok(_)) => false,
-                Ok(Err(failure)) => failure.code == "SUPERVISOR_STANDBY",
-                Err(_) => true,
-            }
-        })
-    })
 }
 
 fn now_ms() -> u64 {
@@ -286,7 +236,6 @@ pub struct WorkspaceViewService {
     store: Arc<PaneContinuityStore>,
     /// Ticked by every saved write; view long-polls park on it.
     generation: watch::Sender<u64>,
-    lane_order_holder: RwLock<Option<LaneOrderHolder>>,
     change_listener: RwLock<Option<ChangeListener>>,
 }
 
@@ -298,7 +247,6 @@ impl WorkspaceViewService {
         Self {
             store,
             generation: watch::channel(0).0,
-            lane_order_holder: RwLock::new(None),
             change_listener: RwLock::new(None),
         }
     }
@@ -307,29 +255,8 @@ impl WorkspaceViewService {
         *self.change_listener.write() = Some(listener);
     }
 
-    pub fn set_lane_order_holder(&self, holder: LaneOrderHolder) {
-        *self.lane_order_holder.write() = Some(holder);
-    }
-
-    async fn hub_holds_order(&self, workspace_id: &str) -> bool {
-        let holder = self.lane_order_holder.read().clone();
-        match holder {
-            Some(holder) => holder(workspace_id.to_owned()).await,
-            None => false,
-        }
-    }
-
-    /// The document as clients see it: without an order while a hub owns it.
-    async fn served(&self, mut view: WorkspaceView) -> WorkspaceView {
-        if self.hub_holds_order(&view.workspace_id).await {
-            view.worktree_order = None;
-        }
-        view
-    }
-
     pub async fn view(&self, workspace_id: &str) -> WorkspaceView {
-        let view = stored_view(&self.store.views(), workspace_id);
-        self.served(view).await
+        stored_view(&self.store.views(), workspace_id)
     }
 
     /// Parks while the stored revision is `after_revision`, at most `timeout`.
@@ -339,15 +266,14 @@ impl WorkspaceViewService {
         after_revision: u64,
         timeout: Duration,
     ) -> WorkspaceView {
-        let view = wait_for_other_revision(
+        wait_for_other_revision(
             self.generation.subscribe(),
             after_revision,
             timeout,
             || stored_view(&self.store.views(), workspace_id),
             |view| view.revision,
         )
-        .await;
-        self.served(view).await
+        .await
     }
 
     /// Compare-and-set of the order and of reads. A read applies only to the episode it names,
@@ -364,17 +290,6 @@ impl WorkspaceViewService {
             || !validate_workspace_view_put(worktree_order.as_deref(), &read)
         {
             return Err(ViewPutError::Invalid);
-        }
-        let hub_owned = self.hub_holds_order(workspace_id).await;
-        let serve = |mut view: WorkspaceView| {
-            if hub_owned {
-                view.worktree_order = None;
-            }
-            view
-        };
-        if hub_owned && worktree_order.is_some() {
-            let current = stored_view(&self.store.views(), workspace_id);
-            return Err(ViewPutError::HubOwnsOrder(serve(current)));
         }
         let workspace = workspace_id.to_owned();
         let written = self
@@ -404,8 +319,8 @@ impl WorkspaceViewService {
             })
             .await;
         match written {
-            Ok(Ok(view)) => Ok(serve(view)),
-            Ok(Err(current)) => Err(ViewPutError::Conflict(serve(current))),
+            Ok(Ok(view)) => Ok(view),
+            Ok(Err(current)) => Err(ViewPutError::Conflict(current)),
             Err(error) => {
                 tracing::warn!(%error, workspace_id, "Could not save a workspace view");
                 Err(ViewPutError::Unavailable)

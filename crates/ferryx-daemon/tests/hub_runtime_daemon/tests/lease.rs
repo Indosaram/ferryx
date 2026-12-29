@@ -1132,10 +1132,9 @@ async fn workspace_view_read_and_put_leave_a_parked_hub_parked() {
     slot_set(&HUB_INPUTS, None);
 }
 
-/// A write arriving while the boot still decides waits for the decision instead of treating
-/// the hub about to open as parked.
+/// The view document belongs to the daemon: a write neither waits for the hub nor opens it.
 #[tokio::test]
-async fn workspace_view_put_waits_for_the_boot_decision() {
+async fn workspace_view_put_does_not_touch_the_hub() {
     let root = tempfile::tempdir().unwrap();
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let effects = CountingEffects::new();
@@ -1166,21 +1165,20 @@ async fn workspace_view_put_waits_for_the_boot_decision() {
         counting_open(&launch, &opens, Ok(())),
     ));
     reading.notified().await;
-    let views = Arc::clone(&server.session_service().workspace_views);
-    let writing = tokio::spawn(async move {
-        views
-            .put("ws", 0, Some(vec!["wt:lane".to_owned()]), Vec::new())
-            .await
-    });
-    // One turn of this (current-thread) runtime lets the write reach the transition lock.
-    tokio::task::yield_now().await;
-    assert!(!writing.is_finished(), "the write waits for the boot");
+    let views = &server.session_service().workspace_views;
+    let order = Some(vec!["wt:lane".to_owned()]);
+    let stored = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        views.put("ws", 0, order.clone(), Vec::new()),
+    )
+    .await
+    .expect("the write does not wait for the boot")
+    .expect("stored");
+    assert_eq!(stored.worktree_order, order);
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
     release.notify_one();
     booting.await.unwrap().unwrap();
-    writing
-        .await
-        .unwrap()
-        .expect("the opened hub has no lanes for this workspace");
+    assert_eq!(views.view("ws").await, stored);
     assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);

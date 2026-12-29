@@ -71,7 +71,7 @@ import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type Side
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
 import { SupervisorBotHost } from "./supervisorBots/SupervisorBotHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
-import { worktreeActivityKey, hubHoldsLocalOrder, laneOrderScope, orderRowsByHolder, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
+import { worktreeActivityKey, hubOrdersByOwner, laneOrderScope, orderRowsByHolder, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
 import { applyWorktreeOrder, effectiveCollapsedGroupIds, emptyProjectGroupIds, groupAccountKeys, groupWorktreesByProject, initialCollapsedProjects, recordCollapseOverrides, seedCollapsedProjects } from "./sidebar/sidebarRows";
 import { liveAccountCollapse, useAccountCollapse } from "./sidebar/useAccountCollapse";
 import { SidebarProjectHeader } from "./sidebar/SidebarProjectHeader";
@@ -525,18 +525,22 @@ export function Sidebar({
       orderRowsByHolder(rows, workspaceId, dedupedProjects, ownerOrders, renderedLaneOrder, laneScopes.get(workspaceId), laneLifecycles)] as const));
   }, [dedupedProjects, laneLifecycles, laneScopes, naturalWorktreesByProject, ownerOrders, renderedLaneOrder, worktreeOrder]);
 
-  // An owner that stores no order yet takes this desktop's, one workspace at a time.
+  // An owner that stores no order yet takes this desktop's, one workspace at a time: the one its hub
+  // holds since the one-time import, else the local one, which is out of date after that import.
   useEffect(() => {
     const listed = (workspaceId: string) => (workspaceId === activeProjectId
       ? worktrees.length > 0
       : (inactiveProjectWorktrees?.[workspaceId]?.length ?? 0) > 0);
-    const orders = localOrdersByOwner(worktreeOrder, naturalWorktreesByProject, dedupedProjects, listed);
+    const orders = localWorktreeOrderImported()
+      ? Object.fromEntries(Object.entries(hubOrdersByOwner(naturalWorktreesByProject, dedupedProjects, laneOrder, laneScopes))
+        .filter(([workspaceId]) => listed(workspaceId)))
+      : localOrdersByOwner(worktreeOrder, naturalWorktreesByProject, dedupedProjects, listed);
     for (const [workspaceId, keys] of Object.entries(orders)) {
       void workspaceViewStore.importOrder(workspaceId, keys).catch((error: unknown) => {
         console.warn("Could not hand the worktree order to its owner:", error);
       });
     }
-  }, [activeProjectId, dedupedProjects, inactiveProjectWorktrees, naturalWorktreesByProject, ownerViews, worktreeOrder, worktrees]);
+  }, [activeProjectId, dedupedProjects, inactiveProjectWorktrees, laneOrder, laneScopes, naturalWorktreesByProject, ownerViews, worktreeOrder, worktrees]);
 
   useEffect(() => {
     if (previousLaneOrder.current === laneOrder) return;
@@ -983,8 +987,7 @@ export function Sidebar({
       // An order has one holder. The hub gets it when the owner keeps none; beside the owner it
       // only places the rows of a group's machines among each other.
       const ownerKeeps = ownerViews[movedWorkspaceId]?.worktreeOrder !== undefined
-        && rows.every((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId)
-        && !hubHoldsLocalOrder(rows, active.workspaceId, movedWorkspaceId, dedupedProjects, renderedLaneOrder, laneScopes.get(active.workspaceId));
+        && rows.every((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId);
       if (ownerKeeps) void toOwner.then((kept) => { if (!kept) saveInHub(); }, () => undefined);
       else saveInHub();
     }

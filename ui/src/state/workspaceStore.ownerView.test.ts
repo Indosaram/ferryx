@@ -86,6 +86,38 @@ describe("owner workspace view", () => {
     expect(owner.writes).toEqual([]);
   });
 
+  it("sends a second drag made after the first one's answer was lost", async () => {
+    const owner = createFakeViewOwner("ws", { worktreeOrder: ["main", "wt:a", "wt:b"] });
+    const inner = owner.owner.connect();
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    let lost = false;
+    const store = client();
+    store.follow([{ ...owner.owner, connect: () => ({
+      read: async (after) => {
+        const view = await inner.read(after);
+        if (view && view.revision > 0) await held;
+        return view;
+      },
+      write: async (base, change) => {
+        const result = await inner.write(base, change);
+        if (lost) return result;
+        lost = true;
+        throw new Error("answer lost");
+      },
+    }) }]);
+    await whenViews(store, () => orderOf(store) !== undefined);
+
+    await store.reorder("ws", ["wt:a", "main", "wt:b"], ["main", "wt:a", "wt:b"]);
+    const second = store.reorder("ws", ["wt:b", "wt:a", "main"], ["wt:a", "main", "wt:b"]);
+    answer();
+    await second;
+    await whenViews(store, () => !store.getSnapshot().unsentOrder);
+
+    expect(owner.view.worktreeOrder).toEqual(["wt:b", "wt:a", "main"]);
+    expect(orderOf(store)).toEqual(["wt:b", "wt:a", "main"]);
+  });
+
   it("imports a local order once, whenever the stored order is empty", async () => {
     const owner = createFakeViewOwner("ws", {
       revision: 4,

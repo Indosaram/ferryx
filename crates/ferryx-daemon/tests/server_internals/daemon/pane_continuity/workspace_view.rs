@@ -7,7 +7,6 @@ use ferryx_agent_control::{AgentControlState, AgentStateSource, AgentTier};
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneRecord, PaneState,
 };
-use ferryx_daemon::daemon::pane_continuity::view::model_holds_order;
 use ferryx_daemon::daemon::protocol::{DaemonRequest, DaemonResponse};
 use ferryx_daemon::daemon::session_service::ViewPutError;
 use ferryx_daemon::remote::machine_protocol::{SharedPane, SharedTab};
@@ -16,18 +15,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const BOUND: Duration = Duration::from_secs(10);
 
-/// A daemon whose durable files live in `root`, with no supervisor hub holding any order.
+/// A daemon whose durable files live in `root`.
 fn daemon_in(root: &Path) -> DaemonServer {
-    let server = DaemonServer::new_with_paths(Some(root.join("config")), Some(root.join("auth")));
-    hub_holds(&server, false);
-    server
-}
-
-fn hub_holds(server: &DaemonServer, held: bool) {
-    server
-        .session_service()
-        .workspace_views
-        .set_lane_order_holder(Arc::new(move |_| Box::pin(async move { held })));
+    DaemonServer::new_with_paths(Some(root.join("config")), Some(root.join("auth")))
 }
 
 fn tab(leaf: &str, session: &str) -> SharedTab {
@@ -344,43 +334,21 @@ async fn workspace_view_refused_mark_is_saved_once_writes_reopen() {
     assert_eq!(on_disk.views["ws"].marks, saved.marks);
 }
 
+/// Of two desktops handing over an order at once, one stores it and the other gets it back.
 #[tokio::test]
-async fn workspace_view_hub_owned_workspace_serves_no_order() {
+async fn workspace_view_order_is_handed_over_once_and_always_served() {
     let root = tempfile::tempdir().unwrap();
     let server = daemon_in(root.path());
     let views = &server.session_service().workspace_views;
     let stored = views
-        .put("ws", 0, order(&["main"]), Vec::new())
+        .put("ws", 0, order(&["wt:a", "main"]), Vec::new())
         .await
-        .expect("write before the hub took over");
-    hub_holds(&server, true);
-    let served = views.view("ws").await;
-    assert_eq!(served.worktree_order, None);
-    assert_eq!(served.revision, stored.revision);
-    let refused = views
-        .put("ws", stored.revision, order(&["wt:a"]), Vec::new())
+        .expect("the first hand-over");
+    let second = views
+        .put("ws", 0, order(&["main", "wt:a"]), Vec::new())
         .await;
-    assert_eq!(refused, Err(ViewPutError::HubOwnsOrder(served)));
-    // Reads are still the owner daemon's to record.
-    assert!(views
-        .put("ws", stored.revision, None, Vec::new())
-        .await
-        .is_ok_and(|view| view.worktree_order.is_none()));
-    hub_holds(&server, false);
+    assert_eq!(second, Err(ViewPutError::Conflict(stored.clone())));
     assert_eq!(views.view("ws").await, stored);
-}
-
-#[test]
-fn workspace_view_hub_model_names_plain_and_qualified_workspaces() {
-    let model = serde_json::json!({"sections": [
-        {"workspaceId": "mac~alpha", "rows": [{"worktreeKey": "w:mac~alpha/one"}]},
-        {"workspaceId": "group", "rows": [{"worktreeKey": "p:mac~beta//repo"}]},
-        {"workspaceId": "empty", "rows": []},
-    ]});
-    assert!(model_holds_order(&model, "alpha"));
-    assert!(model_holds_order(&model, "beta"));
-    assert!(!model_holds_order(&model, "empty"));
-    assert!(!model_holds_order(&model, "gamma"));
 }
 
 #[tokio::test]

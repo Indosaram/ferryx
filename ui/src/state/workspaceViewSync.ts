@@ -50,6 +50,8 @@ type Follow = {
   pendingOrder?: string[];
   /** The order shown before the first drag that the owner has not answered. */
   draggedFrom?: readonly string[];
+  /** Orders sent since then whose answer was lost: the owner may hold any of them. */
+  unanswered?: (readonly string[])[];
   /** The write of `pendingOrder` failed; it is sent again with the owner's next answer. */
   unsent?: boolean;
   writes: Promise<void>;
@@ -189,6 +191,7 @@ export function createWorkspaceViewStore() {
   const settle = (follow: Follow) => {
     follow.pendingOrder = undefined;
     follow.draggedFrom = undefined;
+    follow.unanswered = undefined;
     follow.unsent = false;
   };
 
@@ -204,16 +207,22 @@ export function createWorkspaceViewStore() {
       if (ifUnmoved) await follow.answered;
       await write(follow, (view) => {
         if (!view.worktreeOrder) return null;
-        if (ifUnmoved && (follow.pendingOrder !== keys || !isSameOrder(follow.draggedFrom ?? [], view.worktreeOrder))) return null;
+        const held = view.worktreeOrder;
+        const ours = [follow.draggedFrom ?? [], ...(follow.unanswered ?? [])];
+        if (ifUnmoved && (follow.pendingOrder !== keys || !ours.some((order) => isSameOrder(order, held)))) return null;
         sent = true;
         return { worktreeOrder: keys, read: [] };
       });
       // A newer drag that is still waiting was made from an order the owner now has.
-      if (sent && follow.pendingOrder && follow.pendingOrder !== keys) follow.draggedFrom = keys;
+      if (sent && follow.pendingOrder && follow.pendingOrder !== keys) {
+        follow.draggedFrom = keys;
+        follow.unanswered = undefined;
+      }
     } catch (error) {
       if (isRefusal(error)) throw error;
       console.warn("Worktree order not sent; it waits for its owner:", error);
       unsent = true;
+      if (sent && follow.pendingOrder) follow.unanswered = [...(follow.unanswered ?? []), keys];
     } finally {
       if (follow.pendingOrder === keys) {
         if (unsent) follow.unsent = true;

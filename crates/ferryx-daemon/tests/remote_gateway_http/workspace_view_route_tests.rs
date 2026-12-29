@@ -19,10 +19,6 @@ async fn workspace_view_route_read_by_one_client_reaches_the_others_long_poll() 
         Some(root.path().join("data/config")),
         Some(root.path().join("data/auth")),
     );
-    server
-        .session_service()
-        .workspace_views
-        .set_lane_order_holder(Arc::new(|_| Box::pin(async { false })));
     let state = server.remote_state().clone();
     let pin = state
         .auth_manager
