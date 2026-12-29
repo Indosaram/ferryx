@@ -100,3 +100,30 @@ it("sends what Live voice hears to the open session", async () => {
   fireEvent.click(await screen.findByRole("button", { name: /live|voice/i }));
   await waitFor(() => expect(holder.submitted[0]).toMatchObject({ session: "default" }), { timeout: 3000 });
 });
+
+it("blocks a new session with the reason while the holder is away, and keeps memory open", async () => {
+  render(
+    <SupervisorChatSurface
+      client={createSupervisorChatClient(paneHolder().transport)}
+      variant="desktop"
+      holderUnavailableReason="Mac Studio cannot be reached"
+      readOnly
+    />,
+  );
+  expect(await screen.findByText("Mac Studio cannot be reached")).toBeInTheDocument();
+  expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
+  expect(screen.getByTestId("chat-new-session")).toBeDisabled();
+  fireEvent.click(screen.getByTestId("chat-memory-button"));
+  expect(await screen.findByTestId("synced-memory-drawer")).toBeInTheDocument();
+});
+
+it("hands the waiting decisions to the pane chat", async () => {
+  render(
+    <SupervisorChatSurface
+      client={createSupervisorChatClient(paneHolder().transport)}
+      variant="desktop"
+      decisionItems={[{ id: "ap-1", label: "Allow push?", kind: "approval", content: <button type="button">Allow</button> }]}
+    />,
+  );
+  expect(await screen.findByRole("button", { name: "Allow" })).toBeInTheDocument();
+});
