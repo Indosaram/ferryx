@@ -1243,12 +1243,14 @@ impl PaneSessions {
             return Ok(row.cwd.clone());
         };
         let folder = folder.to_string_lossy().into_owned();
-        sqlx::query("UPDATE supervisor_pane_sessions SET cwd = ?, updated_at = ? WHERE session = ?")
-            .bind(&folder)
-            .bind(now_text((self.clock)()))
-            .bind(&row.session)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE supervisor_pane_sessions SET cwd = ?, updated_at = ? WHERE session = ?",
+        )
+        .bind(&folder)
+        .bind(now_text((self.clock)()))
+        .bind(&row.session)
+        .execute(&self.pool)
+        .await?;
         Ok(folder)
     }
 

@@ -789,7 +789,14 @@ fn only_the_daemons_own_unit_names_count_as_its_own() {
         ("ferryx-relay.service", false),
         ("ferryx-daemon.scope", false),
     ] {
-        assert_eq!(is_daemon_unit(&format!("{slice}/{unit}"), base), own, "{unit}");
+        assert_eq!(
+            is_daemon_unit(&format!("{slice}/{unit}"), base),
+            own,
+            "{unit}"
+        );
     }
-    assert!(is_daemon_unit(&format!("{slice}/ferryx-dev.service"), "ferryx-dev"));
+    assert!(is_daemon_unit(
+        &format!("{slice}/ferryx-dev.service"),
+        "ferryx-dev"
+    ));
 }

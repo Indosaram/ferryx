@@ -265,9 +265,12 @@ mod tests {
             None,
         )
         .await;
-        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), SessionKind::Owner, |name| {
-            (name == "FX_TEST_KEY").then(|| "secret-value".to_owned())
-        })
+        let resolved = resolve_with(
+            &pool,
+            &SessionChoice::agent("work-claude"),
+            SessionKind::Owner,
+            |name| (name == "FX_TEST_KEY").then(|| "secret-value".to_owned()),
+        )
         .await
         .unwrap();
         assert_eq!(resolved.agent, "claude");
@@ -281,7 +284,9 @@ mod tests {
             model: Some("sonnet-test".into()),
             ..SessionChoice::agent("work-claude")
         };
-        let resolved = resolve_with(&pool, &chosen, SessionKind::Owner, |_| None).await.unwrap();
+        let resolved = resolve_with(&pool, &chosen, SessionKind::Owner, |_| None)
+            .await
+            .unwrap();
         assert_eq!(
             resolved.model.as_deref(),
             Some("sonnet-test"),
@@ -331,9 +336,14 @@ mod tests {
             None,
         )
         .await;
-        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), SessionKind::Owner, |_| None)
-            .await
-            .unwrap();
+        let resolved = resolve_with(
+            &pool,
+            &SessionChoice::agent("work-claude"),
+            SessionKind::Owner,
+            |_| None,
+        )
+        .await
+        .unwrap();
         assert_eq!(resolved.args, ["--add-dir", "/srv/shared", "--verbose"]);
     }
 }

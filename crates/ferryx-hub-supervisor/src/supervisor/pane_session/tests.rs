@@ -404,7 +404,10 @@ async fn a_channel_session_is_refused_for_an_agent_that_would_load_the_owners_co
         .await
         .unwrap_err();
 
-    assert_eq!(refused.code, crate::supervisor::pane_host::AGENT_UNSUPPORTED);
+    assert_eq!(
+        refused.code,
+        crate::supervisor::pane_host::AGENT_UNSUPPORTED
+    );
     assert!(rig.host.state().launches.is_empty());
     let row = rig.sessions.load("channel:C1").await.unwrap();
     assert_eq!(row.state, SessionState::Refused);
@@ -435,7 +438,10 @@ async fn a_channel_session_never_runs_the_owners_registered_harness() {
         .await
         .unwrap_err();
 
-    assert_eq!(refused.code, crate::supervisor::registered_harness::HARNESS_REFUSED);
+    assert_eq!(
+        refused.code,
+        crate::supervisor::registered_harness::HARNESS_REFUSED
+    );
     assert!(rig.host.state().launches.is_empty());
     let row = rig.sessions.load("channel:C1").await.unwrap();
     assert_eq!(row.state, SessionState::Refused);
@@ -466,7 +472,10 @@ async fn every_channel_session_works_in_a_private_folder_of_its_own() {
     assert_ne!(first, second, "no two sessions share a folder");
     for folder in [&first, &second] {
         let folder = std::path::Path::new(folder);
-        assert!(folder.starts_with(&shared) && folder != shared, "{folder:?}");
+        assert!(
+            folder.starts_with(&shared) && folder != shared,
+            "{folder:?}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -481,6 +490,9 @@ async fn every_channel_session_works_in_a_private_folder_of_its_own() {
         .iter()
         .map(|launch| launch.cwd.clone())
         .collect();
-    assert!(launched.contains(&first) && launched.contains(&second), "{launched:?}");
+    assert!(
+        launched.contains(&first) && launched.contains(&second),
+        "{launched:?}"
+    );
     assert_eq!(rig.sessions.load("default").await.unwrap().cwd, owner_cwd);
 }

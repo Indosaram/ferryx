@@ -252,7 +252,11 @@ mod tests {
     fn owner_folder(owner: &Path) {
         std::fs::create_dir_all(owner.join("extensions")).unwrap();
         std::fs::create_dir_all(owner.join("skills/mine")).unwrap();
-        std::fs::write(owner.join("auth.json"), r#"{"anthropic":{"type":"oauth","access":"a","refresh":"r1","expires":1000}}"#).unwrap();
+        std::fs::write(
+            owner.join("auth.json"),
+            r#"{"anthropic":{"type":"oauth","access":"a","refresh":"r1","expires":1000}}"#,
+        )
+        .unwrap();
         std::fs::write(owner.join("models.json"), r#"{"providers":{}}"#).unwrap();
         std::fs::write(
             owner.join("mcp.json"),

@@ -16,13 +16,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ferryx_hub::supervisor::orchestration::McpServer;
 use ferryx_hub::supervisor::pane_host::{
     self, AgentMemory, GuardContext, PaneLaunch, PaneLauncher, PaneRole,
 };
+use ferryx_hub_runtime::hub_runtime::agent_home::AGENT_HOME_DIR;
 use ferryx_hub_runtime::hub_runtime::pane_profile;
 use ferryx_hub_supervisor::supervisor::pane_host::tests::FakeHost;
-use ferryx_hub::supervisor::orchestration::McpServer;
-use ferryx_hub_runtime::hub_runtime::agent_home::AGENT_HOME_DIR;
 use ferryx_terminal_runtime::launch_startup::{
     launch_capability_for_agent, translate_launch_profile,
 };
@@ -110,7 +110,11 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
         env: Vec::new(),
     }];
     let (channel_args, channel_env) = maho_launch(&channel);
-    let mut owner_work = launch(&root.path().join("repo"), PaneRole::Worker, AgentMemory::Folder);
+    let mut owner_work = launch(
+        &root.path().join("repo"),
+        PaneRole::Worker,
+        AgentMemory::Folder,
+    );
     owner_work.mcp_servers = channel.mcp_servers.clone();
     let (owner_args, owner_env) = maho_launch(&owner_work);
     pane_host::install(None);
@@ -138,8 +142,16 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
     let private = role_root.join(AGENT_HOME_DIR).join("maho");
     let owner_agent = ferryx_hub::meta::supervisor::agent_dir().expect("the owner's agent folder");
     let folder = |name: &str| channel_env.get(name).map(PathBuf::from);
-    for name in ["MAHO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
-        assert_eq!(folder(name), Some(private.clone()), "{name}: {channel_env:?}");
+    for name in [
+        "MAHO_CODING_AGENT_DIR",
+        "SENPI_CODING_AGENT_DIR",
+        "PI_CODING_AGENT_DIR",
+    ] {
+        assert_eq!(
+            folder(name),
+            Some(private.clone()),
+            "{name}: {channel_env:?}"
+        );
     }
     assert_eq!(
         folder("MAHO_CODING_AGENT_SESSION_DIR"),
@@ -154,7 +166,12 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
         "{channel_args:?}"
     );
     // The owner's own work keeps his configuration.
-    assert!(!owner_env.contains_key("MAHO_CODING_AGENT_DIR"), "{owner_env:?}");
-    assert!(!owner_args.iter().any(|arg| arg == "--no-approve"), "{owner_args:?}");
+    assert!(
+        !owner_env.contains_key("MAHO_CODING_AGENT_DIR"),
+        "{owner_env:?}"
+    );
+    assert!(
+        !owner_args.iter().any(|arg| arg == "--no-approve"),
+        "{owner_args:?}"
+    );
 }
-
