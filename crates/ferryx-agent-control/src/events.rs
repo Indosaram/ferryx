@@ -630,6 +630,9 @@ struct SessionInputs {
     marks: VecDeque<(u64, Option<String>)>,
     /// Highest mark that fell out of `marks`.
     evicted_through: u64,
+    /// The marks of `marks` that answered an open prompt: such keys continue the turn that
+    /// asked, they start none.
+    answers: VecDeque<u64>,
     /// The newest mark of any request, raw keys included. Never evicted.
     last: Option<LastMark>,
 }
@@ -1970,19 +1973,30 @@ impl AgentEventBus {
         let Some(session) = ledger.sessions.get_mut(session_id) else {
             return;
         };
-        let Some(last) = session.last else {
-            return;
-        };
+        // Its own input is the newest, or only answers to the prompt its turn opened followed it
+        // (sps-fix3-queue, nirvana g1-q: the hub's answer "g1-q-answer" stayed the newest mark
+        // and held the next message `AGENT_BUSY` for ever).
         let own = session
             .marks
             .iter()
-            .any(|(mark, id)| *mark == last.mark && id.as_deref() == Some(request_id));
+            .rev()
+            .find(|(mark, _)| !session.answers.contains(mark))
+            .is_some_and(|(_, id)| id.as_deref() == Some(request_id));
         if own {
             session.last = None;
         }
     }
 
     pub fn note_input(&self, session_id: &str, request_id: Option<&str>) {
+        self.mark_input(session_id, request_id, false);
+    }
+
+    /// [`Self::note_input`] for the keys that answer a prompt open in `session_id`.
+    pub fn note_answer_input(&self, session_id: &str, request_id: &str) {
+        self.mark_input(session_id, Some(request_id), true);
+    }
+
+    fn mark_input(&self, session_id: &str, request_id: Option<&str>, answer: bool) {
         let at = tokio::time::Instant::now();
         let mark = {
             let mut guard = self.inputs.lock();
@@ -1993,11 +2007,16 @@ impl AgentEventBus {
             session
                 .marks
                 .push_back((mark, request_id.map(str::to_string)));
+            if answer {
+                session.answers.push_back(mark);
+            }
             while session.marks.len() > INPUT_MARKS_PER_SESSION {
                 if let Some((evicted, _)) = session.marks.pop_front() {
                     session.evicted_through = session.evicted_through.max(evicted);
                 }
             }
+            let through = session.evicted_through;
+            session.answers.retain(|kept| *kept > through);
             session.last = Some(LastMark {
                 mark,
                 at,
@@ -3684,6 +3703,30 @@ mod tests {
         bus.note_input("pane", Some("first"));
         bus.note_input("pane", None);
         bus.note_input_answered("pane", "first");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
+    }
+
+    /// sps-fix3-queue, nirvana g1-q: the hub answered maho's question under "g1-q-answer"; the
+    /// transcript showed g1-q over, but the answer's mark stayed the newest and the next message
+    /// waited `AGENT_BUSY` for ever.
+    #[tokio::test(start_paused = true)]
+    async fn answers_to_its_prompt_do_not_keep_an_answered_turn_s_input_open() {
+        let bus = AgentEventBus::new(8);
+        let horizon = std::time::Duration::from_secs(3);
+        bus.note_input("pane", Some("g1-q"));
+        bus.note_answer_input("pane", "g1-q-answer");
+        bus.note_answer_input("pane", "g1-q-answer");
+        tokio::time::advance(horizon * 2).await;
+        assert!(!bus.input_observed("pane", 0, horizon));
+        bus.note_input_answered("pane", "g1-q");
+        assert!(bus.input_observed("pane", 0, horizon), "the answers continued g1-q's turn");
+
+        // Keys that are not an answer may start a turn of their own.
+        bus.note_input("pane", Some("next"));
+        bus.note_answer_input("pane", "next-answer");
+        bus.note_input("pane", None);
+        bus.note_input_answered("pane", "next");
         tokio::time::advance(horizon * 2).await;
         assert!(!bus.input_observed("pane", 0, horizon));
     }

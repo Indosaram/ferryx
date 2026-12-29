@@ -4267,7 +4267,8 @@ async fn deliver_durable_answer(
             state_owned.session_backend.as_ref(),
             &state_owned.agent_events,
             &request_id,
-        );
+        )
+        .answering();
         let clock = AuthorizingClock {
             inner: reference_input::SystemReferenceClock,
             auth: Arc::clone(&auth_state),
