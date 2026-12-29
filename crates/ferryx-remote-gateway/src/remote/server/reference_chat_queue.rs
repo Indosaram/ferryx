@@ -363,9 +363,11 @@ async fn apply(
         ReferenceQueueParams::Retry { id } => {
             let owner = session.clone();
             let new_id = request_id.clone();
-            stored(queue, move |queue| queue.retry_unknown(&owner, &id, &new_id, now))
-                .await?
-                .ok_or_else(gone)?;
+            stored(queue, move |queue| {
+                queue.retry_unknown(&owner, &id, &new_id, now)
+            })
+            .await?
+            .ok_or_else(gone)?;
         }
     }
     if changed {

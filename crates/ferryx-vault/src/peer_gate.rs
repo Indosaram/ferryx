@@ -5,7 +5,7 @@
 //! connection here and Ferryx refuses before the broker sees the request.
 
 use keyferryx_core::service::protocol::{Envelope, ErrorBody, Principal, Reply};
-use keyferryx_core::service::{agent, Broker};
+use keyferryx_core::service::{agent, Broker, CallerTrust};
 use std::sync::Arc;
 
 /// What a connection arrived on, as far as finding its process needs.
@@ -28,7 +28,8 @@ pub enum PeerStanding {
     /// It presents a pane's capability without running in that pane: nothing is served.
     Foreign,
     /// It cannot be tied to a pane and is not at a terminal of its own, as a detached child of
-    /// a pane is: without a capability nothing that policy could allow silently is served.
+    /// a pane is: it is served as an unverified caller, so the owner is asked for anything a
+    /// policy would allow silently, unless its capability vouches for it.
     Detached,
     /// A permitted pane, or a process at the owner's own terminal.
     Open,
@@ -45,23 +46,20 @@ pub trait GatedPeer: Send + Sync {
     fn standing(&self, principal: Option<&str>) -> PeerStanding;
 }
 
-/// Methods that release a secret, or list what there is, without asking the owner.
-const SILENT_METHODS: [&str; 8] = [
-    "list_items",
-    "request_lease",
-    "exec",
-    "http_request",
-    "use.http",
-    "use.run",
-    "use.fill",
-    "browser_fill",
-];
+/// Whether nothing at all is served to a connection of this standing.
+fn refuses(standing: PeerStanding) -> bool {
+    matches!(standing, PeerStanding::Barred | PeerStanding::Foreign)
+}
 
-fn refuses(standing: PeerStanding, method: &str, has_capability: bool) -> bool {
+/// How far the broker trusts the connection. A process the daemon cannot tie to a pane is
+/// unproven: a policy `allow` asks the owner for it, and listing what there is needs approval.
+/// A capability it presents still vouches for it (the broker's own rule).
+fn trust(standing: PeerStanding) -> CallerTrust {
     match standing {
-        PeerStanding::Barred | PeerStanding::Foreign => true,
-        PeerStanding::Detached => !has_capability && SILENT_METHODS.contains(&method),
-        PeerStanding::Open => false,
+        PeerStanding::Open => CallerTrust::Verified,
+        PeerStanding::Detached | PeerStanding::Barred | PeerStanding::Foreign => {
+            CallerTrust::Unverified
+        }
     }
 }
 
@@ -106,16 +104,13 @@ pub(crate) async fn handle_line(
         return agent::handle_line(broker, principal, line, transport_token).await;
     };
     let hello = request.method == "hello";
-    let has_capability = !matches!(principal, Principal::Anonymous);
-    if refuses(
-        standing(peer, principal).await,
-        &request.method,
-        has_capability,
-    ) {
+    let standing_now = standing(peer, principal).await;
+    if refuses(standing_now) {
         return denied(request.id);
     }
-    let reply = agent::handle_line(broker, principal, line, transport_token).await;
-    if hello && refuses(standing(peer, principal).await, "hello", true) {
+    let reply =
+        agent::handle_line_as(broker, principal, line, transport_token, trust(standing_now)).await;
+    if hello && refuses(standing(peer, principal).await) {
         *principal = Principal::Anonymous;
         return denied(request.id);
     }

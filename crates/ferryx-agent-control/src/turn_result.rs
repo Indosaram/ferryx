@@ -125,6 +125,8 @@ pub enum LocatedTurn {
         text: String,
         truncated: bool,
         at_ms: u64,
+        /// [`turn_usage`] of the answer's rows.
+        usage: Option<u64>,
     },
     /// No turn can be attributed to this message.
     Uncertain,
@@ -198,7 +200,10 @@ fn same_message(sent: &str, written: &str) -> bool {
     if !words.iter().any(|word| word.starts_with('@')) {
         return false;
     }
-    let mut kept = words.iter().filter(|word| !word.starts_with('@')).peekable();
+    let mut kept = words
+        .iter()
+        .filter(|word| !word.starts_with('@'))
+        .peekable();
     if kept.peek().is_none() {
         return false;
     }
@@ -241,31 +246,58 @@ pub fn locate_turn(
     }
     // A runtime notice can wake the agent after it answered: the answer is the one before it.
     let mut answer = None;
-    let mut newest: Option<&ReferenceTurn> = None;
-    for turn in &turns[index + 1..] {
+    let mut newest: Option<(usize, &ReferenceTurn)> = None;
+    for (offset, turn) in turns[index + 1..].iter().enumerate() {
         match turn.role {
-            ReferenceTurnRole::Assistant => newest = Some(turn),
+            ReferenceTurnRole::Assistant => newest = Some((index + 1 + offset, turn)),
             // Claude's interrupt marker is a user row, not a runtime notice.
             ReferenceTurnRole::User if is_interrupt_marker(turn) => {}
             _ => {
-                answer = newest.take().and_then(closing_answer);
+                answer = newest
+                    .take()
+                    .and_then(|(at, turn)| closing_answer(turn).map(|text| (at, text)));
                 if answer.is_some() {
                     break;
                 }
             }
         }
     }
-    match answer.or_else(|| newest.and_then(closing_answer)) {
-        Some(text) => {
+    let answer = answer.or_else(|| {
+        newest.and_then(|(at, turn)| closing_answer(turn).map(|text| (at, text)))
+    });
+    match answer {
+        Some((at, text)) => {
             let truncated = text.chars().count() > MAX_TURN_RESULT_TEXT_CHARS;
             LocatedTurn::Answer {
                 text: truncate_chars(&text, MAX_TURN_RESULT_TEXT_CHARS),
                 truncated,
                 at_ms,
+                usage: turn_usage(&turns[index + 1..=at]),
             }
         }
         None => LocatedTurn::Open { at_ms },
     }
+}
+
+/// Total tokens the agent spent on one turn: every model call its answer rows record (input,
+/// output and cache), summed. `None` when any of them records none: unknown, never zero.
+fn turn_usage(rows: &[ReferenceTurn]) -> Option<u64> {
+    let mut total = 0u64;
+    let mut calls = 0usize;
+    for row in rows.iter().filter(|row| row.role == ReferenceTurnRole::Assistant) {
+        let usage = row.meta.as_ref()?.usage.as_ref()?;
+        total = [
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(total, u64::saturating_add);
+        calls += 1;
+    }
+    (calls > 0).then_some(total)
 }
 
 /// A turn somebody typed. Runtime notices and task results sit in the user's seat without text.
@@ -427,12 +459,19 @@ pub fn judge_turn(sent: &str, typed: &TypedTurn, evidence: &TurnEvidence<'_>) ->
         }
     }
     if let Some(LocatedTurn::Answer {
-        text, truncated, ..
+        text,
+        truncated,
+        usage,
+        ..
     }) = located
     {
         let closed = ended || !evidence.working || evidence.agent_gone;
         if evidence.end == Some(TurnEnd::Completed) && closed {
-            return TurnVerdict::Settle(TurnResult::Finished { text, truncated });
+            return TurnVerdict::Settle(TurnResult::Finished {
+                text,
+                truncated,
+                usage,
+            });
         }
     }
     if evidence.agent_gone {
@@ -720,79 +759,108 @@ mod tests {
     enum Row<'a> {
         User(&'a str),
         Answer(&'a str),
+        /// An answer whose model call recorded (input, output) tokens.
+        AnswerSpent(&'a str, u64, u64),
         Tool,
+        /// A tool call whose model call recorded (input, output) tokens.
+        ToolSpent(u64, u64),
         Compact,
         Notice,
         Interrupt,
     }
 
-    fn transcript(kind: Kind, rows: &[Row<'_>]) -> Vec<ReferenceTurn> {
+    /// The JSONL records of row `index` of a fixture.
+    fn transcript_lines(kind: Kind, index: usize, row: Row<'_>) -> Vec<Value> {
         let mut lines = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let at = format!("2026-12-29T10:00:{index:02}.000Z");
-            let message = |role: &str, content: Value| {
-                json!({"type": "message", "id": index.to_string(), "timestamp": at,
-                    "message": {"role": role, "content": content}})
+        let at = format!("2026-12-29T10:00:{index:02}.000Z");
+        let message = |role: &str, content: Value| {
+            json!({"type": "message", "id": index.to_string(), "timestamp": at,
+                "message": {"role": role, "content": content}})
+        };
+        let claude = |role: &str, content: Value| {
+            json!({"type": role, "uuid": index.to_string(), "timestamp": at,
+                "message": {"role": role, "content": content}})
+        };
+        let event =
+            |payload: Value| json!({"type": "event_msg", "timestamp": at, "payload": payload});
+        if let Row::AnswerSpent(_, input, output) | Row::ToolSpent(input, output) = row {
+            let plain = match row {
+                Row::AnswerSpent(text, ..) => Row::Answer(text),
+                _ => Row::Tool,
             };
-            let claude = |role: &str, content: Value| {
-                json!({"type": role, "uuid": index.to_string(), "timestamp": at,
-                    "message": {"role": role, "content": content}})
-            };
-            let event =
-                |payload: Value| json!({"type": "event_msg", "timestamp": at, "payload": payload});
-            match (kind, row) {
-                (Kind::Claude, Row::User(text)) => lines.push(claude("user", json!(text))),
-                (Kind::Claude, Row::Answer(text)) => {
-                    lines.push(claude("assistant", json!([{"type": "text", "text": text}])))
-                }
-                (Kind::Claude, Row::Tool) => lines.push(claude(
-                    "assistant",
-                    json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]),
-                )),
-                (Kind::Claude, Row::Compact) => lines.push(json!({"type": "user",
-                    "timestamp": at, "isCompactSummary": true,
-                    "message": {"role": "user", "content": "summary"}})),
-                (Kind::Claude, Row::Interrupt) => lines.push(claude(
-                    "user",
-                    json!([{"type": "text", "text": "[Request interrupted by user]"}]),
-                )),
-                (Kind::Codex, Row::User(text)) => {
-                    lines.push(event(json!({"type": "task_started", "turn_id": at})));
-                    lines.push(event(json!({"type": "user_message", "message": text})));
-                }
-                (Kind::Codex, Row::Answer(text)) => lines.push(event(
-                    json!({"type": "agent_message", "message": text, "phase": "final_answer"}),
-                )),
-                (Kind::Codex, Row::Tool) => lines.push(json!({"type": "response_item",
-                    "timestamp": at, "payload": {"type": "function_call",
-                    "name": "exec_command", "arguments": "{}", "call_id": "c"}})),
-                (Kind::Codex, Row::Compact) => {
-                    lines.push(json!({"type": "compacted", "timestamp": at,
-                        "payload": {"message": "summary"}}));
-                    lines.push(event(json!({"type": "context_compacted"})));
-                }
-                (Kind::Codex, Row::Interrupt) => lines.push(event(
-                    json!({"type": "turn_aborted", "reason": "interrupted"}),
-                )),
-                (_, Row::User(text)) => {
-                    lines.push(message("user", json!([{"type": "text", "text": text}])))
-                }
-                (_, Row::Answer(text)) => lines.push(message(
-                    "assistant",
-                    json!([{"type": "text", "text": text}]),
-                )),
-                (_, Row::Tool) => lines.push(message(
-                    "assistant",
-                    json!([{"type": "toolCall", "id": "t", "name": "bash", "arguments": {}}]),
-                )),
-                (_, Row::Compact) => lines.push(json!({"type": "compaction",
-                    "id": index.to_string(), "timestamp": at, "summary": "summary"})),
-                (_, Row::Notice) => lines.push(json!({"type": "custom_message",
-                    "customType": "system-notice", "timestamp": at, "display": true,
-                    "content": "<system-notice>a task finished</system-notice>"})),
-                (_, Row::Interrupt) => {}
+            let mut written = transcript_lines(kind, index, plain);
+            let usage = json!({"input_tokens": input, "output_tokens": output});
+            if kind == Kind::Codex {
+                written.push(event(json!({"type": "token_count",
+                    "info": {"last_token_usage": usage}})));
+            } else if let Some(last) = written.last_mut() {
+                last["message"]["usage"] = usage;
             }
+            return written;
         }
+        match (kind, row) {
+            (Kind::Claude, Row::User(text)) => lines.push(claude("user", json!(text))),
+            (Kind::Claude, Row::Answer(text)) => {
+                lines.push(claude("assistant", json!([{"type": "text", "text": text}])))
+            }
+            (Kind::Claude, Row::Tool) => lines.push(claude(
+                "assistant",
+                json!([{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]),
+            )),
+            (Kind::Claude, Row::Compact) => lines.push(json!({"type": "user",
+                "timestamp": at, "isCompactSummary": true,
+                "message": {"role": "user", "content": "summary"}})),
+            (Kind::Claude, Row::Interrupt) => lines.push(claude(
+                "user",
+                json!([{"type": "text", "text": "[Request interrupted by user]"}]),
+            )),
+            (Kind::Codex, Row::User(text)) => {
+                lines.push(event(json!({"type": "task_started", "turn_id": at})));
+                lines.push(event(json!({"type": "user_message", "message": text})));
+            }
+            (Kind::Codex, Row::Answer(text)) => lines.push(event(
+                json!({"type": "agent_message", "message": text, "phase": "final_answer"}),
+            )),
+            (Kind::Codex, Row::Tool) => lines.push(json!({"type": "response_item",
+                "timestamp": at, "payload": {"type": "function_call",
+                "name": "exec_command", "arguments": "{}", "call_id": "c"}})),
+            (Kind::Codex, Row::Compact) => {
+                lines.push(json!({"type": "compacted", "timestamp": at,
+                    "payload": {"message": "summary"}}));
+                lines.push(event(json!({"type": "context_compacted"})));
+            }
+            (Kind::Codex, Row::Interrupt) => lines.push(event(
+                json!({"type": "turn_aborted", "reason": "interrupted"}),
+            )),
+            (_, Row::User(text)) => {
+                lines.push(message("user", json!([{"type": "text", "text": text}])))
+            }
+            (_, Row::Answer(text)) => lines.push(message(
+                "assistant",
+                json!([{"type": "text", "text": text}]),
+            )),
+            (_, Row::Tool) => lines.push(message(
+                "assistant",
+                json!([{"type": "toolCall", "id": "t", "name": "bash", "arguments": {}}]),
+            )),
+            (_, Row::Compact) => lines.push(json!({"type": "compaction",
+                "id": index.to_string(), "timestamp": at, "summary": "summary"})),
+            (_, Row::Notice) => lines.push(json!({"type": "custom_message",
+                "customType": "system-notice", "timestamp": at, "display": true,
+                "content": "<system-notice>a task finished</system-notice>"})),
+            (_, Row::Interrupt) => {}
+            // Written above, with their usage.
+            (_, Row::AnswerSpent(..) | Row::ToolSpent(..)) => {}
+        }
+        lines
+    }
+
+    fn transcript(kind: Kind, rows: &[Row<'_>]) -> Vec<ReferenceTurn> {
+        let lines: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(index, row)| transcript_lines(kind, index, *row))
+            .collect();
         let text: Vec<String> = lines.iter().map(Value::to_string).collect();
         dispatch_reference_history(kind, text.join("\n").as_bytes()).expect("fixture parses")
     }
@@ -825,6 +893,7 @@ mod tests {
         TurnVerdict::Settle(TurnResult::Finished {
             text: text.into(),
             truncated: false,
+            usage: None,
         })
     }
 
@@ -909,6 +978,39 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_turn_carries_the_tokens_of_exactly_its_model_calls() {
+        for kind in KINDS {
+            // The earlier turn's calls are not this message's.
+            let rows = [
+                Row::User("earlier"),
+                Row::AnswerSpent("old", 1_000, 1_000),
+                Row::User("go"),
+                Row::ToolSpent(10, 5),
+                Row::AnswerSpent("done", 100, 20),
+            ];
+            let turns = transcript(kind, &rows);
+            let mut after = typed();
+            after.anchor = TurnAnchor::of(&transcript(kind, &rows[..2]), false);
+            assert_eq!(
+                judge_turn("go", &after, &evidence(&turns)),
+                TurnVerdict::Settle(TurnResult::Finished {
+                    text: "done".into(),
+                    truncated: false,
+                    usage: Some(135),
+                }),
+                "{kind:?}"
+            );
+            // A turn whose calls record no usage has none: unknown, not zero.
+            let bare = transcript(kind, &[Row::User("go"), Row::Tool, Row::Answer("done")]);
+            assert_eq!(
+                judge_turn("go", &typed(), &evidence(&bare)),
+                finished("done"),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_slash_command_settles_only_when_its_turn_wrote_no_message() {
         let empty = transcript(Kind::Claude, &[]);
         let mut running = typed();
@@ -933,7 +1035,10 @@ mod tests {
             })
         );
         // A text that only looks like a command and becomes a turn is judged like any other.
-        let prompt = transcript(Kind::Claude, &[Row::User("/hello there"), Row::Answer("hi")]);
+        let prompt = transcript(
+            Kind::Claude,
+            &[Row::User("/hello there"), Row::Answer("hi")],
+        );
         let looks = TurnEvidence {
             slash_command: true,
             ..evidence(&prompt)
@@ -951,7 +1056,10 @@ mod tests {
         // A staged file mention may be rewritten into its path.
         let rewritten = transcript(
             Kind::Claude,
-            &[Row::User("look at /tmp/x/shot.png please"), Row::Answer("seen")],
+            &[
+                Row::User("look at /tmp/x/shot.png please"),
+                Row::Answer("seen"),
+            ],
         );
         assert_eq!(
             judge_turn("look at @shot.png please", &typed(), &evidence(&rewritten)),
@@ -1081,7 +1189,7 @@ mod tests {
         let turns = transcript(Kind::Claude, &[Row::User("go"), Row::Answer(&long)]);
         assert!(matches!(
             judge_turn("go", &typed(), &evidence(&turns)),
-            TurnVerdict::Settle(TurnResult::Finished { text, truncated: true })
+            TurnVerdict::Settle(TurnResult::Finished { text, truncated: true, .. })
                 if text.len() == MAX_TURN_RESULT_TEXT_CHARS
         ));
     }
@@ -1212,7 +1320,9 @@ mod tests {
         store.record(record("r", "", "hi")).expect("spawn retry");
         assert_eq!(store.get("r").expect("held").session_id, "s");
         // Never typed: the same message may go to the pane that replaced its own.
-        store.record(record("r", "t", "hi")).expect("replacement pane");
+        store
+            .record(record("r", "t", "hi"))
+            .expect("replacement pane");
         let held = store.get("r").expect("held");
         assert_eq!((held.session_id.as_str(), &held.settled), ("t", &None));
     }
@@ -1221,7 +1331,9 @@ mod tests {
     fn a_typed_message_never_moves_to_another_pane() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut store = TurnResultStore::open(dir.path().join("turns.json")).expect("open");
-        store.record(typed_record(record("r", "s", "hi"))).expect("typed");
+        store
+            .record(typed_record(record("r", "s", "hi")))
+            .expect("typed");
         assert!(matches!(
             store.record(typed_record(record("r", "t", "hi"))),
             Err(TurnStoreError::RequestConflict)
@@ -1247,7 +1359,10 @@ mod tests {
         let mut again = record("r", "s", "answer");
         again.alias = Some("mail-2".into());
         store.record(again).expect("dispatched again");
-        assert_eq!(store.get("r").expect("held").alias.as_deref(), Some("mail-1"));
+        assert_eq!(
+            store.get("r").expect("held").alias.as_deref(),
+            Some("mail-1")
+        );
     }
 
     #[test]

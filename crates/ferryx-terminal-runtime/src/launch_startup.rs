@@ -45,11 +45,33 @@ pub struct AgentLaunchCapabilityRecord {
     pub read_only: AgentCapabilityEntry,
 }
 
-/// Lookup of per-agent launch capabilities. No agent has a record yet, so every profile is
-/// refused. Join point for `crates/ferryx-agent-detect/src/launch_capabilities.json`: replace
-/// this body with the registry's typed lookup.
-pub fn launch_capability_for_agent(_agent_id: &str) -> Option<AgentLaunchCapabilityRecord> {
-    None
+/// The launch capabilities observed for `agent_id` (an id, alias or command name), from the
+/// agent registry's `launch_capabilities.json`. `None` for an agent never probed, so every
+/// profile it is asked for is refused.
+pub fn launch_capability_for_agent(agent_id: &str) -> Option<AgentLaunchCapabilityRecord> {
+    use ferryx_agent_detect::registry;
+    let id = registry::resolve(agent_id).map_or(agent_id, |spec| spec.id);
+    let observed = registry::launch_capabilities(id)?;
+    let entry = |entry: &registry::LaunchCapabilityEntry| AgentCapabilityEntry {
+        supported: entry.supported,
+        argv: entry.argv.clone(),
+    };
+    Some(AgentLaunchCapabilityRecord {
+        per_launch_mcp: entry(&observed.per_launch_mcp),
+        instructions: entry(&observed.instructions),
+        read_only: entry(&observed.read_only),
+    })
+}
+
+/// `argv` with `value` in place of `placeholder`, or after it when the flags name no place.
+fn filled(argv: &[String], placeholder: &str, value: String) -> Vec<String> {
+    if argv.iter().any(|arg| arg == placeholder) {
+        argv.iter()
+            .map(|arg| if arg == placeholder { value.clone() } else { arg.clone() })
+            .collect()
+    } else {
+        argv.iter().cloned().chain(std::iter::once(value)).collect()
+    }
 }
 
 /// Translates a [`LaunchProfile`] into CLI arguments for `agent_id` using `capability`.
@@ -71,8 +93,11 @@ pub fn translate_launch_profile(
         {
             return Err(AGENT_LAUNCH_UNSUPPORTED);
         }
-        args.extend(capability.instructions.argv.iter().cloned());
-        args.push(instructions_file.to_string());
+        args.extend(filled(
+            &capability.instructions.argv,
+            "{instructions}",
+            instructions_file.to_string(),
+        ));
     }
     if !profile.mcp_servers.is_empty() {
         if !capability.per_launch_mcp.supported {
@@ -84,8 +109,11 @@ pub fn translate_launch_profile(
             }
         }
         let path = mcp_config_path.ok_or(AGENT_LAUNCH_UNSUPPORTED)?;
-        args.extend(capability.per_launch_mcp.argv.iter().cloned());
-        args.push(path.to_string_lossy().into_owned());
+        args.extend(filled(
+            &capability.per_launch_mcp.argv,
+            "{mcpConfig}",
+            path.to_string_lossy().into_owned(),
+        ));
     }
     match profile.permission {
         None => {}
@@ -386,6 +414,46 @@ pub fn is_launch_command_installed_in(command: &str, search_paths: &[PathBuf]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maho_launches_from_the_observed_record_and_a_resume_passes_its_flags_again() {
+        let mut worker = profile();
+        worker.permission = None;
+        let record = launch_capability_for_agent("mhc").expect("maho was probed");
+        let mcp = std::env::temp_dir().join("mcp.json");
+        let args = translate_launch_profile("maho", &worker, Some(&record), Some(&mcp))
+            .expect("maho takes MCP and instructions");
+        let instructions = worker.instructions_file.clone().expect("instructions");
+        let mcp = mcp.to_string_lossy().into_owned();
+        // A resume translates the stored profile again: exactly the flags maho needs again.
+        let reapply = ferryx_agent_detect::registry::launch_capabilities("maho")
+            .and_then(|agent| agent.reapply_on_resume.as_ref())
+            .expect("maho resume was probed");
+        let expected: Vec<String> = reapply
+            .argv
+            .iter()
+            .map(|arg| match arg.as_str() {
+                "{mcpConfig}" => mcp.clone(),
+                "{instructions}" => instructions.clone(),
+                other => other.to_string(),
+            })
+            .collect();
+        let mut sorted_args = args.chunks(2).map(<[String]>::to_vec).collect::<Vec<_>>();
+        let mut sorted_expected = expected.chunks(2).map(<[String]>::to_vec).collect::<Vec<_>>();
+        sorted_args.sort();
+        sorted_expected.sort();
+        assert_eq!(sorted_args, sorted_expected);
+        // omo takes no flag that was not observed, and an unknown agent none at all.
+        assert!(launch_capability_for_agent("omo").is_some());
+        assert!(translate_launch_profile(
+            "omo",
+            &worker,
+            launch_capability_for_agent("omo").as_ref(),
+            None
+        )
+        .is_err());
+        assert!(launch_capability_for_agent("no-such-agent").is_none());
+    }
 
     fn profile() -> LaunchProfile {
         LaunchProfile {

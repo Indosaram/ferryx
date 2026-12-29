@@ -306,7 +306,9 @@ pub enum PaneVerdict {
     Suspended,
     Shell,
     /// An agent took the pane and has not yet been seen idle: it accepts no input yet.
-    Booting { registry: Option<String> },
+    Booting {
+        registry: Option<String>,
+    },
     Agent {
         registry: Option<String>,
         conversation: Option<String>,
@@ -380,10 +382,14 @@ impl GateRefusal {
                 "the pane is suspended and reads no input; resume it first. Nothing was typed"
                     .into()
             }
-            Self::Shell => "Chat input cannot be sent to a plain shell; start an agent first".into(),
+            Self::Shell => {
+                "Chat input cannot be sent to a plain shell; start an agent first".into()
+            }
             Self::Booting => "the agent is still starting; nothing was typed".into(),
             Self::PromptOpen(prompt) => {
-                format!("the pane holds an open prompt ({prompt}); answer it first. Nothing was typed")
+                format!(
+                    "the pane holds an open prompt ({prompt}); answer it first. Nothing was typed"
+                )
             }
             Self::Busy => "the agent is working; nothing was typed".into(),
         }

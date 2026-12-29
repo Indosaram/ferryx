@@ -28,7 +28,11 @@ pub fn occupant(
         return PaneOccupant::Unverified;
     };
     if state.terminal_service.remote().contains(session_id)
-        || state.terminal_service.paired().descriptor(session_id).is_some()
+        || state
+            .terminal_service
+            .paired()
+            .descriptor(session_id)
+            .is_some()
     {
         return PaneOccupant::Unverified;
     }

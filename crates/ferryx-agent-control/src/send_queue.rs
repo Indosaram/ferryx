@@ -346,7 +346,8 @@ fn next_queued<'a>(
         return None;
     }
     rows.iter().find(|row| {
-        matches!(row.status, SendStatus::Queued { .. }) && !conversation_changed(row, current, agent)
+        matches!(row.status, SendStatus::Queued { .. })
+            && !conversation_changed(row, current, agent)
     })
 }
 
@@ -891,8 +892,9 @@ impl SendQueueStore {
                 .get(&format!("{ROW_PREFIX}{}", row.request_id))
             {
                 let held = decode(slot)?;
-                return Ok((held.session_id == row.session_id && held.text == row.text)
-                    .then_some(held));
+                return Ok(
+                    (held.session_id == row.session_id && held.text == row.text).then_some(held)
+                );
             }
             // Strictly after the newest row, so messages queued within one millisecond keep
             // their order.
@@ -1739,8 +1741,7 @@ impl SendQueueWorker {
         if row.mode == SendMode::Interrupt && row.interrupt_dispatched_at_ms.is_none() {
             // The interrupt key goes only to an agent that can take it: never to a shell, a
             // booting or stopped agent, or over an open prompt.
-            if let Some(refusal) = self.verdict(row).refusal(delivery::TypingMode::Explicit)
-            {
+            if let Some(refusal) = self.verdict(row).refusal(delivery::TypingMode::Explicit) {
                 let id = row.request_id.clone();
                 let reason = QueueReason::of_gate(&refusal);
                 self.blocking(move |queue| queue.hold(&id, reason, now))
@@ -2747,7 +2748,9 @@ mod tests {
         let mut held = chat("c-old", "maybe typed");
         held.unconfirmed = true;
         queue.enqueue_chat(held, None, 10).unwrap();
-        queue.enqueue_chat(chat("c-now", "urgent"), None, 11).unwrap();
+        queue
+            .enqueue_chat(chat("c-now", "urgent"), None, 11)
+            .unwrap();
         queue.send_now(SESSION, "c-now", 12).unwrap().unwrap();
         fx.read(AgentControlState::Working);
         fx.worker
@@ -2777,7 +2780,9 @@ mod tests {
         let fx = Fixture::at(&clock());
         let queue = fx.worker.store().clone();
         queue.enqueue_chat(chat("c-1", "typing"), None, 10).unwrap();
-        queue.enqueue_chat(chat("c-2", "waiting"), None, 11).unwrap();
+        queue
+            .enqueue_chat(chat("c-2", "waiting"), None, 11)
+            .unwrap();
         queue.begin_dispatch("c-1", 12).unwrap().unwrap();
         fx.fake.alive.store(false, SeqCst);
         fx.worker
@@ -2861,7 +2866,9 @@ mod tests {
             reported: false,
         };
         fx.read(AgentControlState::Idle);
-        queue.enqueue_chat(chat("c-1", "first prompt"), None, 10).unwrap();
+        queue
+            .enqueue_chat(chat("c-1", "first prompt"), None, 10)
+            .unwrap();
         fx.worker
             .drain_sessions([SESSION.to_string()].into_iter().collect())
             .await;

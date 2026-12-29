@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ferryx_agent_control_proto::{LaunchProfile, LaunchRole};
+use ferryx_agent_control_proto::{LaunchPermission, LaunchProfile, LaunchRole};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use parking_lot::RwLock;
 use sha2::{Digest as _, Sha256};
@@ -158,6 +158,10 @@ pub struct PreparedLaunch {
     committed: bool,
     pub args: Vec<String>,
     pub profile: LaunchProfile,
+    /// What the pane's process gets for the profile's variables: `<NAME>_FILE`, the path of a
+    /// file only this user can read that holds the value. Values never enter the process
+    /// environment, which other processes of the same user can read.
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 impl PreparedLaunch {
@@ -290,6 +294,11 @@ impl LaunchProfileStore {
     /// Writes a file only the current user can read, in directories only they can enter.
     fn write<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
         let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+        self.write_bytes(path, &bytes)
+    }
+
+    /// [`Self::write`] of raw bytes.
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         let parent = path
             .parent()
             .ok_or_else(|| "LAUNCH_PROFILE_WRITE: no parent directory".to_string())?;
@@ -301,7 +310,7 @@ impl LaunchProfileStore {
         {
             ferryx_foundation::private_file::private_file(dir)?;
         }
-        write_secret(path, &bytes)
+        write_secret(path, bytes)
     }
 
     /// Names the process whose life the session files follow.
@@ -313,29 +322,44 @@ impl LaunchProfileStore {
         )
     }
 
-    /// The profile a spawn runs with: the requested one, else the one its conversation was
-    /// started with. An unreadable or expired record refuses; it is never "no profile". Blocking.
+    /// The profile a spawn runs with. A conversation started with a profile resumes with that
+    /// one only: a request naming another is refused, so no caller can turn the vault (or any
+    /// other limit) back on, and a read-only one is not resumed at all. A new conversation, or
+    /// one started without a profile, runs with the requested profile. An unreadable or expired
+    /// record refuses; it is never "no profile". Blocking.
     pub fn effective(
         &self,
         startup: Option<&TerminalStartup>,
     ) -> Result<Option<LaunchProfile>, IpcError> {
-        if let Some(profile) = requested_profile(startup) {
-            return Ok(Some(profile.clone()));
-        }
+        let requested = requested_profile(startup);
         let Some((agent, id)) = startup.and_then(conversation_of) else {
-            return Ok(None);
+            return Ok(requested.cloned());
         };
         let path = self.conversations().join(conversation_file(agent, id));
-        match read_json::<ConversationRecord>(&path).map_err(refused)? {
-            Some(record) if record.tombstone => Err(IpcError::new(
-                IpcErrorCode::Custom(LAUNCH_PROFILE_EXPIRED.into()),
-                format!(
-                    "the launch profile of this conversation expired after {} days unused",
-                    RECORD_TTL.as_secs() / 86_400
-                ),
-            )),
-            record => Ok(record.map(|record| record.profile)),
+        let stored = match read_json::<ConversationRecord>(&path).map_err(refused)? {
+            Some(record) if record.tombstone => {
+                return Err(IpcError::new(
+                    IpcErrorCode::Custom(LAUNCH_PROFILE_EXPIRED.into()),
+                    format!(
+                        "the launch profile of this conversation expired after {} days unused",
+                        RECORD_TTL.as_secs() / 86_400
+                    ),
+                ))
+            }
+            Some(record) => record.profile,
+            None => return Ok(requested.cloned()),
+        };
+        if requested.is_some_and(|requested| *requested != stored) {
+            return Err(refused(
+                "this conversation resumes only with the launch profile it was started with".into(),
+            ));
         }
+        if stored.permission == Some(LaunchPermission::ReadOnly) {
+            return Err(refused(
+                "a conversation started read-only cannot be resumed; start a new one".into(),
+            ));
+        }
+        Ok(Some(stored))
     }
 
     /// Translates `profile` for `agent_id` and writes the pane's files. Refused before anything
@@ -346,6 +370,12 @@ impl LaunchProfileStore {
         profile: LaunchProfile,
         capability: Option<&AgentLaunchCapabilityRecord>,
     ) -> Result<PreparedLaunch, IpcError> {
+        if profile.permission == Some(LaunchPermission::ReadOnly) && !profile.mcp_servers.is_empty() {
+            // An MCP tool can write whatever the agent itself may not.
+            return Err(refused(
+                "a read-only launch profile cannot add MCP tools".into(),
+            ));
+        }
         let record = uuid::Uuid::new_v4().to_string();
         let dir = self.session_dir(&record);
         let mcp = dir.join("mcp.json");
@@ -355,12 +385,22 @@ impl LaunchProfileStore {
             translate_launch_profile(agent_id, &profile, capability, Some(&mcp))
                 .map_err(|_| refused(format!("{agent_id} cannot start with this launch profile")))?
         };
+        let env = profile
+            .env
+            .keys()
+            .enumerate()
+            .map(|(index, key)| {
+                let path = dir.join("env").join(format!("value-{index}"));
+                (format!("{key}_FILE"), path.to_string_lossy().into_owned())
+            })
+            .collect();
         let prepared = PreparedLaunch {
             store: self.clone(),
             record,
             committed: false,
             args,
             profile,
+            env,
         };
         // Before any secret: a crash from here on leaves files a later boot can attribute.
         self.write_marker(&prepared.record, std::process::id())
@@ -368,6 +408,10 @@ impl LaunchProfileStore {
         let profile = &prepared.profile;
         self.write(&dir.join("profile.json"), profile)
             .map_err(refused)?;
+        for (index, value) in profile.env.values().enumerate() {
+            self.write_bytes(&dir.join("env").join(format!("value-{index}")), value.as_bytes())
+                .map_err(refused)?;
+        }
         if !profile.mcp_servers.is_empty() {
             let servers: serde_json::Map<String, serde_json::Value> = profile
                 .mcp_servers

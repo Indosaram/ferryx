@@ -192,8 +192,9 @@ pub fn apply_vault_env(cmd: &mut CommandBuilder, vault_env: Option<&VaultSession
     cmd.env("KEYFERRYX_SESSION_TOKEN", &env.token);
 }
 
-/// The environment of a pane started with a launch profile: its own variables, and without vault
-/// access none of the broker variables the daemon's environment may carry.
+/// The environment of a pane started with a launch profile: its own variables (for a profile's
+/// values, the `<NAME>_FILE` paths of their private files), and without vault access none of
+/// the broker variables the daemon's environment may carry.
 pub fn apply_profile_env(
     cmd: &mut CommandBuilder,
     vault: bool,

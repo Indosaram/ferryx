@@ -39,10 +39,15 @@ pub enum TurnResult {
     Running,
     /// The turn finished and the correlated final assistant text was read from the transcript.
     /// `truncated` says the reply was longer than [`MAX_TURN_RESULT_TEXT_CHARS`] and was cut.
+    /// `usage` is the total tokens of exactly this turn (every model call, input, output and
+    /// cache), as its transcript records them; absent when the transcript records none for a
+    /// call, or the peer predates it. Absent is unknown, never zero.
     Finished {
         text: String,
         #[serde(default)]
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<u64>,
     },
     /// The turn failed (e.g. `AGENT_EXITED`, `PROVIDER_ERROR`, `QUOTA_EXCEEDED`).
     Failed { code: String, message: String },
@@ -107,10 +112,22 @@ mod tests {
         let finished = TurnResult::Finished {
             text: "hello".to_string(),
             truncated: false,
+            usage: None,
         };
         let json = serde_json::to_value(&finished).unwrap();
         assert_eq!(json["status"], "finished");
         assert_eq!(json["text"], "hello");
+        // Unknown usage is left out, so an older reader sees the same shape; a known one is sent.
+        assert!(json.get("usage").is_none());
+        let spent = TurnResult::Finished {
+            text: "hello".to_string(),
+            truncated: false,
+            usage: Some(1_234),
+        };
+        assert_eq!(serde_json::to_value(&spent).unwrap()["usage"], 1_234);
+        let older: TurnResult =
+            serde_json::from_str(r#"{"status":"finished","text":"hi"}"#).unwrap();
+        assert!(matches!(older, TurnResult::Finished { usage: None, .. }));
 
         let failed = TurnResult::Failed {
             code: TURN_RESULT_AGENT_EXITED_CODE.to_string(),
@@ -143,6 +160,7 @@ mod tests {
             result: TurnResult::Finished {
                 text: "done".to_string(),
                 truncated: true,
+                usage: Some(42),
             },
         };
         let raw = serde_json::to_string(&ev).unwrap();

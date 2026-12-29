@@ -1215,11 +1215,9 @@ pub async fn reference_chat_submit_with_clock(
         .filter(|value| !value.is_empty());
     // Judged now for a prompt answer the client can show at once; the typing gate judges the
     // pane again under its input step, right before the first byte.
-    if let Err(error) = agent_control_service::typing_gate::refuse_no_agent(
-        &state,
-        &session_id,
-        explicit_registry,
-    ) {
+    if let Err(error) =
+        agent_control_service::typing_gate::refuse_no_agent(&state, &session_id, explicit_registry)
+    {
         return reference_chat_result_failure(&body.request_id, &error);
     }
     let remote_turn = request_is_remote_device(&headers);

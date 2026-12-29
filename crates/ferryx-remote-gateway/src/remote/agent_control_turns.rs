@@ -35,7 +35,6 @@ const PROMPT_NOT_DELIVERED: &str = "PROMPT_NOT_DELIVERED";
 /// Why a message recorded by an earlier daemon run cannot be told apart from a later one.
 const INTERRUPTED_BY_RESTART: &str = "the daemon restarted while the message was being delivered";
 
-
 /// How many newest turn boundaries are read to find a message's turn.
 const TRANSCRIPT_TURNS: usize = 64;
 
@@ -913,7 +912,10 @@ async fn read_anchor(
         }) => TurnAnchor::of(&page.turns, page.has_more),
         Ok(_) => TurnAnchor::Unread,
         Err(_) => {
-            tracing::warn!(session_id, "the transcript was not read in time; the turn is unanchored");
+            tracing::warn!(
+                session_id,
+                "the transcript was not read in time; the turn is unanchored"
+            );
             TurnAnchor::Unread
         }
     }

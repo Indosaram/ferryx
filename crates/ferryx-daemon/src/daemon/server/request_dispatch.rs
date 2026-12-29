@@ -100,8 +100,9 @@ impl DaemonServer {
             .await
     }
 
-    /// The requests a vault-off pane may make: its own agent hooks, asks and mail, reading the
-    /// session list, spawning children (vault-off themselves) and driving vault-off panes.
+    /// The requests a vault-off pane may make: its own agent hooks and asks, reading the session
+    /// list, spawning children (vault-off themselves) and reading and driving vault-off panes.
+    /// Never the owner's memory, mail or browser, and never another pane's screen or replies.
     pub fn open_to_vault_barred(&self, request: &DaemonRequest) -> bool {
         use crate::agent_control::AgentControlOp as Op;
         let barred = |id: &str| self.session_service.launch_profile_store().is_barred(id);
@@ -116,9 +117,6 @@ impl DaemonServer {
             | DaemonRequest::ListSessionSummaries
             | DaemonRequest::DescribeLiveSessions
             | DaemonRequest::DirectPathStatus
-            | DaemonRequest::AgentMemoryBlock { .. }
-            | DaemonRequest::Mail { .. }
-            | DaemonRequest::Browser { .. }
             | DaemonRequest::WorkloadWindowAcquire { .. }
             | DaemonRequest::WorkloadWindowRelease { .. } => true,
             DaemonRequest::AgentControl {
@@ -126,18 +124,20 @@ impl DaemonServer {
                 request,
                 ..
             } => match request {
-                Op::List
-                | Op::Read { .. }
-                | Op::Wait { .. }
-                | Op::WaitMulti { .. }
-                | Op::Spawn { .. }
-                | Op::Ask(_) => true,
-                Op::Send { session_id, .. }
+                Op::List | Op::Spawn { .. } | Op::Ask(_) => true,
+                Op::WaitMulti { session_ids, .. } => session_ids.iter().all(|id| barred(id)),
+                Op::Read { session_id }
+                | Op::Wait { session_id, .. }
+                | Op::Send { session_id, .. }
                 | Op::Deliver { session_id, .. }
                 | Op::Answer { session_id, .. }
                 | Op::Stop { session_id, .. } => barred(session_id),
                 _ => false,
             },
+            // The owner's memory, mail and browser, whichever pane the request names.
+            DaemonRequest::AgentMemoryBlock { .. }
+            | DaemonRequest::Mail { .. }
+            | DaemonRequest::Browser { .. } => false,
             _ => request_session_id(request).is_some_and(barred),
         }
     }
@@ -163,7 +163,6 @@ impl DaemonServer {
         // awareness (`SetAppSeen(Aware)`) before opening `SubscribeRemoteEvents`. An attached
         // desktop that never announced lock support counts as `Old` regardless of bundled version.
         let mut announced_profile_lock = false;
-        let mut vault_barred = None;
         // Set once the connection has presented this boot's transport token. Unix inherits the
         // socket's ownership boundary and never needs the check.
         #[cfg(not(unix))]
@@ -296,17 +295,11 @@ impl DaemonServer {
                     };
                     // A vault-off pane gets only what an agent needs for its own work: anything
                     // else could type into a permitted pane, read its screen or hand this pane
-                    // a credential. A connection's process does not change, so it is read once.
-                    let barred = match vault_barred {
-                        Some(barred) => barred,
-                        None => {
-                            let barred = self.peer_is_vault_barred(origin).await;
-                            vault_barred = Some(barred);
-                            barred
-                        }
-                    };
-                    let vault_refused = barred
-                        && matches!(req.as_ref(), Ok(request) if !self.open_to_vault_barred(request));
+                    // a credential. Standing is read for every request that is not open to such
+                    // a pane anyway: a pane can be barred (or its process re-parented into one)
+                    // after the connection opened.
+                    let vault_refused = matches!(req.as_ref(), Ok(request) if !self.open_to_vault_barred(request))
+                        && self.peer_is_vault_barred(origin).await;
                     let peer_refusal = if vault_refused {
                         Some(DaemonResponse::Error {
                             code: Some("denied".into()),

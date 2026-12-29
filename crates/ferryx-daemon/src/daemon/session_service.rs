@@ -5856,7 +5856,7 @@ impl DaemonSessionService {
                 }
                 cmd.env("PROMPT_EOL_MARK", "");
                 if let Some(prepared) = &prepared_profile {
-                    crate::terminal::pty::apply_profile_env(&mut cmd, vault_allowed, &prepared.profile.env);
+                    crate::terminal::pty::apply_profile_env(&mut cmd, vault_allowed, &prepared.env);
                 } else if !vault_allowed {
                     crate::terminal::pty::apply_profile_env(&mut cmd, false, &Default::default());
                 }

@@ -85,6 +85,75 @@ fn a_resume_gets_the_same_profile_and_argv_after_the_session_ended() {
 }
 
 #[test]
+fn profile_values_reach_the_pane_only_through_private_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store(&dir);
+    let prepared = launch(&store);
+    assert!(!prepared.env.contains_key("MODE"));
+    assert!(!prepared.env.values().any(|value| value.contains("env-secret")));
+    let file = PathBuf::from(prepared.env.get("MODE_FILE").expect("a file for MODE"));
+    assert_eq!(std::fs::read_to_string(&file).expect("value"), "env-secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o077, 0, "only the owner may read it");
+    }
+}
+
+#[test]
+fn a_resume_never_takes_another_profile_and_never_resumes_read_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = store(&dir);
+    let stored = launch(&store).commit(None).expect("commit");
+    store
+        .bind(&stored.record, "claude", "conversation-1")
+        .expect("bind");
+    // The same profile again is fine; any other, a vault turned back on included, is refused.
+    assert_eq!(
+        store
+            .effective(Some(&resume("claude", Some(profile()))))
+            .expect("same profile"),
+        Some(profile())
+    );
+    let mut other = profile();
+    other.vault = false;
+    assert!(store.effective(Some(&resume("claude", Some(other)))).is_err());
+
+    let read_only = LaunchProfile {
+        mcp_servers: Vec::new(),
+        permission: Some(LaunchPermission::ReadOnly),
+        ..profile()
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = self::store(&dir);
+    let can_read_only = AgentLaunchCapabilityRecord {
+        read_only: AgentCapabilityEntry {
+            supported: true,
+            argv: vec!["--permission-mode".into(), "plan".into()],
+        },
+        ..record()
+    };
+    let stored = store
+        .prepare("claude", read_only, Some(&can_read_only))
+        .expect("read-only launch")
+        .commit(None)
+        .expect("commit");
+    store
+        .bind(&stored.record, "claude", "conversation-1")
+        .expect("bind");
+    assert!(store.effective(Some(&resume("claude", None))).is_err());
+    // Read-only with MCP tools is refused before anything is written.
+    let with_tools = LaunchProfile {
+        permission: Some(LaunchPermission::ReadOnly),
+        ..profile()
+    };
+    assert!(store
+        .prepare("claude", with_tools, Some(&can_read_only))
+        .is_err());
+}
+
+#[test]
 fn an_alias_or_command_name_reads_the_record_of_its_agent() {
     for (written, read) in [
         ("maho", "mhc"),
