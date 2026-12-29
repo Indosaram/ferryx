@@ -141,6 +141,32 @@ fn spawn_failures_are_classified_not_all_invalid() {
     );
     let handover = wire(SpawnError::Other(SPAWN_REFUSED_HANDOVER.into()));
     assert_eq!(handover.wire, "HANDOVER_BUSY");
+    // Role pane refusals and the vault-off mark refusal keep their typed codes; on 4f796d862
+    // they all read INVALID_REQUEST on the agent-control route.
+    let custom = |code: &str| {
+        wire(SpawnError::Structured(
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::Custom(code.into()),
+                "refused".into(),
+            ),
+        ))
+    };
+    use ferryx_foundation::role_pane_codes as role;
+    let hub_only = custom(role::ROLE_PANE_HUB_ONLY);
+    assert_eq!(
+        (hub_only.code, hub_only.wire),
+        (ScopeErrorCode::Forbidden, role::ROLE_PANE_HUB_ONLY)
+    );
+    for code in [
+        role::ROLE_PANE_STANDBY,
+        role::ROLE_PANE_SURVIVOR,
+        role::ROLE_PANE_CLAIMED,
+        role::ROLE_PANE_BACKOFF,
+        role::ROLE_PANE_UNKNOWN_EXIT,
+        crate::terminal::pty::VAULT_OFF_UNMARKABLE,
+    ] {
+        assert_eq!(custom(code).wire, code);
+    }
     let reused = wire(SpawnError::Other(format!(
         "clientRequestId 'r' {SPAWN_REQUEST_REUSED}"
     )));

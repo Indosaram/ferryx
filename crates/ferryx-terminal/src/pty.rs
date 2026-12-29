@@ -322,17 +322,20 @@ fn mark_vault_off(cmd: &mut CommandBuilder) -> Result<(), String> {
     ));
     #[cfg(target_os = "linux")]
     cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(
-        vault_off_cgroup().ok_or_else(|| VAULT_OFF_UNMARKABLE.to_string())?,
+        vault_off_cgroup().ok_or_else(|| VAULT_OFF_UNMARKABLE_REASON.to_string())?,
     )));
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = cmd;
     Ok(())
 }
 
+/// The refusal code of a pane without vault access that cannot be given its mark.
+pub const VAULT_OFF_UNMARKABLE: &str = "VAULT_OFF_UNMARKABLE";
+
 /// Why a pane without vault access is not started on a Linux host where the daemon cannot give it
 /// a cgroup of its own.
 #[cfg(target_os = "linux")]
-pub const VAULT_OFF_UNMARKABLE: &str = "VAULT_OFF_UNMARKABLE: a pane without vault access needs a cgroup of its own, and this daemon may not create one below its cgroup (no cgroup v2, or a cgroup tree it may not write, as under WSL without systemd or in a container); run the daemon as the Ferryx systemd user unit";
+const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access needs a cgroup of its own, and this daemon may not create one below its cgroup (no cgroup v2, or a cgroup tree it may not write, as under WSL without systemd or in a container); run the daemon as the Ferryx systemd user unit";
 
 /// A new, empty cgroup v2 directory below this process's own one, which this process may move a
 /// child into, or `None` when it may not (no cgroup v2, a cgroup tree it may not write, as in many
@@ -700,7 +703,10 @@ mod vault_env_tests {
             .openpty(portable_pty::PtySize::default())
             .expect("a pty");
         let mut cmd = CommandBuilder::new("/bin/true");
-        let missing = tempfile::tempdir().expect("a temp dir").path().join("not-a-cgroup");
+        let missing = tempfile::tempdir()
+            .expect("a temp dir")
+            .path()
+            .join("not-a-cgroup");
         cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(
             missing,
         )));

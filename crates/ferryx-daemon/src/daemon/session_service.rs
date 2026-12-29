@@ -567,6 +567,34 @@ pub const SPAWN_REFUSED_HANDOVER: &str =
 /// The tail of a spawn refused because its client request id already names a different spawn.
 pub const SPAWN_REQUEST_REUSED: &str = "was reused with a different spawn request";
 
+/// The typed refusal of a pane without vault access that cannot be given its mark.
+fn vault_off_unmarkable(reason: String) -> SpawnError {
+    SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
+        ferryx_foundation::ipc_error::IpcErrorCode::Custom(
+            crate::terminal::pty::VAULT_OFF_UNMARKABLE.into(),
+        ),
+        reason,
+    ))
+}
+
+/// The role pane refusal code `code` names, as the constant the daemon refuses with.
+fn role_pane_code(code: &str) -> Option<&'static str> {
+    use ferryx_foundation::role_pane_codes::{
+        ROLE_PANE_BACKOFF, ROLE_PANE_CLAIMED, ROLE_PANE_HUB_ONLY, ROLE_PANE_STANDBY,
+        ROLE_PANE_SURVIVOR, ROLE_PANE_UNKNOWN_EXIT,
+    };
+    [
+        ROLE_PANE_STANDBY,
+        ROLE_PANE_SURVIVOR,
+        ROLE_PANE_CLAIMED,
+        ROLE_PANE_HUB_ONLY,
+        ROLE_PANE_BACKOFF,
+        ROLE_PANE_UNKNOWN_EXIT,
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+}
+
 /// Why agent control could not open a pane: the scope code, the wire code the caller sees
 /// The typed refusal for one spawn failure, classified like `spawn_machine` classifies them,
 /// so a draining daemon, a handover or a reused request id is never an invalid request.
@@ -615,6 +643,29 @@ pub fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
                     crate::terminal::launch_startup::LAUNCH_PROFILE_HUB_ONLY,
                     error.message,
                 )
+            }
+            ferryx_foundation::ipc_error::IpcErrorCode::Custom(code)
+                if code == crate::terminal::pty::VAULT_OFF_UNMARKABLE =>
+            {
+                failure(
+                    ScopeErrorCode::Unsupported,
+                    crate::terminal::pty::VAULT_OFF_UNMARKABLE,
+                    error.message,
+                )
+            }
+            // A role pane refusal keeps its own code: the hub decides by it whether to resume
+            // later, and a refused caller is told it may not start a role pane at all. Collapsed
+            // into INVALID_REQUEST, the agent-control route lost all of them.
+            ferryx_foundation::ipc_error::IpcErrorCode::Custom(code)
+                if role_pane_code(&code).is_some() =>
+            {
+                let wire = role_pane_code(&code).unwrap_or_default();
+                let scope = if wire == ferryx_foundation::role_pane_codes::ROLE_PANE_HUB_ONLY {
+                    ScopeErrorCode::Forbidden
+                } else {
+                    ScopeErrorCode::RequestConflict
+                };
+                failure(scope, wire, error.message)
             }
             _ => failure(
                 ScopeErrorCode::InvalidRequest,
@@ -6154,10 +6205,10 @@ impl DaemonSessionService {
                         crate::terminal::pty::keep_only_neutral_owner_env(&mut cmd);
                     }
                     crate::terminal::pty::apply_profile_env(&mut cmd, vault_allowed, &prepared.env)
-                        .map_err(SpawnError::Other)?;
+                        .map_err(vault_off_unmarkable)?;
                 } else if !vault_allowed {
                     crate::terminal::pty::apply_profile_env(&mut cmd, false, &Default::default())
-                        .map_err(SpawnError::Other)?;
+                        .map_err(vault_off_unmarkable)?;
                 }
                 cmd.cwd(normalize_process_cwd(&resolved_cwd));
 

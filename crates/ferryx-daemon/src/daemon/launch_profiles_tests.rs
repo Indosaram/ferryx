@@ -574,9 +574,14 @@ fn a_successor_finds_a_vault_off_panes_job_by_its_recorded_name() {
     assert_ne!(assigned, 0);
     let pid = pane.id();
     let record = store.barred_file("vault-off-pane");
-    store.write_bytes(&record.with_extension("job"), name.as_bytes()).unwrap();
     store
-        .write(&record, &(pid, ferryx_foundation::util::process_start_time(pid)))
+        .write_bytes(&record.with_extension("job"), name.as_bytes())
+        .unwrap();
+    store
+        .write(
+            &record,
+            &(pid, ferryx_foundation::util::process_start_time(pid)),
+        )
         .unwrap();
 
     store.sweep();
