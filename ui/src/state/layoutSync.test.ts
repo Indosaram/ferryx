@@ -1610,6 +1610,42 @@ describe("layouts that converge", () => {
     one.loop.stop();
   });
 
+  it.each([["just opened", false], ["opened long ago", true]])(
+    "keeps the tab and split of a pane, %s, while its id is not known at the first document",
+    async (_, unclaimed) => {
+      const owner = ownerMock();
+      const list = listingOf(owner, new Set(["a", "fresh"]));
+      const ownerSessions = async () => {
+        const listing = list(true);
+        return { ...listing, rows: listing.rows.map((item) => ({ ...item, unclaimed })) };
+      };
+      const tabWith = (fresh: string) =>
+        paneTab("split", split({ type: "leaf", leafId: "leaf-fresh", backendSessionId: fresh }, pane("a")));
+      const window = windowOn(owner, [tabWith("daemon-session:fresh")], undefined, { ownerSessions, placesTabless: () => true });
+      void window.loop.start();
+      await settle();
+      expect(window.shown.tabs.map((tab) => tab.id)).toEqual(["tab-split"]);
+      window.edit([tabWith("fresh")]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(owner.stored().tabs).toEqual([tabWith("fresh")]);
+      expect(window.shown.tabs).toEqual([tabWith("fresh")]);
+      window.loop.stop();
+    },
+  );
+
+  it("gives a new pane that no desktop publishes a tab in the first document after the wait", async () => {
+    const owner = ownerMock();
+    const list = listingOf(owner, new Set(["fresh"]));
+    const window = windowOn(owner, [], undefined, { ownerSessions: async () => list(true), placesTabless: () => true });
+    void window.loop.start();
+    await settle();
+    expect(owner.stored().revision).toBe(0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab:owner-fresh"]);
+    expect(window.shown.tabs).toEqual(owner.stored().tabs);
+    window.loop.stop();
+  });
+
   it("gives a phone's pane one tab when it is looked for before a saved write is known", async () => {
     const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
     const running = new Set(["a", "b"]);

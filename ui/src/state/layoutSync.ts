@@ -2105,7 +2105,11 @@ export function createLayoutSyncLoop({
     const isOver = (session: string) => !live.has(session) && (hasEnded(session) || over.has(session)
       || [owner?.ended, owner?.crashed, owner?.lost].some((sessions) => sessions?.has(session)));
     const merged = mergeLayouts({ ...since, isStart, mine, offered, theirs, isLocalId, confirm, currentId, isOver });
-    const unplaced = seed && owner?.complete ? owner : owner && tabless(owner, merged.tabs);
+    const placeable = owner && tabless(owner, merged.tabs, mine);
+    // A first document adds every pane, but one that a tab may be about to name, here or on another desktop, waits for it.
+    const unplaced = seed && owner?.complete && placesTabless?.() === true
+      ? { ...owner, rows: owner.rows.filter((row) => !tablessSince.has(row.sessionId) || placeable?.rows.includes(row)) }
+      : seed && owner?.complete ? owner : placeable;
     if (unplaced) {
       const tabs = withUnplacedSessions(merged.tabs, merged.tabs, unplaced);
       return { merged: { ...merged, tabs, view: withUnplacedSessions(merged.view, merged.tabs, unplaced) }, mine, owner, confirm };
@@ -2118,14 +2122,16 @@ export function createLayoutSyncLoop({
    * kept: the owner says which pane no document ever named, so a restart forgets none and a closed
    * tab never returns.
    */
-  function tabless(owner: OwnerSessionList, tabs: SharedTab[]): OwnerSessionList | null {
+  function tabless(owner: OwnerSessionList, tabs: SharedTab[], mine: SharedTab[]): OwnerSessionList | null {
     const now = Date.now();
+    // A pane here that still waits for its id, as after a start, can be any of the listed ones.
+    const isNaming = [...leavesByKey(mine).values()].some((leaf) => leaf.backendSessionId && isLocalId?.(leaf.backendSessionId));
     const shown = new Set([...leavesByKey(tabs).values()].map((leaf) => leaf.backendSessionId));
     const waiting = owner.rows.filter((row) => row.awaitsTab && row.running && row.inWorktree
       && [row.sessionId, row.recoveredFrom].every((id) => !id || (!named.has(id) && !shown.has(id))));
     tablessSince = new Map(waiting.map((row) => [row.sessionId, tablessSince.get(row.sessionId) ?? now]));
     const waited = (row: OwnerLayoutSession) => now - (tablessSince.get(row.sessionId) ?? now);
-    const rows = waiting.filter((row) => row.unclaimed || waited(row) >= PLACEMENT_GRACE_MS);
+    const rows = waiting.filter((row) => (row.unclaimed && !isNaming) || waited(row) >= PLACEMENT_GRACE_MS);
     if (waiting.length > rows.length) {
       placeLater(Math.min(...waiting.filter((row) => !rows.includes(row)).map((row) => PLACEMENT_GRACE_MS - waited(row))));
     }
