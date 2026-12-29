@@ -140,6 +140,7 @@ impl AgentHost for FakeCoreHost {
             id: HARNESS.to_owned(),
             available: true,
             resume: true,
+            permissions: vec!["read-only".to_owned()],
             ..HarnessInfo::default()
         }])
     }
@@ -171,6 +172,18 @@ impl FakeCoreHost {
     /// A message holding `DECLINE_ME` has its `bash` call declined before the answer, and one
     /// holding `OVER_QUOTA` ends on a used-up quota instead of the answer.
     fn script(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        // As the real host: a permission mode the harness does not list is refused.
+        if let Some(mode) = &request.permission {
+            if request.harness_id != HARNESS || mode != "read-only" {
+                return Err(HubError::Agent {
+                    code: super::fap_host::PERMISSION_UNSUPPORTED,
+                    message: format!(
+                        "harness {} does not offer the permission mode {mode}",
+                        request.harness_id
+                    ),
+                });
+            }
+        }
         if self.failing.load(Ordering::SeqCst) {
             return Err(HubError::Message("the harness did not start".to_owned()));
         }
