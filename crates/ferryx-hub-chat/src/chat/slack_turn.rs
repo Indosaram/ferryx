@@ -450,22 +450,12 @@ pub async fn say(pool: &SqlitePool, channel: &str, thread: Option<&str>, text: &
     }
 }
 
-/// How often overdue owner commitments are swept (docs/design/hub-owner-reporting.md section 5).
-const COMMITMENT_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The commitment thread of a Slack reply: `channel` or `channel:thread_ts`.
 fn commitment_thread_ref(channel: &str, thread: Option<&str>) -> String {
     match thread.filter(|thread| !thread.is_empty()) {
         Some(thread) => format!("{channel}:{thread}"),
         None => channel.to_owned(),
-    }
-}
-
-/// The Slack channel and thread a [`commitment_thread_ref`] names.
-fn split_commitment_thread_ref(thread_ref: &str) -> (&str, Option<&str>) {
-    match thread_ref.split_once(':') {
-        Some((channel, thread)) => (channel, Some(thread)),
-        None => (thread_ref, None),
     }
 }
 
@@ -584,44 +574,6 @@ pub async fn track_reply_commitments(
         crate::commitments::track(pool, judge, channel, &thread_ref, &message_ref, text, at)
             .await?;
     Ok(Commitments::from(&tracked))
-}
-
-/// Report lessons injected into reports nobody objected to for a week count as helped.
-async fn sweep_report_lessons(pool: &SqlitePool) {
-    match crate::supervisor::lessons::sweep_report_outcomes(pool, chrono::Utc::now()).await {
-        Ok(0) => {}
-        Ok(settled) => tracing::info!(settled, "report lessons settled helped"),
-        Err(error) => tracing::warn!(%error, "report lesson sweep failed"),
-    }
-}
-
-/// Posts one follow-up reply per overdue commitment in its thread.
-async fn sweep_commitments(pool: &SqlitePool) {
-    match crate::commitments::sweep(pool, chrono::Utc::now()).await {
-        Ok(follow_ups) => {
-            for follow_up in follow_ups {
-                let Some(outbox_id) = follow_up.outbox_id else {
-                    continue;
-                };
-                // The message route keys a promise by its conversation; older rows by Slack thread.
-                let session = SessionKey::from_storage_key(&follow_up.thread_ref).unwrap_or_else(|_| {
-                    let (channel, thread) = split_commitment_thread_ref(&follow_up.thread_ref);
-                    SessionKey::new("slack", None::<String>, channel, thread, "owner")
-                });
-                if let Err(error) = crate::owner_alert::post_queued(
-                    pool,
-                    outbox_id,
-                    &session.storage_key(),
-                    &follow_up.body_ko,
-                )
-                .await
-                {
-                    tracing::warn!(%error, "commitment follow-up remains in the delivery outbox");
-                }
-            }
-        }
-        Err(error) => tracing::warn!(%error, "commitment sweep failed"),
-    }
 }
 
 /// omo's ingress enrichment and prompt rendering for a real Slack message (synthetic turns,
@@ -1216,27 +1168,22 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
     }
 }
 
-/// The Slack side of the hub's delivery: every 5s it sweeps reply commitments and report
-/// lessons, and posts the owner alerts queued in `chat_outbox` to their session's channel. Lane
+/// The Slack side of the hub's delivery: every 5s it posts the owner alerts queued in
+/// `chat_outbox` to their session's channel. Commitment and report-lesson sweeps run in the
+/// hub's own loop ([`crate::owner_alert::serve_delivery`]), whatever messenger is on. Lane
 /// events are not dispatched here: the supervisor engine (`supervisor::system_work::serve`)
 /// runs them, and without an engine `system_work::serve_without_engine` relays them as received.
 pub async fn serve_slack_delivery(pool: SqlitePool) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_sweep: Option<std::time::Instant> = None;
     loop {
         ticks.tick().await;
-        delivery_tick(&pool, &mut last_sweep).await;
+        delivery_tick(&pool).await;
     }
 }
 
 /// One tick of [`serve_slack_delivery`].
-async fn delivery_tick(pool: &SqlitePool, last_sweep: &mut Option<std::time::Instant>) {
-    if last_sweep.is_none_or(|at| at.elapsed() >= COMMITMENT_SWEEP_EVERY) {
-        *last_sweep = Some(std::time::Instant::now());
-        sweep_commitments(pool).await;
-        sweep_report_lessons(pool).await;
-    }
+async fn delivery_tick(pool: &SqlitePool) {
     if let Err(error) = super::reply::drain(
         pool,
         Some(PLATFORM),
@@ -1704,9 +1651,7 @@ mod tests {
         use crate::supervisor::system_work::tests as system;
         let pool = system::owner_pool().await;
         system::queue_event(&pool, &system::dm(), "cron_problem", "a cron job failed").await;
-        let mut last_sweep = None;
-        delivery_tick(&pool, &mut last_sweep).await;
-        assert!(last_sweep.is_some(), "the sweeps ran");
+        delivery_tick(&pool).await;
         let open: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
                 .fetch_one(&pool)
