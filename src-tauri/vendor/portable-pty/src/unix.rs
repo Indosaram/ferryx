@@ -241,6 +241,8 @@ impl PtyFd {
         let mut cmd = builder.as_command()?;
         let controlling_tty = builder.get_controlling_tty();
         let mark = mark::Prepared::new(&builder)?;
+        // Held across the fork, and released before `cmd` (and the compiled profile) is dropped.
+        let _libsandbox = mark.exclusive();
 
         unsafe {
             cmd.stdin(self.as_stdio()?)
@@ -335,6 +337,18 @@ mod mark {
     unsafe impl Sync for Prepared {}
 
     impl Prepared {
+        /// For a mark the child takes through libsandbox (macOS), the lock every libsandbox call
+        /// of this process holds: the fork happens with no other thread inside libsandbox, so the
+        /// child's `sandbox_apply` cannot wait on a lock a thread that does not exist in the child
+        /// held at the fork. Malloc and dyld have libSystem's own fork handlers.
+        pub(super) fn exclusive(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
+            match &self.0 {
+                #[cfg(target_os = "macos")]
+                Kind::Seatbelt(_) => Some(seatbelt::exclusive()),
+                _ => None,
+            }
+        }
+
         pub(super) fn new(builder: &CommandBuilder) -> io::Result<Self> {
             Ok(Prepared(match &builder.mark {
                 None => Kind::None,
@@ -395,11 +409,26 @@ mod mark {
     }
 
     /// The private libsandbox calls behind `sandbox-exec`, resolved at run time: compile a
-    /// profile in the parent, apply the compiled form in the child (one system call, no
-    /// allocation or library loading after the fork).
+    /// profile in the parent, apply the compiled form in the child, with no library loading after
+    /// the fork. The daemon has many threads, and after a fork only async-signal-safe calls are
+    /// sure to work: `sandbox_apply` is libsandbox's own code, whose internals are not public.
+    /// What it can share with the parent is serialized here: every call into libsandbox (compile,
+    /// apply, free) holds [`exclusive`], and a spawn holds it across its fork, so no thread was
+    /// inside libsandbox when the child was made. Malloc, dyld and the other libSystem locks are
+    /// reset in the child by libSystem's fork handlers. Should `sandbox_apply` still fail in the
+    /// child, the spawn fails: the program never runs unmarked.
     #[cfg(target_os = "macos")]
     mod seatbelt {
         use std::io;
+
+        static LIBSANDBOX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// The lock every call into libsandbox holds.
+        pub(super) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+            LIBSANDBOX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
 
         #[repr(C)]
         struct Profile {
@@ -480,6 +509,7 @@ mod mark {
                 let text = std::ffi::CString::new(profile)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
                 let mut error: *mut libc::c_char = std::ptr::null_mut();
+                let _libsandbox = exclusive();
                 // SAFETY: `text` is NUL-terminated and outlives the call; `error` is a valid
                 // out-pointer that libsandbox fills with a malloc'd message on failure.
                 let compiled = unsafe {
@@ -519,6 +549,7 @@ mod mark {
 
         impl Drop for Compiled {
             fn drop(&mut self) {
+                let _libsandbox = exclusive();
                 // SAFETY: compiled in `new` and freed once, here.
                 unsafe { (self.library.free_profile)(self.profile) };
             }

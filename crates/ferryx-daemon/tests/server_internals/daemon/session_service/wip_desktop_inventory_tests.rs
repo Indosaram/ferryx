@@ -392,6 +392,26 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     eprintln!("[jail_test] complete");
 }
 
+/// The next machine event of `kind`. The stream also carries the agent observer's readings
+/// (`agentControlChanged`), which it publishes from the moment the pane's terminal exists, on its
+/// own task: the spawn path's `sessionStarted` was never ordered before them, and a fast shell
+/// (powershell on Windows) wins that race.
+async fn next_event_of(
+    events: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+    kind: &str,
+) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("machine event receive");
+            if event["type"] == kind {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{kind} timeout"))
+}
+
 async fn desktop_gui_session_lifecycle_machine_events() {
     eprintln!("[events_test] start");
     let (root, owner, request) = desktop_fixture().await;
@@ -417,10 +437,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
 
     // 2. Receive sessionStarted event
     eprintln!("[events_test] wait sessionStarted");
-    let start_event = tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv())
-        .await
-        .expect("sessionStarted timeout")
-        .expect("sessionStarted receive");
+    let start_event = next_event_of(&mut events_rx, "sessionStarted").await;
     assert_eq!(start_event["type"], "sessionStarted");
     assert_eq!(start_event["sessionId"], session_id);
     assert_eq!(start_event["workspaceId"], request.workspace_id);
@@ -434,10 +451,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
     eprintln!("[events_test] close session");
     service.terminal_service.close_session(&session_id).await.unwrap();
     eprintln!("[events_test] wait sessionExited");
-    let exit_event = tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv())
-        .await
-        .expect("sessionExited timeout")
-        .expect("sessionExited receive");
+    let exit_event = next_event_of(&mut events_rx, "sessionExited").await;
     assert_eq!(exit_event["type"], "sessionExited");
     assert_eq!(exit_event["sessionId"], session_id);
     assert_eq!(exit_event["workspaceId"], request.workspace_id);

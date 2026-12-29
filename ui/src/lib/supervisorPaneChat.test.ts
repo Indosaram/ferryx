@@ -4,11 +4,13 @@ import { describe, expect, it, vi } from "vitest";
 import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport, SupervisorMessageRecord } from "./supervisorChatTypes";
 import { revokeDrafts } from "../remote/chat/composer/draftStorage";
+import { writeMailLanguageOverride } from "../mail/app/i18n/language";
 import {
   cancelHeldMessage,
   carryOldDrafts,
   flushHeldMessages,
   heldMessageCount,
+  originLabel,
   recordsByRow,
   supervisorMessageNote,
   supervisorPaneIdentity,
@@ -126,6 +128,64 @@ describe("supervisor pane chat", () => {
     expect(outbox()).toEqual([]);
     expect(result.current.has("hand-taken")).toBe(true);
     expect(result.current.has("hand-refused")).toBe(false);
+  });
+
+  // sps b-m3: the hand-over of a message cancelled meanwhile got no answer, so the holder may run
+  // it. On 44433dd01 the flush returned before looking at the cancel, and the bubble read
+  // cancelled.
+  it("lists a message cancelled during a hand-over that got no answer as possibly sent", async () => {
+    window.localStorage.clear();
+    let away = true;
+    const answers: ((value: unknown) => void)[] = [];
+    const client = createSupervisorChatClient({
+      kind: "desktop",
+      run() {
+        if (away) return Promise.resolve({ ok: false, error: { code: "AWAY", message: "away", status: null } });
+        return new Promise((resolve) => answers.push(resolve));
+      },
+    } as unknown as SupervisorChatTransport);
+    const { result } = renderHook(() => useSentDespiteCancel());
+    await supervisorPaneTransport(client, "default")(
+      { kind: "submit", requestId: "hand-lost", target: {} as never, registryId: null, params: { text: "x" } as never },
+      new AbortController().signal,
+    );
+    away = false;
+    const flush = flushHeldMessages(client);
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    cancelHeldMessage(client, "hand-lost");
+    await act(async () => {
+      answers[0]!({ ok: false, error: { code: "AWAY", message: "away", status: null } });
+      await flush;
+    });
+    expect(result.current.has("hand-lost")).toBe(true);
+  });
+
+  // sps b-m2: the holder kept the message; only its reply wait ended in a daemon update. It is
+  // sent, not failed or held, so nothing offers to send it again.
+  it("takes a message whose reply wait ended in an update as sent", async () => {
+    window.localStorage.clear();
+    const client = createSupervisorChatClient({
+      kind: "desktop",
+      async run() {
+        return { ok: true, value: { status: 503, body: { error: { code: "SUPERVISOR_REPLY_HANDED_OVER", message: "raw" } } } };
+      },
+    } as unknown as SupervisorChatTransport);
+    const sent = await supervisorPaneTransport(client, "default")(
+      { kind: "submit", requestId: "kept", target: {} as never, registryId: null, params: { text: "x" } as never },
+      new AbortController().signal,
+    );
+    expect(sent.ok).toBe(true);
+    expect(heldMessageCount("default")).toBe(0);
+  });
+
+  it("names the app and phone origins in Korean and keeps product names", () => {
+    writeMailLanguageOverride("ko");
+    try {
+      expect([originLabel("desktop"), originLabel("phone"), originLabel("slack")]).toEqual(["앱", "휴대폰", "Slack"]);
+    } finally {
+      writeMailLanguageOverride(null);
+    }
+    expect(originLabel("desktop")).toBe("App");
   });
 
   it("carries an old thread draft once, filed by bot so a move keeps it", () => {

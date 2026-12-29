@@ -356,8 +356,10 @@ const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access runs unde
 /// sandboxed otherwise (deny by default) is denied both and does not.
 ///
 /// Not covered: a process the pane asks launchd (or another service of the user) to start runs
-/// outside the profile. Agents that sandbox their own commands with `sandbox-exec` (Codex, Claude
-/// Code's sandbox mode) cannot do so inside a vault-off pane.
+/// outside the profile. A sandboxed process may not apply another profile, so nothing that sandboxes
+/// itself runs inside a vault-off pane: agents that sandbox their own commands with `sandbox-exec`
+/// (Codex, Claude Code's sandbox mode), Homebrew builds, SwiftPM manifest evaluation, and Chromium's
+/// renderer sandbox (Playwright or Puppeteer without `--no-sandbox`).
 #[cfg(target_os = "macos")]
 pub mod vault_off_seatbelt {
     /// The Mach service name the profile denies.
@@ -437,7 +439,7 @@ pub mod vault_off_seatbelt {
 /// Why a pane without vault access is not started on a Linux host where the daemon cannot give it
 /// a cgroup of its own.
 #[cfg(target_os = "linux")]
-const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access needs a cgroup of its own or a pane reaper, and this daemon can make neither (no writable cgroup below its own, and its executable cannot be named)";
+const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access needs a cgroup of its own or a pane reaper, and this daemon can make neither (no writable cgroup below its own, and no seccomp filter to keep the pane from killing its reapers)";
 
 /// A new, empty cgroup v2 directory below this process's own one, which this process may move a
 /// child into, or `None` when it may not (no cgroup v2, a cgroup tree it may not write, as in many
@@ -738,23 +740,33 @@ impl ResolvedSpawnContext {
 
 #[cfg(test)]
 mod vault_env_tests {
+    /// The broker variables go whether or not the pane can be marked; the profile's own variables
+    /// are on the command of every pane that starts. A Linux host without a writable cgroup marks
+    /// the pane with a reaper, which needs a record path; the test used to pass none, so on such a
+    /// host (GitHub's Ubuntu runners) the pane was refused before its profile was applied and the
+    /// test read the profile of a pane that never starts. The product was right: a refused pane's
+    /// command is dropped, and a started reaper pane passes its whole environment on.
     #[test]
     fn a_profile_without_vault_leaves_no_broker_variable() {
         let mut cmd = portable_pty::CommandBuilder::new("agent");
         cmd.env("FERRYX_VAULT_JOIN_TOKEN", "inherited");
         cmd.env("KEYFERRYX_SESSION_TOKEN", "inherited");
+        let dir = tempfile::tempdir().expect("a temp dir");
 
-        // Linux hosts without a writable cgroup refuse the pane; the variables are cleaned first.
-        let _ = super::apply_profile_env(
+        let started = super::apply_profile_env(
             &mut cmd,
             false,
             &std::collections::BTreeMap::from([("MODE".into(), "worker".into())]),
-            None,
+            Some(&dir.path().join("pane.reaper")),
         );
 
         assert!(cmd.get_env("FERRYX_VAULT_JOIN_TOKEN").is_none());
         assert!(cmd.get_env("KEYFERRYX_SESSION_TOKEN").is_none());
-        assert_eq!(cmd.get_env("MODE"), Some(std::ffi::OsStr::new("worker")));
+        match started {
+            Ok(()) => assert_eq!(cmd.get_env("MODE"), Some(std::ffi::OsStr::new("worker"))),
+            // Only a Linux kernel without seccomp filters and a writable cgroup refuses it.
+            Err(reason) => assert!(cfg!(target_os = "linux"), "refused: {reason}"),
+        }
     }
 
     use super::*;

@@ -101,7 +101,16 @@ export function desktopPanelActions(input: {
     converse: async (text, mentions) =>
       changed(
         await run(
-          () => converseSupervisor({ text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }, supervisorId),
+          () =>
+            converseSupervisor({ text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }, supervisorId).catch(
+              (error: unknown) => {
+                // The holder kept the message and its turn goes on; only the reply waits across a
+                // daemon update ran out. It is sent, and the reply comes with the transcript: a
+                // failure would invite a resend under a new request id, a second turn.
+                if (isStructuredIpcError(error) && error.code === "SUPERVISOR_REPLY_HANDED_OVER") return null;
+                throw error;
+              },
+            ),
           "The supervisor didn't get that.",
         ),
       ),

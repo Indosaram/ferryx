@@ -60,8 +60,21 @@ it("asks again with the same request id when an update ends the reply wait, and 
   expect(waits).toEqual([1, 2]);
 });
 
-it("stops after the bounded tries with a plain update message, never the backend's text", async () => {
+// sps b-m2: the holder kept the message each time; only the reply wait ended. Reported failed
+// (as on 44433dd01), the composer offered a resend under a new request id: a second turn.
+it("reports a message the holder kept as sent when the reply waits run out", async () => {
   const busy = { status: 503, body: refusal("SUPERVISOR_REPLY_HANDED_OVER") };
+  const { posted, actions } = panel(Array.from({ length: HANDOVER_RETRY_ATTEMPTS + 2 }, () => busy));
+
+  const sent = await actions().converse("still there?", []);
+
+  expect(posted).toHaveLength(HANDOVER_RETRY_ATTEMPTS);
+  expect(sent).toEqual({ ok: true });
+  expect(new Set(posted.map(({ body }) => body.requestId)).size).toBe(1);
+});
+
+it("stops after the bounded tries with a plain update message, never the backend's text", async () => {
+  const busy = { status: 503, body: refusal("HANDOVER_BUSY") };
   const { posted, actions } = panel(Array.from({ length: HANDOVER_RETRY_ATTEMPTS + 2 }, () => busy));
 
   const sent = await actions().converse("still there?", []);
@@ -69,7 +82,6 @@ it("stops after the bounded tries with a plain update message, never the backend
   expect(posted).toHaveLength(HANDOVER_RETRY_ATTEMPTS);
   expect(sent.ok).toBe(false);
   if (!sent.ok) expect(sent.message).not.toContain("raw backend text");
-  expect(new Set(posted.map(({ body }) => body.requestId)).size).toBe(1);
 });
 
 it("sends a decision answer refused HANDOVER_BUSY again, unchanged, instead of dropping it", async () => {
