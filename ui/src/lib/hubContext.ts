@@ -1,4 +1,4 @@
-import type { ReferenceTurn } from "./referenceChatProtocol";
+import type { ReferenceTurn } from "../remote/chat/referenceTypes";
 
 const OPENING = /^<ferryx-hub-context v="2" key="([0-9a-f]{32})">\r?\n/;
 

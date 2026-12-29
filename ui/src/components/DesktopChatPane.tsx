@@ -17,6 +17,7 @@ import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 import { imageActionHandlers } from "../remote/chat/messages/imageActions";
 import type { HostSttOption } from "../remote/chat/useMultiDictation";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
+import type { VoiceCallPort } from "../lib/voiceCall";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import type { TerminalActivityState } from "../lib/activity";
@@ -44,7 +45,8 @@ export interface DesktopChatPaneProps {
    * not, so its window-scoped shortcuts (Find) stay quiet. Defaults to `visible`.
    */
   readonly active?: boolean;
-  readonly onViewTerminal: () => void;
+  /** Absent where the pane has no terminal view of its own to switch to. */
+  readonly onViewTerminal?: () => void;
   readonly transport: DesktopChatTransport;
   readonly identity: DesktopChatIdentity;
   readonly title?: string;
@@ -70,6 +72,16 @@ export interface DesktopChatPaneProps {
   readonly onCopyImage?: (src: string) => void;
   /** Pane-level controls drawn in the chat header beside its own (the owner's mode toggle). */
   readonly headerActions?: ReactNode;
+  /** Notes under the header. */
+  readonly banner?: ReactNode;
+  /** Decisions pinned above the composer beside the pane's own prompt. */
+  readonly decisionCards?: MobileChatWorkspaceProps["decisionCards"];
+  /** Adds what the owner of this mount knows about the transcript's rows. */
+  readonly decorateMessages?: (messages: MobileChatWorkspaceProps["messages"]) => MobileChatWorkspaceProps["messages"];
+  /** A conversation this person only reads. */
+  readonly readOnly?: boolean;
+  /** The Live conversation port; the desktop one when absent, none when null. */
+  readonly voicePort?: VoiceCallPort | null;
 }
 
 export function DesktopChatPane({
@@ -98,6 +110,11 @@ export function DesktopChatPane({
   onSaveImage,
   onCopyImage,
   headerActions,
+  banner,
+  decisionCards,
+  decorateMessages,
+  readOnly = false,
+  voicePort: ownVoicePort,
 }: DesktopChatPaneProps) {
   const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging });
   // A pane nobody pointed at is not the active one; a caller that says nothing gets the
@@ -114,7 +131,8 @@ export function DesktopChatPane({
   // anchor download the lightbox falls back to, and the copy is the async clipboard.
   const imageActions = useMemo(() => imageActionHandlers(), []);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
-  const [voicePort] = useState(() => desktopVoicePort());
+  const [defaultVoicePort] = useState(() => (ownVoicePort === undefined ? desktopVoicePort() : null));
+  const voicePort = ownVoicePort === undefined ? defaultVoicePort : ownVoicePort;
   const voiceConversation = useVoiceConversation({ port: voicePort, send: lane.send, messages: lane.messages });
   const worktreeLabel = session.worktree?.slug ?? undefined;
   const resolvedWorkspaceLabel = workspaceLabel?.trim() || fallbackWorkspaceLabel(session);
@@ -227,7 +245,10 @@ export function DesktopChatPane({
             continuationOffers={continuationOffers}
             onContinueInNewPane={onContinueInNewPane}
             continuationHeld={continuationHeld}
-            messages={lane.messages}
+            messages={decorateMessages ? decorateMessages(lane.messages) : lane.messages}
+            banner={banner}
+            decisionCards={decisionCards}
+            readOnlyTranscript={readOnly}
             warnings={lane.warnings}
             isRunning={lane.isRunning}
             activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}

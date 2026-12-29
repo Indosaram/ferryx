@@ -34,6 +34,9 @@ const LABELS = {
 const SEARCH_READS = 4;
 
 export type SupervisorHistoryProps = {
+  /** The chat a link names. */
+  readonly threadId?: string | null;
+  readonly onThreadChange?: (threadId: string | null) => void;
   readonly client: SupervisorChatClient;
   readonly variant: "desktop" | "mobile";
   readonly onClose: () => void;
@@ -75,7 +78,7 @@ export function threadMatches(thread: SupervisorThread, detail: ThreadDetail | u
   );
 }
 
-export function SupervisorHistory({ client, variant, onClose, onOpenFile, onOpenExternal }: SupervisorHistoryProps) {
+export function SupervisorHistory({ threadId = null, onThreadChange, client, variant, onClose, onOpenFile, onOpenExternal }: SupervisorHistoryProps) {
   const mobile = variant === "mobile";
   const labels = LABELS[resolveMailLanguage()];
   const [threads, setThreads] = useState<readonly SupervisorThread[] | null>(null);
@@ -84,7 +87,15 @@ export function SupervisorHistory({ client, variant, onClose, onOpenFile, onOpen
   const [query, setQuery] = useState("");
   const [details, setDetails] = useState<ReadonlyMap<string, ThreadDetail>>(new Map());
   const [unread, setUnread] = useState<ReadonlyMap<string, string>>(new Map());
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(threadId);
+  const select = (id: string | null) => {
+    setSelectedId(id);
+    onThreadChange?.(id);
+  };
+
+  useEffect(() => {
+    if (threadId) setSelectedId(threadId);
+  }, [threadId]);
 
   useEffect(() => {
     let live = true;
@@ -209,7 +220,7 @@ export function SupervisorHistory({ client, variant, onClose, onOpenFile, onOpen
               data-testid="chat-history-row"
               data-thread-id={thread.threadId}
               aria-current={thread.threadId === selectedId ? "true" : undefined}
-              onClick={() => setSelectedId(thread.threadId)}
+              onClick={() => select(thread.threadId)}
               className={cn(
                 "flex w-full min-w-0 items-center rounded-md px-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 mobile ? "min-h-12 text-phone-body" : "min-h-8 text-[13px]",
@@ -231,7 +242,7 @@ export function SupervisorHistory({ client, variant, onClose, onOpenFile, onOpen
       readOnlyTranscript
       messages={messages}
       headerTitle={selected.title}
-      onBack={mobile ? () => setSelectedId(null) : undefined}
+      onBack={mobile ? () => select(null) : undefined}
       backLabel={labels.backList}
       streamTestId="chat-history-feed"
       streamRole="log"

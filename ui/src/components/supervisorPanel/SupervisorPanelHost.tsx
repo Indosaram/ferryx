@@ -26,7 +26,6 @@ import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatCl
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
-import { chatView, isUnlistedBot, useServing } from '../supervisorChat/composerKeep';
 import { SupervisorChatSurface, type ChatFeedEntry } from '../supervisorChat/SupervisorChatSurface';
 import { Button } from '../ui/button';
 import { LogLine } from './ActionLog';
@@ -104,12 +103,6 @@ export type SupervisorPanelHostProps = {
 const READ_ERROR = "Couldn't read the supervisor.";
 const SIDEBAR_CHAT_HOLDER_AWAY =
   "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
-
-/** What the bot list says serves a bot this computer hosts; null when it does not say. */
-function listedServing(bot: SupervisorPanelHostProps['bot']): string | null {
-  if (!bot?.holderId || !bot.hereId) return null;
-  return bot.holderId === bot.hereId ? 'here' : bot.holderId;
-}
 
 /** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
 function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
@@ -569,20 +562,6 @@ export function SupervisorPanelHost({
   const sidebarControls = useSupervisorControls(actions, sidebarView?.paused ?? false);
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
-  const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
-  // What serves the bot, null while that is not known. This computer is always 'here', in the panel
-  // of a backend without bots and in a named bot's. For a bot hosted here only its hub tells: the bot
-  // list may still name the previous holder, so it counts only for a hub that has answered and does
-  // not know leases. The last word stays while the hub cannot be read. A panel without a listed bot
-  // tells nothing: whose conversation it shows is not known.
-  const heldHere = Boolean(hub.hub.role) && !isStandbyRole(hub.hub.role);
-  const hubServing = heldHere || (holderMachineId && holderMachineId === bot?.hereId) ? 'here' : holderMachineId;
-  const lastHubServing = useRef<string | null>(null);
-  const hubAnswered = !hubPending && Boolean(hub.hub.role || holderMachineId || (store.supported() && !hub.hub.error));
-  if (hubAnswered) lastHubServing.current = hubServing ?? (hub.hub.role ? null : listedServing(bot)) ?? lastHubServing.current;
-  const serving = isUnlistedBot(sidebarMoodId) ? null : bot?.heldBy ? (bot.holderId ?? null) : lastHubServing.current;
-  useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
-
   if (layout === 'workspace') {
     const standby = standbyCard ? (
       <StandbyCard
@@ -628,8 +607,6 @@ export function SupervisorPanelHost({
         visible={isVisible}
         chat={{
           ...chat,
-          hostId: chatHostId,
-          serving,
           ...(awayBot && holderFailure ? { holderUnavailableReason: awayBotText(awayBot, holder, holderFailure) } : {}),
         }}
       />
@@ -808,15 +785,11 @@ export function SupervisorPanelHost({
           client={sidebarChatClient}
           variant="desktop"
           compact
-          nowMs={tick}
           headerActions={sidebarHeaderActions}
           banner={sidebarBanner}
           feed={sidebarFeed}
           decisionItems={decisionItems}
           voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
-          hostId={chatHostId}
-          serving={serving}
-          offline={readOnlySidebar}
           active={isVisible}
           readOnly={false}
           holderUnavailableReason={
