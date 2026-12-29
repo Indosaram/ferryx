@@ -287,7 +287,9 @@ async fn apply(
             // A repeat of a queued request changes nothing and holds nothing more.
             if existing.is_none_or(|row| row.session_id != session) {
                 if !unconfirmed {
-                    refuse_plain_shell(state, session_id, registry)?;
+                    agent_control_service::typing_gate::refuse_no_agent(
+                        state, session_id, registry,
+                    )?;
                 }
                 let held = HeldFiles::hold(queue, target, &text, &[], !migrated).await?;
                 let (attachment_ids, staged_dirs) = held.files.iter().cloned().unzip();
@@ -296,6 +298,7 @@ async fn apply(
                     session_id: session.clone(),
                     text,
                     expected_conversation_id: body.provider_session_id.or(host_conversation),
+                    registry_id: registry.map(str::to_string),
                     attachment_ids,
                     staged_dirs,
                     unconfirmed,

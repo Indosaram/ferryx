@@ -717,6 +717,17 @@ impl ConversationGuardError {
     }
 }
 
+/// The agent holding one pane, as far as the typing gate cares.
+#[derive(Debug, Clone, Copy)]
+struct AgentPresence {
+    /// [`AgentEventBus::head`] when the agent was first seen in the pane: readings at or before
+    /// it are older than the agent.
+    since: u64,
+    /// The agent's own hook or extension reports its state, so only its own idle proves it booted.
+    reports: bool,
+    booted: bool,
+}
+
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
 /// machine stream is attached.
 pub struct AgentEventBus {
@@ -725,6 +736,8 @@ pub struct AgentEventBus {
     /// Latest observed `provider_session_id` per PTY session, populated from agent hooks and
     /// session discovery probes. Used to enforce `expected_conversation_id` preconditions.
     provider_sessions: Mutex<HashMap<String, String>>,
+    /// The agent each pane holds now, as the daemon last said, with whether it finished starting.
+    agents: Mutex<HashMap<String, AgentPresence>>,
     /// Latest structured child result report per session (including 3-way exit classifications).
     child_results: Mutex<HashMap<String, ChildResultReport>>,
     /// Broadcast channel for structured child result reports so multi-session waiters wake
@@ -977,6 +990,7 @@ impl AgentEventBus {
             now_ms,
             leases: Mutex::new(HashMap::new()),
             provider_sessions: Mutex::new(HashMap::new()),
+            agents: Mutex::new(HashMap::new()),
             child_results: Mutex::new(HashMap::new()),
             child_result_tx,
         }
@@ -1021,6 +1035,61 @@ impl AgentEventBus {
     /// Returns the latest observed `provider_session_id` for `session_id`, if known.
     pub fn provider_session_id(&self, session_id: &str) -> Option<String> {
         self.provider_sessions.lock().get(session_id).cloned()
+    }
+
+    /// Records whether an agent holds `session_id` now. An agent that takes the pane starts
+    /// booting at the current head; one that leaves it takes its conversation with it, so a send
+    /// bound to that conversation can never land in whatever runs next. `reports` says the
+    /// agent's own hook or extension reported a state since it took the pane.
+    pub fn note_agent(&self, session_id: &str, present: bool, reports: bool) {
+        if !present {
+            if self.agents.lock().remove(session_id).is_some() {
+                self.provider_sessions.lock().remove(session_id);
+            }
+            return;
+        }
+        let since = self.head();
+        let mut agents = self.agents.lock();
+        let presence = agents
+            .entry(session_id.to_string())
+            .or_insert(AgentPresence {
+                since,
+                reports: false,
+                booted: false,
+            });
+        presence.reports |= reports;
+    }
+
+    /// The agent of `session_id` left the pane, or its process ended: forget it and its
+    /// conversation.
+    pub fn agent_left(&self, session_id: &str) {
+        self.agents.lock().remove(session_id);
+        self.provider_sessions.lock().remove(session_id);
+    }
+
+    /// Whether the agent holding `session_id` finished starting: it was read idle, with no prompt,
+    /// after it took the pane, from its own report when it reports at all. A quiet screen before
+    /// the agent started never counts.
+    pub fn agent_booted(&self, session_id: &str) -> bool {
+        self.agents
+            .lock()
+            .get(session_id)
+            .is_some_and(|presence| presence.booted)
+    }
+
+    fn note_boot_reading(&self, observation: &AgentObservation) {
+        let mut agents = self.agents.lock();
+        let Some(presence) = agents.get_mut(&observation.session_id) else {
+            return;
+        };
+        if !presence.booted
+            && observation.sequence > presence.since
+            && observation.state == AgentControlState::Idle
+            && observation.prompt_id.is_none()
+            && (observation.state_source == AgentStateSource::Provider || !presence.reports)
+        {
+            presence.booted = true;
+        }
     }
 
     /// Enforces an `expected_conversation_id` precondition for `session_id`.
@@ -1352,6 +1421,7 @@ impl AgentEventBus {
         log.retained.retain(|row| row.session_id != session_id);
         drop(log);
         self.provider_sessions.lock().remove(session_id);
+        self.agents.lock().remove(session_id);
         self.lines.lock().newest.remove(session_id);
         let input = self.inputs.lock().sessions.remove(session_id).is_some();
         let sink = self.removal_sink.lock().clone();
@@ -2002,6 +2072,7 @@ impl AgentEventBus {
                 }
             }
         }
+        self.note_boot_reading(&observation);
         let _ = self.tx.send(observation.clone());
         if let Some(changed) = changed_stamps {
             let sink = self.stamp_sink.lock().clone();

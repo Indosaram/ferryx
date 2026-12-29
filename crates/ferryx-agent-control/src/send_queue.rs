@@ -72,6 +72,12 @@ pub enum QueueReason {
     PromptOpen,
     /// The pane reports another conversation than the one this row was bound to.
     ConversationChanged,
+    /// No agent runs in the pane: the message waits for one instead of reaching a shell.
+    NoAgent,
+    /// The agent is still starting and accepts no input yet.
+    AgentBooting,
+    /// The pane's process is stopped and reads nothing.
+    Suspended,
 }
 
 impl QueueReason {
@@ -86,6 +92,33 @@ impl QueueReason {
             Self::OfflineOrThrottled => "OFFLINE_OR_THROTTLED",
             Self::PromptOpen => "PROMPT_OPEN",
             Self::ConversationChanged => "CONVERSATION_CHANGED",
+            Self::NoAgent => "NO_AGENT",
+            Self::AgentBooting => "AGENT_BOOTING",
+            Self::Suspended => "PANE_SUSPENDED",
+        }
+    }
+
+    /// The hold a typing-gate refusal names, from its `refusalCode`.
+    fn of_gate_code(code: &str) -> Option<Self> {
+        match code {
+            delivery::AGENT_BUSY => Some(Self::AgentBusy),
+            delivery::PROMPT_OPEN => Some(Self::PromptOpen),
+            delivery::AGENT_BOOTING => Some(Self::AgentBooting),
+            delivery::PANE_SUSPENDED => Some(Self::Suspended),
+            delivery::NO_AGENT => Some(Self::NoAgent),
+            _ => None,
+        }
+    }
+
+    /// The hold the pane verdict imposes on a row.
+    fn of_gate(refusal: &delivery::GateRefusal) -> Self {
+        match refusal {
+            delivery::GateRefusal::Busy => Self::AgentBusy,
+            delivery::GateRefusal::PromptOpen(_) => Self::PromptOpen,
+            delivery::GateRefusal::Booting => Self::AgentBooting,
+            delivery::GateRefusal::Suspended => Self::Suspended,
+            // A gone pane is failed by the next drain, which asks `alive` first.
+            delivery::GateRefusal::Shell | delivery::GateRefusal::Exited => Self::NoAgent,
         }
     }
 
@@ -217,6 +250,9 @@ pub struct QueuedSend {
     /// pane reported: while the pane reports another, the row is held instead of failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub late_bound: bool,
+    /// The agent the sender named for the pane, for a pane whose agent this host cannot see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_id: Option<String>,
 }
 
 /// One pane-chat message to queue.
@@ -225,6 +261,8 @@ pub struct ChatSend {
     pub session_id: String,
     pub text: String,
     pub expected_conversation_id: Option<String>,
+    /// The agent the sender named for the pane.
+    pub registry_id: Option<String>,
     pub attachment_ids: Vec<String>,
     pub staged_dirs: Vec<PathBuf>,
     /// An earlier attempt may have typed it: it is held for the person and never sent by itself.
@@ -503,6 +541,7 @@ impl SendQueueStore {
             chat: false,
             immediate: false,
             late_bound: false,
+            registry_id: None,
         };
         let row = self.store.update(now_ms, |state| {
             if let Some(slot) = state
@@ -581,6 +620,7 @@ impl SendQueueStore {
             chat: false,
             immediate: false,
             late_bound: false,
+            registry_id: None,
         };
         let row = self.store.update(now_ms, |state| {
             let mailed = rows_of(state)?.into_iter().find(|held| {
@@ -783,6 +823,7 @@ impl SendQueueStore {
             chat: true,
             immediate: false,
             late_bound: false,
+            registry_id: send.registry_id,
         };
         let queued = self.store.update(now_ms, |state| {
             if let Some(slot) = state
@@ -1092,6 +1133,10 @@ fn classify_refusal(error: &ScopeError) -> DispatchOutcome {
         code: code.into(),
         message: error.message.clone(),
     };
+    let gate = delivery::GateRefusal::of_error(error);
+    if let Some(reason) = gate.and_then(QueueReason::of_gate_code) {
+        return DispatchOutcome::NotReady(reason);
+    }
     match error.code {
         ScopeErrorCode::ControlConflict => DispatchOutcome::NotReady(
             error
@@ -1133,6 +1178,9 @@ pub trait SendDispatcher: Send + Sync {
     fn draft_hold(&self, session_id: &str) -> Option<QueueReason>;
     /// Whether the pane still exists.
     fn alive(&self, session_id: String) -> BoxFuture<'static, bool>;
+    /// Who holds the pane now, for the pane verdict. `named_registry` is the agent the sender
+    /// named for it.
+    fn occupant(&self, session_id: &str, named_registry: Option<&str>) -> delivery::PaneOccupant;
     /// A queued send that the host accepted and then failed for good; clients roll it back.
     fn mutation_failed(&self, event: MutationFailedEvent);
     /// Optional fallback lookup for the session's active `provider_session_id` when the
@@ -1470,13 +1518,26 @@ impl SendQueueWorker {
         if let Some(draft) = self.dispatcher.draft_hold(&row.session_id) {
             return Some(draft);
         }
-        if row.immediate {
-            let prompt_open = self.bus.latest(&row.session_id).is_some_and(|reading| {
-                reading.state == AgentControlState::Blocked || reading.prompt_id.is_some()
-            });
-            return prompt_open.then_some(QueueReason::PromptOpen);
-        }
-        (!delivery::pane_ready(&self.bus, &row.session_id)).then_some(QueueReason::AgentBusy)
+        // "Send now" may type while the agent works; everything else waits for idle. Nothing ever
+        // types into a shell, a booting or stopped agent, or an open prompt.
+        let mode = if row.immediate {
+            delivery::TypingMode::Explicit
+        } else {
+            delivery::TypingMode::WhenIdle
+        };
+        self.verdict(row)
+            .refusal(mode)
+            .map(|refusal| QueueReason::of_gate(&refusal))
+    }
+
+    fn verdict(&self, row: &QueuedSend) -> delivery::PaneVerdict {
+        delivery::pane_verdict(
+            &self.bus,
+            &row.session_id,
+            &self
+                .dispatcher
+                .occupant(&row.session_id, row.registry_id.as_deref()),
+        )
     }
 
     /// Removes the files of settled rows. A sent message's files stay until the pane has been
@@ -1590,6 +1651,16 @@ impl SendQueueWorker {
             }
         }
         if row.mode == SendMode::Interrupt && row.interrupt_dispatched_at_ms.is_none() {
+            // The interrupt key goes only to an agent that can take it: never to a shell, a
+            // booting or stopped agent, or over an open prompt.
+            if let Some(refusal) = self.verdict(row).refusal(delivery::TypingMode::Explicit)
+            {
+                let id = row.request_id.clone();
+                let reason = QueueReason::of_gate(&refusal);
+                self.blocking(move |queue| queue.hold(&id, reason, now))
+                    .await?;
+                return Ok(());
+            }
             let id = row.request_id.clone();
             // Durable before the key goes out, so a restart never interrupts twice.
             if self
@@ -1607,7 +1678,9 @@ impl SendQueueWorker {
             }
             let now = self.now();
             let held = self.dispatcher.draft_hold(session_id).or_else(|| {
-                (!delivery::pane_ready(&self.bus, session_id)).then_some(QueueReason::AgentBusy)
+                self.verdict(row)
+                    .refusal(delivery::TypingMode::WhenIdle)
+                    .map(|refusal| QueueReason::of_gate(&refusal))
             });
             if let Some(reason) = held {
                 let id = row.request_id.clone();
@@ -1768,6 +1841,7 @@ mod tests {
         interrupts: AtomicUsize,
         draft: Mutex<Option<QueueReason>>,
         alive: AtomicBool,
+        occupant: Mutex<delivery::PaneOccupant>,
         failed: Mutex<Vec<MutationFailedEvent>>,
     }
 
@@ -1806,6 +1880,14 @@ mod tests {
             Box::pin(async move { alive })
         }
 
+        fn occupant(
+            &self,
+            _session_id: &str,
+            _named_registry: Option<&str>,
+        ) -> delivery::PaneOccupant {
+            self.occupant.lock().clone()
+        }
+
         fn mutation_failed(&self, event: MutationFailedEvent) {
             self.failed.lock().push(event);
         }
@@ -1837,6 +1919,10 @@ mod tests {
                 interrupts: AtomicUsize::new(0),
                 draft: Mutex::new(None),
                 alive: AtomicBool::new(true),
+                occupant: Mutex::new(delivery::PaneOccupant::Agent {
+                    registry: "claude".into(),
+                    reported: true,
+                }),
                 failed: Mutex::new(Vec::new()),
             });
             let worker = SendQueueWorker::new(
@@ -2491,6 +2577,7 @@ mod tests {
             session_id: SESSION.into(),
             text: text.into(),
             expected_conversation_id: None,
+            registry_id: None,
             attachment_ids: Vec::new(),
             staged_dirs: Vec::new(),
             unconfirmed: false,

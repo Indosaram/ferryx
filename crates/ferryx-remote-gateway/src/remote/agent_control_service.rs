@@ -22,6 +22,9 @@ use futures_util::stream::{self, StreamExt as _};
 #[path = "agent_control_turns.rs"]
 pub mod turns;
 
+#[path = "typing_gate.rs"]
+pub mod typing_gate;
+
 /// Record that a person typed into `session_id` through the daemon input path.
 pub fn note_human_keystrokes(session_id: &str) {
     let clock = reference_input::SystemReferenceClock;
@@ -1609,7 +1612,15 @@ pub async fn dispatch_with_runtime(
                 expected_conversation_id,
                 authorize,
             );
-            send_text_async(state, session_id, text, request_id, authorize, None).await
+            send_text_async(
+                state,
+                session_id,
+                text,
+                request_id,
+                authorize,
+                crate::agent_control::delivery::TypingMode::Explicit,
+            )
+            .await
         }
         AgentControlOp::Answer {
             session_id,
@@ -2192,21 +2203,22 @@ async fn deliver_spawn_prompt(
     request_id: String,
     authorize: Option<AsyncAuthorizer>,
 ) {
-    let idle = events::wait_for(
-        &state.agent_events,
+    // Its agent has to be up and idle: a quiet screen before the agent started is not idle.
+    if let Err(refusal) = typing_gate::wait_admissible(
+        state,
         session_id,
-        "idle",
-        0,
         None,
+        crate::agent_control::delivery::TypingMode::WhenIdle,
         SPAWN_PROMPT_IDLE_WAIT,
     )
-    .await;
-    if idle.is_none() {
+    .await
+    {
         tracing::warn!(
             session_id,
-            "a spawned pane never read idle; its prompt was not delivered"
+            code = refusal.code(),
+            "a spawned pane never became ready; its prompt was not delivered"
         );
-        fail_prompt(state, &request_id, None, "the pane never read idle").await;
+        fail_prompt(state, &request_id, Some(refusal.code()), &refusal.message()).await;
         return;
     }
     // Straight to the delivery, not through `handle_as`: that path dispatches spawns, and a
@@ -2601,14 +2613,15 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
                 &row.session_id,
                 row.expected_conversation_id.as_deref(),
             ) {
-                // "Send now" types at once, busy or not, as sending from the composer does.
+                // "Send now" may type while the agent works, as sending from the composer does;
+                // the typing gate still refuses a shell, a booting or stopped agent and a prompt.
                 Ok(()) if row.immediate => send_text(
                     &state,
                     row.session_id.clone(),
                     row.text.clone(),
                     Some(row.request_id.clone()),
                     authorize,
-                    None,
+                    crate::agent_control::delivery::TypingMode::Explicit,
                 )
                 .await
                 .map(|_| {
@@ -2689,6 +2702,17 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             Err(reference_input::RefusalCode::HumanDraftUnknown) => {
                 Some(QueueReason::HumanDraftUnknown)
             }
+        }
+    }
+
+    fn occupant(
+        &self,
+        session_id: &str,
+        named_registry: Option<&str>,
+    ) -> crate::agent_control::delivery::PaneOccupant {
+        match self.state.upgrade() {
+            Some(state) => typing_gate::occupant(&state, session_id, named_registry),
+            None => crate::agent_control::delivery::PaneOccupant::Unverified,
         }
     }
 
@@ -3470,23 +3494,23 @@ async fn team_clear_unknown_draft(
 /// Type `text` into `session_id` as one submit: the `Send` operation, and the typing step of a
 /// delivery. Its writer marks the pane's input ledger at each write, under the target's step.
 ///
-/// `ready`, given by a delivery, is asked under the step after the blocked-prompt screen read,
-/// right before the first byte: when the pane is no longer observed ready the submit is refused
-/// untyped (`CONTROL_CONFLICT`), so neither a queue wait nor the screen read can make a
-/// delivery type into a pane that became busy, or took other input, meanwhile.
+/// Under the step, right before the first byte, the typing gate judges the pane for `mode`
+/// ([`typing_gate::admit`]): nothing is typed into a shell, a booting, stopped or exited agent,
+/// an open prompt, or - for [`TypingMode::WhenIdle`] - a pane that is not idle. A refusal types
+/// nothing and carries its `refusalCode`.
 pub async fn send_text(
     state: &Arc<RemoteGatewayState>,
     session_id: String,
     text: String,
     request_id: Option<String>,
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
-    ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    mode: crate::agent_control::delivery::TypingMode,
 ) -> Result<serde_json::Value, ScopeError> {
     let authorize = match wrap_sync_authorize(authorize) {
         Some(authorize) => Some(authorize),
         None => DELIVER_ASYNC_AUTHORIZE.try_with(Arc::clone).ok(),
     };
-    send_text_async(state, session_id, text, request_id, authorize, ready).await
+    send_text_async(state, session_id, text, request_id, authorize, mode).await
 }
 
 async fn send_text_async(
@@ -3495,7 +3519,7 @@ async fn send_text_async(
     text: String,
     request_id: Option<String>,
     authorize: Option<AsyncAuthorizer>,
-    ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    mode: crate::agent_control::delivery::TypingMode,
 ) -> Result<serde_json::Value, ScopeError> {
     if text.trim().is_empty() || text.contains('\0') {
         return Err(reference_chat_scope(
@@ -3544,20 +3568,10 @@ async fn send_text_async(
         let recording = std::sync::atomic::AtomicBool::new(false);
         let record_failure = parking_lot::Mutex::new(None);
         let probe = || async {
-            let seen = reference_chat_blocked_prompt(&state, &target, agent.as_deref()).await;
+            let seen =
+                typing_gate::admit(&state, &target, &session_id, agent.as_deref(), mode).await;
             if !matches!(seen, reference_input::ReferencePromptProbe::Clear) {
                 return seen;
-            }
-            // Asked after the awaited screen read, so a reading or an input that arrived during
-            // it is still seen before the first byte.
-            let unready = || ready.as_ref().is_some_and(|ready| !ready());
-            let refused = || {
-                reference_input::ReferencePromptProbe::Blocked(
-                    "the pane is no longer observed ready".to_string(),
-                )
-            };
-            if unready() {
-                return refused();
             }
             if !recording.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let write = turns::record_typing(
@@ -3576,11 +3590,8 @@ async fn send_text_async(
                     }
                 }
             }
-            // The record was written across an await: ask once more.
-            if unready() {
-                return refused();
-            }
-            seen
+            // The record was written across an await: judge the pane once more.
+            typing_gate::recheck(&state, &session_id, agent.as_deref(), mode)
         };
         let writer = reference_input::ReferenceSessionWriter::new(
             state.session_backend.as_ref(),

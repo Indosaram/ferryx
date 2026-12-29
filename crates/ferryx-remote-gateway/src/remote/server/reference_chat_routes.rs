@@ -1155,28 +1155,6 @@ pub fn staged_mentions(text: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-/// Chat input is for an agent: refused when the client names a plain shell, or when the host
-/// sees no agent in the pane and the client names none (or the agent has left it).
-pub fn refuse_plain_shell(
-    state: &RemoteGatewayState,
-    session_id: &str,
-    explicit_registry: Option<&str>,
-) -> Result<(), ScopeError> {
-    let shell = explicit_registry.is_some_and(|id| id.eq_ignore_ascii_case("shell"))
-        || state.machine_services.as_ref().is_some_and(|services| {
-            services.sessions.session_agent_type(session_id).is_none()
-                && (explicit_registry.is_none()
-                    || services.sessions.session_agent_released(session_id))
-        });
-    match shell {
-        true => Err(reference_chat_scope(
-            ScopeErrorCode::Unsupported,
-            "Chat input cannot be sent to a plain shell; start an agent first",
-        )),
-        false => Ok(()),
-    }
-}
-
 /// POST /api/v1/reference-chat/{sessionId}/submit
 pub async fn reference_chat_submit(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -1235,7 +1213,13 @@ pub async fn reference_chat_submit_with_clock(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if let Err(error) = refuse_plain_shell(&state, &session_id, explicit_registry) {
+    // Judged now for a prompt answer the client can show at once; the typing gate judges the
+    // pane again under its input step, right before the first byte.
+    if let Err(error) = agent_control_service::typing_gate::refuse_no_agent(
+        &state,
+        &session_id,
+        explicit_registry,
+    ) {
         return reference_chat_result_failure(&body.request_id, &error);
     }
     let remote_turn = request_is_remote_device(&headers);
@@ -1313,8 +1297,23 @@ pub async fn reference_chat_submit_with_clock(
             last_typed_at_ms: None,
             authorize: authorize.as_ref(),
         };
-        let registry_id = body.registry_id.as_deref();
-        let probe = || reference_chat_blocked_prompt(&state, &target, registry_id);
+        let registry_id = body
+            .registry_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let gated_session = target.target.backend_session_id.clone();
+        // A person's own send may type while the agent works; never into a shell, a booting or
+        // stopped agent, or an open prompt.
+        let probe = || {
+            agent_control_service::typing_gate::admit(
+                &state,
+                &target,
+                &gated_session,
+                registry_id,
+                crate::agent_control::delivery::TypingMode::Explicit,
+            )
+        };
         // Marks the pane's input ledger as each byte goes out, so no supervisor delivery
         // attributes this message's turn to itself.
         let writer = TypingObserver {

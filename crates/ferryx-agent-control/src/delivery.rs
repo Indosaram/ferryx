@@ -11,7 +11,6 @@
 //! reading proves nothing about this send, so the reading must also carry a screen revision
 //! different from the pre-send one (see [`PreSend`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,7 +48,7 @@ pub trait AgentDeliveryBackend: Send + Sync {
         text: String,
         request_id: Option<String>,
         authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
-        ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        mode: TypingMode,
     ) -> Result<(), ScopeError>;
 }
 
@@ -283,6 +282,204 @@ pub fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
     })
 }
 
+/// Who holds a pane, as the daemon that owns it knows: the facts the typing gate needs besides
+/// the observer's readings. The gateway gathers them (`typing_gate::occupant`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneOccupant {
+    /// The pane's process ended or the pane was closed.
+    Exited,
+    /// The pane's process is stopped (suspended or hibernated): it reads no input.
+    Suspended,
+    /// No agent runs in the pane: a plain shell, or the shell an agent left.
+    Shell,
+    /// An agent runs in the pane. `reported` says its own hook or extension reported a state
+    /// since it took the pane, which proves it finished starting.
+    Agent { registry: String, reported: bool },
+    /// This host cannot tell (a pane it does not hold); only the readings decide.
+    Unverified,
+}
+
+/// The one judgement of a pane that every path typing into it asks, under the pane's input step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneVerdict {
+    Exited,
+    Suspended,
+    Shell,
+    /// An agent took the pane and has not yet been seen idle: it accepts no input yet.
+    Booting { registry: Option<String> },
+    Agent {
+        registry: Option<String>,
+        conversation: Option<String>,
+        /// [`pane_ready`]: idle, no prompt, and the newest input settled.
+        idle: bool,
+        /// An open question, approval or menu. Judged apart from working/idle: an agent can
+        /// report working while its permission menu is open, and a blocked pane with no card
+        /// is still holding a prompt.
+        prompt: Option<String>,
+    },
+}
+
+/// How a send waits for its pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypingMode {
+    /// A person's own send, or "Send now": typed while the agent works, as typing it would be.
+    Explicit,
+    /// Queued messages and automatic deliveries: typed only into an idle pane.
+    WhenIdle,
+}
+
+/// Why the typing gate typed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateRefusal {
+    Exited,
+    Suspended,
+    Shell,
+    Booting,
+    PromptOpen(String),
+    Busy,
+}
+
+/// The `refusalCode` of a pane that was gone.
+pub const PANE_EXITED: &str = "PANE_EXITED";
+/// The `refusalCode` of a stopped pane.
+pub const PANE_SUSPENDED: &str = "PANE_SUSPENDED";
+/// The `refusalCode` of a pane with no agent in it.
+pub const NO_AGENT: &str = "NO_AGENT";
+/// The `refusalCode` of an agent that is still starting.
+pub const AGENT_BOOTING: &str = "AGENT_BOOTING";
+/// The `refusalCode` of a pane holding a prompt.
+pub const PROMPT_OPEN: &str = "PROMPT_OPEN";
+/// The `refusalCode` of a pane that is not idle.
+pub const AGENT_BUSY: &str = "AGENT_BUSY";
+
+impl GateRefusal {
+    /// The machine-readable code a refusal carries in `details.refusalCode`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Exited => PANE_EXITED,
+            Self::Suspended => PANE_SUSPENDED,
+            Self::Shell => NO_AGENT,
+            Self::Booting => AGENT_BOOTING,
+            Self::PromptOpen(_) => PROMPT_OPEN,
+            Self::Busy => AGENT_BUSY,
+        }
+    }
+
+    /// Whether the pane may take the send later as it is: a refusal that only waits.
+    pub fn waits(&self) -> bool {
+        matches!(
+            self,
+            Self::Suspended | Self::Booting | Self::PromptOpen(_) | Self::Busy
+        )
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Exited => "the pane is gone; nothing was typed".into(),
+            Self::Suspended => {
+                "the pane is suspended and reads no input; resume it first. Nothing was typed"
+                    .into()
+            }
+            Self::Shell => "Chat input cannot be sent to a plain shell; start an agent first".into(),
+            Self::Booting => "the agent is still starting; nothing was typed".into(),
+            Self::PromptOpen(prompt) => {
+                format!("the pane holds an open prompt ({prompt}); answer it first. Nothing was typed")
+            }
+            Self::Busy => "the agent is working; nothing was typed".into(),
+        }
+    }
+
+    /// The refusal as the error a send returns. Every one typed nothing.
+    pub fn scope_error(&self) -> ScopeError {
+        let code = match self {
+            Self::Exited => ScopeErrorCode::NotFound,
+            Self::Shell => ScopeErrorCode::Unsupported,
+            Self::Suspended | Self::Booting | Self::PromptOpen(_) | Self::Busy => {
+                ScopeErrorCode::ControlConflict
+            }
+        };
+        ScopeError {
+            code,
+            message: self.message(),
+            retryable: self.waits(),
+            details: serde_json::json!({ "refusalCode": self.code() }),
+        }
+    }
+
+    /// The refusal a send error carries, if the typing gate refused it.
+    pub fn of_error(error: &ScopeError) -> Option<&'static str> {
+        let code = error.details.get("refusalCode")?.as_str()?;
+        [
+            PANE_EXITED,
+            PANE_SUSPENDED,
+            NO_AGENT,
+            AGENT_BOOTING,
+            PROMPT_OPEN,
+            AGENT_BUSY,
+        ]
+        .into_iter()
+        .find(|known| *known == code)
+    }
+}
+
+impl PaneVerdict {
+    /// Why a send in `mode` may not be typed into this pane now, or `None` when it may.
+    pub fn refusal(&self, mode: TypingMode) -> Option<GateRefusal> {
+        match self {
+            Self::Exited => Some(GateRefusal::Exited),
+            Self::Suspended => Some(GateRefusal::Suspended),
+            Self::Shell => Some(GateRefusal::Shell),
+            Self::Booting { .. } => Some(GateRefusal::Booting),
+            Self::Agent {
+                prompt: Some(prompt),
+                ..
+            } => Some(GateRefusal::PromptOpen(prompt.clone())),
+            Self::Agent { idle: false, .. } if mode == TypingMode::WhenIdle => {
+                Some(GateRefusal::Busy)
+            }
+            Self::Agent { .. } => None,
+        }
+    }
+}
+
+/// The pane verdict of `session_id`: the daemon's `occupant` facts, then the observer's readings.
+pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupant) -> PaneVerdict {
+    let registry = match occupant {
+        PaneOccupant::Exited => return PaneVerdict::Exited,
+        PaneOccupant::Suspended => return PaneVerdict::Suspended,
+        PaneOccupant::Shell => {
+            bus.note_agent(session_id, false, false);
+            return PaneVerdict::Shell;
+        }
+        PaneOccupant::Agent { registry, reported } => {
+            bus.note_agent(session_id, true, *reported);
+            if !*reported && !bus.agent_booted(session_id) {
+                return PaneVerdict::Booting {
+                    registry: Some(registry.clone()),
+                };
+            }
+            Some(registry.clone())
+        }
+        PaneOccupant::Unverified => {
+            if bus.latest(session_id).is_none() {
+                return PaneVerdict::Booting { registry: None };
+            }
+            None
+        }
+    };
+    let prompt = bus.latest(session_id).and_then(|reading| {
+        reading.prompt_id.or_else(|| {
+            (reading.state == AgentControlState::Blocked).then(|| "blocked".to_string())
+        })
+    });
+    PaneVerdict::Agent {
+        registry,
+        conversation: bus.provider_session_id(session_id),
+        idle: pane_ready(bus, session_id),
+        prompt,
+    }
+}
+
 /// Waits up to `deadline` for `session_id` to be observed ready. It subscribes before it reads
 /// the latest reading, so a reading published in between is never missed, and it also wakes
 /// when the newest input of the pane passes the observer's settle horizon.
@@ -405,35 +602,30 @@ pub async fn deliver<B: AgentDeliveryBackend + ?Sized>(
     let origin = cursor_now(&bus);
     let inputs = bus.input_cursor();
     let pre = PreSend::of(&bus, session_id);
-    // Asked again under the pane's input step: input queued ahead of this one may have started
-    // a turn while it waited.
-    let unready = Arc::new(AtomicBool::new(false));
-    let ready: Arc<dyn Fn() -> bool + Send + Sync> = {
-        let bus = Arc::clone(&bus);
-        let session_id = session_id.to_string();
-        let unready = Arc::clone(&unready);
-        Arc::new(move || {
-            let ready = pane_ready(&bus, &session_id);
-            unready.store(!ready, Ordering::SeqCst);
-            ready
-        })
-    };
+    // The typing gate asks the pane verdict again under the pane's input step: input queued
+    // ahead of this one may have started a turn while it waited.
     match backend
         .send_text(
             session_id.to_string(),
             text,
             Some(request_id.clone()),
             authorize,
-            Some(ready),
+            TypingMode::WhenIdle,
         )
         .await
     {
         Ok(_) => {}
-        // Refused under the step because the pane was no longer ready: nothing was typed.
+        // Refused under the step because the pane only has to be waited for: nothing was typed.
         Err(error)
-            if error.code == ScopeErrorCode::ControlConflict && unready.load(Ordering::SeqCst) =>
+            if GateRefusal::of_error(&error).is_some()
+                && error.code == ScopeErrorCode::ControlConflict =>
         {
-            return Ok(not_ready(&bus, request_id, session_id));
+            return Ok(DeliveryReport::NotReady {
+                request_id,
+                session_id: session_id.to_string(),
+                code: ferryx_hub_proto::agent_control::PANE_NOT_READY.to_string(),
+                message: Some(error.message),
+            });
         }
         Err(error) => return Err(error),
     }

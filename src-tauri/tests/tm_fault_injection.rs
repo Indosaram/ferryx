@@ -1413,6 +1413,17 @@ impl SendDispatcher for DraftGatedDispatcher {
         Box::pin(std::future::ready(alive))
     }
 
+    fn occupant(
+        &self,
+        _session_id: &str,
+        _named_registry: Option<&str>,
+    ) -> ferryx_agent_control::delivery::PaneOccupant {
+        ferryx_agent_control::delivery::PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: true,
+        }
+    }
+
     fn mutation_failed(&self, event: MutationFailedEvent) {
         self.failed.lock().unwrap().push(event);
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_control::delivery::TypingMode;
 use crate::agent_control::events::{AgentEventBus, ObservationDraft};
 use crate::agent_control::{AgentControlState, AgentStateSource, AgentTier};
 use crate::remote::backend::{RemoteSessionBackend, RemoteSessionDetails};
@@ -690,7 +691,7 @@ async fn input_of_another_request_with_no_reading_yet_keeps_the_pane_unready() {
         "a message from the phone".into(),
         Some("phone-chat-1".into()),
         None,
-        None,
+        TypingMode::Explicit,
     )
     .await
     .expect("the other message was typed");
@@ -733,7 +734,7 @@ async fn a_pane_idle_after_other_input_is_delivered_to_once_the_observer_settles
         "a message from the phone".into(),
         Some("phone-chat-2".into()),
         None,
-        None,
+        TypingMode::Explicit,
     )
     .await
     .expect("the other message was typed");
@@ -792,7 +793,7 @@ async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_del
             "a message from the phone".into(),
             Some("phone-chat-1".into()),
             None,
-            None,
+            TypingMode::Explicit,
         )
         .await
     });

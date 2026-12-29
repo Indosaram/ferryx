@@ -183,7 +183,7 @@ const REFERENCE_DROPPED_AFTER_WRITE_MESSAGE: &str =
     "the request was abandoned after its input may have reached the pane; its outcome is unknown";
 
 /// What the per-target blocked-prompt probe saw on the pane's screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ReferencePromptProbe {
     /// The pane is holding this prompt (its id); a chat message must not be typed into it.
     Blocked(String),
@@ -192,6 +192,9 @@ pub enum ReferencePromptProbe {
     /// The screen could not be read well enough to tell (gap, truncation, empty screen, a failed
     /// read, or no registry id to detect with). Carries why.
     Unknown(String),
+    /// The typing gate refused the pane as it is now (no agent, a booting or stopped agent, a
+    /// busy pane for a send that waits for idle). Carries the typed refusal; nothing is typed.
+    Refused(ScopeError),
 }
 
 /// Shape one composer message into the bytes a pane's own program expects.
@@ -960,6 +963,9 @@ impl ReferenceInputQueue {
                         true,
                         format!("{REFERENCE_SCREEN_UNKNOWN_MESSAGE} ({why})"),
                     );
+                }
+                ReferencePromptProbe::Refused(error) => {
+                    return ReferenceInputOutcome::NotTyped { error };
                 }
             }
         }

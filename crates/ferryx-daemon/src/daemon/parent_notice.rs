@@ -120,7 +120,8 @@ async fn deliver(state: &Arc<RemoteGatewayState>, notice: &ParentNotice) -> Resu
             notice.episode
         )),
         None,
-        None,
+        // A notice is an automatic delivery: it waits for the parent to be idle.
+        ferryx_agent_control::delivery::TypingMode::WhenIdle,
     )
     .await
     .map(|_| ())

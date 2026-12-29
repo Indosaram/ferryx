@@ -2861,6 +2861,18 @@ impl crate::agent_control::send_queue::SendDispatcher for RecordingDispatcher {
         crate::agent_control::send_queue::SendDispatcher::alive(&self.inner, session_id)
     }
 
+    fn occupant(
+        &self,
+        session_id: &str,
+        named_registry: Option<&str>,
+    ) -> ferryx_agent_control::delivery::PaneOccupant {
+        crate::agent_control::send_queue::SendDispatcher::occupant(
+            &self.inner,
+            session_id,
+            named_registry,
+        )
+    }
+
     fn mutation_failed(&self, event: crate::remote::machine_protocol::MutationFailedEvent) {
         let _ = self.failed.send(event);
     }

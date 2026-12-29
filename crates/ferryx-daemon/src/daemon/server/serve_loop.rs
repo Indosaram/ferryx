@@ -1535,6 +1535,10 @@ impl DaemonServer {
         self.spawn_foreground_observer();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
+        // The typing gate's record of which panes hold a started agent.
+        crate::remote::server::agent_control_service::typing_gate::spawn_presence_feed(
+            &self.remote_state,
+        );
         // Sessions are restored: turns recorded before a restart are judged and watched again,
         // whether or not the remote gateway is on.
         let turn_state = Arc::clone(&self.remote_state);
