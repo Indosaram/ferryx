@@ -636,6 +636,19 @@ const COMPOSITION_TAIL_WINDOW_MS = 30;
 const HELD_INPUT_MAX_WAIT_MS = 10_000;
 const DISCARDED_INPUT_NOTICE_MS = 10_000;
 
+function isEscapeInput(input: NativeTerminalInput): boolean {
+  if ("text" in input) return input.text === "\u001b";
+  const { key, modifiers } = input.keyEvent;
+  return key === "Escape" && !modifiers.alt && !modifiers.superKey;
+}
+
+/** Ctrl+D. */
+function isEndOfInput(input: NativeTerminalInput): boolean {
+  if ("text" in input) return input.text === "\u0004";
+  const { key, modifiers } = input.keyEvent;
+  return key.toLowerCase() === "d" && modifiers.ctrl && !modifiers.alt && !modifiers.superKey;
+}
+
 /** The pane's machine refused it, or another device controls it. */
 function isInputRefused(session: TerminalSession | null | undefined): boolean {
   return !!session && (session.recoveryState?.phase === "blocked" || isOpenElsewhere(session));
@@ -1075,20 +1088,49 @@ export function NativeTerminalPane({
   // Unlike the surface owner this outlives a new binding of the same session, which is how a
   // refused attach is repaired. Hiding the pane or giving it another session ends it.
   const heldInputOwnerRef = useRef<object | null>(null);
-  /** Input typed after a paste whose clipboard content is still being read; one per shown session. */
+  /** Input typed after a paste whose clipboard content is still being read; one per session, also while hidden. */
   const pasteOrderRef = useRef<PasteOrder | null>(null);
+  /** Set when leaving the pane dropped input that waited for a paste. */
+  const droppedWaitingInputRef = useRef(false);
+  /** The order of the session this pane showed before, until the next session is known. */
+  const leftPasteOrderRef = useRef<{
+    readonly order: PasteOrder; readonly paneIdentity: string | undefined; readonly sessionId: string; readonly dropped: boolean;
+  } | null>(null);
+  /** The pane whose replaced session took waiting input with it; its next session shows the notice. */
+  const movedNoticeRef = useRef<{ readonly paneIdentity: string | undefined } | null>(null);
+  // Leaving the pane gives up what waits for a paste. Declared first: its cleanup also precedes a replacement.
   useLayoutEffect(() => {
+    droppedWaitingInputRef.current = false;
     if (!visible || !targetSessionId) return;
+    return () => {
+      if (!pasteOrderRef.current?.leave()) return;
+      droppedWaitingInputRef.current = true;
+      terminalInputQueue.markInputLost(targetSessionId);
+      setDiscardedInput({ sessionId: targetSessionId });
+    };
+  }, [targetSessionId, visible]);
+  useLayoutEffect(() => {
+    const left = leftPasteOrderRef.current;
+    leftPasteOrderRef.current = null;
+    if (left && left.paneIdentity === paneIdentity && left.sessionId !== targetSessionId &&
+        (left.dropped || left.order.isPending)) {
+      // The same pane got another session while the user was typing into it: the rest of that line
+      // has lost its beginning. The effect below marks the new session, now or when it arrives.
+      left.order.cancel();
+      unboundInputLostAtRef.current = Date.now();
+      movedNoticeRef.current = { paneIdentity };
+    }
+    if (!targetSessionId) return;
     const notice = () => setDiscardedInput({ sessionId: targetSessionId });
+    if (movedNoticeRef.current && movedNoticeRef.current.paneIdentity === paneIdentity) notice();
+    movedNoticeRef.current = null;
     const order = new PasteOrder(() => terminalInputQueue.markInputLost(targetSessionId), notice);
     pasteOrderRef.current = order;
     return () => {
-      if (pasteOrderRef.current === order) pasteOrderRef.current = null;
-      if (!order.leave()) return;
-      terminalInputQueue.markInputLost(targetSessionId);
-      notice();
+      pasteOrderRef.current = null;
+      leftPasteOrderRef.current = { order, paneIdentity, sessionId: targetSessionId, dropped: droppedWaitingInputRef.current };
     };
-  }, [targetSessionId, visible]);
+  }, [paneIdentity, targetSessionId]);
   useLayoutEffect(() => {
     heldInputOwnerRef.current = visible && targetSessionId ? {} : null;
     if (targetSessionId && unboundInputLostAtRef.current !== null) {
@@ -2097,11 +2139,12 @@ export function NativeTerminalPane({
     const { recovery, recoverInput, isCurrentOwner, inputTuple } = createInputRecovery(currentSessionId);
     const generation = isRemote ? session?.remoteGeneration ?? null : null;
     const payloadBytes = estimateInputBytes(input);
+    // Not Ctrl+D: passing a paste that is being written, it would close the shell on a still empty line.
     const controlInput = "text" in input
-      ? ["\u0003", "\u0004", "\u001a", "\u001b"].includes(input.text)
+      ? ["\u0003", "\u001a", "\u001b"].includes(input.text)
       : !input.keyEvent.modifiers.alt && !input.keyEvent.modifiers.superKey &&
         (input.keyEvent.key === "Escape" ||
-          (input.keyEvent.modifiers.ctrl && ["c", "d", "z"].includes(input.keyEvent.key.toLowerCase())));
+          (input.keyEvent.modifiers.ctrl && ["c", "z"].includes(input.keyEvent.key.toLowerCase())));
 
     const executeInput = async (): Promise<void> => {
       if (!isCurrentOwner()) {
@@ -2295,11 +2338,12 @@ export function NativeTerminalPane({
   const sendInput = useCallback((input: NativeTerminalInput) => {
     const order = pasteOrderRef.current;
     if (order?.isPending && !copyModeActiveRef.current) {
-      if (!isInterruptInput(input)) {
-        order.defer(() => sendNowRef.current?.input(input));
+      if (!isInterruptInput(input) && !isEscapeInput(input)) {
+        // Ctrl+D meant for the pasted text would close the shell without it.
+        order.defer(() => sendNowRef.current?.input(input), isEndOfInput(input));
         return;
       }
-      // Ctrl+C takes back the paste and everything typed after it.
+      // Ctrl+C and Escape take back the paste and everything typed after it.
       order.cancel();
     }
     sendInputNow(input);
@@ -2430,7 +2474,7 @@ export function NativeTerminalPane({
   const reservePaste = useCallback(() => {
     const order = pasteOrderRef.current;
     const pending = order?.reserve();
-    const senders = () => (order !== null && order === pasteOrderRef.current && sendNowRef.current) ||
+    const senders = () => (order !== null && order === pasteOrderRef.current && heldInputOwnerRef.current !== null && sendNowRef.current) ||
       { input: sendInputNow, paste: sendPasteNow };
     return {
       settle: (send: ((now: ReturnType<typeof senders>) => void) | null) => {

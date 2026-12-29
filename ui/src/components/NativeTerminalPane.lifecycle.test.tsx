@@ -1141,6 +1141,136 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     }
   });
 
+  /** A pane whose clipboard is read only when the test answers. */
+  async function renderPastingPane(id: string) {
+    const sent: unknown[] = [];
+    const answers: ((content: unknown) => void)[] = [];
+    tauriInvoke.mockImplementation(async (command, args) => {
+      if (command === "cmd_native_terminal_clipboard_content") return new Promise((resolve) => { answers.push(resolve); });
+      if (command === "cmd_native_terminal_paste") sent.push([args.sessionId, args.text]);
+      if (command === "cmd_native_terminal_send_input") sent.push([args.sessionId, args.input.text ?? args.input.keyEvent.key]);
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const first = session(id);
+    const pane = (shown: TerminalSession, visible = true) => <NativeTerminalVisibilityProvider visible={visible}>
+      <NativeTerminalPane session={shown} />
+    </NativeTerminalVisibilityProvider>;
+    const view = render(pane(first));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const press = (key: { key: string; code: string; ctrlKey?: boolean; shiftKey?: boolean }) =>
+      act(async () => { fireEvent.keyDown(view.getByTestId("native-terminal-focus-sink"), key); });
+    return { view, first, sent, press,
+      paste: () => press({ key: "Insert", code: "Insert", shiftKey: true }),
+      type: (value: string) => act(async () => {
+        fireEvent.input(view.getByTestId("native-terminal-focus-sink"), { target: { value } });
+      }),
+      answer: (content: unknown) => act(async () => { answers.shift()!(content); await vi.advanceTimersByTimeAsync(0); }),
+      show: (shown: TerminalSession, visible?: boolean) => act(async () => {
+        view.rerender(pane(shown, visible)); await vi.advanceTimersByTimeAsync(0);
+      }) };
+  }
+  const ENTER = { key: "Enter", code: "Enter" };
+  const LS = { kind: "text", text: "ls" };
+
+  it.each([
+    ["Ctrl+C", { key: "c", code: "KeyC", ctrlKey: true }, "c"],
+    ["Escape", { key: "Escape", code: "Escape" }, "Escape"],
+  ] as const)("%s goes out during the clipboard read and takes the paste back", async (_name, key, sentKey) => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-stop");
+    await pane.paste();
+    await pane.type("a");
+    await pane.press(ENTER);
+    await pane.press(key);
+    expect(pane.sent).toEqual([["paste-stop", sentKey]]);
+    await pane.answer(LS);
+    await pane.type("b");
+    expect(pane.sent).toEqual([["paste-stop", sentKey], ["paste-stop", "b"]]);
+  });
+
+  it.each([
+    ["read", LS, [["paste-end", "ls"], ["paste-end", "Enter"], ["paste-end", "d"]]],
+    ["empty", { kind: "empty" }, []],
+  ] as const)("Ctrl+D waits for the paste and is not sent without it (%s)", async (_what, content, expected) => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-end");
+    await pane.paste();
+    await pane.press(ENTER);
+    await pane.press({ key: "d", code: "KeyD", ctrlKey: true });
+    expect(pane.sent).toEqual([]);
+    await pane.answer(content);
+    expect(pane.sent).toEqual(expected);
+  });
+
+  it("keeps a lone paste ahead of what is typed after the pane was hidden and shown", async () => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-hide");
+    await pane.paste();
+    await pane.show(pane.first, false);
+    await pane.show(pane.first);
+    await pane.type("x");
+    await pane.press(ENTER);
+    expect(pane.sent).toEqual([]);
+    await pane.answer(LS);
+    expect(pane.sent).toEqual([["paste-hide", "ls"], ["paste-hide", "x"], ["paste-hide", "Enter"]]);
+  });
+
+  it.each([
+    ["at once", false], ["after a moment without a session", true],
+  ] as const)("does not run the rest of a line in the session that replaces the old one during the read (%s)", async (_when, unbound) => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-old");
+    await pane.paste();
+    await pane.type("a");
+    if (unbound) await pane.show({ ...pane.first, backendSessionId: null });
+    await pane.show({ ...session("paste-new"), id: pane.first.id });
+    expect(pane.view.getByText(NOT_SENT)).toBeInTheDocument();
+    await pane.answer(LS);
+    await pane.type("b");
+    await pane.press(ENTER);
+    expect(pane.sent).toEqual([]);
+    await pane.type("c");
+    expect(pane.sent).toEqual([["paste-new", "c"]]);
+  });
+
+  it("leaves another pane's line and notice alone", async () => {
+    vi.useFakeTimers();
+    const pane = await renderPastingPane("paste-left");
+    await pane.paste();
+    await pane.type("a");
+    await pane.show(session("paste-other"));
+    expect(pane.view.queryByText(NOT_SENT)).toBeNull();
+    await pane.type("b");
+    expect(pane.sent).toEqual([["paste-other", "b"]]);
+  });
+
+  it.each(["before", "after"] as const)("keeps paste and Enter in order when the clipboard is read %s the attach", async (when) => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const pane = await renderUnattachedPane(({ fresh }) => ({ kind: "ready", session: fresh }));
+      const answered = tauriInvoke.getMockImplementation()!;
+      let answer!: () => void;
+      tauriInvoke.mockImplementation(async (command, args) =>
+        command === "cmd_native_terminal_clipboard_content"
+          ? new Promise((resolve) => { answer = () => resolve(LS); })
+          : answered(command, args));
+      await pane.press({ key: "Insert", code: "Insert", shiftKey: true } as { key: string; code: string });
+      await pane.press(ENTER);
+      if (when === "after") await pane.elapse(250);
+      await act(async () => { answer(); });
+      if (when === "before") {
+        expect(pane.sent).toEqual([]);
+        await pane.elapse(250);
+      }
+      expect(pane.sent).toEqual([["held-input", "ls"], ["held-input", "Enter"]]);
+      await act(async () => { pane.view.unmount(); });
+    } finally {
+      consoleError.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("takes held text and its Enter back when Ctrl+C is typed after them", async () => {
     vi.useFakeTimers();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);

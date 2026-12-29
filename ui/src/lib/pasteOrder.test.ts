@@ -35,6 +35,17 @@ describe("PasteOrder", () => {
     expect(log).toEqual(["missing", "Enter"]);
   });
 
+  it("drops input that needs a missing paste, and sends it again afterwards", () => {
+    const paste = order.reserve();
+    order.defer(send("Enter"));
+    order.defer(send("Ctrl+D"), true);
+    paste.settle(null);
+    const next = order.reserve();
+    order.defer(send("Ctrl+D"), true);
+    next.settle(send("text"));
+    expect(log).toEqual(["missing", "Enter", "text", "Ctrl+D"]);
+  });
+
   it("stops waiting at the bound and drops text that is read later", () => {
     const paste = order.reserve();
     order.defer(send("Enter"));

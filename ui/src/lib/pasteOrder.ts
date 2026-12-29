@@ -22,6 +22,8 @@ interface Entry {
  */
 export class PasteOrder {
   private entries: Entry[] = [];
+  /** A paste brought nothing while input waited behind it. */
+  private isPasteMissing = false;
 
   /**
    * @param onMissing A paste brought nothing although input waits behind it; called before that is sent.
@@ -40,7 +42,11 @@ export class PasteOrder {
     const finish = (send: (() => void) | null) => {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = null;
-      entry.send = send ?? (() => { if (this.entries.length > 0) this.onMissing(); });
+      entry.send = send ?? (() => {
+        if (this.entries.length === 0) return;
+        this.isPasteMissing = true;
+        this.onMissing();
+      });
       this.drain();
     };
     entry.timer = setTimeout(() => {
@@ -60,14 +66,16 @@ export class PasteOrder {
     };
   }
 
-  public defer(send: () => void): void {
-    this.entries.push({ isPaste: false, send, timer: null });
+  /** @param needsPaste Not sent when a paste before it brought nothing. */
+  public defer(send: () => void, needsPaste = false): void {
+    this.entries.push({ isPaste: false, send: () => { if (!needsPaste || !this.isPasteMissing) send(); }, timer: null });
   }
 
   /** Drops the pending pastes with all that waits for them. */
   public cancel(): void {
     for (const entry of this.entries) if (entry.timer) clearTimeout(entry.timer);
     this.entries = [];
+    this.isPasteMissing = false;
   }
 
   /** The pane is left: a paste nothing waits for is still delivered; otherwise all of it is dropped. */
@@ -79,5 +87,6 @@ export class PasteOrder {
 
   private drain(): void {
     while (this.entries[0]?.send) this.entries.shift()?.send?.();
+    if (this.entries.length === 0) this.isPasteMissing = false;
   }
 }
