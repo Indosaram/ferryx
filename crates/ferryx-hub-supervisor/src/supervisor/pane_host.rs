@@ -137,6 +137,8 @@ pub struct PaneReading {
     pub conversation: Option<String>,
     /// A question or approval is open in the pane.
     pub prompt_open: bool,
+    /// Its id, when the daemon names it.
+    pub prompt_id: Option<String>,
     /// The newest compaction the agent marked, `None` when it marks none that can be read.
     pub compaction: Option<Option<String>>,
 }
@@ -229,6 +231,9 @@ pub trait PaneHost: Send + Sync {
         effort: Option<&str>,
     ) -> Result<(), PaneError>;
 
+    /// Refuses an agent whose read-only launch was never proven (webhook sessions run read-only).
+    fn check_read_only(&self, agent: &str) -> Result<(), PaneError>;
+
     /// Opens the pane. The same `launch_request` again answers with the same pane.
     async fn launch(&self, launch: &PaneLaunch) -> Result<LaunchedPane, PaneError>;
 
@@ -282,16 +287,21 @@ pub fn install(launcher: Option<Arc<PaneLauncher>>) {
     *INSTALLED.lock().unwrap_or_else(PoisonError::into_inner) = launcher;
 }
 
+/// The launcher installed now, lease or not: what a generation compares against when it ends.
+pub fn installed() -> Option<Arc<PaneLauncher>> {
+    INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// The launcher of the running hub generation; `None` before one is installed and on a computer
 /// that does not hold the supervisor lease, which launches nothing.
 pub fn launcher() -> Option<Arc<PaneLauncher>> {
     if !crate::holder::is_holder_now() {
         return None;
     }
-    INSTALLED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+    installed()
 }
 
 /// What the launcher arms a pane's guard with.
@@ -482,5 +492,5 @@ impl PaneLauncher {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests;

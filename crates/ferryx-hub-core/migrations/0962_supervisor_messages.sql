@@ -33,6 +33,8 @@ CREATE TABLE supervisor_messages (
     state TEXT NOT NULL DEFAULT 'accepted' CHECK (state IN ('accepted', 'handed', 'typed',
         'finished', 'failed', 'uncertain', 'cancelled')),
     joined TEXT,
+    -- The owner-held prompt of the pane whose wait was told to this message's origin, once.
+    owner_wait TEXT,
     detail TEXT,
     result_json TEXT,
     post_state TEXT NOT NULL CHECK (post_state IN ('none', 'pending', 'posted', 'unknown',
