@@ -50,6 +50,10 @@ const REQUEST_TEXT_CHARS: usize = 500;
 /// A goal title in a holding or progress line is cut to this many characters.
 const TITLE_CHARS: usize = 80;
 
+/// The `turn_status` of a request whose turn shows the owner a question and waits for his
+/// answer: no holding line is posted while it is open (Q-1).
+pub const QUESTION_OPEN: &str = "question";
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Obligation {
     pub id: i64,

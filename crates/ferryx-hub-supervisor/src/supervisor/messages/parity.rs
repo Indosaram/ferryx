@@ -198,12 +198,28 @@ impl Messages {
 
     /// The owner's messenger message `row` was typed: its holding lines say it runs.
     pub(super) async fn obligation_running(&self, row: &Row) {
+        self.obligation_status(row, "running").await;
+    }
+
+    /// The turn of the owner's messenger message `row` asks him a question, shown to him as its
+    /// card (`open`), or he answered it: no "still thinking" line is posted while it is open, as
+    /// the question is the answer he waits for (Q-1).
+    pub(super) async fn obligation_question(&self, row: &Row, open: bool) {
+        let status = if open {
+            obligations::QUESTION_OPEN
+        } else {
+            "running"
+        };
+        self.obligation_status(row, status).await;
+    }
+
+    async fn obligation_status(&self, row: &Row, status: &str) {
         if let Some((_, surface, _)) = owner_messenger(row) {
             obligations::note_status(
                 &self.pool,
                 surface.as_str(),
                 source_of(&row.request_id),
-                "running",
+                status,
             )
             .await;
         }

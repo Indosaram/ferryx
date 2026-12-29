@@ -26,6 +26,8 @@ pub struct FakeState {
     pub answers: VecDeque<Handover>,
     pub results: HashMap<String, TurnOutcome>,
     pub interrupts: Vec<(String, String)>,
+    /// The prompt answers given, as `(pane, prompt id, answer, request id)`.
+    pub prompt_answers: Vec<(String, String, serde_json::Value, String)>,
     pub closed: Vec<String>,
     pub refused_agents: HashSet<String>,
     pub no_read_only: HashSet<String>,
@@ -77,6 +79,7 @@ impl FakeHost {
             conversation: conversation.map(str::to_owned),
             prompt_open: false,
             prompt_id: None,
+            prompt: None,
             compaction: None,
         }
     }
@@ -259,6 +262,32 @@ impl PaneHost for FakeHost {
                 return Ok(TurnOutcome::Running);
             }
         }
+    }
+
+    /// Records the answer and closes the prompt, as the agent does once it is answered.
+    async fn answer(
+        &self,
+        session_id: &str,
+        prompt: &crate::supervisor::pane_prompt::OpenPrompt,
+        answer: serde_json::Value,
+        request_id: &str,
+    ) -> Result<(), PaneError> {
+        let mut state = self.state();
+        let reading = state
+            .panes
+            .get_mut(session_id)
+            .filter(|reading| reading.prompt.as_ref().map(|open| &open.id) == Some(&prompt.id))
+            .ok_or_else(|| PaneError::new("PROMPT_GONE", "that prompt is no longer open"))?;
+        reading.prompt = None;
+        reading.prompt_open = false;
+        reading.prompt_id = None;
+        state.prompt_answers.push((
+            session_id.to_owned(),
+            prompt.id.clone(),
+            answer,
+            request_id.to_owned(),
+        ));
+        Ok(())
     }
 
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError> {

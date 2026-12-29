@@ -7,6 +7,7 @@ use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::ChannelProvider;
 
 mod parity;
+mod prompt_answer;
 
 fn route_of(rig: &Rig) -> Messages {
     Messages::new(
