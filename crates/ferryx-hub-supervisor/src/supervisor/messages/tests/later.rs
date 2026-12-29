@@ -183,3 +183,81 @@ async fn nothing_is_delivered_from_a_stopped_turn() {
     assert!(outbox(&rig).await.iter().all(|text| !text.contains("DONE")));
     assert!(route.message("agent-turn:c1:2").await.unwrap().is_none());
 }
+
+/// What the daemon reports for "run sleep 40 then tell me DONE" when the work ends within the
+/// wait: the earlier text, then the answer, in one result; nothing is left to say later.
+const IN_ORDER: &str = "sleep 40 runs; I will tell you when it ends\n\nDONE";
+
+fn in_written_order(text: &str) -> bool {
+    matches!(
+        (text.find("I will tell you"), text.find("DONE")),
+        (Some(promise), Some(done)) if promise < done
+    )
+}
+
+#[tokio::test]
+async fn a_message_s_texts_reach_the_dm_once_in_the_order_they_were_written() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let dm = from(
+        SenderIn::Person(OWNER.to_owned()),
+        "o1",
+        "run sleep 40 then tell me DONE",
+        owner_dm_origin(),
+    );
+    ran_then_said(&rig, &route, dm, finished(IN_ORDER), Vec::new()).await;
+    let posted = outbox(&rig).await;
+    let done: Vec<&String> = posted.iter().filter(|text| text.contains("DONE")).collect();
+    assert_eq!(done.len(), 1, "one post: {posted:?}");
+    assert!(in_written_order(done[0]), "promise before the result: {posted:?}");
+    assert!(
+        posted.iter().all(|text| !text.contains("I will tell you") || text.contains("DONE")),
+        "the earlier text is not posted again on its own: {posted:?}"
+    );
+
+    // A restart between the settle and the post: the reply queued with the settle goes out
+    // once, and the new process finds nothing else to say.
+    let restarted = route_of(&rig);
+    restarted.tick().await.unwrap();
+    let row = restarted.row("o1").await.unwrap().unwrap();
+    restarted.deliver_later_of(&row).await.unwrap();
+    assert_eq!(outbox(&rig).await, posted, "nothing posted twice after a restart");
+}
+
+#[tokio::test]
+async fn a_message_s_texts_reach_the_app_once_in_the_order_they_were_written() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let mut events = route.subscribe();
+    ran_then_said(
+        &rig,
+        &route,
+        owner_says("a1", "run sleep 40 then tell me DONE"),
+        finished(IN_ORDER),
+        Vec::new(),
+    )
+    .await;
+    // A message with one text is delivered as it was written.
+    ran_then_said(
+        &rig,
+        &route,
+        owner_says("a2", "ping"),
+        finished("pong"),
+        Vec::new(),
+    )
+    .await;
+    let mut delivered = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let MessageEvent::Delivered(delivery) = event {
+            delivered.push((delivery.request_id, delivery.reply));
+        }
+    }
+    assert_eq!(
+        delivered,
+        [
+            ("a1".to_owned(), IN_ORDER.to_owned()),
+            ("a2".to_owned(), "pong".to_owned())
+        ],
+        "one reply each, the promise before the result"
+    );
+}
