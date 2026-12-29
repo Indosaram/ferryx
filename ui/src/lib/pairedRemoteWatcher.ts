@@ -4,6 +4,7 @@ import {
   type ReachabilityState,
 } from "./pairedHostReachability";
 import { isPairedWorkspaceId } from "./remoteProject";
+import { LAUNCH_PROFILE_HUB_ONLY } from "./rolePanes";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import { onTerminalRemoteStatus, toIpcError } from "./tauri";
 import type { PairedTerminalStatusDescriptor, TerminalRemoteStatus, TerminalSession } from "./types";
@@ -35,6 +36,7 @@ const PAIRED_PERMANENT_BLOCK_CODES = new Set([
 
 const NON_TRANSIENT_RECONNECT_CODES = new Set([
   "AGENT_RESUME_INVALID",
+  LAUNCH_PROFILE_HUB_ONLY,
   "AGENT_RESUME_UNSUPPORTED",
   "AGENT_SESSION_CONFLICT",
   "DAEMON_PROTOCOL_MISMATCH",

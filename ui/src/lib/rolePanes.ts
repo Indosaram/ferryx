@@ -87,6 +87,23 @@ function named(labels: readonly string[]): { readonly names: string; readonly on
  * Told when a worktree is archived, settled or snoozed while role panes run in it: nothing
  * stops them, and what they finish still reaches the owner. Null without one.
  */
+/** The daemon's refusal to resume a supervisor, channel or job conversation anywhere but in its hub. */
+export const LAUNCH_PROFILE_HUB_ONLY = "LAUNCH_PROFILE_HUB_ONLY";
+
+/** Roles whose conversation only the hub starts again (worker panes resume like any pane). */
+export function resumesOnlyInHub(pane: RolePane | null | undefined): boolean {
+  return pane?.role === "supervisor" || pane?.role === "channel" || pane?.role === "job";
+}
+
+const HUB_ONLY_COPY: Record<MailLanguage, string> = {
+  en: "This conversation belongs to the supervisor, and only its hub starts it again. Open the supervisor, or its row in the list, to go on.",
+  ko: "이 대화는 수퍼바이저의 것이라 허브만 다시 시작할 수 있습니다. 이어가려면 수퍼바이저를 열거나 목록에서 그 항목을 여세요.",
+};
+
+export function hubOnlyResumeText(language: MailLanguage = resolveMailLanguage()): string {
+  return HUB_ONLY_COPY[language];
+}
+
 export function rolePanesKeepWorking(labels: readonly string[], language: MailLanguage = resolveMailLanguage()): string | null {
   if (labels.length === 0) return null;
   const { names, one } = named(labels);

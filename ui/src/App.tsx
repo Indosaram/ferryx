@@ -158,7 +158,7 @@ import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
 import { setSupervisorChatLink } from "./lib/supervisorChatLink";
 import { spawnFailureReason } from "./lib/recoveryReasonCopy";
-import { rolePanesKeepWorking } from "./lib/rolePanes";
+import { LAUNCH_PROFILE_HUB_ONLY, rolePanesKeepWorking } from "./lib/rolePanes";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -2696,7 +2696,9 @@ function WorkspaceApp({
         ),
       ).catch((error) => {
         const isRemote = isPairedWorkspaceId(ownerWorkspaceId) || isRemoteWorkspaceId(ownerWorkspaceId);
-        if (!options?.silent && !(isRemote && isTransientRemoteReconnectError(error))) {
+        // A role conversation only its hub resumes: the pane itself says what to do instead.
+        const hubOnly = toIpcError(error).code === LAUNCH_PROFILE_HUB_ONLY;
+        if (!options?.silent && !hubOnly && !(isRemote && isTransientRemoteReconnectError(error))) {
           reportRuntimeError(error);
         }
         throw error;
