@@ -33,5 +33,6 @@ mod id_literal_tests;
 #[path = "chat_adapters/slash_schedule_tests.rs"]
 mod slash_schedule_tests;
 
+#[cfg(all(feature = "hub-telegram", feature = "hub-discord"))]
 #[path = "chat_adapters/question_posts_tests.rs"]
 mod question_posts_tests;

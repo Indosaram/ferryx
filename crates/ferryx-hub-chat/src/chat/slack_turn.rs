@@ -1233,6 +1233,7 @@ mod tests {
         );
     }
 
+    fn config() -> SlackTurnConfig {
         SlackTurnConfig {
             owner: Some("UOWNER".into()),
             allowed_users: vec!["UOWNER".into()],
