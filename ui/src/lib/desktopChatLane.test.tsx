@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { DESKTOP_CHAT_QUEUE_BUSY, DESKTOP_CHAT_REFRESH_FAILED, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
-import { CHAT_NO_AGENT } from "./chatHostRefusal";
+import { CHAT_NO_AGENT, CHAT_NO_READER } from "./chatHostRefusal";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
   useDesktopChat,
@@ -408,6 +408,33 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     await act(async () => { await result.current.send("still there?"); });
     expect(result.current.warnings).toContain(CHAT_NO_AGENT);
     expect(result.current.draft).toBe("still there?");
+  });
+
+  it("says no agent is running instead of asking for a chat only an agent has", async () => {
+    const history = vi.fn<DesktopChatHandlers["history"]>(async () => ({ ok: true, data: {
+      source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+    } }));
+    const transport = desktopChatTransportFrom({
+      history,
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => ({ ok: true, data: null }),
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const pane = (agentType: TerminalSession["agentType"]): TerminalSession => ({
+      id: "bare-pane", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: "bare-backend",
+      lifecycle: "running", ownerId: "owner", daemonEpoch: "1", agentType,
+    });
+    const { result, rerender } = renderHook(({ session }) => useDesktopChat({
+      session, activityState: null, identity: { hostId: "local" }, transport, visible: false, pollMs: 0,
+    }), { initialProps: { session: pane(null) } });
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toEqual([CHAT_NO_READER]);
+    expect(history).not.toHaveBeenCalled();
+    rerender({ session: pane("claude") });
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toEqual([]);
   });
 
   it("reports a failed refresh, but not an agent that has no conversation yet", async () => {

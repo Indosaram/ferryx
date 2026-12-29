@@ -420,7 +420,7 @@ import {
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
 import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
-import { CHAT_NO_AGENT, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
+import { CHAT_NO_AGENT, CHAT_NO_READER as CHAT_NO_READER_WARNING, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
 import { checkoutBadges, checkoutProjectLabel } from "./chat/checkoutBadges";
 import { uploadTerminalImage } from "./terminalImagePaste";
 import { tunnelSupervisorFetch } from "./home/machineSupervisorSources";
@@ -1596,8 +1596,6 @@ const CHAT_LOAD_WARNING = "Couldn't load this chat yet. Trying again.";
 const CHAT_UNAVAILABLE_WARNING = "This session's chat can't be shown on this phone.";
 /** The agent has no conversation on record: one that is waiting for its first message has none. */
 const CHAT_NOT_STARTED_WARNING = "No conversation in this terminal yet. It appears here after your first message.";
-const CHAT_NO_READER_WARNING =
-  "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.";
 
 const CHAT_RETENTION_WARNING = "Older messages are hidden to keep the phone view responsive.";
 const CHAT_SEND_FAILED_WARNING = "That message was not delivered. It is back in the message box.";

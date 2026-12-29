@@ -72,7 +72,7 @@ import {
 } from "./desktopChat";
 import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
-import { CHAT_NO_AGENT, chatHostRefusalOf, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
+import { CHAT_NO_AGENT, CHAT_NO_READER, chatHostRefusalOf, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
   ReferenceFileError,
   stageReferenceChatFile,
@@ -438,6 +438,13 @@ export function useDesktopChat({
     if (t === null || lane.reading) return;
     const key = referenceTargetKey(t);
     if (lane.key !== key) return;
+    // The host reads a chat by its agent; a pane with none would only ever be refused.
+    if (registryRef.current === null) {
+      patch(key, (prev) => prev.warnings.includes(CHAT_NO_READER)
+        ? prev
+        : { ...prev, warnings: withWarning(prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED), CHAT_NO_READER) });
+      return;
+    }
     lane.reading = true;
     const signal = lane.controller.signal;
     const request = { target: t, registryId: registryRef.current };
@@ -462,7 +469,9 @@ export function useDesktopChat({
         }
       }
       patch(key, (prev) => {
-        let next: LaneState = prev;
+        let next: LaneState = prev.warnings.includes(CHAT_NO_READER)
+          ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== CHAT_NO_READER) }
+          : prev;
         if (history.ok) {
           const page = history.data;
           const sameGeneration = prev.page === null || prev.page.generation === page.generation;

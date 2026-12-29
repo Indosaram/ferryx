@@ -42,6 +42,8 @@ export function chatHostRefusalOf(failure: unknown): ChatHostRefusal | null {
   return { cause: fields.cause, hostId, hostLabel: text(fields.hostLabel) ?? hostId ?? "the remote machine" };
 }
 
+export const CHAT_NO_READER =
+  "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.";
 export const CHAT_NO_AGENT = "No agent is running in this terminal, so that message wasn't sent. It is back in the message box.";
 
 /** The host refused a message because the pane is back at its shell. */
