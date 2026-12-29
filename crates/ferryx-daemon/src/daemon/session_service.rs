@@ -1860,10 +1860,8 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         &'a self,
         workspace_id: &'a str,
         worktree_key: Option<&'a str>,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Option<crate::remote::machine_protocol::SharedLayout>,
-    > {
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::SharedLayout>>
+    {
         Box::pin(self.0.read_layout(workspace_id, worktree_key))
     }
 
@@ -1889,10 +1887,8 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         worktree_key: Option<&'a str>,
         after_revision: u64,
         timeout: Duration,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Option<crate::remote::machine_protocol::SharedLayout>,
-    > {
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::SharedLayout>>
+    {
         Box::pin(
             self.0
                 .await_layout(workspace_id, worktree_key, after_revision, &[], timeout),
@@ -1902,10 +1898,8 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
     fn view_for<'a>(
         &'a self,
         workspace_id: &'a str,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Option<crate::remote::machine_protocol::WorkspaceView>,
-    > {
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::WorkspaceView>>
+    {
         self.0.read_view(workspace_id)
     }
 
@@ -1928,10 +1922,8 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         workspace_id: &'a str,
         after_revision: u64,
         timeout: Duration,
-    ) -> futures_util::future::BoxFuture<
-        'a,
-        Option<crate::remote::machine_protocol::WorkspaceView>,
-    > {
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::remote::machine_protocol::WorkspaceView>>
+    {
         self.0.await_view(workspace_id, after_revision, timeout)
     }
 

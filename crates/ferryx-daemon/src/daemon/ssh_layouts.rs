@@ -830,10 +830,7 @@ impl DaemonSessionService {
                 _ => return local,
             }
         }
-        if first_contact
-            && !seeded_here
-            && layout.revision > 0
-            && layout.revision == local.revision
+        if first_contact && !seeded_here && layout.revision > 0 && layout.revision == local.revision
         {
             let mut kept = local.tabs.clone();
             self.to_target_ids(target, &mut kept).await;
@@ -1085,8 +1082,13 @@ impl DaemonSessionService {
                     continue;
                 }
                 return Some(
-                    self.wait_layout_for(workspace_id, worktree_key, after_revision, deadline - now)
-                        .await,
+                    self.wait_layout_for(
+                        workspace_id,
+                        worktree_key,
+                        after_revision,
+                        deadline - now,
+                    )
+                    .await,
                 );
             }
             // Only the read is raced: adopting an answer opens panes and must not be cancelled.
@@ -1174,7 +1176,9 @@ impl DaemonSessionService {
                     .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
                     .await
             }
-            Forwarded::Unlinked | Forwarded::Unreachable => return Err(LayoutPutError::Unavailable),
+            Forwarded::Unlinked | Forwarded::Unreachable => {
+                return Err(LayoutPutError::Unavailable)
+            }
         };
         let remote = match self.target_workspace(&target, workspace_id).await {
             Forwarded::Answer(remote) => remote,
@@ -1183,7 +1187,9 @@ impl DaemonSessionService {
                     .put_layout_for(workspace_id, worktree_key, base_revision, tabs)
                     .await
             }
-            Forwarded::Unlinked | Forwarded::Unreachable => return Err(LayoutPutError::Unavailable),
+            Forwarded::Unlinked | Forwarded::Unreachable => {
+                return Err(LayoutPutError::Unavailable)
+            }
         };
         // The base may still be the revision of another document kept here: comparing first makes the
         // target refuse it.
