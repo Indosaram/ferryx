@@ -221,6 +221,20 @@ fn must_ask_owners(looked_at: &mut HashSet<String>, label: &str, closed_now: boo
     !looked_at.insert(label.to_string()) || !closed_now
 }
 
+/// Set in a closed window's file, so that a later start can tell it from the files older versions
+/// left behind, whose sleeping panes were given up long ago.
+const CLOSED_BY_USER_KEY: &str = "closedByUser";
+
+fn mark_closed_by_user(path: &Path) -> Result<(), IpcError> {
+    let Some(mut session) = load_session_from_path(path)? else {
+        return Ok(());
+    };
+    session
+        .extra
+        .insert(CLOSED_BY_USER_KEY.to_string(), true.into());
+    save_session_to_path(path, &session)
+}
+
 /// Which window takes over each closed window's file (file label, then window label).
 fn claims() -> &'static Mutex<HashMap<String, String>> {
     static CLAIMS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -312,9 +326,18 @@ pub async fn cmd_session_claim_closed_windows<R: Runtime>(
             .into_iter()
             .map(|label| {
                 let closed_now = closed.contains(&label);
+                let ask_owners = must_ask_owners(&mut looked_at().lock(), &label, closed_now);
+                if !ask_owners {
+                    // Before anything can wait: the app may quit while a project is undecided.
+                    if let Err(error) = session_path_for_window(&primary, &label)
+                        .and_then(|path| mark_closed_by_user(&path))
+                    {
+                        tracing::warn!(?error, %label, "Could not mark a closed window's file");
+                    }
+                }
                 ClosedWindowSession {
                     closed_now,
-                    ask_owners: must_ask_owners(&mut looked_at().lock(), &label, closed_now),
+                    ask_owners,
                     label,
                 }
             })
@@ -457,6 +480,10 @@ mod tests {
             extra: HashMap::new(),
         };
         save_session_to_path(&path, &session).unwrap();
+        mark_closed_by_user(&path).unwrap();
+        session
+            .extra
+            .insert(CLOSED_BY_USER_KEY.to_string(), true.into());
 
         discard_moved_workspaces(&path, &["waiting".to_string()]).unwrap();
         session.workspaces.remove("moved");

@@ -364,9 +364,9 @@ describe("what a worktree listing may take away", () => {
     expect(tabIds(state())).toEqual(["tab-live"]);
   });
 
-  it("drops a failed local pane only when the user deleted its worktree", async () => {
-    const failed: TerminalSessionSummary = { ...localRow(false), continuity: { state: "failed", owned: true } };
-    const { state, result, sync } = open("default", async () => [failed]);
+  it.each(["failed", "interrupted"] as const)("drops a local pane whose restore %s only when the user deleted its worktree", async (outcome) => {
+    const kept: TerminalSessionSummary = { ...localRow(false), continuity: { state: outcome, owned: true } };
+    const { state, result, sync } = open("default", async () => [kept]);
     await sync([beta]);
     expect(state().sessions["session-live"]).toBeDefined();
     act(() => result.current.store.markWorktreeDeleted(alpha.path));

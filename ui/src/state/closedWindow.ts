@@ -38,7 +38,7 @@ export type MoveOptions = {
   listTerminalSessions?: () => Promise<TerminalSessionList>;
   /**
    * With `listTerminalSessions`: keep panes that sleep without a session, which no owner can look
-   * up. Only for a project no window was given yet, where nobody can have closed them since.
+   * up. Only for a project that was not settled yet, where nobody can have closed them since.
    */
   keepAsleep?: boolean;
 };

@@ -5907,7 +5907,9 @@ function WorkspaceApp({
           {
             projects: registered, openWorkspaceId: () => activeProjectRef.current.workspaceId, duplicateOf,
             listTerminalSessions: askOwners ? listTerminalInventory : undefined,
-            keepAsleep: closedNow && !takenProjectsRef.current.has(key),
+            // Also at a later start: the file then holds only projects that were not settled. A file
+            // without the mark is an older version's, which left them behind for good.
+            keepAsleep: (closedNow || saved.closedByUser === true) && !takenProjectsRef.current.has(key),
           },
         );
         if (moved.unknown) {

@@ -10,13 +10,17 @@ import { remoteHostStore } from "./remoteHostStore";
 
 type SessionRow = { running?: boolean; processState?: SessionProcessState; continuity?: PaneContinuity | null };
 
+const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
+  isPaneEnded(continuity) && continuity?.reason === OWNER_ENDED_REASON;
+
+/** Without a process, but its owner keeps it for a Retry, which may resume an agent's conversation. */
+const isKeptForRetry = (continuity: PaneContinuity | null | undefined): boolean =>
+  isPaneEnded(continuity) && !endedByOwner(continuity);
+
 /** Running, or asleep, or one its owner still means to bring back. */
 const isHeld = (row: SessionRow): boolean =>
   row.running !== false || row.processState === "hibernated" || row.processState === "suspended" ||
-  row.continuity?.state === "restoring" || row.continuity?.state === "failed";
-
-const endedByOwner = (continuity: PaneContinuity | null | undefined): boolean =>
-  isPaneEnded(continuity) && continuity?.reason === OWNER_ENDED_REASON;
+  row.continuity?.state === "restoring" || isKeptForRetry(row.continuity);
 
 /**
  * Whether an SSH session is recorded as ended. This computer's list cannot tell: it calls a session
@@ -80,8 +84,8 @@ export async function ownerHeldSessions(
       if (!row) onUnlookable?.();
       return !isSshSessionEnded(session, row);
     }
-    // Nothing brings back a failed pane whose worktree the user deleted.
-    if (worktreeDeletedHere && row?.running === false && row.continuity?.state === "failed") return false;
+    // Nothing brings back a failed or interrupted pane whose worktree the user deleted.
+    if (worktreeDeletedHere && row?.running === false && isKeptForRetry(row.continuity)) return false;
     return row !== undefined && isHeld(row);
   };
 }

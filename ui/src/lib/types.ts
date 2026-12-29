@@ -1260,6 +1260,8 @@ export interface PersistedWorkspaceSession {
   timestamp: number;
   activeWorkspaceId: string;
   workspaces: Record<string, PersistedWorkspace>;
+  /** Set by the backend in a window's file when the person closed the window. */
+  closedByUser?: boolean;
 }
 
 export type CliLauncherStatus = {

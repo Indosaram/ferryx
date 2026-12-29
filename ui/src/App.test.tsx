@@ -4326,7 +4326,7 @@ describe("App project workspace flow", () => {
     await waitFor(() => expect(native.openNewWindow).toHaveBeenCalledWith("main"));
   });
 
-  const closedWindowFile = (workspaces: Record<string, string>) => ({
+  const closedWindowFile = (workspaces: Record<string, string | null>) => ({
     version: 3, timestamp: 1, activeWorkspaceId: "default",
     workspaces: Object.fromEntries(Object.entries(workspaces).map(([workspaceId, backendSessionId]) => [workspaceId, {
       workspaceId, repoRoot: "/repo/main", activeWorktreePath: "/repo/main",
@@ -4598,6 +4598,25 @@ describe("App project workspace flow", () => {
       cleanup();
       clearWorkspaceSnapshot();
       warn.mockRestore();
+    }
+  });
+
+  it.each([
+    ["keeps the sleeping pane of a file that still waited when the app quit", { closedByUser: true }, ["pane-w"]],
+    ["leaves out the sleeping pane of a file an older version abandoned", {}, []],
+  ])("%s", async (_, mark, kept) => {
+    const { claim, load, discard } = await closedWindowMocks();
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(
+      ["default", "other"].map((workspaceId) => ({ workspaceId, repoRoot: "/repo/main" }))));
+    claim.mockResolvedValueOnce([{ label: "ws-left", closedNow: false, askOwners: true }]);
+    load.mockResolvedValueOnce({ ...closedWindowFile({ other: null }), ...mark });
+    try {
+      render(<App />);
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-left"));
+      expect(Object.keys(getWorkspaceSnapshot("other")?.sessions ?? {})).toEqual(kept);
+    } finally {
+      cleanup();
+      clearWorkspaceSnapshot();
     }
   });
 
