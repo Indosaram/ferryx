@@ -3759,7 +3759,7 @@ fn card_view(
         answer_status: (prompt.answer_status.as_deref()
             == Some(reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY))
         .then(|| reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY.to_string()),
-    })
+    }
 }
 
 fn pending_open_error(error: String) -> ScopeError {
