@@ -53,16 +53,39 @@ pub(super) struct Fallback {
     pub(super) choice: SessionChoice,
     /// The owner's own choice for the session, put back once no fallback of it runs any more.
     pub(super) original: SessionChoice,
+    /// Why the first agent failed, told with the fallback's failure when that fails too.
+    #[serde(default)]
+    pub(super) why: String,
 }
 
 impl Fallback {
+    /// Stored when the message is handed over: it says only what is known then. The app shows
+    /// it above the other agent's answer once there is one ([`Messages::passed_on_view`]), and
+    /// with both failures when the other agent failed too ([`Self::both_failed`]).
     fn note(&self) -> String {
         crate::locale::text(
             &format!(
-                "{}이(가) 답하지 못해 {}이(가) 대신 답했습니다.",
+                "{}이(가) 답하지 못해 메시지를 {}에게 넘겼습니다.",
                 self.from, self.to
             ),
-            &format!("{} did not answer; {} answered.", self.from, self.to),
+            &format!(
+                "{} did not answer; the message went to {}.",
+                self.from, self.to
+            ),
+        )
+    }
+
+    /// What the sender reads when the fallback failed too (`then`): both agents and both reasons.
+    fn both_failed(&self, then: &str) -> String {
+        crate::locale::text(
+            &format!(
+                "{}이(가) 답하지 못했고({}) {}도 실패해 아무도 답하지 못했습니다: {then}",
+                self.from, self.why, self.to
+            ),
+            &format!(
+                "{} did not answer ({}) and {} failed too, so neither answered: {then}",
+                self.from, self.why, self.to
+            ),
         )
     }
 }
@@ -100,13 +123,19 @@ impl Checked {
                     usage,
                 }
             }
-            TurnOutcome::Failed { code, message } => TurnOutcome::Failed {
-                message: match &self.kept {
-                    Some(kept) => format!("{message}\n{kept}"),
+            TurnOutcome::Failed { code, message } => {
+                let message = match &self.fallback {
+                    Some(fallback) => fallback.both_failed(&message),
                     None => message,
-                },
-                code,
-            },
+                };
+                TurnOutcome::Failed {
+                    message: match &self.kept {
+                        Some(kept) => format!("{message}\n{kept}"),
+                        None => message,
+                    },
+                    code,
+                }
+            }
             other => other,
         }
     }
@@ -431,6 +460,7 @@ impl Messages {
             to: label(&choice),
             choice,
             original,
+            why: format!("{code}: {message}"),
         };
         if let Err(error) = insert_fallback(&self.pool, &request_id, &fallback).await {
             tracing::warn!(%error, request = %leader.request_id, "a fallback was not recorded");
@@ -588,6 +618,9 @@ impl Messages {
                 {
                     format!("{note}\n\n{reply}")
                 }
+                (MessageState::Failed | MessageState::Uncertain, Some(_)) => {
+                    both_failed_text(row, &reply)
+                }
                 _ => reply,
             }
         });
@@ -606,6 +639,22 @@ impl Messages {
             accepted_at: row.accepted_at.clone(),
         }))
     }
+}
+
+/// Says that the first agent of `first` and its fallback both failed, with why: `then` is the
+/// fallback's failure.
+fn both_failed_text(first: &Row, then: &str) -> String {
+    let note = first.detail.as_deref().unwrap_or_default();
+    let why = match first.outcome() {
+        Some(TurnOutcome::Failed { code, message }) => format!("{code}: {message}"),
+        _ => crate::locale::text("알 수 없음", "not known"),
+    };
+    crate::locale::text(
+        &format!(
+            "{note} 그 에이전트도 실패해 아무도 답하지 못했습니다.\n처음: {why}\n다음: {then}"
+        ),
+        &format!("{note} It failed too, so neither answered.\nFirst: {why}\nThen: {then}"),
+    )
 }
 
 /// Whether `request_id` is a fallback's: its row is shown inside its failed message's.

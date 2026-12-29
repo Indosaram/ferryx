@@ -42,7 +42,7 @@ use super::command_guard::LiveRequest;
 use super::instructions::{self, SessionKind as InstructionsKind};
 use super::pane_host::{
     LaunchedGuarded, PaneClose, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
-    AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED,
+    AGENT_NOT_INSTALLED, AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED,
 };
 use super::pane_tools::{self, PaneTools, TurnEnd};
 use super::panel_contract::SessionRef;
@@ -389,7 +389,9 @@ impl SessionError {
         }
     }
 
-    /// A failure the next attempt may not repeat (a backoff, the daemon not answering).
+    /// A failure the next attempt may not repeat (a backoff, the daemon not answering). An agent
+    /// that is not installed is not one (M-4): the message is answered at once with what is
+    /// missing and asked to be sent again, instead of waiting silently for the agent.
     pub fn is_transient(&self) -> bool {
         !matches!(
             self.code.as_str(),
@@ -397,6 +399,7 @@ impl SessionError {
                 | SESSION_RETIRED
                 | SESSION_CONFLICT
                 | AGENT_UNSUPPORTED
+                | AGENT_NOT_INSTALLED
                 | LAUNCH_CHOICE_UNSUPPORTED
         )
     }

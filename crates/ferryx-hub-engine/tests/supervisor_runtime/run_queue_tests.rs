@@ -1311,6 +1311,27 @@ async fn a_start_whose_handover_may_have_been_typed_holds_the_goal_and_is_never_
     assert!(f.panes.closed().is_empty(), "the pane stays for the owner");
 }
 
+/// 3a/3b: a goal held on a run whose end is not known tells the owner's messenger once, not only
+/// the app's transcript. On the old code no line for the owner was kept.
+#[tokio::test]
+async fn a_run_held_as_unconfirmed_is_told_to_the_owner_once() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes.lose_handovers(1);
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+    let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(held.run_state, RunState::AwaitingOwner);
+    let lines: Vec<String> = sqlx::query_scalar(
+        "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:unconfirmed-run:%'",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&goal), "{}", lines[0]);
+}
+
 /// A git repository with one commit at `<tmp>/ferryx-rq-<name>-<pid>/app`. Returns the scratch
 /// directory and the repository root, both canonical (and plain on Windows).
 fn git_repo(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -1543,6 +1564,32 @@ async fn a_computer_short_of_resources_keeps_the_goal_queued() {
         let stored = goal_of(&f.pool, &goal).await.unwrap().unwrap();
         assert_eq!(stored.run_state, RunState::Ready);
         assert!(stored.state_detail.unwrap_or_default().starts_with(code));
+        // The owner reads a low reading once, with what is low; an unknown one is not his.
+        let told: Vec<String> = sqlx::query_scalar(
+            "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:lane-resources:%'",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        let again = probed(readings).drain().await;
+        assert!(!again.is_empty());
+        let told_again: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice:lane-resources:%'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if code == LANE_RESOURCES_LOW {
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(
+                told[0].contains(&goal) && told[0].contains("below"),
+                "{}",
+                told[0]
+            );
+            assert_eq!(told_again, 1, "told once");
+        } else {
+            assert!(told.is_empty(), "{told:?}");
+        }
 
         // The dispatcher owns the run it launched (`own_watch`): it stays alive while the run
         // goes out, as the hub's dispatcher does for its generation.

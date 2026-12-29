@@ -1516,16 +1516,20 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             )
         })?;
         // Refused only on a sure miss: when the login shell's PATH is not known, the pane opens
-        // and its shell decides.
-        if launch.role == ferryx_hub::supervisor::pane_host::PaneRole::Ordinary
-            && tokio::task::spawn_blocking(move || agent_presence(spec))
-                .await
-                .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
-                == ferryx_scope::agent_discovery::AgentPresence::Missing
+        // and its shell decides. Every role is checked (M-4): a supervisor, worker or job pane
+        // whose agent is gone would otherwise open a shell that never answers.
+        if tokio::task::spawn_blocking(move || agent_presence(spec))
+            .await
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
+            == ferryx_scope::agent_discovery::AgentPresence::Missing
         {
             return Err(PaneError::new(
                 ferryx_hub::supervisor::pane_host::AGENT_NOT_INSTALLED,
-                format!("{} is not installed on this computer", spec.display_name),
+                format!(
+                    "{} is not installed on this computer (its command {} is not on the PATH). Install it, then send the message again: this one is not kept",
+                    spec.display_name,
+                    spec.command_names.first().copied().unwrap_or(spec.id)
+                ),
             ));
         }
         let private_pane = launch.memory.runs_for_others()

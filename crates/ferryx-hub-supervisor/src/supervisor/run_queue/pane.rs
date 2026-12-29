@@ -29,7 +29,8 @@ use std::time::Duration;
 use super::super::command_guard::LiveRequest;
 use super::super::pane_host::{
     AgentMemory, Handover, PaneClose, PaneError, PaneLaunch, PaneLauncher, PanePermission,
-    PaneRole, TurnOutcome, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE, LAUNCH_CHOICE_UNSUPPORTED,
+    PaneRole, TurnOutcome, AGENT_NOT_INSTALLED, AGENT_UNSUPPORTED, GUARD_UNAVAILABLE,
+    LAUNCH_CHOICE_UNSUPPORTED,
 };
 
 /// The longest one wait for a turn result lasts before the pane itself is read again.
@@ -47,16 +48,25 @@ pub const PANE_RESULT_UNREADABLE: &str = "PANE_RESULT_UNREADABLE";
 /// The agent stood on a dialog of its own before it took the work.
 pub const PANE_START_DIALOG: &str = "PANE_START_DIALOG";
 /// How long a dialog may stay open in a pane whose work still waits in its queue before the work
-/// counts as stopped on it.
-pub const START_DIALOG_BOUND: Duration = Duration::from_secs(60);
+/// counts as stopped on it. Short in this crate's tests, whose job tests run on the real clock
+/// (a paused clock times the database pool out).
+pub const START_DIALOG_BOUND: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(60)
+};
 
 /// Whether `failure` says the agent cannot run here at all, so the same agent is not tried again.
 /// A command guard that is not armed yet (`GUARD_UNAVAILABLE`, a hub still starting) says nothing
 /// about the agent: the work waits and runs on the same agent ([`super::GUARD_WAIT`]).
 pub fn refused_agent(failure: &str) -> bool {
-    [AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED]
-        .iter()
-        .any(|code| failure.contains(code))
+    [
+        AGENT_UNSUPPORTED,
+        AGENT_NOT_INSTALLED,
+        LAUNCH_CHOICE_UNSUPPORTED,
+    ]
+    .iter()
+    .any(|code| failure.contains(code))
 }
 
 /// The daemon spawn request id of the launch of `request_id`.
@@ -402,12 +412,9 @@ impl WorkerPane {
         if reading.activity == super::super::pane_host::PaneActivity::Working {
             self.waiting = false;
         }
-        // An approval only ever stands in a turn the agent took; a start dialog is never one.
-        let approval = reading
-            .prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.approval);
-        if !self.waiting || !reading.prompt_open || approval || !reading.agent_alive() {
+        // What the prompt is called says nothing about when it came: maho's "Trust project
+        // folder?" reads as an approval. Only the queue tells, below, whether the work was taken.
+        if !self.waiting || !reading.prompt_open || !reading.agent_alive() {
             self.dialog_since = None;
             return None;
         }

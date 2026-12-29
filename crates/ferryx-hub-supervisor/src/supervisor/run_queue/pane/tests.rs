@@ -342,8 +342,33 @@ async fn work_behind_an_answered_start_dialog_runs_once_under_the_same_follow() 
     assert!(state.closed.is_empty(), "the pane stays");
 }
 
+/// M-1: maho's own "Trust project folder?" reads as an approval prompt. While the daemon's queue
+/// still holds the work untyped it is a start dialog all the same, reported within the bound. On
+/// the old code the approval kind was excluded and the run stayed "running" with nobody told.
+#[tokio::test]
+async fn an_approval_kind_dialog_in_front_of_queued_work_is_a_start_dialog() {
+    let (launcher, host, _dir) = setup().await;
+    host.state().answers.push_back(Handover::Queued {
+        reason: "a prompt is open".to_owned(),
+    });
+    let mut pane = started(start(&launcher, spec("run-1"), "do it").await);
+    host.set_reading(
+        pane.session_id(),
+        Some(on_dialog("Trust project folder?", true)),
+    );
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
+    let ended = pane.follow(None).await.unwrap();
+    let Ended::StartDialog(why) = ended else {
+        panic!("the follow did not end on the dialog: {ended:?}");
+    };
+    assert!(began.elapsed() < START_DIALOG_BOUND + WAIT_SLICE * 2);
+    assert!(why.contains("Trust project folder?"), "{why}");
+    assert!(host.state().prompt_answers.is_empty());
+}
+
 /// A prompt in a turn the agent took (typed work, or queued work the agent was seen working on)
-/// is the turn's own: it never counts as a start dialog.
+/// is the turn's own, whatever its kind: it never counts as a start dialog.
 #[tokio::test]
 async fn a_prompt_in_a_turn_the_agent_took_is_not_a_start_dialog() {
     let (launcher, host, _dir) = setup().await;
@@ -362,6 +387,7 @@ async fn a_prompt_in_a_turn_the_agent_took_is_not_a_start_dialog() {
         reason: "busy".to_owned(),
     });
     let mut approving = started(start(&launcher, spec("run-3"), "do it").await);
+    host.type_queued("run-3");
     host.set_reading(approving.session_id(), Some(on_dialog("Run rm?", true)));
 
     tokio::time::pause();
