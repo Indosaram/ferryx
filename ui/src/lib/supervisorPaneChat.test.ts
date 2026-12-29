@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { createSupervisorChatClient } from "./supervisorChat";
 import type { ChatOp, SupervisorChatTransport, SupervisorMessageRecord } from "./supervisorChatTypes";
+import { revokeDrafts } from "../remote/chat/composer/draftStorage";
 import { carryOldDrafts, flushHeldMessages, recordsByRow, supervisorPaneIdentity, supervisorPaneTransport } from "./supervisorPaneChat";
 
 const record = (requestId: string, text: string, surface: string): SupervisorMessageRecord => ({
@@ -14,9 +15,9 @@ const record = (requestId: string, text: string, surface: string): SupervisorMes
 
 describe("supervisor pane chat", () => {
   it("labels rows by request id only", () => {
-    const rows = [{ id: "a", requestId: "1" }, { id: "b" }];
-    const found = recordsByRow(rows, [record("1", "status?", "slack")]);
-    expect(found.get("a")?.requestId).toBe("1");
+    const rows = [{ id: "a", requestIds: ["1", "2"] }, { id: "b" }];
+    const found = recordsByRow(rows, [record("1", "status?", "slack"), record("2", "and?", "phone")]);
+    expect(found.get("a")?.map((item) => item.origin.surface)).toEqual(["slack", "phone"]);
     expect(found.has("b")).toBe(false);
   });
 
@@ -48,6 +49,37 @@ describe("supervisor pane chat", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
     expect(supervisorPaneIdentity("work")).toEqual(supervisorPaneIdentity("work"));
     expect(supervisorPaneIdentity("work").hostId).not.toBe(supervisorPaneIdentity(undefined).hostId);
+  });
+
+  it("removes an unpaired computer's held messages and drafts", () => {
+    window.localStorage.clear();
+    const draft = `ferryx.chatDraft.${encodeURIComponent(JSON.stringify(["supervisor:work", "supervisor", "1", "x"]))}`;
+    window.localStorage.setItem("ferryx.supervisorPane.servedBy.work", "mac-a");
+    window.localStorage.setItem("ferryx.supervisorPane.outbox.work", "[]");
+    window.localStorage.setItem(draft, "{}");
+    revokeDrafts(window.localStorage, "mac-a");
+    expect(window.localStorage.getItem("ferryx.supervisorPane.outbox.work")).toBeNull();
+    expect(window.localStorage.getItem(draft)).toBeNull();
+  });
+
+  it("edits and removes a held message, which survives a reload", async () => {
+    window.localStorage.clear();
+    const away = createSupervisorChatClient({
+      kind: "desktop",
+      async run() {
+        return { ok: false, error: { code: "AWAY", message: "away", status: null } };
+      },
+    } as unknown as SupervisorChatTransport);
+    const call = (requestId: string, params: object) =>
+      supervisorPaneTransport(away, "default")(
+        { kind: "queue", requestId, target: {} as never, registryId: null, params: params as never },
+        new AbortController().signal,
+      );
+    await call("r1", { action: "enqueue", text: "one" });
+    await call("e1", { action: "edit", id: "r1", text: "two" });
+    // A new transport reads what storage kept, as after a reload.
+    expect(await call("l1", { action: "list" })).toMatchObject({ ok: true, data: { rows: [{ id: "r1", text: "two", state: "queued" }] } });
+    expect(await call("d1", { action: "remove", id: "r1" })).toMatchObject({ ok: true, data: { rows: [] } });
   });
 
   it("sends a pane request to its session and keeps the refusal code", async () => {

@@ -3565,6 +3565,7 @@ async fn test_agent_history_resolves_the_transcript_by_session_cwd() {
         &std::path::PathBuf::from(&home),
         cwd,
         Some(ferryx_session_id),
+        std::time::UNIX_EPOCH,
     );
     assert!(
         direct.is_some(),
