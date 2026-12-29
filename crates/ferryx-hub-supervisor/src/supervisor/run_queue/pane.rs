@@ -11,13 +11,13 @@
 //!   agent is gone, or the caller's deadline passes (then the turn is interrupted).
 //! - **Start dialog.** A message the pane queued (the agent not ready for it) while the agent
 //!   stands on a dialog of its own (a first-run question such as maho's "Trust project folder?")
-//!   that stays open [`START_DIALOG_BOUND`] ends the follow with [`Ended::StartDialog`]: no
-//!   message can pass such a dialog, so the work is never left waiting on it silently. Only
+//!   that stays open [`START_DIALOG_BOUND`] is reported once as [`Ended::StartDialog`]: no
+//!   message can pass such a dialog, so the work is never left waiting on it silently. The
+//!   caller may follow on: once the owner answers the dialog the queue types the work, and the
+//!   turn is followed and settled under the same request, so it runs once. Only
 //!   positive evidence counts: the daemon's queue, asked again for the same message, still holds
 //!   it untyped. A sampled reading proves nothing (M2: an agent that took the work and asked a
-//!   question between two samples is working, not stopped on a dialog). A later attempt on the
-//!   same kept pane follows that queued message instead of handing the work again
-//!   ([`follow_queued`]), so the work runs once.
+//!   question between two samples is working, not stopped on a dialog).
 //! - **Steer** types a correction into the running turn under its own request id, which becomes
 //!   the one whose result counts.
 //! - **Stop** is the agent's interrupt, then the pane's exit. A failed pane is kept for the owner.
@@ -87,9 +87,6 @@ pub struct WorkerSpec {
     /// The live pane of the previous attempt on the same agent, and its guard: the work is handed
     /// to it instead of a new pane.
     pub reuse: Option<(String, String)>,
-    /// The request of the previous attempt that `reuse`'s pane still holds in its queue (that
-    /// attempt ended on a start dialog): it is followed instead of the work being handed again.
-    pub queued: Option<String>,
     /// The goal a worker works for; its branch rules hold between turns.
     pub goal_id: Option<String>,
 }
@@ -277,16 +274,6 @@ pub async fn hand(opened: Opened, prompt: &str) -> Start {
     }
 }
 
-/// Takes `opened`, the kept pane of an attempt that ended on a start dialog, for the work's
-/// message `request` its queue still holds: the work is followed under that request and never
-/// handed again, so answering the dialog and resuming runs it once.
-pub fn follow_queued(opened: Opened, request: String) -> Start {
-    let mut pane = opened.pane;
-    *pane.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(request.clone());
-    pane.request = request;
-    Start::Started(pane)
-}
-
 enum LaunchFailure {
     Refused(PaneError),
     Unknown(String),
@@ -435,6 +422,9 @@ impl WorkerPane {
             self.dialog_since = None;
             return None;
         }
+        // Told once: a follow that goes on waits for the queue to type the work.
+        self.waiting = false;
+        self.dialog_since = None;
         let question = reading
             .prompt
             .as_ref()
