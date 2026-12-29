@@ -35,3 +35,12 @@ it("says why a harness cannot run", () => {
   picker();
   expect(document.body.innerHTML).toContain("Codex is not installed");
 });
+
+it("groups models by provider and walks them with the arrows", () => {
+  picker();
+  expect(screen.getByRole("region", { name: "a" })).toHaveTextContent("one");
+  const rows = screen.getAllByTestId("chat-model-row").map((row) => row.querySelector("button")!);
+  rows[0]!.focus();
+  fireEvent.keyDown(rows[0]!, { key: "ArrowDown" });
+  expect(rows[1]).toHaveFocus();
+});

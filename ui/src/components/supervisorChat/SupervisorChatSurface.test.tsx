@@ -127,3 +127,38 @@ it("hands the waiting decisions to the pane chat", async () => {
   );
   expect(await screen.findByRole("button", { name: "Allow" })).toBeInTheDocument();
 });
+
+it("changes the open session's model from the header picker", async () => {
+  const holder = paneHolder();
+  const chosen: ChatOp[] = [];
+  const transport: SupervisorChatTransport = {
+    ...holder.transport,
+    async run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> {
+      if (op.op === "supervisorChoose") chosen.push(op);
+      if (op.op === "listHarnesses") {
+        const harnesses = [
+          {
+            id: "omo", label: "omo", core: false, available: true, unavailableReason: null, defaultModel: "a/one", permissionModes: [],
+            images: true, models: [{ id: "a/one", name: "One" }, { id: "a/two", name: "Two" }],
+          },
+        ];
+        return { ok: true, value: { harnesses } } as ChatResult<ChatAnswer<O>>;
+      }
+      return holder.transport.run(op);
+    },
+  };
+  render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
+  fireEvent.click(await screen.findByTestId("chat-model-chip"));
+  fireEvent.click(await screen.findByRole("button", { name: "Two" }));
+  await waitFor(() => expect(chosen[0]).toMatchObject({ session: "default" }));
+  expect(JSON.stringify(chosen[0])).toContain("a/two");
+});
+
+it("does not carry a draft from one bot to another", async () => {
+  const client = createSupervisorChatClient(paneHolder().transport);
+  const first = render(<SupervisorChatSurface client={{ ...client, botId: "one" }} variant="desktop" />);
+  fireEvent.change(await input(), { target: { value: "only for one" } });
+  first.unmount();
+  render(<SupervisorChatSurface client={{ ...client, botId: "two" }} variant="desktop" />);
+  expect(await input()).toHaveValue("");
+});
