@@ -281,6 +281,13 @@ pub async fn run_job(
             return Err(HubError::message(format!("{}: {why}", worker::PANE_GONE)))
         }
         Ok(Ended::TimedOut) => {
+            // Interrupted at the ceiling by follow(): the job's own pane is closed as a stop, so
+            // what its turn started in the background ends too, and only then recorded closed.
+            if let Err(error) =
+                stop_job_pane(pool, launcher, pane.session_id(), &request, job.run_id).await
+            {
+                tracing::warn!(%error, "the pane of a job past its ceiling was not stopped");
+            }
             return Err(HubError::message(format!(
                 "{TURN_TIMED_OUT_TEXT} ({}s)",
                 ceiling.as_secs()

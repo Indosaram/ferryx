@@ -163,6 +163,9 @@ async fn a_turn_past_the_jobs_ceiling_is_interrupted_and_fails() {
     let state = s.host.state();
     assert_eq!(state.interrupts.len(), 1);
     assert_eq!(state.interrupts[0].1, "run-1:stop");
+    assert_eq!(state.stopped.len(), 1, "the job's own pane closes as a stop");
+    drop(state);
+    assert_eq!(pane_of(&s.pool, "run-1").await.1.as_deref(), Some("closed"));
 }
 
 #[tokio::test]
