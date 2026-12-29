@@ -53,7 +53,7 @@ describe("planRolePaneAdoption", () => {
   });
 
   it("opens a pane exactly once: a tab already showing it is not opened again", () => {
-    const snapshot = state({ s1: { sessionId: "s1", backendSessionId: "b1", rolePane: { role: "supervisor" } } }, [{ id: "t1", sessionId: "s1" }]);
+    const snapshot = state({ s1: { backendSessionId: "b1", rolePane: { role: "supervisor" } } }, [{ id: "t1", sessionId: "s1" }]);
     expect(planRolePaneAdoption(snapshot, supervisor("b1"), { ...none, liveBackendIds: new Set(["b1"]) })).toBeNull();
   });
 
@@ -62,14 +62,14 @@ describe("planRolePaneAdoption", () => {
   });
 
   it("replaces the tab of a supervisor whose process ended instead of adding a row", () => {
-    const snapshot = state({ s1: { sessionId: "s1", backendSessionId: "old", rolePane: { role: "supervisor" } } }, [{ id: "t1", sessionId: "s1" }]);
+    const snapshot = state({ s1: { backendSessionId: "old", rolePane: { role: "supervisor" } } }, [{ id: "t1", sessionId: "s1" }]);
     const plan = planRolePaneAdoption(snapshot, supervisor("new"), { ...none, liveBackendIds: new Set(["new"]) });
     expect(plan?.replaceTabIds).toEqual(["t1"]);
     expect(plan?.backend.sessionId).toBe("new");
   });
 
   it("does not open a second supervisor while the shown one still runs", () => {
-    const snapshot = state({ s1: { sessionId: "s1", backendSessionId: "old", rolePane: { role: "supervisor" } } }, [{ id: "t1", sessionId: "s1" }]);
+    const snapshot = state({ s1: { backendSessionId: "old", rolePane: { role: "supervisor" } } }, [{ id: "t1", sessionId: "s1" }]);
     expect(planRolePaneAdoption(snapshot, supervisor("new"), { ...none, liveBackendIds: new Set(["old", "new"]) })).toBeNull();
   });
 
