@@ -465,7 +465,7 @@ pub fn cron_total_timeout(value: Option<&str>) -> Duration {
 }
 
 mod job;
-pub use job::{interrupt_job_panes, reconcile_job_panes, settle_job_pane, JobModel};
+pub use job::{interrupt_job_panes, job_program, reconcile_job_panes, settle_job_pane, JobModel};
 
 #[cfg(test)]
 mod tests {

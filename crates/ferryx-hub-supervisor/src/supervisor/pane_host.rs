@@ -38,6 +38,8 @@ pub const AGENT_UNSUPPORTED: &str = "PANE_AGENT_UNSUPPORTED";
 pub const PANE_HOST_FAILED: &str = "PANE_HOST_FAILED";
 /// A model or effort the agent cannot be started with.
 pub const LAUNCH_CHOICE_UNSUPPORTED: &str = "PANE_LAUNCH_CHOICE_UNSUPPORTED";
+/// The agent's program is not on this computer.
+pub const AGENT_NOT_INSTALLED: &str = "PANE_AGENT_NOT_INSTALLED";
 
 /// What a pane is for. It decides the vault default and how the panes are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,6 +49,8 @@ pub enum PaneRole {
     Channel,
     Worker,
     Job,
+    /// No role: an agent pane like one the owner opens himself (a continued History thread).
+    Ordinary,
 }
 
 /// What the agent may do without asking.
@@ -341,6 +345,21 @@ pub fn launcher() -> Option<Arc<PaneLauncher>> {
         return None;
     }
     installed()
+}
+
+static JOBS: Mutex<Option<Arc<PaneLauncher>>> = Mutex::new(None);
+
+/// Makes `launcher` the one scheduled agent jobs run through (`None` when the scheduler stops).
+/// The scheduler installs it on every lease role, over a host that sends as a scheduled job.
+pub fn install_jobs(launcher: Option<Arc<PaneLauncher>>) {
+    *JOBS.lock().unwrap_or_else(PoisonError::into_inner) = launcher;
+}
+
+/// The launcher of this computer's scheduled agent jobs. Unlike [`launcher`] it does not
+/// depend on the supervisor lease: an agent job assigned to this computer runs here whether or
+/// not it holds the lease (the daemon admits only the job role this way).
+pub fn job_launcher() -> Option<Arc<PaneLauncher>> {
+    JOBS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// What the launcher arms a pane's guard with.

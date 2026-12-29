@@ -377,7 +377,7 @@ impl GenerationEffects for DaemonEffects {
 
     async fn start_cron(&self, launch: &HubLaunch) {
         install_pinning().await;
-        start_cron(launch.hub.pool.clone());
+        start_cron(launch.hub.pool.clone(), &launch.bridge);
     }
 }
 

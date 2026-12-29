@@ -1,13 +1,14 @@
 // "History": the threads the supervisor's old chat stored. They are read and searched here and never
 // written: the conversation now lives in the supervisor's pane sessions, and these are not merged
-// into it.
+// into it. The owner's own chat can be continued in an ordinary pane of its agent.
 import { ChevronLeft, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { cn } from "../../lib/cn";
 import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { requestOpenPane } from "../../lib/openPaneRequest";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { SupervisorThread, SupervisorTurn, ThreadDetail } from "../../lib/supervisorChatTypes";
+import type { ContinuedPane, SupervisorThread, SupervisorTurn, ThreadDetail } from "../../lib/supervisorChatTypes";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { MobileChatMessageProps } from "../../remote/chat/MobileChatMessage";
 import { MobileChatWorkspace } from "../../remote/chat/MobileChatWorkspace";
@@ -20,6 +21,11 @@ const LABELS = {
     none: "No earlier chats.", list: "Earlier chats", feed: "Earlier chat", noMessages: "No messages in this chat.",
     pick: "Pick an earlier chat to read it.", failed: "Failed", stopped: "Stopped",
     unread: (count: number) => `${count} chats couldn't be read, so they are not fully searched.`,
+    continue: "Continue in a pane", opening: "Opening…",
+    opened: (agent: string, computer?: string) => `Continued in a new ${agent} pane${computer ? ` on ${computer}` : ""}.`,
+    shown: (agent: string, computer?: string) => `Its ${agent} pane is already open${computer ? ` on ${computer}` : ""}.`,
+    leftOut: (count: number) => `The first ${count} messages were left out of what the pane was given.`,
+    gone: (count: number) => `${count} images of this chat are no longer on that computer.`,
   },
   ko: {
     title: "이전 대화", back: "수퍼바이저로 돌아가기", backList: "이전 대화 목록으로", search: "이전 대화 검색",
@@ -27,8 +33,18 @@ const LABELS = {
     none: "이전 대화가 없습니다.", list: "이전 대화 목록", feed: "이전 대화 내용", noMessages: "이 대화에는 메시지가 없습니다.",
     pick: "읽을 대화를 선택하세요.", failed: "실패", stopped: "중지됨",
     unread: (count: number) => `대화 ${count}개를 읽지 못해 전체를 검색하지 못했습니다.`,
+    continue: "패널에서 이어서 하기", opening: "여는 중…",
+    opened: (agent: string, computer?: string) => `${computer ? `${computer}에서 ` : ""}새 ${agent} 패널로 이어서 합니다.`,
+    shown: (agent: string, computer?: string) => `${computer ? `${computer}에서 ` : ""}이 대화의 ${agent} 패널이 이미 열려 있습니다.`,
+    leftOut: (count: number) => `앞의 메시지 ${count}개는 패널에 넘기지 않았습니다.`,
+    gone: (count: number) => `이 대화의 이미지 ${count}개는 그 컴퓨터에 더 이상 없습니다.`,
   },
 } as const;
+
+type Continuing =
+  | { readonly threadId: string; readonly state: "opening" }
+  | { readonly threadId: string; readonly state: "refused"; readonly message: string }
+  | { readonly threadId: string; readonly state: "opened"; readonly pane: ContinuedPane };
 
 /** Threads whose messages are read at the same time while searching. */
 const SEARCH_READS = 4;
@@ -88,6 +104,7 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
   const [details, setDetails] = useState<ReadonlyMap<string, ThreadDetail>>(new Map());
   const [unread, setUnread] = useState<ReadonlyMap<string, string>>(new Map());
   const [selectedId, setSelectedId] = useState<string | null>(threadId);
+  const [continuing, setContinuing] = useState<Continuing | null>(null);
   const select = (id: string | null) => {
     setSelectedId(id);
     onThreadChange?.(id);
@@ -237,6 +254,50 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
     </div>
   );
 
+  const continueSelected = async (id: string) => {
+    setContinuing({ threadId: id, state: "opening" });
+    const result = await client.continueThread(id);
+    if (!result.ok) {
+      setContinuing({ threadId: id, state: "refused", message: result.error.userMessage ?? result.error.message });
+      return;
+    }
+    setContinuing({ threadId: id, state: "opened", pane: result.value });
+    // A pane on another computer is not one this app can show.
+    if (!client.computer) requestOpenPane({ sessionId: result.value.sessionId });
+  };
+  const shownContinue = selected && continuing?.threadId === selected.threadId ? continuing : null;
+  const continueBar = selected?.continuable ? (
+    <div data-testid="chat-history-continue-bar" className="flex shrink-0 flex-col items-start gap-1 border-b border-chat-border px-3 py-2">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        data-testid="chat-history-continue"
+        disabled={shownContinue?.state === "opening"}
+        onClick={() => void continueSelected(selected.threadId)}
+        className={cn(mobile && "min-h-11")}
+      >
+        {shownContinue?.state === "opening" ? labels.opening : labels.continue}
+      </Button>
+      {shownContinue?.state === "refused" ? (
+        <p role="alert" data-testid="chat-history-continue-refused" className={cn("text-chat-danger", textSm)}>
+          {shownContinue.message}
+        </p>
+      ) : null}
+      {shownContinue?.state === "opened" ? (
+        <p role="status" data-testid="chat-history-continued" className={cn("text-chat-foreground-secondary", textSm)}>
+          {[
+            (shownContinue.pane.opened ? labels.opened : labels.shown)(shownContinue.pane.agent, client.computer),
+            shownContinue.pane.leftOut > 0 ? labels.leftOut(shownContinue.pane.leftOut) : null,
+            shownContinue.pane.missingImages.length > 0 ? labels.gone(shownContinue.pane.missingImages.length) : null,
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        </p>
+      ) : null}
+    </div>
+  ) : null;
+
   const transcript = selected ? (
     <MobileChatWorkspace
       readOnlyTranscript
@@ -269,7 +330,12 @@ export function SupervisorHistory({ threadId = null, onThreadChange, client, var
         className="flex h-full min-h-0 min-w-0 flex-1 text-chat-foreground"
       >
         {mobile && selected ? null : list}
-        {mobile && !selected ? null : <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">{transcript}</div>}
+        {mobile && !selected ? null : (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
+            {continueBar}
+            {transcript}
+          </div>
+        )}
       </section>
     </ChatDensityProvider>
   );

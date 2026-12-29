@@ -390,6 +390,53 @@ pub async fn react(channel: &str, ts: &str, name: &str, add: bool) {
     }
 }
 
+/// One Slack session turn as the replay tool (`report_replay`) judges a reply of it: the report
+/// gate and the commitment ledger.
+#[derive(Debug, Clone)]
+pub struct SessionTurn {
+    pub key: SessionKey,
+    /// Slack channel the replies go to; `None` for a dashboard-only (web) session.
+    pub reply_channel: Option<String>,
+    pub reply_thread: Option<String>,
+    /// Slack message that gets the 👀/✅/❌ status reactions.
+    pub status_ts: Option<String>,
+    pub text: String,
+}
+
+/// What the commitment ledger did with a reply before it is gated.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Commitments {
+    /// The reply delivered or abandoned an open promise.
+    pub fulfils: bool,
+    /// The reply opened a promise the ledger now follows up.
+    pub opens: bool,
+}
+
+impl From<&crate::commitments::Tracked> for Commitments {
+    fn from(tracked: &crate::commitments::Tracked) -> Self {
+        Self {
+            fulfils: !tracked.fulfilled.is_empty() || !tracked.abandoned.is_empty(),
+            opens: tracked.recorded.is_some(),
+        }
+    }
+}
+
+/// Binds the ledger's verdict to the report the gate will judge: a delivered promise is a
+/// result, and a reply that opens a promise is marked so that promise-only text stays internal.
+pub fn apply_commitments(report: &mut crate::report_gate::Report, commitments: Commitments) {
+    // A lane report keeps its event identity (inbox item, open-items state): fulfilling a promise
+    // must not hide that the same event was already reported.
+    if commitments.fulfils && report.source == "slack_turn" {
+        report.source = "slack_turn".into();
+        report.topic_key = format!("commitment-result:{}", report.id);
+        report.salience = crate::report_gate::Salience::Result;
+        // The commitment judge already found the promised result in this text.
+        report.turn = None;
+    } else if let Some(context) = report.turn.as_mut() {
+        context.opens_commitment = commitments.opens;
+    }
+}
+
 /// Where the answer to a Slack message goes: its channel, in its thread.
 pub fn reply_session(channel: &str, thread: Option<&str>) -> SessionKey {
     SessionKey::new(PLATFORM, None::<String>, channel, thread, "owner")
@@ -422,6 +469,123 @@ fn split_commitment_thread_ref(thread_ref: &str) -> (&str, Option<&str>) {
     }
 }
 
+pub async fn delivery_report(
+    pool: &SqlitePool,
+    turn: &SessionTurn,
+    text: &str,
+    final_answer: bool,
+) -> crate::Result<crate::report_gate::Report> {
+    let mut report = turn_report(turn, text);
+    // Routing identity: only the final message answers the owner's message. Its importance is
+    // judged later from the content, with the phase and the request as inputs.
+    report.reply_to_owner &= final_answer;
+    report.turn = Some(crate::report_gate::TurnContext {
+        final_answer,
+        request: turn.text.clone(),
+        salience_judged: false,
+        delivered_in_turn: false,
+        opens_commitment: false,
+    });
+    if report.source == "inbox" {
+        if let Some(item) = report.topic_key.strip_prefix("inbox:") {
+            let source: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT source,author FROM inbox_items WHERE id=?")
+                    .bind(item)
+                    .fetch_optional(pool)
+                    .await?;
+            if let Some((source, author)) = source {
+                report.source = source;
+                report.sender = author;
+            } else {
+                return Err(crate::HubError::message(
+                    "urgent inbox report has no source item",
+                ));
+            }
+        }
+    }
+    Ok(report)
+}
+
+pub fn turn_report(turn: &SessionTurn, text: &str) -> crate::report_gate::Report {
+    use crate::report_gate::{Report, Salience};
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut report = Report::new(
+        id,
+        "slack_turn",
+        format!(
+            "turn:{}:{}",
+            turn.key.storage_key(),
+            turn.status_ts.as_deref().unwrap_or(&turn.text)
+        ),
+        Salience::Result,
+        text,
+    );
+    // The hub's resume of an owner turn is a lane event that answers the owner's own message.
+    if !turn.text.starts_with("[LANE_EVENT]") || turn.text.contains(RESUME_MARKER) {
+        // Any turn that is not a hub-started lane event is the owner's own message (Slack or the
+        // dashboard), so its answer is a reply the owner is waiting for.
+        report.reply_to_owner = true;
+        return report;
+    }
+    // Event identity, not model phrasing, shares a topic with the original inbox alert.
+    if let Some((_, event)) = turn.text.split_once("inbox_urgent: inbox:") {
+        if let Some(item) = event.split_whitespace().next() {
+            report.source = "inbox".into();
+            report.topic_key = format!("inbox:{item}");
+            report = report.with_state(&format!("open:{item}"));
+        }
+    } else if let Some((_, event)) = turn.text.split_once("- kibitzer: ") {
+        // Every kibitzer wake reminds the owner of the same open items: one topic per lead, so a
+        // reminder is compared with the last one delivered. The factual open-items state, when
+        // the lane supplies it, decides an unchanged repeat without a judgment.
+        report.source = "kibitzer".into();
+        report.topic_key = format!("kibitzer:open-items:{}", turn.key.storage_key());
+        if let Some((state, _)) = event
+            .strip_prefix("[report_state=")
+            .and_then(|rest| rest.split_once(']'))
+        {
+            report = report.with_state(state);
+        }
+    } else if turn.text.contains("action_loop:") {
+        report.source = "action_loop".into();
+        report.salience = Salience::Action;
+    }
+    report
+}
+
+/// Sentinel of a hub resume of a failed turn, which answers the owner's own message.
+pub const RESUME_MARKER: &str = "[hub resume]";
+
+/// The commitment ledger step of an owner-conversation reply, shared by the live turn and the
+/// report replay so both gate the same verdict.
+pub async fn track_reply_commitments(
+    pool: &SqlitePool,
+    judge: &crate::judge::Judge,
+    owner: &str,
+    turn: &SessionTurn,
+    text: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::Result<Commitments> {
+    let Some(channel) = turn.reply_channel.as_deref() else {
+        return Ok(Commitments::default());
+    };
+    // A reply to a person's own message is owed wherever it was asked (`status_ts` names that
+    // admitted message); unprompted turns are tracked only in the owner's lead conversations.
+    if turn.status_ts.is_none() && !super::turn_status::is_owner_lead(&turn.key, owner) {
+        return Ok(Commitments::default());
+    }
+    let thread_ref = commitment_thread_ref(channel, turn.reply_thread.as_deref());
+    // The post path returns no ts: the answered owner message names the reply, else a fresh id.
+    let message_ref = match &turn.status_ts {
+        Some(ts) => format!("{channel}:{ts}:reply"),
+        None => format!("{channel}:{}", uuid::Uuid::new_v4()),
+    };
+    let tracked =
+        crate::commitments::track(pool, judge, channel, &thread_ref, &message_ref, text, at)
+            .await?;
+    Ok(Commitments::from(&tracked))
+}
+
 /// Report lessons injected into reports nobody objected to for a week count as helped.
 async fn sweep_report_lessons(pool: &SqlitePool) {
     match crate::supervisor::lessons::sweep_report_outcomes(pool, chrono::Utc::now()).await {
@@ -439,8 +603,11 @@ async fn sweep_commitments(pool: &SqlitePool) {
                 let Some(outbox_id) = follow_up.outbox_id else {
                     continue;
                 };
-                let (channel, thread) = split_commitment_thread_ref(&follow_up.thread_ref);
-                let session = SessionKey::new("slack", None::<String>, channel, thread, "owner");
+                // The message route keys a promise by its conversation; older rows by Slack thread.
+                let session = SessionKey::from_storage_key(&follow_up.thread_ref).unwrap_or_else(|_| {
+                    let (channel, thread) = split_commitment_thread_ref(&follow_up.thread_ref);
+                    SessionKey::new("slack", None::<String>, channel, thread, "owner")
+                });
                 if let Err(error) = crate::owner_alert::post_queued(
                     pool,
                     outbox_id,
@@ -683,6 +850,57 @@ fn labelled(admitted: &Admitted, prepared: &str) -> String {
 /// Hands an admitted message to the supervisor's message route and acknowledges it. The same
 /// delivery again (live and backfill both saw it, or Slack redelivered it) is the same message:
 /// nothing runs twice. A refusal is told in the message's thread.
+/// The earlier messages of the thread `admitted` is in that the supervisor has not seen: those
+/// after the last message of this thread it was given (none when it was just brought in), up to
+/// this one, without its own posts. A thread Slack does not return in time is logged and the
+/// message goes on without them.
+async fn unseen_thread_context(pool: &SqlitePool, admitted: &Admitted) -> Option<String> {
+    let thread = admitted.key.thread_id.as_deref().filter(|thread| !thread.is_empty())?;
+    if thread == admitted.message_ts {
+        return None;
+    }
+    let seen = match super::slack_backfill::read_cursor(pool, &admitted.bot_user, &admitted.channel, thread).await {
+        Ok(seen) => seen,
+        Err(error) => {
+            tracing::warn!(%error, "the slack thread cursor was not read; no thread context");
+            return None;
+        }
+    };
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::slack_web::thread_messages(&admitted.channel, thread),
+    )
+    .await;
+    let messages = match fetched {
+        Ok(Ok(messages)) => messages,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, channel = %admitted.channel, "the slack thread was not read; no thread context");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(channel = %admitted.channel, "the slack thread read timed out; no thread context");
+            return None;
+        }
+    };
+    super::intake::quoted_context("earlier messages in this thread", &unseen(&messages, seen.as_deref(), admitted))
+}
+
+/// The (author, text) of `messages` after `seen` and before `admitted`, not the bot's own.
+fn unseen(messages: &[Value], seen: Option<&str>, admitted: &Admitted) -> Vec<(String, String)> {
+    let ts_of = |message: &Value| message.get("ts").and_then(Value::as_str).and_then(|ts| ts.parse::<f64>().ok());
+    let after = seen.and_then(|ts| ts.parse::<f64>().ok()).unwrap_or(f64::MIN);
+    let before = admitted.message_ts.parse::<f64>().unwrap_or(f64::MAX);
+    messages
+        .iter()
+        .filter(|message| ts_of(message).is_some_and(|ts| ts > after && ts < before))
+        .filter(|message| message.get("bot_id").is_none() && str_field(message, "user") != Some(admitted.bot_user.as_str()))
+        .map(|message| {
+            let author = str_field(message, "user").map_or_else(|| "someone".to_owned(), |user| format!("<@{user}>"));
+            (author, super::slack_ingress::quote_text(str_field(message, "text").unwrap_or_default()))
+        })
+        .collect()
+}
+
 async fn submit_admitted(pool: &SqlitePool, admitted: &Admitted) {
     Box::pin(hand_over(pool, admitted, false)).await;
 }
@@ -779,7 +997,10 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         principal: sender_principal(pool, admitted).await,
         channel,
         reply: reply_session(&admitted.channel, thread.as_deref()),
-        text: labelled(admitted, &prepared),
+        text: super::intake::with_context(
+            labelled(admitted, &prepared),
+            unseen_thread_context(pool, admitted).await,
+        ),
         cwd,
     };
     let submitted = if steer {
@@ -890,14 +1111,19 @@ async fn owner_commitment_reply(config: &SlackTurnConfig, pool: &SqlitePool, adm
     let Some(thread) = reply_thread_ts(&admitted.event) else {
         return;
     };
-    let thread_ref = commitment_thread_ref(&admitted.channel, Some(thread));
     let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
-    match crate::commitments::owner_reply(pool, &judge, &thread_ref, &admitted.text).await {
-        Ok(closed) if !closed.is_empty() => {
-            tracing::info!(count = closed.len(), "owner called off commitments");
+    // Promises the message route recorded, then those of older rows keyed by Slack thread.
+    for thread_ref in [
+        reply_session(&admitted.channel, Some(thread)).storage_key(),
+        commitment_thread_ref(&admitted.channel, Some(thread)),
+    ] {
+        match crate::commitments::owner_reply(pool, &judge, &thread_ref, &admitted.text).await {
+            Ok(closed) if !closed.is_empty() => {
+                tracing::info!(count = closed.len(), "owner called off commitments");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "owner reply was not checked against commitments"),
         }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "owner reply was not checked against commitments"),
     }
 }
 
@@ -1362,6 +1588,31 @@ mod tests {
             super::super::mrkdwn::render("**done** see [docs](https://x.y)"),
             ["*done* see <https://x.y|docs>"]
         );
+    }
+
+    #[test]
+    fn only_thread_messages_after_the_last_seen_and_not_the_bots_are_unseen() {
+        let c = config();
+        let reply = payload(
+            json!({"type":"message","user":"UOWNER","channel":"CHOME","ts":"5.0","thread_ts":"1.0","text":"<@UBOT> look"}),
+        );
+        let admitted = admit(&c, &reply, "UBOT", false).unwrap();
+        let thread = vec![
+            json!({"ts":"1.0","user":"UA","text":"root"}),
+            json!({"ts":"2.0","user":"UBOT","text":"my earlier answer"}),
+            json!({"ts":"3.0","user":"UB","text":"a follow-up"}),
+            json!({"ts":"4.0","bot_id":"B9","text":"another bot"}),
+            json!({"ts":"5.0","user":"UOWNER","text":"<@UBOT> look"}),
+        ];
+        let all = unseen(&thread, None, &admitted);
+        assert_eq!(
+            all,
+            vec![
+                ("<@UA>".to_owned(), "root".to_owned()),
+                ("<@UB>".to_owned(), "a follow-up".to_owned())
+            ]
+        );
+        assert_eq!(unseen(&thread, Some("2.0"), &admitted).len(), 1);
     }
 
     #[test]

@@ -225,6 +225,10 @@ pub enum ChatOp {
         session: String,
         request: serde_json::Value,
     },
+    /// Opens an ordinary agent pane on the holder that continues an owner's History thread.
+    ContinueThread {
+        thread_id: String,
+    },
 }
 
 impl ChatOp {
@@ -257,6 +261,7 @@ impl ChatOp {
             Self::SupervisorOpenSession { .. } => "supervisorOpenSession",
             Self::SupervisorChoose { .. } => "supervisorChoose",
             Self::SupervisorPane { .. } => "supervisorPane",
+            Self::ContinueThread { .. } => "continueThread",
         }
     }
 
@@ -275,6 +280,7 @@ impl ChatOp {
                 | Self::CancelTurn { .. }
                 | Self::UpsertMcpServer { .. }
                 | Self::DeleteMcpServer { .. }
+                | Self::ContinueThread { .. }
         )
     }
 

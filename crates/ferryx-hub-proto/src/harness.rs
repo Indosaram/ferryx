@@ -6,7 +6,7 @@ use crate::ProtoError;
 
 mod profiles;
 pub use profiles::{
-    runs_configured_model, takes_model, tool_args, unattended_preset, Byok, Format, HarnessKind,
+    host_harness, pane_agent, runs_configured_model, takes_model, tool_args, unattended_preset, Byok, Format, HarnessKind,
     OneShot, Output, Unattendee,
 };
 

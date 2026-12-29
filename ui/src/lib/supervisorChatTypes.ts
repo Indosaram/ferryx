@@ -113,6 +113,22 @@ export type SupervisorThread = {
   readonly childCount: number;
   readonly createdAt: string;
   readonly updatedAt: string;
+  /** The owner's own chat, which History can continue in a pane; absent from an older hub. */
+  readonly continuable?: boolean;
+};
+
+/** The ordinary agent pane a History chat was continued in, on the supervisor's computer. */
+export type ContinuedPane = {
+  readonly sessionId: string;
+  readonly agent: string;
+  readonly cwd: string;
+  /** False when the pane an earlier press opened still runs. */
+  readonly opened: boolean;
+  /** The oldest messages its seed left out, and the messages it cut short. */
+  readonly leftOut: number;
+  readonly cut: number;
+  readonly images: readonly string[];
+  readonly missingImages: readonly string[];
 };
 
 export type SupervisorTurnAttachment = {
@@ -448,7 +464,8 @@ export type ChatOp =
   | { readonly op: "supervisorMessages"; readonly session: string }
   | { readonly op: "supervisorOpenSession"; readonly title: string }
   | { readonly op: "supervisorChoose"; readonly session: string; readonly agent: string; readonly model?: string | null; readonly effort?: string | null }
-  | { readonly op: "supervisorPane"; readonly session: string; readonly request: unknown };
+  | { readonly op: "supervisorPane"; readonly session: string; readonly request: unknown }
+  | { readonly op: "continueThread"; readonly threadId: string };
 
 export type ChatOpName = ChatOp["op"];
 
@@ -491,6 +508,7 @@ export type ChatAnswers = {
   readonly supervisorChoose: Record<string, never>;
   /** A pane chat reply in the desktop bridge's own shape. */
   readonly supervisorPane: { readonly status: number; readonly body: unknown };
+  readonly continueThread: ContinuedPane;
   readonly listThreads: { readonly threads: readonly SupervisorThread[] };
   readonly createThread: SupervisorThread;
   readonly createChildThread: SupervisorThread;
