@@ -1276,7 +1276,7 @@ impl PaneSessions {
             .told_dialogs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key)
+            .insert(key.clone())
         {
             return Ok(());
         }
@@ -1291,8 +1291,15 @@ impl PaneSessions {
                 row.title
             ),
         );
-        crate::owner_alert::notify_owner(&self.pool, &self.owner_session, &text)
-            .await
+        let told = crate::owner_alert::notify_owner(&self.pool, &self.owner_session, &text).await;
+        if !matches!(told, Ok(true)) {
+            // Not taken (or not stored): the next look at the pane tells it again.
+            self.told_dialogs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        }
+        told.map(|_| ())
             .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))
     }
 
