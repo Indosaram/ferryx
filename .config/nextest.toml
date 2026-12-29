@@ -10,8 +10,8 @@ dir = "target/nextest"
 max-threads = 1
 
 [test-groups.pane-continuity]
-# Each scenario runs several daemons and their panes for up to minutes. Two at once leave half of
-# the smallest runner (4 vCPUs) to the tests beside them, which wait on wall-clock limits.
+# Each scenario runs several daemons and their panes. Two at once leave half of the smallest runner
+# (4 vCPUs) to the tests beside them, which wait on wall-clock limits.
 max-threads = 2
 
 [profile.default]
@@ -32,6 +32,13 @@ test-group = "pipewire-session"
 [[profile.default.overrides]]
 filter = "test(/^scenarios::scenario_/)"
 test-group = "pane-continuity"
+
+# J and K kill and restart daemons with their agents, or wait on two machines, for minutes. On a
+# 4 vCPU Windows runner the tests beside them took 2 to 37 times as long and ran into their own
+# limits, so nothing runs beside these. The other scenarios slowed nothing and keep the group.
+[[profile.default.overrides]]
+filter = "test(/^scenarios::scenario_[jk]_/)"
+threads-required = "num-test-threads"
 
 [profile.ci]
 test-threads = "num-cpus"
