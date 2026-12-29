@@ -1028,6 +1028,33 @@ describe("App SSH project lifecycle", () => {
       expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
     });
 
+    it("explains a silent machine within 15 seconds beside the saved tabs", async () => {
+      savePanes();
+      // The machine is not seen online yet, so the project opens with its tabs before it is asked.
+      native.listPairedProjectWorktrees.mockResolvedValue(null);
+      setHost(false);
+      seed([paired]);
+      await mount();
+      await waitFor(() => expect(screen.getByTestId("active-tab")).toHaveTextContent("tab-root"));
+
+      vi.useFakeTimers();
+      const silent = deferred<Worktree[] | null>();
+      native.listPairedProjectWorktrees.mockReturnValue(silent.promise);
+      await act(async () => { setHost(true); await vi.advanceTimersByTimeAsync(9_000); });
+      expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+      const notice = screen.getByTestId("remote-registration-error");
+      expect(notice).toHaveTextContent("host-a isn't answering yet. Ferryx is still trying.");
+      expect(within(notice).getByRole("button", { name: "Retry" })).toBeEnabled();
+      expect(screen.getByTestId("active-tab")).toHaveTextContent("tab-root");
+
+      await act(async () => {
+        silent.resolve([pairedRow("/srv/paired"), pairedRow(feature)]);
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(screen.queryByTestId("remote-registration-error")).not.toBeInTheDocument();
+    });
+
     it("keeps the paired bootstraps behind the restore of a local project", async () => {
       const saved = deferred<null>();
       native.loadSession.mockReturnValueOnce(saved.promise);

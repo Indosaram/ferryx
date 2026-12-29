@@ -1216,7 +1216,9 @@ describe("useLayoutSync restored panes", () => {
     await waitFor(() => expect(enrichedRestores(calls)).toHaveLength(1));
 
     expect(Object.keys(enrichedRestores(calls)[0].state.sessions)).toContain("layout-sync:backend-10");
-    expect(calls.map((action) => action.type)).not.toContain("REBIND_SESSION_BACKEND");
+    // Only the new pane is bound to its proxy; the leaf's old pane is not moved.
+    expect(calls.flatMap((action) => (action.type === "REBIND_SESSION_BACKEND" ? [action.sessionId] : [])))
+      .toEqual(["layout-sync:backend-10"]);
     unmount();
   });
 });

@@ -763,6 +763,19 @@ describe("native terminal presentation retention", () => {
     }
   });
 
+  it("attaches a pane of a shared layout only once it has an id of this computer's daemon", async () => {
+    const shared: TerminalSession = { ...session("owner-pty"), id: "layout-sync:owner-pty",
+      workspaceId: `daemon:${"a".repeat(64)}` };
+    const view = render(<NativeTerminalPane session={shared} active />);
+    await act(async () => {});
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(0);
+
+    view.rerender(<NativeTerminalPane session={{ ...shared, backendSessionId: "daemon-session:proxy" }} active />);
+    await act(async () => {});
+    expect(commands("cmd_native_terminal_attach").map(([, args]) => (args as { sessionId: string }).sessionId))
+      .toEqual(["daemon-session:proxy"]);
+  });
+
   it("clears a blocked admission and attaches when external paired recovery transitions to connected, while keeping exited latched", async () => {
     const pairedBlocked: TerminalSession = {
       ...session("daemon-session:pro-blocked"),
