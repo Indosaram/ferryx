@@ -119,8 +119,8 @@ pub async fn http_unhost(
     .await
 }
 
-/// `POST /api/v1/supervisor/bots/{id}/rename|host|move|delete`: `rename` takes `{name}`, `move`
-/// takes `{to}` (a machine), the others no body.
+/// `POST /api/v1/supervisor/bots/{id}/rename|host|move|delete|stop-session|start-session`:
+/// `rename` takes `{name}`, `move` takes `{to}` (a machine), the others no body.
 pub async fn http_change(
     State(state): State<Arc<RemoteGatewayState>>,
     axum::extract::Path((supervisor_id, verb)): axum::extract::Path<(String, String)>,
@@ -158,6 +158,13 @@ pub async fn http_change(
                     .to,
             },
             "delete" => SupervisorBotsAction::Delete { supervisor_id },
+            // The owner's Stop supervisor and its start: the bot this machine hosts only.
+            "stop-session" => SupervisorBotsAction::StopSession {
+                supervisor_id: Some(supervisor_id),
+            },
+            "start-session" => SupervisorBotsAction::StartSession {
+                supervisor_id: Some(supervisor_id),
+            },
             _ => {
                 return Err(reference_chat_error(
                     ScopeErrorCode::NotFound,

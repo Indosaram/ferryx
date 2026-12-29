@@ -63,7 +63,8 @@ environment nor the env file sets them. Edit a setting and restart the daemon to
 
 ## Models
 
-The hub chooses no model. Every turn runs on mhc's configuration: its default model, its retry
+The hub chooses no model. The supervisor's conversation runs on the agent and model picked for its session. Every engine
+judgment and cron turn runs on mhc's configuration: its default model, its retry
 model fallback (`retry.modelFallback` and `fallbackChains` in `~/.omo/agent/settings.json`), and
 `--model` only for a cron job with an explicit `model_override` (also exported to its scripts as
 `FERRYX_CRON_MODEL`, which is unset otherwise). Change models with mhc (`/model`, or its

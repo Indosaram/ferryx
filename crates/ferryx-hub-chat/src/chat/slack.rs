@@ -634,6 +634,15 @@ async fn apply_interactive(
             let _ = post_ephemeral(&target, &user, &text).await;
             Ok(SlackFrame::Ignore)
         }
+        Err(error)
+            if super::approval::click_failure_kind(&error.to_string())
+                == super::approval::ClickFailure::Stale =>
+        {
+            log_interactive(&user, "ignored", "", &error.to_string());
+            let _ = post_ephemeral(&target, &user, "prompt no longer on screen").await;
+            let _ = update_card(&target, "⚠️ prompt no longer on screen").await;
+            Ok(SlackFrame::Ignore)
+        }
         Err(error) => {
             log_interactive(&user, "ignored", "", &error.to_string());
             Err(error)
