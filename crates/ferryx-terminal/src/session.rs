@@ -111,11 +111,6 @@ pub struct AdoptedProcess {
 
 #[cfg(unix)]
 impl AdoptedProcess {
-    /// The signal that ended the reaped child, when its status named one.
-    pub fn exit_signal(&self) -> Option<String> {
-        self.exit_signal.lock().clone()
-    }
-
     pub fn is_alive(&self) -> bool {
         let res = unsafe { libc::kill(self.pid as i32, 0) };
         if res != 0 {
@@ -2348,6 +2343,11 @@ impl PtySession {
 
     pub fn is_alive(&self) -> bool {
         matches!(self.poll_exit_code(), Ok(None)) && !self.is_reaped()
+    }
+
+    /// The signal that ended the reaped child, when its status named one.
+    pub fn exit_signal(&self) -> Option<String> {
+        self.exit_signal.lock().clone()
     }
 
     /// The exit observation for this session's child, registered once and shared by every waiter.
