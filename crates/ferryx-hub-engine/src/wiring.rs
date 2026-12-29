@@ -128,6 +128,18 @@ impl ferryx_hub_supervisor::ports::SupervisorPorts for Wiring {
     ) -> Result<Option<String>, HubError> {
         cron_remediate::publish_hold(pool, lane).await
     }
+
+    async fn measure_reply_claims(
+        &self,
+        pool: &SqlitePool,
+        session: &chat::session::SessionKey,
+        reply: &str,
+    ) {
+        #[cfg(feature = "hub-slack")]
+        chat::report_claims::measure_reply(pool, session, reply).await;
+        #[cfg(not(feature = "hub-slack"))]
+        let _ = (pool, session, reply);
+    }
 }
 
 #[async_trait]

@@ -696,6 +696,76 @@ async fn submit_admitted(pool: &SqlitePool, admitted: &Admitted) {
     Box::pin(hand_over(pool, admitted, false)).await;
 }
 
+/// How often a status message's turn is read.
+const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The reason a status message closes with when its message was stopped.
+const STOPPED_REASON: &str = "stopped by the owner";
+
+/// omo's status message for the owner's long Slack turns (owner DM or home channel): posted and
+/// edited on its interval while the message's turn runs, closed when the message settles; and the
+/// Retry card of any message whose outcome cannot be known ([`super::retry_card`]).
+fn show_status(
+    accepted: &crate::supervisor::messages::Accepted,
+    admitted: &Admitted,
+    thread: Option<&str>,
+) {
+    use super::turn_signs::{Step, Watch};
+    use super::turn_status::StatusMessage;
+    use crate::supervisor::messages::MessageState;
+    let Some(config) = installed() else {
+        return;
+    };
+    let owner_lead = config
+        .allowed_users
+        .first()
+        .is_some_and(|owner| super::turn_status::is_owner_lead(&admitted.key, owner));
+    let status_shown = super::turn_status::enabled() && owner_lead;
+    let Ok(route) = super::intake::supervisor_route() else {
+        return;
+    };
+    let mut watch = Watch::new(route, &accepted.request_id, STATUS_POLL);
+    let key = admitted.key.storage_key();
+    let request_id = accepted.request_id.clone();
+    let (channel, text) = (admitted.channel.clone(), admitted.text.clone());
+    let thread = thread.map(str::to_owned);
+    crate::running_bot::spawn(async move {
+        let mut status: Option<StatusMessage> = None;
+        let settled = loop {
+            match watch.next().await {
+                Step::Waiting => {}
+                Step::Working if status_shown => {
+                    let now = chrono::Utc::now();
+                    let message = status.get_or_insert_with(|| {
+                        StatusMessage::new(&key, &channel, thread.as_deref(), &text, now, super::turn_status::interval())
+                    });
+                    if now >= message.next_due() {
+                        message.tick(now).await;
+                    }
+                }
+                Step::Working => {}
+                Step::Settled(state) => break Some(state),
+                Step::Gone => break None,
+            }
+        };
+        // A message that may have run is never run again by itself: its sender is offered Retry.
+        if settled == Some(MessageState::Uncertain) {
+            super::retry_card::offer(&channel, thread.as_deref(), &request_id).await;
+        }
+        let Some(message) = status else {
+            return;
+        };
+        // Every settled message but a stopped one is followed by its reply or failure notice.
+        let (outcome, answered) = match settled {
+            Some(MessageState::Finished) => (Ok(()), true),
+            Some(MessageState::Cancelled) => (Err(STOPPED_REASON.to_owned()), false),
+            Some(other) => (Err(other.as_str().to_owned()), true),
+            None => (Err("the message can no longer be read".to_owned()), false),
+        };
+        message.finish(chrono::Utc::now(), outcome, answered).await;
+    });
+}
+
 /// `/omo-steer`: `admitted` is typed into the running turn of its session when its sender has
 /// at least that turn's rights; else it waits as an ordinary message.
 pub async fn steer_admitted(pool: &SqlitePool, admitted: Admitted) {
@@ -778,6 +848,14 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
             return;
         }
     };
+    // Scheduled (cron) deliveries posted into this conversation that the supervisor has not seen
+    // yet ride on the message, so "fix it" under a cron report says what.
+    let briefings = crate::mirror::peek_pending_cron_briefings(pool, &admitted.key.storage_key())
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "cron briefings were not loaded");
+            None
+        });
     let message = super::intake::ToSupervisor {
         surface: crate::chat::slack::PROVIDER,
         request_id: super::intake::message_request_id(
@@ -789,11 +867,15 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
         channel,
         reply: reply_session(&admitted.channel, thread.as_deref()),
         text: super::intake::with_context(
-            labelled(admitted, &prepared),
-            unseen_thread_context(pool, admitted).await,
+            super::intake::with_context(
+                labelled(admitted, &prepared),
+                unseen_thread_context(pool, admitted).await,
+            ),
+            briefings.as_ref().map(|briefings| briefings.text.clone()),
         ),
         reply_to: reply_thread_ts(&admitted.event).map(str::to_owned),
         cwd,
+        forwarded: !super::slack_ingress::forwarded(&admitted.event).0.is_empty(),
     };
     let submitted = if steer {
         super::intake::steer_supervisor(message).await
@@ -803,9 +885,17 @@ async fn hand_over(pool: &SqlitePool, admitted: &Admitted, steer: bool) {
     match submitted {
         Ok(accepted) => {
             if !accepted.repeated {
+                if let Some(briefings) = &briefings {
+                    if let Err(error) =
+                        crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
+                    {
+                        tracing::warn!(%error, "cron briefings were not marked injected");
+                    }
+                }
                 // The bot now talks in this thread: unmentioned follow-ups are admitted.
                 super::slack_supervisor::persist_session(pool, &admitted.key).await;
                 react(&admitted.channel, &admitted.message_ts, "eyes", true).await;
+                show_status(&accepted, admitted, thread.as_deref());
             }
         }
         Err(error) => {
@@ -1381,7 +1471,9 @@ mod tests {
     fn only_thread_messages_after_the_last_seen_and_not_the_bots_are_unseen() {
         let c = config();
         let reply = payload(
-            json!({"type":"message","user":"UOWNER","channel":"CHOME","ts":"5.0","thread_ts":"1.0","text":"<@UBOT> look"}),
+            // A mention in a channel is answered from its app_mention event; the plain message event
+            // of the same post is dropped (admit).
+            json!({"type":"app_mention","user":"UOWNER","channel":"CHOME","ts":"5.0","thread_ts":"1.0","text":"<@UBOT> look"}),
         );
         let admitted = admit(&c, &reply, "UBOT", false).unwrap();
         let thread = vec![

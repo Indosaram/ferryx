@@ -321,6 +321,13 @@ pub async fn apply_frame_routed(
                 return Ok(SlackFrame::Ignore);
             }
         }
+        // A press on the Retry card of an uncertain message, or on one an earlier Ferryx posted.
+        #[cfg(feature = "hub-slack")]
+        if let (Some(pool), Some(turns), Some(payload)) = (pool, turns, frame_value.get("payload")) {
+            if super::retry_card::handle_click(pool, payload, &turns.allowed_users).await {
+                return Ok(SlackFrame::Ignore);
+            }
+        }
         return apply_interactive(&frame_value, owner_id, control).await;
     }
     let (_ack, frame) = handle_frame(text, owner_id)?;

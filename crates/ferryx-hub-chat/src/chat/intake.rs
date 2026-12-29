@@ -132,6 +132,9 @@ pub struct ToSupervisor {
     /// The project folder a new channel session works in ([`channel_folder`]); used only when
     /// the message creates its session.
     pub cwd: Option<String>,
+    /// It carries words someone else wrote (a forward or share): never an order of the owner and
+    /// never his answer to a question, whoever sent it.
+    pub forwarded: bool,
 }
 
 /// The folder a shared channel's session works in: the checkout, on this computer, of the
@@ -155,6 +158,9 @@ pub async fn channel_folder(
     .await?;
     Ok(common.as_deref().map(crate::supervisor::admission::checkout_root))
 }
+
+/// The author a quoted post of the bot itself is shown with.
+pub const OWN_POST_AUTHOR: &str = "you (this bot)";
 
 /// How many earlier messages a thread context quotes, newest kept.
 pub const CONTEXT_MESSAGES: usize = 12;
@@ -217,7 +223,10 @@ pub async fn to_supervisor(
 {
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
-    route.submit(submission(message)).await
+    let reply = message.reply.clone();
+    let accepted = route.submit(submission(message)).await?;
+    super::turn_signs::show_typing(&route, &accepted, &reply);
+    Ok(accepted)
 }
 
 /// [`to_supervisor`] typed into the running turn of its session, which it then shares, when its
@@ -228,7 +237,10 @@ pub async fn steer_supervisor(
 {
     let route = supervisor_route()?;
     let message = answering(&route, message).await;
-    route.steer(submission(message)).await
+    let reply = message.reply.clone();
+    let accepted = route.steer(submission(message)).await?;
+    super::turn_signs::show_typing(&route, &accepted, &reply);
+    Ok(accepted)
 }
 
 /// The running hub's message route.
@@ -258,7 +270,7 @@ async fn answering(
     let Some(owner) = super::owner_turn::owner_principal(pool).await else {
         return message;
     };
-    if message.principal != owner {
+    if message.principal != owner || message.forwarded {
         return message;
     }
     if let Some(replied) = &message.reply_to {
@@ -539,6 +551,7 @@ mod tests {
             ),
             text: "hello".into(),
             reply_to: None,
+            forwarded: false,
             cwd: None,
         })
         .await
