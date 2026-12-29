@@ -1580,7 +1580,38 @@ fn answered_after_a_turn(request: &DaemonRequest) -> bool {
     }
 }
 
+/// Whether the daemon holds the request until a pane changes or the request's own `timeout_ms`
+/// ends (an agent-control wait): it runs on its own connection, and the client outlasts that
+/// timeout (C1-10).
+fn parks_until_its_timeout(request: &DaemonRequest) -> bool {
+    wait_timeout_ms(request).is_some()
+}
+
+fn wait_timeout_ms(request: &DaemonRequest) -> Option<u64> {
+    use ferryx_agent_control_proto::AgentControlOp;
+    match request {
+        DaemonRequest::AgentControl {
+            host_id: None,
+            request:
+                AgentControlOp::Wait { timeout_ms, .. } | AgentControlOp::WaitMulti { timeout_ms, .. },
+            ..
+        } => Some(*timeout_ms),
+        _ => None,
+    }
+}
+
+/// What the client adds to a wait's own timeout so the daemon's answer always arrives first.
+const WAIT_REQUEST_SLACK_MS: u64 = 15_000;
+
 pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
+    if let Some(timeout_ms) = wait_timeout_ms(request) {
+        return std::time::Duration::from_millis(
+            timeout_ms
+                .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
+                .saturating_add(WAIT_REQUEST_SLACK_MS),
+        )
+        .max(DEFAULT_REQUEST_TIMEOUT);
+    }
     match request {
         DaemonRequest::SupervisorGoal { request, .. } if request.mutates() => {
             SUPERVISOR_GOAL_REQUEST_TIMEOUT
@@ -4326,7 +4357,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     pub async fn send_request(&self, mut req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
         // The shared connection carries one exchange at a time: a request answered only after a
         // model turn would keep its own cancel, and every read, waiting until the turn ends.
-        if answered_after_a_turn(&req) {
+        if answered_after_a_turn(&req) || parks_until_its_timeout(&req) {
             return self.send_request_one_shot(req).await;
         }
         self.prepare_supervisor_bot_request(&mut req).await?;
@@ -8084,6 +8115,39 @@ mod forwarded_timeout_tests {
         };
         assert_eq!(request_timeout(&forwarded), SUPERVISOR_GOAL_REQUEST_TIMEOUT);
     }
+
+    #[test]
+    fn a_local_wait_outlasts_its_own_timeout_and_runs_on_its_own_connection() {
+        let wait = |timeout_ms: u64, host_id: Option<&str>| DaemonRequest::AgentControl {
+            request: ferryx_agent_control_proto::AgentControlOp::Wait {
+                session_id: "pane-1".into(),
+                until: "idle".into(),
+                instance: None,
+                after_revision: None,
+                after: 0,
+                timeout_ms,
+            },
+            host_id: host_id.map(str::to_owned),
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: None,
+        };
+        let three_minutes = wait(180_000, None);
+        assert_eq!(
+            request_timeout(&three_minutes),
+            std::time::Duration::from_millis(180_000 + WAIT_REQUEST_SLACK_MS)
+        );
+        assert!(parks_until_its_timeout(&three_minutes));
+        assert_eq!(
+            request_timeout(&wait(u64::MAX, None)),
+            std::time::Duration::from_millis(
+                ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS
+                    + WAIT_REQUEST_SLACK_MS
+            )
+        );
+        assert_eq!(request_timeout(&wait(0, None)), DEFAULT_REQUEST_TIMEOUT);
+        assert!(!parks_until_its_timeout(&wait(1_000, Some("mac-2"))));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -8155,6 +8219,7 @@ mod desktop_presence_tests {
                         mcp_servers: Vec::new(),
                         permission: None,
                         env: Default::default(),
+                        hub_env: Default::default(),
                         vault: false,
                     }),
                     request_id: "profiled".into(),

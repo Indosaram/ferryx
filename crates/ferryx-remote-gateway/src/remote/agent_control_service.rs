@@ -363,6 +363,7 @@ fn detail_wire_code(code: &str) -> Option<&'static str> {
         ferryx_agent_control_proto::LAUNCH_PROFILE_REMOTE_REFUSED_CODE,
         crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED,
         crate::terminal::launch_startup::LAUNCH_PROFILE_EXPIRED,
+        crate::terminal::launch_startup::LAUNCH_PROFILE_HUB_ONLY,
         ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE,
         ferryx_agent_control_proto::CONVERSATION_MISMATCH_CODE,
         ferryx_agent_control_proto::CONVERSATION_IDENTITY_UNKNOWN_CODE,

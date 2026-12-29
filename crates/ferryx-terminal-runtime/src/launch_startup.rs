@@ -14,11 +14,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ferryx_agent_control_proto::{LaunchPermission, LaunchProfile};
+use ferryx_agent_control_proto::{HubPaneEnv, LaunchPermission, LaunchProfile};
 
 pub const AGENT_LAUNCH_UNSUPPORTED: &str = "AGENT_LAUNCH_UNSUPPORTED";
 /// A conversation whose launch profile was retired after going unused.
 pub const LAUNCH_PROFILE_EXPIRED: &str = "LAUNCH_PROFILE_EXPIRED";
+/// A supervisor, channel or job conversation resumed by anyone but the hub, which alone gives it
+/// its guard and its own memory.
+pub const LAUNCH_PROFILE_HUB_ONLY: &str = "LAUNCH_PROFILE_HUB_ONLY";
 pub const AGENT_NOT_INSTALLED: &str = "AGENT_NOT_INSTALLED";
 
 const MAX_LAUNCH_OPTION_BYTES: usize = 256;
@@ -91,6 +94,7 @@ pub fn translate_launch_profile(
 ) -> Result<Vec<String>, &'static str> {
     let capability = capability.ok_or(AGENT_LAUNCH_UNSUPPORTED)?;
     validate_profile_env(&profile.env)?;
+    validate_hub_env(&profile.hub_env)?;
     let mut args = Vec::new();
     if let Some(instructions_file) = profile.instructions_file.as_deref() {
         if !capability.instructions.supported
@@ -152,6 +156,47 @@ fn validate_profile_env(env: &BTreeMap<String, String>) -> Result<(), &'static s
         return Err(AGENT_LAUNCH_UNSUPPORTED);
     }
     Ok(())
+}
+
+/// Whether `agent_id` can be started in the permission mode `mode`. Ferryx asks an agent only for
+/// a mode it has; one without permission modes runs in its own normal mode.
+pub fn takes_permission(agent_id: &str, mode: LaunchPermission) -> bool {
+    match mode {
+        LaunchPermission::ReadOnly => {
+            launch_capability_for_agent(agent_id).is_some_and(|record| record.read_only.supported)
+        }
+        mode => resolve_agent_launch_plan(agent_id, None, None, Some(mode.as_str())).is_ok(),
+    }
+}
+
+/// The hub's own variables are set as they are, so each must be what its type says: absolute
+/// folders, and function names a shell exports. A value with a NUL or a line break is refused.
+pub fn validate_hub_env(env: &HubPaneEnv) -> Result<(), &'static str> {
+    let folder = |path: &str| Path::new(path).is_absolute() && !path.chars().any(char::is_control);
+    let folders = env
+        .path_prefix
+        .iter()
+        .chain(&env.memory_home)
+        .map(String::as_str)
+        .chain(env.account_home.as_ref().map(|home| home.variable().1));
+    let functions = env.bash_functions.iter().all(|(name, body)| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            && !body.contains('\0')
+    });
+    let guard_run = env.guard_run.as_deref().is_none_or(|run| {
+        !run.is_empty()
+            && run
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    });
+    if folders.into_iter().all(folder) && functions && guard_run {
+        Ok(())
+    } else {
+        Err(AGENT_LAUNCH_UNSUPPORTED)
+    }
 }
 
 fn validate_option_value(raw: &str) -> Result<&str, &'static str> {
@@ -481,8 +526,67 @@ mod tests {
             }],
             permission: Some(LaunchPermission::ReadOnly),
             env: BTreeMap::new(),
+            hub_env: HubPaneEnv::default(),
             vault: false,
         }
+    }
+
+    /// The hub's own variables pass as they are, beside the refusal of every other Ferryx
+    /// variable, and only in the form their type allows.
+    #[test]
+    fn the_hubs_own_variables_pass_and_every_other_ferryx_variable_stays_refused() {
+        let mut hub = profile();
+        hub.permission = None;
+        let absolute = |name: &str| {
+            std::env::temp_dir()
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        hub.hub_env = HubPaneEnv {
+            path_prefix: Some(absolute("command-guards")),
+            guard_run: Some("pane-0123abcd".into()),
+            bash_functions: BTreeMap::from([("git".into(), "() { 'x' \"$@\"; }".into())]),
+            memory_home: Some(absolute("memory")),
+            account_home: Some(ferryx_agent_control_proto::PaneAccountHome::Claude(
+                absolute("claude-work"),
+            )),
+        };
+        let record = capability(["-a", "-b", "-c"]);
+        let mcp = Path::new("mcp.json");
+        let args = translate_launch_profile("claude", &hub, Some(&record), Some(mcp)).unwrap();
+        assert!(!args.iter().any(|arg| arg.contains("pane-0123abcd")));
+        let refused = |change: &dyn Fn(&mut LaunchProfile)| {
+            let mut changed = hub.clone();
+            change(&mut changed);
+            translate_launch_profile("claude", &changed, Some(&record), Some(mcp))
+        };
+        // A Ferryx variable in the free-form set is still refused.
+        assert_eq!(
+            refused(&|profile| {
+                profile
+                    .env
+                    .insert("FERRYX_GUARD_RUN".into(), "pane-x".into());
+            }),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
+        assert_eq!(
+            refused(&|profile| profile.hub_env.memory_home = Some("relative".into())),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
+        assert_eq!(
+            refused(&|profile| profile.hub_env.guard_run = Some("pane x\n".into())),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
+        assert_eq!(
+            refused(&|profile| {
+                profile
+                    .hub_env
+                    .bash_functions
+                    .insert("a=b".into(), "() { :; }".into());
+            }),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
     }
 
     fn capability(flags: [&str; 3]) -> AgentLaunchCapabilityRecord {
@@ -633,6 +737,16 @@ mod tests {
             resolve_agent_launch_plan("codex", None, Some("ultra"), None),
             Err(AGENT_LAUNCH_UNSUPPORTED)
         );
+    }
+
+    #[test]
+    fn only_the_modes_an_agent_has_are_asked_of_it() {
+        assert!(!takes_permission("maho", LaunchPermission::Auto));
+        assert!(!takes_permission("maho", LaunchPermission::FullAccess));
+        assert!(takes_permission("maho", LaunchPermission::ReadOnly));
+        assert!(takes_permission("claude", LaunchPermission::Auto));
+        assert!(!takes_permission("codex", LaunchPermission::Auto));
+        assert!(takes_permission("codex", LaunchPermission::Supervised));
     }
 
     #[test]

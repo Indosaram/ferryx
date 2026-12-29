@@ -35,7 +35,11 @@ pub fn is_long_poll_ask(request: &DaemonRequest) -> bool {
 /// Why a caller may not give this prompt answer, from where its process stands. A process in an
 /// agent pane (or one that cannot be placed) never answers an approval, and no process answers
 /// its own pane's prompt.
-pub fn prompt_answer_refusal(in_a_pane: bool, own_pane: bool, question: bool) -> Option<&'static str> {
+pub fn prompt_answer_refusal(
+    in_a_pane: bool,
+    own_pane: bool,
+    question: bool,
+) -> Option<&'static str> {
     if own_pane {
         Some("a pane may not answer its own prompt")
     } else if in_a_pane && !question {
@@ -43,6 +47,15 @@ pub fn prompt_answer_refusal(in_a_pane: bool, own_pane: bool, question: bool) ->
     } else {
         None
     }
+}
+
+/// What [`DaemonServer::pane_gates`] decided for one request.
+struct PaneGates {
+    peer_refusal: Option<DaemonResponse>,
+    /// The caller runs in a vault-off pane (or left one): what it spawns is vault-off too.
+    barred: bool,
+    barred_listing: bool,
+    vault_scope: Option<std::collections::HashSet<String>>,
 }
 
 /// A session listing as a caller in a vault-off pane may see it: only the panes in its `scope`
@@ -381,68 +394,16 @@ impl DaemonServer {
                         }
                         _ => None,
                     };
-                    // A vault-off pane gets only what an agent needs for its own work: anything
-                    // else could type into a permitted pane, read its screen or hand this pane
-                    // a credential. Standing is read for every request that is not open to such
-                    // a pane anyway: a pane can be barred (or its process re-parented into one)
-                    // after the connection opened.
-                    // A spawn or agent-control request is open, but what it opens inherits the
-                    // caller's vault-off standing, so that is read for it too.
-                    let standing_matters = matches!(req.as_ref(), Ok(request)
-                        if !Self::open_to_vault_barred(request, None)
-                            || Self::lists_sessions_to_vault_barred(request)
-                            || matches!(request, DaemonRequest::Spawn { .. } | DaemonRequest::AgentControl { .. }));
-                    let barred = standing_matters && self.peer_is_vault_barred(origin).await;
-                    // What a vault-off caller may reach, from its own verified process: its pane
-                    // and the panes spawned below it. Unknown reaches nothing.
-                    let vault_scope = if barred {
-                        let gate = self.vault_gate();
-                        ferryx_foundation::task::spawn_blocking(move || gate.barred_scope(origin))
-                            .await
-                            .ok()
-                            .flatten()
-                    } else {
-                        None
-                    };
-                    let barred_listing = barred
-                        && matches!(req.as_ref(), Ok(request) if Self::lists_sessions_to_vault_barred(request));
-                    let vault_refused = barred
-                        && matches!(req.as_ref(), Ok(request) if !Self::open_to_vault_barred(request, vault_scope.as_ref()));
-                    let peer_refusal = if vault_refused {
-                        Some(DaemonResponse::Error {
-                            code: Some("denied".into()),
-                            message: "a pane whose vault is off may not make this request".into(),
-                            details: None,
-                        })
-                    } else if let Some(refused) = match req.as_ref() {
-                        Ok(request) if is_local => {
-                            Box::pin(self.answer_caller_refusal(origin, request)).await
-                        }
-                        _ => None,
-                    } {
-                        Some(DaemonResponse::Error {
-                            code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
-                            message: refused.into(),
-                            details: None,
-                        })
-                    } else if owner_decision {
-                        self.supervisor_peer_refusal(origin).await.map(|message| DaemonResponse::Error {
-                            code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
-                            message,
-                            details: None,
-                        })
-                    } else if let Some((method, reason)) = mail_owner_method {
-                        self.supervisor_peer_refusal(origin).await.map(|peer| {
-                            let refusal = crate::daemon::mail_service::owner_only_refusal(&method, reason, peer);
-                            DaemonResponse::Error {
-                                code: Some(refusal.code.to_string()),
-                                message: refusal.message,
-                                details: refusal.details,
-                            }
-                        })
-                    } else {
-                        None
-                    };
+                    // One boxed future: each `.await` here adds to this loop's poll frame (see
+                    // `DAEMON_WORKER_STACK_BYTES`).
+                    let PaneGates { peer_refusal, barred, barred_listing, vault_scope } = Box::pin(self.pane_gates(
+                        origin,
+                        req.as_ref().ok(),
+                        is_local,
+                        owner_decision,
+                        mail_owner_method,
+                    ))
+                    .await;
                     // The pause gate's peer check, which also decides that a pane process's agent
                     // control of a paired pane keeps the paired path the holder's agent-control
                     // switch gates, on standby too. One call site: each `.await` here adds its
@@ -3637,7 +3598,9 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
                     let role_launch = crate::daemon::role_panes::is_role_launch(&request);
-                    let serve = async {
+                    // Each layer boxed: an inline layer holds the future it wraps, and the frame
+                    // would double per layer past the worker stack (A16).
+                    let serve = Box::pin(async {
                         // A card answer mutates the hosted bot's hub; the fence below keeps
                         // its own per-pane meaning of `supervisorId`.
                         #[cfg(feature = "hub")]
@@ -3694,27 +3657,27 @@ impl DaemonServer {
                                 }
                             }
                         }
-                    };
+                    });
                     // The supervisor's own launch of its pane may resume that pane's conversation.
-                    let serve = async {
+                    let serve = Box::pin(async {
                         if role_launch {
                             crate::daemon::role_panes::hub_launch(serve).await
                         } else {
                             serve.await
                         }
-                    };
+                    });
                     // A request this daemon's own process sent (its scheduler opening the pane of an
                     // agent job assigned here), known from the connection's peer.
                     let this_daemon = crate::daemon::role_panes::is_this_daemon(origin);
-                    let serve = async {
+                    let serve = Box::pin(async {
                         if this_daemon {
                             crate::daemon::role_panes::from_this_daemon(serve).await
                         } else {
                             serve.await
                         }
-                    };
+                    });
                     // A pane spawned on a vault-off pane's behalf is vault-off too.
-                    let serve = async {
+                    let serve = Box::pin(async {
                         if barred {
                             crate::daemon::session_service::VAULT_BARRED_CALLER
                                 .scope((), serve)
@@ -3722,7 +3685,7 @@ impl DaemonServer {
                         } else {
                             serve.await
                         }
-                    };
+                    });
                     if long_poll_ask {
                         // Dropping the pending ask runs its caller guard: the caller is marked
                         // detached and a non-secret question falls back to the idle mailbox.
@@ -4056,6 +4019,131 @@ impl DaemonServer {
         }
     }
 
+    /// The pane gates of one request: what a vault-off pane may not do, an answer a pane may not
+    /// give, and the owner's decisions (`owner_decision`, `mail_owner_method`) a pane process
+    /// may not make. Returns the refusal, if any, and what a vault-off caller's listing is cut to.
+    async fn pane_gates(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        request: Option<&DaemonRequest>,
+        is_local: bool,
+        owner_decision: bool,
+        mail_owner_method: Option<(String, &'static str)>,
+    ) -> PaneGates {
+        // A vault-off pane gets only what an agent needs for its own work: anything else could
+        // type into a permitted pane, read its screen or hand this pane a credential. Standing is
+        // read for every request that is not open to such a pane anyway: a pane can be barred
+        // (or its process re-parented into one) after the connection opened. A spawn or
+        // agent-control request is open, but what it opens inherits the caller's vault-off
+        // standing, so that is read for it too.
+        let standing_matters = request.is_some_and(|request| {
+            !Self::open_to_vault_barred(request, None)
+                || Self::lists_sessions_to_vault_barred(request)
+                || matches!(
+                    request,
+                    DaemonRequest::Spawn { .. } | DaemonRequest::AgentControl { .. }
+                )
+        });
+        let barred = standing_matters && self.peer_is_vault_barred(origin).await;
+        // A pane's own core tool call (decision 3): its credential names a pane session, and the
+        // caller runs in that session's pane. Only that call passes the pane gates below; every
+        // other request of a pane process stays refused.
+        let own_pane_tool_call = match request {
+            Some(DaemonRequest::SupervisorRequestV1 { envelope, .. }) if is_local => {
+                self.own_pane_tool_call(origin, envelope).await
+            }
+            _ => false,
+        };
+        // What a vault-off caller may reach, from its own verified process: its pane and the
+        // panes spawned below it. Unknown reaches nothing.
+        let vault_scope = if barred {
+            let gate = self.vault_gate();
+            ferryx_foundation::task::spawn_blocking(move || gate.barred_scope(origin))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let barred_listing = barred && request.is_some_and(Self::lists_sessions_to_vault_barred);
+        let vault_refused = barred
+            && !own_pane_tool_call
+            && request
+                .is_some_and(|request| !Self::open_to_vault_barred(request, vault_scope.as_ref()));
+        let answer_refusal = match request {
+            Some(request) if is_local && !vault_refused => {
+                self.answer_caller_refusal(origin, request).await
+            }
+            _ => None,
+        };
+        let peer_refusal = if vault_refused {
+            Some(DaemonResponse::Error {
+                code: Some("denied".into()),
+                message: "a pane whose vault is off may not make this request".into(),
+                details: None,
+            })
+        } else if let Some(refused) = answer_refusal {
+            Some(DaemonResponse::Error {
+                code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
+                message: refused.into(),
+                details: None,
+            })
+        } else if owner_decision && !own_pane_tool_call {
+            self.supervisor_peer_refusal(origin)
+                .await
+                .map(|message| DaemonResponse::Error {
+                    code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
+                    message,
+                    details: None,
+                })
+        } else if let Some((method, reason)) = mail_owner_method {
+            self.supervisor_peer_refusal(origin).await.map(|peer| {
+                let refusal =
+                    crate::daemon::mail_service::owner_only_refusal(&method, reason, peer);
+                DaemonResponse::Error {
+                    code: Some(refusal.code.to_string()),
+                    message: refusal.message,
+                    details: refusal.details,
+                }
+            })
+        } else {
+            None
+        };
+        PaneGates {
+            peer_refusal,
+            barred,
+            barred_listing,
+            vault_scope,
+        }
+    }
+
+    /// Whether `envelope` is a core tool call carrying the credential of the very pane the peer
+    /// process runs in (decision 3).
+    async fn own_pane_tool_call(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+        envelope: &serde_json::Value,
+    ) -> bool {
+        #[cfg(feature = "hub")]
+        {
+            if !matches!(
+                origin,
+                crate::daemon::supervisor_peer::PeerOrigin::Process(_)
+            ) {
+                return false;
+            }
+            match crate::hub_runtime::work_credential_pane(envelope).await {
+                Some(session) => self.peer_is_in_pane(origin, &session).await,
+                None => false,
+            }
+        }
+        #[cfg(not(feature = "hub"))]
+        {
+            let _ = (origin, envelope);
+            false
+        }
+    }
+
     /// [`prompt_answer_refusal`] for an answer request, judged by the same pane ancestry that
     /// guards the owner's supervisor decisions. The prompt id an answer names is bound to the
     /// kind of prompt, so reading the kind first cannot be raced into an approval.
@@ -4065,11 +4153,18 @@ impl DaemonServer {
         request: &DaemonRequest,
     ) -> Option<&'static str> {
         let (session_id, prompt_id, local) = match request {
-            DaemonRequest::AgentPromptAnswer { session_id, prompt_id, .. } => {
-                (session_id, prompt_id, true)
-            }
+            DaemonRequest::AgentPromptAnswer {
+                session_id,
+                prompt_id,
+                ..
+            } => (session_id, prompt_id, true),
             DaemonRequest::AgentControl {
-                request: crate::agent_control::AgentControlOp::Answer { session_id, prompt_id, .. },
+                request:
+                    crate::agent_control::AgentControlOp::Answer {
+                        session_id,
+                        prompt_id,
+                        ..
+                    },
                 host_id,
                 ..
             } => (session_id, prompt_id, host_id.is_none()),
@@ -4079,14 +4174,18 @@ impl DaemonServer {
         let own_pane = local && self.peer_is_in_pane(origin, session_id).await;
         // A prompt that cannot be read here (another host's, or gone) is not known to be a question.
         let question = local
-            && crate::remote::server::agent_control_service::prompt_get(&self.remote_state, session_id, None)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|view| {
-                    view.prompt_id == *prompt_id
-                        && view.kind != crate::daemon::protocol::AgentPromptViewKind::Approval
-                });
+            && crate::remote::server::agent_control_service::prompt_get(
+                &self.remote_state,
+                session_id,
+                None,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|view| {
+                view.prompt_id == *prompt_id
+                    && view.kind != crate::daemon::protocol::AgentPromptViewKind::Approval
+            });
         prompt_answer_refusal(true, own_pane, question)
     }
 
