@@ -615,6 +615,24 @@ pub async fn reference_chat_mutation_context<P>(
     session_id: &str,
     body: &ReferenceChatMutation<P>,
 ) -> Result<(DeviceInfo, reference_types::ReferenceTargetRef), Refusal> {
+    let (device, target) =
+        reference_chat_mutation_identity(state, headers, session_id, body).await?;
+    reference_chat_ensure_live(state, session_id)
+        .await
+        .map_err(|error| reference_chat_refusal(&error))?;
+    reference_chat_ensure_provider(state, &target)
+        .map_err(|error| reference_chat_refusal(&error))?;
+    Ok((device, target))
+}
+
+/// [`reference_chat_mutation_context`] without the checks that need a running pane, for what a
+/// person may still do with a pane that has exited: read and discard its queued messages.
+pub async fn reference_chat_mutation_identity<P>(
+    state: &Arc<RemoteGatewayState>,
+    headers: &HeaderMap,
+    session_id: &str,
+    body: &ReferenceChatMutation<P>,
+) -> Result<(DeviceInfo, reference_types::ReferenceTargetRef), Refusal> {
     let device = authenticate_machine_request_async(state, headers)
         .await
         .map_err(|response| *response)?;
@@ -650,11 +668,6 @@ pub async fn reference_chat_mutation_context<P>(
     .map_err(|error| reference_chat_refusal(&error))?;
     reference_chat_ensure_visible(state, &device, session_id)
         .await
-        .map_err(|error| reference_chat_refusal(&error))?;
-    reference_chat_ensure_live(state, session_id)
-        .await
-        .map_err(|error| reference_chat_refusal(&error))?;
-    reference_chat_ensure_provider(state, &target)
         .map_err(|error| reference_chat_refusal(&error))?;
     Ok((device, target))
 }
@@ -1146,7 +1159,9 @@ pub async fn reference_chat_prune_staged(
     let base = reference_files::reference_staging_base_dir(worktree);
     let _ = ferryx_foundation::blocking::run_blocking(move || {
         for dir in expired {
-            let _ = reference_files::reference_cancel_staged_file(&dir);
+            if !dir.join(reference_files::REFERENCE_STAGING_HELD_MARKER).exists() {
+                let _ = reference_files::reference_cancel_staged_file(&dir);
+            }
         }
         reference_files::reference_prune_staging_root(&base, ttl);
         if let Some(ledger) = ledger {

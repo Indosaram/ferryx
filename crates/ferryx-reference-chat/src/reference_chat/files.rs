@@ -71,6 +71,9 @@ use super::types::{
 pub const REFERENCE_STAGING_DIR_NAME: &str = ".ferryx-reference-chat-files";
 /// File, in the gateway's owner-private data directory, listing every staging base it used.
 pub const REFERENCE_STAGING_LEDGER_NAME: &str = "reference-chat-staging-bases.txt";
+/// File inside a staged directory that a queued message still needs: the age sweeps leave that
+/// directory, and the queue removes it when the message settles.
+pub const REFERENCE_STAGING_HELD_MARKER: &str = ".ferryx-held";
 pub use ferryx_foundation::constants::{
     reference_host_id, REFERENCE_HOST_ID_ENV, REFERENCE_LOCAL_HOST_ID,
 };
@@ -521,7 +524,10 @@ fn reference_prune_staging_root_with(
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > ttl);
-        if stale && std::fs::remove_dir_all(entry.path()).is_ok() {
+        if stale
+            && !entry.path().join(REFERENCE_STAGING_HELD_MARKER).exists()
+            && std::fs::remove_dir_all(entry.path()).is_ok()
+        {
             removed += 1;
         }
     }
@@ -1185,6 +1191,32 @@ mod tests {
         );
         assert!(fresh.exists(), "a fresh staging directory must be kept");
         assert_eq!(removed, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_directory_a_queued_message_holds_survives_the_age_sweep() {
+        let base = scratch_dir();
+        let held = base.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&held).expect("held dir");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+                .expect("owner-private base");
+        }
+        std::fs::write(held.join(REFERENCE_STAGING_HELD_MARKER), []).expect("marker");
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_millis(ATTACHMENT_UNREFERENCED_TTL_MS + 60_000);
+        std::fs::File::open(&held)
+            .expect("open held dir")
+            .set_modified(old)
+            .expect("age held dir");
+
+        let removed = reference_prune_staging_root(&base, ATTACHMENT_UNREFERENCED_TTL_MS);
+
+        assert_eq!(removed, 0);
+        assert!(held.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

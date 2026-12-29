@@ -2439,6 +2439,25 @@ pub async fn team_machine(state: &Arc<RemoteGatewayState>) -> Result<Arc<TeamMac
         }
         install_draft_edges();
         team.refresh_asks().await;
+        // A closed pane reaches the worker through the bus; one whose child ends by itself only
+        // through the terminal service.
+        let mut exits = state.terminal_service.subscribe_exits();
+        let worker = Arc::downgrade(&team.worker);
+        ferryx_foundation::task::spawn(async move {
+            loop {
+                let exit = exits.recv().await;
+                let Some(worker) = worker.upgrade() else {
+                    return;
+                };
+                match exit {
+                    Ok(session_id) => worker.session_exited(&session_id),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        worker.poke_pending()
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
         ferryx_foundation::task::spawn(Arc::clone(&team.worker).run());
     }
     Ok(team)
@@ -2489,6 +2508,21 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
                 &row.session_id,
                 row.expected_conversation_id.as_deref(),
             ) {
+                // "Send now" types at once, busy or not, as sending from the composer does.
+                Ok(()) if row.immediate => send_text(
+                    &state,
+                    row.session_id.clone(),
+                    row.text.clone(),
+                    Some(row.request_id.clone()),
+                    authorize,
+                    None,
+                )
+                .await
+                .map(|_| crate::agent_control::delivery::DeliveryReport::Accepted {
+                    request_id: row.request_id.clone(),
+                    session_id: row.session_id.clone(),
+                    code: "SENT_NOW".into(),
+                }),
                 Ok(()) => {
                     crate::agent_control::delivery::deliver(
                         &state,
@@ -2608,6 +2642,7 @@ fn queued_send_authorize(
         return None;
     };
     let expected = row.expected_conversation_id.clone();
+    let chat = row.chat;
     let device_check: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>> =
         row.submitted_by_device_id.clone().map(|device_id| {
             let auth = Arc::clone(&state.auth_manager);
@@ -2628,6 +2663,16 @@ fn queued_send_authorize(
                         "the device that queued this send is no longer paired; nothing was typed",
                     )
                 })?;
+                if chat {
+                    return if device.permission == DevicePermission::Control {
+                        Ok(())
+                    } else {
+                        Err(reference_chat_scope(
+                            ScopeErrorCode::Forbidden,
+                            "a view-only device cannot type into a pane",
+                        ))
+                    };
+                }
                 let allowed = if device.account_machine_id.is_some() {
                     !switch.excludes(&device.id)
                 } else {

@@ -46,7 +46,7 @@ describe("MobileChatWorkspace", () => {
         isRunning
         draft="follow up"
         composerCapabilities={{ models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } }}
-        queuedMessages={[{ id: "q1", text: "waiting", ownerId: "o", epoch: "1", phase: "queued", requestId: null }]}
+        queuedMessages={[{ id: "q1", text: "waiting", state: "queued" }]}
         onQueueMessage={onQueueMessage}
         onSteerMessage={onSteerMessage}
         onCancelQueued={onCancelQueued}

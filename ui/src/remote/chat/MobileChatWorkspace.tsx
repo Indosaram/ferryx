@@ -19,7 +19,7 @@ import { latestReferenceTokenUsage } from "./referenceWorkGroup";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ComposerControlChange, ComposerControlNotice } from "./MobileChatComposer";
 import type { HeldMessage } from "./referenceQueue";
-import type { FollowUpMessage } from "./referenceFollowUp";
+import type { ScheduledSendRow } from "./scheduledSendQueue";
 import type {
   ReferenceAbandonedBranch,
   ReferenceContinueMode,
@@ -141,7 +141,7 @@ export interface MobileChatWorkspaceProps {
   readonly onSendHeld?: (id: string) => void;
   readonly onRemoveHeld?: (id: string) => void;
   /** Follow-ups waiting for the turn to end. The owner admits, cancels, and delivers them. */
-  readonly queuedMessages?: readonly FollowUpMessage[];
+  readonly queuedMessages?: readonly ScheduledSendRow[];
   readonly onCancelQueued?: (id: string) => void;
   readonly onQueueMessage?: (text: string) => boolean | void;
   readonly onSteerMessage?: (text: string) => boolean | void;
@@ -221,6 +221,7 @@ export interface MobileChatWorkspaceProps {
   readonly onEditQueued?: (id: string, text: string) => void;
   readonly onRemoveQueued?: (id: string) => void;
   readonly onSendQueuedNow?: (id: string) => void;
+  readonly onRetryQueued?: (id: string) => void;
   readonly onInterruptQueued?: (id: string) => void;
   readonly onCiteSelection?: (citation: CitationInsert) => void;
   readonly toolCallVisibility?: ToolCallVisibility;
@@ -587,6 +588,7 @@ const MobileChatWorkspaceBody: React.FC<
   onEditQueued,
   onRemoveQueued,
   onSendQueuedNow,
+  onRetryQueued,
   onInterruptQueued,
   onCiteSelection,
   onOpenFile,
@@ -849,6 +851,7 @@ const MobileChatWorkspaceBody: React.FC<
     onEditQueued,
     onRemoveQueued,
     onSendQueuedNow,
+    onRetryQueued,
     onInterruptQueued,
   });
   const messageParity = messageSeams({

@@ -62,6 +62,7 @@ mod machine_http;
 mod machine_socket;
 mod push_routes;
 mod reference_chat_context;
+mod reference_chat_queue;
 mod reference_chat_routes;
 mod router_fallbacks;
 mod team_routes;
@@ -91,6 +92,7 @@ pub use machine_http::*;
 pub use machine_socket::*;
 pub use push_routes::*;
 pub use reference_chat_context::*;
+pub use reference_chat_queue::*;
 pub use reference_chat_routes::*;
 pub use router_fallbacks::*;
 pub use team_routes::*;
@@ -257,6 +259,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/reference-chat/{sessionId}/control",
             post(reference_chat_control),
+        )
+        .route(
+            "/api/v1/reference-chat/{sessionId}/queue",
+            post(reference_chat_queue),
         )
         .route(
             "/api/v1/reference-chat/{sessionId}/files",

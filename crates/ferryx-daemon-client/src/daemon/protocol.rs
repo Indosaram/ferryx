@@ -6378,6 +6378,7 @@ mod tests {
                 "workspaceFiles",
                 true,
             ),
+            (DesktopReferenceChatKind::Queue, "queue", false),
         ];
         for (kind, wire, expected_read) in cases {
             assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));

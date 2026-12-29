@@ -694,6 +694,12 @@ impl ReferenceInputQueue {
         self.update_draft(backend_session_id, |draft| draft.observe_key_frame(bytes));
     }
 
+    /// Holds the pane's queued sends after a submit whose outcome is unknown, until a person
+    /// clears the input (Enter in the pane) or decides on the message.
+    pub fn mark_unconfirmed_send(&self, backend_session_id: &str) {
+        self.update_draft(backend_session_id, HumanDraft::mark_unconfirmed_send);
+    }
+
     pub fn expire_human_escape(&self, backend_session_id: &str) {
         self.update_draft(backend_session_id, HumanDraft::expire_escape);
     }

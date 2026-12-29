@@ -181,7 +181,7 @@ pub fn reference_chat_read_capabilities() -> [&'static str; 4] {
     ]
 }
 
-pub fn reference_chat_control_capabilities() -> [&'static str; 5] {
+pub fn reference_chat_control_capabilities() -> [&'static str; 6] {
     let [history, payload, image, workspace_files] = reference_chat_read_capabilities();
     [
         history,
@@ -189,6 +189,7 @@ pub fn reference_chat_control_capabilities() -> [&'static str; 5] {
         image,
         workspace_files,
         reference_control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
+        reference_types::REFERENCE_SEND_QUEUE_V1,
     ]
 }
 

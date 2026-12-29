@@ -123,6 +123,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        capabilities.push(crate::remote::reference_chat::REFERENCE_SEND_QUEUE_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY.into());
         capabilities
             .push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY.into());

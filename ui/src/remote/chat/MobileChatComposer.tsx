@@ -100,6 +100,7 @@ export const MobileChatComposer = React.forwardRef<
   onEditQueued,
   onRemoveQueued,
   onSendQueuedNow,
+  onRetryQueued,
   onInterruptQueued,
   onInterrupt,
   hostStt = null,
@@ -262,7 +263,7 @@ export const MobileChatComposer = React.forwardRef<
       if (mod && event.shiftKey && event.key === "Enter") {
         if (isImeConfirmingKey(event as never, Boolean(event.isComposing))) return false;
         event.preventDefault();
-        const oldest = queuedMessages.find((message) => message.phase === "queued") ?? queuedMessages[0];
+        const oldest = queuedMessages.find((message) => message.state === "queued") ?? queuedMessages[0];
         if (oldest && onSendQueuedNow) onSendQueuedNow(oldest.id);
         return true;
       }
@@ -430,6 +431,7 @@ export const MobileChatComposer = React.forwardRef<
         onEditQueued={onEditQueued}
         onRemoveQueued={onRemoveQueued}
         onSendQueuedNow={onSendQueuedNow}
+        onRetryQueued={onRetryQueued}
         onInterruptQueued={onInterruptQueued}
         stashMenuOpen={stashMenuOpen}
       />

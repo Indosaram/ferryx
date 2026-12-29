@@ -253,7 +253,12 @@ pub async fn desktop_reference_chat_route(
                 )
                 .await
             }
-            Kind::Submit | Kind::Stop | Kind::Answer | Kind::Control | Kind::ResolvePrompt => {
+            Kind::Submit
+            | Kind::Stop
+            | Kind::Answer
+            | Kind::Control
+            | Kind::ResolvePrompt
+            | Kind::Queue => {
                 unreachable!("read branch only handles read kinds")
             }
         };
@@ -289,6 +294,7 @@ pub async fn desktop_reference_chat_route(
         Kind::ResolvePrompt => {
             reference_chat_resolve_prompt(State(state), AxumPath(session_id), http).await
         }
+        Kind::Queue => reference_chat_queue(State(state), AxumPath(session_id), http).await,
         Kind::History | Kind::Prompt | Kind::Payload | Kind::Image | Kind::WorkspaceFiles => {
             unreachable!("mutation branch only handles mutation kinds")
         }

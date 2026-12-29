@@ -24,6 +24,7 @@ import {
   type ReferenceTurn,
   type ReferenceWorkspaceFilesResponse,
 } from "../remote/chat/referenceTypes";
+import type { SendQueueData, SendQueueParams } from "../remote/chat/scheduledSendQueue";
 import type { CanonicalDeliveryState, SendMode } from "./scopedContracts";
 import { deliveryStateOfRefusal } from "./supervisorPanel/model";
 import type { TerminalSession } from "./types";
@@ -54,6 +55,7 @@ export interface DesktopChatRequests {
   readonly payload: { readonly params: { readonly ref: string }; readonly data: ReferencePayloadResult };
   readonly image: { readonly params: { readonly ref: string }; readonly data: ReferenceImageResponse };
   readonly workspaceFiles: { readonly params: { readonly q: string; readonly limit: number }; readonly data: ReferenceWorkspaceFilesResponse };
+  readonly queue: { readonly params: SendQueueParams; readonly data: SendQueueData };
 }
 
 export type DesktopChatRequestKind = keyof DesktopChatRequests;
@@ -99,6 +101,7 @@ export interface DesktopChatTransport {
   (request: DesktopChatRequest<"payload">, signal: AbortSignal): DesktopChatResponse<"payload">;
   (request: DesktopChatRequest<"image">, signal: AbortSignal): DesktopChatResponse<"image">;
   (request: DesktopChatRequest<"workspaceFiles">, signal: AbortSignal): DesktopChatResponse<"workspaceFiles">;
+  (request: DesktopChatRequest<"queue">, signal: AbortSignal): DesktopChatResponse<"queue">;
 }
 
 export type DesktopChatHandlers = {
@@ -124,6 +127,7 @@ export function desktopChatTransportFrom(handlers: DesktopChatHandlers): Desktop
   function dispatch(request: DesktopChatRequest<"payload">, signal: AbortSignal): DesktopChatResponse<"payload">;
   function dispatch(request: DesktopChatRequest<"image">, signal: AbortSignal): DesktopChatResponse<"image">;
   function dispatch(request: DesktopChatRequest<"workspaceFiles">, signal: AbortSignal): DesktopChatResponse<"workspaceFiles">;
+  function dispatch(request: DesktopChatRequest<"queue">, signal: AbortSignal): DesktopChatResponse<"queue">;
   function dispatch(request: DesktopChatAnyRequest, signal: AbortSignal): Promise<DesktopChatResult<unknown>> {
     switch (request.kind) {
       case "history":
@@ -146,6 +150,8 @@ export function desktopChatTransportFrom(handlers: DesktopChatHandlers): Desktop
         return handlers.image ? handlers.image(request, signal) : Promise.resolve(unsupportedTransportResult(request.kind));
       case "workspaceFiles":
         return handlers.workspaceFiles ? handlers.workspaceFiles(request, signal) : Promise.resolve(unsupportedTransportResult(request.kind));
+      case "queue":
+        return handlers.queue ? handlers.queue(request, signal) : Promise.resolve(unsupportedTransportResult(request.kind));
     }
   }
   return dispatch;
@@ -314,7 +320,6 @@ export const DESKTOP_CHAT_STOP_REFUSED =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 export const DESKTOP_CHAT_STOP_FAILED = "The stop request was not delivered.";
 export const DESKTOP_CHAT_HELD = "Not sent: answer with one of the options above.";
-export const DESKTOP_CHAT_QUEUE_BUSY = "Not sent yet: another message or file is still on its way. It stays queued.";
 export const DESKTOP_CHAT_AMBIGUOUS = "That answer did not name exactly one option, so it was not sent.";
 export const DESKTOP_CHAT_NO_TARGET = "This session is not attached yet, so nothing was sent.";
 export const DESKTOP_CHAT_TOO_LONG = "That message is longer than the composer allows, so it was not sent.";

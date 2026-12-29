@@ -25,6 +25,7 @@ import { SupervisorBotHost } from "./components/supervisorBots/SupervisorBotHost
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
+import { useDesktopQueueMigration } from "./components/useDesktopQueueMigration";
 import { MailPane } from "./components/MailPane";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
@@ -1912,6 +1913,7 @@ function WorkspaceApp({
     inactiveProjectWorktrees: rawInactiveProjectWorktrees,
     subscription: "structure",
   });
+  useDesktopQueueMigration(state.sessions);
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;

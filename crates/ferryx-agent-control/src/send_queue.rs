@@ -19,6 +19,7 @@
 //! Every store method is blocking; async callers go through `ferryx_foundation::blocking::run_blocking`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,6 +68,10 @@ pub enum QueueReason {
     ScheduledTime,
     AwaitingNextWake,
     OfflineOrThrottled,
+    /// A question or an approval is open, which "Send now" never types over.
+    PromptOpen,
+    /// The pane reports another conversation than the one this row was bound to.
+    ConversationChanged,
 }
 
 impl QueueReason {
@@ -79,6 +84,8 @@ impl QueueReason {
             Self::ScheduledTime => "SCHEDULED_TIME",
             Self::AwaitingNextWake => "AWAITING_NEXT_WAKE",
             Self::OfflineOrThrottled => "OFFLINE_OR_THROTTLED",
+            Self::PromptOpen => "PROMPT_OPEN",
+            Self::ConversationChanged => "CONVERSATION_CHANGED",
         }
     }
 
@@ -193,6 +200,88 @@ pub struct QueuedSend {
     /// interrupting/delivering from the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_conversation_id: Option<String>,
+    /// Staged file attachment ids kept with the row until it settles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+    /// The directories of those files on this machine, emptied once they are removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_dirs: Vec<PathBuf>,
+    /// Queued from a pane's chat: an unconfirmed one holds the chat rows behind it, and a
+    /// paired device's needs the permission that typing in chat needs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat: bool,
+    /// "Send now": typed without waiting for the pane to be idle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate: bool,
+    /// The conversation was not known when this was queued and was bound to the first one the
+    /// pane reported: while the pane reports another, the row is held instead of failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late_bound: bool,
+}
+
+/// One pane-chat message to queue.
+pub struct ChatSend {
+    pub request_id: String,
+    pub session_id: String,
+    pub text: String,
+    pub expected_conversation_id: Option<String>,
+    pub attachment_ids: Vec<String>,
+    pub staged_dirs: Vec<PathBuf>,
+    /// An earlier attempt may have typed it: it is held for the person and never sent by itself.
+    pub unconfirmed: bool,
+}
+
+fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && !text.contains('\0') && text.len() <= TEXT_MAX_BYTES
+}
+
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.trim().is_empty() && request_id.len() <= 200
+}
+
+fn unconfirmed_status() -> SendStatus {
+    SendStatus::Unknown {
+        code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
+        message: "an earlier attempt may already have typed this message".into(),
+    }
+}
+
+/// Whether the worker still has to look at this row: it waits, is being typed, holds the chat
+/// rows behind it, or still keeps files on disk.
+fn needs_drain(row: &QueuedSend) -> bool {
+    match row.status {
+        SendStatus::Queued { .. } | SendStatus::Dispatching { .. } => true,
+        SendStatus::Unknown { .. } => row.chat,
+        SendStatus::Sent { .. } | SendStatus::Failed { .. } | SendStatus::Cancelled => {
+            !row.staged_dirs.is_empty()
+        }
+    }
+}
+
+/// Whether a late-bound row waits for its conversation to come back to the pane.
+fn conversation_changed(row: &QueuedSend, current: Option<&str>) -> bool {
+    row.late_bound && current.is_some() && row.expected_conversation_id.as_deref() != current
+}
+
+/// Whether a row that is no longer waiting on anything may lose its files.
+fn abandoned(status: &SendStatus) -> bool {
+    matches!(status, SendStatus::Failed { .. } | SendStatus::Cancelled)
+}
+
+/// The row to type next: the oldest queued one, except that an unconfirmed chat row holds the
+/// chat rows behind it and a row held for another conversation is passed over.
+fn next_queued<'a>(rows: &'a [QueuedSend], current: Option<&str>) -> Option<&'a QueuedSend> {
+    let mut chat_held = false;
+    rows.iter().find(|row| match row.status {
+        SendStatus::Unknown { .. } => {
+            chat_held |= row.chat;
+            false
+        }
+        SendStatus::Queued { .. } => {
+            !(row.chat && chat_held) && !conversation_changed(row, current)
+        }
+        _ => false,
+    })
 }
 
 /// What one dispatch learned, already folded into what the row becomes.
@@ -378,13 +467,7 @@ impl SendQueueStore {
             mode,
             expected_conversation_id,
         } = payload;
-        if request_id.trim().is_empty()
-            || request_id.len() > 200
-            || session_id.trim().is_empty()
-            || text.trim().is_empty()
-            || text.contains('\0')
-            || text.len() > TEXT_MAX_BYTES
-        {
+        if !valid_request_id(request_id) || session_id.trim().is_empty() || !valid_text(text) {
             return Err(SendQueueError::InvalidRequest);
         }
         let expected_conversation_id = match expected_conversation_id.as_deref() {
@@ -415,6 +498,11 @@ impl SendQueueStore {
             interrupt_dispatched_at_ms: None,
             submitted_by_device_id,
             expected_conversation_id,
+            attachment_ids: Vec::new(),
+            staged_dirs: Vec::new(),
+            chat: false,
+            immediate: false,
+            late_bound: false,
         };
         let row = self.store.update(now_ms, |state| {
             if let Some(slot) = state
@@ -488,6 +576,11 @@ impl SendQueueStore {
             interrupt_dispatched_at_ms: None,
             submitted_by_device_id: None,
             expected_conversation_id: None,
+            attachment_ids: Vec::new(),
+            staged_dirs: Vec::new(),
+            chat: false,
+            immediate: false,
+            late_bound: false,
         };
         let row = self.store.update(now_ms, |state| {
             let mailed = rows_of(state)?.into_iter().find(|held| {
@@ -641,6 +734,288 @@ impl SendQueueStore {
         })
     }
 
+    /// Queues one pane-chat message after every row the pane already holds. A request id this
+    /// pane already queued returns that row unchanged, whatever became of it, so a caller that
+    /// lost the answer can ask again without queueing the message twice.
+    pub fn enqueue_chat(
+        &self,
+        send: ChatSend,
+        submitted_by_device_id: Option<String>,
+        now_ms: u64,
+    ) -> Result<QueuedSend, SendQueueError> {
+        if !valid_request_id(&send.request_id)
+            || send.session_id.trim().is_empty()
+            || !valid_text(&send.text)
+        {
+            return Err(SendQueueError::InvalidRequest);
+        }
+        let expected_conversation_id = match send.expected_conversation_id.as_deref() {
+            Some(raw) => Some(
+                super::validate_expected_conversation_id(raw)
+                    .map_err(|_| SendQueueError::InvalidRequest)?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let mut row = QueuedSend {
+            request_id: send.request_id,
+            session_id: send.session_id,
+            kind: SendKind::UserMessage,
+            text: send.text,
+            mode: SendMode::AfterTurn,
+            status: if send.unconfirmed {
+                unconfirmed_status()
+            } else {
+                SendStatus::Queued {
+                    reason: QueueReason::AgentBusy,
+                }
+            },
+            created_at_ms: now_ms,
+            deliver_after_ms: None,
+            next_wake_epoch: None,
+            attempts: 0,
+            last_reason: None,
+            interrupt_dispatched_at_ms: None,
+            submitted_by_device_id,
+            expected_conversation_id,
+            attachment_ids: send.attachment_ids,
+            staged_dirs: send.staged_dirs,
+            chat: true,
+            immediate: false,
+            late_bound: false,
+        };
+        let queued = self.store.update(now_ms, |state| {
+            if let Some(slot) = state
+                .pending_sends
+                .get(&format!("{ROW_PREFIX}{}", row.request_id))
+            {
+                let held = decode(slot)?;
+                return Ok((held.session_id == row.session_id).then_some(held));
+            }
+            // Strictly after the newest row, so messages queued within one millisecond keep
+            // their order.
+            if let Some(newest) = rows_of(state)?
+                .iter()
+                .filter(|held| held.session_id == row.session_id)
+                .map(|held| held.created_at_ms)
+                .max()
+            {
+                row.created_at_ms = row.created_at_ms.max(newest.saturating_add(1));
+            }
+            save(state, &row, now_ms)?;
+            Ok(Some(row.clone()))
+        })?;
+        queued.ok_or(SendQueueError::RequestConflict)
+    }
+
+    /// Applies `edit` to one row of `session_id`. `None` when the pane has no such row or
+    /// `edit` refused it.
+    fn change(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        now_ms: u64,
+        edit: impl FnOnce(&mut QueuedSend) -> bool,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        let mut changed = false;
+        let row = self.edit(request_id, now_ms, |row| {
+            changed = row.session_id == session_id && edit(row);
+            changed
+        })?;
+        Ok(row.filter(|_| changed))
+    }
+
+    /// Replaces the text of a `Queued` row, keeping the files it already holds and adding the
+    /// newly mentioned ones.
+    pub fn edit_text(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        added: Vec<(String, PathBuf)>,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        if !valid_text(text) {
+            return Err(SendQueueError::InvalidRequest);
+        }
+        self.change(session_id, request_id, now_ms, |row| {
+            if !matches!(row.status, SendStatus::Queued { .. }) {
+                return false;
+            }
+            row.text = text.to_string();
+            for (id, dir) in added {
+                row.attachment_ids.push(id);
+                row.staged_dirs.push(dir);
+            }
+            true
+        })
+    }
+
+    /// Withdraws a row the person can still decide on: waiting, unconfirmed or failed.
+    pub fn cancel(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        self.change(session_id, request_id, now_ms, |row| {
+            if !matches!(
+                row.status,
+                SendStatus::Queued { .. }
+                    | SendStatus::Unknown { .. }
+                    | SendStatus::Failed { .. }
+            ) {
+                return false;
+            }
+            row.status = SendStatus::Cancelled;
+            true
+        })
+    }
+
+    /// Moves a `Queued` row to the front of its pane and lets it be typed while the pane is
+    /// busy, as sending from the composer would.
+    pub fn send_now(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        let front = self
+            .rows()?
+            .iter()
+            .filter(|row| row.session_id == session_id)
+            .map(|row| row.created_at_ms)
+            .min()
+            .unwrap_or(now_ms)
+            .saturating_sub(1);
+        self.change(session_id, request_id, now_ms, |row| {
+            if !matches!(row.status, SendStatus::Queued { .. }) {
+                return false;
+            }
+            row.mode = SendMode::AfterTurn;
+            row.deliver_after_ms = None;
+            row.next_wake_epoch = None;
+            row.created_at_ms = front;
+            row.immediate = true;
+            true
+        })
+    }
+
+    /// The person's retry of an unconfirmed row: the same message, in the same place, under
+    /// `new_request_id`. One store write, so the message is never lost or doubled between the two.
+    pub fn retry_unknown(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        new_request_id: &str,
+        expected_conversation_id: Option<String>,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        if !valid_request_id(new_request_id) {
+            return Err(SendQueueError::InvalidRequest);
+        }
+        Ok(self.store.update(now_ms, |state| {
+            if state
+                .pending_sends
+                .contains_key(&format!("{ROW_PREFIX}{new_request_id}"))
+            {
+                return Ok(None);
+            }
+            let Some(slot) = state
+                .pending_sends
+                .get(&format!("{ROW_PREFIX}{request_id}"))
+            else {
+                return Ok(None);
+            };
+            let mut old = decode(slot)?;
+            if old.session_id != session_id || !matches!(old.status, SendStatus::Unknown { .. }) {
+                return Ok(None);
+            }
+            let mut row = old.clone();
+            row.request_id = new_request_id.to_string();
+            row.status = SendStatus::Queued {
+                reason: QueueReason::AgentBusy,
+            };
+            row.expected_conversation_id = expected_conversation_id;
+            row.late_bound = false;
+            row.last_reason = None;
+            row.attempts = 0;
+            row.immediate = false;
+            // The new row owns the files now.
+            old.status = SendStatus::Cancelled;
+            old.staged_dirs = Vec::new();
+            save(state, &old, now_ms)?;
+            save(state, &row, now_ms)?;
+            Ok(Some(row))
+        })?)
+    }
+
+    /// Removes the files of a row and forgets them. A file another unsettled row still lists is
+    /// left to that row. A directory that cannot be removed stays on the row for the next drain.
+    pub fn release_files(&self, request_id: &str, now_ms: u64) -> Result<(), SendQueueError> {
+        let rows = self.rows()?;
+        let Some(row) = rows.iter().find(|row| row.request_id == request_id) else {
+            return Ok(());
+        };
+        let mut kept = Vec::new();
+        for dir in &row.staged_dirs {
+            let shared = rows.iter().any(|other| {
+                other.request_id != request_id
+                    && !abandoned(&other.status)
+                    && other.staged_dirs.contains(dir)
+            });
+            if shared {
+                continue;
+            }
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(dir = %dir.display(), %error, "a settled send's file stays");
+                    kept.push(dir.clone());
+                }
+            }
+        }
+        self.edit(request_id, now_ms, |row| {
+            row.staged_dirs = kept;
+            true
+        })?;
+        Ok(())
+    }
+
+    /// The staged directories some row that may still be typed lists.
+    pub fn dirs_in_use(&self) -> Result<HashSet<PathBuf>, SendQueueError> {
+        Ok(self
+            .rows()?
+            .into_iter()
+            .filter(|row| !abandoned(&row.status))
+            .flat_map(|row| row.staged_dirs)
+            .collect())
+    }
+
+    /// Binds the pane's waiting chat rows that name no conversation to the one it reports.
+    pub fn bind_conversation(
+        &self,
+        session_id: &str,
+        conversation: &str,
+        now_ms: u64,
+    ) -> Result<(), SendQueueError> {
+        Ok(self.store.update(now_ms, |state| {
+            for mut row in rows_of(state)? {
+                if row.session_id == session_id
+                    && row.chat
+                    && row.expected_conversation_id.is_none()
+                    && matches!(row.status, SendStatus::Queued { .. })
+                {
+                    row.expected_conversation_id = Some(conversation.to_string());
+                    row.late_bound = true;
+                    save(state, &row, now_ms)?;
+                }
+            }
+            Ok(())
+        })?)
+    }
+
     /// Startup recovery. A `Dispatching` row may have typed: it becomes `Unknown` and is never sent
     /// again. A `Queued` row never typed (journal reconciliation may have flagged its slot; its
     /// own status is the authority) and waits for its event with a fresh authorization.
@@ -781,6 +1156,10 @@ struct WorkerState {
     wakes: HashMap<String, u64>,
     /// The last observed state of each session, to see edges.
     last_state: HashMap<String, AgentControlState>,
+    /// Sessions whose last reading showed a question or an approval.
+    prompted: HashSet<String>,
+    /// The last conversation each session reported.
+    conversations: HashMap<String, String>,
     /// Per-session drain step, so one pane never has two rows in flight.
     steps: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -852,10 +1231,19 @@ impl SendQueueWorker {
         self.poke(session_id);
     }
 
-    /// The pane is gone; its queued rows fail on the next drain.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The pane is gone; on the next drain its queued rows fail and every row's files go.
     pub fn session_exited(&self, session_id: &str) {
         self.poke(session_id);
+    }
+
+    /// Looks at every pane with a row left, after exit notices were missed.
+    pub fn poke_pending(&self) {
+        {
+            let mut state = self.state.lock();
+            let pending: Vec<String> = state.pending.iter().cloned().collect();
+            state.dirty.extend(pending);
+        }
+        self.wake.notify_one();
     }
 
     /// The wake epoch a `NextWake` row enqueued now waits past.
@@ -872,8 +1260,9 @@ impl SendQueueWorker {
     /// Folds one observer reading into the edges the queue drains on.
     fn observe(&self, observation: &AgentObservation) {
         let now = self.now();
-        let mut state = self.state.lock();
         let session = observation.session_id.clone();
+        let conversation = self.bus.provider_session_id(&session);
+        let mut state = self.state.lock();
         let previous = state.last_state.insert(session.clone(), observation.state);
         // A pane read for the first time, or back from unknown, woke.
         if observation.state != AgentControlState::Unknown
@@ -885,6 +1274,21 @@ impl SendQueueWorker {
         let idle = observation.state == AgentControlState::Idle && observation.prompt_id.is_none();
         if idle && previous != Some(AgentControlState::Idle) {
             state.mail_scan.insert(session.clone());
+            state.dirty.insert(session.clone());
+        }
+        // A prompt that closed lets a "Send now" row go; a new conversation binds or holds rows.
+        let answered = if observation.state == AgentControlState::Blocked
+            || observation.prompt_id.is_some()
+        {
+            state.prompted.insert(session.clone());
+            false
+        } else {
+            state.prompted.remove(&session)
+        };
+        let moved = conversation.is_some_and(|current| {
+            state.conversations.insert(session.clone(), current.clone()) != Some(current)
+        });
+        if (answered || moved) && state.pending.contains(&session) {
             state.dirty.insert(session.clone());
         }
         // Any idle reading may be the one that covers the pane's newest input; an unknown one
@@ -924,7 +1328,7 @@ impl SendQueueWorker {
         let mut state = self.state.lock();
         state.dirty.extend(
             rows.iter()
-                .filter(|row| !row.status.is_terminal())
+                .filter(|row| needs_drain(row))
                 .map(|row| row.session_id.clone()),
         );
         Ok(promoted)
@@ -1022,7 +1426,7 @@ impl SendQueueWorker {
             }
         };
         let mut by_session: BTreeMap<String, Vec<QueuedSend>> = BTreeMap::new();
-        for row in rows.into_iter().filter(|row| !row.status.is_terminal()) {
+        for row in rows.into_iter().filter(needs_drain) {
             by_session
                 .entry(row.session_id.clone())
                 .or_default()
@@ -1044,7 +1448,7 @@ impl SendQueueWorker {
         if let Ok(rows) = self.blocking(|queue| queue.rows()).await {
             let pending = rows
                 .iter()
-                .filter(|row| matches!(row.status, SendStatus::Queued { .. }))
+                .filter(|row| needs_drain(row))
                 .map(|row| row.session_id.clone())
                 .collect();
             self.state.lock().pending = pending;
@@ -1069,7 +1473,38 @@ impl SendQueueWorker {
         if let Some(draft) = self.dispatcher.draft_hold(&row.session_id) {
             return Some(draft);
         }
+        if row.immediate {
+            let prompt_open = self.bus.latest(&row.session_id).is_some_and(|reading| {
+                reading.state == AgentControlState::Blocked || reading.prompt_id.is_some()
+            });
+            return prompt_open.then_some(QueueReason::PromptOpen);
+        }
         (!delivery::pane_ready(&self.bus, &row.session_id)).then_some(QueueReason::AgentBusy)
+    }
+
+    /// Removes the files of settled rows. A sent message's files stay until the pane has been
+    /// idle again (the agent reads them during that turn).
+    async fn release_settled(
+        &self,
+        session_id: &str,
+        rows: &[QueuedSend],
+    ) -> std::result::Result<(), SendQueueError> {
+        for row in rows.iter().filter(|row| !row.staged_dirs.is_empty()) {
+            let settled = match row.status {
+                SendStatus::Failed { .. } | SendStatus::Cancelled => true,
+                SendStatus::Sent { .. } => delivery::pane_ready(&self.bus, session_id),
+                SendStatus::Queued { .. }
+                | SendStatus::Dispatching { .. }
+                | SendStatus::Unknown { .. } => false,
+            };
+            if settled {
+                let id = row.request_id.clone();
+                let now = self.now();
+                self.blocking(move |queue| queue.release_files(&id, now))
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn drain_session(
@@ -1077,6 +1512,7 @@ impl SendQueueWorker {
         session_id: &str,
         rows: &[QueuedSend],
     ) -> std::result::Result<(), SendQueueError> {
+        self.release_settled(session_id, rows).await?;
         // A row already in flight finishes before the next one is looked at.
         if rows
             .iter()
@@ -1084,23 +1520,42 @@ impl SendQueueWorker {
         {
             return Ok(());
         }
-        let Some(row) = rows
-            .iter()
-            .find(|row| matches!(row.status, SendStatus::Queued { .. }))
-        else {
+        if !self.dispatcher.alive(session_id.to_string()).await {
+            return self.drain_exited(session_id).await;
+        }
+        let current = self
+            .bus
+            .provider_session_id(session_id)
+            .or_else(|| self.dispatcher.provider_session_id(session_id));
+        let bound;
+        let mut rows = rows;
+        if let Some(conversation) = current.clone() {
+            if rows
+                .iter()
+                .any(|row| row.chat && row.expected_conversation_id.is_none())
+            {
+                let session = session_id.to_string();
+                let now = self.now();
+                self.blocking(move |queue| queue.bind_conversation(&session, &conversation, now))
+                    .await?;
+                let mut fresh = self.blocking(|queue| queue.rows()).await?;
+                fresh.retain(|row| row.session_id == session_id && needs_drain(row));
+                bound = fresh;
+                rows = &bound;
+            }
+        }
+        for held in rows.iter().filter(|row| {
+            matches!(row.status, SendStatus::Queued { .. })
+                && conversation_changed(row, current.as_deref())
+        }) {
+            let id = held.request_id.clone();
+            let now = self.now();
+            self.blocking(move |queue| queue.hold(&id, QueueReason::ConversationChanged, now))
+                .await?;
+        }
+        let Some(row) = next_queued(rows, current.as_deref()) else {
             return Ok(());
         };
-        if !self.dispatcher.alive(session_id.to_string()).await {
-            let now = self.now();
-            let session = session_id.to_string();
-            for failed in self
-                .blocking(move |queue| queue.fail_session(&session, now))
-                .await?
-            {
-                self.report_failed(&failed);
-            }
-            return Ok(());
-        }
         let now = self.now();
         if let Some(reason) = self.hold_reason(row, now) {
             let id = row.request_id.clone();
@@ -1186,6 +1641,32 @@ impl SendQueueWorker {
         Ok(())
     }
 
+    /// A pane that is gone: its waiting rows fail and every row's files are removed. An
+    /// unconfirmed row stays, with its text, for the person to discard.
+    async fn drain_exited(&self, session_id: &str) -> std::result::Result<(), SendQueueError> {
+        let now = self.now();
+        let session = session_id.to_string();
+        for failed in self
+            .blocking(move |queue| queue.fail_session(&session, now))
+            .await?
+        {
+            self.report_failed(&failed);
+        }
+        let holding: Vec<String> = self
+            .blocking(|queue| queue.rows())
+            .await?
+            .into_iter()
+            .filter(|row| row.session_id == session_id && !row.staged_dirs.is_empty())
+            .map(|row| row.request_id)
+            .collect();
+        for id in holding {
+            let now = self.now();
+            self.blocking(move |queue| queue.release_files(&id, now))
+                .await?;
+        }
+        Ok(())
+    }
+
     fn report_failed(&self, row: &QueuedSend) {
         if let SendStatus::Failed { code, message } = &row.status {
             self.dispatcher.mutation_failed(MutationFailedEvent {
@@ -1214,6 +1695,7 @@ impl SendQueueWorker {
     /// polling interval: with nothing due and nothing scheduled it only waits.
     pub async fn run(self: Arc<Self>) {
         let mut observations = self.bus.subscribe();
+        let mut removals = self.bus.subscribe_removals();
         if let Err(error) = self.recover().await {
             tracing::warn!(%error, "the send queue was not recovered");
         }
@@ -1234,6 +1716,11 @@ impl SendQueueWorker {
                         let pending: Vec<String> = state.pending.iter().cloned().collect();
                         state.dirty.extend(pending);
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                removed = removals.recv() => match removed {
+                    Ok((session_id, _)) => self.session_exited(&session_id),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => self.poke_pending(),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
                 () = self.wake.notified() => {}
@@ -1996,5 +2483,292 @@ mod tests {
             "expected CONVERSATION_MISMATCH failure on interrupt, got {:?}",
             int_row.status
         );
+    }
+
+    fn chat(request_id: &str, text: &str) -> ChatSend {
+        ChatSend {
+            request_id: request_id.into(),
+            session_id: SESSION.into(),
+            text: text.into(),
+            expected_conversation_id: None,
+            attachment_ids: Vec::new(),
+            staged_dirs: Vec::new(),
+            unconfirmed: false,
+        }
+    }
+
+    #[test]
+    fn chat_messages_keep_their_order_and_a_repeated_request_id_adds_nothing() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store();
+        for id in ["c-2", "c-1"] {
+            queue.enqueue_chat(chat(id, id), None, 10).unwrap();
+        }
+        let again = queue
+            .enqueue_chat(chat("c-2", "other words"), None, 99)
+            .unwrap();
+        assert_eq!(again.text, "c-2");
+        let ids: Vec<String> = queue
+            .rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.request_id)
+            .collect();
+        assert_eq!(ids, ["c-2", "c-1"]);
+    }
+
+    #[test]
+    fn a_waiting_row_is_edited_and_removed_only_by_its_own_pane() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store();
+        queue.enqueue_chat(chat("c-1", "first"), None, 10).unwrap();
+        assert!(queue
+            .edit_text("another-pane", "c-1", "stolen", Vec::new(), 11)
+            .unwrap()
+            .is_none());
+        queue
+            .edit_text(SESSION, "c-1", "second", Vec::new(), 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fx.row("c-1").text, "second");
+        assert!(queue.cancel("another-pane", "c-1", 12).unwrap().is_none());
+        queue.cancel(SESSION, "c-1", 12).unwrap().unwrap();
+        assert_eq!(fx.row("c-1").status, SendStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_chat_row_is_never_typed_and_holds_later_ones_until_retried() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let mut held = chat("c-old", "maybe typed");
+        held.unconfirmed = true;
+        queue.enqueue_chat(held, None, 10).unwrap();
+        queue.enqueue_chat(chat("c-next", "after it"), None, 11).unwrap();
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+
+        queue
+            .retry_unknown(SESSION, "c-old", "c-retry", None, 12)
+            .unwrap()
+            .unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-retry"]);
+        assert_eq!(fx.row("c-old").status, SendStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_queued_image_reaches_the_agent_and_is_removed_after_its_turn() {
+        let mut fx = Fixture::at(&clock());
+        let staged = tempfile::tempdir().unwrap();
+        let dir = staged.path().join("image");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), b"png").unwrap();
+        let mut send = chat("c-image", "look at @shot.png");
+        send.attachment_ids = vec!["image".into()];
+        send.staged_dirs = vec![dir.clone()];
+        // The client is gone after this: only the worker touches the row.
+        fx.worker.store().enqueue_chat(send, None, 10).unwrap();
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-image"]);
+        assert!(dir.join("shot.png").exists(), "the agent still has to read it");
+
+        fx.read(AgentControlState::Working);
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(!dir.exists());
+        assert!(fx.row("c-image").staged_dirs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_chat_row_for_a_changed_conversation_fails_without_typing() {
+        let mut fx = Fixture::at(&clock());
+        let mut send = chat("c-conv", "for the old conversation");
+        send.expected_conversation_id = Some("conv-A".into());
+        fx.worker.store().enqueue_chat(send, None, 10).unwrap();
+        fx.bus.set_provider_session_id(SESSION, Some("conv-B"));
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(fx.row("c-conv").status, SendStatus::Failed { .. }));
+    }
+
+    async fn drain(fx: &Fixture) {
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+    }
+
+    fn staged_image(root: &std::path::Path) -> PathBuf {
+        let dir = root.join("image");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("shot.png"), b"png").unwrap();
+        dir
+    }
+
+    fn chat_with_image(request_id: &str, dir: &std::path::Path) -> ChatSend {
+        let mut send = chat(request_id, "look at @shot.png");
+        send.attachment_ids = vec!["image".into()];
+        send.staged_dirs = vec![dir.to_path_buf()];
+        send
+    }
+
+    #[tokio::test]
+    async fn two_chat_rows_are_typed_one_per_idle_edge() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        queue.enqueue_chat(chat("c-2", "two"), None, 11).unwrap();
+
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+
+        fx.read(AgentControlState::Working);
+        drain(&fx).await;
+        assert!(fx.deliveries().is_empty());
+
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-2"]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_leaves_a_typing_chat_row_unconfirmed_and_holds_the_next() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        queue.enqueue_chat(chat("c-2", "two"), None, 11).unwrap();
+        queue.begin_dispatch("c-1", 12).unwrap().unwrap();
+
+        fx.worker.recover().await.unwrap();
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+
+        assert!(matches!(fx.row("c-1").status, SendStatus::Unknown { .. }));
+        assert!(matches!(fx.row("c-2").status, SendStatus::Queued { .. }));
+        assert!(fx.deliveries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_now_waits_while_a_prompt_is_open() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        queue.send_now(SESSION, "c-1", 11).unwrap().unwrap();
+        let mut prompted = reading(SESSION, AgentControlState::Blocked);
+        prompted.prompt_id = Some("prompt-1".into());
+        let observation = fx.bus.publish(prompted);
+        fx.worker.observe(&observation);
+        drain(&fx).await;
+
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::PromptOpen
+            }
+        ));
+
+        fx.read(AgentControlState::Working);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_pane_exit_fails_waiting_rows_and_removes_every_rows_files() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let staged = tempfile::tempdir().unwrap();
+        let dir = staged_image(staged.path());
+        let mut unconfirmed = chat_with_image("c-old", &dir);
+        unconfirmed.unconfirmed = true;
+        queue.enqueue_chat(unconfirmed, None, 10).unwrap();
+        queue.enqueue_chat(chat("c-next", "after it"), None, 11).unwrap();
+
+        fx.fake.alive.store(false, SeqCst);
+        fx.worker.session_exited(SESSION);
+        drain(&fx).await;
+
+        assert!(!dir.exists());
+        assert!(matches!(fx.row("c-old").status, SendStatus::Unknown { .. }));
+        assert!(matches!(fx.row("c-next").status, SendStatus::Failed { .. }));
+        assert!(fx.deliveries().is_empty());
+    }
+
+    #[test]
+    fn a_file_two_rows_mention_stays_until_neither_needs_it() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let staged = tempfile::tempdir().unwrap();
+        let dir = staged_image(staged.path());
+        queue
+            .enqueue_chat(chat_with_image("c-1", &dir), None, 10)
+            .unwrap();
+        queue
+            .enqueue_chat(chat_with_image("c-2", &dir), None, 11)
+            .unwrap();
+
+        queue.cancel(SESSION, "c-1", 12).unwrap().unwrap();
+        queue.release_files("c-1", 13).unwrap();
+        assert!(dir.exists());
+
+        queue.cancel(SESSION, "c-2", 14).unwrap().unwrap();
+        queue.release_files("c-2", 15).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unguarded_row_binds_to_the_first_conversation_and_waits_out_another() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "one"), None, 10).unwrap();
+        fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
+        fx.read(AgentControlState::Working);
+        drain(&fx).await;
+        assert_eq!(
+            fx.row("c-1").expected_conversation_id.as_deref(),
+            Some("conv-A")
+        );
+
+        fx.bus.set_provider_session_id(SESSION, Some("conv-B"));
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(
+            fx.row("c-1").status,
+            SendStatus::Queued {
+                reason: QueueReason::ConversationChanged
+            }
+        ));
+
+        fx.bus.set_provider_session_id(SESSION, Some("conv-A"));
+        fx.read(AgentControlState::Idle);
+        drain(&fx).await;
+        assert_eq!(fx.deliveries(), ["c-1"]);
+    }
+
+    #[test]
+    fn an_ordinary_row_is_written_without_the_chat_fields() {
+        let fx = Fixture::at(&clock());
+        fx.worker
+            .store()
+            .enqueue(&send("r-1", SendMode::AfterTurn), None, 0, 10)
+            .unwrap();
+        let written = serde_json::to_value(fx.row("r-1")).unwrap();
+        for field in ["chat", "immediate", "lateBound", "attachmentIds", "stagedDirs"] {
+            assert!(written.get(field).is_none(), "{field}");
+        }
     }
 }

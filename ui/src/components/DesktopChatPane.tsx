@@ -240,6 +240,7 @@ export function DesktopChatPane({
             onCancelQueued={lane.cancelQueued}
             onEditQueued={lane.editQueued}
             onSendQueuedNow={lane.sendQueuedNow}
+            onRetryQueued={lane.retryQueued}
             onInterruptQueued={lane.interruptQueued}
             pageDisclosure={lane.pageDisclosure}
             hasOlderPage={lane.hasOlderPage}

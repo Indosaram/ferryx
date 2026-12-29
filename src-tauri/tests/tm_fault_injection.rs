@@ -1481,6 +1481,7 @@ async fn send_queue_holds_scheduled_send_and_inbox_mail_behind_a_draft() {
                 session_id: session.into(),
                 text: "deploy when idle".into(),
                 mode: SendMode::AfterTurn,
+                expected_conversation_id: None,
             },
             None,
         )
@@ -1834,6 +1835,7 @@ async fn a_send_that_fails_for_good_emits_mutation_failed() {
                 session_id: session.into(),
                 text: "after the turn".into(),
                 mode: SendMode::AfterTurn,
+                expected_conversation_id: None,
             },
             Some("device-b".into()),
         )
@@ -1876,6 +1878,7 @@ fn concurrent_enqueue_and_dispatch_claims_never_double_dispatch() {
         session_id: "sess-cas".into(),
         text: "only once".into(),
         mode: SendMode::AfterTurn,
+        expected_conversation_id: None,
     };
     let barrier = Barrier::new(16);
     let enqueued: Vec<bool> = std::thread::scope(|scope| {

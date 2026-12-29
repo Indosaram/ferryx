@@ -20,6 +20,8 @@ pub enum DraftUnknownReason {
     InvalidUtf8,
     UnsupportedSequence,
     IncompleteInput,
+    /// A chat message was typed and whether it was submitted is unknown.
+    UnconfirmedSend,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +96,11 @@ impl HumanDraft {
         } else {
             DraftDisposition::HasDraft { non_ws_cells }
         }
+    }
+
+    /// The input box may still hold a chat message whose submit was not confirmed.
+    pub fn mark_unconfirmed_send(&mut self) {
+        self.unknown(DraftUnknownReason::UnconfirmedSend);
     }
 
     pub fn expire_escape(&mut self) {

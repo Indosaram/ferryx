@@ -1639,6 +1639,92 @@ async fn assert_view_forbidden(
     assert!(text.contains("FORBIDDEN"), "{what}: {text}");
 }
 
+/// Posts one queue request for the fixture pane and answers its status and body.
+async fn post_queue(
+    fixture: &ReferenceRouteFixture,
+    token: &str,
+    session_id: &str,
+    params: serde_json::Value,
+) -> (u16, String) {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let envelope = fixture.retarget(&fixture.mutation(&request_id, params), session_id);
+    fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route_for(session_id, "queue"),
+            Some(token),
+            Some(&envelope),
+        )
+        .await
+}
+
+fn queue_rows(body: &str) -> Vec<serde_json::Value> {
+    let reply: serde_json::Value = serde_json::from_str(body).expect("a ScopeResult");
+    reply["data"]["rows"].as_array().expect("rows").clone()
+}
+
+#[tokio::test]
+async fn a_view_only_device_cannot_queue_a_message() {
+    let fixture = fixture().await;
+    let desktop = fixture.spawn_desktop_pane();
+    let enqueue = serde_json::json!({ "action": "enqueue", "text": "hello", "unconfirmed": true });
+    let (status, body) = post_queue(&fixture, &fixture.view, &desktop, enqueue).await;
+    assert_eq!(status, 403, "{body}");
+
+    let list = serde_json::json!({ "action": "list" });
+    let (status, body) = post_queue(&fixture, &fixture.control, &desktop, list).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(queue_rows(&body).is_empty());
+    fixture.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_queued_row_is_listed_and_removed_only_through_its_own_pane() {
+    let fixture = fixture().await;
+    let desktop = fixture.spawn_desktop_pane();
+    let enqueue = serde_json::json!({ "action": "enqueue", "text": "hello", "unconfirmed": true });
+    let (status, body) =
+        post_queue(&fixture, &fixture.control, &fixture.session_id, enqueue).await;
+    assert_eq!(status, 200, "{body}");
+    let id = queue_rows(&body)[0]["id"].as_str().expect("id").to_string();
+
+    let remove = serde_json::json!({ "action": "remove", "id": id });
+    let (status, body) = post_queue(&fixture, &fixture.control, &desktop, remove).await;
+    assert_ne!(status, 200, "{body}");
+
+    let list = serde_json::json!({ "action": "list" });
+    let (status, body) = post_queue(&fixture, &fixture.control, &fixture.session_id, list).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(queue_rows(&body).len(), 1);
+    fixture.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_queued_attachment_is_held_from_the_age_sweep() {
+    let fixture = fixture().await;
+    let (status, body) = fixture.stage("shot.txt", b"held").await;
+    assert_eq!(status, 200, "{body}");
+    let staged: serde_json::Value = serde_json::from_str(&body).expect("stage result");
+    let id = staged["data"]["receipt"]["attachmentId"]
+        .as_str()
+        .expect("id");
+    let mention = staged["data"]["mentionText"].as_str().expect("mention");
+    let enqueue = serde_json::json!({
+        "action": "enqueue",
+        "text": format!("read {mention}"),
+        "unconfirmed": true,
+    });
+    let (status, body) =
+        post_queue(&fixture, &fixture.control, &fixture.session_id, enqueue).await;
+    assert_eq!(status, 200, "{body}");
+
+    let base = reference_files::reference_staging_base_dir(&fixture.worktree().await);
+    reference_files::reference_prune_staging_root(&base, 0);
+    assert!(base.join(id).exists());
+    fixture.server.stop().await;
+}
+
 /// One ordered submit: accepted, deduplicated by request id, conflicted on a changed payload —
 /// and never a resize of the pane it typed into.
 #[tokio::test]

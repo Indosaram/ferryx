@@ -197,6 +197,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/reference-chat/{sessionId}/prompt", Device, "Pending prompt card, or null."),
     route("POST", "/api/v1/reference-chat/{sessionId}/prompt/resolve", Device, "Dismiss an ambiguous pending prompt card."),
     route("POST", "/api/v1/reference-chat/{sessionId}/submit", Device, "Submit a turn."),
+    route("POST", "/api/v1/reference-chat/{sessionId}/queue", Device, "List, queue and change the pane's queued messages."),
     route("POST", "/api/v1/reference-chat/{sessionId}/stop", Device, "Stop the running turn."),
     route("POST", "/api/v1/reference-chat/{sessionId}/answer", Device, "Answer the prompt card."),
     route("POST", "/api/v1/reference-chat/{sessionId}/control", Device, "Apply a composer control."),

@@ -6,18 +6,13 @@ import type { ChipItem } from "../remote/chat/composer/chipTypes";
 import { classifyReferenceControlResponse } from "../remote/chat/referenceControl";
 import { referenceDrafts } from "../remote/chat/referenceDraft";
 import {
-  FOLLOW_UP_DROPPED_NOTICE,
-  referenceFollowUps,
-  type FollowUpMessage,
-} from "../remote/chat/referenceFollowUp";
-import {
-  advanceFollowUpIdleClock,
-  followUpHistoryAnswerKey,
-  followUpIdleMayDeliver,
-  followUpNewestTurnKey,
-  referenceChatObservedIdle,
-  type FollowUpIdleClock,
-} from "../remote/chat/referenceFollowUpIdle";
+  SEND_QUEUE_UNSUPPORTED,
+  newSendQueueRequestId,
+  useSendQueue,
+  type ScheduledSendRow,
+  type SendQueueCall,
+  type SendQueueParams,
+} from "../remote/chat/scheduledSendQueue";
 import type { ReferencePayloadResult } from "../remote/chat/referencePayload";
 import { referenceAnswerFromText, referenceAnswerHint, type ReferenceTypedAnswer } from "../remote/chat/referencePromptAnswer";
 import {
@@ -49,7 +44,6 @@ import {
   DESKTOP_CHAT_NO_TARGET,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_PROMPT_CHANGED,
-  DESKTOP_CHAT_QUEUE_BUSY,
   DESKTOP_CHAT_REFRESH_FAILED,
   DESKTOP_CHAT_SEND_FAILED,
   DESKTOP_CHAT_STOP_FAILED,
@@ -121,12 +115,13 @@ export interface DesktopChatLane {
   readonly searchWorkspaceFiles: (query: string) => Promise<readonly ChipItem[]>;
   readonly applyControl: (change: ComposerControlChange) => void;
   readonly controlNotice: ComposerControlNotice | null;
-  readonly queuedMessages: readonly FollowUpMessage[];
+  readonly queuedMessages: readonly ScheduledSendRow[];
   readonly queueMessage: (text: string) => boolean;
   readonly steerMessage: (text: string) => boolean;
   readonly cancelQueued: (id: string) => void;
   readonly editQueued: (id: string, text: string) => void;
   readonly sendQueuedNow: (id: string) => void;
+  readonly retryQueued: (id: string) => void;
   readonly interruptQueued: (id: string) => void;
   readonly target: ReferenceTargetRef | null;
   readonly exited: boolean;
@@ -234,6 +229,12 @@ function emptyLane(key: string | null): LaneState {
   };
 }
 
+/** Whether a queue refusal says the host has no queue, rather than anything else it refused. */
+function missingQueue(reply: unknown): boolean {
+  const cause = chatHostRefusalOf(reply)?.cause;
+  return cause === "ownerTooOld" || cause === "localDaemonTooOld";
+}
+
 function withWarning(warnings: readonly string[], warning: string): readonly string[] {
   return warnings.includes(warning) ? warnings : [...warnings, warning];
 }
@@ -284,32 +285,9 @@ const SEND_WARNINGS = [
   DESKTOP_CHAT_SEND_FAILED,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_VIEW_ONLY,
-  DESKTOP_CHAT_QUEUE_BUSY,
+  SEND_QUEUE_UNSUPPORTED,
 ];
-const QUEUED_OUTCOME_UNKNOWN =
-  "A queued message may have reached the session, but it was not confirmed. It will not be sent again on its own.";
 const WORKSPACE_FILES_LIMIT = 40;
-
-const INITIAL_IDLE_CLOCK: FollowUpIdleClock = {
-  seq: 0,
-  wasIdle: false,
-  targetKey: null,
-  answeredKey: null,
-};
-
-/**
- * What the idle check may believe about a pane. `lifecycle` describes the terminal process, never
- * the agent's turn, so it only says that there is no agent to observe yet, or no longer.
- */
-function paneActivityForIdle(
-  session: TerminalSession,
-  exited: boolean,
-  activityState: TerminalActivityState | null,
-): string | null {
-  if (exited) return "exited";
-  if (session.lifecycle === "starting") return "starting";
-  return activityState;
-}
 
 /** Mutations are never aborted: an aborted submit could still have landed. They are fenced instead. */
 const MUTATION_SIGNAL = new AbortController().signal;
@@ -342,7 +320,6 @@ export function useDesktopChat({
   const live = state.key === targetKey ? state : emptyLane(targetKey);
   const [looseDraft, setLooseDraft] = useState("");
   const [, bumpDrafts] = useReducer((tick: number) => tick + 1, 0);
-  const [, bumpFollowUps] = useReducer((tick: number) => tick + 1, 0);
 
   const transportRef = useRef(transport);
   transportRef.current = transport;
@@ -361,14 +338,6 @@ export function useDesktopChat({
   const controlFlightRef = useRef<string | null>(null);
   const controlUnknownRef = useRef(new Set<string>());
   const payloadFlightRef = useRef<string | null>(null);
-  const followUpIdleClockRef = useRef<FollowUpIdleClock>(INITIAL_IDLE_CLOCK);
-  const followUpIdleConsumedRef = useRef(0);
-  const followUpDrainRef = useRef(false);
-  const followUpDrainAgainRef = useRef(false);
-  const followUpMuteRef = useRef(0);
-  const followUpIdleRef = useRef(false);
-  const followUpQueueEnabledRef = useRef(false);
-  const followUpDeliveredTurnRef = useRef<string | null>(null);
   const isRunningRef = useRef(false);
 
   useLayoutEffect(() => {
@@ -388,7 +357,6 @@ export function useDesktopChat({
     return () => lane.controller.abort();
   }, [targetKey]);
   useEffect(() => referenceDrafts.subscribe(bumpDrafts), []);
-  useEffect(() => referenceFollowUps.subscribe(bumpFollowUps), []);
 
   const stagedPreviews = useStagedAttachmentPreviews(live.stagedFiles);
   const registerPreviewRef = useRef(stagedPreviews.registerPreview);
@@ -402,31 +370,6 @@ export function useDesktopChat({
     if (!isCurrent(key)) return;
     setState((prev) => update(prev.key === key ? prev : emptyLane(key)));
   }, [isCurrent]);
-
-  useEffect(() => {
-    if (target === null) return;
-    const key = referenceTargetKey(target);
-    referenceFollowUps.refresh(target);
-    const dropped = referenceFollowUps.dropStale(target);
-    if (dropped.length > 0) {
-      patch(key, (prev) => ({
-        ...prev,
-        warnings: withWarning(prev.warnings, FOLLOW_UP_DROPPED_NOTICE),
-      }));
-    }
-  }, [patch, target, targetKey]);
-
-  /** An attachment or another send holds the composer, so a queued row cannot go out. */
-  const isQueueBusy = useCallback((t: ReferenceTargetRef): boolean =>
-    attachingKeys.current.has(referenceTargetKey(t)) || referenceDrafts.read(t).sending || referenceDrafts.isUnknownHeld(t), []);
-
-  /** Takes the busy warning back once nothing holds the queued rows any more. */
-  const clearQueueBusy = useCallback((t: ReferenceTargetRef): void => {
-    if (isQueueBusy(t)) return;
-    patch(referenceTargetKey(t), (prev) => prev.warnings.includes(DESKTOP_CHAT_QUEUE_BUSY)
-      ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_QUEUE_BUSY) }
-      : prev);
-  }, [isQueueBusy, patch]);
 
   const read = useCallback(async (): Promise<void> => {
     const t = targetRef.current;
@@ -454,7 +397,6 @@ export function useDesktopChat({
         if (unknown !== null && desktopChatUserTextCount(page.turns, unknown.text) > unknown.baseline) {
           referenceDrafts.settle(t, unknown.text);
           referenceDrafts.end(t);
-          clearQueueBusy(t);
         }
       }
       patch(key, (prev) => {
@@ -568,7 +510,7 @@ export function useDesktopChat({
     } finally {
       lane.reading = false;
     }
-  }, [clearQueueBusy, isCurrent, patch]);
+  }, [isCurrent, patch]);
 
   useEffect(() => {
     if (!visible || targetKey === null) return;
@@ -691,9 +633,8 @@ export function useDesktopChat({
     } finally {
       attachingKeys.current.delete(key);
       patch(key, (prev) => ({ ...prev, attaching: false }));
-      clearQueueBusy(t);
     }
-  }, [clearQueueBusy, isCurrent, patch]);
+  }, [isCurrent, patch]);
 
   const removeStagedFile = useCallback(async (attachmentId: string): Promise<void> => {
     const t = targetRef.current;
@@ -748,10 +689,9 @@ export function useDesktopChat({
   const submit = useCallback(async (
     t: ReferenceTargetRef,
     text: string,
-    followUp?: { readonly id: string; readonly requestId: string },
   ): Promise<boolean> => {
     const key = referenceTargetKey(t);
-    const requestId = followUp?.requestId ?? newDesktopChatRequestId();
+    const requestId = newDesktopChatRequestId();
     const turns = [...stateRef.current.older, ...(stateRef.current.page?.turns ?? [])];
     const echo: PendingEcho = {
       id: `pending-${requestId}`,
@@ -769,44 +709,19 @@ export function useDesktopChat({
       ),
     );
     if (outcome.ok) {
-      if (followUp !== undefined) {
-        referenceFollowUps.complete(t, followUp.id);
-        referenceDrafts.end(t);
-      } else {
-        referenceDrafts.settle(t, text);
-        referenceDrafts.end(t, text);
-      }
+      referenceDrafts.settle(t, text);
+      referenceDrafts.end(t, text);
       patch(key, (prev) => ({ ...prev,
         stagedFiles: prev.stagedFiles.filter((entry) => !text.includes(entry.mentionText.trimEnd())),
-        warnings: prev.warnings.filter((warning) => !SEND_WARNINGS.includes(warning) && warning !== QUEUED_OUTCOME_UNKNOWN),
+        warnings: prev.warnings.filter((warning) => !SEND_WARNINGS.includes(warning)),
       }));
       if (isCurrent(key)) void read();
       return true;
     }
     const unknown = referenceIsOutcomeUnknown(outcome.code);
-    if (followUp !== undefined) {
-      if (unknown) referenceFollowUps.holdUnknown(t, followUp.id);
-      else referenceFollowUps.complete(t, followUp.id);
-      referenceDrafts.end(t);
-      clearQueueBusy(t);
-      if (!unknown) referenceDrafts.set(t, (current) => desktopChatRestoreDraft(current, text));
-      const refusal = unknown
-        ? QUEUED_OUTCOME_UNKNOWN
-        : outcome.code === "FORBIDDEN"
-          ? DESKTOP_CHAT_VIEW_ONLY
-          : DESKTOP_CHAT_SEND_FAILED;
-      patch(key, (prev) => ({
-        ...prev,
-        pending: prev.pending.filter((entry) => entry.id !== echo.id),
-        warnings: withWarning(prev.warnings, refusal),
-        hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal,
-      }));
-      return false;
-    }
     referenceDrafts.set(t, (current) => desktopChatRestoreDraft(current, text));
     if (unknown) referenceDrafts.holdUnknown(t);
     else referenceDrafts.end(t, text);
-    clearQueueBusy(t);
     const refusal =
       outcome.code === "FORBIDDEN" ? DESKTOP_CHAT_VIEW_ONLY : unknown ? DESKTOP_CHAT_OUTCOME_UNKNOWN : DESKTOP_CHAT_SEND_FAILED;
     patch(key, (prev) => ({
@@ -817,7 +732,7 @@ export function useDesktopChat({
       hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal,
     }));
     return false;
-  }, [clearQueueBusy, isCurrent, patch, read]);
+  }, [isCurrent, patch, read]);
 
   const answerPrompt = useCallback(async (payload: ReferencePromptAnswerPayload): Promise<boolean> => {
     const t = targetRef.current;
@@ -976,23 +891,82 @@ export function useDesktopChat({
       unknown: null,
       warnings: prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_OUTCOME_UNKNOWN),
     }));
-    clearQueueBusy(t);
-  }, [clearQueueBusy, patch]);
+  }, [patch]);
+
+  const queueCall = useCallback<SendQueueCall>(
+    (at, params, requestId) =>
+      transportRef.current(
+        { kind: "queue", requestId, target: at, registryId: registryRef.current, params },
+        MUTATION_SIGNAL,
+      ),
+    [],
+  );
+  const { rows: queuedMessages, run: runQueue } = useSendQueue({
+    target,
+    call: queueCall,
+    enabled: visible && !exited && live.page?.composer?.followUp.queue === true,
+    pollMs,
+    onMigrationRefused: (at, message) =>
+      patch(referenceTargetKey(at), (prev) => ({ ...prev, warnings: withWarning(prev.warnings, message) })),
+  });
+
+  /** Runs one queue request and says why when the host refuses it. */
+  const requestQueue = useCallback(async (
+    t: ReferenceTargetRef,
+    params: SendQueueParams,
+    requestId?: string,
+  ) => {
+    const reply = await runQueue(t, params, requestId);
+    const key = referenceTargetKey(t);
+    if (!reply.ok) {
+      const refusal =
+        reply.code === "FORBIDDEN"
+          ? DESKTOP_CHAT_VIEW_ONLY
+          : missingQueue(reply)
+            ? SEND_QUEUE_UNSUPPORTED
+            : reply.message;
+      patch(key, (prev) => ({
+        ...prev,
+        warnings: withWarning(prev.warnings, refusal),
+        hostRefusal: chatHostRefusalOf(reply) ?? prev.hostRefusal,
+      }));
+    }
+    return reply;
+  }, [patch, runQueue]);
+
+  /** The id of a message whose enqueue was not confirmed, so queuing it again cannot double it. */
+  const pendingEnqueueRef = useRef<{ key: string; text: string; id: string } | null>(null);
 
   const queueMessage = useCallback((text: string): boolean => {
     const t = targetRef.current;
     const trimmed = text.trim();
     if (t === null || exitedRef.current || !trimmed) return false;
+    const key = referenceTargetKey(t);
     if (trimmed.length > REFERENCE_SUBMIT_MAX_CHARS) {
-      patch(referenceTargetKey(t), (prev) => ({ ...prev, warnings: withWarning(prev.warnings, DESKTOP_CHAT_TOO_LONG) }));
+      patch(key, (prev) => ({ ...prev, warnings: withWarning(prev.warnings, DESKTOP_CHAT_TOO_LONG) }));
       return false;
     }
     if (stateRef.current.page?.composer?.followUp.queue !== true) return false;
     if (!isRunningRef.current || stateRef.current.prompt !== null) return false;
-    referenceFollowUps.admit(t, trimmed);
-    referenceDrafts.set(t, "");
-    return true;
-  }, [patch]);
+    if (attachingKeys.current.has(key) || stateRef.current.attachError !== null) return false;
+    if (!referenceDrafts.begin(t, trimmed)) return false;
+    const held = pendingEnqueueRef.current;
+    const id = held?.key === key && held.text === trimmed ? held.id : newSendQueueRequestId();
+    pendingEnqueueRef.current = { key, text: trimmed, id };
+    void requestQueue(t, { action: "enqueue", text: trimmed }, id).then((reply) => {
+      // The text leaves the composer only once the host holds the row.
+      if (reply.ok) {
+        pendingEnqueueRef.current = null;
+        referenceDrafts.settle(t, trimmed);
+        patch(key, (prev) => ({
+          ...prev,
+          stagedFiles: prev.stagedFiles.filter((entry) => !trimmed.includes(entry.mentionText.trimEnd())),
+        }));
+      }
+      referenceDrafts.end(t, trimmed);
+    });
+    return false;
+  }, [patch, requestQueue]);
 
   const steerMessage = useCallback((text: string): boolean => {
     if (stateRef.current.page?.composer?.followUp.steer !== true) return false;
@@ -1000,35 +974,26 @@ export function useDesktopChat({
     return send(text);
   }, [send]);
 
-  const cancelQueued = useCallback((id: string) => {
+  const actOnQueued = useCallback((params: SendQueueParams) => {
     const t = targetRef.current;
-    if (t === null) return;
-    referenceFollowUps.cancel(t, id);
-  }, []);
-
+    if (t !== null) void requestQueue(t, params);
+  }, [requestQueue]);
+  const cancelQueued = useCallback((id: string) => actOnQueued({ action: "remove", id }), [actOnQueued]);
   const editQueued = useCallback((id: string, text: string) => {
-    const t = targetRef.current;
     const trimmed = text.trim();
-    if (t === null || !trimmed) return;
-    referenceFollowUps.edit(t, id, trimmed);
-  }, []);
-
+    if (trimmed) actOnQueued({ action: "edit", id, text: trimmed });
+  }, [actOnQueued]);
+  const retryQueued = useCallback((id: string) => actOnQueued({ action: "retry", id }), [actOnQueued]);
   const sendQueuedNow = useCallback((id: string) => {
     const t = targetRef.current;
     if (t === null) return;
-    const row = referenceFollowUps.read(t).find((item) => item.id === id);
-    if (row?.phase !== "queued") return;
-    const key = referenceTargetKey(t);
-    const refuse = (warning: string): void =>
-      patch(key, (prev) => ({ ...prev, warnings: withWarning(prev.warnings, warning) }));
     // Queued text was not written for the open question, so it never answers one.
-    if (stateRef.current.prompt !== null) return refuse(DESKTOP_CHAT_HELD);
-    // The composer shows these states on its own button; the queue row has nothing to show them.
-    if (isQueueBusy(t)) return refuse(DESKTOP_CHAT_QUEUE_BUSY);
-    // Send first: a refused send keeps the row and its place. An accepted one holds the draft
-    // lock, so the drain cannot deliver the row before it is cancelled here.
-    if (send(row.text)) referenceFollowUps.cancel(t, id);
-  }, [isQueueBusy, patch, send]);
+    if (stateRef.current.prompt !== null) {
+      patch(referenceTargetKey(t), (prev) => ({ ...prev, warnings: withWarning(prev.warnings, DESKTOP_CHAT_HELD) }));
+      return;
+    }
+    actOnQueued({ action: "sendNow", id });
+  }, [actOnQueued, patch]);
 
   const interruptQueued = useCallback((_id: string) => {
     void stop();
@@ -1266,97 +1231,6 @@ export function useDesktopChat({
   const isRunning = !exited && (activityState === "working" || prompt !== null);
   isRunningRef.current = isRunning;
 
-  const queuedMessages = target === null ? [] : referenceFollowUps.read(target);
-  const canDrainFollowUps = !exited && live.page?.composer?.followUp.queue === true;
-  const observedIdle = referenceChatObservedIdle({
-    tabPresent: visible && target !== null && !exited,
-    activity: paneActivityForIdle(session, exited, activityState),
-    promptPresent: prompt !== null,
-    promptKnown: live.promptKnown,
-    requireExplicitIdle: target !== null && referenceFollowUps.requiresExplicitIdle(target),
-  });
-  followUpIdleRef.current = observedIdle;
-  followUpQueueEnabledRef.current = canDrainFollowUps;
-
-  const rawAnswerKey = followUpHistoryAnswerKey(live.page?.turns);
-  const historyAnswerKey =
-    rawAnswerKey !== null && rawAnswerKey !== followUpDeliveredTurnRef.current ? rawAnswerKey : null;
-  if (followUpIdleClockRef.current.targetKey !== targetKey) {
-    followUpIdleConsumedRef.current = 0;
-    followUpDeliveredTurnRef.current = null;
-  }
-  const nextIdleClock = advanceFollowUpIdleClock(
-    followUpIdleClockRef.current,
-    observedIdle,
-    targetKey,
-    historyAnswerKey,
-  );
-  followUpIdleClockRef.current = nextIdleClock;
-  const followUpIdleSeq = nextIdleClock.seq;
-
-  useEffect(() => {
-    if (target === null || !observedIdle || !canDrainFollowUps) return;
-    const key = referenceTargetKey(target);
-    const observation = followUpIdleSeq;
-    let stopped = false;
-    const drain = async () => {
-      if (followUpDrainRef.current) {
-        followUpDrainAgainRef.current = true;
-        return;
-      }
-      followUpDrainRef.current = true;
-      try {
-        while (!stopped && isCurrent(key) && followUpIdleRef.current && followUpQueueEnabledRef.current) {
-          const observedAt = followUpIdleClockRef.current.seq;
-          if (observedAt < observation) break;
-          if (!followUpIdleMayDeliver(observedAt, followUpIdleConsumedRef.current, followUpIdleRef.current)) break;
-          if (referenceFollowUps.heldUnknown(target) || referenceDrafts.isUnknownHeld(target)) break;
-          followUpMuteRef.current += 1;
-          const locked = referenceDrafts.begin(target);
-          followUpMuteRef.current -= 1;
-          if (!locked) break;
-          followUpMuteRef.current += 1;
-          const item = referenceFollowUps.beginDelivery(target, newDesktopChatRequestId);
-          followUpMuteRef.current -= 1;
-          if (!item?.requestId) {
-            followUpMuteRef.current += 1;
-            referenceDrafts.end(target);
-            followUpMuteRef.current -= 1;
-            break;
-          }
-          const turns = stateRef.current.page?.turns;
-          const deliveredTurnKey = followUpNewestTurnKey(turns?.[turns.length - 1] ?? null);
-          const ok = await submit(target, item.text, { id: item.id, requestId: item.requestId });
-          if (referenceDrafts.read(target).sending) referenceDrafts.end(target);
-          followUpIdleConsumedRef.current = Math.max(followUpIdleConsumedRef.current, observedAt);
-          if (ok) followUpDeliveredTurnRef.current = deliveredTurnKey;
-          break;
-        }
-      } finally {
-        followUpDrainRef.current = false;
-        if (followUpDrainAgainRef.current && !stopped) {
-          followUpDrainAgainRef.current = false;
-          void drain();
-        }
-      }
-    };
-    const kick = () => {
-      if (stopped || followUpMuteRef.current > 0) return;
-      void drain();
-    };
-    kick();
-    const stopDraft = referenceDrafts.subscribe(() => {
-      if (referenceDrafts.read(target).sending) return;
-      kick();
-    });
-    const stopQueue = referenceFollowUps.subscribe(kick);
-    return () => {
-      stopped = true;
-      stopDraft();
-      stopQueue();
-    };
-  }, [canDrainFollowUps, followUpIdleSeq, isCurrent, observedIdle, submit, target]);
-
   return {
     stagedFiles: live.stagedFiles,
     attaching: live.attaching,
@@ -1375,6 +1249,7 @@ export function useDesktopChat({
     cancelQueued,
     editQueued,
     sendQueuedNow,
+    retryQueued,
     interruptQueued,
     target,
     exited,

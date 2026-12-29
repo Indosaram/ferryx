@@ -662,6 +662,7 @@ describe("DesktopChatPane", () => {
     expect(latest.onCancelQueued).toBeTypeOf("function");
     expect(latest.onEditQueued).toBeTypeOf("function");
     expect(latest.onSendQueuedNow).toBeTypeOf("function");
+    expect(latest.onRetryQueued).toBeTypeOf("function");
     expect(latest.onInterruptQueued).toBeTypeOf("function");
     expect(latest.attachmentPreviewUrl).toBeTypeOf("function");
 

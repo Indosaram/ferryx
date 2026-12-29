@@ -839,6 +839,8 @@ pub enum DesktopReferenceChatKind {
     Payload,
     Image,
     WorkspaceFiles,
+    /// The pane's send queue: list, enqueue, edit, remove, send now and retry.
+    Queue,
 }
 
 impl DesktopReferenceChatKind {

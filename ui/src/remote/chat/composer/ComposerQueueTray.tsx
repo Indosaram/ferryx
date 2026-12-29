@@ -9,6 +9,7 @@ import {
   Loader2,
   Pencil,
   Quote,
+  RotateCcw,
   Square,
   Trash2,
   X,
@@ -16,7 +17,7 @@ import {
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import type { HeldMessage } from "../referenceQueue";
-import type { FollowUpMessage } from "../referenceFollowUp";
+import type { ScheduledSendRow } from "../scheduledSendQueue";
 import type { ReferenceFileReceipt } from "../referenceTypes";
 import { isImeConfirmingKey } from "../imeKeys";
 import { isPromptTooLong, promptLengthMessage } from "./composerLimits";
@@ -40,7 +41,7 @@ export interface ComposerQueueTrayProps {
   readonly onEditHeld?: (id: string, text: string) => void;
   readonly onSendHeld?: (id: string) => void;
   readonly onRemoveHeld?: (id: string) => void;
-  readonly queuedMessages: readonly FollowUpMessage[];
+  readonly queuedMessages: readonly ScheduledSendRow[];
   readonly editingQueuedId: string | null;
   readonly beginQueuedEdit: (messageId: string, messageText: string) => void;
   readonly endQueuedEdit: (restoreDraft: boolean) => void;
@@ -49,10 +50,24 @@ export interface ComposerQueueTrayProps {
   readonly onEditQueued?: (id: string, text: string) => void;
   readonly onRemoveQueued?: (id: string) => void;
   readonly onSendQueuedNow?: (id: string) => void;
+  readonly onRetryQueued?: (id: string) => void;
   readonly onInterruptQueued?: (id: string) => void;
   /** The stash list is drawn inside the card, but an open one keeps the tray's scroll region. */
   readonly stashMenuOpen: boolean;
 }
+
+const QUEUED_STATE_LABEL: Readonly<Record<ScheduledSendRow["state"], string>> = {
+  queued: "Queued",
+  sending: "Sending",
+  unknown: "Not confirmed",
+  failed: "Not sent",
+};
+
+/** Why a waiting row is held when a finished turn alone will not send it. */
+const QUEUED_HOLD_LABEL: Readonly<Record<string, string>> = {
+  PROMPT_OPEN: "Waiting for a prompt",
+  CONVERSATION_CHANGED: "Conversation changed",
+};
 
 /**
  * Everything waiting around the draft, above the message card: draft and lane warnings, staged
@@ -83,6 +98,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
   onEditQueued,
   onRemoveQueued,
   onSendQueuedNow,
+  onRetryQueued,
   onInterruptQueued,
   stashMenuOpen,
 }) => {
@@ -283,7 +299,9 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
       {queuedMessages.length > 0 && (
         <div data-testid="queued-follow-up-list" className="flex flex-col gap-1 px-3 pt-2 pb-1 border-b border-chat-border">
           {queuedMessages.map((message) => {
-            const waiting = message.phase === "queued";
+            const waiting = message.state === "queued";
+            // An unconfirmed or failed message stays until the person decides on it.
+            const settled = message.state === "unknown" || message.state === "failed";
             const editingThis = editingQueuedId === message.id;
             const rowLabel = heldName(message.text);
             return (
@@ -294,7 +312,7 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
               >
                 <span className="min-w-[140px] flex-1 truncate text-xs text-chat-foreground">{message.text}</span>
                 <span className="shrink-0 text-xs text-chat-foreground-secondary">
-                  {message.phase === "unknown" ? "Not confirmed" : message.phase === "delivering" ? "Sending" : "Queued"}
+                  {(waiting && QUEUED_HOLD_LABEL[message.reason ?? ""]) || QUEUED_STATE_LABEL[message.state]}
                 </span>
                 <span className="ml-auto flex shrink-0 items-center gap-0.5">
                   {editingThis ? (
@@ -321,6 +339,17 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                     </>
                   ) : (
                     <>
+                      {message.state === "unknown" && onRetryQueued && (
+                        <button
+                          type="button"
+                          data-testid={`queued-follow-up-retry-${message.id}`}
+                          aria-label={"Retry unconfirmed message " + rowLabel}
+                          onClick={() => onRetryQueued(message.id)}
+                          className={cn("flex items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
+                        >
+                          <RotateCcw aria-hidden="true" className="size-4" />
+                        </button>
+                      )}
                       {waiting && onSendQueuedNow && (
                         <button
                           type="button"
@@ -370,8 +399,8 @@ export const ComposerQueueTray: React.FC<ComposerQueueTrayProps> = ({
                   <button
                     type="button"
                     data-testid={`queued-follow-up-cancel-${message.id}`}
-                    aria-label={"Cancel queued message " + rowLabel}
-                    disabled={!waiting}
+                    aria-label={(settled ? "Discard queued message " : "Cancel queued message ") + rowLabel}
+                    disabled={!waiting && !settled}
                     onClick={() => onCancelQueued?.(message.id)}
                     className={cn("ml-2 flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-danger disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.trayIconButton)}
                   >

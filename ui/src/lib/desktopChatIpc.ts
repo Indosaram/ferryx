@@ -53,6 +53,7 @@ export const desktopChatIpcTransport = desktopChatTransportFrom({
   payload: (input, signal) => request(input, signal),
   image: (input, signal) => request(input, signal),
   workspaceFiles: (input, signal) => request(input, signal),
+  queue: (input, signal) => request(input, signal),
 });
 
 export function desktopChatIdentity(): Promise<DesktopChatIdentity> {

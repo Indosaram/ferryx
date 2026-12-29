@@ -675,6 +675,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "referenceImageV1",
             "referenceWorkspaceFilesV1",
             "referenceComposerControlV1",
+            "sendQueueV1",
             "dagStreamingV1",
             "execV1",
             "tcp_forward_v1",

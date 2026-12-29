@@ -1458,6 +1458,7 @@ fn the_switch_governs_every_team_op_but_ask() {
         session_id: "pane".into(),
         text: "go".into(),
         mode: SendMode::AfterTurn,
+        expected_conversation_id: None,
     });
     assert!(
         policy::authorize_agent_control_op(&device, &ask, false).is_ok(),
@@ -2795,6 +2796,7 @@ async fn a_scheduled_send_to_a_busy_pane_queues_and_types_nothing() {
             session_id: session_id.into(),
             text: "run the tests".into(),
             mode: SendMode::AfterTurn,
+            expected_conversation_id: None,
         }),
     )
     .await
@@ -2919,6 +2921,7 @@ async fn a_withdrawn_sender_is_refused_at_drain(
                 session_id: session_id.into(),
                 text: "run the tests".into(),
                 mode: SendMode::AfterTurn,
+                expected_conversation_id: None,
             },
             Some(device.id.clone()),
         )

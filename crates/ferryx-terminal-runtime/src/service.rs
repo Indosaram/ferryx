@@ -1153,6 +1153,11 @@ impl TerminalService {
         &self.output_hub
     }
 
+    /// The ids of panes whose child exits on its own from here on.
+    pub fn subscribe_exits(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.pty_manager.subscribe_exits()
+    }
+
     pub fn spawn_shell(
         &self,
         cols: u16,

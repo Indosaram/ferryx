@@ -775,6 +775,9 @@ impl Drop for LifecycleWatcherGuard {
 /// Daemon callback that retires `(principal, session, capability)` when a pane ends.
 pub type VaultRevoker = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
+/// Exit notices a slow subscriber may fall behind before it has to look at every pane.
+const NATURAL_EXIT_BACKLOG: usize = 256;
+
 #[derive(Clone)]
 pub struct PtyManager {
     sessions: Arc<RwLock<HashMap<String, Arc<PtySession>>>>,
@@ -808,6 +811,7 @@ pub struct PtyManager {
     lifecycle_watcher_exit_notify: Arc<tokio::sync::Notify>,
     /// Signalled on every registry removal; a concurrent close waits on it.
     removal_notify: Arc<tokio::sync::Notify>,
+    natural_exits: tokio::sync::broadcast::Sender<String>,
 }
 
 impl Default for PtyManager {
@@ -840,7 +844,13 @@ impl PtyManager {
             #[cfg(test)]
             lifecycle_watcher_exit_notify: Arc::new(tokio::sync::Notify::new()),
             removal_notify: Arc::new(tokio::sync::Notify::new()),
+            natural_exits: tokio::sync::broadcast::channel(NATURAL_EXIT_BACKLOG).0,
         }
+    }
+
+    /// The ids of panes whose child exits on its own from here on. A closed pane is not listed.
+    pub fn subscribe_exits(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.natural_exits.subscribe()
     }
 
     pub fn with_output_hub(self, hub: Arc<TerminalOutputHub>) -> Self {
@@ -1742,6 +1752,8 @@ impl PtyManager {
         session.close_output();
         self.remove_from_registry(session_id);
         self.revoke_vault_capability(&session);
+        // No subscriber is the ordinary case for a process that queues nothing.
+        let _ = self.natural_exits.send(session_id.to_string());
     }
 
     async fn join_reader_bounded(session: &Arc<PtySession>) -> Result<(), PtyError> {

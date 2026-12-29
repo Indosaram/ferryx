@@ -1143,6 +1143,40 @@ pub async fn reference_chat_prompt(
 // Mutations
 // ---------------------------------------------------------------------------------------------
 
+/// Every `@<staging dir>/<attachment id>/name` mention in `text`, with its attachment id.
+pub fn staged_mentions(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.split_whitespace().filter_map(|word| {
+        let relative = word
+            .strip_prefix('@')?
+            .strip_prefix(reference_files::REFERENCE_STAGING_DIR_NAME)?
+            .strip_prefix('/')?;
+        let (id, _) = relative.split_once('/')?;
+        Some((word, id))
+    })
+}
+
+/// Chat input is for an agent: refused when the client names a plain shell, or when the host
+/// sees no agent in the pane and the client names none (or the agent has left it).
+pub fn refuse_plain_shell(
+    state: &RemoteGatewayState,
+    session_id: &str,
+    explicit_registry: Option<&str>,
+) -> Result<(), ScopeError> {
+    let shell = explicit_registry.is_some_and(|id| id.eq_ignore_ascii_case("shell"))
+        || state.machine_services.as_ref().is_some_and(|services| {
+            services.sessions.session_agent_type(session_id).is_none()
+                && (explicit_registry.is_none()
+                    || services.sessions.session_agent_released(session_id))
+        });
+    match shell {
+        true => Err(reference_chat_scope(
+            ScopeErrorCode::Unsupported,
+            "Chat input cannot be sent to a plain shell; start an agent first",
+        )),
+        false => Ok(()),
+    }
+}
+
 /// POST /api/v1/reference-chat/{sessionId}/submit
 pub async fn reference_chat_submit(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -1201,29 +1235,8 @@ pub async fn reference_chat_submit_with_clock(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if explicit_registry.is_some_and(|id| id.eq_ignore_ascii_case("shell")) {
-        return reference_chat_result_failure(
-            &body.request_id,
-            &reference_chat_scope(
-                ScopeErrorCode::Unsupported,
-                "Chat input cannot be sent to a plain shell; start an agent first",
-            ),
-        );
-    }
-    if let Some(services) = state.machine_services.as_ref() {
-        let detected_agent = services.sessions.session_agent_type(&session_id);
-        let released = services.sessions.session_agent_released(&session_id);
-        if (explicit_registry.is_none() && detected_agent.is_none())
-            || (released && detected_agent.is_none())
-        {
-            return reference_chat_result_failure(
-                &body.request_id,
-                &reference_chat_scope(
-                    ScopeErrorCode::Unsupported,
-                    "Chat input cannot be sent to a plain shell; start an agent first",
-                ),
-            );
-        }
+    if let Err(error) = refuse_plain_shell(&state, &session_id, explicit_registry) {
+        return reference_chat_result_failure(&body.request_id, &error);
     }
     let remote_turn = request_is_remote_device(&headers);
     let turn_session = session_id.clone();
@@ -1263,18 +1276,7 @@ pub async fn reference_chat_submit_with_clock(
         let reserved = {
             let mut staged = runtime.staged.lock();
             let mut keys = Vec::new();
-            for word in body.params.text.split_whitespace() {
-                let Some(path) = word.strip_prefix('@') else {
-                    continue;
-                };
-                let Some(relative) =
-                    path.strip_prefix(&format!("{}/", reference_files::REFERENCE_STAGING_DIR_NAME))
-                else {
-                    continue;
-                };
-                let Some((id, _)) = relative.split_once('/') else {
-                    continue;
-                };
+            for (word, id) in staged_mentions(&body.params.text) {
                 let key = reference_chat_staged_key(&target, id);
                 if !staged.get(&key).is_some_and(|entry| {
                     entry.target_key == target_key
@@ -1341,6 +1343,15 @@ pub async fn reference_chat_submit_with_clock(
                 });
                 async move { working }
             });
+        }
+        if matches!(
+            outcome,
+            reference_input::ReferenceInputOutcome::OutcomeUnknown { .. }
+        ) && writer.typed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            runtime
+                .input
+                .mark_unconfirmed_send(&target.target.backend_session_id);
         }
         let mut staged = runtime.staged.lock();
         for key in reserved {

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReferenceComposerCapabilities, ReferenceFileReceipt } from "../referenceTypes";
-import type { FollowUpMessage } from "../referenceFollowUp";
+import type { ScheduledSendRow } from "../scheduledSendQueue";
 import { useMultiDictation, type HostSttOption } from "../useMultiDictation";
 import { isImeConfirmingKey } from "../imeKeys";
 import type { ChipItem, ChipSources } from "./chipTypes";
@@ -20,7 +20,7 @@ import type { ComposerDraft } from "./useComposerDraft";
 /** A queued follow-up opened in the composer for an in-place edit. */
 export function useQueuedEdit(
   draft: ComposerDraft,
-  queuedMessages: readonly FollowUpMessage[],
+  queuedMessages: readonly ScheduledSendRow[],
   onEditQueued: ((id: string, text: string) => void) | undefined,
 ) {
   const { setText, textRef, recallRef, pendingCaretRef } = draft;
