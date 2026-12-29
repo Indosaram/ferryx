@@ -151,6 +151,7 @@ fn decode_create(body: &[u8]) -> Result<CreateSessionRequest, String> {
             "cwdRelative",
             "startup",
             "shell",
+            "opener",
         ],
     )?;
     if !value["worktree"].is_null() {

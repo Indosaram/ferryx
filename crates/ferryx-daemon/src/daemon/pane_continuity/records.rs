@@ -9,9 +9,9 @@ use super::store::{
     PaneContinuity, PaneContinuityStore, PaneKind, PaneProcess, PaneRecord, PaneRecords, PaneState,
     PaneStoreError, PaneTab,
 };
-use crate::daemon::protocol::{PaneContinuityState, TerminalStartup};
+use crate::daemon::protocol::{PaneContinuityState, TerminalStartup, MCP_REQUEST_PREFIX};
 use crate::daemon::session_service::DaemonSessionService;
-use crate::remote::machine_protocol::{SharedLayout, SharedPane};
+use crate::remote::machine_protocol::{SessionOpener, SharedLayout, SharedPane};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
 use parking_lot::Mutex;
@@ -124,6 +124,7 @@ impl SpawnedPane<'_> {
                 .map(str::to_owned),
             client_request_id: self.client_request_id.to_string(),
             tab: None,
+            unclaimed: false,
             processes: self.pid.map(process_of).into_iter().collect(),
             state: PaneState::Running,
             continuity: self
@@ -141,15 +142,10 @@ impl SpawnedPane<'_> {
     }
 }
 
-/// Whether a supervisor hub started the pane for its own work: its request ids say so, and a lane
-/// on another machine runs in a worktree of its own.
+/// Whether a supervisor hub started the pane for its own work: it says so when it asks for one on
+/// another machine, and its request ids do here.
 pub(super) fn is_background(record: &PaneRecord) -> bool {
-    record.tab == Some(PaneTab::Background)
-        || record.client_request_id.starts_with("hub-")
-        || record
-            .worktree
-            .as_ref()
-            .is_some_and(|worktree| worktree.slug.starts_with("lane-"))
+    record.tab == Some(PaneTab::Background) || record.client_request_id.starts_with("hub-")
 }
 
 /// What the daemon currently sees of the agent in a pane.
@@ -460,8 +456,9 @@ pub struct PaneRecorder {
     store: Arc<PaneContinuityStore>,
     /// Records, or newer versions of records, that are not on disk yet. Never held across I/O.
     unsaved: Mutex<BTreeMap<String, PaneRecord>>,
-    /// Panes whose process this daemon saw end, so no plan brings them back.
-    ended_here: Mutex<HashSet<String>>,
+    /// Panes whose process this daemon saw end, so no plan brings them back. `None` once every
+    /// pane is planned: from then on a recorded exit is final anyway.
+    ended_here: Mutex<Option<HashSet<String>>>,
     stopping: AtomicBool,
     retry: Mutex<Retry>,
     /// Process listings taken by the record sync.
@@ -481,7 +478,7 @@ impl PaneRecorder {
             bare_shells: Mutex::default(),
             store,
             unsaved: Mutex::new(BTreeMap::new()),
-            ended_here: Mutex::default(),
+            ended_here: Mutex::new(Some(HashSet::new())),
             stopping: AtomicBool::new(false),
             retry: Mutex::new(Retry::default()),
             #[cfg(feature = "test-support")]
@@ -556,11 +553,21 @@ impl PaneRecorder {
     }
 
     /// [`Self::stage`] for a pane a spawn just opened. One that takes the place of a recorded pane
-    /// keeps how that one stood to the layouts.
-    pub fn stage_spawned(&self, mut record: PaneRecord) {
-        record.tab = match self.get(&record.session_id) {
+    /// keeps how that one stood to the layouts. `opener` is `None` for a desktop.
+    pub fn stage_spawned(&self, mut record: PaneRecord, opener: Option<SessionOpener>) {
+        let replaced = self.get(&record.session_id);
+        record.unclaimed = replaced.as_ref().map_or_else(
+            || {
+                opener == Some(SessionOpener::Viewer)
+                    || record.client_request_id.starts_with(MCP_REQUEST_PREFIX)
+            },
+            |replaced| replaced.unclaimed,
+        );
+        record.tab = match replaced {
             Some(replaced) => replaced.tab,
-            None if is_background(&record) => Some(PaneTab::Background),
+            None if opener == Some(SessionOpener::Supervisor) || is_background(&record) => {
+                Some(PaneTab::Background)
+            }
             // The path of a pane on an SSH host says nothing about the projects here.
             None if crate::ssh::projects::is_remote(&record.workspace_id) => None,
             None => Some(PaneTab::Awaited),
@@ -753,12 +760,22 @@ impl PaneRecorder {
     /// shutdown is left to the next start.
     pub fn note_end(&self, session_id: &str, relinquished: bool) {
         if !relinquished && !self.is_stopping() {
-            self.ended_here.lock().insert(session_id.to_owned());
+            if let Some(ended) = self.ended_here.lock().as_mut() {
+                ended.insert(session_id.to_owned());
+            }
         }
     }
 
     pub(super) fn ended_here(&self, session_id: &str) -> bool {
-        self.ended_here.lock().contains(session_id)
+        self.ended_here
+            .lock()
+            .as_ref()
+            .is_some_and(|ended| ended.contains(session_id))
+    }
+
+    /// Recovery has judged every pane; nothing asks which ended meanwhile any more.
+    pub(super) fn forget_ends(&self) {
+        *self.ended_here.lock() = None;
     }
 
     /// The pane's PTY output ended. A relinquished PTY still runs under a successor daemon.
@@ -984,21 +1001,23 @@ impl PaneRecorder {
         .await;
     }
 
-    /// A pane that a supervisor's worker started is a worker itself.
-    pub(crate) async fn follow_parent(self: &Arc<Self>, session_id: &str, parent: &str) {
-        if !self
-            .get(parent)
-            .is_some_and(|record| is_background(&record))
-        {
-            return;
+    /// Whom a pane that another agent starts belongs to: one of a supervisor's worker is a worker
+    /// itself.
+    pub fn opener_below(&self, parent: Option<&str>) -> SessionOpener {
+        let background = parent
+            .and_then(|parent| self.get(parent))
+            .is_some_and(|record| is_background(&record));
+        if background {
+            SessionOpener::Supervisor
+        } else {
+            SessionOpener::Viewer
         }
-        let id = session_id.to_owned();
-        self.record(move |file| {
-            if let Some(record) = file.records.get_mut(&id) {
-                record.tab = Some(PaneTab::Background);
-            }
-        })
-        .await;
+    }
+
+    /// Whether a layout still has to show the pane.
+    pub(crate) fn awaits_tab(&self, session_id: &str) -> bool {
+        self.get(session_id)
+            .is_some_and(|record| record.tab == Some(PaneTab::Awaited))
     }
 
     /// An error means the observations are not on disk yet; they are kept and retried. Observations
@@ -1104,7 +1123,7 @@ impl DaemonSessionService {
 
     /// The `continuity` of a session row. `None` for a pane without a record here (paired
     /// proxies, SSH links), which leaves it on the client's own recovery path.
-    pub(crate) fn pane_continuity_of(
+    pub fn pane_continuity_of(
         &self,
         session_id: &str,
     ) -> Option<crate::daemon::protocol::PaneContinuity> {
@@ -1138,6 +1157,7 @@ impl DaemonSessionService {
             owned: saved && restorable,
             recovered_from: record.recovered_from,
             awaits_tab_in: (awaited && !background).then_some(record.workspace_id),
+            unclaimed: awaited && !background && record.unclaimed,
             background,
             may_return: None,
             reason: if saved {

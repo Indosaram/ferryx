@@ -149,7 +149,7 @@ impl DaemonSessionService {
             }),
             PaneState::Exited if !self.exit_is_provisional(&current) => Some(EndedPane {
                 end: "exited",
-                may_return: exit_may_return(record.exit_code),
+                may_return: self.pane_may_return(&current, record.exit_code),
             }),
             _ => None,
         }
@@ -165,8 +165,18 @@ impl DaemonSessionService {
         }
     }
 
+    /// Whether a later start can offer an ended pane again. One a person closed never returns, also
+    /// when its process had crashed before.
+    fn pane_may_return(&self, session_id: &str, code: Option<i32>) -> bool {
+        let closed = self
+            .pane_records
+            .get(session_id)
+            .is_some_and(|record| matches!(record.state, PaneState::Closing | PaneState::Closed));
+        !closed && exit_may_return(code)
+    }
+
     /// Says in the answer about one session whether its end is final.
-    pub(crate) fn tell_may_return(mut detail: SessionDetail) -> SessionDetail {
+    pub(crate) fn tell_may_return(&self, mut detail: SessionDetail) -> SessionDetail {
         if let SessionDetail::Exited { session, exit } = &mut detail {
             let continuity = session.continuity.get_or_insert(PaneContinuity {
                 state: PaneContinuityState::None,
@@ -174,17 +184,19 @@ impl DaemonSessionService {
                 recovered_from: None,
                 reason: None,
                 awaits_tab_in: None,
+                unclaimed: false,
                 background: false,
                 may_return: None,
             });
-            continuity.may_return = Some(exit_may_return(exit.code));
+            continuity.may_return =
+                Some(self.pane_may_return(&session.target.session_id, exit.code));
         }
         detail
     }
 
     /// Whether recovery may still take over a pane that has an exit on record: the plan, or the
     /// next start while this daemon stops, can turn one that ended with the machine into a
-    /// retryable one. An exit this daemon saw itself is final.
+    /// retryable one. Neither judges an exit this daemon saw itself.
     pub(crate) fn exit_is_provisional(&self, session_id: &str) -> bool {
         // Read before the record: a plan that is written meanwhile shows in its state.
         let stopping = self.pane_records.is_stopping();

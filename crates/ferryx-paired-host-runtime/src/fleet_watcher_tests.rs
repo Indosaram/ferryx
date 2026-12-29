@@ -463,9 +463,10 @@ async fn a_closed_pane_is_removed_within_two_seconds() {
     assert_eq!(ids(&watcher), vec!["s2"]);
 }
 
-/// A desktop that another device keeps out of the pane has no other signal of its end.
+/// A desktop that another device keeps out of the pane has no other signal of its end, and one that
+/// did not open it none of its start.
 #[tokio::test(start_paused = true)]
-async fn a_program_that_ended_is_announced_as_a_pane_change() {
+async fn a_pane_that_started_or_ended_is_announced_as_a_pane_change() {
     let fake = Fake::new(vec![entry("s1", "working", None)]);
     let watcher = start(&fake);
     let (announce, mut announced) = mpsc::unbounded_channel();
@@ -478,14 +479,14 @@ async fn a_program_that_ended_is_announced_as_a_pane_change() {
         .expect("the boundary is announced");
     assert_eq!(boundary.as_deref(), Some(HOST));
 
-    fake.send(
-        json!({"sequence": "9", "revision": "9", "type": "sessionExited",
-        "workspaceId": "w-1", "sessionId": "s1", "payload": {"sessionId": "s1"}}),
-    );
-    let ended = tokio::time::timeout(Duration::from_secs(2), announced.recv())
-        .await
-        .expect("the end is announced within 2 s");
-    assert_eq!(ended.as_deref(), Some(HOST));
+    for kind in ["sessionStarted", "sessionExited"] {
+        fake.send(json!({"sequence": "9", "revision": "9", "type": kind,
+            "workspaceId": "w-1", "sessionId": "s1", "payload": {"sessionId": "s1"}}));
+        let change = tokio::time::timeout(Duration::from_secs(2), announced.recv())
+            .await
+            .expect("announced within 2 s");
+        assert_eq!(change.as_deref(), Some(HOST), "{kind}");
+    }
 }
 
 /// A local close on the host reaches the peer as an `unknown` reading and then as

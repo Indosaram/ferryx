@@ -445,6 +445,7 @@ pub async fn create_session(
             cwd_relative: request.cwd_relative,
             startup: request.startup,
             shell: request.shell,
+            opener: None,
         },
     })
     .await
@@ -897,6 +898,7 @@ pub async fn locate_lost_session(
             recovered_from: None,
             reason: None,
             awaits_tab_in: None,
+            unclaimed: false,
             background: false,
             may_return: Some(may_return),
         });

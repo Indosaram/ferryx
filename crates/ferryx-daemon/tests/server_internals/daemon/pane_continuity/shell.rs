@@ -575,6 +575,9 @@ async fn a_journaled_exit_is_named_only_once_recovery_is_planned() {
             if named {
                 assert_eq!(status, 200, "{id}, {planned}: {body}");
                 assert_eq!(body["status"], "exited", "{id}, {planned}");
+                // The journal keeps the crash's code after a person closed the pane.
+                let returns = &body["session"]["continuity"]["mayReturn"];
+                assert_eq!(returns, &serde_json::json!(id != "closed"), "{id}: {body}");
             } else {
                 assert_eq!(status, 503, "{id}, {planned}: {body}");
                 assert_eq!(body["error"]["code"], "MACHINE_SERVICE_UNAVAILABLE");

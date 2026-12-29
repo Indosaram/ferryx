@@ -720,6 +720,9 @@ pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
 /// a shell pane starts instead of the host's default shell.
 pub const SHELL_PREFERENCE_CAPABILITY: &str = "terminalShellPreferenceV1";
 
+/// Capability name a host advertises when `POST /api/v1/sessions` accepts `opener`.
+pub const SESSION_OPENER_CAPABILITY: &str = "sessionOpenerV1";
+
 /// Capability name a host advertises when `POST /api/v1/sessions` accepts
 /// `startup: { "kind": "agentLaunch", ... }` to launch a fresh agent pane.
 pub const SESSION_AGENT_LAUNCH_CAPABILITY: &str = "sessionAgentLaunchV1";

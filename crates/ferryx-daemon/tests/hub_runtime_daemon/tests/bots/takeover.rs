@@ -107,12 +107,14 @@ impl Leased {
         (ran, hosted["reason"].clone())
     }
 
-    fn last_release_of_b(&self) -> SupervisorLeaseRelease {
+    /// B's release of `work`, which B gave up with `answer`.
+    async fn last_release_of_b(&self, answer: &Value) -> SupervisorLeaseRelease {
+        self.handed_on(answer).await;
         let released = self.other.released.lock();
         let mut of_work = released.iter().rev();
         of_work
             .find(|release| release.supervisor_id.as_deref() == Some("work"))
-            .expect("B released work")
+            .unwrap_or_else(|| panic!("B did not release work: {answer}, released {released:?}"))
             .clone()
     }
 }
@@ -135,8 +137,8 @@ async fn a_bot_given_up_during_its_import_is_handed_on_as_it_was_received() {
             let stop = stop_takeover(at);
             leased.host_until(&stop).await;
 
-            leased.ask(next.clone()).await.unwrap();
-            let release = leased.last_release_of_b();
+            let left = leased.ask(next.clone()).await.unwrap();
+            let release = leased.last_release_of_b(&left).await;
             assert_eq!(release.checkpoint_id, Some(received), "{case}");
             let (ran, reason) = leased.next_machine_runs(b.path()).await;
             assert_eq!(ran.as_deref(), Some("machine A"), "{case}: {reason}");
@@ -160,7 +162,7 @@ async fn an_import_granted_before_the_hub_opened_does_not_block_the_next_switch(
         let hosted = leased.host("ops").await.unwrap();
         assert_eq!(hosted["holder"]["machineId"], "second-machine", "{hosted}");
         assert_eq!(
-            leased.last_release_of_b().checkpoint_id,
+            leased.last_release_of_b(&hosted).await.checkpoint_id,
             Some(received),
             "{at}"
         );
@@ -191,8 +193,9 @@ async fn a_failed_import_never_turns_the_older_copy_into_the_newest_state() {
     let (_, running) = supervisor_view().unwrap();
     assert!(running.lock().await.is_none(), "no hub on the older copy");
 
-    leased.ask(json!({"action": "unhost"})).await.unwrap();
-    assert_eq!(leased.last_release_of_b().checkpoint_id, Some(received));
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+    let release = leased.last_release_of_b(&left).await;
+    assert_eq!(release.checkpoint_id, Some(received));
     let again = leased.host("work").await.unwrap();
     assert_eq!(again["reason"], Value::Null, "{again}");
     assert_eq!(ran_on(b.path()).as_deref(), Some("machine A"));

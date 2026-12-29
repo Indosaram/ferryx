@@ -9,7 +9,7 @@ import { localPaneSessionId } from "../lib/localPaneRebind";
 import { followOwnerSession, ownerPaneState, ownerSessionIdOf } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
-import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach, toIpcError } from "../lib/tauri";
+import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, onLocalPanesChanged, onPairedHostPanesChanged, pairedTerminalReattach, toIpcError } from "../lib/tauri";
 import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
@@ -593,6 +593,7 @@ export function useLayoutSync({
           rows.map((row, index) => ({
             ...row,
             awaitsTab: Boolean(listed[index].worktreePath) && listed[index].continuity?.awaitsTabIn === workspaceId,
+            unclaimed: listed[index].continuity?.unclaimed,
           })),
           // The local daemon cannot say that it knows every session of an SSH target.
           isLocal && listed.completeness !== "partial",
@@ -606,7 +607,11 @@ export function useLayoutSync({
       const listed = await adapter.sessions(remoteWorkspaceId);
       const worktrees = stateRef.current.worktrees.map((worktree) => worktree.path);
       const rows = ownerLayoutSessions(listed.sessions, wireKey ?? "", project.repoRoot, localWorktreePath, worktrees)
-        .map((row, index) => ({ ...row, awaitsTab: listed.sessions[index].continuity?.awaitsTabIn === remoteWorkspaceId }));
+        .map((row, index) => ({
+          ...row,
+          awaitsTab: listed.sessions[index].continuity?.awaitsTabIn === remoteWorkspaceId,
+          unclaimed: listed.sessions[index].continuity?.unclaimed,
+        }));
       return judgeMissing(rows, listed.completeness === "complete", asked, started, (id) =>
         missingPairedPane(adapter, id, listed.sessions.find((row) => row.target.sessionId === id)?.target.daemonEpoch));
     };
@@ -765,9 +770,20 @@ export function useLayoutSync({
     const stopWatchingSupport = onPaneContinuityGained((gained) => {
       if (isPaired && gained === hostId) loop.localChanged();
     });
+    // A pane opened by a phone, a tool or another desktop is in no document yet.
+    let stopWatchingPanes: (() => void) | null = null;
+    const watchPanes = async () => {
+      if (isPaired) return onPairedHostPanesChanged((changed) => { if (changed === hostId) loop.panesChanged(); });
+      return isLocal ? onLocalPanesChanged(() => loop.panesChanged()) : null;
+    };
+    void watchPanes().then((unlisten) => {
+      if (cancelled) unlisten?.();
+      else stopWatchingPanes = unlisten;
+    }).catch((error: unknown) => console.warn("Pane changes are not observed", error));
     return () => {
       cancelled = true;
       stopWatchingSupport();
+      stopWatchingPanes?.();
       loopRef.current = null;
       prevLayoutRef.current = null;
       prevIdsRef.current.clear();

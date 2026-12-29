@@ -641,8 +641,9 @@ describe("paired panes whose owner restores them", () => {
       backendUnavailableReason: "remote_session_gone" });
   });
 
-  it.each(["closed", "exited"] as const)("ends a pane its owner recorded as %s on the first answer", async (end) => {
-    const result = await reportGone(pairedSession(), [], "REMOTE_SESSION_GONE", ["paneContinuityV1"], end);
+  it.each(["closed", "exited"] as const)("ends an agent pane its owner recorded as %s on the first answer", async (end) => {
+    const agent = { agentType: "claude", providerSession: { key: "session_id" as const, id: "conv-1" } };
+    const result = await reportGone(pairedSession(agent), [], "REMOTE_SESSION_GONE", ["paneContinuityV1"], end);
 
     // The record is the proof, so no second list is asked for, and the pane is never resumed.
     expect(result.owner.sessions).toHaveBeenCalledTimes(1);
@@ -725,6 +726,21 @@ describe("paired panes whose owner restores them", () => {
         continuity: { state: "none", owned: true, reason: "endedByOwner" } });
       expect(native.pairedTerminalReattach).not.toHaveBeenCalled();
       expect(b.refreshPaired).not.toHaveBeenCalled();
+      a.stop();
+      b.stop();
+    });
+
+    it.each(["announced", "reported"] as const)("closes the tab of a shell that ended normally on both, once the end is %s", async (how) => {
+      const { shared, owner } = sharedOwner(async () => ({ status: "exited", session: ownerRow("remote-1", { running: false }), exit: { code: 0, signal: null } }));
+      const { a, b } = await twoDesktops(owner);
+
+      shared.rows = [];
+      a.status({ state: "expired", failure: null });
+      if (how === "announced") b.panesChanged();
+      else b.status({ state: "expired", failure: null });
+      await vi.advanceTimersByTimeAsync(0);
+
+      for (const window of [a, b]) expect(window.pane()).toBeUndefined();
       a.stop();
       b.stop();
     });

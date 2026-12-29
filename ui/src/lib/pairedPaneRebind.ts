@@ -317,6 +317,25 @@ async function readUnattachedPanes(
   ]);
 }
 
+const isPlainShell = (session: TerminalSession): boolean => !session.agentType && !session.providerSession;
+
+/**
+ * Ends a pane by its owner's record of the end. The tab of a plain shell that was closed, or that
+ * ended for good, goes with it; an agent's conversation can still be continued from its tab, and a
+ * crashed shell keeps its tab until a person closes it.
+ */
+function endRecordedPane(
+  context: PairedPaneContext,
+  workspaceId: string,
+  { sessionId, backendSessionId }: PairedPaneBinding & { backendSessionId: string },
+  end: "exited" | "crashed" | "closed",
+): void {
+  const session = context.getState(workspaceId)?.sessions[sessionId];
+  context.dispatch(workspaceId, end !== "crashed" && session && isPlainShell(session)
+    ? { type: "SESSION_CLOSED", sessionId, backendSessionId }
+    : { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId, endRecorded: true });
+}
+
 /**
  * A pane that ended on its owner is shown as ended and a replaced one follows its replacement. One
  * still running keeps waiting for "Use here", held or not: the rows do not say who controls it.
@@ -342,7 +361,7 @@ async function readHeldPanes(
         const state = await ownerPaneState(owner, ownerId, current()?.daemonEpoch);
         if (!current()) continue;
         if (state === "exited" || state === "crashed" || state === "closed") {
-          context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", ...pane, endRecorded: true });
+          endRecordedPane(context, workspaceId, pane, state);
           continue;
         }
         // No record of an end, or not yet: the next check asks again.
@@ -372,14 +391,14 @@ export function settleLostPairedPane(
   const { workspaceId, remoteWorkspaceId } = project;
   const { sessionId, backendSessionId } = pane;
   // Only an end the owner recorded stops a resume; a pane it merely does not know stays resumable.
-  const lose = (endRecorded = false): "lost" => {
+  const lose = (end: "exited" | "crashed" | "closed" | null = null): "lost" => {
     // A pane kept as ended is found again by the owner's id, which only a report may have named.
-    if (endRecorded && lostId && stillBound()) {
+    if (end && lostId && stillBound()) {
       context.dispatch(workspaceId, { type: "PANE_CONTINUITY", sessionId, backendSessionId,
         continuity: session?.continuity ?? null, ownerSessionId: lostId, reconnecting: false });
     }
-    context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId,
-      ...(endRecorded ? { endRecorded } : {}) });
+    if (end) endRecordedPane(context, workspaceId, { sessionId, backendSessionId }, end);
+    else context.dispatch(workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId });
     return "lost";
   };
   const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
@@ -404,6 +423,7 @@ export function settleLostPairedPane(
   const epoch = pane.daemonEpoch ?? session?.daemonEpoch ?? null;
 
   const ask = async (): Promise<LostPaneOutcome> => {
+    // The check below reads what the owner said it supports, so that has to be known first.
     await owner.capabilities();
     if (paneContinuitySupport(hostId) === false) return stillBound() ? lose() : "waiting";
     // Without the owner's id nothing proves the pane gone; a later report that carries it can.
@@ -417,7 +437,7 @@ export function settleLostPairedPane(
       if (!row || (!row.running && !row.continuity)) {
         const held = await ownerPaneState(owner, lostId, epoch);
         // A recorded exit is proof by itself; any other absence needs a complete list.
-        if (held === "exited" || held === "crashed" || held === "closed") return stillBound() ? lose(true) : "waiting";
+        if (held === "exited" || held === "crashed" || held === "closed") return stillBound() ? lose(held) : "waiting";
         if (held === "present" || (held === "gone" && completeness !== "complete")) {
           return wait(session?.continuity ?? null);
         }
@@ -448,4 +468,24 @@ export function settleLostPairedPane(
     .finally(() => inFlight.delete(key));
   inFlight.set(key, answer);
   return answer;
+}
+
+/**
+ * Called when a paired pane's process is reported ended, which does not say how. For a plain shell
+ * the owner is asked, because a clean end takes the tab with it; any other pane is shown as exited.
+ */
+export function settleExitedPairedPane(
+  context: PairedPaneContext,
+  project: PairedPaneProject,
+  pane: PairedPaneBinding & { backendSessionId: string },
+): "lost" | Promise<LostPaneOutcome> {
+  const { sessionId, backendSessionId } = pane;
+  const session = context.getState(project.workspaceId)?.sessions[sessionId];
+  const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : undefined;
+  if (session && isPlainShell(session) && project.remoteWorkspaceId && hostId &&
+      paneContinuitySupport(hostId) === true && (pane.ownerSessionId ?? ownerSessionIdOf(session))) {
+    return settleLostPairedPane(context, project, pane);
+  }
+  context.dispatch(project.workspaceId, { type: "REMOTE_SESSION_EXITED", sessionId, backendSessionId });
+  return "lost";
 }

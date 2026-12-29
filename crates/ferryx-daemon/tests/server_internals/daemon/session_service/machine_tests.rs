@@ -432,6 +432,7 @@ fn request(workspace: String) -> CreateSessionRequest {
         cwd_relative: None,
         startup: Startup::Shell,
         shell: None,
+        opener: None,
     }
 }
 
@@ -736,6 +737,7 @@ async fn a_machine_create_with_a_shell_runs_that_program() {
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     request.shell = Some(program.to_string_lossy().into_owned());
+    request.opener = Some(crate::remote::machine_protocol::SessionOpener::Viewer);
     let id = service
         .spawn_machine(
             request,
@@ -747,6 +749,8 @@ async fn a_machine_create_with_a_shell_runs_that_program() {
         )
         .await
         .expect("the pane spawns with the chosen shell");
+    let record = service.pane_records.get(&id).expect("recorded");
+    assert!(record.unclaimed, "a phone opened it");
     let (mut output, mut events) = service.terminal_service.attach(&id).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while !String::from_utf8_lossy(&output).contains("CHOSEN-SHELL") {

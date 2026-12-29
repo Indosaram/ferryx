@@ -752,7 +752,8 @@ impl Leased {
         home: &std::path::Path,
         peer: Arc<dyn cp::MovePeer>,
     ) {
-        self.ask(json!({"action": "unhost"})).await.unwrap();
+        let left = self.ask(json!({"action": "unhost"})).await.unwrap();
+        self.handed_on(&left).await;
         let data = home.join("data");
         crate::remote::auth::TEST_REMOTE_DIR.with(|dir| *dir.borrow_mut() = Some(data));
         let (session, pulls) = (Arc::clone(relay), Arc::clone(&peer));
@@ -990,6 +991,28 @@ impl Leased {
             "{missed:?} {left}"
         );
         assert!(final_release::kept(&bot("work")).await.unwrap().is_some());
+    }
+
+    /// A switch waits 2 s for the relay to answer the old bot's release. A slower answer leaves the
+    /// release kept (`answer` says so), and the daemon's follower, which no test daemon runs by
+    /// itself, sends it: this returns once the relay answered that.
+    async fn handed_on(&self, answer: &Value) {
+        let handover = &answer["handover"];
+        if handover["code"] != "HANDOVER_PENDING" {
+            return;
+        }
+        let left = bot(handover["supervisorId"].as_str().unwrap());
+        let forgotten = final_release::FORGOTTEN.with(Arc::clone);
+        let state = Arc::clone(self.machine.server.remote_state());
+        let follower = tokio::spawn(crate::hub_runtime::bots::follow_hosting(state));
+        // An earlier drop may have left its signal behind, so the file decides.
+        let sent = async {
+            while final_release::kept(&left).await != Ok(None) {
+                forgotten.notified().await;
+            }
+        };
+        within(&format!("the kept release is answered: {answer}"), sent).await;
+        follower.abort();
     }
 
     /// The relay answers again, and a daemon that knows only what is on disk runs one session.

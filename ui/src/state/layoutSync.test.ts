@@ -1492,6 +1492,7 @@ describe("layouts that converge", () => {
     expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["tab-a", "tab:owner-phone"]);
 
     running.add("later");
+    for (const window of after) window.loop.panesChanged();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(ids(owner.stored())).toEqual(["a", "later", "phone"]);
     for (const window of after) expect(window.shown.tabs).toEqual(owner.stored().tabs);

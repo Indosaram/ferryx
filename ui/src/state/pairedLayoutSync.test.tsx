@@ -2,7 +2,11 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const native = vi.hoisted(() => ({ invoke: vi.fn() }));
+const native = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  /** The windows' event handlers by event name. */
+  listeners: new Map<string, Set<(event: { payload: unknown }) => void>>(),
+}));
 
 // Only the native boundary is replaced: the hooks, the paired adapter and the host store are real.
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
@@ -10,10 +14,18 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
   isTauri: () => true,
   invoke: native.invoke,
 }));
+vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/event")>()),
+  listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+    const handlers = native.listeners.get(name) ?? new Set<(event: { payload: unknown }) => void>();
+    native.listeners.set(name, handlers.add(handler));
+    return () => { handlers.delete(handler); };
+  },
+}));
 
 import { resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
-import { settleLostPairedPane } from "../lib/pairedPaneRebind";
+import { settleExitedPairedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { resetPairedSessionOwnersForTest, resolvePairedSessionOwners } from "../lib/pairedSessionOwners";
 import type { RegisteredProject, TerminalSession } from "../lib/types";
 import { createLayoutState, layoutReducer } from "./layout";
@@ -43,13 +55,17 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
   let refusing = refusals;
   const owner = {
     restoresPanes, running, complete: true, closed: new Set<string>(), exited: new Set<string>(), crashed: new Set<string>(),
-    /** Panes a phone opened that no document named yet. */
-    tabless: new Set<string>(),
+    /** Closed by a person, and answered by the exit its journal keeps. */
+    closedWithExit: new Set<string>(),
+    /** Panes that no document named yet; `unclaimed` are the ones no desktop opened. */
+    tabless: new Set<string>(), unclaimed: new Set<string>(),
   };
   const rowOf = (sessionId: string, isRunning: boolean) => ({
     target: { machineId: MACHINE, daemonEpoch: "7", sessionId }, workspaceId: "project-a", worktree: null,
     cwd: REPO_ROOT, cols: 120, rows: 36, running: isRunning, providerSession: null, startSequence: "0", endSequence: "0",
-    ...(owner.tabless.has(sessionId) ? { continuity: { state: "none", owned: true, awaitsTabIn: "project-a" } } : {}),
+    ...(owner.tabless.has(sessionId) ? { continuity: {
+      state: "none", owned: true, awaitsTabIn: "project-a", ...(owner.unclaimed.has(sessionId) ? { unclaimed: true } : {}),
+    } } : {}),
   });
   let waiting: { wake: () => void; cut: (error: Error) => void }[] = [];
   const answer = async ({ operation }: PairedHostOperationRequest): Promise<{ kind: string; data: unknown }> => {
@@ -74,6 +90,13 @@ function ownerMachine({ refusals = 0, restoresPanes = true, running = [] as stri
           throw { machineError: {
             code: "SESSION_NOT_FOUND", message: "closed", retryable: false,
             requestId: "00000000-0000-4000-8000-000000000001", details: { paneEnded: "closed" },
+          } };
+        }
+        if (owner.closedWithExit.has(operation.sessionId)) {
+          return { kind: "session", data: {
+            status: "exited",
+            session: { ...rowOf(operation.sessionId, false), continuity: { state: "none", owned: true, mayReturn: false } },
+            exit: { code: 137, signal: null },
           } };
         }
         if (owner.exited.has(operation.sessionId) || owner.crashed.has(operation.sessionId)) {
@@ -185,6 +208,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  native.listeners.clear();
   resetPairedSessionOwnersForTest();
   resetPaneContinuitySupport();
   vi.useRealTimers();
@@ -314,7 +338,65 @@ it.each([
   for (const window of [one, two]) expect(window.tabs().filter((id) => id === "agent")).toHaveLength(1);
 });
 
-it.each(["closed", "exited"] as const)("closes a saved pane that was %s on its owner while this desktop was away", async (end) => {
+/** The owner tells every window that its session list changed. */
+const announcePanes = () => act(async () => {
+  for (const handler of native.listeners.get("paired_host_panes_changed") ?? []) handler({ payload: { hostId: HOST } });
+});
+
+it("gives a pane no desktop opened its one tab on both desktops as soon as the owner announces it", async () => {
+  const owner = ownerMachine({ running: ["pty-1"], tabs: [sharedTab("near", "pty-1")] });
+  const windows = [desktop({ near: paneOf("pty-1") }), desktop({ near: paneOf("pty-1") })];
+  await settle(60_000);
+
+  owner.running.push("pty-phone", "pty-hub");
+  owner.tabless.add("pty-phone");
+  owner.unclaimed.add("pty-phone");
+  await announcePanes();
+  await announcePanes();
+  await settle(2_000);
+
+  // A hub, bot or lane pane is listed without waiting for a tab.
+  expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["near", "tab:owner-pty-phone"]);
+  for (const window of windows) expect(window.tabs()).toEqual(["near", "tab:owner-pty-phone"]);
+});
+
+it("leaves an announced pane to the desktop that opened it", async () => {
+  const owner = ownerMachine({ running: ["pty-1"], tabs: [sharedTab("near", "pty-1")] });
+  const windows = [desktop({ near: paneOf("pty-1") }), desktop({ near: paneOf("pty-1") })];
+  await settle(60_000);
+
+  owner.running.push("pty-new");
+  owner.tabless.add("pty-new");
+  await announcePanes();
+  await settle(5_000);
+  expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["near"]);
+
+  windows[0].open("opened", "pty-new");
+  await settle(60_000);
+  expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["near", "opened"]);
+  for (const window of windows) expect(window.tabs()).toEqual(["near", "opened"]);
+});
+
+it("takes the tab of a shell that ended normally off both desktops", async () => {
+  const owner = ownerMachine({ running: ["pty-1", "pty-2"], tabs: [sharedTab("near", "pty-1"), sharedTab("work", "pty-2")] });
+  const windows = [0, 1].map(() => desktop({ near: paneOf("pty-1"), work: paneOf("pty-2") }));
+  await settle();
+  owner.running.pop();
+  owner.exited.add("pty-2");
+
+  // Only the desktop in control hears it; the other one follows the shared document.
+  await act(async () => {
+    await settleExitedPairedPane({
+      getState: () => windows[0].state(),
+      dispatch: (_workspaceId, action) => windows[0].update((state) => workspaceReducer(state, action)),
+    }, project, { sessionId: "local-pty-2", backendSessionId: proxyOf("pty-2"), ownerSessionId: "pty-2" });
+  });
+  await settle();
+  expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["near"]);
+  for (const window of windows) expect(window.tabs()).toEqual(["near"]);
+});
+
+it.each(["closed", "closedWithExit", "exited"] as const)("closes a saved pane that was %s on its owner while this desktop was away", async (end) => {
   const owner = ownerMachine({ running: ["pty-1"], tabs: [sharedTab("near", "pty-1")] });
   owner[end].add("pty-ended");
   const one = desktop({ stale: paneOf("pty-ended") });

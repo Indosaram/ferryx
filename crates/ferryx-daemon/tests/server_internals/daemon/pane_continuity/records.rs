@@ -478,6 +478,7 @@ mod spawned {
     use ferryx_daemon::daemon::pane_continuity::records::RestoreSpawn;
     use ferryx_daemon::daemon::pane_continuity::store::PaneKind;
     use ferryx_daemon::daemon::protocol::DaemonResponse;
+    use ferryx_daemon::remote::machine_protocol::SessionOpener;
     use ferryx_daemon::daemon::protocol::{
         AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin,
     };
@@ -605,20 +606,71 @@ mod spawned {
         assert_eq!(tab_of(&daemon, &id).await, (None, true));
         daemon.service.handle_close(&id).await.unwrap();
 
-        // A lane on this machine that a supervisor elsewhere asked for.
-        let mut lane = pane("lane");
-        lane.worktree = Some(ferryx_worktree::WorktreeIdentity {
-            ws_id: "ws".into(),
-            slug: "lane-7".into(),
-        });
-        daemon.service.pane_records.stage_spawned(lane);
-        let lane = daemon.service.pane_records.get("lane").unwrap();
-        assert_eq!(lane.tab, Some(PaneTab::Background));
+        // A lane on this machine that a supervisor elsewhere asked for, and a person's pane in a
+        // worktree that only sounds like one.
+        let recorder = &daemon.service.pane_records;
+        for (id, opener, tab) in [
+            ("lane", Some(SessionOpener::Supervisor), PaneTab::Background),
+            ("person", None, PaneTab::Awaited),
+        ] {
+            let mut record = pane(id);
+            record.worktree = Some(ferryx_worktree::WorktreeIdentity {
+                ws_id: "ws".into(),
+                slug: "lane-7".into(),
+            });
+            recorder.stage_spawned(record, opener);
+            assert_eq!(recorder.get(id).unwrap().tab, Some(tab), "{id}");
+        }
+        assert_eq!(
+            recorder.opener_below(Some("lane")),
+            SessionOpener::Supervisor,
+            "a worker's own agent is a worker"
+        );
+        assert_eq!(
+            recorder.opener_below(Some("person")),
+            SessionOpener::Viewer
+        );
 
         // A pane from before the marker was kept says nothing, also once it is restored.
         daemon.seed(pane("older")).await;
-        daemon.service.pane_records.stage_spawned(pane("older"));
-        assert_eq!(daemon.service.pane_records.get("older").unwrap().tab, None);
+        recorder.stage_spawned(pane("older"), None);
+        assert_eq!(recorder.get("older").unwrap().tab, None);
+    }
+
+    #[tokio::test]
+    async fn a_new_pane_is_announced_and_says_whether_a_desktop_is_about_to_show_it() {
+        let daemon = daemon_running("exec sleep 60");
+        let mut desktop = daemon.service.remote_event_tx.subscribe();
+        for (request, unclaimed, announced) in [
+            ("a-desktops", false, 1),
+            ("mcp-tool", true, 1),
+            ("hub-1-worker", false, 0),
+        ] {
+            let spawned = daemon
+                .service
+                .handle_spawn(request, "ws", options(), None)
+                .await;
+            let id = spawned.unwrap();
+            let heard = std::iter::from_fn(|| desktop.try_recv().ok())
+                .filter(|event| {
+                    event.event == "local_panes_changed"
+                        && event.payload["sessionId"] == id.as_str()
+                })
+                .count();
+            assert_eq!(heard, announced, "{request}");
+            let row = daemon.service.pane_continuity_of(&id).unwrap();
+            assert_eq!(row.unclaimed, unclaimed, "{request}");
+            assert_eq!(row.awaits_tab_in.is_some(), announced == 1, "{request}");
+            daemon.service.handle_close(&id).await.unwrap();
+        }
+
+        // What a phone says of itself stays with the pane.
+        let recorder = &daemon.service.pane_records;
+        recorder.stage_spawned(pane("phone"), Some(SessionOpener::Viewer));
+        let row = |id: &str| daemon.service.pane_continuity_of(id).unwrap();
+        assert!(row("phone").unclaimed);
+        recorder.stage_spawned(pane("phone"), None);
+        assert!(row("phone").unclaimed, "a restore keeps it");
     }
 
     #[tokio::test]

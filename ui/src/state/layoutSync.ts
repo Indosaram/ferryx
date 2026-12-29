@@ -1299,6 +1299,8 @@ export type LayoutSyncLoop = {
   stop: () => void;
   /** A local layout change: publish it once the debounce elapses. */
   localChanged: () => void;
+  /** The owner's session list changed: a pane in it may still need a tab. */
+  panesChanged: () => void;
   /** Publishes now; resolves once this publish settled. */
   flush: () => Promise<void>;
   revision: () => number;
@@ -1347,10 +1349,12 @@ const MAX_UNDECIDED_RETRY_MS = 30_000;
 /** How long a first document waits for a complete list before it is written from this window's named panes. */
 const INCOMPLETE_LIST_WAIT_MS = 15_000;
 
-/** How often the owner is asked for panes that nobody gave a tab. */
-const PLACEMENT_CHECK_MS = 30_000;
+/** When an owner that could not say which panes nobody gave a tab is asked again. */
+const PLACEMENT_RETRY_MS = 30_000;
 /** How long such a pane stays without one, so that the desktop that opened it can publish its own. */
 const PLACEMENT_GRACE_MS = 10_000;
+/** Pane changes the owner announces within this time are one question. */
+const PLACEMENT_COALESCE_MS = 200;
 
 /** Failures that mean the document's owner was not reached, so the edit is still worth sending. */
 const CONNECTION_LOSS_CODES: ReadonlySet<unknown> = new Set([
@@ -1416,6 +1420,8 @@ export type OwnerLayoutSession = {
   inWorktree: boolean;
   /** Opened for someone, and never named by any document: a complete list of the owner says so. */
   awaitsTab?: boolean;
+  /** No desktop opened it, so none is about to publish it. Not told by an older owner. */
+  unclaimed?: boolean;
   /** Runs for a supervisor, not for a person: it gets no tab by itself. */
   background?: boolean;
   label?: string | null;
@@ -1830,6 +1836,9 @@ export function createLayoutSyncLoop({
   // When each pane still without a tab was first listed.
   let tablessSince = new Map<string, number>();
   let placementTimer: ReturnType<typeof setTimeout> | null = null;
+  let placementAt = 0;
+  // The owner could not be read for a while, so an announcement may have been missed.
+  let missedPanes = false;
   let placementDue = false;
   // When an incomplete list first held back the first document.
   let incompleteSince: number | null = null;
@@ -1984,7 +1993,7 @@ export function createLayoutSyncLoop({
   }
 
   /**
-   * The listed panes that waited long enough for the desktop that opened them. Nothing about them is
+   * The listed panes that no desktop opened, or that waited long enough for the one that did. Nothing about them is
    * kept: the owner says which pane no document ever named, so a restart forgets none and a closed
    * tab never returns.
    */
@@ -1995,7 +2004,7 @@ export function createLayoutSyncLoop({
       && [row.sessionId, row.recoveredFrom].every((id) => !id || (!named.has(id) && !shown.has(id))));
     tablessSince = new Map(waiting.map((row) => [row.sessionId, tablessSince.get(row.sessionId) ?? now]));
     const waited = (row: OwnerLayoutSession) => now - (tablessSince.get(row.sessionId) ?? now);
-    const rows = waiting.filter((row) => waited(row) >= PLACEMENT_GRACE_MS);
+    const rows = waiting.filter((row) => row.unclaimed || waited(row) >= PLACEMENT_GRACE_MS);
     if (waiting.length > rows.length) {
       placeLater(Math.min(...waiting.filter((row) => !rows.includes(row)).map((row) => PLACEMENT_GRACE_MS - waited(row))));
     }
@@ -2075,7 +2084,9 @@ export function createLayoutSyncLoop({
     const baseTabs = base?.tabs ?? [];
     seen ??= [];
     const rebased = await rebase(baseTabs, baseTabs, { check: first, seed: first, place });
-    if (stopped || !rebased) return;
+    if (stopped) return;
+    if (place && !rebased?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
+    if (!rebased) return;
     const { merged, mine } = rebased;
     const { tabs } = merged;
     if (first && rebased.owner?.complete) {
@@ -2116,6 +2127,7 @@ export function createLayoutSyncLoop({
       result = await transport.put(baseRevision, tabs);
     } catch (error) {
       fail(error);
+      if (place) placeLater(PLACEMENT_RETRY_MS);
       // An unreachable document owner keeps the edit pending: it takes it once it answers again,
       // or answers with a conflict if the document moved meanwhile.
       if (!stopped && CONNECTION_LOSS_CODES.has((error as { code?: unknown } | null)?.code)) retryPublish();
@@ -2133,6 +2145,7 @@ export function createLayoutSyncLoop({
       // Another writer got there first: re-apply this window's changes onto its document.
       const onto = await rebase(layout.tabs, baseTabs, { check: true, seed: first, place });
       if (stopped) return;
+      if (place && !onto?.owner?.complete) placeLater(PLACEMENT_RETRY_MS);
       if (!onto) {
         retryPublish();
         return;
@@ -2193,18 +2206,31 @@ export function createLayoutSyncLoop({
     if (timer === null) schedulePublish(Math.min(POLL_RETRY_MS * 2 ** undecided++, MAX_UNDECIDED_RETRY_MS));
   }
 
-  /** Looks for panes without a tab after `delayMs`, and from then on now and again. */
+  /** Looks once for panes without a tab, after `delayMs` or when an earlier look is due. */
   function placeLater(delayMs: number) {
     if (stopped || !placesTabless) return;
-    if (placementTimer !== null) clearTimeout(placementTimer);
+    const at = Date.now() + delayMs;
+    if (placementTimer !== null) {
+      if (placementAt <= at) return;
+      clearTimeout(placementTimer);
+    }
+    placementAt = at;
     placementTimer = setTimeout(() => {
-      placeLater(PLACEMENT_CHECK_MS);
-      if (!known || !placesTabless?.()) return;
+      placementTimer = null;
+      if (!known || !placesTabless?.()) {
+        placeLater(known ? PLACEMENT_RETRY_MS : PLACEMENT_GRACE_MS);
+        return;
+      }
       placementDue = true;
       pending = true;
       // A running timer sends it itself.
       if (timer === null) void flush().catch(() => {});
     }, delayMs);
+  }
+
+  /** The owner announced that its session list changed. */
+  function panesChanged() {
+    placeLater(PLACEMENT_COALESCE_MS);
   }
 
   function askLater() {
@@ -2276,7 +2302,12 @@ export function createLayoutSyncLoop({
       doc = await transport.get(after);
     } catch (error) {
       if (!stopped) fail(error);
+      missedPanes = true;
       return false;
+    }
+    if (missedPanes) {
+      missedPanes = false;
+      panesChanged();
     }
     if (stopped || !doc) return false;
     unread = false;
@@ -2329,6 +2360,7 @@ export function createLayoutSyncLoop({
       paused?.();
     },
     localChanged,
+    panesChanged,
     flush,
     revision: () => known?.revision ?? 0,
     memory: () => ({ known, seen, unanswered, doubted, mine: lastMine, named }),

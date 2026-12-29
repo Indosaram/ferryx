@@ -184,7 +184,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
-  remoteHostStore.reset();
+  // The host stays known: the desktop's store takes back a forgotten one only with a newer pairing.
   resetPairedSessionOwnersForTest();
   resetPaneContinuitySupport();
 });

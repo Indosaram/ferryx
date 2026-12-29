@@ -839,6 +839,7 @@ async fn test_p09_paired_host_request_timeout_budget_and_ambiguity() {
                 cwd_relative: None,
                 startup: crate::remote::machine_protocol::Startup::Shell,
                 shell: None,
+                opener: None,
             },
         },
     };

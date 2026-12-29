@@ -76,6 +76,7 @@ import {
   isChatPermissionMode,
   LAUNCHABLE_CHAT_AGENTS,
   normalizeLaunchAgentId,
+  phoneOpener,
   resolveLaunchEffort,
   SESSION_AGENT_LAUNCH_CAPABILITY,
   type ChatModelInfo,
@@ -4481,6 +4482,7 @@ export const RemoteHostConnection: React.FC<{
             worktreeSlug: option.worktreeSlug,
             worktreePath: optionWorktreePath,
             startup,
+            capabilities: chatGatewayRef.current?.capabilities,
           });
           let createRes: { status: number; headers?: Record<string, string>; body: Uint8Array };
           try {
@@ -4670,6 +4672,7 @@ export const RemoteHostConnection: React.FC<{
           worktreeSlug: option.worktreeSlug,
           worktreePath: directWorktreePath,
           startup,
+          capabilities: gateway.capabilities,
         });
         let response: Response;
         try {
@@ -8061,6 +8064,7 @@ export const RemoteHostConnection: React.FC<{
       inheritFromSessionId: null,
       cwdRelative: null,
       startup,
+      ...phoneOpener(chatGateway.capabilities),
     };
     const post = activeTunnelConnection
       ? activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {

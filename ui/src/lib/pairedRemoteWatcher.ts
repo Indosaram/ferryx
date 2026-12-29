@@ -3,6 +3,7 @@ import {
   followUnattachedPanes,
   isAwaitingOwner,
   isHeldElsewhere,
+  settleExitedPairedPane,
   settleLostPairedPane,
   type PairedPaneContext,
 } from "./pairedPaneRebind";
@@ -380,11 +381,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (isCleanExit) {
       disposeInFlight(project.workspaceId, session.id);
       maxObservedGeneration.delete(backendSessionId);
-      options.dispatch(project.workspaceId, {
-        type: "REMOTE_SESSION_EXITED",
-        sessionId: session.id,
-        backendSessionId,
-      });
+      void settleExitedPairedPane(options, project, { sessionId: session.id, backendSessionId, ownerSessionId });
       return;
     }
 

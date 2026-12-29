@@ -1386,6 +1386,7 @@ fn create_with_a_shell_requires_the_shell_preference_capability() {
             cwd_relative: None,
             startup: m::Startup::Shell,
             shell: shell.map(str::to_owned),
+            opener: None,
         },
     };
     assert_eq!(
@@ -1395,6 +1396,16 @@ fn create_with_a_shell_requires_the_shell_preference_capability() {
     assert_eq!(
         create(None).route().unwrap().capability,
         Some("terminalCreateV1")
+    );
+    let mut named = create(None);
+    let Operation::CreateSession { request } = &mut named else {
+        unreachable!("a create")
+    };
+    request.opener = Some(m::SessionOpener::Viewer);
+    assert_eq!(serde_json::to_value(&*request).unwrap()["opener"], "viewer");
+    assert_eq!(
+        named.route().unwrap().capability,
+        Some(m::SESSION_OPENER_CAPABILITY)
     );
 }
 
