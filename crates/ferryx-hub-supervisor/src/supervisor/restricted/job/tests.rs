@@ -238,11 +238,17 @@ async fn a_job_that_keeps_failing_keeps_only_its_newest_failed_pane() {
 async fn the_next_run_waits_while_an_earlier_one_still_works_in_its_pane() {
     let s = setup("omo-compatible").await;
     add_run(&s.pool, "digest", "run-1").await;
+    // A failed run keeps its pane for the owner (a run past its ceiling closes it as a stop).
+    let failed = TurnOutcome::Failed {
+        code: "TOOL_FAILED".to_owned(),
+        message: "the build broke".to_owned(),
+    };
+    answer_with(&s.host, "run-1", failed);
     let error = run_job(
         &s.pool,
         &s.launcher,
         &turn(Some("run-1"), &s.dir.0),
-        Duration::from_millis(50),
+        Duration::from_secs(60),
     )
     .await
     .unwrap_err();
@@ -302,6 +308,8 @@ async fn a_restart_interrupts_a_recovered_run_and_reconciles_its_pane() {
     // run-1 was failed by a recovery while its turn may run; run-2 stored its result but the
     // process ended before its pane was settled.
     finish(&s.pool, "run-1", "failed").await;
+    // M1: the interrupt call fails; the job's pane is closed as a stop all the same.
+    s.host.state().interrupt_fails = true;
     let failed = interrupt_job_panes(&s.pool, Some(&s.launcher), &["run-1".to_owned()])
         .await
         .unwrap();
@@ -311,6 +319,7 @@ async fn a_restart_interrupts_a_recovered_run_and_reconciles_its_pane() {
     assert_eq!(pane_of(&s.pool, "run-1").await.1.as_deref(), Some("closed"));
     assert_eq!(s.host.state().interrupts[0].1, "run-1:stop");
     assert_eq!(s.host.state().stopped.len(), 1);
+    s.host.state().interrupt_fails = false;
 
     finish(&s.pool, "run-2", "succeeded").await;
     reconcile_job_panes(&s.pool, &s.launcher).await.unwrap();

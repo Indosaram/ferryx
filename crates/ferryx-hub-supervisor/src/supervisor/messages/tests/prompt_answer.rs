@@ -238,3 +238,164 @@ async fn one_typed_in_the_app_or_on_the_phone_answers_the_open_question() {
         ]
     );
 }
+
+/// M4: a member's words never answer a question of the owner's turn in a shared channel; the
+/// member is told, and the words stay a message.
+#[tokio::test]
+async fn a_member_cannot_answer_a_question_of_the_owners_turn() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(owner_in(in_channel("C1"), "o1", "ask me"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "o1", question("p1", false)).await;
+    route.tick().await.unwrap();
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m1",
+            "2",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        answers(&rig).is_empty(),
+        "a member speaks into no owner turn"
+    );
+    let refused = route.message("m1").await.unwrap().unwrap();
+    assert_eq!(refused.state, MessageState::Accepted);
+    assert!(refused.detail.is_some(), "the member is told why");
+}
+
+/// MINOR 6: the question changed before the answer reached it. The reply is not run later as an
+/// order of its own; its sender is told.
+#[tokio::test]
+async fn an_answer_to_a_question_that_changed_is_told_and_never_run() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("q1", "ask me")).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "q1", question("p1", false)).await;
+    rig.host.state().prompt_changes_on_answer = true;
+    route.submit(owner_says("a1", "1")).await.unwrap();
+    let missed = route.message("a1").await.unwrap().unwrap();
+    assert_eq!(missed.state, MessageState::Cancelled);
+    assert!(missed.detail.is_some());
+    route.tick().await.unwrap();
+    assert_eq!(
+        state_of(&route, "a1").await,
+        MessageState::Cancelled,
+        "never run as a turn"
+    );
+}
+
+/// What the owner notice posted to the owner's conversation, which his DM and the app show.
+async fn owner_cards(pool: &SqlitePool, needle: &str) -> usize {
+    outbox(pool)
+        .await
+        .iter()
+        .filter(|(to, text)| to == "desktop:owner:default" && text.contains(needle))
+        .count()
+}
+
+/// The open approval cards' tags, read from what the owner was sent.
+async fn card_tag(pool: &SqlitePool, title_needle: &str) -> String {
+    let posted = outbox(pool).await;
+    let (_, text) = posted
+        .iter()
+        .find(|(to, text)| to == "desktop:owner:default" && text.contains(title_needle))
+        .expect("an approval card");
+    let open = text.find('[').unwrap();
+    let close = text[open..].find(']').unwrap() + open;
+    text[open + 1..close].to_owned()
+}
+
+/// MINOR 7: an approval in a channel member's turn reaches the owner's own conversation as a
+/// full card; the channel gets only the waiting line; a member's "1" is refused; the owner's
+/// "1" in his own conversation answers exactly that prompt.
+#[tokio::test]
+async fn a_channel_approval_reaches_the_owner_and_his_answer_decides_it() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "m1", question("p1", true)).await;
+    route.tick().await.unwrap();
+    let channel = SessionKey::new("slack", Some("T1"), "C1", Some("1.0"), "");
+    assert_eq!(
+        posted_to(&rig.pool, &channel, "1. ALPHA").await,
+        0,
+        "no card in the channel"
+    );
+    assert_eq!(
+        owner_cards(&rig.pool, "1. ALPHA").await,
+        1,
+        "the owner gets the card"
+    );
+    assert_eq!(
+        owner_cards(&rig.pool, MEMBER).await,
+        1,
+        "the card says who asked"
+    );
+
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m2",
+            "1",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    assert!(answers(&rig).is_empty(), "a member never approves");
+
+    route.submit(owner_says("o1", "1")).await.unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![("p1".to_owned(), json!({"optionIndex": 0}), "o1".to_owned())]
+    );
+    assert_eq!(
+        route
+            .message("o1")
+            .await
+            .unwrap()
+            .unwrap()
+            .joined
+            .as_deref(),
+        Some("m1")
+    );
+}
+
+/// MINOR 7 (e): with approvals open in two sessions a bare "1" is asked back and answers
+/// neither; the card's tag picks one.
+#[tokio::test]
+async fn two_open_approvals_are_never_answered_by_a_bare_number() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.submit(member_in("C2", "n1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "m1", question("p1", true)).await;
+    open(&rig, &route, "n1", question("q1", true)).await;
+    route.tick().await.unwrap();
+    assert_eq!(owner_cards(&rig.pool, "1. ALPHA").await, 2);
+
+    route.submit(owner_says("o1", "1")).await.unwrap();
+    assert!(answers(&rig).is_empty(), "a bare number is asked back");
+    assert!(route.message("o1").await.unwrap().unwrap().detail.is_some());
+
+    let second = route.message("n1").await.unwrap().unwrap().session;
+    let title = rig.sessions.load(&second).await.unwrap().title;
+    let tag = card_tag(&rig.pool, &title).await;
+    route
+        .submit(owner_says("o2", &format!("#{tag} 2")))
+        .await
+        .unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![("q1".to_owned(), json!({"optionIndex": 1}), "o2".to_owned())]
+    );
+}
