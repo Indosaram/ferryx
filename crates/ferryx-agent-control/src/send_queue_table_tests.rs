@@ -245,6 +245,13 @@ impl SendDispatcher for Pane {
 
     fn mutation_failed(&self, _event: MutationFailedEvent) {}
 
+    /// The transcript shows a turn still open (the gateway: its newest work record is not a final
+    /// text).
+    fn turn_open(&self, _session_id: String) -> BoxFuture<'static, bool> {
+        let open = *self.transcript.lock() == Transcript::Open;
+        Box::pin(async move { open })
+    }
+
     /// The pane's own evidence, judged as the gateway's `rederive_busy` judges it: the agent holds
     /// the pane, its transcript can be read, and its newest turn is over.
     fn rederive_busy(&self, session_id: String) -> BoxFuture<'static, delivery::Rederived> {
