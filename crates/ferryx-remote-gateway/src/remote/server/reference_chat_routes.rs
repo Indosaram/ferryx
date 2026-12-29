@@ -1248,6 +1248,7 @@ pub async fn reference_chat_submit_with_clock(
     let paste_session = session_id.clone();
     let authorize = reference_chat_authorize(&state, &headers, &target);
     let request_id = body.request_id.clone();
+    let unknown_session = session_id.clone();
     // The transaction runs on its own task: a caller that disconnects drops this handler, and
     // must not cancel the transaction between its paste and its Enter.
     let transaction = ferryx_foundation::task::spawn(async move {
@@ -1343,14 +1344,32 @@ pub async fn reference_chat_submit_with_clock(
                 async move { working }
             });
         }
+        // A message that may have been typed becomes a visible unknown send that holds the
+        // pane's queue until the person resolves it. The draft tracker is left alone, so a real
+        // draft is never cleared on its behalf.
         if matches!(
             outcome,
             reference_input::ReferenceInputOutcome::OutcomeUnknown { .. }
         ) && writer.typed.load(std::sync::atomic::Ordering::Acquire)
         {
-            runtime
-                .input
-                .mark_unconfirmed_send(&target.target.backend_session_id);
+            if let Err(error) = super::reference_chat_queue::hold_unknown_send(
+                &state,
+                super::reference_chat_queue::UnknownSend {
+                    session_id: unknown_session,
+                    request_id: body.request_id.clone(),
+                    text: body.params.text.clone(),
+                    expected_conversation_id: body.provider_session_id.clone(),
+                    registry_id: registry_id.map(str::to_string),
+                },
+            )
+            .await
+            {
+                tracing::error!(
+                    request_id = %body.request_id,
+                    message = %error.message,
+                    "a send with an unknown outcome was not kept as an unknown row"
+                );
+            }
         }
         let mut staged = runtime.staged.lock();
         for key in reserved {

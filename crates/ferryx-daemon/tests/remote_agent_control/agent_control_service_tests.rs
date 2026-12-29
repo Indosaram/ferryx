@@ -1424,7 +1424,7 @@ fn a_held_human_draft_refuses_supervisor_input_with_its_code() {
     );
     reference_chat_runtime()
         .input
-        .clear_draft_override("draft-pane-global");
+        .observe_human_key_frame("draft-pane-global", b"\x1b");
 }
 
 #[test]

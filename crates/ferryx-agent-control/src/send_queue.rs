@@ -277,6 +277,14 @@ fn valid_request_id(request_id: &str) -> bool {
     !request_id.trim().is_empty() && request_id.len() <= 200
 }
 
+fn interrupted_dispatch() -> SendStatus {
+    SendStatus::Unknown {
+        code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
+        message: "the send was being typed when it was interrupted; it may have reached the pane"
+            .into(),
+    }
+}
+
 fn unconfirmed_status() -> SendStatus {
     SendStatus::Unknown {
         code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
@@ -289,7 +297,8 @@ fn unconfirmed_status() -> SendStatus {
 fn needs_drain(row: &QueuedSend) -> bool {
     match row.status {
         SendStatus::Queued { .. } | SendStatus::Dispatching { .. } => true,
-        SendStatus::Unknown { .. } => row.chat,
+        // An unknown outcome holds every row of its pane until the person resolves it.
+        SendStatus::Unknown { .. } => true,
         SendStatus::Sent { .. } | SendStatus::Failed { .. } | SendStatus::Cancelled => {
             !row.staged_dirs.is_empty()
         }
@@ -306,19 +315,19 @@ fn abandoned(status: &SendStatus) -> bool {
     matches!(status, SendStatus::Failed { .. } | SendStatus::Cancelled)
 }
 
-/// The row to type next: the oldest queued one, except that an unconfirmed chat row holds the
-/// chat rows behind it and a row held for another conversation is passed over.
+/// The row to type next: the oldest queued one, except that a row held for another conversation
+/// is passed over. A send whose outcome is unknown holds the pane's whole queue, whatever its
+/// place and kind ("Send now" included), until the person resolves it: what is typed next could
+/// otherwise land on top of it.
 fn next_queued<'a>(rows: &'a [QueuedSend], current: Option<&str>) -> Option<&'a QueuedSend> {
-    let mut chat_held = false;
-    rows.iter().find(|row| match row.status {
-        SendStatus::Unknown { .. } => {
-            chat_held |= row.chat;
-            false
-        }
-        SendStatus::Queued { .. } => {
-            !(row.chat && chat_held) && !conversation_changed(row, current)
-        }
-        _ => false,
+    if rows
+        .iter()
+        .any(|row| matches!(row.status, SendStatus::Unknown { .. }))
+    {
+        return None;
+    }
+    rows.iter().find(|row| {
+        matches!(row.status, SendStatus::Queued { .. }) && !conversation_changed(row, current)
     })
 }
 
@@ -737,7 +746,9 @@ impl SendQueueStore {
         })
     }
 
-    /// Fails every queued row of a pane that is gone. Returns the rows it failed.
+    /// Settles every unsettled row of a pane that is gone: a waiting row fails, and a row that
+    /// was being typed when the pane went becomes unknown (its bytes may have gone out). Returns
+    /// the rows it failed.
     pub fn fail_session(
         &self,
         session_id: &str,
@@ -746,17 +757,43 @@ impl SendQueueStore {
         Ok(self.store.update(now_ms, |state| {
             let mut failed = Vec::new();
             for mut row in rows_of(state)? {
-                if row.session_id == session_id && matches!(row.status, SendStatus::Queued { .. }) {
-                    row.status = SendStatus::Failed {
-                        code: SESSION_EXITED.into(),
-                        message: "the pane exited before the send was typed".into(),
-                    };
-                    save(state, &row, now_ms)?;
-                    failed.push(row);
+                if row.session_id != session_id {
+                    continue;
+                }
+                match row.status {
+                    SendStatus::Queued { .. } => {
+                        row.status = SendStatus::Failed {
+                            code: SESSION_EXITED.into(),
+                            message: "the pane exited before the send was typed".into(),
+                        };
+                        save(state, &row, now_ms)?;
+                        failed.push(row);
+                    }
+                    SendStatus::Dispatching { .. } => {
+                        row.status = interrupted_dispatch();
+                        save(state, &row, now_ms)?;
+                    }
+                    _ => {}
                 }
             }
             Ok(failed)
         })?)
+    }
+
+    /// A row left `Dispatching` by a dispatch that never finished (its task was dropped): its
+    /// bytes may have gone out, so it becomes unknown. Any other row is left alone.
+    pub fn abandon_dispatch(
+        &self,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<QueuedSend>, SendQueueError> {
+        self.edit(request_id, now_ms, |row| {
+            if !matches!(row.status, SendStatus::Dispatching { .. }) {
+                return false;
+            }
+            row.status = interrupted_dispatch();
+            true
+        })
     }
 
     /// Resolves a send held with an unknown outcome: the person decided it. Types nothing.
@@ -775,8 +812,9 @@ impl SendQueueStore {
     }
 
     /// Queues one pane-chat message after every row the pane already holds. A request id this
-    /// pane already queued returns that row unchanged, whatever became of it, so a caller that
-    /// lost the answer can ask again without queueing the message twice.
+    /// pane already queued with the same text returns that row unchanged, whatever became of it,
+    /// so a caller that lost the answer can ask again without queueing the message twice. The
+    /// same id with other text, or for another pane, is a conflict.
     pub fn enqueue_chat(
         &self,
         send: ChatSend,
@@ -831,7 +869,8 @@ impl SendQueueStore {
                 .get(&format!("{ROW_PREFIX}{}", row.request_id))
             {
                 let held = decode(slot)?;
-                return Ok((held.session_id == row.session_id).then_some(held));
+                return Ok((held.session_id == row.session_id && held.text == row.text)
+                    .then_some(held));
             }
             // Strictly after the newest row, so messages queued within one millisecond keep
             // their order.
@@ -912,7 +951,8 @@ impl SendQueueStore {
     }
 
     /// Moves a `Queued` row to the front of its pane and lets it be typed while the pane is
-    /// busy, as sending from the composer would.
+    /// busy, as sending from the composer would. It never passes a send whose outcome is unknown:
+    /// that row still holds the whole queue (see [`next_queued`]).
     pub fn send_now(
         &self,
         session_id: &str,
@@ -940,14 +980,14 @@ impl SendQueueStore {
         })
     }
 
-    /// The person's retry of an unconfirmed row: the same message, in the same place, under
-    /// `new_request_id`. One store write, so the message is never lost or doubled between the two.
+    /// The person's retry of an unconfirmed row: the same message, in the same place and for the
+    /// same conversation, under `new_request_id`. One store write, so the message is never lost
+    /// or doubled between the two.
     pub fn retry_unknown(
         &self,
         session_id: &str,
         request_id: &str,
         new_request_id: &str,
-        expected_conversation_id: Option<String>,
         now_ms: u64,
     ) -> Result<Option<QueuedSend>, SendQueueError> {
         if !valid_request_id(new_request_id) {
@@ -975,8 +1015,8 @@ impl SendQueueStore {
             row.status = SendStatus::Queued {
                 reason: QueueReason::AgentBusy,
             };
-            row.expected_conversation_id = expected_conversation_id;
-            row.late_bound = false;
+            // The conversation it was meant for stays: a retry never re-binds it to whatever the
+            // pane shows now.
             row.last_reason = None;
             row.attempts = 0;
             row.immediate = false;
@@ -1571,15 +1611,24 @@ impl SendQueueWorker {
         rows: &[QueuedSend],
     ) -> std::result::Result<(), SendQueueError> {
         self.release_settled(session_id, rows).await?;
-        // A row already in flight finishes before the next one is looked at.
-        if rows
-            .iter()
-            .any(|row| matches!(row.status, SendStatus::Dispatching { .. }))
-        {
-            return Ok(());
-        }
         if !self.dispatcher.alive(session_id.to_string()).await {
             return self.drain_exited(session_id).await;
+        }
+        // Dispatches run inline under this pane's step, which this drain holds: a row still
+        // `Dispatching` here belongs to a dispatch that was dropped mid-way. It may have typed.
+        let mut abandoned = false;
+        for stale in rows
+            .iter()
+            .filter(|row| matches!(row.status, SendStatus::Dispatching { .. }))
+        {
+            let id = stale.request_id.clone();
+            let now = self.now();
+            self.blocking(move |queue| queue.abandon_dispatch(&id, now))
+                .await?;
+            abandoned = true;
+        }
+        if abandoned {
+            return Ok(());
         }
         let current = self
             .bus
@@ -2591,10 +2640,13 @@ mod tests {
         for id in ["c-2", "c-1"] {
             queue.enqueue_chat(chat(id, id), None, 10).unwrap();
         }
-        let again = queue
-            .enqueue_chat(chat("c-2", "other words"), None, 99)
-            .unwrap();
-        assert_eq!(again.text, "c-2");
+        // The same message again adds nothing; the same id with other words is another message.
+        let again = queue.enqueue_chat(chat("c-2", "c-2"), None, 99).unwrap();
+        assert_eq!(again.created_at_ms, 10);
+        assert!(matches!(
+            queue.enqueue_chat(chat("c-2", "other words"), None, 99),
+            Err(SendQueueError::RequestConflict)
+        ));
         let ids: Vec<String> = queue
             .rows()
             .unwrap()
@@ -2640,7 +2692,7 @@ mod tests {
         assert!(fx.deliveries().is_empty());
 
         queue
-            .retry_unknown(SESSION, "c-old", "c-retry", None, 12)
+            .retry_unknown(SESSION, "c-old", "c-retry", 12)
             .unwrap()
             .unwrap();
         fx.worker
@@ -2648,6 +2700,85 @@ mod tests {
             .await;
         assert_eq!(fx.deliveries(), ["c-retry"]);
         assert_eq!(fx.row("c-old").status, SendStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_row_holds_every_row_of_its_pane_send_now_included() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let mut held = chat("c-old", "maybe typed");
+        held.unconfirmed = true;
+        queue.enqueue_chat(held, None, 10).unwrap();
+        queue.enqueue_chat(chat("c-now", "urgent"), None, 11).unwrap();
+        queue.send_now(SESSION, "c-now", 12).unwrap().unwrap();
+        fx.read(AgentControlState::Working);
+        fx.worker
+            .submit(send("r-scheduled", SendMode::AfterTurn), None)
+            .await
+            .unwrap();
+        fx.read(AgentControlState::Idle);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(fx.deliveries().is_empty());
+        assert!(matches!(fx.row("c-now").status, SendStatus::Queued { .. }));
+        assert!(matches!(
+            fx.row("r-scheduled").status,
+            SendStatus::Queued { .. }
+        ));
+        // Resolving it releases the queue, "Send now" first.
+        queue.resolve_unknown("c-old", 13).unwrap().unwrap();
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert_eq!(fx.deliveries(), ["c-now"]);
+    }
+
+    #[tokio::test]
+    async fn a_row_being_typed_when_its_pane_exits_becomes_unknown() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "typing"), None, 10).unwrap();
+        queue.enqueue_chat(chat("c-2", "waiting"), None, 11).unwrap();
+        queue.begin_dispatch("c-1", 12).unwrap().unwrap();
+        fx.fake.alive.store(false, SeqCst);
+        fx.worker
+            .drain_sessions([SESSION.to_string()].into_iter().collect())
+            .await;
+        assert!(matches!(fx.row("c-1").status, SendStatus::Unknown { .. }));
+        assert!(matches!(fx.row("c-2").status, SendStatus::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_dropped_mid_way_becomes_unknown_and_holds_the_queue() {
+        let mut fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        queue.enqueue_chat(chat("c-1", "typing"), None, 10).unwrap();
+        queue.enqueue_chat(chat("c-2", "after"), None, 11).unwrap();
+        queue.begin_dispatch("c-1", 12).unwrap().unwrap();
+        fx.read(AgentControlState::Idle);
+        for _ in 0..2 {
+            fx.worker
+                .drain_sessions([SESSION.to_string()].into_iter().collect())
+                .await;
+        }
+        assert!(matches!(fx.row("c-1").status, SendStatus::Unknown { .. }));
+        assert!(fx.deliveries().is_empty());
+    }
+
+    #[test]
+    fn a_retry_keeps_the_conversation_the_message_was_meant_for() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store();
+        let mut held = chat("c-old", "maybe typed");
+        held.unconfirmed = true;
+        held.expected_conversation_id = Some("conv-a".into());
+        queue.enqueue_chat(held, None, 10).unwrap();
+        let retried = queue
+            .retry_unknown(SESSION, "c-old", "c-retry", 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.expected_conversation_id.as_deref(), Some("conv-a"));
     }
 
     #[tokio::test]

@@ -284,8 +284,9 @@ async fn apply(
                 .filter(|value| !value.is_empty());
             let id = request_id.clone();
             let existing = stored(queue, move |queue| queue.get(&id)).await?;
-            // A repeat of a queued request changes nothing and holds nothing more.
-            if existing.is_none_or(|row| row.session_id != session) {
+            // A repeat of a queued request changes nothing and holds nothing more. The same id with
+            // other text (or for another pane) goes on to be refused as a conflict.
+            if existing.is_none_or(|row| row.session_id != session || row.text != text) {
                 if !unconfirmed {
                     agent_control_service::typing_gate::refuse_no_agent(
                         state, session_id, registry,
@@ -338,22 +339,13 @@ async fn apply(
                 }
             }
         }
+        // Removing or retrying an unknown send settles only that send: whatever the pane's input
+        // box really holds is left to the draft tracker, so a real draft is never cleared.
         ReferenceQueueParams::Remove { id } => {
-            let row_id = id.clone();
-            let unconfirmed = stored(queue, move |queue| queue.get(&row_id))
-                .await?
-                .is_some_and(|row| {
-                    row.session_id == session && matches!(row.status, SendStatus::Unknown { .. })
-                });
             let owner = session.clone();
             stored(queue, move |queue| queue.cancel(&owner, &id, now))
                 .await?
                 .ok_or_else(gone)?;
-            if unconfirmed {
-                reference_chat_runtime()
-                    .input
-                    .clear_draft_override(session_id);
-            }
         }
         ReferenceQueueParams::SendNow { id } => {
             let owner = session.clone();
@@ -364,16 +356,9 @@ async fn apply(
         ReferenceQueueParams::Retry { id } => {
             let owner = session.clone();
             let new_id = request_id.clone();
-            let expected = body.provider_session_id.or(host_conversation);
-            stored(queue, move |queue| {
-                queue.retry_unknown(&owner, &id, &new_id, expected, now)
-            })
-            .await?
-            .ok_or_else(gone)?;
-            // The person answered for the earlier attempt; its held draft goes with it.
-            reference_chat_runtime()
-                .input
-                .clear_draft_override(session_id);
+            stored(queue, move |queue| queue.retry_unknown(&owner, &id, &new_id, now))
+                .await?
+                .ok_or_else(gone)?;
         }
     }
     if changed {
@@ -386,4 +371,41 @@ async fn apply(
         .filter(|row| row.session_id == session_id)
         .filter_map(visible)
         .collect())
+}
+
+/// A direct send whose outcome is unknown, to be kept as a row of its pane's queue.
+pub(crate) struct UnknownSend {
+    pub session_id: String,
+    pub request_id: String,
+    pub text: String,
+    pub expected_conversation_id: Option<String>,
+    pub registry_id: Option<String>,
+}
+
+/// Keeps a direct send whose outcome is unknown as an unknown row: the chat shows it, it holds
+/// every later row of the pane, and the person removes or retries it. Its files stay with the
+/// submit that referenced them; the row is never typed as it stands.
+pub(crate) async fn hold_unknown_send(
+    state: &Arc<RemoteGatewayState>,
+    send: UnknownSend,
+) -> Result<(), ScopeError> {
+    let team = team_machine(state).await?;
+    let session = send.session_id.clone();
+    let row = ChatSend {
+        request_id: send.request_id,
+        session_id: send.session_id,
+        text: send.text,
+        expected_conversation_id: send.expected_conversation_id,
+        registry_id: send.registry_id,
+        attachment_ids: Vec::new(),
+        staged_dirs: Vec::new(),
+        unconfirmed: true,
+    };
+    let now = reference_input::SystemReferenceClock.now_ms();
+    stored(team.worker.store(), move |queue| {
+        queue.enqueue_chat(row, None, now)
+    })
+    .await?;
+    publish_supervisor_changed(state, serde_json::json!({ "sessionId": session }));
+    Ok(())
 }

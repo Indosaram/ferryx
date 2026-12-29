@@ -697,12 +697,6 @@ impl ReferenceInputQueue {
         self.update_draft(backend_session_id, |draft| draft.observe_key_frame(bytes));
     }
 
-    /// Holds the pane's queued sends after a submit whose outcome is unknown, until a person
-    /// clears the input (Enter in the pane) or decides on the message.
-    pub fn mark_unconfirmed_send(&self, backend_session_id: &str) {
-        self.update_draft(backend_session_id, HumanDraft::mark_unconfirmed_send);
-    }
-
     pub fn expire_human_escape(&self, backend_session_id: &str) {
         self.update_draft(backend_session_id, HumanDraft::expire_escape);
     }
@@ -712,10 +706,6 @@ impl ReferenceInputQueue {
             .lock()
             .get(backend_session_id)
             .map_or(DraftDisposition::Empty, HumanDraft::disposition)
-    }
-
-    pub fn clear_draft_override(&self, backend_session_id: &str) {
-        self.update_draft(backend_session_id, HumanDraft::clear);
     }
 
     pub fn check_human_draft_before_write(
@@ -1365,7 +1355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conpty_history_requires_override_and_emits_only_held_edges() {
+    async fn conpty_history_requires_a_clearing_key_and_emits_only_held_edges() {
         let queue = Arc::new(ReferenceInputQueue::new());
         let edges = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&edges);
@@ -1397,7 +1387,7 @@ mod tests {
         );
         assert!(writer.writes().is_empty());
         queue.observe_human_input("sess-a", b"x\x7f");
-        queue.clear_draft_override("sess-a");
+        queue.observe_human_key_frame("sess-a", b"\x1b");
         assert_eq!(*edges.lock().expect("edges"), vec![true, false]);
         assert!(submit_ok(
             &queue,

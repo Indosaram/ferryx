@@ -660,8 +660,24 @@ async fn queued(
     let result = match row.map(|row| row.status) {
         Some(SendStatus::Failed { code, message }) => TurnResult::Failed { code, message },
         Some(SendStatus::Cancelled) => TurnResult::Stopped,
-        // Sent with no record of the typing: the turn cannot be told apart.
-        Some(SendStatus::Unknown { .. } | SendStatus::Sent { .. }) => TurnResult::unknown(),
+        Some(SendStatus::Sent { .. }) => {
+            // The typing step writes its record before the first byte and the row turns Sent
+            // only after the last, so a record read before the row may predate its typing. Read
+            // it again: a typed record is the typed path's to settle.
+            let id = record.request_id.clone();
+            let typed = tracker
+                .read(move |store| store.get(&id).is_some_and(|held| held.typed.is_some()))
+                .await
+                .map_err(|error| {
+                    reference_chat_scope(ScopeErrorCode::OperationOutcomeUnknown, error.to_string())
+                })?;
+            if typed {
+                return Ok(TurnResult::Running);
+            }
+            // Sent with no record of the typing at all: the turn cannot be told apart.
+            TurnResult::unknown()
+        }
+        Some(SendStatus::Unknown { .. }) => TurnResult::unknown(),
         _ if gone => exit_result(false, false),
         Some(SendStatus::Queued { .. } | SendStatus::Dispatching { .. }) => {
             return Ok(TurnResult::Running)

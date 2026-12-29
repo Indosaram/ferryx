@@ -1211,8 +1211,8 @@ async fn human_draft_holds_submits_and_override_releases_exactly_once() {
     );
     assert!(writer.writes.lock().unwrap().is_empty());
 
-    // The operator override clears the draft: one release edge, then the same request id types once.
-    queue.clear_draft_override(session);
+    // An explicit Escape key clears the draft: one release edge, then the same request id types once.
+    queue.observe_human_key_frame(session, b"\x1b");
     assert_eq!(queue.draft_disposition(session), DraftDisposition::Empty);
     assert_eq!(
         *edges.lock().unwrap(),
@@ -1312,7 +1312,7 @@ async fn injected_enters_under_the_pane_step_never_land_on_a_draft() {
     for (actor, bytes) in script {
         match actor {
             "human" => queue.observe_human_input(session, bytes),
-            "override" => queue.clear_draft_override(session),
+            "override" => queue.observe_human_key_frame(session, b"\x1b"),
             _ => {
                 let sink = Arc::clone(&pty);
                 let observer = Arc::clone(&queue);
@@ -1526,7 +1526,7 @@ async fn send_queue_holds_scheduled_send_and_inbox_mail_behind_a_draft() {
         "nothing is typed while the draft is held"
     );
 
-    queue.clear_draft_override(session);
+    queue.observe_human_key_frame(session, b"\x1b");
     worker.note_draft_edge(session, false);
     for _ in 0..4 {
         worker

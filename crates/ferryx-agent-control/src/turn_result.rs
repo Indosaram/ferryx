@@ -462,20 +462,27 @@ impl TurnResultStore {
             .collect()
     }
 
-    /// Records a request before its message is typed, or queued to be typed. The same id with
-    /// different text is a conflict only on the same pane or a spawn still without one. The same
-    /// delivery again is left alone; any other delivery replaces the record. Returns what was held before, for [`Self::restore`].
+    /// Records a request before its message is typed, or queued to be typed. One request id is
+    /// one message: the same id with different text is always a conflict, and so is the same text
+    /// for another pane once it was (or may have been) typed. The same message again is left
+    /// alone; a message that was never typed may move to the pane that replaced its own. Returns
+    /// what was held before, for [`Self::restore`].
     pub fn record(&mut self, mut record: TurnRecord) -> Result<Option<TurnRecord>, TurnStoreError> {
         let previous = self.records.get(&record.request_id).cloned();
-        if let Some(existing) = previous.as_ref().filter(|held| held.text != record.text) {
-            if existing.session_id.is_empty() || existing.session_id == record.session_id {
+        if let Some(existing) = &previous {
+            let other_pane = !existing.session_id.is_empty()
+                && !record.session_id.is_empty()
+                && existing.session_id != record.session_id;
+            if existing.text != record.text || (other_pane && existing.typed.is_some()) {
                 return Err(TurnStoreError::RequestConflict);
             }
-        } else if let Some(existing) = &previous {
             let unnamed = record.session_id.is_empty() && !existing.session_id.is_empty();
+            // Queued again (a drain that runs once more, inbox mail asked for again), or typed
+            // again: what is held already stands for it.
             let again = existing.session_id == record.session_id
                 && (existing.typed.is_some()
-                    || (existing.settled.is_some() && record.typed.is_none()));
+                    || existing.settled.is_some()
+                    || record.typed.is_none());
             if unnamed || again {
                 return Ok(previous);
             }
@@ -488,13 +495,13 @@ impl TurnResultStore {
         Ok(previous)
     }
 
-    /// Names the pane of a record written before its pane existed. A pane other than the one the
-    /// record names starts it over.
+    /// Names the pane of a record written before its pane existed. A message that was never typed
+    /// starts over on the pane named now; one that was (or may have been) typed keeps its pane.
     pub fn attach(&mut self, request_id: &str, session_id: &str) -> Result<(), TurnStoreError> {
         let Some(held) = self.records.get(request_id) else {
             return Ok(());
         };
-        if held.session_id == session_id {
+        if held.session_id == session_id || held.typed.is_some() {
             return Ok(());
         }
         let mut record = held.clone();
@@ -1064,23 +1071,75 @@ mod tests {
         assert!(reloaded.unpublished().is_empty());
     }
 
+    fn typed(mut held: TurnRecord) -> TurnRecord {
+        held.typed = Some(TypedTurn {
+            instance: "run-1".into(),
+            cursor: 0,
+            typed_at_ms: 1,
+            confirmed: true,
+            busy: false,
+            conversation_id: None,
+            transcript_path: None,
+            started: false,
+            ended: false,
+        });
+        held
+    }
+
     #[test]
-    fn only_different_text_conflicts_and_a_new_pane_replaces_the_record() {
+    fn one_request_id_is_one_message_on_every_pane() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut store = TurnResultStore::open(dir.path().join("turns.json")).expect("open");
         store.record(record("r", "s", "hi")).expect("record");
         store.settle("r", TurnResult::Stopped).expect("settle");
-        assert!(matches!(
-            store.record(record("r", "s", "other")),
-            Err(TurnStoreError::RequestConflict)
-        ));
+        // Different text is a conflict on the same pane and on any other.
+        for pane in ["s", "t", ""] {
+            assert!(matches!(
+                store.record(record("r", pane, "other")),
+                Err(TurnStoreError::RequestConflict)
+            ));
+        }
         store.record(record("r", "s", "hi")).expect("same delivery");
         assert!(store.get("r").expect("held").settled.is_some());
         store.record(record("r", "", "hi")).expect("spawn retry");
         assert_eq!(store.get("r").expect("held").session_id, "s");
-        store.record(record("r", "t", "changed")).expect("new pane");
+        // Never typed: the same message may go to the pane that replaced its own.
+        store.record(record("r", "t", "hi")).expect("replacement pane");
         let held = store.get("r").expect("held");
         assert_eq!((held.session_id.as_str(), &held.settled), ("t", &None));
+    }
+
+    #[test]
+    fn a_typed_message_never_moves_to_another_pane() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut store = TurnResultStore::open(dir.path().join("turns.json")).expect("open");
+        store.record(typed(record("r", "s", "hi"))).expect("typed");
+        assert!(matches!(
+            store.record(typed(record("r", "t", "hi"))),
+            Err(TurnStoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            store.record(record("r", "t", "hi")),
+            Err(TurnStoreError::RequestConflict)
+        ));
+        store.attach("r", "t").expect("attach");
+        assert_eq!(store.get("r").expect("held").session_id, "s");
+        // The same message queued again on its own pane keeps what is held.
+        store.record(record("r", "s", "hi")).expect("again");
+        assert!(store.get("r").expect("held").typed.is_some());
+    }
+
+    #[test]
+    fn mail_asked_for_again_keeps_its_first_alias() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut store = TurnResultStore::open(dir.path().join("turns.json")).expect("open");
+        let mut first = record("r", "s", "answer");
+        first.alias = Some("mail-1".into());
+        store.record(first).expect("queued");
+        let mut again = record("r", "s", "answer");
+        again.alias = Some("mail-2".into());
+        store.record(again).expect("dispatched again");
+        assert_eq!(store.get("r").expect("held").alias.as_deref(), Some("mail-1"));
     }
 
     #[test]

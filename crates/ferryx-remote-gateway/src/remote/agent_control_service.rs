@@ -3438,7 +3438,9 @@ async fn team_scheduled_send(
             let queue = team.worker.store().clone();
             let queued =
                 team_blocking(move || queue.get(&request_id).map_err(queue_scope_error)).await;
-            // A row for another message means this one was refused: its record goes back.
+            // One request id is one message (the turn store and the queue both refuse the same id
+            // with other text), so the row under this id, if any, is this message: then it still
+            // types and its record stays. No row means nothing was queued: the record goes back.
             let ours = |row: &crate::agent_control::send_queue::QueuedSend| {
                 row.session_id == session_id && row.text == text
             };
@@ -3454,8 +3456,8 @@ async fn team_scheduled_send(
     Ok(serde_json::json!({ "requestId": row.request_id, "delivery": row.status.canonical() }))
 }
 
-/// Resolves a send held with an unknown outcome and drops the pane's unknown draft. Types
-/// nothing; sends held behind the draft are drained.
+/// Resolves a send held with an unknown outcome. Types nothing, and leaves the pane's input box
+/// to the draft tracker (a real draft is never cleared); sends held behind it are drained.
 async fn team_clear_unknown_draft(
     state: &Arc<RemoteGatewayState>,
     payload: ferryx_agent_control_proto::ClearUnknownDraftPayload,
@@ -3481,9 +3483,6 @@ async fn team_clear_unknown_draft(
             .map_err(queue_scope_error)
     })
     .await?;
-    reference_chat_runtime()
-        .input
-        .clear_draft_override(&payload.session_id);
     team.worker.poke(&payload.session_id);
     Ok(serde_json::json!({
         "cleared": true,
