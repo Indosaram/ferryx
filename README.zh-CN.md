@@ -230,19 +230,9 @@ cd src-tauri && cargo tauri dev
 </details>
 
 <details>
-<summary>智能体运行时（mhc + bun）与离线/Windows 打包</summary>
+<summary>机器人使用的智能体</summary>
 
-hub 通过 [mhc](https://github.com/Indosaram/mhc) 运行 Slack、定时任务和判定轮次，而 mhc 的 eval 和 bash 工具需要 [bun](https://github.com/oven-sh/bun)。它们的版本和 sha256 固定在 `src-tauri/resources/mhc/pin.json` 中。macOS 和 Linux 安装包不内置这两者：`ferryx hub setup` 会下载并校验固定版本，安装到 `~/.ferryx/hub/runtime/mhc/`。Windows 安装包则内置两者，因为 Microsoft Store 禁止应用自行下载可执行文件。
-
-如需内置打包（Windows 发行版、离线包），一条命令即可从公开的 GitHub 发行版下载两者，校验 mhc 的 minisign 签名和两个文件的 sha256，然后放入已被 gitignore 的 `src-tauri/resources/mhc/payload/<target triple>/`：
-
-```bash
-bun scripts/fetch-mhc.mjs
-```
-
-该命令是幂等的：已存在且校验通过的下载会被跳过。`--target <triple>` 可为其他平台获取。Windows 发行构建会运行它；离线包可通过 `cargo tauri build --config src-tauri/tauri.offline-mhc.conf.json` 运行。开发构建不需要它。hub 依次使用设置了的 `FERRYX_HUB_MHC_BIN`、运行中可执行文件旁内置的 mhc、已安装的运行时，最后是 PATH 中的 `mhc`。
-
-`bun scripts/bump-mhc.mjs` 会在用固定的 minisign 公钥校验后将 pin 更新到最新 mhc 发行版（`--check` 可报告是否落后）。发行版的 `prepare` 步骤会拒绝 pin 落后于最新 mhc 发行版的提交；详见[本地发行运行手册](docs/releases/LOCAL_RELEASE_RUNBOOK.md)。
+Ferryx 不内置也不下载智能体。机器人运行你电脑上已安装的智能体：PATH 中的 [mhc](https://github.com/Indosaram/mhc)，否则依次为 `omo`、`senpi` 或 `pi`。请自行安装、登录并更新它。如需指定程序，请在机器人的设置中填写其路径；若 mhc 不在 PATH 中，可用 `FERRYX_HUB_MHC_BIN` 指定。
 
 </details>
 

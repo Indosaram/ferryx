@@ -70,7 +70,7 @@ describe("supervisorErrorMessage", () => {
     ["MEMORY_REFUSED"],
     ["MHC_QUOTA", "MHC_BUDGET"],
     ["MHC_AUTH"],
-    ["MHC_MISSING_EXECUTABLE", "MHC_INSTALL_FAILED"],
+    ["MHC_MISSING_EXECUTABLE"],
     // The rest of each family shares one sentence.
     ["MHC_TIMEOUT", "MHC_PROVIDER", "MHC_TRANSPORT_LOST", "MHC_CAPABILITY_MISSING"],
     ["MEMORY_SOMETHING_NEW"],

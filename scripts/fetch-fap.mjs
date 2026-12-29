@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { extractZip, hostTriple, pruneOthers, sha256, verifyBunArchive } from "./fetch-mhc.mjs";
+import { extractZip, hostTriple, pruneOthers, sha256, verifyBunArchive } from "./lib/pinned-archive.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const FAP_RESOURCE_DIR = join(REPO_ROOT, "src-tauri", "resources", "fap");

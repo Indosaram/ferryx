@@ -212,7 +212,7 @@ async fn project_items_serves_every_live_state_and_no_other() {
     assert_eq!(items, live);
 }
 
-/// The engine stand-in answers a teach and a correction the way the pinned mhc 2026.11.x
+/// The engine stand-in answers a teach and a correction the way mhc 2026.11.x
 /// does: the new receipt is `persisted` (its commit is what settles it), a correction's
 /// answer carries the replaced receipt as `corrected`. Nothing here writes a state; the
 /// rows under test are exactly what `memory.rs` stores from these answers.

@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use super::core_tools::{self, Grants, IssuedTools};
 use super::fap_host::{CoreHost, FapHost, FapHostConfig, ListedModel, MCP_UNSUPPORTED};
-use super::harness_bins::{load_bins, save_bins, BUNDLED_BIN};
+use super::harness_bins::{load_bins, save_bins};
 use super::orchestration::{AgentAccounts, AgentHost, McpServer, RunEnd, RunEvent, RunRequest};
 use super::pane_context::{project_pictures, task_lines};
 use super::session_tools::FleetSource;
@@ -1491,7 +1491,6 @@ const DEFAULT_CORE: &str = include_str!("default_core.json");
 #[derive(Deserialize)]
 struct DefaultCore {
     settings: CoreSettings,
-    bins: BTreeMap<String, String>,
 }
 
 fn shipped() -> Result<DefaultCore> {
@@ -1499,41 +1498,26 @@ fn shipped() -> Result<DefaultCore> {
         .map_err(|error| HubError::message(format!("the shipped core setting: {error}")))
 }
 
-/// The owner's own program per harness; the ones that come with the app are not his.
-pub async fn owner_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
-    let mut bins = load_bins(pool).await?;
-    bins.retain(|_, bin| bin != BUNDLED_BIN);
-    Ok(bins)
-}
-
-/// Sets the owner's program for `harness`; `None` goes back to the one that comes with the app,
-/// or to the one its driver finds.
+/// Sets the owner's program for `harness`; `None` goes back to the one found on this computer.
 pub async fn set_owner_bin(
     pool: &SqlitePool,
     harness: &str,
     program: Option<String>,
 ) -> Result<()> {
     let mut bins = load_bins(pool).await?;
-    match program.or(shipped()?.bins.remove(harness)) {
+    match program {
         Some(program) => bins.insert(harness.to_owned(), program),
         None => bins.remove(harness),
     };
     save_bins(pool, &bins).await
 }
 
-/// Writes the shipped core setting where the owner has none; a binary he registered stays.
+/// Writes the shipped core setting where the owner has none.
 async fn write_default(pool: &SqlitePool) -> Result<()> {
     if load_settings(pool).await?.is_some() {
         return Ok(());
     }
-    let default = shipped()?;
-    let mut bins = load_bins(pool).await?;
-    for (harness, bin) in default.bins {
-        bins.entry(harness).or_insert(bin);
-    }
-    save_bins(pool, &bins).await?;
-    // Last, so an interrupted write is done again at the next start.
-    save_settings(pool, &default.settings).await
+    save_settings(pool, &shipped()?.settings).await
 }
 
 /// Starts one hub generation's harness host and core conversation in `data_dir`, and returns the

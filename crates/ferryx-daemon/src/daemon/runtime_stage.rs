@@ -19,9 +19,9 @@
 //! - Linux: `<root>/<key>/ferryx` (source: the AppImage path when running from one).
 //! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
 //!
-//! Next to the executable, every generation also carries a copy of the app's bundled mhc payload
-//! (`<key>/mhc/<triple>`) and of its Bun and fap-drivers (`<key>/fap/<triple>`), so the staged
-//! daemon never reaches back into the app install for them.
+//! Next to the executable, every generation also carries a copy of the app's bundled Bun and
+//! fap-drivers (`<key>/fap/<triple>`), so the staged daemon never reaches back into the app install
+//! for them.
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -368,23 +368,6 @@ pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, Ru
     {
         // The running process is the app being staged (or a staged generation of it); an AppImage
         // `source_exe` sits outside its mounted image, so look next to the live executable first.
-        let bundled_mhc = std::env::current_exe()
-            .ok()
-            .and_then(|exe| ferryx_hub::meta::supervisor::bundled_mhc_dir_near(&exe))
-            .or_else(|| ferryx_hub::meta::supervisor::bundled_mhc_dir_near(source_exe));
-        match bundled_mhc {
-            Some(mhc) => {
-                if let Err(error) = ensure_bundled_mhc(&generation, &mhc) {
-                    tracing::warn!(%error, generation = %staged.key, "Could not stage the bundled mhc; hub turns from this daemon fall back to mhc on PATH");
-                }
-            }
-            None => {
-                tracing::info!(source = %source_exe.display(), "No bundled mhc next to the daemon source; hub turns use mhc on PATH");
-            }
-        }
-    }
-    #[cfg(feature = "hub")]
-    {
         let bundled_fap = std::env::current_exe()
             .ok()
             .and_then(|exe| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(&exe))
@@ -615,43 +598,17 @@ pub fn ensure_ffmpeg(
     result
 }
 
-/// Copies this platform's bundled mhc payload (`<mhc>/<host triple>`: the mhc release folder and
-/// the bun it needs) into `<generation>/mhc/<host triple>` unless it is already there, so the
-/// staged daemon's hub keeps its mhc when the app is replaced. Files are hard-linked when the
-/// generation shares a volume with the install (the payload is ~300 MB) and copied otherwise.
-/// The copy lands complete (temp dir, then rename) and an existing one is never overwritten.
+/// Copies this platform's bundled Bun and fap-drivers (`<fap>/<host triple>`) into
+/// `<generation>/fap/<host triple>` unless they are already there, so the staged daemon's hub keeps
+/// them when the app is replaced. Files are hard-linked when the generation shares a volume with
+/// the install and copied otherwise. The copy lands complete (temp dir, then rename) and an
+/// existing one is never overwritten.
 #[cfg(feature = "hub")]
-pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeStageError> {
-    ensure_bundled_payload(
-        generation,
-        mhc,
-        ferryx_hub::meta::supervisor::BUNDLED_MHC_DIR,
-        |dir| ferryx_hub::meta::supervisor::bundled_mhc_in(dir).is_some(),
-    )
-}
-
-#[cfg(feature = "hub")]
-/// [`ensure_bundled_mhc`] for the bundled Bun and fap-drivers (`<generation>/fap/<host triple>`).
 pub fn ensure_bundled_fap(generation: &Path, fap: &Path) -> Result<(), RuntimeStageError> {
-    ensure_bundled_payload(
-        generation,
-        fap,
-        ferryx_hub::supervisor::fap_assets::BUNDLED_FAP_DIR,
-        |dir| ferryx_hub::supervisor::fap_assets::fap_assets_in(dir).is_some(),
-    )
-}
-
-#[cfg(feature = "hub")]
-/// Stages `<payload>/<host triple>` as `<generation>/<name>/<host triple>`; `present` says whether
-/// a payload dir already holds a whole runtime.
-fn ensure_bundled_payload(
-    generation: &Path,
-    payload: &Path,
-    name: &str,
-    present: fn(&Path) -> bool,
-) -> Result<(), RuntimeStageError> {
+    use ferryx_hub::supervisor::fap_assets::{fap_assets_in, BUNDLED_FAP_DIR};
+    let present = |dir: &Path| fap_assets_in(dir).is_some();
     let triple = ferryx_hub::meta::supervisor::host_triple();
-    let parent = generation.join(name);
+    let parent = generation.join(BUNDLED_FAP_DIR);
     let destination = parent.join(triple);
     if present(&parent) {
         return Ok(());
@@ -663,7 +620,7 @@ fn ensure_bundled_payload(
         std::process::id(),
         NEXT_TMP.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = link_or_copy_tree(&payload.join(triple), &tmp)
+    let result = link_or_copy_tree(&fap.join(triple), &tmp)
         .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
         .and_then(|()| match fs::rename(&tmp, &destination) {
             Ok(()) => sync_dir(&parent).map_err(io_error(format!("sync {}", parent.display()))),

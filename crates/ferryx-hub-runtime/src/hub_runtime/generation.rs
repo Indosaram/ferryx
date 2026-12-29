@@ -705,10 +705,9 @@ pub async fn spawn_generation(
             }
         }),
     ));
-    // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
-    // the background; then mhc's resolved models are recorded for the setup status.
+    // The models the owner's mhc resolves to are recorded for the hub dashboard.
     tasks.push(ferryx_foundation::task::spawn(
-        ferryx_hub::running_bot::carry(setup::ensure_runtime_on_start(launch.hub.pool.clone())),
+        ferryx_hub::running_bot::carry(setup::record_mhc_models(launch.hub.pool.clone())),
     ));
     // An installation set up before the hub knew its Slack owner moves its local owner identity
     // to the Slack owner, so the owner's Slack messages reach the supervisor after an upgrade.

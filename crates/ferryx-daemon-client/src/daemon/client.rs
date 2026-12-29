@@ -1515,8 +1515,6 @@ const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
 /// and let the daemon report the outcome. Matches the CLI's `GOAL_CLI_TIMEOUT`.
 const SUPERVISOR_GOAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-/// Setup run: the import turn plus, on the first macOS/Linux run, the agent runtime download.
-const SUPERVISOR_SETUP_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// An owner vault operation blocks on OS presence (the broker's approval and presence budgets
 /// are 120 s), so the default 15 s would abandon a confirmation the owner is still answering.
@@ -1623,15 +1621,11 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // import off mid-turn. The hub aborts that turn when this client hangs up, which left the
         // durable ingest session in waiting_human/interrupted_run and every later prompt timed
         // out (todo12 root cause). 180 s is the budget the other long supervisor actions use:
-        // ~7x the measured import turn, still under the hub's own turn ceiling. On macOS and Linux the
-        // first run also downloads the agent runtime (mhc + bun, about 120 MB; mhc_install.rs),
-        // and hanging up cancels that install, so a slow link would never finish it: the run
-        // gets SUPERVISOR_SETUP_RUN_TIMEOUT. A stalled download still fails on its own read
-        // timeout long before that.
+        // ~7x the measured import turn, still under the hub's own turn ceiling.
         DaemonRequest::SupervisorSetup {
             request: crate::daemon::protocol::SupervisorSetupAction::Run { .. },
             ..
-        } => SUPERVISOR_SETUP_RUN_TIMEOUT,
+        } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
@@ -8088,7 +8082,7 @@ mod forwarded_timeout_tests {
                 request: Box::new(run),
             },
         };
-        assert_eq!(request_timeout(&forwarded), SUPERVISOR_SETUP_RUN_TIMEOUT);
+        assert_eq!(request_timeout(&forwarded), SUPERVISOR_GOAL_REQUEST_TIMEOUT);
     }
 }
 

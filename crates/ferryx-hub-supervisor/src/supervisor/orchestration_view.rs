@@ -732,7 +732,7 @@ pub async fn view(
         "limits": limits.into_iter().map(|(harness, account, max)| json!({
             "harnessId": pane_agent(&harness), "accountId": account, "maxRunning": max,
         })).collect::<Vec<_>>(),
-        "bins": core_agent::owner_bins(pool).await?.into_iter().map(|(harness, path)| json!({
+        "bins": super::harness_bins::load_bins(pool).await?.into_iter().map(|(harness, path)| json!({
             "harnessId": pane_agent(&harness), "path": path,
         })).collect::<Vec<_>>(),
         "projects": project_entries,
@@ -966,10 +966,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_owner_s_program_is_a_file_here_and_clearing_it_restores_the_shipped_one() {
+    async fn the_owner_s_program_is_a_file_here_and_clearing_it_leaves_none() {
         let pool = fixture().await;
-        let shipped = "omo-compatible";
-        let harnesses = [harness("a", false), harness(shipped, true)];
+        let core = "omo-compatible";
+        let harnesses = [harness("a", false), harness(core, true)];
         let set = |harness: &str, path: Option<&str>| OwnerChange::Bin {
             harness_id: harness.into(),
             path: path.map(Into::into),
@@ -985,7 +985,7 @@ mod tests {
                 .await
                 .is_err());
         }
-        for id in ["a", shipped] {
+        for id in ["a", core] {
             apply(
                 &pool,
                 &SupervisorRuntime::new(),
@@ -1000,15 +1000,13 @@ mod tests {
             answer["bins"][0],
             json!({"harnessId": "a", "path": program})
         );
-        for id in ["a", shipped] {
+        for id in ["a", core] {
             apply(&pool, &SupervisorRuntime::new(), set(id, None), &harnesses)
                 .await
                 .unwrap();
         }
         let answer = view(&pool, Ok(harnesses.to_vec())).await.unwrap();
         assert_eq!(answer["bins"], json!([]));
-        let left = crate::supervisor::harness_bins::load_bins(&pool).await.unwrap();
-        assert_eq!(left.keys().collect::<Vec<_>>(), [shipped]);
     }
 
     #[tokio::test]

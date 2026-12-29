@@ -272,8 +272,7 @@ fn a_goal_approval_outlasts_the_turn_start_wait_and_other_requests_keep_fifteen_
 }
 
 #[test]
-fn a_supervisor_setup_run_outlasts_the_import_turn_and_runtime_download_and_status_keeps_fifteen_seconds(
-) {
+fn a_supervisor_setup_run_outlasts_the_import_turn_and_status_keeps_fifteen_seconds() {
     use crate::daemon::protocol::SupervisorSetupAction;
     let run = DaemonRequest::SupervisorSetup {
         request: SupervisorSetupAction::Run {
@@ -282,7 +281,7 @@ fn a_supervisor_setup_run_outlasts_the_import_turn_and_runtime_download_and_stat
         },
         supervisor_id: None,
     };
-    assert_eq!(request_timeout(&run), std::time::Duration::from_secs(1200));
+    assert_eq!(request_timeout(&run), std::time::Duration::from_secs(180));
     // The import turn is a whole model turn; the old 15 s default cut it off mid-turn.
     assert!(request_timeout(&run) > std::time::Duration::from_secs(15));
     let projects_only = DaemonRequest::SupervisorSetup {
@@ -294,7 +293,7 @@ fn a_supervisor_setup_run_outlasts_the_import_turn_and_runtime_download_and_stat
     };
     assert_eq!(
         request_timeout(&projects_only),
-        std::time::Duration::from_secs(1200)
+        std::time::Duration::from_secs(180)
     );
     let status = DaemonRequest::SupervisorSetup {
         request: SupervisorSetupAction::Status,

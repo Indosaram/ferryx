@@ -47,8 +47,8 @@ async fn job_agent(pool: &SqlitePool) -> Result<Option<String>> {
 }
 
 /// The harness id and program of the agent jobs run on, for a script that calls an agent: the
-/// owner's program for it (or the bundled runtime) when one is registered, else the agent's
-/// command on the hub's PATH. It reads only the saved choice and the registered programs, so it
+/// owner's program for it, or the shipped program installed on this computer (mhc on PATH), else
+/// the agent's command on the hub's PATH; nothing is downloaded. It reads only the saved choice and the registered programs, so it
 /// does not wait for any agent host. The harness id is the one scripts were written against
 /// ([`ferryx_hub_proto::harness::host_harness`]).
 pub async fn job_program(pool: &SqlitePool) -> Option<(String, String)> {

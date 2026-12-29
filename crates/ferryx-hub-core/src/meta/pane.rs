@@ -14,7 +14,7 @@ impl SupervisorPanePreset {
             title: "supervisor".into(),
             cwd,
             command: if command.is_empty() {
-                super::supervisor::supervisor_pane_command()
+                vec![super::supervisor::mhc_bin()]
             } else {
                 command
             },

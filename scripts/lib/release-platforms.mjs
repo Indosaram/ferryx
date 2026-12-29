@@ -1467,9 +1467,6 @@ $ffmpegPayload = Join-Path $sourceDir '${FFMPEG_PAYLOAD_REL}/x86_64-pc-windows-m
 $env:FFMPEG_DIR = Join-Path $ffmpegPayload 'sdk'
 $nsisConfig = Get-Content -LiteralPath (Join-Path $ffmpegPayload 'tauri.ffmpeg.conf.json') -Raw | ConvertFrom-Json
 $nsisConfig | Add-Member -NotePropertyName build -NotePropertyValue ([PSCustomObject]@{ beforeBuildCommand = '' }) -Force
-# Windows packages ship the verified mhc + bun (the Microsoft Store forbids downloading executables):
-# the same resource tauri.offline-mhc.conf.json adds, merged into the NSIS overlay.
-$nsisConfig.bundle.resources | Add-Member -NotePropertyName 'resources/mhc/payload' -NotePropertyValue 'mhc' -Force
 $nsisConfigPath = Join-Path $workspace 'tauri.nsis.ffmpeg.conf.json'
 [System.IO.File]::WriteAllText($nsisConfigPath, ($nsisConfig | ConvertTo-Json -Depth 10))
 # The FerryxMic driver ships only from the verified Microsoft-signed package; without one the
@@ -1527,7 +1524,6 @@ Remove-Item -LiteralPath (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recu
 Copy-Item -LiteralPath $ghosttyDir -Destination (Join-Path $sourceDir 'src-tauri/vendor/ghostty') -Recurse
 node (Join-Path $sourceDir 'scripts/sync-version.mjs') --tag ${quotePowerShell(plan.tag)}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun install --cwd (Join-Path $sourceDir 'ui') --frozen-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-bun (Join-Path $sourceDir 'scripts/fetch-mhc.mjs') --target x86_64-pc-windows-msvc --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${enginePrelude}${targetLock}${foreignWait}${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
 ${targetDirCode}
 $env:SOURCE_DATE_EPOCH = ${quotePowerShell(String(plan.sourceDateEpoch))}
@@ -1580,7 +1576,7 @@ $rdMissing = @($rdStaged | Where-Object { $rdEntries -notcontains $_ })
 if ($rdMissing.Count -gt 0) { throw "The RD client zip is missing: $($rdMissing -join ', ')" }
 if ($rdEntries.Count -ne $rdStaged.Count) { throw "The RD client zip carries $($rdEntries.Count) entries, expected $($rdStaged.Count)" }
 if ((Get-Item -LiteralPath $rdZip).Length -le 0) { throw 'The RD client zip is empty' }
-& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload -BundleMhc
+& (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload
 if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${nsisBuild}${headlessCli}Pop-Location
 $msix = @(Get-ChildItem -Path $outDir -Filter '*.msix' -File)
@@ -1937,9 +1933,9 @@ export function finalizeMacosBundle({
 }
 
 /**
- * Entitlements the committed plist grants a bundled bun runtime (mhc's eval kernel and the fap-drivers host): JavaScriptCore
+ * Entitlements the committed plist grants a bundled bun runtime (the fap-drivers host): JavaScriptCore
  * needs JIT and unsigned executable memory under the hardened runtime, the same set Oven signs its
- * own release with. Kept in src-tauri/resources/mhc/bun.entitlements.plist.
+ * own release with. Kept in src-tauri/resources/fap/bun.entitlements.plist.
  */
 export const BUN_ENTITLEMENTS = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -1947,18 +1943,18 @@ export const BUN_ENTITLEMENTS = resolve(
   "..",
   "src-tauri",
   "resources",
-  "mhc",
+  "fap",
   "bun.entitlements.plist",
 );
 
 /**
  * Per-binary entitlements for a loose Mach-O inside the app: a bundled bun
- * (Contents/Resources/{mhc,fap}/<triple>/bun/bun) gets BUN_ENTITLEMENTS; every other
- * file, including the bundled mhc binaries, is signed without entitlements.
+ * (Contents/Resources/fap/<triple>/bun/bun) gets BUN_ENTITLEMENTS; every other file is signed
+ * without entitlements.
  */
 export function machoEntitlements(appPath, itemPath) {
   const relative = itemPath.slice(appPath.length).replace(/\\/g, "/");
-  return /^\/Contents\/Resources\/(mhc|fap)\/[^/]+\/bun\/bun$/.test(relative) ? BUN_ENTITLEMENTS : null;
+  return /^\/Contents\/Resources\/fap\/[^/]+\/bun\/bun$/.test(relative) ? BUN_ENTITLEMENTS : null;
 }
 
 /** Nested bundles under Contents/Helpers, in a stable order. */
@@ -2646,9 +2642,6 @@ export async function buildHost({
           stdio: "pipe",
         });
 
-        // No mhc payload: macOS packages ship without the supervisor runtime, which
-        // `ferryx hub setup` installs on demand (crates/ferryx-hub-runtime/src/mhc_install.rs). Only Windows
-        // packages and an offline build bundle it (src-tauri/tauri.offline-mhc.conf.json, LOCAL_RELEASE_RUNBOOK.md).
         mkdirSync(cargoTargetDir, { recursive: true });
 
         buildEnv = {

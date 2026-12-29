@@ -133,7 +133,14 @@ function prepareCargoToml(rawContent, version) {
   return lines.join("\n");
 }
 
-export async function syncVersion({ tag, confPath, cargoPath, dryRun = false } = {}) {
+/** The app's own entry in the workspace lock file, which `--locked` builds compare with Cargo.toml. */
+function prepareCargoLock(content, version) {
+  const entry = /(\[\[package\]\]\nname = "ferryx"\nversion = ")[^"]+(")/;
+  if (!entry.test(content)) throw new Error("no ferryx package entry found in Cargo.lock");
+  return content.replace(entry, (_, before, after) => `${before}${version}${after}`);
+}
+
+export async function syncVersion({ tag, confPath, cargoPath, lockPath, dryRun = false } = {}) {
   if (!tag) throw new Error("tag is required");
 
   const version = toAppVersion(tag);
@@ -148,6 +155,10 @@ export async function syncVersion({ tag, confPath, cargoPath, dryRun = false } =
 
   const originalCargo = fs.readFileSync(resolvedCargo, "utf8");
   const newCargo = prepareCargoToml(originalCargo, version);
+
+  // A caller that names its own manifests names its lock file too, or has none.
+  const resolvedLock = lockPath ?? (confPath || cargoPath ? null : resolve(REPO_ROOT, "Cargo.lock"));
+  const newLock = resolvedLock && prepareCargoLock(fs.readFileSync(resolvedLock, "utf8"), version);
 
   if (dryRun) return { version, msixVersion };
 
@@ -192,6 +203,7 @@ export async function syncVersion({ tag, confPath, cargoPath, dryRun = false } =
 
     throw error;
   }
+  if (resolvedLock) fs.writeFileSync(resolvedLock, newLock, "utf8");
 
   return { version, msixVersion };
 }

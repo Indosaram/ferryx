@@ -9,7 +9,7 @@ which one to take. It comes from reading the source of fap-drivers at the pinned
 The bot starts every agent through fap-drivers (`crates/ferryx-hub/src/supervisor/fap_host.rs`).
 On Windows `fap_assets.rs` refuses with `UnsupportedPlatform`, `scripts/fetch-fap.mjs` fetches
 nothing, and setup tells the owner to run the bot on macOS or Linux. The agents are not the
-obstacle: the Windows app already ships `mhc.exe`.
+obstacle: `mhc.exe` runs on Windows.
 
 ## fap-drivers
 
@@ -36,7 +36,7 @@ Paths are under `scripts/src/` in fap-drivers.
 
 | Option | For | Against |
 |---|---|---|
-| **A. A Windows host of our own in Rust (recommended)** | The user installs nothing extra; the bundled mhc works first | Each agent needs its own adapter; a hub restart ends running turns |
+| **A. A Windows host of our own in Rust (recommended)** | The user installs only an agent; mhc works first | Each agent needs its own adapter; a hub restart ends running turns |
 | B. Port fap-drivers | The same agents and behaviour as macOS and Linux | More than 10 files, including security-sensitive file containment. Kept as our patch, it must be redone at every pin bump; accepted upstream, it need not be |
 | C. Run it in WSL | Little change to fap-drivers | The user must install WSL, a distribution and the agents inside it |
 
@@ -61,7 +61,7 @@ been checked; ask before starting, because that would make B the better choice.
 
 ## To check on a real Windows computer
 
-- The pinned mhc runs in RPC mode, and whether its shell tool needs Git Bash.
+- mhc runs in RPC mode, and whether its shell tool needs Git Bash.
 - The core's tool calls (`ferryx.exe core-tools`) work from that shell.
 - Stopping a run leaves no process behind.
 - A signed-in agent completes a command from request to report.

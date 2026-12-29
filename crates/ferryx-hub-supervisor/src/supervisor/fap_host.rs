@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 
 use super::command_guard::{self, RunGuard, GUARD_RUN_ENV};
 use super::fap_assets::{fap_assets, FapAssets, FapAssetsError};
-use super::harness_bins::{current_bins, load_bins, BUNDLED_BIN};
+use super::harness_bins::{current_bins, load_bins};
 use super::orchestration::{
     AgentAccounts, AgentHost, HarnessInfo, McpServer, RunEnd, RunEvent, RunRequest,
 };
@@ -106,23 +106,31 @@ impl FapHostConfig {
     }
 }
 
+/// What the shipped data says about one harness.
+#[derive(Debug, Deserialize)]
+pub(super) struct ShippedHarness {
+    usage: String,
+    /// The program looked for on this computer before the driver looks for its own.
+    #[serde(default)]
+    pub(super) program: Option<String>,
+}
+
+pub(super) fn shipped_harnesses() -> Result<BTreeMap<String, ShippedHarness>> {
+    #[derive(Deserialize)]
+    struct Shipped {
+        harnesses: BTreeMap<String, ShippedHarness>,
+    }
+    serde_json::from_str::<Shipped>(SHIPPED)
+        .map(|shipped| shipped.harnesses)
+        .map_err(|error| failure("HARNESS_HOST_FAILED", format!("the shipped data: {error}")))
+}
+
 /// The harnesses the shipped data marks `usage: "session_total"`; the event protocol itself does
 /// not say which kind of amount a driver reports.
 fn session_total_harnesses() -> Result<HashSet<String>> {
-    #[derive(Deserialize)]
-    struct Shipped {
-        harnesses: BTreeMap<String, Reports>,
-    }
-    #[derive(Deserialize)]
-    struct Reports {
-        usage: String,
-    }
-    let shipped: Shipped = serde_json::from_str(SHIPPED)
-        .map_err(|error| failure("HARNESS_HOST_FAILED", format!("the shipped data: {error}")))?;
-    Ok(shipped
-        .harnesses
+    Ok(shipped_harnesses()?
         .into_iter()
-        .filter(|(_, reports)| reports.usage == "session_total")
+        .filter(|(_, shipped)| shipped.usage == "session_total")
         .map(|(id, _)| id)
         .collect())
 }
@@ -141,18 +149,20 @@ async fn turn_amount(totals: &Path, thread: &str, total: u64) -> std::io::Result
     Ok(total.checked_sub(last).unwrap_or(total))
 }
 
-/// The model the owner configured in the agent settings, which only the bundled runtime reads.
-async fn bundled_default_model(pool: &SqlitePool, harness: &str) -> Option<String> {
-    let bins = match load_bins(pool).await {
-        Ok(bins) => bins,
-        Err(error) => {
+/// The model the owner configured in the agent settings, which the shipped program reads; a
+/// binary the owner set has its own.
+async fn shipped_default_model(pool: &SqlitePool, harness: &str) -> Option<String> {
+    let (bins, shipped) = match (load_bins(pool).await, shipped_harnesses()) {
+        (Ok(bins), Ok(shipped)) => (bins, shipped),
+        (Err(error), _) | (_, Err(error)) => {
             tracing::warn!(harness, %error, "the harness binaries were not read");
             return None;
         }
     };
-    if bins.get(harness).map(String::as_str) != Some(BUNDLED_BIN) {
+    if bins.contains_key(harness) {
         return None;
     }
+    shipped.get(harness)?.program.as_ref()?;
     let settings = crate::meta::supervisor::agent_dir()?.join("settings.json");
     let (provider, model) = crate::model_policy::configured_default(&settings).await?;
     Some(format!("{provider}/{model}"))
@@ -862,7 +872,7 @@ impl CoreHost for FapHost {
     }
 
     async fn default_model(&self, harness: &str) -> Option<String> {
-        bundled_default_model(&self.config.pool, harness).await
+        shipped_default_model(&self.config.pool, harness).await
     }
 
     async fn program(&self, harness: &str) -> Option<String> {
