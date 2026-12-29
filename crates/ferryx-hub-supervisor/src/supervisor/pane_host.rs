@@ -183,6 +183,8 @@ pub enum TurnOutcome {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// The pane closed before the turn settled: its outcome cannot be known.
+    PaneGone,
 }
 
 impl TurnOutcome {
@@ -255,11 +257,41 @@ pub trait PaneHost: Send + Sync {
     /// The result of the message `request_id`.
     async fn turn_result(&self, request_id: &str) -> Result<TurnOutcome, PaneError>;
 
+    /// Waits for the message `request_id` in the pane `session_id` to settle, woken by the
+    /// daemon's agent events (no polling): its outcome, [`TurnOutcome::PaneGone`] once the pane
+    /// closed, or [`TurnOutcome::Running`] when `timeout` passed first.
+    async fn wait_result(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<TurnOutcome, PaneError>;
+
     /// The agent's interrupt key: ends the running turn, leaves the pane.
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError>;
 
     /// Ends the pane and its process.
     async fn close(&self, session_id: &str) -> Result<(), PaneError>;
+}
+
+static INSTALLED: Mutex<Option<Arc<PaneLauncher>>> = Mutex::new(None);
+
+/// Makes `launcher` the one of the running hub generation (`None` at its end). Each generation
+/// installs its own, replacing the previous one.
+pub fn install(launcher: Option<Arc<PaneLauncher>>) {
+    *INSTALLED.lock().unwrap_or_else(PoisonError::into_inner) = launcher;
+}
+
+/// The launcher of the running hub generation; `None` before one is installed and on a computer
+/// that does not hold the supervisor lease, which launches nothing.
+pub fn launcher() -> Option<Arc<PaneLauncher>> {
+    if !crate::holder::is_holder_now() {
+        return None;
+    }
+    INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// What the launcher arms a pane's guard with.

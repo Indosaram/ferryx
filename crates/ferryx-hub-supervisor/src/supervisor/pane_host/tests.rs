@@ -137,6 +137,22 @@ impl PaneHost for FakeHost {
             .unwrap_or(TurnOutcome::Running))
     }
 
+    async fn wait_result(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<TurnOutcome, PaneError> {
+        let state = self.state();
+        if let Some(outcome) = state.results.get(request_id) {
+            return Ok(outcome.clone());
+        }
+        if !state.panes.contains_key(session_id) {
+            return Ok(TurnOutcome::PaneGone);
+        }
+        Ok(TurnOutcome::Running)
+    }
+
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError> {
         let mut state = self.state();
         state
