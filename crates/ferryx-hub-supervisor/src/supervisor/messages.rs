@@ -1438,6 +1438,7 @@ impl Messages {
                 conversation: &conversation,
                 kind: live.kind.instructions(),
                 message: &text,
+                request_id: &next.request_id,
                 compaction,
             },
         )

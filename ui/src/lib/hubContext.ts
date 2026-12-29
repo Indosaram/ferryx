@@ -15,6 +15,14 @@ export function withoutHubContext(text: string): string {
   return text.slice(end + 1 + closing.length).replace(/^(?:\r?\n){1,2}/, "");
 }
 
+/** The message the hub typed this user turn for, from the request line of its block. */
+export function hubRequestId(turn: ReferenceTurn): string | undefined {
+  if (turn.role !== "user") return undefined;
+  const first = turn.parts.find((part) => part.kind === "text");
+  if (!first || first.kind !== "text" || !OPENING.test(first.text)) return undefined;
+  return /^.*\r?\nrequest: (\S+)\r?\n/.exec(first.text)?.[1];
+}
+
 export function turnWithoutHubContext(turn: ReferenceTurn): ReferenceTurn {
   if (turn.role !== "user") return turn;
   const index = turn.parts.findIndex((part) => part.kind === "text");

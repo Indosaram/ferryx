@@ -2,6 +2,7 @@
 // models, then one logo per harness), a search field over every harness, the open harness's models
 // under their provider, and a vertical effort slider on the right. Choosing keeps the panel open.
 import * as SliderPrimitive from "@radix-ui/react-slider";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import { Check, Search, Star, TerminalSquare } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
@@ -20,6 +21,18 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
 };
 
 /** A harness the composer offers, and what its logo is found by. */
+const KO: Readonly<Record<string, string>> = {
+  "Default": "기본",
+  "Effort": "추론 강도",
+  "Favorites": "즐겨찾기",
+  "Choose a harness and model": "에이전트와 모델 선택",
+  "Harnesses": "에이전트",
+  "Search models": "모델 검색",
+  "No models found": "모델이 없습니다",
+  "No starred models yet": "즐겨찾는 모델이 없습니다",
+};
+const tr = (text: string): string => (resolveMailLanguage() === "ko" ? (KO[text] ?? text) : text);
+
 export type PickerHarness = CoreHarnessView & { readonly logo: string };
 
 /** A harness that lists no models offers its default one. */
@@ -63,7 +76,7 @@ export function resolveEffort(model: HarnessModelView | null, picked: string | n
 
 /** How an effort level (spelled as the CLI takes it) reads in the composer; null is the model's own choice. */
 export function effortLabel(effort: string | null): string {
-  return effort === null ? "Default" : (EFFORT_LABELS[effort] ?? effort);
+  return effort === null ? tr("Default") : (EFFORT_LABELS[effort] ?? effort);
 }
 
 export function contextLabel(tokens: number | undefined): string | null {
@@ -98,7 +111,7 @@ type EffortProps = {
 
 function EffortSlider({ efforts, effort, onEffortChange, orientation }: EffortProps & { readonly orientation: "vertical" | "horizontal" }) {
   const vertical = orientation === "vertical";
-  // A level the hub does not know the default of stands in the middle, under the name "Default".
+  // A level the hub does not know the default of stands in the middle, under the name tr("Default").
   const index = effort === null ? Math.floor((efforts.length - 1) / 2) : Math.max(0, efforts.indexOf(effort));
   return (
     <SliderPrimitive.Root
@@ -127,7 +140,7 @@ function EffortSlider({ efforts, effort, onEffortChange, orientation }: EffortPr
         </span>
       </SliderPrimitive.Track>
       <SliderPrimitive.Thumb
-        aria-label="Effort"
+        aria-label={tr("Effort")}
         aria-valuetext={effortLabel(effort)}
         className="block size-5 rounded-full border border-chat-border bg-chat-screen shadow focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       />
@@ -137,7 +150,7 @@ function EffortSlider({ efforts, effort, onEffortChange, orientation }: EffortPr
 
 function EffortOptions({ efforts, effort, onEffortChange }: EffortProps) {
   return (
-    <div role="radiogroup" aria-label="Effort" className="flex flex-wrap gap-1.5">
+    <div role="radiogroup" aria-label={tr("Effort")} className="flex flex-wrap gap-1.5">
       {efforts.map((level) => {
         const active = level === effort;
         return (
@@ -236,7 +249,7 @@ export function SupervisorModelPicker({
       const rows = harnesses.flatMap((harness) =>
         harness.models.filter((model) => favoriteSet.has(favoriteKey(harness.id, model.id))).map((model) => ({ harness, model })),
       );
-      return rows.length > 0 ? [{ key: FAVORITES, title: "Favorites", rows }] : [];
+      return rows.length > 0 ? [{ key: FAVORITES, title: tr("Favorites"), rows }] : [];
     }
     if (open.models.length === 0) {
       return open.available ? [{ key: open.id, title: open.label, rows: [{ harness: open, model: null }] }] : [];
@@ -369,7 +382,7 @@ export function SupervisorModelPicker({
     <div
       ref={panelRef}
       role={mobile ? "region" : "dialog"}
-      aria-label="Choose a harness and model"
+      aria-label={tr("Choose a harness and model")}
       data-testid="chat-model-picker"
       onKeyDown={onKeyDown}
       className={cn(
@@ -382,7 +395,7 @@ export function SupervisorModelPicker({
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <div
           role="group"
-          aria-label="Harnesses"
+          aria-label={tr("Harnesses")}
           className={cn(
             "flex shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-chat-border py-1.5 [scrollbar-width:none]",
             mobile ? "w-14" : "w-10",
@@ -404,8 +417,8 @@ export function SupervisorModelPicker({
             <Search aria-hidden className={cn("shrink-0 text-chat-foreground-tertiary", mobile ? "size-4" : "size-3")} />
             <input
               data-testid="chat-model-search"
-              aria-label="Search models"
-              placeholder="Search models"
+              aria-label={tr("Search models")}
+              placeholder={tr("Search models")}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               className={cn(
@@ -421,7 +434,7 @@ export function SupervisorModelPicker({
               </p>
             ) : sections.length === 0 ? (
               <p className="px-[9px] py-3 text-xs text-chat-foreground-tertiary">
-                {searching ? "No models found" : "No starred models yet"}
+                {searching ? tr("No models found") : tr("No starred models yet")}
               </p>
             ) : null}
             {sections.map((section) => (
@@ -443,14 +456,14 @@ export function SupervisorModelPicker({
               {effortLabel(effort)}
             </div>
             <EffortSlider efforts={efforts} effort={effort} onEffortChange={onEffortChange} orientation="vertical" />
-            <div className="text-xs text-chat-foreground-tertiary">Effort</div>
+            <div className="text-xs text-chat-foreground-tertiary">{tr("Effort")}</div>
           </div>
         ) : null}
       </div>
       {mobile && efforts.length > 1 ? (
         <div data-testid="chat-effort-column" className="flex shrink-0 flex-col gap-2 border-t border-chat-border px-3 py-2.5">
           <div className="flex items-center justify-between text-xs text-chat-foreground-secondary">
-            <span>Effort</span>
+            <span>{tr("Effort")}</span>
             <span aria-live="polite" className="font-semibold text-chat-foreground">
               {effortLabel(effort)}
             </span>

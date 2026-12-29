@@ -35,6 +35,8 @@ export type DecisionFocus = {
 
 /** `/?panel=chat&thread=<threadId>` (push_policy::supervisor_chat_deep_link): the chat panel on
  * that thread. The thread id is opaque; it is only compared, never parsed. */
+const paneLink = (session: string, message: string | null) => `pane:${session}/${message ?? ""}`;
+
 export type ChatLinkTarget = { readonly sessionRef: null; readonly panel: "chat"; readonly threadId: string };
 
 export type DecisionLinkTarget = { readonly sessionRef: string | null; readonly panel?: DeepLinkPanel } | ChatLinkTarget;
@@ -75,6 +77,9 @@ export function parseDecisionLink(raw: string, origin: string = window.location.
   if (url.origin !== origin) return null;
   const panel = url.searchParams.get("panel");
   if (panel === "chat") {
+    const session = url.searchParams.get("session");
+    // A pane session's message travels as the thread the surface is asked to show.
+    if (session) return { sessionRef: null, panel: "chat", threadId: paneLink(session, url.searchParams.get("message")) };
     const threadId = url.searchParams.get("thread");
     return threadId && isThreadId(threadId) ? { sessionRef: null, panel: "chat", threadId } : null;
   }

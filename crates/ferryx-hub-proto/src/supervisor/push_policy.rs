@@ -50,6 +50,18 @@ pub fn session_deep_link(session_ref: &str) -> String {
 pub const SESSION_PANEL_DEEP_LINK: &str = "/?panel=session";
 
 /// The path a supervisor chat push opens: that thread in the chat panel.
+/// A pane session's message.
+pub fn pane_chat_deep_link(session: &str, request_id: &str) -> String {
+    let encode = |value: &str| -> String {
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    };
+    format!(
+        "/?panel=chat&session={}&message={}",
+        encode(session),
+        encode(request_id)
+    )
+}
+
 pub fn supervisor_chat_deep_link(thread_id: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(thread_id.as_bytes()).collect();
     format!("/?panel=chat&thread={encoded}")
