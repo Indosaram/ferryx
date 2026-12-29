@@ -280,11 +280,15 @@ impl AppConversation for RouteAppTurn {
         .map_err(failed)?;
         let reply = spoken::reply(&self.messages, results, &accepted, &origin);
         tokio::pin!(reply);
+        // The watched flag is not held across the awaits below.
+        let owner_stop = |mut stop: tokio::sync::watch::Receiver<bool>| async move {
+            stop.wait_for(|stopped| *stopped).await.map(|_| ())
+        };
         // [`converse`] registered it.
         let settled = match turns::cancelled(&turn_key(request_id)) {
-            Some(mut stop) => tokio::select! {
+            Some(stop) => tokio::select! {
                 settled = &mut reply => settled,
-                Ok(_) = stop.wait_for(|stopped| *stopped) => {
+                Ok(()) = owner_stop(stop) => {
                     self.messages
                         .stop(&accepted.session, &SenderIn::Person(owner))
                         .await

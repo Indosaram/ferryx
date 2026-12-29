@@ -78,7 +78,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::supervisor::core_tools::{Registry, WorkScopeKind, WorkToolRouter};
+    use crate::supervisor::core_tools::Registry;
+    use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
     use crate::supervisor::messages::{Place, Reply, SenderIn, SessionDefaults, Submission};
     use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
     use crate::supervisor::pane_host::TurnOutcome;
