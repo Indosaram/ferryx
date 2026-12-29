@@ -15,7 +15,7 @@ import {
   originLabel,
   recordsByRow,
   sessionStatusText,
-  SUPERVISOR_PANE_IDENTITY,
+  supervisorPaneIdentity,
   supervisorPaneSession,
   supervisorPaneTransport,
 } from "../../lib/supervisorPaneChat";
@@ -63,6 +63,8 @@ export type SupervisorChatSurfaceProps = {
   /** Names the open session for chrome outside the surface. */
   readonly onTitleChange?: (title: string) => void;
   readonly voicePort?: VoiceCallPort | null;
+  /** The machine id of the computer that serves the bot, where the mount knows it. */
+  readonly hostId?: string;
   /** Set while the supervisor holder is unreachable. */
   readonly holderUnavailableReason?: string | null;
   readonly readOnly?: boolean;
@@ -101,6 +103,7 @@ export function SupervisorChatSurface({
   onThreadChange,
   onTitleChange,
   voicePort = null,
+  hostId,
   holderUnavailableReason = null,
   readOnly = false,
   feed = EMPTY_FEED,
@@ -166,6 +169,8 @@ export function SupervisorChatSurface({
   }, [client, pickerOpen]);
 
   const current = sessions.find((session) => session.session === selected) ?? null;
+  const draftHost = hostId ?? client.computer ?? "local";
+  const identity = useMemo(() => supervisorPaneIdentity(draftHost, client.botId), [client.botId, draftHost]);
   const transport = useMemo(() => supervisorPaneTransport(client, selected), [client, selected]);
   const agent = current?.current.agent ?? null;
   const paneSession = useMemo(() => supervisorPaneSession(selected, agent), [agent, selected]);
@@ -426,7 +431,7 @@ export function SupervisorChatSurface({
             visible
             active={active}
             transport={transport}
-            identity={SUPERVISOR_PANE_IDENTITY}
+            identity={identity}
             title={title}
             voicePort={readOnly ? null : voicePort}
             activityState={current?.activity === "working" ? "working" : null}

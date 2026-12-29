@@ -14,8 +14,13 @@ import type { TerminalSession } from "./types";
 
 export const DEFAULT_PANE_SESSION = "default";
 
-/** The holder fills in the real target; these only keep the lane's drafts apart per session. */
-export const SUPERVISOR_PANE_IDENTITY: DesktopChatIdentity = { hostId: "supervisor", ownerId: "supervisor", epoch: "1" };
+/**
+ * The holder fills in the real target. This identity only files the composer's drafts: by the
+ * computer that serves the bot, so that revoking it removes them, and by the bot.
+ */
+export function supervisorPaneIdentity(hostId: string, botId: string | undefined): DesktopChatIdentity {
+  return { hostId, ownerId: `supervisor:${botId ?? "default"}`, epoch: "1" };
+}
 
 export function supervisorPaneSession(session: string, agent: string | null): TerminalSession {
   const id = `supervisor:${session}`;
