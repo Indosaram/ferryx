@@ -232,6 +232,7 @@ impl PaneHost for AgentPanes {
             conversation: pane.thread.clone(),
             prompt_open: pane.prompt_open,
             prompt_id: None,
+            prompt: None,
             compaction: None,
         }))
     }
@@ -360,6 +361,21 @@ impl PaneHost for AgentPanes {
             None if !state.panes.contains_key(session_id) => TurnOutcome::PaneGone,
             None => TurnOutcome::Running,
         })
+    }
+
+    /// A harness thread shows no prompt card ([`PaneReading::prompt`] is never set), so none is
+    /// answered here.
+    async fn answer(
+        &self,
+        _session_id: &str,
+        _prompt: &crate::supervisor::pane_prompt::OpenPrompt,
+        _answer: serde_json::Value,
+        _request_id: &str,
+    ) -> Result<(), PaneError> {
+        Err(PaneError::new(
+            "PROMPT_UNSUPPORTED",
+            "a harness thread has no prompt to answer",
+        ))
     }
 
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError> {

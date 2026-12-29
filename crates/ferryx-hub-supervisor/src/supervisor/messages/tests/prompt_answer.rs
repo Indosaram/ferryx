@@ -1,0 +1,231 @@
+//! Q-1: a question the agent opens during a turn reaches the conversation the turn came from,
+//! and a plain reply there answers it, through the real route over the fake daemon. On the old
+//! route the owner's own turn never posted the question and "1" queued behind the turn that
+//! waited for it, so both waited for ever.
+
+use super::*;
+use crate::supervisor::pane_prompt::OpenPrompt;
+use serde_json::json;
+
+fn question(id: &str, approval: bool) -> OpenPrompt {
+    OpenPrompt {
+        id: id.to_owned(),
+        screen_revision: "r7".to_owned(),
+        title: Some("Choice".to_owned()),
+        question: "Which option do you choose between ALPHA and BETA?".to_owned(),
+        options: vec!["ALPHA".to_owned(), "BETA".to_owned()],
+        custom: None,
+        approval,
+    }
+}
+
+/// The owner's direct messages with the bot on Slack.
+fn dm() -> Origin {
+    Origin {
+        surface: ChannelProvider::messenger("slack"),
+        place: Place::Private,
+        reply: Reply::Messenger { session: owner_dm() },
+    }
+}
+
+fn owner_in(origin: Origin, request_id: &str, text: &str) -> Submission {
+    from(SenderIn::Person(OWNER.to_owned()), request_id, text, origin)
+}
+
+/// Opens `prompt` in the pane that runs the turn of `request_id`, as the agent does.
+async fn open(rig: &Rig, route: &Messages, request_id: &str, prompt: OpenPrompt) -> String {
+    let session = route.message(request_id).await.unwrap().unwrap().session;
+    let pane = rig.sessions.load(&session).await.unwrap().pane.unwrap();
+    let mut state = rig.host.state();
+    let reading = state.panes.get_mut(&pane).unwrap();
+    reading.prompt_open = true;
+    reading.prompt_id = Some(prompt.id.clone());
+    reading.prompt = Some(prompt);
+    pane
+}
+
+fn answers(rig: &Rig) -> Vec<(String, serde_json::Value, String)> {
+    rig.host
+        .state()
+        .prompt_answers
+        .iter()
+        .map(|(_, prompt, answer, request)| (prompt.clone(), answer.clone(), request.clone()))
+        .collect()
+}
+
+async fn posted_to(pool: &SqlitePool, key: &SessionKey, needle: &str) -> usize {
+    outbox(pool)
+        .await
+        .iter()
+        .filter(|(to, text)| *to == key.storage_key() && text.contains(needle))
+        .count()
+}
+
+#[tokio::test]
+async fn a_question_in_a_slack_dm_turn_is_posted_there_and_one_answers_it() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(owner_in(dm(), "q1", "ask me to choose"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(handed_ids(&rig.host), vec!["q1".to_owned()]);
+    open(&rig, &route, "q1", question("p1", false)).await;
+
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(
+        posted_to(&rig.pool, &owner_dm(), "1. ALPHA").await,
+        1,
+        "the card is posted to the DM the turn came from, once: {:?}",
+        outbox(&rig.pool).await
+    );
+
+    let accepted = route.submit(owner_in(dm(), "a1", "1")).await.unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![("p1".to_owned(), json!({"optionIndex": 0}), "a1".to_owned())],
+        "the reply answers the prompt instead of queueing"
+    );
+    assert_eq!(accepted.joined.as_deref(), Some("q1"));
+    assert_eq!(handed_ids(&rig.host), vec!["q1".to_owned()], "nothing queued");
+
+    settle(&route, &rig.host, "q1", finished("You chose ALPHA, done.")).await;
+    assert_eq!(state_of(&route, "q1").await, MessageState::Finished);
+    assert_eq!(state_of(&route, "a1").await, MessageState::Finished);
+    assert_eq!(
+        posted_to(&rig.pool, &owner_dm(), "done.").await,
+        1,
+        "the turn's answer is posted to the DM once"
+    );
+}
+
+#[tokio::test]
+async fn words_that_answer_nothing_stay_a_message_and_steer_never_types_into_the_prompt() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route
+        .submit(owner_in(dm(), "q1", "ask me to choose"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "q1", question("p1", false)).await;
+    route.tick().await.unwrap();
+
+    route
+        .submit(owner_in(dm(), "w1", "what is the weather"))
+        .await
+        .unwrap();
+    route
+        .steer(owner_in(dm(), "w2", "and tomorrow?"))
+        .await
+        .unwrap();
+    assert!(answers(&rig).is_empty());
+    assert!(rig.host.state().steered.is_empty(), "nothing typed into the prompt");
+    assert_eq!(state_of(&route, "w1").await, MessageState::Accepted);
+    assert_eq!(state_of(&route, "w2").await, MessageState::Accepted);
+    assert_eq!(
+        posted_to(&rig.pool, &owner_dm(), "A question is open").await
+            + posted_to(&rig.pool, &owner_dm(), "질문이 열려 있습니다").await,
+        2,
+        "each sender is told a question is open"
+    );
+
+    let steered = route.steer(owner_in(dm(), "a1", "beta")).await.unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![("p1".to_owned(), json!({"optionIndex": 1}), "a1".to_owned())]
+    );
+    assert_eq!(steered.joined.as_deref(), Some("q1"));
+}
+
+#[tokio::test]
+async fn a_member_answers_an_ordinary_question_in_a_channel_but_never_an_approval() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(member_in("C1", "m1", MEMBER)).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "m1", question("p1", false)).await;
+    route.tick().await.unwrap();
+    let channel = SessionKey::new("slack", Some("T1"), "C1", Some("1.0"), "");
+    assert_eq!(posted_to(&rig.pool, &channel, "1. ALPHA").await, 1);
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m2",
+            "2",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![("p1".to_owned(), json!({"optionIndex": 1}), "m2".to_owned())]
+    );
+
+    open(&rig, &route, "m1", question("p2", true)).await;
+    route.tick().await.unwrap();
+    assert_eq!(
+        posted_to(&rig.pool, &channel, "1. ALPHA").await,
+        1,
+        "an approval for someone else shows no card in the channel"
+    );
+    assert_eq!(
+        posted_to(&rig.pool, &channel, "waiting for the owner").await
+            + posted_to(&rig.pool, &channel, "소유자의 확인을 기다리고").await,
+        1,
+        "the channel is told it waits for the owner"
+    );
+    route
+        .submit(from(
+            SenderIn::Person(MEMBER.to_owned()),
+            "m3",
+            "1",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(answers(&rig).len(), 1, "a member never gives an approval");
+    assert_eq!(state_of(&route, "m3").await, MessageState::Accepted);
+    route
+        .submit(from(
+            SenderIn::Person(OWNER.to_owned()),
+            "o1",
+            "1",
+            in_channel("C1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        answers(&rig).last(),
+        Some(&("p2".to_owned(), json!({"optionIndex": 0}), "o1".to_owned())),
+        "the owner gives it"
+    );
+}
+
+#[tokio::test]
+async fn one_typed_in_the_app_or_on_the_phone_answers_the_open_question() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("q1", "ask me")).await.unwrap();
+    route.tick().await.unwrap();
+    open(&rig, &route, "q1", question("p1", false)).await;
+    route.submit(owner_says("a1", "1")).await.unwrap();
+    open(&rig, &route, "q1", question("p2", false)).await;
+    let phone = Origin {
+        surface: ChannelProvider::PHONE,
+        place: Place::Private,
+        reply: Reply::App {
+            client: "phone-1".to_owned(),
+        },
+    };
+    route.submit(owner_in(phone, "a2", "BETA")).await.unwrap();
+    assert_eq!(
+        answers(&rig),
+        vec![
+            ("p1".to_owned(), json!({"optionIndex": 0}), "a1".to_owned()),
+            ("p2".to_owned(), json!({"optionIndex": 1}), "a2".to_owned()),
+        ]
+    );
+}
