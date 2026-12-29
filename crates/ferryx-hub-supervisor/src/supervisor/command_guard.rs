@@ -346,7 +346,7 @@ pub fn register(pool: SqlitePool, run_id: &str, cwd: &str) -> RunGuard {
 fn mint(pool: SqlitePool, run_id: &str, cwd: &str, prefix: &str) -> RunGuard {
     // Unguessable, yet the same when a start is retried: fap refuses a repeated start that hands
     // another value.
-    let digest = super::sha256_hex(&format!("{}:{run_id}", *SECRET));
+    let digest = super::sha256_hex(format!("{}:{run_id}", *SECRET));
     let token = format!("{prefix}{digest}");
     let run_id = run_id.to_owned();
     let run = Run {
@@ -603,8 +603,8 @@ fn check(socket: &Path, program: &str, argv: Vec<String>) -> std::result::Result
     let unreachable = |error: std::io::Error| {
         format!("the Ferryx hub cannot be reached ({error}), so no governed command runs")
     };
-    let answer = exchange(socket, &line, OWNER_WAIT + Duration::from_secs(60))
-        .map_err(unreachable)?;
+    let answer =
+        exchange(socket, &line, OWNER_WAIT + Duration::from_secs(60)).map_err(unreachable)?;
     let answer: serde_json::Value = serde_json::from_str(answer.trim())
         .map_err(|error| format!("the Ferryx hub gave no verdict ({error})"))?;
     if answer["verdict"] == "allow" {
@@ -1278,7 +1278,8 @@ mod tests {
     async fn goal_run_with_its_own_worktree_does_not_commit_on_the_target_branch() {
         for door in DOORS {
             let pool = crate::storage::memory().await.unwrap();
-            let dir = TempDir(std::env::temp_dir().join(format!("guard-own-{}", uuid::Uuid::new_v4())));
+            let dir =
+                TempDir(std::env::temp_dir().join(format!("guard-own-{}", uuid::Uuid::new_v4())));
             let main_repo = dir.0.join("main");
             std::fs::create_dir_all(&main_repo).unwrap();
             git_sync(&main_repo, &["init", "-b", "main"]);
@@ -1435,7 +1436,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let dir = TempDir(std::env::temp_dir().join(format!("guard-git-{}", uuid::Uuid::new_v4())));
+            let dir =
+                TempDir(std::env::temp_dir().join(format!("guard-git-{}", uuid::Uuid::new_v4())));
             let main_repo = dir.0.join("main");
             let wt_repo = dir.0.join("wt");
             std::fs::create_dir_all(&main_repo).unwrap();
@@ -1563,7 +1565,10 @@ mod tests {
         set_rule(&pool, "", Action::PushBranch, Decision::Allow)
             .await
             .unwrap();
-        assert_eq!(verdict(&pane.token, "git push origin feat/x").await, "allow");
+        assert_eq!(
+            verdict(&pane.token, "git push origin feat/x").await,
+            "allow"
+        );
     }
 
     #[tokio::test]

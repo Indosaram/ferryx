@@ -39,7 +39,10 @@ fn main() {
     } else {
         std::env::temp_dir()
     };
-    let home = root.join(format!("pg-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let home = root.join(format!(
+        "pg-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
     std::fs::create_dir_all(&home).unwrap();
     // Set while this is the only thread.
     std::env::set_var("HOME", &home);
@@ -184,7 +187,10 @@ async fn scenario(home: &Path) {
     };
     // No hub control socket yet: the pane must not start.
     let unserved = pane::create(spec.clone()).await.unwrap_err();
-    assert!(matches!(unserved, GuardUnavailable::NoControlSocket(_)), "{unserved}");
+    assert!(
+        matches!(unserved, GuardUnavailable::NoControlSocket(_)),
+        "{unserved}"
+    );
 
     let mut listening = control_listening();
     serve_control();
@@ -216,7 +222,8 @@ async fn scenario(home: &Path) {
         let push = |branch: &str| format!("git push origin HEAD:refs/heads/{branch}");
         rule(Decision::Allow).await.unwrap();
         pane.allowed(&shell, "git status").await;
-        pane.allowed(&shell, &push(&format!("{name}-allowed"))).await;
+        pane.allowed(&shell, &push(&format!("{name}-allowed")))
+            .await;
         assert!(pushed(&format!("{name}-allowed")), "{name}");
         rule(Decision::Deny).await.unwrap();
         let branch = format!("{name}-denied");
@@ -250,7 +257,10 @@ async fn scenario(home: &Path) {
                 .await
                 .unwrap();
             let (ran, stderr) = pane.run(&shell, &remove).await;
-            assert!(!ran && stderr.contains("rm was not run"), "{name}: {stderr}");
+            assert!(
+                !ran && stderr.contains("rm was not run"),
+                "{name}: {stderr}"
+            );
             assert!(file.is_file(), "{name}");
             set_rule(&pool, "", Action::Delete, Decision::Allow)
                 .await
@@ -263,7 +273,11 @@ async fn scenario(home: &Path) {
     assert!(pane::drop_pane(&pane.launch.pane_id));
     assert!(!pane::drop_pane(&pane.launch.pane_id));
     let shell = shells().remove(0);
-    pane.refused(&shell, "git push origin HEAD:refs/heads/after", "no live run")
-        .await;
+    pane.refused(
+        &shell,
+        "git push origin HEAD:refs/heads/after",
+        "no live run",
+    )
+    .await;
     assert!(!pushed("after"));
 }

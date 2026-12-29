@@ -25,7 +25,6 @@ pub async fn ensure_open() {
 }
 
 /// [`ensure_open`] for `hub start`: a failed open is retried at once.
-#[cfg(unix)]
 pub async fn ensure_open_now() {
     ensure_open_with(true, open_hub).await;
 }
@@ -70,7 +69,6 @@ pub fn note_open(opened: Result<(), String>) -> Result<(), String> {
 /// publisher end, running cron jobs are ended and recorded, and the database closes, so only the control listener stays. The hub stays
 /// open under FERRYX_HUB=on, while a generation runs (a start won the race), and on a machine
 /// that may follow another holder (see [`follows_holder`]).
-#[cfg(unix)]
 pub async fn park() {
     if std::env::var("FERRYX_HUB").ok().as_deref() == Some("on") {
         return;
@@ -1728,7 +1726,6 @@ impl Drop for HttpBound {
     }
 }
 
-#[cfg(unix)]
 pub async fn live_hub(
     running: bool,
     config: &HubConfig,

@@ -193,19 +193,21 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    if let Err(error) = stream.write_all(reply.as_bytes()).await {
-        tracing::debug!(%error, "a hub control caller left before its reply");
-        return;
-    }
-    // A pipe closed at once can lose what was just written: wait for the caller to read and go.
-    #[cfg(windows)]
-    {
-        use tokio::io::AsyncReadExt;
-        let mut rest = [0_u8; 1];
-        let gone = tokio::time::timeout(REPLY_READ_WAIT, stream.read(&mut rest));
-        if gone.await.is_err() {
-            tracing::debug!("a hub control caller did not read its reply in time");
+    match stream.write_all(reply.as_bytes()).await {
+        // A pipe closed at once can lose what was just written: wait for the caller to read and
+        // go.
+        #[cfg(windows)]
+        Ok(()) => {
+            use tokio::io::AsyncReadExt;
+            let mut rest = [0_u8; 1];
+            let gone = tokio::time::timeout(REPLY_READ_WAIT, stream.read(&mut rest));
+            if gone.await.is_err() {
+                tracing::debug!("a hub control caller did not read its reply in time");
+            }
         }
+        #[cfg(not(windows))]
+        Ok(()) => {}
+        Err(error) => tracing::debug!(%error, "a hub control caller left before its reply"),
     }
 }
 

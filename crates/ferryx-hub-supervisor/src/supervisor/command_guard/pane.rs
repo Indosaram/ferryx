@@ -56,10 +56,7 @@ pub async fn create(spec: PaneSpec) -> Result<GuardLaunch, GuardUnavailable> {
 
 /// Guards again the running pane `pane_id`, which [`create`] named: the shims are written for
 /// this daemon and the registration reads this hub. `None` for an id that names no pane.
-pub async fn renew(
-    pane_id: &str,
-    spec: PaneSpec,
-) -> Option<Result<GuardLaunch, GuardUnavailable>> {
+pub async fn renew(pane_id: &str, spec: PaneSpec) -> Option<Result<GuardLaunch, GuardUnavailable>> {
     if !pane_id.starts_with(&pane_prefix()) {
         return None;
     }
