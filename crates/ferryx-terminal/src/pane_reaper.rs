@@ -521,7 +521,7 @@ mod tests {
     }
 
     /// A pane without a cgroup runs below its reapers (review round 4, M2; batch 5): a process that
-    /// leaves it by a double fork stays below a recorded reaper after the pane ended, the reapers hold
+    /// leaves it by a double fork, ignoring the hangup as `nohup` does, stays below a recorded reaper after the pane ended, the reapers hold
     /// no terminal, the pane reports its program's exit code, and killing either reaper from
     /// inside the pane kills the leaver instead of freeing it. On a397207f2 there was no reaper:
     /// `pane_reaper` did not exist and such a pane was refused (`VAULT_OFF_UNMARKABLE`).
@@ -537,7 +537,7 @@ mod tests {
             let mut cmd = CommandBuilder::new("/bin/sh");
             cmd.arg("-c");
             cmd.arg(format!(
-                "(sleep 300 </dev/null >/dev/null 2>&1 & echo $! > '{}'); exit 7",
+                "(trap '' HUP; sleep 300 </dev/null >/dev/null 2>&1 & echo $! > '{}'); exit 7",
                 leaver_file.display()
             ));
             cmd.set_inherited_mark(super::mark(record.clone()));
