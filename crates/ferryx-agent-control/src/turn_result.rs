@@ -18,6 +18,7 @@ use ferryx_agent_control_proto::{
     classify_exit_without_report, ChildExitContext, TurnResult, MAX_TURN_RESULT_MESSAGE_CHARS,
     MAX_TURN_RESULT_TEXT_CHARS, TURN_RESULT_AGENT_EXITED_CODE,
 };
+use ferryx_hub_proto::silence::is_explicit_silence;
 use ferryx_remote_chat::types::{
     ReferenceNativeHistoryKind, ReferencePart, ReferenceTextPhase, ReferenceTurn, ReferenceTurnRole,
 };
@@ -677,12 +678,12 @@ fn own_reply(entries: &[WorkEntry], at_ms: u64, now_ms: u64) -> OwnReply {
         None => true,
         Some(notice) => !mine.iter().any(|text| text.entry > notice),
     });
-    // Its answer is what it wrote to the message itself; with nothing of that, its reply to the
-    // notice of its own work. Every other reply to a notice is delivered as one the agent started.
+    // Its answer is the last text it wrote for the message, the reply to its own notice included;
+    // an intentional silence after that notice never replaces an answer it already gave.
     let last = mine
         .iter()
         .rev()
-        .find(|text| !text.notice_reply)
+        .find(|text| !is_explicit_silence(&text.text))
         .or(mine.last())
         .map(|text| text.text.clone());
     if !outstanding {
@@ -1915,10 +1916,24 @@ mod tests {
         );
         let mut answered = started.to_vec();
         answered.extend([(50, Notice("bash_1")), (52, Text("R1-DONE"))]);
+        assert_eq!(mhc_verdict("r1-app", 0, &answered, 53), finished("R1-DONE"));
+        // Live on 3210bc39 (nirvana sps-v5-g, g1-bg): the reply to its own notice is the answer,
+        // not the text that said the work went to the background.
+        let interim = [
+            (0, User("g1-bg")),
+            (3, Tool),
+            (4, Custody("open", "bash_1")),
+            (
+                6,
+                Text("The command is running in the background as bash_1."),
+            ),
+            (33, Custody("passive", "bash_1")),
+            (33, Notice("bash_1")),
+            (35, Text("G1-BG-DONE")),
+        ];
         assert_eq!(
-            mhc_verdict("r1-app", 0, &answered, 53),
-            finished("NO_REPLY"),
-            "its answer is what it wrote to the message; R1-DONE goes out as an agent-started reply"
+            mhc_verdict("g1-bg", 0, &interim, 36),
+            finished("G1-BG-DONE")
         );
     }
 
@@ -1945,10 +1960,10 @@ mod tests {
         );
     }
 
-    // Live on bd81e657 (nirvana sps-v5-g, g1-d): maho answered G1D, then the notice of the shell
+    // Live on e58231ab (nirvana sps-v5-g, g1-d): maho answered G1D, then the notice of the shell
     // it had moved to the background woke it and it wrote NO_REPLY. The row's answer is G1D.
     #[test]
-    fn a_reply_to_its_own_notice_does_not_replace_the_answer_to_the_message() {
+    fn a_silent_reply_to_its_own_notice_does_not_replace_the_answer_to_the_message() {
         use Mhc::*;
         let rows = [
             (0, User("g1-d")),
