@@ -2489,7 +2489,7 @@ mod tests {
         assert!(matches!(open, ReferenceOpenPrompt::Unreadable(_)));
         let prompt = open.into_prompt();
         assert_eq!(prompt.answer_status.as_deref(), Some(REFERENCE_PROMPT_TERMINAL_ONLY));
-        assert!(prompt.fallback && prompt.options.is_empty());
+        assert!(prompt.fallback == Some(true) && prompt.options.is_empty());
     }
 
     #[test]
