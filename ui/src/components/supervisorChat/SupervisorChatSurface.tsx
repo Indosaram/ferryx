@@ -278,6 +278,8 @@ export function SupervisorChatSurface({
         const row = heldId !== null && heldIds.has(heldId)
           ? {
               ...shown,
+              // The holder never took it, even though this device accepted it.
+              pending: true,
               pendingLabel: supervisorHeldBubbleText(language),
               footerSlot: (
                 <button
