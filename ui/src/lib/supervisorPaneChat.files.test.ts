@@ -1,0 +1,94 @@
+import { describe, expect, it } from "vitest";
+
+import type { TargetRef } from "./scopedContracts";
+import { createSupervisorChatClient } from "./supervisorChat";
+import type { ChatOp, SupervisorChatTransport } from "./supervisorChatTypes";
+import { supervisorPaneFileStaging } from "./supervisorPaneChat";
+
+const LIMITS = { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxMessageBytes: 80 * 1024 * 1024 };
+const target = { hostId: "supervisor:default", ownerId: "supervisor", epoch: "1", backendSessionId: "supervisor:default" } as unknown as TargetRef;
+const payload = { name: "shot.png", mediaType: "image/png", sizeBytes: 3, contentBase64: "UE5H" } as const;
+
+function clientAnswering(answer: (op: ChatOp) => unknown) {
+  const ops: ChatOp[] = [];
+  const client = createSupervisorChatClient({
+    kind: "phone",
+    async run(op: ChatOp) {
+      ops.push(op);
+      return answer(op);
+    },
+  } as unknown as SupervisorChatTransport);
+  return { client, ops };
+}
+
+describe("supervisor pane files", () => {
+  it("stages a file on the holder through the session's own pane request", async () => {
+    const { client, ops } = clientAnswering(() => ({
+      ok: true,
+      value: {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            receipt: { hostId: "holder-host", attachmentId: "a1", sha256: "x", sizeBytes: 3, mediaType: "image/png" },
+            displayName: "shot.png",
+            mentionText: "@.ferryx-reference-chat-files/a1/shot.png ",
+          },
+        },
+      },
+    }));
+    const staging = supervisorPaneFileStaging(client, "owner-2", LIMITS, "en");
+    const staged = (await staging.transport.stage(target, payload, new AbortController().signal)) as {
+      receipt: { hostId: string; attachmentId: string };
+    };
+    expect(ops).toHaveLength(1);
+    const op = ops[0] as Extract<ChatOp, { op: "supervisorPane" }>;
+    expect(op.session).toBe("owner-2");
+    expect(op.request).toMatchObject({ kind: "fileStage", params: payload });
+    expect(staged.receipt).toMatchObject({ attachmentId: "a1", hostId: "supervisor:default" });
+    expect(staging.limits?.maxFilesPerTurn).toBe(8);
+    expect(staging.limits?.maxTurnBytes).toBe(LIMITS.maxMessageBytes);
+  });
+
+  it("refuses, without a request, when the holder is older or away", async () => {
+    const { client, ops } = clientAnswering(() => {
+      throw new Error("must not be called");
+    });
+    const older = supervisorPaneFileStaging(client, "default", "older", "en");
+    await expect(older.transport.stage(target, payload, new AbortController().signal)).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    const away = supervisorPaneFileStaging(client, "default", "away", "en");
+    await expect(away.transport.stage(target, payload, new AbortController().signal)).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    expect(ops).toHaveLength(0);
+  });
+
+  it("words the holder's refusals in the person's language", async () => {
+    const { client } = clientAnswering(() => ({
+      ok: true,
+      value: { status: 409, body: { error: { code: "PAYLOAD_TOO_LARGE", message: "holder text" } } },
+    }));
+    const refusal = async (language: "en" | "ko") =>
+      supervisorPaneFileStaging(client, "default", LIMITS, language)
+        .transport.stage(target, payload, new AbortController().signal)
+        .then(() => null, (error: { code: string; message: string }) => error);
+    const [en, ko] = [await refusal("en"), await refusal("ko")];
+    expect(en?.code).toBe("PAYLOAD_TOO_LARGE");
+    expect(ko?.code).toBe("PAYLOAD_TOO_LARGE");
+    expect(ko?.message).not.toBe(en?.message);
+    expect(en?.message).not.toBe("holder text");
+  });
+
+  it("calls an unanswered request unreachable and keeps a sent file", async () => {
+    const away = clientAnswering(() => ({ ok: false, error: { code: "CHAT_OFFLINE", message: "x", status: null } }));
+    await expect(
+      supervisorPaneFileStaging(away.client, "default", LIMITS, "en").transport.stage(target, payload, new AbortController().signal),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    const sent = clientAnswering(() => ({
+      ok: true,
+      value: { status: 409, body: { error: { code: "REQUEST_CONFLICT", message: "sent" } } },
+    }));
+    await expect(
+      supervisorPaneFileStaging(sent.client, "default", LIMITS, "en").transport.remove(target, "a1"),
+    ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    expect(sent.ops[0]).toMatchObject({ op: "supervisorPane", request: { kind: "fileRemove", params: { attachmentId: "a1" } } });
+  });
+});

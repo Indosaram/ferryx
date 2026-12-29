@@ -359,7 +359,11 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
             )
             .route(
                 "/api/v1/supervisor/chat/pane",
-                post(supervisor_chat_api::http_supervisor_pane),
+                post(supervisor_chat_api::http_supervisor_pane).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        ferryx_hub_proto::supervisor_chat::SUPERVISOR_PANE_BODY_MAX,
+                    ),
+                ),
             )
             .route(
                 "/api/v1/supervisor/chat/outbox/{requestId}",

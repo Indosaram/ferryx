@@ -19,8 +19,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use ferryx_daemon_protocol::protocol::DesktopReferenceChatRequest;
-use ferryx_remote_gateway::remote::server::{desktop_reference_chat, desktop_reference_chat_identity};
+use ferryx_remote_gateway::remote::server::{
+    desktop_reference_chat, desktop_reference_chat_identity, reference_chat_staging_ledger,
+};
 use ferryx_remote_gateway::remote::state::RemoteGatewayState;
+
+use super::supervisor_pane_files as files;
 
 /// The newest messages a session's queue and state notes are read from.
 const RECENT: i64 = 100;
@@ -130,8 +134,9 @@ pub async fn run(
     let surface = surface(caller).await?;
     match op {
         ChatOp::SupervisorSessions {} => {
+            files::sweep(&messages).await;
             let sessions = messages.sessions().statuses().await.map_err(internal)?;
-            Ok(json!({ "sessions": sessions }))
+            Ok(json!({ "sessions": sessions, "files": files::limits() }))
         }
         ChatOp::SupervisorMessages { session } => {
             let recent = messages.recent(&session, RECENT).await.map_err(refused)?;
@@ -194,6 +199,47 @@ pub async fn run(
     }
 }
 
+/// Stores one message of the app: the files it names are held for it first, and given back when
+/// it is not stored.
+async fn store(
+    messages: &Messages,
+    surface: &Surface,
+    session: &str,
+    request_id: &str,
+    text: &str,
+    steer: bool,
+) -> Result<messages::Accepted, RequestFailure> {
+    let text = files::local_text(session, text);
+    let _files = if files::names_files(&text) {
+        Some(files::lock().await)
+    } else {
+        None
+    };
+    let held = files::hold(messages, session, request_id, &text).await?;
+    let submission = surface.submission(session, request_id, &text);
+    let stored = if steer {
+        messages.steer(submission).await
+    } else {
+        messages.submit(submission).await
+    };
+    if stored.is_err() {
+        held.give_back(messages, request_id).await;
+    }
+    stored.map_err(refused)
+}
+
+/// Files are attached in the owner's own sessions only, never in a channel's or a person's.
+async fn takes_files(messages: &Messages, session: &str) -> Result<(), RequestFailure> {
+    match status_of(messages, session).await? {
+        Some(status) if status.row.kind == SessionKind::Owner => Ok(()),
+        None if session == DEFAULT_SESSION => Ok(()),
+        _ => Err(RequestFailure::new(
+            "FORBIDDEN",
+            "files can be attached only in your own sessions",
+        )),
+    }
+}
+
 fn answered(data: Value) -> Value {
     json!({ "status": 200, "body": { "ok": true, "data": data } })
 }
@@ -242,11 +288,18 @@ async fn pane_request(
     };
     match pane.kind.as_str() {
         "submit" => {
-            let accepted = messages
-                .steer(surface.submission(session, &pane.request_id, text("text")?))
-                .await
-                .map_err(refused)?;
+            let accepted =
+                store(messages, surface, session, &pane.request_id, text("text")?, true).await?;
             Ok(answered(serde_json::to_value(accepted).map_err(internal)?))
+        }
+        "fileStage" => {
+            takes_files(messages, session).await?;
+            let ledger = reference_chat_staging_ledger(state);
+            Ok(answered(files::stage(messages, ledger, session, &pane.params).await?))
+        }
+        "fileRemove" => {
+            takes_files(messages, session).await?;
+            Ok(answered(files::remove(session, &pane.params).await?))
         }
         "stop" => {
             let stopped = messages
@@ -259,10 +312,8 @@ async fn pane_request(
             match pane.params["action"].as_str().unwrap_or_default() {
                 "list" => {}
                 "enqueue" => {
-                    messages
-                        .submit(surface.submission(session, &pane.request_id, text("text")?))
-                        .await
-                        .map_err(refused)?;
+                    store(messages, surface, session, &pane.request_id, text("text")?, false)
+                        .await?;
                 }
                 "remove" => {
                     messages
@@ -277,10 +328,8 @@ async fn pane_request(
                         .cancel(text("id")?, &surface.sender())
                         .await
                         .map_err(refused)?;
-                    messages
-                        .submit(surface.submission(session, &pane.request_id, replacement))
-                        .await
-                        .map_err(refused)?;
+                    store(messages, surface, session, &pane.request_id, replacement, false)
+                        .await?;
                 }
                 "sendNow" => {
                     let id = text("id")?;
@@ -296,10 +345,8 @@ async fn pane_request(
                         .cancel(id, &surface.sender())
                         .await
                         .map_err(refused)?;
-                    messages
-                        .steer(surface.submission(session, &pane.request_id, &queued.text))
-                        .await
-                        .map_err(refused)?;
+                    store(messages, surface, session, &pane.request_id, &queued.text, true)
+                        .await?;
                 }
                 other => {
                     return Err(RequestFailure::new(
