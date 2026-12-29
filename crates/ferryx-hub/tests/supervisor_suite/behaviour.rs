@@ -1204,11 +1204,11 @@ async fn s15_a_lane_event_runs_once_in_the_engine() {
     let pool = owner_pool().await;
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
     let scripted = ferryx_hub::supervisor::scripted_pane::route(&pool).await;
-    let host = Arc::clone(&scripted.pane);
+    let host = std::sync::Arc::clone(&scripted.pane);
     let turns = SystemTurns::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::new(),
-        Arc::clone(&scripted.route),
+        std::sync::Arc::clone(&scripted.route),
         dm(),
     );
     assert_eq!(turns.tick(Utc::now()).await.unwrap(), 1);
@@ -1244,11 +1244,11 @@ async fn s16_on_an_upgraded_hub_lane_events_still_run_in_the_engine() {
         .unwrap();
     queue_event(&pool, &dm(), "action_loop", "nightly build failed twice").await;
     let scripted = ferryx_hub::supervisor::scripted_pane::route(&pool).await;
-    let host = Arc::clone(&scripted.pane);
+    let host = std::sync::Arc::clone(&scripted.pane);
     let turns = SystemTurns::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::new(),
-        Arc::clone(&scripted.route),
+        std::sync::Arc::clone(&scripted.route),
         dm(),
     );
     assert_eq!(
