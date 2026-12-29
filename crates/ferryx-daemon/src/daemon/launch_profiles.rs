@@ -485,16 +485,26 @@ impl LaunchProfileStore {
         self.write(path, &record)
     }
 
-    /// A pane's session ended: [`Self::end`], and a role pane's record goes with it.
+    /// A pane's session ended: [`Self::end`]. A role pane's record goes with it when this daemon
+    /// closed it (`exit` is `None`), and otherwise keeps how its process ended for the resume.
     pub fn end_pane(
         &self,
         session_id: &str,
         stored: &StoredLaunchProfile,
         last_state: Option<&AgentState>,
+        exit: Option<crate::daemon::role_panes::PaneExit>,
     ) {
         self.end(&stored.record, last_state);
-        if crate::daemon::role_panes::is_role(stored.profile.role) {
-            self.role_panes().ended(session_id);
+        if !crate::daemon::role_panes::is_role(stored.profile.role) {
+            return;
+        }
+        match exit {
+            None => self.role_panes().ended(session_id),
+            Some(exit) => {
+                if let Err(error) = self.role_panes().exited(session_id, exit) {
+                    tracing::warn!(%error, session_id, "how a role pane ended was not recorded");
+                }
+            }
         }
     }
 
@@ -647,6 +657,28 @@ impl LaunchProfileStore {
                     Err(RecvError::Closed) => break,
                 };
                 for state in reported {
+                    if state.outcome.is_some() {
+                        let role_pane = metadata
+                            .read()
+                            .get(&state.session_id)
+                            .and_then(|meta| meta.launch_profile.as_ref())
+                            .is_some_and(|stored| {
+                                crate::daemon::role_panes::is_role(stored.profile.role)
+                            });
+                        if role_pane {
+                            let panes = store.role_panes();
+                            let session_id = state.session_id.clone();
+                            let reset = ferryx_foundation::task::spawn_blocking(move || {
+                                panes.turn_completed(&session_id)
+                            })
+                            .await;
+                            match reset {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => tracing::warn!(%error, "a role pane's completed turn was not recorded"),
+                                Err(error) => tracing::warn!(%error, "a role pane's completed turn was not recorded"),
+                            }
+                        }
+                    }
                     if state.provider_session.is_none() {
                         continue;
                     }

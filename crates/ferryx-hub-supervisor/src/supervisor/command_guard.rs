@@ -1022,6 +1022,8 @@ async fn refusal(
         .take(SHOWN_CHARS)
         .collect();
     let shown = format!("{command}\n({cwd})");
+    let mut ended = OWNER_WAITS.subscribe();
+    ended.mark_unchanged();
     let asked = queue.ask_command(&goal_id, request, &shown);
     // The question lasts as long as the turn that asked it: once that turn closes (its result,
     // a Stop, an exit, the lease), the wait ends and dropping it closes the owner's question.
@@ -1034,7 +1036,31 @@ async fn refusal(
             Err(_) => Some("the owner did not answer in time".to_owned()),
         },
         () = turn_closed => Some(TURN_CLOSED_REASON.to_owned()),
+        () = owner_waits_end(&mut ended) => Some(OWNER_WAITS_ENDED_REASON.to_owned()),
     })
+}
+
+/// Counts the times the hub ended every command's wait for the owner ([`end_owner_waits`]).
+static OWNER_WAITS: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// Why a command did not run because the hub stopped or handed over while it waited.
+const OWNER_WAITS_ENDED_REASON: &str =
+    "the Ferryx hub stopped or handed over before the owner answered";
+
+/// The hub stops or hands over: every command waiting for the owner now is refused at once and
+/// does not run. The question each wait put to the owner closes with it, so a late answer finds
+/// nothing to approve. On Windows a wait would otherwise hold the control pipe, whose name the
+/// successor takes. A command that asks afterwards waits as usual.
+pub fn end_owner_waits() {
+    OWNER_WAITS.send_modify(|ended| *ended = ended.wrapping_add(1));
+}
+
+/// Resolves once [`end_owner_waits`] ran after `ended` was last marked seen.
+async fn owner_waits_end(ended: &mut tokio::sync::watch::Receiver<u64>) {
+    if ended.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Why a command whose turn closed while the owner was asked does not run.
@@ -1057,6 +1083,24 @@ async fn turn_closed(live: LiveRequest, request: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_hub_stop_ends_a_waiting_command_at_once_and_a_later_ask_waits_again() {
+        let mut waiting = OWNER_WAITS.subscribe();
+        waiting.mark_unchanged();
+        let ended = tokio::spawn(async move { owner_waits_end(&mut waiting).await });
+        end_owner_waits();
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the wait ends without waiting out OWNER_WAIT")
+            .expect("join");
+        let mut later = OWNER_WAITS.subscribe();
+        later.mark_unchanged();
+        assert!(
+            !later.has_changed().expect("open"),
+            "an ask after the stop is not ended by it"
+        );
+    }
     use crate::supervisor::autonomy_rules::{set_rule, Action};
 
     async fn verdict_in(token: &str, command: &str, cwd: Option<&str>) -> (String, Option<String>) {

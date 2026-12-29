@@ -54,6 +54,7 @@ impl Generation {
     /// message is never typed into a pane that is about to stop. [`Self::end`] follows.
     pub async fn stop_intake(&mut self) {
         self.supervisor.cancel_generation();
+        ferryx_hub::supervisor::command_guard::end_owner_waits();
         for task in &self.tasks {
             task.abort();
         }
@@ -88,6 +89,8 @@ impl Generation {
     /// runtime as the requests' one.
     pub async fn end(self) {
         self.supervisor.cancel_generation();
+        // A command waiting for the owner is refused now, not after its wait ran out.
+        ferryx_hub::supervisor::command_guard::end_owner_waits();
         let cancelled = ferryx_hub::supervisor_chat::cancel::cancel_all_active();
         if !ferryx_hub::supervisor_chat::drain_in_flight_turns(std::time::Duration::from_secs(5))
             .await

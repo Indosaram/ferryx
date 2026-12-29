@@ -994,6 +994,11 @@ impl PaneSessions {
             };
             match self.launch(row, launch, true).await {
                 Ok(launched) => return Ok((launched, Some(conversation))),
+                // The conversation resumes later (its earlier pane may run, or its exit backoff
+                // runs): a new one now would run beside it or skip the backoff.
+                Err(error) if ferryx_foundation::role_pane_codes::resume_later(&error.code) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(session = %row.session, %error, "the supervisor conversation did not resume; a new one is seeded");
                     attempt_error = Some(error);

@@ -18,6 +18,7 @@ pub mod private_file;
 pub mod qa_barrier;
 pub mod remote_file_cache;
 pub mod remote_paths;
+pub mod role_pane_codes;
 pub mod runtime_config;
 pub mod runtime_paths;
 pub mod scoped_contracts;
