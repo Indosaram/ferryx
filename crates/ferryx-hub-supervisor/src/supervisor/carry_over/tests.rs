@@ -391,7 +391,10 @@ async fn a_core_agent_no_pane_runs_leaves_the_default_choice_with_the_reason() {
         .await
         .unwrap();
 
-    let report = run(&pool, &FakeHost::default(), &defaults())
+    // Whether a pane runs the core's agent is the pane host's answer.
+    let host = FakeHost::default();
+    host.state().refused_agents.insert("omp".to_owned());
+    let report = run(&pool, &host, &defaults())
         .await
         .expect("carry over")
         .expect("carried");
