@@ -18,7 +18,7 @@ import type { RegisteredProject } from "../../lib/tauri";
 import type { ActiveAgent, AgentState, Worktree } from "../../lib/types";
 import { remoteHostStore } from "../../state/remoteHostStore";
 import { worktreeListingFailureStore } from "../../state/worktreeListingFailures";
-import type { OwnerOrders } from "./ownerOrder";
+import type { AccountKeyOf, OwnerOrders } from "./ownerOrder";
 import { buildSidebarModel } from "./sidebarModel";
 import type { SidebarSyncStatus } from "./sidebarSyncStatus";
 
@@ -45,6 +45,8 @@ export type DesktopSidebarPersisted = {
   readonly collapsedGroupIds: ReadonlySet<string>;
   /** The owner daemons' orders by workspace id (`SidebarModelInput.ownerOrders`). */
   readonly ownerOrders?: OwnerOrders;
+  /** The account document's keys while it is the project list (`SidebarModelInput.accountKeyOf`). */
+  readonly accountKeyOf?: AccountKeyOf;
   /**
    * The server-owned section order (`workspaceId -> lifecycle keys`). The sidebar reads its
    * order from here, so a drag outlives this window. Absent before the first server read (or
@@ -90,13 +92,14 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reachabilityVersion invalidates the store reads inside
     [activeProjectId, hosts, inactiveProjectWorktrees, projects, worktrees, remoteState, reachabilityVersion, platforms, tailscaleTargets, protectedWorkspaceIds],
   );
-  const { worktreeOrder, ownerOrders, collapsedGroupIds, laneOrder, laneLifecycles, laneOwners } = persisted;
+  const { worktreeOrder, ownerOrders, accountKeyOf, collapsedGroupIds, laneOrder, laneLifecycles, laneOwners } = persisted;
   const model = useMemo(() => buildSidebarModel({
     ...rowsInput,
     source: "desktop",
     generatedAt: "",
     worktreeOrder,
     ...(ownerOrders ? { ownerOrders } : {}),
+    ...(accountKeyOf ? { accountKeyOf } : {}),
     ...(laneOrder ? { laneOrder } : {}),
     ...(laneLifecycles ? { laneLifecycles } : {}),
     ...(laneOwners ? { laneOwners } : {}),
@@ -105,6 +108,6 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     showWorktrees,
     listingFailures,
     ...(syncStatus ? { syncStatus } : {}),
-  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, laneOwners, listingFailures, ownerOrders, rowsInput, showWorktrees, syncStatus, worktreeOrder]);
+  }), [accountKeyOf, advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, laneOwners, listingFailures, ownerOrders, rowsInput, showWorktrees, syncStatus, worktreeOrder]);
   return { model, rowsInput };
 }

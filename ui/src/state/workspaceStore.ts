@@ -7180,7 +7180,7 @@ function getDisposableSessionsForTab(state: WorkspaceState, tabId: string): Term
  * A backend session is "live" when a close would destroy something the user can still
  * return to: a real daemon PTY (not a standby placeholder) that has not already exited.
  */
-function isLiveBackendSession(session: TerminalSession): boolean {
+export function isLiveBackendSession(session: TerminalSession): boolean {
   if (!session.backendSessionId) return false;
   if (isStandbyBackendSessionId(session.backendSessionId)) return false;
   if (session.lifecycle === "exited" || session.lifecycle === "failed") return false;

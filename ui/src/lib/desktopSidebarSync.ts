@@ -7,6 +7,7 @@ import { sidebarSessionSignals } from "../components/sidebar/sidebarSessionSigna
 import { agentStatesByPath, useSidebarModel } from "../components/sidebar/useSidebarModel";
 import type { SidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
 import { deduplicateSidebarProjects } from "../components/sidebar/sidebarDedup";
+import { useAccountSidebarDocument } from "./accountSidebarView";
 import { groupProjects } from "./projectGrouping";
 import { useSshHosts } from "./sshHosts";
 import { remoteHostStore } from "../state/remoteHostStore";
@@ -140,6 +141,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
     [projects, hosts, remoteState, protectedWorkspaceIds],
   );
   const { orders: ownerOrders, unreadKeys: ownerUnreadKeys } = useWorkspaceViews();
+  const accountKeyOf = useAccountSidebarDocument().view?.keyOf;
   const [persistenceVersion, bumpPersistence] = useReducer((version: number) => version + 1, 0);
   useEffect(() => {
     const unsubscribe = subscribeSidebarPersistence(bumpPersistence);
@@ -159,6 +161,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
     return {
       worktreeOrder: loadWorktreeOrder(),
       ownerOrders,
+      ...(accountKeyOf ? { accountKeyOf } : {}),
       collapsedGroupIds: collapsedGroupIds ??
         initialCollapsedProjects({ stored: loadCollapsedProjects(), projects: dedupedProjects, activeProjectId, emptyGroupIds }),
       ...(laneOrder ? { laneOrder } : {}),
@@ -166,7 +169,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
       ...(laneOwners ? { laneOwners } : {}),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- persistenceVersion invalidates the storage reads inside
-  }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds, ownerOrders]);
+  }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds, ownerOrders, accountKeyOf]);
   const built = useSidebarModel({ projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}), ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}) }, persisted).model;
   const { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agents } = input;
   const model = useMemo(() => enabled

@@ -1689,7 +1689,8 @@ describe("App SSH project lifecycle", () => {
     details: { stage: "execution", exitCode: 127, stderr: "sh: 1: git: not found" } };
   const openRoot = async () => {
     // A project without tabs starts folded, so its row is on screen only once the project is unfolded.
-    const toggle = screen.getByRole("button", { name: /^(Expand|Collapse) repo \(build\)$/ });
+    // The machine is named by its host id until registration answers with its label.
+    const toggle = screen.getByRole("button", { name: /^(Expand|Collapse) repo \((build|Build machine)\)$/ });
     if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(toggle); });
     await act(async () => {
       fireEvent.click(document.querySelector(`button[data-shortcut-worktree-path="${remote.repoRoot}"]`)!);

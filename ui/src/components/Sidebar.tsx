@@ -55,7 +55,7 @@ import {
 } from "../lib/sidebarPersistence";
 import { laneOwnerLookup } from "../lib/accountProjectIdentity";
 import { useWorkspaceViews, workspaceViewStore } from "../state/workspaceViewSync";
-import { localOrdersByOwner, ownerRowKey } from "./sidebar/ownerOrder";
+import { accountMachines, localOrdersByOwner, ownerRowKey } from "./sidebar/ownerOrder";
 import {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_WIDTH_STORAGE_KEY,
@@ -376,6 +376,7 @@ export function Sidebar({
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() =>
     initialCollapsedProjects({ stored: loadCollapsedProjects(), projects: dedupedProjects, activeProjectId, emptyGroupIds }));
   const accountCollapse = useAccountCollapse(projectGroups);
+  const accountKeyOf = accountCollapse.view?.keyOf;
   const shownCollapsed = accountCollapse.collapsed ?? collapsedProjects;
   const projectGroupsRef = useRef(projectGroups);
   projectGroupsRef.current = projectGroups;
@@ -499,6 +500,7 @@ export function Sidebar({
         ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
         : worktreeOrder,
       ownerOrders,
+      ...(accountKeyOf ? { accountKeyOf } : {}),
       collapsedGroupIds: shownCollapsed,
       ...(renderedLaneOrder ? { laneOrder: renderedLaneOrder } : {}),
       ...(laneLifecycles ? { laneLifecycles } : {}),
@@ -522,8 +524,8 @@ export function Sidebar({
       : worktreeOrder;
     const local = applyWorktreeOrder(naturalWorktreesByProject, localOrder);
     return new Map([...local].map(([workspaceId, rows]) => [workspaceId,
-      orderRowsByHolder(rows, workspaceId, dedupedProjects, ownerOrders, renderedLaneOrder, laneScopes.get(workspaceId), laneLifecycles)] as const));
-  }, [dedupedProjects, laneLifecycles, laneScopes, naturalWorktreesByProject, ownerOrders, renderedLaneOrder, worktreeOrder]);
+      orderRowsByHolder(rows, workspaceId, dedupedProjects, ownerOrders, renderedLaneOrder, laneScopes.get(workspaceId), laneLifecycles, accountKeyOf)] as const));
+  }, [accountKeyOf, dedupedProjects, laneLifecycles, laneScopes, naturalWorktreesByProject, ownerOrders, renderedLaneOrder, worktreeOrder]);
 
   // An owner that stores no order yet takes this desktop's, one workspace at a time: the one its hub
   // holds since the one-time import, else the local one, which is out of date after that import.
@@ -883,6 +885,21 @@ export function Sidebar({
     if (data) setActiveDrag(data);
   };
 
+  /**
+   * A row dropped on another machine's row moves its whole machine there, in the account document's
+   * project order. The group keeps its place in the list. Returns the notice of a refusal.
+   */
+  const moveMachine = (machines: readonly { workspaceId: string; key: string }[], from: string, to: string): string | null => {
+    const view = accountCollapse.view;
+    const listed = view?.sync.getSnapshot().document?.projects.map((project) => project.key) ?? [];
+    const members = machines.filter((machine) => listed.includes(machine.key));
+    const fromIndex = members.findIndex((machine) => machine.workspaceId === from);
+    const toIndex = members.findIndex((machine) => machine.workspaceId === to);
+    if (!view || fromIndex < 0 || toIndex < 0) return "This machine's place is not saved in your account, so it cannot be moved.";
+    const moved = arrayMove(members, fromIndex, toIndex).map((machine) => machine.key);
+    return view.apply({ type: "reorderWithin", keys: moved }) ? null : "Could not save worktree order.";
+  };
+
   const handleDragEnd = (event: DragEndEvent) => {
     const active = readSidebarDragData(event.active.data.current);
     const over = readSidebarDragData(event.over?.data.current);
@@ -917,6 +934,14 @@ export function Sidebar({
     const toIndex = paths.indexOf(worktreeSortableId(over.workspaceId, over.worktreePath, over.rowWorkspaceId));
     if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
 
+    const movedWorkspaceId = rows[fromIndex].workspaceId ?? active.workspaceId;
+    const overWorkspaceId = rows[toIndex].workspaceId ?? active.workspaceId;
+    const machines = accountMachines(rows, active.workspaceId, dedupedProjects, accountKeyOf);
+    if (machines && movedWorkspaceId !== overWorkspaceId) {
+      setLaneOrderError(moveMachine(machines, movedWorkspaceId, overWorkspaceId));
+      return;
+    }
+
     const nextOrder = pruneWorktreeOrder(
       { ...worktreeOrderRef.current, [active.workspaceId]: arrayMove(paths, fromIndex, toIndex) },
       naturalWorktreesByProject,
@@ -926,7 +951,6 @@ export function Sidebar({
     setLaneOrderError(null);
     // Each member workspace's owner takes its own rows' new order.
     const moved = arrayMove([...rows], fromIndex, toIndex);
-    const movedWorkspaceId = rows[fromIndex].workspaceId ?? active.workspaceId;
     const ownerKeysOf = (ordered: readonly Worktree[]) => ordered
       .filter((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId)
       .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
@@ -985,9 +1009,9 @@ export function Sidebar({
     };
     if (localWorktreeOrderImported()) {
       // An order has one holder. The hub gets it when the owner keeps none; beside the owner it
-      // only places the rows of a group's machines among each other.
+      // only places the rows of a group's machines among each other, unless the account does.
       const ownerKeeps = ownerViews[movedWorkspaceId] !== undefined
-        && rows.every((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId);
+        && (machines !== null || rows.every((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId));
       if (!ownerKeeps) saveInHub();
     }
     persistWorktreeOrder(nextOrder);

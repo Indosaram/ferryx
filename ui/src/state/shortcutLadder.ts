@@ -5,6 +5,7 @@ import type { SidebarHost } from "../components/sidebar/sidebarLabels";
 import { buildSidebarModelWithRows, listVisibleSidebarNodes } from "../components/sidebar/sidebarModel";
 import { remoteHostStore, type RemoteHostState } from "./remoteHostStore";
 import { workspaceViewStore } from "./workspaceViewSync";
+import { getAccountSidebarView } from "../lib/accountSidebarView";
 import type { OwnerOrders } from "../components/sidebar/ownerOrder";
 
 export type ShortcutLadderInput = {
@@ -83,6 +84,7 @@ export function listShortcutTargets({
 }: ShortcutLadderInput): ShortcutTarget[] {
   const resolvedHosts = hosts ?? getCachedSshHosts() ?? [];
   const resolvedRemoteState = remoteState ?? remoteHostStore.getState();
+  const accountKeyOf = getAccountSidebarView()?.keyOf;
   const { model, worktreeByKey } = buildSidebarModelWithRows({
     source: "desktop",
     generatedAt: "",
@@ -96,6 +98,7 @@ export function listShortcutTargets({
     protectedWorkspaceIds,
     worktreeOrder,
     ownerOrders,
+    ...(accountKeyOf ? { accountKeyOf } : {}),
     ...(laneOrder ? { laneOrder } : {}),
     ...(laneLifecycles ? { laneLifecycles } : {}),
     ...(laneOwners ? { laneOwners } : {}),

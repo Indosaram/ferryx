@@ -286,12 +286,14 @@ export type WorktreeDeleteServices = {
 const LOCK_RELEASE_ATTEMPTS = 10;
 const LOCK_RELEASE_DELAY_MS = 500;
 
-function heldBySession(cause: unknown): boolean {
+type LockRefusal = { code: "WORKTREE_LOCKED"; details: { sessionHeld: true; lockHolder?: string | null } };
+
+function heldBySession(cause: unknown): cause is LockRefusal {
   const error = cause as { code?: string; details?: { sessionHeld?: boolean } } | null;
   return error?.code === "WORKTREE_LOCKED" && error.details?.sessionHeld === true;
 }
 
-/** This desktop has no list of the owner's sessions, only that one it cannot end holds the lock. */
+/** A session this window cannot end holds the lock; the owner's session list is not known here. */
 function heldElsewhere(cause: unknown) {
   return {
     ...(cause as object),
@@ -299,10 +301,13 @@ function heldElsewhere(cause: unknown) {
   };
 }
 
-/** `endPanes` ends this desktop's panes in the worktree and answers whether there were any. */
+/**
+ * `endPanes` ends this window's panes in the worktree and answers whether that can release the lock
+ * of `lockHolder`, the owner's session git named. It closes nothing when it cannot.
+ */
 export function createRemoteWorktreeDeleteServices(
   workspaceId: string,
-  endPanes?: (worktree: Worktree) => Promise<boolean>,
+  endPanes?: (worktree: Worktree, lockHolder?: string | null) => Promise<boolean>,
 ): WorktreeDeleteServices {
   const remove = async (worktree: Worktree, force: boolean) => {
     const attempt = () => deleteRemoteWorktree({ workspaceId, path: worktree.path, force });
@@ -320,7 +325,7 @@ export function createRemoteWorktreeDeleteServices(
           throw { code: "DIRTY_WORKTREE", message: "The worktree contains modified or untracked files" };
         }
       }
-      if (!(await endPanes(worktree))) throw heldElsewhere(cause);
+      if (!(await endPanes(worktree, cause.details.lockHolder))) throw heldElsewhere(cause);
     }
     for (let left = LOCK_RELEASE_ATTEMPTS; ; left -= 1) {
       try {

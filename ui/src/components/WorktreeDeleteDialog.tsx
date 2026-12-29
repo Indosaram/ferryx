@@ -20,6 +20,7 @@ import {
   type Worktree,
 } from "../lib/types";
 import { unmanagedWorktreeDeleteError } from "../lib/unmanagedWorktree";
+import { TerminationNotice } from "./ConfirmCloseTabDialog";
 import { useModalDialog } from "./useModalDialog";
 
 // allow: SIZE_OK — owns one indivisible flow: the single-worktree delete lifecycle
@@ -70,7 +71,9 @@ type WorktreeDeleteDialogProps = {
   onDeleted: () => void;
   services?: WorktreeDeleteServices;
   /** Ends the panes an SSH worktree still runs, so its owner releases the lock they hold. */
-  endPanes?: (worktree: Worktree) => Promise<boolean>;
+  endPanes?: (worktree: Worktree, lockHolder?: string | null) => Promise<boolean>;
+  /** What `endPanes` would end in this window. */
+  openPanes?: { terminals: number; agents: number };
   initialDirty?: boolean;
   dirtyFiles?: DirtyFile[];
 };
@@ -105,6 +108,7 @@ export function WorktreeDeleteDialog({
   onDeleted,
   services,
   endPanes,
+  openPanes,
   initialDirty = false,
   dirtyFiles: knownDirtyFiles,
 }: WorktreeDeleteDialogProps) {
@@ -326,6 +330,9 @@ export function WorktreeDeleteDialog({
           <div data-testid="worktree-delete-path" className="break-all rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-foreground">
             {worktree.path}
           </div>
+          {sshWorktree && openPanes ? (
+            <TerminationNotice liveSessionCount={openPanes.terminals} activeAgentCount={openPanes.agents} />
+          ) : null}
 
           {busy && !preview ? <div className="rounded-md border border-border bg-background/50 px-3 py-4 text-muted-foreground">Loading deletion preview…</div> : null}
 

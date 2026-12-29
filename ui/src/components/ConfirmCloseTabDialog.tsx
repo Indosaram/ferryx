@@ -19,6 +19,24 @@ function titleFor(kind: ConfirmCloseKind): string {
   return kind === "batch" ? "Close tabs" : "Close tab";
 }
 
+/** What a confirmed close ends besides the panes themselves. */
+export function TerminationNotice({ liveSessionCount, activeAgentCount }: { liveSessionCount: number; activeAgentCount: number }) {
+  return (
+    <>
+      {liveSessionCount > 0 ? (
+        <p className="text-muted-foreground">
+          {liveSessionCount === 1 ? "1 running session will be terminated." : `${liveSessionCount} running sessions will be terminated.`}
+        </p>
+      ) : null}
+      {activeAgentCount > 0 ? (
+        <p className="text-muted-foreground">
+          {activeAgentCount === 1 ? "1 running agent will be terminated." : `${activeAgentCount} running agents will be terminated.`}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 export function ConfirmCloseTabDialog({
   tabLabel,
   kind = "tab",
@@ -55,16 +73,7 @@ export function ConfirmCloseTabDialog({
         <header className="border-b border-border px-4 py-3 text-sm font-semibold text-foreground">{title}</header>
         <div className="selectable space-y-4 p-4 text-xs">
           <p className="text-muted-foreground">Close {subject}? Its terminal or browser session will be released.</p>
-          {liveSessionCount > 0 ? (
-            <p className="text-muted-foreground">
-              {liveSessionCount === 1 ? "1 running session will be terminated." : `${liveSessionCount} running sessions will be terminated.`}
-            </p>
-          ) : null}
-          {activeAgentCount > 0 ? (
-            <p className="text-muted-foreground">
-              {activeAgentCount === 1 ? "1 running agent will be terminated." : `${activeAgentCount} running agents will be terminated.`}
-            </p>
-          ) : null}
+          <TerminationNotice liveSessionCount={liveSessionCount} activeAgentCount={activeAgentCount} />
           <div className="flex justify-end gap-2">
             <button type="button" onClick={onCancel} className="rounded-md px-3 py-2 text-muted-foreground hover:bg-accent hover:text-foreground">
               Cancel

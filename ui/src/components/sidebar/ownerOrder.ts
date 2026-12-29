@@ -43,6 +43,43 @@ export function applyOwnerOrder(
   return next;
 }
 
+/** A project's key in the account document, null for one outside it (`AccountSidebarView.keyOf`). */
+export type AccountKeyOf = (project: RegisteredProject) => string | null;
+
+/**
+ * A group's machines in the account document's project order, which every signed-in desktop has.
+ * Null when the document lists fewer than two of them, so it cannot place them.
+ */
+export function accountMachines(
+  rows: readonly Worktree[],
+  groupWorkspaceId: string,
+  projects: readonly RegisteredProject[],
+  accountKeyOf: AccountKeyOf | undefined,
+): { readonly workspaceId: string; readonly key: string }[] | null {
+  if (!accountKeyOf) return null;
+  const shown = new Set(rows.map((row) => row.workspaceId ?? groupWorkspaceId));
+  if (shown.size < 2) return null;
+  // While signed in, `projects` is in document order.
+  const machines = projects.flatMap((project) => {
+    const key = shown.has(project.workspaceId) ? accountKeyOf(project) : null;
+    return key ? [{ workspaceId: project.workspaceId, key }] : [];
+  });
+  return machines.length < 2 ? null : machines;
+}
+
+/** Keeps each machine's rows together, in `machines` order; pinned rows lead, other machines follow. */
+export function placeByMachine(
+  rows: readonly Worktree[],
+  groupWorkspaceId: string,
+  machines: readonly { readonly workspaceId: string }[],
+  isPinned: (row: Worktree) => boolean,
+): Worktree[] {
+  const ranks = new Map(machines.map(({ workspaceId }, index) => [workspaceId, index]));
+  const rankOf = (row: Worktree) => (ranks.get(row.workspaceId ?? groupWorkspaceId) ?? machines.length)
+    - (isPinned(row) ? machines.length + 1 : 0);
+  return [...rows].sort((left, right) => rankOf(left) - rankOf(right));
+}
+
 /**
  * This desktop's stored order as owner keys, per member workspace whose listing has arrived and
  * that has at least one row the user ordered.

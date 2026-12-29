@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { endWorktreePanes } from "./endWorktreePanes";
+import { countWorktreePanes, endWorktreePanes } from "./endWorktreePanes";
 import type { TerminalLifecycle, TerminalSession, Worktree } from "./types";
 
 const worktree = { path: "/repo/feature", workspaceId: "ssh:host-1" } as Worktree;
@@ -42,6 +42,26 @@ describe("endWorktreePanes", () => {
       message: 'Could not close "Name stuck": refused',
     });
     expect(close).toHaveBeenCalledWith("backend-live");
+  });
+
+  it.each([
+    ["closes nothing under another desktop's lock", { ownerSessionId: "owner-1" }, false],
+    ["closes nothing when only a plain SSH pane is here", { backendSessionId: "ssh-1" }, false],
+    ["closes its panes under its own lock", { ownerSessionId: "owner-other" }, true],
+    ["closes its panes when an owner id is not known yet", {}, true],
+  ])("%s", async (_name, known, ended) => {
+    const close = refusing({});
+    const here = { ...pane("here"), backendSessionId: "daemon-session:unresolved", ...known };
+    await expect(endWorktreePanes([shown(here)], worktree, close, "owner-other")).resolves.toBe(ended);
+    expect(close).toHaveBeenCalledTimes(ended ? 1 : 0);
+  });
+
+  it("counts the live terminals and running agents once each", () => {
+    const state = {
+      ...shown(pane("agent"), pane("shell"), pane("exited", "exited"), pane("else", "running", "/repo")),
+      activityBySessionId: { agent: { state: "working", title: "", isAgent: true }, else: { state: "working", title: "", isAgent: true } },
+    } as Parameters<typeof countWorktreePanes>[0][number];
+    expect(countWorktreePanes([state, state], worktree)).toEqual({ terminals: 2, agents: 1 });
   });
 
   it("answers that this window has no pane there", async () => {

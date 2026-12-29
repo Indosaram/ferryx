@@ -1,30 +1,67 @@
+import { isLiveBackendSession, type WorkspaceState } from "../state/workspaceStore";
+import { runningAgentSessionIds } from "./closeGuard";
+import { owningBackendSessionId } from "./pairedSessionOwners";
+import { isPairedProxySessionId } from "./remoteProject";
 import { staticTabLabel } from "./tabTitle";
 import { toIpcError } from "./tauri";
-import { isTerminalTab, type LayoutState, type TerminalSession, type Worktree } from "./types";
+import { isTerminalTab, type TerminalSession, type Worktree } from "./types";
 
-type PaneState = { sessions: Record<string, TerminalSession>; layout: LayoutState };
+type PaneState = Pick<WorkspaceState, "sessions" | "layout" | "worktreeLayouts" | "activityBySessionId">;
+type Pane = TerminalSession & { backendSessionId: string };
 
-function paneName({ layout }: PaneState, session: TerminalSession): string {
-  const tab = layout.tabs.filter(isTerminalTab).find((candidate) => candidate.sessionId === session.id
-    || Object.values(layout.layoutsByTabId[candidate.id]?.sessionIdsByLeafId ?? {}).includes(session.id));
-  return tab ? staticTabLabel(tab) : session.backendSessionId ?? session.id;
+function panesIn(state: PaneState, worktree: Worktree): Pane[] {
+  return Object.values(state.sessions).filter((session): session is Pane => Boolean(session.backendSessionId)
+    && session.workspaceId === worktree.workspaceId && (session.worktreePath ?? session.cwd) === worktree.path);
+}
+
+function paneName(state: PaneState, session: Pane): string {
+  for (const layout of [state.layout, ...Object.values(state.worktreeLayouts ?? {})]) {
+    const tab = layout.tabs.filter(isTerminalTab).find((candidate) => candidate.sessionId === session.id
+      || Object.values(layout.layoutsByTabId[candidate.id]?.sessionIdsByLeafId ?? {}).includes(session.id));
+    if (tab) return staticTabLabel(tab);
+  }
+  return session.backendSessionId;
+}
+
+/** Whether `session` is the owner's session `holder`, or its owner's id is not known here yet. */
+function mayHold(session: Pane, holder: string): boolean {
+  const owner = owningBackendSessionId(session.id, session.backendSessionId);
+  return owner === holder || session.ownerSessionId === holder
+    || (!session.ownerSessionId && isPairedProxySessionId(owner));
+}
+
+/** The live terminals and running agents {@link endWorktreePanes} would end. */
+export function countWorktreePanes(states: readonly PaneState[], worktree: Worktree): { terminals: number; agents: number } {
+  const terminals = new Set<string>();
+  const agents = new Set<string>();
+  for (const state of states) {
+    const running = runningAgentSessionIds(state);
+    for (const session of panesIn(state, worktree)) {
+      if (isLiveBackendSession(session)) terminals.add(session.backendSessionId);
+      if (running.has(session.id)) agents.add(session.backendSessionId);
+    }
+  }
+  return { terminals: terminals.size, agents: agents.size };
 }
 
 /**
- * Closes every pane `states` show in `worktree` and answers whether there were any. Each pane gets
- * its close even when another one refuses; a pane whose process already ended refuses nothing.
+ * Closes every pane `states` show in `worktree` and answers whether there were any. It closes none
+ * and answers false when `lockHolder` is certainly none of them, since the lock would stay. Each
+ * pane gets its close even when another one refuses; a pane whose process already ended refuses
+ * nothing.
  */
 export async function endWorktreePanes(
   states: readonly PaneState[],
   worktree: Worktree,
   close: (backendSessionId: string) => Promise<void>,
+  lockHolder?: string | null,
 ): Promise<boolean> {
   const panes = new Map<string, { name: string; ended: boolean }>();
+  let canRelease = !lockHolder;
   for (const state of states) {
-    for (const session of Object.values(state.sessions)) {
+    for (const session of panesIn(state, worktree)) {
       const id = session.backendSessionId;
-      if (!id || session.workspaceId !== worktree.workspaceId
-        || (session.worktreePath ?? session.cwd) !== worktree.path) continue;
+      if (lockHolder && mayHold(session, lockHolder)) canRelease = true;
       const known = panes.get(id);
       panes.set(id, {
         name: known?.name ?? paneName(state, session),
@@ -32,6 +69,7 @@ export async function endWorktreePanes(
       });
     }
   }
+  if (!canRelease) return false;
   const refused: { name: string; code: string; message: string }[] = [];
   for (const [id, { name, ended }] of panes) {
     try {

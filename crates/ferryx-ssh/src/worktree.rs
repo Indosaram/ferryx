@@ -314,8 +314,8 @@ pub const WORKTREE_DONE_MARKER: &str = "FERRYX_WT_DONE";
 /// so an exit-0 SSH server still surfaces the real git diagnostic (including dirty-worktree text).
 const WORKTREE_ERR_MARKER: &str = "FERRYX_WT_ERR";
 
-/// Marks a refusal by the target's own lock, and whether a Ferryx session holds it: only that lock
-/// goes away when the session ends.
+/// Marks a refusal by the target's own lock, and which Ferryx session holds it: only that lock goes
+/// away when the session ends. Of several holders git's reason names one.
 fn mark_locked(error: &mut IpcError) {
     let Some(details) = error.details.as_mut().and_then(|d| d.as_object_mut()) else {
         return;
@@ -328,11 +328,12 @@ fn mark_locked(error: &mut IpcError) {
     else {
         return;
     };
-    let held = reason
+    let holder = reason
         .strip_prefix(", lock reason: ")
-        .and_then(ferryx_worktree::naming::parse_lock_holder)
-        .is_some();
-    details.insert("sessionHeld".into(), held.into());
+        .and_then(|reason| ferryx_worktree::naming::parse_lock_holder(reason.trim_end()))
+        .map(str::to_owned);
+    details.insert("sessionHeld".into(), holder.is_some().into());
+    details.insert("lockHolder".into(), holder.into());
     error.code = IpcErrorCode::WorktreeLocked;
 }
 
@@ -788,17 +789,19 @@ mod tests {
 
     #[test]
     fn only_a_ferryx_lock_is_marked_as_held_by_a_session() {
-        for (reason, held) in [
-            (", lock reason: ferryx:7fe93a3d", true),
-            (", lock reason: mine", false),
-            (";", false),
+        for (reason, holder) in [
+            (", lock reason: ferryx:7fe93a3d", Some("7fe93a3d")),
+            (", lock reason: mine", None),
+            (";", None),
         ] {
             let stderr = format!("fatal: cannot remove a locked working tree{reason}\nuse it");
             let mut error = IpcError::new(IpcErrorCode::GitError, "refused")
                 .with_details(serde_json::json!({ "stderr": stderr }));
             mark_locked(&mut error);
             assert_eq!(error.code, IpcErrorCode::WorktreeLocked);
-            assert_eq!(error.details.unwrap()["sessionHeld"], held);
+            let details = error.details.unwrap();
+            assert_eq!(details["sessionHeld"], holder.is_some());
+            assert_eq!(details["lockHolder"].as_str(), holder);
         }
     }
 

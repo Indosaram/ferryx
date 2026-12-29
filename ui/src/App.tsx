@@ -315,14 +315,14 @@ import {
   type PersistedWorkspaceSession,
   type SystemPermissionsStatus,
 } from "./lib/types";
-import { endWorktreePanes } from "./lib/endWorktreePanes";
+import { countWorktreePanes, endWorktreePanes } from "./lib/endWorktreePanes";
 import { staticTabLabel } from "./lib/tabTitle";
 import type { TerminalActivity } from "./lib/activity";
 import { ensureTerminalEvents } from "./lib/terminalEvents";
 import { useTerminalSettings } from "./lib/terminalSettings";
 import { resolveWorktreeOwnerId } from "./lib/worktreeOwnership";
 import { sharedClosedTabStack } from "./lib/closedTabStack";
-import { assessClose, reassessConfirmedClose, type CloseTarget } from "./lib/closeGuard";
+import { assessClose, reassessConfirmedClose, runningAgentSessionIds, type CloseTarget } from "./lib/closeGuard";
 import { switchDebug } from "./lib/switchDebug";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
 import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
@@ -5421,10 +5421,7 @@ function WorkspaceApp({
     (target: CloseTarget) => {
       if (activeRemoteHostRef.current) return;
       const currentState = stateRef.current;
-      const runningSessionIds = new Set<string>();
-      for (const [sessionId, activity] of Object.entries(currentState.activityBySessionId ?? {})) {
-        if (activity?.state === "working" || activity?.state === "waiting") runningSessionIds.add(sessionId);
-      }
+      const runningSessionIds = runningAgentSessionIds(currentState);
       const labelForTab = (tabId: string) => {
         const tab = getTabById(stateRef.current, tabId);
         if (!tab) return "";
@@ -6414,10 +6411,13 @@ function WorkspaceApp({
     selectActivityMode("supervisor");
   }, [selectActivityMode]);
   const handleCloseSearch = useCallback(() => setSearchLeafId(null), []);
-  const handleEndWorktreePanes = useCallback((worktree: Worktree) => {
+  const handleEndWorktreePanes = useCallback((worktree: Worktree, lockHolder?: string | null) => {
     const states = [stateRef.current, ...listWorkspaceSnapshots().map(([, state]) => state)];
-    return endWorktreePanes(states, worktree, killSession);
+    return endWorktreePanes(states, worktree, killSession, lockHolder);
   }, [killSession]);
+  const deleteTargetPanes = useWorkspaceActivity(activity, (views) => deleteTarget
+    ? countWorktreePanes([views.state, ...views.parkedSnapshots.map(([, snapshot]) => snapshot)], deleteTarget)
+    : { terminals: 0, agents: 0 }, sameShallow);
   const handleCloseDeleteTarget = useCallback(() => setDeleteTarget(null), []);
   const handleDeleteWorktree = useCallback((worktree: Worktree) => {
     const isRemote = Boolean(worktree.workspaceId?.startsWith("ssh:"));
@@ -9186,6 +9186,7 @@ function WorkspaceApp({
           project={deleteOwnerProject}
           worktree={deleteTarget}
           endPanes={handleEndWorktreePanes}
+          openPanes={deleteTargetPanes}
           onClose={handleCloseDeleteTarget}
           onDeleted={() => {
             // The deletion is confirmed and done: only now drop this worktree's split references.

@@ -337,13 +337,33 @@ describe("WorktreeDeleteDialog", () => {
     expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(attempts);
   });
 
+  it("says before the confirmation what deleting an SSH worktree ends here", async () => {
+    await act(async () => {
+      render(
+        <WorktreeDeleteDialog
+          workspaceId="ssh:host-1"
+          worktree={worktree}
+          endPanes={vi.fn(async () => true)}
+          openPanes={{ terminals: 2, agents: 1 }}
+          onClose={vi.fn()}
+          onDeleted={vi.fn()}
+        />,
+      );
+    });
+    expect(screen.getByText("2 running sessions will be terminated.")).toBeInTheDocument();
+    expect(screen.getByText("1 running agent will be terminated.")).toBeInTheDocument();
+    expect(native.deleteRemoteWorktree).not.toHaveBeenCalled();
+  });
+
   it("says another desktop uses an SSH worktree whose lock this one cannot end", async () => {
-    native.deleteRemoteWorktree.mockRejectedValueOnce({ code: "WORKTREE_LOCKED", message: "locked", details: { sessionHeld: true } });
-    const removal = createRemoteWorktreeDeleteServices("ssh:host-1", async () => false).deleteSafe(worktree);
+    native.deleteRemoteWorktree.mockRejectedValueOnce({ code: "WORKTREE_LOCKED", message: "locked", details: { sessionHeld: true, lockHolder: "owner-other" } });
+    const endPanes = vi.fn(async () => false);
+    const removal = createRemoteWorktreeDeleteServices("ssh:host-1", endPanes).deleteSafe(worktree);
     await expect(removal).rejects.toMatchObject({
       code: "WORKTREE_LOCKED",
       message: expect.stringContaining("Another desktop"),
     });
+    expect(endPanes).toHaveBeenCalledWith(worktree, "owner-other");
     expect(native.deleteRemoteWorktree).toHaveBeenCalledTimes(1);
   });
 
