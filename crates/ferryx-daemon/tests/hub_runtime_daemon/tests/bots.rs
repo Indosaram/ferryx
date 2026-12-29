@@ -175,9 +175,22 @@ impl Leased {
         assert_eq!(created.unwrap()["bot"]["supervisorId"], name);
     }
 
+    /// Hosts `id` and returns how it stands once its takeover ended. The daemon itself answers
+    /// after 15 s that a slower one still runs; asking again then changes nothing.
     async fn host(&self, id: &str) -> Result<Value, (String, String)> {
-        self.ask(json!({"action": "host", "supervisorId": id}))
-            .await
+        let request = json!({"action": "host", "supervisorId": id});
+        let mut hosted = self.ask(request.clone()).await?;
+        if hosted["reason"]["code"] == "SUPERVISOR_HUB_STARTING" {
+            let mut followed = lease_followed().subscribe();
+            within("the takeover ends", followed.wait_for(|followed| *followed))
+                .await
+                .unwrap();
+            let mut now = self.ask(request).await?;
+            for key in ["holder", "stopped", "reason"] {
+                hosted[key] = now[key].take();
+            }
+        }
+        Ok(hosted)
     }
 
     async fn listed(&self, id: &str) -> Value {
