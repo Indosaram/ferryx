@@ -74,6 +74,8 @@ export interface DesktopChatPaneProps {
   readonly headerActions?: ReactNode;
   /** Notes under the header. */
   readonly banner?: ReactNode;
+  /** Drawn instead of the new-chat hero while the transcript is empty. */
+  readonly emptyState?: MobileChatWorkspaceProps["emptyState"];
   /** Decisions pinned above the composer beside the pane's own prompt. */
   readonly decisionCards?: MobileChatWorkspaceProps["decisionCards"];
   /** Adds what the owner of this mount knows about the transcript's rows. */
@@ -111,6 +113,7 @@ export function DesktopChatPane({
   onCopyImage,
   headerActions,
   banner,
+  emptyState,
   decisionCards,
   decorateMessages,
   readOnly = false,
@@ -202,6 +205,7 @@ export function DesktopChatPane({
           if (toMessageBox) composerRef.current?.focus();
         }}
         onTypedAnswerDone={lane.clearTypedAnswer}
+        onOpenTerminal={onViewTerminal}
         {...answerAttachSeam(answerFiles, answerScope)}
       />
     ) : null;
@@ -247,6 +251,7 @@ export function DesktopChatPane({
             continuationHeld={continuationHeld}
             messages={decorateMessages ? decorateMessages(lane.messages) : lane.messages}
             banner={banner}
+            emptyState={emptyState}
             decisionCards={decisionCards}
             readOnlyTranscript={readOnly}
             warnings={lane.warnings}

@@ -482,7 +482,8 @@ describe("InboxPopover", () => {
       id: "s-stale",
       shelf: "stage",
       title: "Stale approval",
-      promptAction: { type: "permissionOverlay", scope: "network" },
+      // Approvals are answered through their decision card; the inline buttons are an ask's options.
+      promptAction: { type: "askOverlay", question: "Run it?", options: ["Approve", "Deny"] },
     });
     setAttentionSnapshotForTests(makeSnapshot([item]));
     const onRespondPromptAction = vi.fn(async () => ({

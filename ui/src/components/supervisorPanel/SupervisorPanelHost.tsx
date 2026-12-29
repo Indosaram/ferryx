@@ -23,7 +23,8 @@ import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
-import { useHeldMessageCount } from '../../lib/supervisorPaneChat';
+import { supervisorHolderAwayText, useHeldMessageDelivery } from '../../lib/supervisorPaneChat';
+import { resolveMailLanguage } from '../../mail/app/i18n/language';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
@@ -102,8 +103,6 @@ export type SupervisorPanelHostProps = {
 };
 
 const READ_ERROR = "Couldn't read the supervisor.";
-const SIDEBAR_CHAT_HOLDER_AWAY =
-  "The supervisor's computer is unreachable, so new sessions can't open. Messages you send are kept here and delivered when it returns.";
 
 /** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
 function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
@@ -474,8 +473,9 @@ export function SupervisorPanelHost({
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
   const lease = useStandbyLease(adopt);
-  // While the holder is out of reach, the supervisor chat holds messages here; the banner counts them.
-  const held = useHeldMessageCount(chat.client.botId);
+  // While the holder is out of reach, the supervisor chat holds messages here; the banner counts them
+  // and they are offered to the holder again even while no chat is open.
+  const held = useHeldMessageDelivery(chat.client, resolveMailLanguage());
   const retry = useCallback(() => {
     void refreshHub();
     reload();
@@ -767,7 +767,7 @@ export function SupervisorPanelHost({
             awayBot && holderFailure
               ? awayBotText(awayBot, holder, holderFailure)
               : readOnlySidebar
-                ? SIDEBAR_CHAT_HOLDER_AWAY
+                ? supervisorHolderAwayText(resolveMailLanguage())
                 : null
           }
           className="min-h-0 flex-1"

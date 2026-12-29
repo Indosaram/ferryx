@@ -40,8 +40,25 @@ import { SortableTab, type TabConnectionState } from "./tab-dnd/SortableTab";
 import type { TabDropEdge } from "./tab-dnd/tabDragTypes";
 import { IconButton } from "./ui/IconButton";
 import { fileManagerActionLabel } from "./WorktreeList";
+import { resolveMailLanguage } from "../mail/app/i18n/language";
 
 /** A refused Stop or start says why; a stop the owner did not confirm says nothing. */
+/** The role-pane menu items this change added, in the app's language. */
+const TAB_COPY = {
+  en: {
+    hideTab: "Hide Tab",
+    show: (label: string) => `Show ${label}`,
+    stopSupervisor: "Stop Supervisor…",
+    startSupervisor: "Start Supervisor",
+  },
+  ko: {
+    hideTab: "탭 숨기기",
+    show: (label: string) => `${label} 보이기`,
+    stopSupervisor: "수퍼바이저 중지…",
+    startSupervisor: "수퍼바이저 시작",
+  },
+} as const;
+
 function reportSupervisorRefusal(outcome: SupervisorSessionOutcome | null): void {
   if (outcome && !outcome.ok) toast.error(outcome.error.message);
 }
@@ -354,6 +371,7 @@ export function TabBar({
   }, []);
 
   const openNewTabMenuAt = useCallback((position: NativeMenuPoint, onError?: () => void) => {
+    const language = resolveMailLanguage();
     contextMenuSeqRef.current += 1;
     const newTerminalShortcut = shortcutAccelerator("tab.newTerminal", isMac, shortcutOverrides);
     const items: NativeMenuEntry[] = [
@@ -537,7 +555,7 @@ export function TabBar({
       items.push({ kind: "separator" });
       for (const hidden of rolePanes.hidden) {
         const id = `show-role-pane:${hidden.key}`;
-        items.push({ kind: "item", id, label: `Show ${hidden.label}`, icon: "terminal" });
+        items.push({ kind: "item", id, label: TAB_COPY[language].show(hidden.label), icon: "terminal" });
         actions[id] = () => {
           void rolePanes.reopen(hidden.key);
         };
@@ -574,6 +592,7 @@ export function TabBar({
   }, [onRenameTab, tabDisplayById, fileTabLabelById]);
 
   const openTabContextMenuAt = useCallback((position: NativeMenuPoint, tab: WorkspaceTab) => {
+    const language = resolveMailLanguage();
     const seq = ++contextMenuSeqRef.current;
     menuUnlistenRef.current?.();
     const index = tabs.findIndex((candidate) => candidate.id === tab.id);
@@ -758,12 +777,12 @@ export function TabBar({
     if (rolePane?.pane.role === "supervisor" && rolePanes) {
       items.push({ kind: "separator" });
       if (rolePane.running) {
-        items.push({ kind: "item", id: "stop-supervisor", label: "Stop Supervisor…", destructive: true });
+        items.push({ kind: "item", id: "stop-supervisor", label: TAB_COPY[language].stopSupervisor, destructive: true });
         actions["stop-supervisor"] = () => {
           void rolePanes.stopSupervisor().then(reportSupervisorRefusal);
         };
       } else {
-        items.push({ kind: "item", id: "start-supervisor", label: "Start Supervisor" });
+        items.push({ kind: "item", id: "start-supervisor", label: TAB_COPY[language].startSupervisor });
         actions["start-supervisor"] = () => {
           void rolePanes.startSupervisor().then(reportSupervisorRefusal);
         };
@@ -783,9 +802,11 @@ export function TabBar({
     }
     items.push({ kind: "separator" });
     // A role pane's tab only hides: its process keeps running and it opens again from "+".
-    items.push({ kind: "item", id: "close", label: rolePane ? "Hide Tab" : "Close Tab", enabled: !tab.pinned, destructive: !rolePane });
+    // A pinned role pane (adoption pins the supervisor's) can still be hidden: nothing is lost.
+    const closable = !tab.pinned || rolePane !== null;
+    items.push({ kind: "item", id: "close", label: rolePane ? TAB_COPY[language].hideTab : "Close Tab", enabled: closable, destructive: !rolePane });
     actions["close"] = () => {
-      if (!tab.pinned) onClose(tab.id);
+      if (closable) onClose(tab.id);
     };
     if (onCloseOthers) {
       items.push({ kind: "item", id: "close-others", label: "Close Other Tabs", enabled: hasOtherTabs });

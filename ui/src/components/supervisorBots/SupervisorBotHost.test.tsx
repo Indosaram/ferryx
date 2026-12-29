@@ -9,15 +9,22 @@ import type { DesktopBotSources } from "../../lib/supervisorDesktopBot";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
+import { REFERENCE_DRAFT_STORAGE_PREFIX, referenceDrafts } from "../../remote/chat/referenceDraft";
 import { botFixture, fakeDirectory, twoBots } from "./botFixtures";
 import { SupervisorBotHost } from "./SupervisorBotHost";
 
 afterEach(() => {
   cleanup();
+  // The pane composer's drafts live in one module store too: emptied storage is read into it again,
+  // so a draft one test carried to a bot is not found by the next.
+  const drafts = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index) ?? "").filter((key) =>
+    key.startsWith(REFERENCE_DRAFT_STORAGE_PREFIX),
+  );
   revokeDrafts(localStorage);
   resetSelectedBotForTest();
   setSupervisorSnapshotForTest(EMPTY_SNAPSHOT);
   localStorage.clear();
+  for (const key of drafts) referenceDrafts.refreshStorageKey(key);
 });
 
 const quiet: PanelSnapshot = { ...panelSnapshotFixture, decisions: [], handling: [] };
@@ -74,7 +81,12 @@ const shows = (session: string) => waitFor(() => expect(openRow()).toHaveAttribu
 const composerText = () => screen.getByTestId<HTMLTextAreaElement>("chat-composer-textarea");
 
 async function openOlder() {
-  const row = await waitFor(() => screen.getAllByTestId("chat-session-row").find((entry) => entry.dataset.session === "older")!);
+  // The default row is drawn before the session list lands; wait for the older one itself.
+  const row = await waitFor(() => {
+    const older = screen.getAllByTestId("chat-session-row").find((entry) => entry.dataset.session === "older");
+    expect(older).toBeDefined();
+    return older!;
+  });
   fireEvent.click(row);
   await shows("older");
 }

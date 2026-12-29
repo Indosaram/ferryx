@@ -73,9 +73,21 @@ describe("planRolePaneAdoption", () => {
     expect(planRolePaneAdoption(snapshot, supervisor("new"), { ...none, liveBackendIds: new Set(["old", "new"]) })).toBeNull();
   });
 
-  it("does not open a pane outside this window's worktrees", () => {
-    expect(planRolePaneAdoption(state(), supervisor("b1", "/elsewhere"), none)).toBeNull();
+  it("does not open a worker or job outside this window's worktrees", () => {
+    expect(planRolePaneAdoption(state(), { ...supervisor("b1", "/elsewhere"), rolePane: { role: "worker", name: "w" } }, none)).toBeNull();
+    expect(planRolePaneAdoption(state(), { ...supervisor("b1"), path: null, rolePane: { role: "job", name: "j" } }, none)).toBeNull();
     expect(owningWorktree(state().worktrees, null)).toBeNull();
+  });
+
+  it("opens the supervisor and a channel pane from the hub's own folder under the main worktree", () => {
+    // The owner session runs in the home folder (or its memory home), which no project holds.
+    expect(planRolePaneAdoption(state(), supervisor("b1", "/Users/me"), none)).toMatchObject({ worktree: worktree("/repo"), pinned: true });
+    const channel = { ...supervisor("b2", "/Users/me"), rolePane: { role: "channel" as const, name: "slack:#ops" } };
+    expect(planRolePaneAdoption(state(), channel, none)?.worktree.path).toBe("/repo");
+  });
+
+  it("does not open a pane another project of this window already shows", () => {
+    expect(planRolePaneAdoption(state(), supervisor("b1", "/Users/me"), { ...none, shownElsewhere: new Set(["b1"]) })).toBeNull();
   });
 });
 

@@ -1803,7 +1803,7 @@ export function parseChatPrompt(raw: unknown): ReferencePrompt | null {
     ...(typeof prompt.customOptionIndex === "number" ? { customOptionIndex: prompt.customOptionIndex } : {}),
     ...(prompt.queued === "open" || prompt.queued === "collapsed" ? { queued: prompt.queued } : {}),
     ...(prompt.fallback === true ? { fallback: true } : {}),
-    ...(prompt.answerStatus === "outcomeUnknown" ? { answerStatus: "outcomeUnknown" as const } : {}),
+    ...(prompt.answerStatus === "outcomeUnknown" || prompt.answerStatus === "terminalOnly" ? { answerStatus: prompt.answerStatus } : {}),
     ...(steps !== null ? { steps } : {}),
   };
 }
@@ -7938,12 +7938,13 @@ export const RemoteHostConnection: React.FC<{
           if (toMessageBox) chatComposerRef.current?.focus();
         }}
         onTypedAnswerDone={() => setChatTypedAnswer(null)}
+        onOpenTerminal={() => setViewMode("terminal")}
         /* Lane G6 parity with DesktopChatPane: the card keys its answer set by this pane's own
            target, and stages through the owning host's files route. */
         {...answerAttachSeam(attachChatAnswerFiles, chatTargetKey)}
       />
     );
-  }, [answerChatPrompt, attachChatAnswerFiles, chatPrompt, chatPromptError, chatScreenRevision, chatTargetKey, chatTypedAnswer]);
+  }, [answerChatPrompt, attachChatAnswerFiles, chatPrompt, chatPromptError, chatScreenRevision, chatTargetKey, chatTypedAnswer, setViewMode]);
 
   // The pane's requests resolved: the answer sets staged under it belong to a question the thread
   // has moved past, so they are pruned rather than kept for a card that will not return.

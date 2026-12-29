@@ -274,7 +274,7 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
 
 const workspaceStoreModule = await import("./state/workspaceStore");
 const realUseWorkspaceStore = workspaceStoreModule.useWorkspaceStore;
-const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
+const { NO_ROLE_PANES, workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { setLaneLifecycleTransport } = await import("./lib/sidebarPersistence");
 const { resetAgentOutcomeAcksForTest } = await import("./lib/agentOutcomeAck");
 const { clearHmrWorkspaceState } = await import("./state/hmrWorkspaceState");
@@ -577,6 +577,7 @@ describe("App notification & attention wiring", () => {
       state: mountedState = getWorkspaceSnapshot(options?.workspaceId ?? "default")
         ?? { ...storeState, workspaceId: options?.workspaceId ?? "default" } as unknown as WorkspaceState,
       activity: storeActivity,
+      rolePaneMenu: NO_ROLE_PANES,
       recoveredFromHmr: false,
       agents: [],
       tabActivity: {},
@@ -839,7 +840,7 @@ describe("App notification & attention wiring", () => {
       info.mockRestore();
     });
 
-    it("does not open a local session inside an SSH project", async () => {
+    it("opens a project of this computer for a local session instead of the SSH project", async () => {
       localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([
         { workspaceId: "default", repoRoot: ".", gitRoot: null },
         { workspaceId: "ssh:build:orca", repoRoot: "/srv/orca", target: { kind: "ssh", hostId: "build" } },
@@ -849,8 +850,9 @@ describe("App notification & attention wiring", () => {
       const info = vi.spyOn(toast, "info");
       await act(async () => { render(<App />); });
       await act(async () => { sidebarProps.onFocusSupervisorSession!("local:backend-new"); });
-      expect(info).toHaveBeenCalledWith("Open a project on this computer to show this session");
-      expect(adoptBackendSession).not.toHaveBeenCalled();
+      // placePane: a local session never opens in the SSH project; the local project is opened for it.
+      expect(info).toHaveBeenCalledWith("Opening this session…");
+      expect(info).not.toHaveBeenCalledWith("Open a project on this computer to show this session");
       info.mockRestore();
     });
 

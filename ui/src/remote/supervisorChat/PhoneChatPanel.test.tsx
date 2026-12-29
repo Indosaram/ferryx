@@ -29,6 +29,8 @@ afterEach(() => {
 });
 
 const DETAIL = "GET /api/v1/supervisor/chat/threads/thr-123";
+/** Every pane-chat read and send (`supervisorSessions`, `supervisorPane`, ...). */
+const PANE = "POST /api/v1/supervisor/chat/pane";
 
 describe("PhoneChatPanel", () => {
   it("offers no control that moves the supervisor", () => {
@@ -39,12 +41,14 @@ describe("PhoneChatPanel", () => {
   });
 
   it("says the holder is unreachable once a read finds it so", async () => {
-    const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
+    const holder = fakeMachine("mach-holder", "Studio", { [PANE]: () => "throw" });
     const standby = fakeMachine("mach-standby", "Laptop", {});
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} threadId="thr-123" variant="phone" />);
+    // The chat surface (mocked here) reads its sessions as soon as it is drawn.
+    await act(async () => void (await lastSurface().client.supervisorSessions()));
 
     await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable"));
-    expect(lastSurface().holderUnavailableReason).toMatch(/Studio is unreachable/);
+    expect(lastSurface().holderUnavailableReason).toMatch(/can't reach Studio/);
     expect(standby.requests).toEqual([]);
   });
 
@@ -117,9 +121,10 @@ describe("PhoneChatPanel", () => {
     const held = { session: "default", text: "ship it", request: { kind: "submit", requestId: "h1", params: { text: "ship it" } } };
     window.localStorage.setItem("ferryx.supervisorPane.outbox.default", JSON.stringify([held]));
     try {
-      const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
+      const holder = fakeMachine("mach-holder", "Studio", { [PANE]: () => "throw" });
       const presence = renderHook(() => usePhoneChatPresence());
       render(<PhoneChatPanel chat={chatInputs([holder], "mach-holder")} threadId="thr-123" variant="phone" />);
+      await act(async () => void (await lastSurface().client.supervisorSessions()));
       await waitFor(() => expect(presence.result.current).toMatchObject({ queued: 1 }));
       await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 waiting here"));
     } finally {

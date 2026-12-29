@@ -26,7 +26,13 @@ describe("phoneSupervisorSession", () => {
 describe("confirmStopSupervisor", () => {
   it("asks once and stops nothing when the owner declines", async () => {
     const ask = vi.fn(async () => false);
-    await expect(confirmStopSupervisor(ask)).resolves.toBe(false);
-    expect(ask).toHaveBeenCalledExactlyOnceWith(STOP_SUPERVISOR_CONFIRM);
+    await expect(confirmStopSupervisor(ask, "en")).resolves.toBe(false);
+    expect(ask).toHaveBeenCalledExactlyOnceWith(STOP_SUPERVISOR_CONFIRM.en);
+  });
+
+  it("asks in the app's language", async () => {
+    const ask = vi.fn(async () => true);
+    await expect(confirmStopSupervisor(ask, "ko")).resolves.toBe(true);
+    expect(ask).toHaveBeenCalledExactlyOnceWith(STOP_SUPERVISOR_CONFIRM.ko);
   });
 });

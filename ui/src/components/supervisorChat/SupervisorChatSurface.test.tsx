@@ -7,7 +7,7 @@ import { DESKTOP_CHAT_STOP_FAILED } from "../../lib/desktopChat";
 import type { ChatAnswer, ChatOp, ChatResult, SupervisorChatTransport } from "../../lib/supervisorChatTypes";
 import { paneAnswer, paneHolder, paneRefusal, paneSession } from "../../lib/supervisorPaneFake";
 import type { VoiceCallPort } from "../../lib/voiceCall";
-import { SupervisorChatSurface } from "./SupervisorChatSurface";
+import { SupervisorChatSurface, resetSupervisorChatPlacesForTest } from "./SupervisorChatSurface";
 
 it("opens a new session and selects it", async () => {
   const fake = createFakeChatTransport();
@@ -28,6 +28,9 @@ it("opens the pane session a notification names, not History", () => {
 
 afterEach(() => {
   cleanup();
+  // The surface keeps each bot's open session for the next mount; a test that opened another
+  // session must not decide which one the next test starts on.
+  resetSupervisorChatPlacesForTest();
   window.localStorage.clear();
 });
 
@@ -80,7 +83,11 @@ it.each(["desktop", "mobile"] as const)("sends what Live voice hears to the open
     stopPlayback: vi.fn(),
   };
   render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant={variant} voicePort={port} />);
-  fireEvent.click(await screen.findByRole("button", { name: /live|voice/i }));
+  // Without a live mode the button is named "Talk to this conversation" (VoiceConversationButton);
+  // it is enabled once the port's status has been read.
+  const talk = await screen.findByTestId("voice-conversation-button");
+  await waitFor(() => expect(talk).toBeEnabled());
+  fireEvent.click(talk);
   await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default" }), { timeout: 3000 });
 });
 
@@ -96,19 +103,70 @@ it("blocks a new session with the reason while the holder is away, and keeps mem
   expect(await screen.findByText("Mac Studio cannot be reached")).toBeInTheDocument();
   expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
   expect(screen.getByTestId("chat-new-session")).toBeDisabled();
+  // An unread transcript is not a new chat: no "What should we build?" under the away note.
+  expect(await screen.findByTestId("chat-away-empty")).toBeInTheDocument();
+  expect(screen.queryByTestId("chat-draft-hero")).toBeNull();
   fireEvent.click(screen.getByTestId("chat-memory-button"));
   expect(await screen.findByTestId("synced-memory-drawer")).toBeInTheDocument();
 });
 
-it("hands the waiting decisions to the pane chat", async () => {
+it("hands the waiting decisions to the pane chat, pinned outside the scrolling feed", async () => {
   render(
     <SupervisorChatSurface
       client={createSupervisorChatClient(paneHolder().transport)}
       variant="desktop"
-      decisionItems={[{ id: "ap-1", label: "Allow push?", kind: "approval", content: <button type="button">Allow</button> }]}
+      decisionItems={[
+        { id: "ap-1", label: "Allow push?", kind: "approval", content: <button type="button">Allow</button> },
+        { id: "ap-2", label: "Allow deploy?", kind: "approval", content: <button type="button">Deploy</button> },
+      ]}
     />,
   );
   expect(await screen.findByRole("button", { name: "Allow" })).toBeInTheDocument();
+  const shelf = screen.getByTestId("decision-shelf");
+  expect(screen.getByTestId("chat-message-stream").contains(shelf)).toBe(false);
+  expect(screen.getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
+  fireEvent.click(screen.getByTestId("decision-shelf-next"));
+  expect(await screen.findByRole("button", { name: "Deploy" })).toBeInTheDocument();
+});
+
+it("keeps a message that failed before its pane typed it, with the holder's reason", async () => {
+  const holder = paneHolder({ sessions: [paneSession()] });
+  const transport: SupervisorChatTransport = {
+    ...holder.transport,
+    async run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> {
+      if (op.op !== "supervisorMessages") return holder.transport.run(op);
+      const messages = [
+        {
+          requestId: "r-held",
+          text: "deploy the release",
+          origin: { surface: "slack" },
+          state: "failed",
+          detail: "MESSAGE_HELD: Not started: the daily usage limit is reached.",
+          acceptedAt: "2026-12-29T00:00:00Z",
+        },
+      ];
+      return { ok: true, value: { messages } } as unknown as ChatResult<ChatAnswer<O>>;
+    },
+  };
+  render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
+  const unsent = await screen.findByTestId("chat-message-unsent");
+  expect(unsent).toHaveTextContent("deploy the release");
+  expect(unsent).toHaveTextContent("from Slack · Failed · Not started: the daily usage limit is reached.");
+});
+
+it("tells the person to update a holder that has no pane sessions instead of retrying", async () => {
+  const holder = paneHolder();
+  const transport: SupervisorChatTransport = {
+    ...holder.transport,
+    async run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> {
+      if (op.op !== "supervisorSessions") return holder.transport.run(op);
+      return { ok: false, error: { code: "HTTP_404", message: "missing", status: 404, holderMachineId: null, holderLabel: null } } as ChatResult<
+        ChatAnswer<O>
+      >;
+    },
+  };
+  render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
+  expect(await screen.findByTestId("chat-session-error")).toHaveTextContent("older Ferryx");
 });
 
 it("changes the open session's model from the header picker", async () => {
@@ -168,7 +226,14 @@ it("stops the open session's turn, and a refused stop shows only in that session
 });
 
 const FILE_LIMITS = { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxMessageBytes: 80 * 1024 * 1024 };
-const image = () => new File(["png"], "shot.png", { type: "image/png" });
+// jsdom implements no Blob.arrayBuffer, which staging reads the bytes with (as in desktopChatLane.test.tsx).
+// The digest of image()'s bytes: the composer refuses a receipt that names other bytes.
+const PNG_SHA256 = "8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c";
+const image = () => {
+  const file = new File(["png"], "shot.png", { type: "image/png" });
+  Object.defineProperty(file, "arrayBuffer", { value: async () => new TextEncoder().encode("png").buffer });
+  return file;
+};
 
 it("stages an image on the holder through the session, sends its mention and clears it", async () => {
   const mention = "@.ferryx-reference-chat-files/0f8fad5b-d9cb-469f-a165-70867728950e/shot.png ";
@@ -178,7 +243,7 @@ it("stages an image on the holder through the session, sends its mention and cle
     pane: (_session, request) =>
       request.kind === "fileStage"
         ? paneAnswer({
-            receipt: { hostId: "holder", attachmentId: "0f8fad5b-d9cb-469f-a165-70867728950e", sha256: "x", sizeBytes: 3, mediaType: "image/png" },
+            receipt: { hostId: "holder", attachmentId: "0f8fad5b-d9cb-469f-a165-70867728950e", sha256: PNG_SHA256, sizeBytes: 3, mediaType: "image/png" },
             displayName: "shot.png",
             mentionText: mention,
           })

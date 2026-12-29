@@ -7,6 +7,8 @@
  * call site; this helper is presentation only.
  */
 
+import { hubOnlyResumeText, LAUNCH_PROFILE_HUB_ONLY } from "../lib/rolePanes";
+
 export interface UserFacingErrorOptions {
   /** What the user was trying to do, e.g. "open this worktree". Lowercase, no trailing period. */
   action?: string;
@@ -142,6 +144,8 @@ export function userFacingCode(error: unknown): string | null {
 }
 
 export function userFacingError(error: unknown, options: UserFacingErrorOptions = {}): string {
+  // A role conversation resumed outside its hub: say what to do instead, in the app's language.
+  if (readCode(error) === LAUNCH_PROFILE_HUB_ONLY) return hubOnlyResumeText();
   const lead = options.action ? `Couldn't ${options.action}.` : "";
   const code = userFacingCode(error);
   let body: CodeCopy;

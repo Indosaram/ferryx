@@ -24,6 +24,8 @@ import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
 import { rolePaneLabel } from "../lib/rolePanes";
+import { clockTime } from "../lib/supervisorPanel/timeFormat";
+import { resolveMailLanguage } from "../mail/app/i18n/language";
 import { phoneRolePaneKey, type PhoneStoppedSupervisor } from "./phoneRolePanes";
 import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { sessionLabels } from "./sessionLabel";
@@ -310,14 +312,54 @@ export function listedWorktreeSessions(
   return { target, sessions: owned.get(target.node.key) ?? [], elsewhere };
 }
 
-type PhoneStatus = { readonly dot: string; readonly text: string; readonly tone: string };
+type PhoneStatus = { readonly dot: string; readonly text: string; readonly ko: string; readonly tone: string };
 
 const PHONE_STATUS = {
-  working: { dot: "bg-status-working animate-pulse motion-reduce:animate-none", text: "Working", tone: "text-status-working" },
-  waiting: { dot: "bg-status-warning", text: "Needs you", tone: "text-status-warning" },
-  done: { dot: "bg-status-success", text: "Done", tone: "text-status-success" },
-  failed: { dot: "bg-destructive", text: "Failed", tone: "text-destructive" },
+  working: { dot: "bg-status-working animate-pulse motion-reduce:animate-none", text: "Working", ko: "작업 중", tone: "text-status-working" },
+  waiting: { dot: "bg-status-warning", text: "Needs you", ko: "확인 필요", tone: "text-status-warning" },
+  done: { dot: "bg-status-success", text: "Done", ko: "완료", tone: "text-status-success" },
+  failed: { dot: "bg-destructive", text: "Failed", ko: "실패", tone: "text-destructive" },
 } as const satisfies Record<string, PhoneStatus>;
+
+function statusLabel(status: PhoneStatus): string {
+  return resolveMailLanguage() === "ko" ? status.ko : status.text;
+}
+
+/** The role-pane controls' words, in the app's language. */
+const ROLE_COPY = {
+  en: {
+    stop: "Stop",
+    start: "Start",
+    show: "Show",
+    hide: "Hide",
+    supervisorActions: "Supervisor actions",
+    hideSupervisor: "Hide Supervisor",
+    actionsFor: (label: string) => `Actions for ${label}`,
+    hiddenPanes: (count: number) => `Hidden · ${count} ${count === 1 ? "pane" : "panes"}`,
+    nextTry: (time: string) => `Next try at ${time}`,
+    showError: "Show the error",
+  },
+  ko: {
+    stop: "중지",
+    start: "시작",
+    show: "보이기",
+    hide: "숨기기",
+    supervisorActions: "수퍼바이저 작업",
+    hideSupervisor: "수퍼바이저 숨기기",
+    actionsFor: (label: string) => `${label} 작업`,
+    hiddenPanes: (count: number) => `숨김 · pane ${count}개`,
+    nextTry: (time: string) => `${time}에 다시 시도합니다`,
+    showError: "오류 보기",
+  },
+} as const;
+
+function roleCopy() {
+  return ROLE_COPY[resolveMailLanguage()];
+}
+
+/** The Stop/Start/Show buttons of a role-pane row: a full 44 px touch target. */
+const ROLE_ACTION_CLASS =
+  "mr-2.5 inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md px-2 text-[13px] font-medium transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 function slotStatus(slot: SidebarRowLive["slot"]): PhoneStatus | null {
   switch (slot) {
@@ -513,7 +555,7 @@ function ThreadRowBody({ leading, title, subtitle, trailing, active }: {
 }
 
 function StatusText({ status, ...props }: ComponentProps<"span"> & { readonly status: PhoneStatus }) {
-  return <span {...props} className={cn("shrink-0 text-xs font-medium", status.tone)}>{status.text}</span>;
+  return <span {...props} className={cn("shrink-0 text-xs font-medium", status.tone)}>{statusLabel(status)}</span>;
 }
 
 function PullRequestLink({ url, prNumber }: { readonly url: string; readonly prNumber: number }) {
@@ -1032,6 +1074,7 @@ function PinnedSupervisorRow({ pinned, sidebar, locked }: {
   const stop = sidebar.rolePanes?.onStopSupervisor;
   const hide = sidebar.rolePanes?.onHide;
   const [actionsOpen, setActionsOpen] = useState(false);
+  const copy = roleCopy();
   return (
     <div
       className="flex items-center border-b border-chat-border/60"
@@ -1062,9 +1105,9 @@ function PinnedSupervisorRow({ pinned, sidebar, locked }: {
           type="button"
           data-testid="remote-sidebar-stop-supervisor"
           onClick={stop}
-          className="mr-2.5 inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(ROLE_ACTION_CLASS, "text-chat-foreground-tertiary hover:text-chat-foreground")}
         >
-          Stop
+          {copy.stop}
         </button>
       ) : null}
       {hide ? (
@@ -1072,7 +1115,7 @@ function PinnedSupervisorRow({ pinned, sidebar, locked }: {
           open={actionsOpen}
           onOpenChange={setActionsOpen}
           title={rolePaneLabel({ role: "supervisor" })}
-          ariaLabel="Supervisor actions"
+          ariaLabel={copy.supervisorActions}
           testId="remote-supervisor-actions-sheet"
         >
           <div className="flex flex-col gap-1 px-2 pb-3">
@@ -1085,7 +1128,7 @@ function PinnedSupervisorRow({ pinned, sidebar, locked }: {
               }}
               className="flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover"
             >
-              Hide Supervisor
+              {copy.hideSupervisor}
             </button>
           </div>
         </MobileSheet>
@@ -1103,26 +1146,48 @@ function StoppedSupervisorRow({ stopped, sidebar }: {
   readonly sidebar: RemoteSidebarProps;
 }) {
   const start = sidebar.rolePanes?.onStartSupervisor;
+  const copy = roleCopy();
+  const [open, setOpen] = useState(false);
+  const retryMs = stopped.retryAt ? Date.parse(stopped.retryAt) : Number.NaN;
+  // A failing start's error does not fit one line: the row opens to show it whole, with the next try.
+  const expandable = Boolean(stopped.detail) || Number.isFinite(retryMs);
+  const body = (
+    <ThreadRowBody
+      leading={<Pin aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />}
+      title={rolePaneLabel({ role: "supervisor" })}
+      subtitle={stopped.reason}
+      active={false}
+      trailing={expandable ? (open ? <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" /> : <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />) : null}
+    />
+  );
   return (
-    <div className="flex items-center border-b border-chat-border/60" data-testid="remote-sidebar-stopped-supervisor">
-      <div className={THREAD_ROW_CLASS}>
-        <ThreadRowBody
-          leading={<Pin aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />}
-          title={rolePaneLabel({ role: "supervisor" })}
-          subtitle={stopped.reason}
-          active={false}
-          trailing={null}
-        />
+    <div className="flex flex-col border-b border-chat-border/60" data-testid="remote-sidebar-stopped-supervisor">
+      <div className="flex items-center">
+        {expandable ? (
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-label={copy.showError}
+            data-testid="remote-sidebar-stopped-supervisor-toggle"
+            onClick={() => setOpen((value) => !value)}
+            className={THREAD_ROW_CLASS}
+          >
+            {body}
+          </button>
+        ) : (
+          <div className={THREAD_ROW_CLASS}>{body}</div>
+        )}
+        {start ? (
+          <button type="button" data-testid="remote-sidebar-start-supervisor" onClick={start} className={cn(ROLE_ACTION_CLASS, "text-chat-foreground")}>
+            {copy.start}
+          </button>
+        ) : null}
       </div>
-      {start ? (
-        <button
-          type="button"
-          data-testid="remote-sidebar-start-supervisor"
-          onClick={start}
-          className="mr-2.5 inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          Start
-        </button>
+      {open && expandable ? (
+        <div data-testid="remote-sidebar-stopped-supervisor-detail" className="flex flex-col gap-1 px-5 pb-3 pl-12 text-[13px] leading-[18px] text-chat-foreground-secondary select-text">
+          {stopped.detail ? <p className="whitespace-pre-wrap break-words">{stopped.detail}</p> : null}
+          {Number.isFinite(retryMs) ? <p className="text-chat-foreground-tertiary">{copy.nextTry(clockTime(retryMs))}</p> : null}
+        </div>
       ) : null}
     </div>
   );
@@ -1135,12 +1200,13 @@ function HiddenRolePanesRow({ hidden, sidebar }: {
 }) {
   const [open, setOpen] = useState(false);
   const show = sidebar.rolePanes?.onShow;
+  const copy = roleCopy();
   if (hidden.length === 0 || !show) return null;
   return (
     <div className="flex flex-col" data-testid="remote-sidebar-hidden-role-panes">
       <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)} className={THREAD_ROW_CLASS}>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-chat-foreground-secondary">
-          Hidden · {hidden.length} {hidden.length === 1 ? "pane" : "panes"}
+          {copy.hiddenPanes(hidden.length)}
         </span>
         {open ? (
           <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
@@ -1156,9 +1222,9 @@ function HiddenRolePanesRow({ hidden, sidebar }: {
             data-testid="remote-role-pane-show"
             data-role-pane-key={key}
             onClick={() => show(key)}
-            className="inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={cn(ROLE_ACTION_CLASS, "mr-0 text-chat-foreground")}
           >
-            Show
+            {copy.show}
           </button>
         </div>
       )) : null}
@@ -1314,7 +1380,12 @@ function WideRolePaneRow({ entry, label, target, sidebar, locked }: {
   const hide = sidebar.rolePanes?.onHide;
   const touch = sidebar.density === "touch";
   const key = entry.rolePane ? phoneRolePaneKey(target.machineId, entry.rolePane) : null;
-  return (
+  const copy = roleCopy();
+  // The wide layout has no pinned supervisor row, so its Stop sits on the supervisor's own row,
+  // for the hub's computer only (where the phone home offers it).
+  const hub = sidebar.rolePanes?.supervisorMachineId ?? null;
+  const stop = entry.rolePane?.role === "supervisor" && hub === target.machineId ? sidebar.rolePanes?.onStopSupervisor : undefined;
+  const row = (
     <button
       type="button"
       data-testid="remote-sidebar-role-pane-row"
@@ -1326,10 +1397,10 @@ function WideRolePaneRow({ entry, label, target, sidebar, locked }: {
         event.stopPropagation();
         void openContextMenu(
           "cmd_native_sidebar_context_menu",
-          [{ kind: "item", id: "hide", label: "Hide" }],
+          [{ kind: "item", id: "hide", label: copy.hide }],
           { x: event.clientX, y: event.clientY },
           () => hide(key),
-          { ariaLabel: `Actions for ${label}` },
+          { ariaLabel: copy.actionsFor(label) },
         ).catch((reason: unknown) => console.warn("Could not open the role pane menu", reason));
       } : undefined}
       className={cn(
@@ -1339,8 +1410,26 @@ function WideRolePaneRow({ entry, label, target, sidebar, locked }: {
     >
       {status ? <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", status.dot)} /> : <Pin aria-hidden="true" className="size-3 shrink-0" />}
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {status ? <span className={cn("shrink-0", status.tone)}>{status.text}</span> : null}
+      {status ? <span className={cn("shrink-0", status.tone)}>{statusLabel(status)}</span> : null}
     </button>
+  );
+  if (!stop) return row;
+  return (
+    <div className="flex min-w-0 items-center">
+      {row}
+      <button
+        type="button"
+        data-testid="remote-sidebar-stop-supervisor"
+        onClick={stop}
+        className={cn(
+          ROLE_ACTION_CLASS,
+          "text-chat-foreground-tertiary hover:text-chat-foreground",
+          touch ? null : "mr-1 min-h-6 min-w-0 px-1.5 text-[12px]",
+        )}
+      >
+        {copy.stop}
+      </button>
+    </div>
   );
 }
 
