@@ -11,7 +11,7 @@
 use super::*;
 
 use crate::agent_control::delivery::{
-    pane_verdict, GateRefusal, PaneOccupant, PaneVerdict, TypingMode,
+    pane_verdict, GateRefusal, PaneOccupant, PaneVerdict, Rederived, TypingMode,
 };
 use crate::daemon::protocol::AgentStateOrigin;
 use ferryx_terminal::session_lifecycle::SessionProcessState;
@@ -129,9 +129,9 @@ pub async fn admit(
         }
         .or_else(|| named_registry.map(str::to_string));
         match turns::rederive_busy(state, session_id, registry.as_deref()).await {
-            turns::Rederived::Held => return refused(&refusal),
-            turns::Rederived::Unreadable => return refused(&GateRefusal::Unrecognized),
-            turns::Rederived::Ready => {}
+            Rederived::Held => return refused(&refusal),
+            Rederived::Unreadable => return refused(&GateRefusal::Unrecognized),
+            Rederived::Ready => {}
         }
         if let Some(refusal) = verdict(state, session_id, named_registry).refusal(mode) {
             return refused(&refusal);

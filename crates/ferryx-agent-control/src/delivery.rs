@@ -444,6 +444,44 @@ pub enum GateRefusal {
     Unrecognized,
 }
 
+/// How long waiting text may be held on a pane that reads busy (a working report, or an input
+/// no reading has covered) before the pane's state is re-derived from its own evidence.
+pub const REDERIVE_BOUND: Duration = Duration::from_secs(20);
+
+/// What a pane's own evidence (agent transcript, open prompt, agent process) says about a pane
+/// that has read busy for [`REDERIVE_BOUND`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rederived {
+    /// Within the bound, or the evidence shows a turn running: the hold stands.
+    Held,
+    /// The newest turn is over with nothing typed after it and no prompt is open; the bus has
+    /// been told, so the pane reads ready.
+    Ready,
+    /// The transcript cannot be read: the sender is told, nothing is guessed.
+    Unreadable,
+}
+
+/// Whether `session_id` has read busy past [`REDERIVE_BOUND`]: its newest uncovered input and,
+/// when it reports working, that report are both at least that old, and no prompt is open.
+pub fn busy_past_bound(bus: &AgentEventBus, session_id: &str) -> bool {
+    let Some(reading) = bus.latest(session_id) else {
+        return false;
+    };
+    if reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked {
+        return false;
+    }
+    if bus
+        .input_awaiting(session_id)
+        .is_some_and(|(_, at)| at.elapsed() < REDERIVE_BOUND)
+    {
+        return false;
+    }
+    let bound = i64::try_from(REDERIVE_BOUND.as_millis()).unwrap_or(i64::MAX);
+    let now = bus.lease_deadline(0);
+    reading.state == AgentControlState::Idle
+        || now.saturating_sub(reading.state_since_ms.unwrap_or(now)) >= bound
+}
+
 /// The `refusalCode` of a pane that was gone.
 pub const PANE_EXITED: &str = "PANE_EXITED";
 /// The `refusalCode` of a stopped pane.

@@ -1310,6 +1310,13 @@ pub trait SendDispatcher: Send + Sync {
     fn provider_session_id(&self, _session_id: &str) -> Option<String> {
         None
     }
+    /// Re-derives a pane that read busy for [`delivery::REDERIVE_BOUND`] from its own evidence
+    /// (its agent's transcript shows the newest turn over with nothing typed after it, no prompt
+    /// is open, the agent process holds the pane). On `Ready` it has already told the bus
+    /// ([`crate::events::AgentEventBus::settle_input`], `note_turn_over`).
+    fn rederive_busy(&self, _session_id: String) -> BoxFuture<'static, delivery::Rederived> {
+        Box::pin(async { delivery::Rederived::Held })
+    }
 }
 
 #[derive(Default)]
@@ -1777,7 +1784,19 @@ impl SendQueueWorker {
             return Ok(());
         };
         let now = self.now();
-        if let Some(reason) = self.hold_reason(row, now) {
+        let mut held = self.hold_reason(row, now);
+        // The one re-derivation of a busy hold: past the bound, the pane's own evidence decides
+        // instead of a reading it may never publish (a reload, a stalled reporter, an answer).
+        if held == Some(QueueReason::AgentBusy)
+            && delivery::busy_past_bound(&self.bus, session_id)
+        {
+            held = match self.dispatcher.rederive_busy(session_id.to_string()).await {
+                delivery::Rederived::Held => held,
+                delivery::Rederived::Ready => self.hold_reason(row, now),
+                delivery::Rederived::Unreadable => Some(QueueReason::ScreenUnrecognized),
+            };
+        }
+        if let Some(reason) = held {
             let id = row.request_id.clone();
             self.blocking(move |queue| queue.hold(&id, reason, now))
                 .await?;

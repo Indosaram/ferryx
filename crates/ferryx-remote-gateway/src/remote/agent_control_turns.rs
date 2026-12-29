@@ -7,7 +7,7 @@
 
 use super::*;
 
-use crate::agent_control::delivery::pane_ready;
+use crate::agent_control::delivery::{pane_ready, Rederived};
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
     exit_result, judge_turn, later_answers, locate_turn, typed_entry, work_entries, LocatedTurn,
@@ -418,22 +418,6 @@ fn local_window(path: &std::path::Path) -> std::io::Result<(u64, Vec<u8>)> {
     Ok((start, bytes))
 }
 
-/// How long a message may wait on a pane that reads busy (a working report, or an input no
-/// reading has covered) before the typing gate re-derives the pane's state from its own evidence.
-pub(crate) const REDERIVE_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// What the agent's own evidence says about a pane that has read busy for [`REDERIVE_BOUND`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rederived {
-    /// Still within the bound, or the evidence shows work going on: the hold stands.
-    Held,
-    /// The process holds the agent, no prompt is open, and its transcript shows its newest turn
-    /// over with nothing typed after it and no background work outstanding: it takes input.
-    Ready,
-    /// Its transcript cannot be read: the sender is told, nothing is guessed.
-    Unreadable,
-}
-
 /// The one place a busy hold is re-derived from evidence (sps-fix3-queue: a reload's raw keys,
 /// a reporter that stopped publishing and an answer to a question each held the next message
 /// `AGENT_BUSY` for ever, one by one). The screen (an open question, approval, trust, login or
@@ -446,20 +430,19 @@ pub(crate) async fn rederive_busy(
 ) -> Rederived {
     use ferryx_agent_control::AgentControlState;
     let bus = &state.agent_events;
+    if !ferryx_agent_control::delivery::busy_past_bound(bus, session_id) {
+        return Rederived::Held;
+    }
     let Some(reading) = bus.latest(session_id) else {
         return Rederived::Held;
     };
-    if reading.prompt_id.is_some() || reading.state == AgentControlState::Blocked {
-        return Rederived::Held;
-    }
     let mark = bus.input_awaiting(session_id);
-    if mark.is_some_and(|(_, at)| at.elapsed() < REDERIVE_BOUND) {
-        return Rederived::Held;
-    }
-    let now = bus.lease_deadline(0);
-    let bound = i64::try_from(REDERIVE_BOUND.as_millis()).unwrap_or(i64::MAX);
     let working = reading.state != AgentControlState::Idle;
-    if working && now.saturating_sub(reading.state_since_ms.unwrap_or(now)) < bound {
+    // The process: an agent the daemon no longer sees in the pane is judged by the gate.
+    if !matches!(
+        typing_gate::verdict(state, session_id, registry),
+        ferryx_agent_control::delivery::PaneVerdict::Agent { .. }
+    ) {
         return Rederived::Held;
     }
     let (Some(registry), Some(conversation)) = (registry, bus.provider_session_id(session_id))
