@@ -789,7 +789,7 @@ export function applySharedLayout(
     const tabLayout = rebuildPaneLayout(sharedTab.paneTree, reuse, resolveSession, unattached,
       currentLayout.layoutsByTabId?.[sharedTab.id], options.workspaceRoot);
     layoutsByTabId[sharedTab.id] = tabLayout;
-    tabs.push(rebuildTab(existing, sharedTab, tabLayout));
+    tabs.push(rebuildTab(existing, sharedTab, tabLayout, currentLayout.layoutsByTabId?.[sharedTab.id]));
   }
 
   const activeTabId = currentLayout.activeTabId && tabs.some((tab) => tab.id === currentLayout.activeTabId)
@@ -900,15 +900,28 @@ function primaryTerminalSessionId(tabLayout: TabPaneLayout): string {
   return "";
 }
 
+/**
+ * The session a kept tab names: its own while a pane shows it, else the one that replaced it in its
+ * pane, else the first pane's. Closing a tab also closes this session, so it is never one that no
+ * pane of the tab shows; a tab without a terminal session names none.
+ */
+function keptTabSessionId(tabSessionId: string, tabLayout: TabPaneLayout, previous: TabPaneLayout | undefined): string {
+  const shown = Object.values(tabLayout.sessionIdsByLeafId).filter(Boolean);
+  if (shown.includes(tabSessionId)) return tabSessionId;
+  const replacedLeaf = Object.entries(previous?.sessionIdsByLeafId ?? {}).find(([, sessionId]) => sessionId === tabSessionId)?.[0];
+  return (replacedLeaf && tabLayout.sessionIdsByLeafId[replacedLeaf]) || shown[0] || "";
+}
+
 function rebuildTab(
   existing: WorkspaceTab | undefined,
   sharedTab: SharedTab,
   tabLayout: TabPaneLayout,
+  previous: TabPaneLayout | undefined,
 ): WorkspaceTab {
   const label = sharedTab.label || existing?.label || sharedTab.id;
   const pinned = sharedTab.pinned ? true : undefined;
   if (existing && isTerminalTab(existing)) {
-    return { ...existing, label, pinned };
+    return { ...existing, label, pinned, sessionId: keptTabSessionId(existing.sessionId, tabLayout, previous) };
   }
   // A remote document that mints this tab still has to name a real session: a tab whose
   // `sessionId` stays empty has no pane the window can attach to.

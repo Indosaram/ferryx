@@ -38,6 +38,7 @@ import {
   type SharedPane,
   type SharedTab,
 } from "./layoutSync";
+import { getLiveSessionsForTab } from "./workspaceStore";
 
 function terminalTab(id: string, sessionId: string, label = id): WorkspaceTab {
   return { id, label, sessionId };
@@ -843,6 +844,44 @@ describe("rebuildTab session identity", () => {
     const { layout } = applySharedLayout(createLayoutState(), doc, (id) => `front-${id}`);
     expect(layout.layoutsByTabId.t.sessionIdsByLeafId.l1).toBe("front-backend-1");
     expect(firstTerminalTab(layout).sessionId).toBe("front-backend-1");
+  });
+
+  const leaf = (leafId: string, backendSessionId: string): SharedPane => ({ type: "leaf", leafId, backendSessionId });
+  const split = (first: SharedPane, second: SharedPane): SharedPane => (
+    { type: "split", direction: "horizontal", ratio: 0.5, first, second });
+  const dag: SharedPane = { type: "leaf", leafId: "b", backendSessionId: "", paneKind: "dag", dagRunId: "run-1" };
+  const shared = (id: string, paneTree: SharedPane): SharedTab => ({ id, kind: "terminal", label: id, pinned: false, paneTree });
+  /** One tab that names the session of its second pane, which is not the active one. */
+  const kept = () => {
+    const layout = createLayoutState([terminalTab("tab", "s2")], "tab");
+    layout.layoutsByTabId.tab = {
+      root: {
+        type: "split", direction: "horizontal", ratio: 0.5,
+        first: { type: "leaf", leafId: "a" }, second: { type: "leaf", leafId: "b" },
+      },
+      activeLeafId: "a", expandedLeafId: null, sessionIdsByLeafId: { a: "s1", b: "s2" },
+    };
+    const sessions = { s1: session("s1", "backend-1"), s2: session("s2", "backend-2") };
+    return { workspaceId: "ws", worktrees: [], activeWorktreePath: "/repo", layout, sessions };
+  };
+
+  it.each([
+    ["its own session while a pane shows it", split(leaf("a", "backend-new"), leaf("b", "backend-2")), "s2"],
+    ["the session that replaced its own", split(leaf("a", "backend-1"), leaf("b", "backend-new")), "layout-sync:backend-new"],
+    ["the first pane's session once its own pane is gone", split(leaf("c", "backend-new"), leaf("a", "backend-1")), "layout-sync:backend-new"],
+    ["no session once no pane shows one", dag, ""],
+  ])("keeps a tab naming %s", (_name, paneTree, expected) => {
+    const { state } = applySharedLayoutToState(kept(), { workspaceId: "ws", revision: 2, tabs: [shared("tab", paneTree)] });
+    expect(firstTerminalTab(state.layout).sessionId).toBe(expected);
+  });
+
+  it("does not close a live session with the tab it was moved out of", () => {
+    const { state } = applySharedLayoutToState(kept(), {
+      workspaceId: "ws", revision: 2,
+      tabs: [shared("tab", leaf("a", "backend-1")), shared("other", leaf("b", "backend-2"))],
+    });
+    expect(getLiveSessionsForTab(state, "tab").map(({ id }) => id)).toEqual(["s1"]);
+    expect(getLiveSessionsForTab(state, "other").map(({ id }) => id)).toEqual(["s2"]);
   });
 });
 

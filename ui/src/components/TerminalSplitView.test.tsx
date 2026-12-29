@@ -9,6 +9,7 @@ import { flashPane, resetPaneFlashForTests } from "../lib/paneFlash";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import * as TerminalSplitViewModule from "./TerminalSplitView";
 import { TerminalSplitView } from "./TerminalSplitView";
+import { applySharedLayoutToState } from "../state/layoutSync";
 import { paneBroadcastStore } from "../state/paneBroadcast";
 
 const nativeMenu = vi.hoisted(() => ({
@@ -1376,6 +1377,34 @@ describe("TerminalSplitView tab strip leading content", () => {
     expect(button.querySelector("kbd")).toBeNull();
     fireEvent.click(button);
     expect(onOpenCommandPalette).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("tab connection icon after another desktop replaced the pane's shell", () => {
+  it.each(["ssh:host:project", `daemon:${"a".repeat(64)}`])("tells the state of the new shell alone in %s", (workspaceId) => {
+    const ended: TerminalSession = {
+      ...session("session-1", "daemon-session:ended"), workspaceId, lifecycle: "exited", remoteConnectionState: "disconnected",
+    };
+    const before = { workspaceId, layout: singleTabLayout(), sessions: { "session-1": ended } };
+    const view = render(<TerminalSplitView layout={before.layout} sessions={before.sessions} />);
+    expect(screen.getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "disconnected");
+
+    const { state, mintedSessions } = applySharedLayoutToState(before, {
+      workspaceId,
+      revision: 2,
+      tabs: [{
+        id: "tab-1", kind: "terminal", label: "tab-1", pinned: false,
+        paneTree: { type: "leaf", leafId: "leaf-1", backendSessionId: "daemon-session:new" },
+      }],
+    });
+    expect(mintedSessions).toHaveLength(1);
+    view.rerender(<TerminalSplitView layout={state.layout} sessions={state.sessions} />);
+    expect(screen.queryByTestId("tab-connection-indicator")).toBeNull();
+
+    // A loss of the new shell itself still shows.
+    const lost: TerminalSession = { ...mintedSessions[0]!, remoteConnectionState: "disconnected" };
+    view.rerender(<TerminalSplitView layout={state.layout} sessions={{ ...state.sessions, [lost.id]: lost }} />);
+    expect(screen.getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "disconnected");
   });
 });
 
