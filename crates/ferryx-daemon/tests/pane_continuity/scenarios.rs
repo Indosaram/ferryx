@@ -1346,6 +1346,43 @@ impl std::fmt::Display for Violation {
     }
 }
 
+/// A stub of `stub`'s conversation that still ran when `stub` connected.
+fn overlapped<'a>(all: &'a [Stub], stub: &Stub) -> Option<&'a Stub> {
+    let id = conversation_of(stub)?;
+    stub.beside
+        .iter()
+        .map(|&place| &all[place])
+        .find(|other| conversation_of(other) == Some(id))
+}
+
+#[test]
+fn an_overlap_is_told_by_the_process_and_not_by_its_reused_pid() {
+    let stub = |pid, conversation: u32, beside: &[usize]| Stub {
+        pid,
+        role: "agent".into(),
+        args: format!("--resume c0ffee00-0000-4000-8000-{conversation:012}"),
+        cwd: String::new(),
+        alive: true,
+        beside: beside.to_vec(),
+        round: 0,
+        detail: Default::default(),
+    };
+    // Conversation 12 ended; its pid then went to conversation 11, which runs beside its resume.
+    let all = [
+        stub(3244, 12, &[]),
+        stub(3244, 11, &[]),
+        stub(8732, 12, &[1]),
+    ];
+    assert!(all.iter().all(|one| overlapped(&all, one).is_none()));
+    // The same processes with the first one still running.
+    let all = [
+        stub(3244, 12, &[]),
+        stub(3245, 11, &[0]),
+        stub(8732, 12, &[0, 1]),
+    ];
+    assert_eq!(overlapped(&all, &all[2]).map(|other| other.pid), Some(3244));
+}
+
 /// The first rule of scenario J that does not hold: a conversation that ever had two live
 /// processes, or a closed pane in the layout again.
 fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Option<Violation> {
@@ -1354,10 +1391,7 @@ fn violation(pair: &Pair, closed: &[(String, u32, usize)], tabs: &Value) -> Opti
         let Some(id) = conversation_of(stub) else {
             continue;
         };
-        let overlapped = all
-            .iter()
-            .find(|other| stub.beside.contains(&other.pid) && conversation_of(other) == Some(id));
-        if let Some(other) = overlapped {
+        if let Some(other) = overlapped(&all, stub) {
             let index: u64 = id[24..].parse().unwrap();
             let mut detail = String::new();
             for one in [other, stub] {

@@ -45,8 +45,9 @@ pub struct Stub {
     pub args: String,
     pub cwd: String,
     pub alive: bool,
-    /// Stubs still running when this one connected, so that no overlap goes unseen.
-    pub beside: Vec<u64>,
+    /// Places in the list of the stubs still running when this one connected, so that no overlap
+    /// goes unseen. Not their pids: Windows soon gives an ended stub's pid to another one.
+    pub beside: Vec<usize>,
     /// The `Stubs::round` it connected in.
     pub round: u32,
     /// Parent, start time and command line as the OS reported them just after it connected.
@@ -155,8 +156,9 @@ impl Stubs {
                     let mut stub = stub;
                     stub.beside = list
                         .iter()
-                        .filter(|(other, stream)| other.alive && still_open(stream.as_ref()))
-                        .map(|(other, _)| other.pid)
+                        .enumerate()
+                        .filter(|(_, (other, stream))| other.alive && still_open(stream.as_ref()))
+                        .map(|(place, _)| place)
                         .collect();
                     list.push((stub, Some(stream)));
                     list.len() - 1
