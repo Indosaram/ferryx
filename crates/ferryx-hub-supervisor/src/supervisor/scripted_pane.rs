@@ -11,6 +11,7 @@ use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
 use crate::supervisor::pane_host::TurnOutcome;
 use crate::supervisor::pane_session::{PaneSessions, SessionChoice, DEFAULT_AGENT};
 use crate::supervisor::pane_tools::{self, PaneTools, PaneWorkTools};
+use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 use crate::supervisor::SupervisorRuntime;
 
@@ -104,13 +105,22 @@ pub struct ScriptedRoute {
 }
 
 pub async fn route(pool: &SqlitePool) -> ScriptedRoute {
-    let scripted = idle_route(pool).await;
+    route_seeing(pool, None).await
+}
+
+/// [`route`] that reads the sessions of `fleet`, as the running hub does.
+pub async fn route_seeing(pool: &SqlitePool, fleet: Option<Arc<dyn FleetSource>>) -> ScriptedRoute {
+    let scripted = build(pool, fleet).await;
     crate::running_bot::spawn(Arc::clone(&scripted.route).run());
     scripted
 }
 
 /// [`route`] that hands nothing over until the test steps it ([`Messages::tick`]).
 pub async fn idle_route(pool: &SqlitePool) -> ScriptedRoute {
+    build(pool, None).await
+}
+
+async fn build(pool: &SqlitePool, fleet: Option<Arc<dyn FleetSource>>) -> ScriptedRoute {
     let dir = TempDir::new("scripted-pane");
     let root = TempDir::new("scripted-pane-tools");
     let runtime = SupervisorRuntime::new();
@@ -138,7 +148,7 @@ pub async fn idle_route(pool: &SqlitePool) -> ScriptedRoute {
     let route = Arc::new(Messages::new(
         pool.clone(),
         sessions,
-        None,
+        fleet,
         SessionDefaults {
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             choice: SessionChoice::agent(DEFAULT_AGENT),

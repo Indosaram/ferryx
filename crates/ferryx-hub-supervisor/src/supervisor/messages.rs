@@ -1319,10 +1319,9 @@ impl Messages {
         pane: &str,
         session: &SessionRow,
     ) -> Result<(), MessageError> {
-        let conversation = session
-            .conversation
-            .clone()
-            .unwrap_or_else(|| format!("pane:{pane}"));
+        let conversation = self
+            .block_conversation(pane, session.conversation.as_deref())
+            .await?;
         let words = self.close_named(row, session.kind, row.text.clone()).await?;
         let text = format!("{}\n{words}", owner_clock_line(chrono::Utc::now()));
         let composed = pane_context::compose(
@@ -1961,10 +1960,9 @@ impl Messages {
             Some(mark) => Compaction::Marked(mark),
             None => Compaction::Unobservable,
         };
-        let conversation = live
-            .conversation
-            .clone()
-            .unwrap_or_else(|| format!("pane:{}", live.pane));
+        let conversation = self
+            .block_conversation(&live.pane, live.conversation.as_deref())
+            .await?;
         let composed = pane_context::compose(
             &self.pool,
             self.fleet.as_deref(),
@@ -2039,6 +2037,21 @@ impl Messages {
             chrono::Utc::now(),
         )
         .await)
+    }
+
+    /// The name the hub's block is recorded under for a message typed into `pane`.
+    async fn block_conversation(
+        &self,
+        pane: &str,
+        conversation: Option<&str>,
+    ) -> Result<String, MessageError> {
+        let Some(conversation) = conversation else {
+            return Ok(format!("pane:{pane}"));
+        };
+        pane_context::adopt(&self.pool, pane, conversation)
+            .await
+            .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+        Ok(conversation.to_owned())
     }
 
     /// The accepted internal messages batched with `next`: those of the same goal reporting to

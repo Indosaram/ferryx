@@ -5314,6 +5314,11 @@ async fn a_turn_result_is_read_only_by_a_device_that_may_see_its_pane() {
         let control = crate::remote::auth::DevicePermission::Control;
         let (mirror, mirror_id) = bearer(control, true);
         let (machine, machine_id) = bearer(control, false);
+        // Agent control is on and allows both devices: what tells them apart is the pane rule.
+        // With the switch off, every read is refused 403 before it (`authorize_agent_control`).
+        state
+            .set_agent_control(true, Vec::new())
+            .expect("enable in memory");
         state
             .agent_control_policy
             .restrict_to([mirror_id, machine_id]);

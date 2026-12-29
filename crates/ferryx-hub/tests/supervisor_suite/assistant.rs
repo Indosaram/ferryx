@@ -110,10 +110,10 @@ async fn rig() -> Rig {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let scripted = scripted_pane::route(&pool).await;
-    let host = Arc::clone(&scripted.pane);
     let fleet = Arc::new(Fleet::default());
     fleet.set(vec![session("s1", "working", "main")]);
+    let scripted = scripted_pane::route_seeing(&pool, Some(fleet.clone())).await;
+    let host = Arc::clone(&scripted.pane);
     let prs: Arc<Mutex<Option<PrLane>>> = Arc::default();
     let lane = Arc::clone(&prs);
     let assistant = AssistantLoop::new(
