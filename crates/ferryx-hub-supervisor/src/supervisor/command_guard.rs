@@ -1290,6 +1290,30 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_command_question_ends_when_its_turn_closes() {
+        let turn = Arc::new(Mutex::new(Some("r1".to_owned())));
+        let seen = Arc::clone(&turn);
+        let live: LiveRequest = Arc::new(move || lock(&seen).clone());
+        let mut waiting = tokio::spawn(turn_closed(live, "r1".to_owned()));
+
+        tokio::time::advance(TURN_WATCH * 3).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "the question stays while its turn runs");
+
+        *lock(&turn) = Some("r2".to_owned());
+        tokio::time::timeout(TURN_WATCH * 4, &mut waiting)
+            .await
+            .expect("the question ends with its turn")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_pane_without_a_goal_is_told_apart_from_a_goals_pane() {
+        assert!(pane::is_free_pane_id("pane-0123"));
+        assert!(!pane::is_free_pane_id(&format!("{GOAL_TOKEN_PREFIX}pane-0123")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_a_goals_shim_asks_about_a_commit_off_a_lane_branch() {
