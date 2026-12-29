@@ -1,13 +1,14 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const pairedOwner = vi.hoisted(() => ({ capabilities: vi.fn(async () => ({})), sessions: vi.fn() }));
+const pairedOwner = vi.hoisted(() => ({ capabilities: vi.fn(async () => ({})), projects: vi.fn(), sessions: vi.fn() }));
 vi.mock("../lib/pairedDaemonProject", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/pairedDaemonProject")>(),
   createPairedDaemonProjectAdapter: () => pairedOwner,
 }));
 
 import type { PaneContinuity, RegisteredProject, TerminalSession, TerminalSessionSummary, Worktree } from "../lib/types";
+import { listPairedProjectWorktrees } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { useWorkspaceRuntime, type WorkspaceRuntimeServices } from "./workspaceRuntime";
@@ -288,6 +289,32 @@ describe("what a worktree listing may take away", () => {
     expect(state().worktrees.map((row) => row.path)).toEqual([alpha.path, beta.path]);
     expect(state().sessions["session-live"]).toBeDefined();
     expect(closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it("keeps the ended pane of a paired worktree while its owner does not have the project ready", async () => {
+    pairedOwner.projects.mockResolvedValue({ completeness: "complete", unavailableWorkspaceIds: [],
+      projects: [{ workspaceId: pairedId, availability: "unavailable" }] });
+    // The owner answers about sessions, so its answer does not protect this pane.
+    pairedOwner.sessions.mockResolvedValue({ completeness: "complete", sessions: [ownerRow(false)] });
+    const { closeTerminal, listWorktrees, refresh, state } = open(pairedId);
+    listWorktrees.mockImplementation(() => listPairedProjectWorktrees(pairedProject));
+    await refresh();
+    expect(pairedOwner.projects).toHaveBeenCalledTimes(1);
+    expect(state().worktrees.map((row) => row.path)).toEqual([alpha.path, beta.path]);
+    expect(parkedTabIds(state(), alpha.path)).toEqual(["tab-live"]);
+    expect(state().sessions["session-live"]).toBeDefined();
+    expect(closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it("keeps a paired worktree without panes while its owner is offline", async () => {
+    const { listWorktrees, refresh, result, state } = open(pairedId);
+    act(() => result.current.store.restoreWorkspace({ ...state(), sessions: {}, worktreeLayouts: {} }));
+    act(() => remoteHostStore.setState((hosts) => ({ ...hosts,
+      hosts: { "host-a": { ...hosts.hosts["host-a"], online: false } } })));
+    listWorktrees.mockImplementation(() => listPairedProjectWorktrees(pairedProject));
+    await refresh();
+    expect(listWorktrees).toHaveBeenCalledTimes(1);
+    expect(state().worktrees.map((row) => row.path)).toEqual([alpha.path, beta.path]);
   });
 
   const failure = (kind: "transport" | "expired") => ({ kind, message: kind }) as TerminalSession["remoteFailure"];

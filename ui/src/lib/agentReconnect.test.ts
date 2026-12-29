@@ -334,6 +334,28 @@ describe("reconnectAgentSession deadline", () => {
     expect(current().backendSessionId).toBe("backend-new");
   });
 
+  it("keeps the session of a late answer while the retry still attaches it", async () => {
+    const { answers, spawn } = deferredSpawns();
+    let attached!: () => void;
+    const attach = vi.fn(() => new Promise<void>((done) => { attached = done; }));
+    const { id, dependencies, current } = pane(spawn, { attach });
+    await timeOut(reconnectAgentSession(id, dependencies));
+    const retry = reconnectAgentSession(id, dependencies);
+    answers[1].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attach).toHaveBeenCalledTimes(1);
+    // No pane shows the session yet.
+    expect(current().backendSessionId).toBeNull();
+    answers[0].resolve(result());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+    attached();
+    await expect(retry).resolves.toMatchObject({ sessionId: "backend-new" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dependencies.close).not.toHaveBeenCalled();
+    expect(current().backendSessionId).toBe("backend-new");
+  });
+
   it("keeps the session of a late answer while the retry still waits for it", async () => {
     const { answers, spawn } = deferredSpawns();
     const { id, dependencies } = pane(spawn);
