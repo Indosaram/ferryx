@@ -38,6 +38,17 @@ url = "2.5.8"
 uuid = { version = "1", features = ["v4"] }
 ferryx-hub-lanes = { path = "../ferryx-hub-lanes" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 ferryx-hub-lanes = { path = "../ferryx-hub-lanes", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

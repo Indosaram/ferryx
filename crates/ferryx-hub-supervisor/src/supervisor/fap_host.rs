@@ -491,7 +491,7 @@ impl FapHost {
                     *guard = None;
                     params.insert(
                         "idempotency_key".into(),
-                        json!(super::sha256_hex(&format!("{}:unguarded", request.run_id))),
+                        json!(super::sha256_hex(format!("{}:unguarded", request.run_id))),
                     );
                 }
                 answer => return answer,

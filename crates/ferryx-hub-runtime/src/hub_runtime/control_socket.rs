@@ -1,8 +1,9 @@
 use super::*;
+use std::path::Path;
+use std::path::PathBuf;
 
 /// One parsed control.sock request with an optional `supervisorId` targeting a specific hosted
 /// bot (defaulting to the machine's primary hosted bot when omitted).
-#[cfg(any(unix, test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlRequestEnvelope {
@@ -17,7 +18,6 @@ pub struct ControlRequestEnvelope {
 /// Parses one JSON control line into `(ControlOp, Option<SupervisorId>)`, extracting optional
 /// `supervisorId` / `supervisor_id` before delegating strict op parsing to
 /// [`ferryx_hub::control::parse_control`].
-#[cfg(any(unix, test, feature = "test-support"))]
 pub fn parse_control_request(
     line: &str,
 ) -> Result<
@@ -40,55 +40,108 @@ pub fn parse_control_request(
 }
 
 /// Whether this daemon's hub control listener was started; it runs once and outlives a parked hub.
-#[cfg(unix)]
 pub static CONTROL_SERVED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Serves `control.sock` for the hub, open or parked: `hub start` opens a parked hub first.
-/// Started once per daemon; a handover commit aborts it with the other hub tasks.
+/// On Windows the socket is a named pipe that only the current user can open. Started once per
+/// daemon; a handover commit aborts it with the other hub tasks.
 pub fn serve_control() {
-    #[cfg(unix)]
-    {
-        if CONTROL_SERVED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        let path = ferryx_hub::control::control_socket(&home_dir());
-        // Agent command shims run this executable against this socket.
-        ferryx_hub::supervisor::command_guard::set_control(path.clone(), std::env::current_exe());
-        let control = ferryx_foundation::task::spawn(async move {
-            let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
-            let listener = loop {
-                match ferryx_hub::lifecycle::bind_control_socket(&path).await {
-                    Ok(listener) => break listener,
-                    Err(error) => {
-                        tracing::warn!(%error, "hub control socket was not bound; retrying");
-                        tokio::time::sleep(backoff.step()).await;
-                    }
-                }
-            };
-            tracing::info!(path = %path.display(), "hub control socket listening");
-            loop {
-                let (stream, _) = match listener.accept().await {
-                    Ok(accepted) => accepted,
-                    Err(error) => {
-                        tracing::warn!(%error, "hub control accept failed");
-                        continue;
-                    }
-                };
-                ferryx_foundation::task::spawn(serve_connection(stream));
+    if CONTROL_SERVED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let path = ferryx_hub::control::control_socket(&home_dir());
+    // Agent command shims run this executable against this socket.
+    ferryx_hub::supervisor::command_guard::set_control(path.clone(), std::env::current_exe());
+    let control = ferryx_foundation::task::spawn(accept_connections(path));
+    HUB_TASKS.track(&control);
+}
+
+#[cfg(unix)]
+async fn accept_connections(path: PathBuf) {
+    let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
+    let listener = loop {
+        match ferryx_hub::lifecycle::bind_control_socket(&path).await {
+            Ok(listener) => break listener,
+            Err(error) => {
+                tracing::warn!(%error, "hub control socket was not bound; retrying");
+                tokio::time::sleep(backoff.step()).await;
             }
-        });
-        HUB_TASKS.track(&control);
+        }
+    };
+    listening(&path);
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(%error, "hub control accept failed");
+                continue;
+            }
+        };
+        ferryx_foundation::task::spawn(serve_connection(stream));
     }
 }
 
+#[cfg(windows)]
+async fn accept_connections(path: PathBuf) {
+    let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
+    // Holding the name: a draining predecessor, or another process, keeps it until it exits.
+    let (pipe, mut server) = loop {
+        let bound = ferryx_hub::supervisor::command_guard::windows::ControlPipe::new(&path)
+            .and_then(|pipe| pipe.instance(true).map(|server| (pipe, server)));
+        match bound {
+            Ok(bound) => break bound,
+            Err(error) => {
+                tracing::warn!(%error, "hub control pipe was not created; retrying");
+                tokio::time::sleep(backoff.step()).await;
+            }
+        }
+    };
+    listening(&path);
+    loop {
+        if let Err(error) = server.connect().await {
+            tracing::warn!(%error, "hub control accept failed");
+        }
+        // The next instance exists before this one is served, so the name never goes free.
+        let next = loop {
+            match pipe.instance(false) {
+                Ok(next) => break next,
+                Err(error) => {
+                    tracing::warn!(%error, "hub control pipe instance was not created; retrying");
+                    tokio::time::sleep(backoff.step()).await;
+                }
+            }
+        };
+        ferryx_foundation::task::spawn(serve_connection(std::mem::replace(&mut server, next)));
+    }
+}
+
+fn listening(path: &Path) {
+    tracing::info!(path = %path.display(), "hub control socket listening");
+    #[cfg(any(test, feature = "test-support"))]
+    CONTROL_LISTENING.send_replace(true);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static CONTROL_LISTENING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// Turns true once [`serve_control`] takes connections.
+#[cfg(any(test, feature = "test-support"))]
+pub fn control_listening() -> tokio::sync::watch::Receiver<bool> {
+    CONTROL_LISTENING.subscribe()
+}
+
 /// Answers the one control line of `stream`.
-#[cfg(unix)]
-async fn serve_connection(stream: tokio::net::UnixStream) {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+async fn serve_connection<S>(stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     let mut reader = tokio::io::BufReader::new(stream);
     let mut line = String::new();
-    if reader.read_line(&mut line).await.is_err() {
+    // Nothing at all is a shim or the guard only looking whether the socket answers.
+    if !matches!(reader.read_line(&mut line).await, Ok(1..)) {
         return;
     }
     let reply = match parse_control_request(&line) {
@@ -115,11 +168,7 @@ async fn serve_connection(stream: tokio::net::UnixStream) {
         Ok((op, supervisor_id)) => {
             let target_bot = match resolve_control_bot(supervisor_id.as_ref()) {
                 Ok(bot) => bot,
-                Err(err_reply) => {
-                    let mut stream = reader.into_inner();
-                    let _ = stream.write_all(err_reply.as_bytes()).await;
-                    return;
-                }
+                Err(err_reply) => return send_reply(reader.into_inner(), &err_reply).await,
             };
             let work = async move {
                 // Holder-only ops are refused on a standby before anything runs.
@@ -135,11 +184,36 @@ async fn serve_connection(stream: tokio::net::UnixStream) {
         }
         Err(err) => control_reply(Err(err)).await,
     };
-    let mut stream = reader.into_inner();
-    let _ = stream.write_all(reply.as_bytes()).await;
+    send_reply(reader.into_inner(), &reply).await;
 }
 
-#[cfg(unix)]
+/// Writes the reply. A caller that left first is not an error of the hub.
+async fn send_reply<S>(mut stream: S, reply: &str)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    match stream.write_all(reply.as_bytes()).await {
+        // A pipe closed at once can lose what was just written: wait for the caller to read and
+        // go.
+        #[cfg(windows)]
+        Ok(()) => {
+            use tokio::io::AsyncReadExt;
+            let mut rest = [0_u8; 1];
+            let gone = tokio::time::timeout(REPLY_READ_WAIT, stream.read(&mut rest));
+            if gone.await.is_err() {
+                tracing::debug!("a hub control caller did not read its reply in time");
+            }
+        }
+        #[cfg(not(windows))]
+        Ok(()) => {}
+        Err(error) => tracing::debug!(%error, "a hub control caller left before its reply"),
+    }
+}
+
+#[cfg(windows)]
+const REPLY_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn resolve_control_bot(
     requested: Option<&ferryx_hub::supervisor_home::SupervisorId>,
 ) -> Result<Option<ferryx_hub::supervisor_home::SupervisorId>, String> {
@@ -160,13 +234,11 @@ fn resolve_control_bot(
 }
 
 /// The reply to a control line that names no known op.
-#[cfg(unix)]
 pub const CONTROL_USAGE: &str =
     "{\"status\":\"failed\",\"error\":\"expected stop, start, status, approve_rerun, cron_model, report, report_status, report_mutate, or report_adopt\"}\n";
 
 /// The answer to one control line. A parked hub answers `stop` (it is stopped) and `status`
 /// without opening; every other op opens it first.
-#[cfg(unix)]
 pub async fn control_reply(
     parsed: Result<ferryx_hub::control::ControlOp, ferryx_hub::error::HubError>,
 ) -> String {
@@ -290,7 +362,6 @@ pub async fn control_reply(
 
 /// `hub status` of a parked hub: the persisted state read on a connection closed again at
 /// once (a fresh install's empty state when there is no database), with no hub tasks running.
-#[cfg(unix)]
 pub async fn parked_status() -> Value {
     let config = slot_get(&HUB_INPUTS)
         .map(|inputs| inputs.config)

@@ -135,5 +135,10 @@ name = "hub_runtime_core_suites"
 required-features = ["test-support"]
 
 [[test]]
+name = "pane_guard"
+harness = false
+required-features = ["test-support"]
+
+[[test]]
 name = "remote_push"
 required-features = ["test-support"]

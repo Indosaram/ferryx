@@ -1165,7 +1165,6 @@ pub fn standby_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailu
 /// standby: `{"status":"standby","op":..,"code":"SUPERVISOR_STANDBY","holder":..}`. Report
 /// intake and cron rerun approval are holder-only; reads (status, report_status) and
 /// start/stop are not refused here.
-#[cfg(any(unix, test, feature = "test-support"))]
 pub fn standby_control_refusal(op: &ferryx_hub::control::ControlOp) -> Option<Value> {
     use ferryx_hub::control::ControlOp;
     let name = match op {
@@ -1188,7 +1187,6 @@ pub fn standby_control_refusal(op: &ferryx_hub::control::ControlOp) -> Option<Va
 
 /// The control.sock answer to `report`, `report_mutate` or `report_adopt`; a standby refuses
 /// them before anything is stored. `None` for any other op.
-#[cfg(any(unix, test, feature = "test-support"))]
 pub async fn report_control_reply(
     launch: &HubLaunch,
     op: &ferryx_hub::control::ControlOp,
@@ -1531,7 +1529,6 @@ pub fn standby_error(role: &crate::daemon::supervisor_lease_role::Role) -> HubSt
 
 /// The control.sock answer to a start refused on standby: `{"status":"standby","holder":...}`.
 /// `holder` is the holder's label (its machine id when it has none, null when unknown).
-#[cfg(any(unix, test, feature = "test-support"))]
 pub fn standby_reply(error: &HubStartError) -> Value {
     let holder = match error {
         HubStartError::Standby {
