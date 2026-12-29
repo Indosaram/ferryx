@@ -304,19 +304,22 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     }
   });
 
-  it("cancels pending attach on close and ignores late completion", async () => {
-    const started = deferred(); const held = deferred(); const detached = deferred();
+  it("cancels pending attach on close and detaches again after its late completion", async () => {
+    const started = deferred(); const held = deferred(); const detached = deferred(); const detachedAgain = deferred();
+    let detaches = 0;
     tauriInvoke.mockImplementation(async command => {
       if (command === "cmd_native_terminal_attach") { started.resolve(); return held.promise; }
-      if (command === "cmd_native_terminal_detach") detached.resolve();
+      if (command === "cmd_native_terminal_detach") (++detaches === 1 ? detached : detachedAgain).resolve();
       return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
     });
     const view = render(<NativeTerminalPane session={session("pending-close")} />);
     await act(async () => { await started.promise; });
     await act(async () => { view.unmount(); });
     await act(async () => { await detached.promise; });
-    await act(async () => { held.resolve(); });
-    expect(lifecycleCalls()).toEqual([["cmd_native_terminal_attach", "pending-close"], ["cmd_native_terminal_detach", "pending-close"]]);
+    await act(async () => { held.resolve(); await detachedAgain.promise; });
+    // The backend showed the surface again when the attach finished.
+    expect(lifecycleCalls()).toEqual([["cmd_native_terminal_attach", "pending-close"],
+      ["cmd_native_terminal_detach", "pending-close"], ["cmd_native_terminal_detach", "pending-close"]]);
   });
 
   it("records native QA persistence only after the durable binding is registered", async () => {
@@ -2315,6 +2318,8 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     const newBounds = deferred<typeof PRESENTED>();
     const newBoundsStarted = deferred();
     const oldDetached = deferred();
+    const oldDetachedAgain = deferred();
+    let oldDetaches = 0;
     const newPresented = deferred();
 
     tauriCoreMocks.invoke.mockImplementation(async (cmd, args) => {
@@ -2329,7 +2334,7 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
         newPresented.resolve();
         return receipt;
       }
-      if (cmd === "cmd_native_terminal_detach" && args?.sessionId === "backend-a") oldDetached.resolve();
+      if (cmd === "cmd_native_terminal_detach" && args?.sessionId === "backend-a") (++oldDetaches === 1 ? oldDetached : oldDetachedAgain).resolve();
       return undefined;
     });
 
@@ -2346,12 +2351,13 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
         ["cmd_native_terminal_attach", "backend-b"],
       ]);
 
-    await act(async () => { newBounds.resolve(PRESENTED); await newPresented.promise; });
-    await act(async () => { oldAttach.resolve(); await oldDetached.promise; });
+    await act(async () => { newBounds.resolve(PRESENTED); await newPresented.promise; await oldDetached.promise; });
+    await act(async () => { oldAttach.resolve(); await oldDetachedAgain.promise; });
 
     expect(lifecycleCalls()).toEqual([
         ["cmd_native_terminal_attach", "backend-a"],
         ["cmd_native_terminal_attach", "backend-b"],
+        ["cmd_native_terminal_detach", "backend-a"],
         ["cmd_native_terminal_detach", "backend-a"],
       ]);
   });

@@ -516,10 +516,8 @@ unsafe impl Sync for LinuxCompositorTarget {}
 impl LinuxCompositorTarget {
     /// Creates a compositor target for the given Tauri window.
     pub fn new<R: Runtime>(window: &Window<R>) -> Result<Self, NativeTerminalError> {
-        // GTK belongs to its main thread; the remote desktop viewer creates targets on others.
-        if window.window_handle().is_err() && gtk::is_initialized_main_thread() {
-            realize_x11_window(window);
-        }
+        // A window that was never shown has no handle yet, and creating one early leaves the page
+        // undrawn once it is shown. The pane sends its first bounds again until this succeeds.
         let window_handle = window.window_handle().map_err(|e| {
             NativeTerminalError::GpuPipelineError(format!("Failed to get window handle: {e}"))
         })?;
@@ -838,21 +836,6 @@ impl Drop for LinuxCompositorTarget {
     }
 }
 
-/// Creates the X11 window of a GTK window that was never shown, which GTK otherwise does on the first
-/// show. The main window starts hidden while its panes are restored, and a pane whose surface could
-/// not be created stays empty until it is clicked or its geometry changes.
-///
-/// A Wayland window is left alone: GTK gives its surface away with every hide.
-fn realize_x11_window<R: Runtime>(window: &Window<R>) {
-    use gtk::prelude::*;
-
-    if let Ok(window) = window.gtk_window() {
-        if window.display().backend().is_x11() {
-            window.realize();
-        }
-    }
-}
-
 /// Resolves the X11 client-area origin for a child parented to `parent`.
 ///
 /// The child window is created inside the window handle tao handed us. A window-manager frame is
@@ -981,9 +964,21 @@ mod tests {
             .build()
             .unwrap();
         assert!(
-            window.window_handle().is_err(),
-            "GTK has no X window yet, as when panes are restored at the start"
+            LinuxCompositorTarget::new(&window).is_err(),
+            "a window that was never shown, as when panes are restored at the start"
         );
+        assert!(
+            window.window_handle().is_err(),
+            "GTK must create the X window with its first show, or the page stays undrawn"
+        );
+        window.show().unwrap();
+        run_until("the window to be shown", &|| {
+            window.is_visible().unwrap() && window.window_handle().is_ok()
+        });
+        window.hide().unwrap();
+        run_until("the window to be hidden", &|| !window.is_visible().unwrap());
+        // SAFETY: GDK's display is open; the server has the window hidden after this.
+        unsafe { XSync(gdk_x11_get_default_xdisplay(), 0) };
         let target = LinuxCompositorTarget::new(&window).unwrap();
         let Some(LinuxChild::X11(child)) = &target.child else {
             panic!("the test needs GDK_BACKEND=x11");

@@ -3793,8 +3793,8 @@ export function NativeTerminalPane({
             backendSessionId: targetSessionId,
             error: isStructuredIpcError(error) ? error : String(error),
           });
-          // A window that was never shown has no surface to draw in yet (native Wayland at app
-          // start), and showing it changes no geometry. The backend has no code of its own for
+          // A window that was never shown has no surface to draw in yet (Linux at app start),
+          // and showing it changes no geometry. The backend has no code of its own for
           // that, so every internal error of a pane's first surface gets the short backoff.
           if (isSubscribed && !surfaceAccepted && isStructuredIpcError(error) && error.code === "INTERNAL_ERROR") {
             unpresentedRetries = Math.max(unpresentedRetries, UNPRESENTED_FRAME_RETRIES) + 1;

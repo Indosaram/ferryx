@@ -136,7 +136,8 @@ const lifecycleTails = new Map<string, Promise<void>>();
 const attachedSessionIds = new Set<string>();
 const attachments = new Map<string, Promise<void>>();
 // Attach IPCs that a cancelled lifecycle operation stopped awaiting but that are still in
-// flight. Only the next attach for the same backend ID waits on them; detach does not.
+// flight. The next attach for the same backend ID waits on them. A detach runs at once, and once more
+// when they settle: an attach that finishes after its pane left shows the surface again.
 const inFlightAttachIpcs = new Map<string, Promise<void>>();
 
 export function holdNativeTerminalAttachIpc(sessionId: string, ipc: Promise<unknown>): void {
@@ -211,7 +212,18 @@ function executeDetachment(pending: PendingDetachment): void {
     }
     attachedSessionIds.delete(pending.sessionId);
     attachments.delete(pending.sessionId);
-    await pending.operation();
+    const lateAttach = inFlightAttachIpcs.get(pending.sessionId);
+    if (!lateAttach) {
+      await pending.operation();
+      return;
+    }
+    const refused = await pending.operation().then(() => false, () => true);
+    await lateAttach;
+    if (sessionGenerations.get(pending.sessionId) !== pending.generation) return;
+    await pending.operation().catch((error: unknown) => {
+      // The first one took effect and the attach then failed, so nothing is left to detach.
+      if (refused) throw error;
+    });
   };
 
   void enqueueNativeTerminalLifecycle(pending.sessionId, runDetachment).then(
