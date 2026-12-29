@@ -3,6 +3,8 @@
 // the hub types those answers carry. Frozen by plan task 1 (goat-supervisor-lease-chat-ui rev 4):
 // a change here is a contract amendment through the integrator, never a lane edit.
 
+import type { AttachmentMediaType } from "./scopedContracts";
+
 export const SUPERVISOR_CHAT_EVENT = "supervisor_chat_event";
 export const SUPERVISOR_CHAT_FRAME = "supervisorChat";
 
@@ -480,6 +482,8 @@ export type SupervisorPaneFileLimits = {
   readonly maxFiles: number;
   readonly maxFileBytes: number;
   readonly maxMessageBytes: number;
+  /** The types the holder takes, converting what agents cannot read; absent from an older one. */
+  readonly mediaTypes?: readonly AttachmentMediaType[];
 };
 
 /** One pane session of the supervisor, as the holder reads it now. */

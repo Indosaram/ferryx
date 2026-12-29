@@ -418,6 +418,20 @@ pub fn stage_reference_file_with_preview_in(
     worktree: &Path,
     payload: &ReferenceFileStagePayload,
 ) -> Result<(ReferenceFileReceipt, std::fs::File), ScopeErrorCode> {
+    // This route hands the file to the agent as it is, so a type no agent reads is refused here.
+    if !payload.media_type.agent_reads() {
+        return Err(ScopeErrorCode::InvalidRequest);
+    }
+    stage_reference_payload_in(host_id, worktree, payload)
+}
+
+/// Stages a payload of any accepted type, as it is: a caller that takes a type no agent reads
+/// (HEIC, TIFF, ...) converts it before the agent is pointed at it.
+pub fn stage_reference_payload_in(
+    host_id: &str,
+    worktree: &Path,
+    payload: &ReferenceFileStagePayload,
+) -> Result<(ReferenceFileReceipt, std::fs::File), ScopeErrorCode> {
     let name = validate_reference_file_name(&payload.name)?;
     let bytes = decode_reference_file_payload(payload)?;
 
@@ -1132,6 +1146,24 @@ mod tests {
 
     /// rs-files-routes-r5-1: a drive-prefixed name ('a:x.png') would replace the staging root on
     /// Windows when joined, so ':' is refused like a separator.
+    #[test]
+    fn a_type_no_agent_reads_is_refused_by_the_plain_route_and_staged_by_the_converting_one() {
+        let root = scratch_dir();
+        let mut heic = payload("photo.heic", b"ftypheic");
+        heic.media_type = AttachmentMediaType::Heic;
+        assert_eq!(
+            stage_reference_file_in("host", &root, &heic).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
+        assert!(!reference_staging_base_dir(&root).exists());
+        let (staged, _) = stage_reference_payload_in("host", &root, &heic).unwrap();
+        assert_eq!(staged.receipt.media_type, AttachmentMediaType::Heic);
+        let mut gif = payload("anim.gif", b"GIF89a");
+        gif.media_type = AttachmentMediaType::Gif;
+        stage_reference_file_in("host", &root, &gif).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn file_names_with_a_drive_prefix_are_refused() {
         for bad in ["a:x.png", "C:shot.png", "note:stream"] {

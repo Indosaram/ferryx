@@ -78,9 +78,16 @@ export const REFERENCE_ALLOWED_MEDIA_TYPES: readonly AttachmentMediaType[] = [
   "image/png",
   "image/jpeg",
   "image/webp",
+  "image/gif",
   "text/plain",
   "application/pdf",
 ];
+
+/** The short name of a media type, for a refusal a person reads. */
+export function referenceMediaTypeLabel(mediaType: string): string {
+  const subtype = mediaType.split("/")[1] ?? mediaType;
+  return subtype === "plain" ? "text" : subtype.toUpperCase();
+}
 
 /** The bounds a turn's staged files respect; every field is a frozen scoped constant. */
 export interface ReferenceFileLimits {
@@ -284,34 +291,52 @@ export function validateReferenceTurnBounds(
   }
 }
 
-/** The frozen media type for a file, or the refusal for an unsupported one. */
-export function referenceMediaTypeFor(mediaType: string, fileName: string): AttachmentMediaType {
+/**
+ * The frozen media type for a file, or the refusal for one `allowed` does not take; the refusal
+ * names the type (`details.mediaType`).
+ */
+export function referenceMediaTypeFor(
+  mediaType: string,
+  fileName: string,
+  allowed: readonly AttachmentMediaType[] = REFERENCE_ALLOWED_MEDIA_TYPES,
+): AttachmentMediaType {
   const normalized = mediaType.toLowerCase().trim();
-  if ((REFERENCE_ALLOWED_MEDIA_TYPES as readonly string[]).includes(normalized)) {
-    return normalized as AttachmentMediaType;
-  }
   const dot = fileName.lastIndexOf(".");
   const extension = dot >= 0 ? fileName.slice(dot + 1).toLowerCase() : "";
-  switch (extension) {
-    case "png":
-      return "image/png";
-    case "jpg":
-    case "jpeg":
-      return "image/jpeg";
-    case "webp":
-      return "image/webp";
-    case "txt":
-    case "log":
-      return "text/plain";
-    case "pdf":
-      return "application/pdf";
-    default:
-      throw new ReferenceFileError(
-        "INVALID_REQUEST",
-        "Unsupported media type for a staged file: " + (mediaType.length > 0 ? mediaType : extension),
-      );
-  }
+  const known = REFERENCE_MEDIA_TYPES_BY_EXTENSION[extension];
+  const resolved = (REFERENCE_KNOWN_MEDIA_TYPES as readonly string[]).includes(normalized)
+    ? (normalized as AttachmentMediaType)
+    : known;
+  if (resolved !== undefined && allowed.includes(resolved)) return resolved;
+  const named = resolved ?? (mediaType.length > 0 ? mediaType : extension);
+  throw new ReferenceFileError(
+    "INVALID_REQUEST",
+    "Unsupported media type for a staged file: " + named,
+    false,
+    { mediaType: named },
+  );
 }
+
+const REFERENCE_MEDIA_TYPES_BY_EXTENSION: Readonly<Record<string, AttachmentMediaType>> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  heic: "image/heic",
+  heif: "image/heif",
+  avif: "image/avif",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  bmp: "image/bmp",
+  txt: "text/plain",
+  log: "text/plain",
+  pdf: "application/pdf",
+};
+
+const REFERENCE_KNOWN_MEDIA_TYPES: readonly AttachmentMediaType[] = [
+  ...new Set(Object.values(REFERENCE_MEDIA_TYPES_BY_EXTENSION)),
+];
 
 /** Append a mention to a draft, adding the separating space only when one is needed. */
 export function referenceAppendMention(current: string, path: string): string {
@@ -610,6 +635,8 @@ export function parseReferenceFileReceipt(
 export interface ReferenceFileStagingDeps {
   readonly transport: ReferenceFileStagingTransport;
   readonly limits?: ReferenceFileLimits;
+  /** The types the owning host takes, when they differ from the scoped ones. */
+  readonly mediaTypes?: readonly AttachmentMediaType[];
   /** The owning worktree root and the host-resolved real path, when the caller knows them. */
   readonly root?: string;
   readonly resolvedPath?: string;
@@ -640,7 +667,7 @@ export async function stageReferenceChatFile(
 ): Promise<ReferenceFileReceipt> {
   const limits = deps.limits ?? REFERENCE_FILE_LIMITS;
   const name = referenceStagedFileName(file.name);
-  const mediaType = referenceMediaTypeFor(file.type, name);
+  const mediaType = referenceMediaTypeFor(file.type, name, deps.mediaTypes);
   validateReferenceFileSize(file.size, limits);
   validateReferenceTurnBounds(usage.fileCount, usage.turnBytes, file.size, limits);
 

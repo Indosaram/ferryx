@@ -199,28 +199,42 @@ pub async fn run(
     }
 }
 
-/// Stores one message of the app: the files it names are held for it first, and given back when
-/// it is not stored.
+/// How [`store`] hands a message to the route.
+enum Store<'a> {
+    Queue,
+    Steer,
+    /// An edit: replaces the waiting message of this request id.
+    Replace(&'a str),
+}
+
+/// Stores one message of the app: the files it names are checked and held for it first, and
+/// given back when it is not stored. Only this session's files are locked meanwhile.
 async fn store(
     messages: &Messages,
     surface: &Surface,
     session: &str,
     request_id: &str,
     text: &str,
-    steer: bool,
+    how: Store<'_>,
 ) -> Result<messages::Accepted, RequestFailure> {
-    let text = files::local_text(session, text);
-    let _files = if files::names_files(&text) {
-        Some(files::lock().await)
+    let _files = if files::names_files(text) {
+        Some(files::lock(session).await)
     } else {
         None
     };
-    let held = files::hold(messages, session, request_id, &text).await?;
+    let held = files::hold(messages, session, request_id, text).await?;
+    let text = match files::agent_text(session, text).await {
+        Ok(text) => text,
+        Err(error) => {
+            held.give_back(messages, request_id).await;
+            return Err(error);
+        }
+    };
     let submission = surface.submission(session, request_id, &text);
-    let stored = if steer {
-        messages.steer(submission).await
-    } else {
-        messages.submit(submission).await
+    let stored = match how {
+        Store::Queue => messages.submit(submission).await,
+        Store::Steer => messages.steer(submission).await,
+        Store::Replace(old) => messages.replace(old, &surface.sender(), submission).await,
     };
     if stored.is_err() {
         held.give_back(messages, request_id).await;
@@ -289,17 +303,24 @@ async fn pane_request(
     match pane.kind.as_str() {
         "submit" => {
             let accepted =
-                store(messages, surface, session, &pane.request_id, text("text")?, true).await?;
+                store(messages, surface, session, &pane.request_id, text("text")?, Store::Steer)
+                    .await?;
             Ok(answered(serde_json::to_value(accepted).map_err(internal)?))
         }
         "fileStage" => {
             takes_files(messages, session).await?;
             let ledger = reference_chat_staging_ledger(state);
-            Ok(answered(files::stage(messages, ledger, session, &pane.params).await?))
+            Ok(answered(
+                files::stage(messages, ledger, session, &surface.client, &pane.params).await?,
+            ))
         }
         "fileRemove" => {
             takes_files(messages, session).await?;
             Ok(answered(files::remove(session, &pane.params).await?))
+        }
+        "fileKeep" => {
+            takes_files(messages, session).await?;
+            Ok(answered(files::keep(session, &surface.client, &pane.params).await?))
         }
         "stop" => {
             let stopped = messages
@@ -312,7 +333,7 @@ async fn pane_request(
             match pane.params["action"].as_str().unwrap_or_default() {
                 "list" => {}
                 "enqueue" => {
-                    store(messages, surface, session, &pane.request_id, text("text")?, false)
+                    store(messages, surface, session, &pane.request_id, text("text")?, Store::Queue)
                         .await?;
                 }
                 "remove" => {
@@ -321,15 +342,19 @@ async fn pane_request(
                         .await
                         .map_err(refused)?;
                 }
-                // An edit is a cancel and a new message; the old one must still be unsent.
+                // The new text and its files are checked first; the old message is cancelled
+                // and the new one stored together, or neither.
                 "edit" => {
-                    let replacement = text("text")?;
-                    messages
-                        .cancel(text("id")?, &surface.sender())
-                        .await
-                        .map_err(refused)?;
-                    store(messages, surface, session, &pane.request_id, replacement, false)
-                        .await?;
+                    let (old, replacement) = (text("id")?, text("text")?);
+                    store(
+                        messages,
+                        surface,
+                        session,
+                        &pane.request_id,
+                        replacement,
+                        Store::Replace(old),
+                    )
+                    .await?;
                 }
                 "sendNow" => {
                     let id = text("id")?;
@@ -345,7 +370,7 @@ async fn pane_request(
                         .cancel(id, &surface.sender())
                         .await
                         .map_err(refused)?;
-                    store(messages, surface, session, &pane.request_id, &queued.text, true)
+                    store(messages, surface, session, &pane.request_id, &queued.text, Store::Steer)
                         .await?;
                 }
                 other => {

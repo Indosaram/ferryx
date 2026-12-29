@@ -10,10 +10,11 @@ import {
 } from "./desktopChat";
 import { DRAFT_KEY_PREFIX } from "../remote/chat/composer/draftStorage";
 import { referenceDrafts } from "../remote/chat/referenceDraft";
-import { ReferenceFileError } from "../remote/chat/referenceFiles";
+import { REFERENCE_ALLOWED_MEDIA_TYPES, ReferenceFileError, referenceMediaTypeLabel } from "../remote/chat/referenceFiles";
+import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
 import { desktopChatReply } from "./desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "./desktopChatLane";
-import { ATTACHMENT_UNREFERENCED_TTL_MS, type ScopeErrorCode } from "./scopedContracts";
+import { ATTACHMENT_UNREFERENCED_TTL_MS, type AttachmentMediaType, type ScopeErrorCode } from "./scopedContracts";
 import { newRequestId, type SupervisorChatClient } from "./supervisorChat";
 import type { ChatError, SupervisorMessageRecord, SupervisorPaneFileLimits, SupervisorSession } from "./supervisorChatTypes";
 import type { TerminalSession } from "./types";
@@ -74,7 +75,10 @@ const FILE_COPY = {
     away: "The supervisor's computer can't be reached, so files can't be attached now. Your text stays; attach the files again once it is back.",
     older: "The supervisor's computer runs an older Ferryx that can't take files from here. Update Ferryx on that computer to attach files.",
     tooLarge: (files: number, mb: number) => `A message takes up to ${files} files of ${mb} MB each. Send fewer or smaller files.`,
-    type: "This file can't be attached. PNG, JPEG and WebP images, text files and PDFs can.",
+    type: "This file can't be attached. Images, text files and PDFs can.",
+    typeNamed: (type: string) => `${type} files can't be attached here. Images, text files and PDFs can.`,
+    unreadable: (type: string) =>
+      `The agent can't read ${type} images, and the supervisor's computer can't convert them. Save it as JPEG or PNG and attach it again.`,
     gone: "A file of this message is no longer on the supervisor's computer. Attach it again.",
     sent: "This file belongs to a message that was already sent.",
     forbidden: "Files can be attached only in your own sessions, from a device allowed to control the computer.",
@@ -84,7 +88,10 @@ const FILE_COPY = {
     away: "수퍼바이저 컴퓨터에 연결할 수 없어 지금은 파일을 첨부할 수 없습니다. 입력한 글은 남아 있으니, 연결되면 파일을 다시 첨부하세요.",
     older: "수퍼바이저 컴퓨터의 Ferryx가 오래된 버전이라 여기서 보낸 파일을 받을 수 없습니다. 그 컴퓨터의 Ferryx를 업데이트하세요.",
     tooLarge: (files: number, mb: number) => `메시지 하나에는 파일을 ${files}개까지, 각각 ${mb}MB까지 첨부할 수 있습니다. 개수나 크기를 줄여 주세요.`,
-    type: "이 파일은 첨부할 수 없습니다. PNG, JPEG, WebP 이미지와 텍스트 파일, PDF만 첨부할 수 있습니다.",
+    type: "이 파일은 첨부할 수 없습니다. 이미지, 텍스트 파일, PDF만 첨부할 수 있습니다.",
+    typeNamed: (type: string) => `${type} 파일은 여기에 첨부할 수 없습니다. 이미지, 텍스트 파일, PDF만 첨부할 수 있습니다.`,
+    unreadable: (type: string) =>
+      `에이전트는 ${type} 이미지를 읽지 못하고, 수퍼바이저 컴퓨터에서 변환할 수도 없습니다. JPEG나 PNG로 저장해 다시 첨부하세요.`,
     gone: "이 메시지의 파일이 수퍼바이저 컴퓨터에 더 이상 없습니다. 다시 첨부하세요.",
     sent: "이미 보낸 메시지에 포함된 파일입니다.",
     forbidden: "파일은 내 세션에서만, 컴퓨터를 제어할 수 있는 기기에서만 첨부할 수 있습니다.",
@@ -92,11 +99,61 @@ const FILE_COPY = {
   },
 } as const;
 
+type Language = keyof typeof FILE_COPY;
+
+/** The types an agent reads as they are: what a holder that names none takes. */
+const AGENT_READS: readonly AttachmentMediaType[] = REFERENCE_ALLOWED_MEDIA_TYPES;
+
+/** The folder staged files live in, in the composer's mentions and in a stored message's paths. */
+const STAGED_DIR = ".ferryx-reference-chat-files";
+
+/** The composer's mention of a staged file: `@.ferryx-reference-chat-files/<id>/<name>`. */
+const STAGED_MENTION = /@\.ferryx-reference-chat-files\/([0-9a-fA-F-]{36})\//g;
+
+/** The ids of the staged files `text` names. */
+export function stagedFileIds(text: string): readonly string[] {
+  return [...new Set(Array.from(text.matchAll(STAGED_MENTION), (match) => match[1]!.toLowerCase()))];
+}
+
 /**
  * What the holder takes as files: its bounds, `"older"` when its sessions answer names none, or
  * `"away"` while it cannot be reached (or has not answered yet).
  */
 export type SupervisorPaneFiles = SupervisorPaneFileLimits | "older" | "away";
+
+/** The holder's refusal of a file, or of a message naming files, as the person reads it. */
+function fileRefusal(
+  language: Language,
+  code: string,
+  limits: SupervisorPaneFileLimits | null,
+  mediaType?: string,
+): ReferenceFileError {
+  const copy = FILE_COPY[language];
+  const said = (scope: ScopeErrorCode, message: string) => new ReferenceFileError(scope, message);
+  if (HOLDER_AWAY.has(code)) return said("UNSUPPORTED", copy.away);
+  const label = mediaType === undefined ? null : referenceMediaTypeLabel(mediaType);
+  switch (code) {
+    case "SUPERVISOR_HOLDER_OUTDATED":
+      return said("UNSUPPORTED", copy.older);
+    case "PAYLOAD_TOO_LARGE":
+      return said(
+        "PAYLOAD_TOO_LARGE",
+        copy.tooLarge(limits?.maxFiles ?? 8, Math.floor((limits?.maxFileBytes ?? 10 * 1024 * 1024) / (1024 * 1024))),
+      );
+    case "UNSUPPORTED_MEDIA_TYPE":
+      return said("INVALID_REQUEST", copy.unreadable(label ?? "this"));
+    case "INVALID_REQUEST":
+      return said("INVALID_REQUEST", label === null ? copy.type : copy.typeNamed(label));
+    case "NOT_FOUND":
+      return said("NOT_FOUND", copy.gone);
+    case "REQUEST_CONFLICT":
+      return said("REQUEST_CONFLICT", copy.sent);
+    case "FORBIDDEN":
+      return said("FORBIDDEN", copy.forbidden);
+    default:
+      return said("UNSUPPORTED", copy.failed);
+  }
+}
 
 /**
  * The pane chat's file staging for a supervisor session, the same for every client: each file
@@ -107,43 +164,25 @@ export function supervisorPaneFileStaging(
   client: SupervisorChatClient,
   session: string,
   files: SupervisorPaneFiles,
-  language: "en" | "ko",
+  language: Language,
 ): DesktopChatFileStaging {
-  const copy = FILE_COPY[language];
   const limits = typeof files === "object" ? files : null;
-  const tooLarge = () =>
-    copy.tooLarge(limits?.maxFiles ?? 8, Math.floor((limits?.maxFileBytes ?? 10 * 1024 * 1024) / (1024 * 1024)));
-  const refusal = (code: string): ReferenceFileError => {
-    const said = (scope: ScopeErrorCode, message: string) => new ReferenceFileError(scope, message);
-    if (HOLDER_AWAY.has(code)) return said("UNSUPPORTED", copy.away);
-    switch (code) {
-      case "SUPERVISOR_HOLDER_OUTDATED":
-        return said("UNSUPPORTED", copy.older);
-      case "PAYLOAD_TOO_LARGE":
-        return said("PAYLOAD_TOO_LARGE", tooLarge());
-      case "INVALID_REQUEST":
-        return said("INVALID_REQUEST", copy.type);
-      case "NOT_FOUND":
-        return said("NOT_FOUND", copy.gone);
-      case "REQUEST_CONFLICT":
-        return said("REQUEST_CONFLICT", copy.sent);
-      case "FORBIDDEN":
-        return said("FORBIDDEN", copy.forbidden);
-      default:
-        return said("UNSUPPORTED", copy.failed);
-    }
-  };
-  const failedCall = (error: ChatError) => refusal(unanswered(error.status) && !error.code.startsWith("SUPERVISOR_HOLDER") ? "SUPERVISOR_UNAVAILABLE" : error.code);
-  const call = async (kind: "fileStage" | "fileRemove", params: unknown): Promise<unknown> => {
+  const refusal = (code: string, mediaType?: string) => fileRefusal(language, code, limits, mediaType);
+  // Only a request that got no answer at all means the holder is away; a refusal says why.
+  const failedCall = (error: ChatError) => refusal(error.status === null ? "SUPERVISOR_UNAVAILABLE" : error.code);
+  const call = async (kind: "fileStage" | "fileRemove" | "fileKeep", params: unknown, mediaType?: string): Promise<unknown> => {
     if (files === "away") throw refusal("SUPERVISOR_UNAVAILABLE");
     if (files === "older") throw refusal("SUPERVISOR_HOLDER_OUTDATED");
     const answer = await client.supervisorPane(session, { kind, requestId: newRequestId(), params });
     if (!answer.ok) throw failedCall(answer.error);
     const body = answer.value.body as { readonly error?: { readonly code?: unknown }; readonly data?: unknown } | null;
-    if (body?.error) throw refusal(typeof body.error.code === "string" ? body.error.code : "INTERNAL");
+    if (body?.error) throw refusal(typeof body.error.code === "string" ? body.error.code : "INTERNAL", mediaType);
     if (answer.value.status < 200 || answer.value.status >= 300) throw refusal("INTERNAL");
     return body?.data;
   };
+  type Staged = { readonly receipt?: Record<string, unknown>; readonly displayName?: unknown; readonly mentionText?: unknown };
+  // The holder is this session's owning host; the composer names it by the bot.
+  const asOwned = (staged: Staged, hostId: string) => ({ ...staged, receipt: { ...staged.receipt, hostId } });
   return {
     capabilities: [DESKTOP_CHAT_FILE_CAPABILITY],
     ...(limits
@@ -156,16 +195,35 @@ export function supervisorPaneFileStaging(
           },
         }
       : {}),
+    mediaTypes: limits?.mediaTypes ?? AGENT_READS,
     // The composer's own checks (type, size, count) word their refusals for this person too.
-    describe: (error) => (error.code === "PAYLOAD_TOO_LARGE" || error.code === "INVALID_REQUEST" ? refusal(error.code) : error),
+    describe: (error) => {
+      if (error.code !== "PAYLOAD_TOO_LARGE" && error.code !== "INVALID_REQUEST") return error;
+      const named = (error.details as { readonly mediaType?: unknown } | undefined)?.mediaType;
+      return refusal(error.code, typeof named === "string" ? named : undefined);
+    },
+    restore: async (target, draft) => {
+      if (typeof files !== "object") return null;
+      try {
+        const data = (await call("fileKeep", { keep: stagedFileIds(draft) })) as { readonly files?: readonly Staged[] } | null;
+        const kept = (data?.files ?? []).map((staged) => asOwned(staged, target.hostId));
+        return kept.flatMap((staged) => {
+          const receipt = staged.receipt as unknown as ReferenceFileReceipt["receipt"];
+          return typeof staged.displayName === "string" && typeof staged.mentionText === "string" && typeof receipt.attachmentId === "string"
+            ? [{ receipt, displayName: staged.displayName, mentionText: staged.mentionText }]
+            : [];
+        });
+      } catch {
+        // Not asked this time: the draft's mentions still send the files; the next load asks again.
+        return null;
+      }
+    },
     transport: {
       stage: async (target, payload, signal) => {
         signal.throwIfAborted();
-        const data = await call("fileStage", payload);
+        const data = await call("fileStage", payload, payload.mediaType);
         signal.throwIfAborted();
-        // The holder is this session's owning host; the composer names it by the bot.
-        const staged = (data ?? {}) as { readonly receipt?: Record<string, unknown> };
-        return { ...staged, receipt: { ...staged.receipt, hostId: target.hostId } };
+        return asOwned((data ?? {}) as Staged, target.hostId);
       },
       cancel: async (_target, attachmentId) => {
         await call("fileRemove", { attachmentId });
@@ -191,12 +249,19 @@ export async function flushHeldMessages(client: SupervisorChatClient): Promise<v
   }
 }
 
-export function supervisorPaneTransport(client: SupervisorChatClient, session: string): DesktopChatTransport {
+/** The holder's refusals of a message because of the files it names. */
+const FILE_FAILURES = new Set(["NOT_FOUND", "PAYLOAD_TOO_LARGE", "UNSUPPORTED_MEDIA_TYPE"]);
+
+export function supervisorPaneTransport(client: SupervisorChatClient, session: string, language: Language = "en"): DesktopChatTransport {
   const send = async <T>(input: DesktopChatRequest, signal: AbortSignal): Promise<DesktopChatResult<T>> => {
     signal.throwIfAborted();
     const answer = await client.supervisorPane(session, input);
     signal.throwIfAborted();
     const params = input.params as { readonly action?: string; readonly id?: string; readonly text?: string };
+    // A message that names files and is refused for them says so in the person's language.
+    const namesFiles = params.text?.includes(STAGED_DIR) === true;
+    const worded = <R extends { readonly ok: false; readonly code: string; readonly message: string }>(failed: R): R =>
+      namesFiles && FILE_FAILURES.has(failed.code) ? { ...failed, message: fileRefusal(language, failed.code, null).message } : failed;
     const mine = () => heldRows(client).filter((row) => row.session === session);
     const rows = () =>
       mine().map((row) => ({
@@ -228,10 +293,11 @@ export function supervisorPaneTransport(client: SupervisorChatClient, session: s
         }
         if (input.kind === "queue") return data({ rows: rows() });
       }
-      return { ok: false, code: answer.error.code, message: answer.error.message };
+      return worded({ ok: false, code: answer.error.code, message: answer.error.message });
     }
     const reply = desktopChatReply<T>(input, answer.value);
-    if (input.kind !== "queue" || !reply.ok) return reply;
+    if (!reply.ok) return worded(reply);
+    if (input.kind !== "queue") return reply;
     return data({ rows: [...(reply.data as { readonly rows: readonly unknown[] }).rows, ...rows()] });
   };
   return desktopChatTransportFrom({

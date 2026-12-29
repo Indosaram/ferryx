@@ -294,6 +294,53 @@ async fn only_the_sender_or_the_owner_cancels_a_waiting_message() {
 }
 
 #[tokio::test]
+async fn an_edit_replaces_a_waiting_message_whole_or_not_at_all() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    let channel = || {
+        app(Place::Channel {
+            address: "slack:T1:C1".to_owned(),
+        })
+    };
+    let member = || SenderIn::Person(MEMBER.to_owned());
+    route
+        .submit(from(member(), "m1", "please look", channel()))
+        .await
+        .unwrap();
+
+    let empty = route
+        .replace("m1", &member(), from(member(), "m2", " ", channel()))
+        .await;
+    assert_eq!(empty.unwrap_err().code, MESSAGE_INVALID);
+    let stranger = SenderIn::Person("slack:T1:USTRANGER".to_owned());
+    let refused = route
+        .replace("m1", &stranger, from(stranger.clone(), "m2", "mine", channel()))
+        .await;
+    assert_eq!(refused.unwrap_err().code, STOP_NOT_ALLOWED);
+    assert_eq!(state_of(&route, "m1").await, MessageState::Accepted);
+    assert!(route.message("m2").await.unwrap().is_none());
+
+    let edited = route
+        .replace("m1", &member(), from(member(), "m2", "please look twice", channel()))
+        .await
+        .unwrap();
+    assert!(!edited.repeated);
+    assert_eq!(state_of(&route, "m1").await, MessageState::Cancelled);
+    assert_eq!(state_of(&route, "m2").await, MessageState::Accepted);
+
+    let again = route
+        .replace("m1", &member(), from(member(), "m2", "please look twice", channel()))
+        .await
+        .unwrap();
+    assert!(again.repeated);
+    let late = route
+        .replace("m1", &member(), from(member(), "m3", "other", channel()))
+        .await;
+    assert_eq!(late.unwrap_err().code, MESSAGE_UNKNOWN);
+    assert!(route.message("m3").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn without_an_owner_a_persons_message_progresses_and_owner_work_waits() {
     let rig = rig(false).await;
     let route = route_of(&rig);

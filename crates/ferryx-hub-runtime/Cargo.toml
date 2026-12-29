@@ -102,6 +102,23 @@ zip = { version = "4.6", default-features = false, features = ["deflate"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# ImageIO, through AppKit, converts a photo no agent reads (HEIC, TIFF, ...) to PNG.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSBitmapImageRep",
+    "NSImageRep",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSData",
+    "NSDictionary",
+    "NSObject",
+    "NSString",
+] }
+
 [dev-dependencies]
 # The test binaries' pre-main home isolation calls libc::atexit on every platform.
 libc = "0.2"

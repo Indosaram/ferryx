@@ -75,6 +75,7 @@ import {
   type ReferenceFileStagingTransport,
 } from "../remote/chat/referenceFiles";
 import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
+import type { AttachmentMediaType, TargetRef } from "./scopedContracts";
 
 /** Reuse the owning host's advertised upload capability and existing staging adapter. */
 export interface DesktopChatFileStaging {
@@ -82,8 +83,15 @@ export interface DesktopChatFileStaging {
   readonly transport: ReferenceFileStagingTransport;
   /** The owning host's own bounds, when they differ from the scoped ones. */
   readonly limits?: ReferenceFileLimits;
+  /** The types the owning host takes, when they differ from the scoped ones. */
+  readonly mediaTypes?: readonly AttachmentMediaType[];
   /** The refusal as this surface words it for the person. */
   readonly describe?: (error: ReferenceFileError) => ReferenceFileError;
+  /**
+   * Once per target: the files staged earlier that `draft` still names, as receipts, the host
+   * letting go of this client's others; `null` when the host could not be asked.
+   */
+  readonly restore?: (target: TargetRef, draft: string) => Promise<readonly ReferenceFileReceipt[] | null>;
 }
 export const DESKTOP_CHAT_FILE_CAPABILITY = "pairedPasteUploadV1";
 
@@ -376,6 +384,26 @@ export function useDesktopChat({
     setState((prev) => update(prev.key === key ? prev : emptyLane(key)));
   }, [isCurrent]);
 
+  // Staged files outlive the page: a draft that still names them gets them back.
+  const restoredKeys = useRef(new Set<string>());
+  const restoreStaged = fileStaging?.restore;
+  useEffect(() => {
+    const t = targetRef.current;
+    if (t === null || targetKey === null || restoreStaged === undefined || restoredKeys.current.has(targetKey)) return;
+    const key = targetKey;
+    const signal = laneRef.current.controller.signal;
+    void restoreStaged(t.target, referenceDrafts.read(t).text).then((receipts) => {
+      if (receipts === null || signal.aborted || !isCurrent(key)) return;
+      restoredKeys.current.add(key);
+      const back = new Set(receipts.map((entry) => entry.receipt.attachmentId));
+      if (back.size === 0) return;
+      patch(key, (prev) => ({
+        ...prev,
+        stagedFiles: [...prev.stagedFiles.filter((entry) => !back.has(entry.receipt.attachmentId)), ...receipts],
+      }));
+    });
+  }, [isCurrent, patch, restoreStaged, targetKey]);
+
   const read = useCallback(async (): Promise<void> => {
     const t = targetRef.current;
     const lane = laneRef.current;
@@ -615,7 +643,7 @@ export function useDesktopChat({
     let at = caret;
     try {
       for (const file of files) {
-        const receipt = await stageReferenceChatFile({ transport: staging.transport, limits: staging.limits }, t, file, signal, {
+        const receipt = await stageReferenceChatFile({ transport: staging.transport, limits: staging.limits, mediaTypes: staging.mediaTypes }, t, file, signal, {
           fileCount: staged.length,
           turnBytes: staged.reduce((sum, entry) => sum + entry.receipt.sizeBytes, 0),
         });
@@ -685,7 +713,7 @@ export function useDesktopChat({
     const receipts: ReferenceFileReceipt[] = [];
     for (const file of files) {
       signal.throwIfAborted();
-      receipts.push(await stageReferenceChatFile({ transport: staging.transport, limits: staging.limits }, t, file, signal, {
+      receipts.push(await stageReferenceChatFile({ transport: staging.transport, limits: staging.limits, mediaTypes: staging.mediaTypes }, t, file, signal, {
         fileCount: receipts.length,
         turnBytes: receipts.reduce((sum, entry) => sum + entry.receipt.sizeBytes, 0),
       }));
