@@ -200,6 +200,19 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// The conversation a commitment's `thread_ref` names: the message route keys it by the
+/// conversation's [`SessionKey`](crate::chat::session::SessionKey) storage key, on any messenger;
+/// rows of older builds name a Slack `channel` or `channel:thread_ts`.
+pub fn conversation_of(thread_ref: &str) -> crate::chat::session::SessionKey {
+    crate::chat::session::SessionKey::from_storage_key(thread_ref).unwrap_or_else(|_| {
+        let (channel, thread) = match thread_ref.split_once(':') {
+            Some((channel, thread)) => (channel, Some(thread)),
+            None => (thread_ref, None),
+        };
+        crate::chat::session::SessionKey::new("slack", None::<String>, channel, thread, "owner")
+    })
+}
+
 /// Records a promise as an `open` row. Idempotent on `message_ref`: a replayed message keeps
 /// the first row. Returns the row id.
 pub async fn record(
@@ -534,17 +547,7 @@ pub async fn sweep(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<FollowUp
         let lane_key: Option<String> = row.get("lane_key");
         let body_ko = follow_up_body(&what, &due_at);
         let thread_ref: String = row.get("thread_ref");
-        let (channel, thread) = match thread_ref.split_once(':') {
-            Some((channel, thread)) => (channel, Some(thread)),
-            None => (thread_ref.as_str(), None),
-        };
-        let session = crate::chat::session::SessionKey::new(
-            "slack",
-            None::<String>,
-            channel,
-            thread,
-            "owner",
-        );
+        let session = conversation_of(&thread_ref);
         let report = crate::report_gate::Report::new(
             format!("commitment:{id}:overdue"),
             "commitment",

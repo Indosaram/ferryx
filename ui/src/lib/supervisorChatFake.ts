@@ -285,6 +285,8 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
       // No pane runs behind the fake.
       case "supervisorPane":
         return { ok: false, error: { code: "TARGET_EXPIRED", message: "No pane runs here.", status: null, holderMachineId: null, holderLabel: null } };
+      case "continueThread":
+        return { ok: false, error: { code: "SUPERVISOR_UNAVAILABLE", message: "No pane opens here.", status: null, holderMachineId: null, holderLabel: null } };
       case "deleteMcpServer": {
         const before = state.mcpServers.length;
         state.mcpServers = state.mcpServers.filter((s) => s.id !== op.id);

@@ -178,7 +178,7 @@ fn resolve_bins(
 }
 
 /// The configured binaries as they are now, so one installed after the hub started is used.
-async fn current_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
+pub(crate) async fn current_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
     let bins = load_bins(pool).await?;
     crate::running_bot::spawn_blocking(move || {
         resolve_bins(bins, crate::meta::supervisor::local_mhc_bin)

@@ -1120,7 +1120,7 @@ pub async fn run_native_job(
     .await?;
     crate::supervisor::restricted::settle_job_pane(
         pool,
-        crate::supervisor::pane_host::launcher().as_deref(),
+        crate::supervisor::pane_host::job_launcher().as_deref(),
         &run_id,
     )
     .await?;
@@ -1753,7 +1753,7 @@ async fn fail_leased_runs(
 async fn stop_recovered_panes(pool: &SqlitePool, run_ids: &[String]) -> Result<()> {
     for run_id in crate::supervisor::restricted::interrupt_job_panes(
         pool,
-        crate::supervisor::pane_host::launcher().as_deref(),
+        crate::supervisor::pane_host::job_launcher().as_deref(),
         run_ids,
     )
     .await? {
@@ -2540,7 +2540,7 @@ pub async fn finish_run(
     }
     crate::supervisor::restricted::settle_job_pane(
         pool,
-        crate::supervisor::pane_host::launcher().as_deref(),
+        crate::supervisor::pane_host::job_launcher().as_deref(),
         run_id,
     )
     .await?;
@@ -3017,7 +3017,7 @@ pub async fn next_wait_now_as(
     pool: &SqlitePool,
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Duration> {
-    let core_up = crate::supervisor::pane_host::launcher().is_some();
+    let core_up = crate::supervisor::pane_host::job_launcher().is_some();
     next_wait_with(pool, Utc::now(), pinning, core_up).await
 }
 
@@ -3102,7 +3102,7 @@ pub async fn claim_due_now_as(
     if let Err(error) = confirm_due_outages(pool, now).await {
         tracing::warn!(%error, "due cron outages were not confirmed");
     }
-    let core_up = crate::supervisor::pane_host::launcher().is_some();
+    let core_up = crate::supervisor::pane_host::job_launcher().is_some();
     claim_due_with(pool, now, std::process::id(), pinning, core_up).await
 }
 
@@ -6860,7 +6860,7 @@ mod tests {
             let dir = TempDir::new("cron-panes");
             let host = std::sync::Arc::new(FakeHost::default());
             let installed = launcher(pool, &dir, std::sync::Arc::clone(&host));
-            crate::supervisor::pane_host::install(Some(std::sync::Arc::new(installed)));
+            crate::supervisor::pane_host::install_jobs(Some(std::sync::Arc::new(installed)));
             Self {
                 host,
                 _dir: dir,
@@ -6875,7 +6875,7 @@ mod tests {
 
     impl Drop for Panes {
         fn drop(&mut self) {
-            crate::supervisor::pane_host::install(None);
+            crate::supervisor::pane_host::install_jobs(None);
         }
     }
 
@@ -6983,6 +6983,34 @@ mod tests {
                 assert!(panes.host.state().closed.is_empty());
             })
             .await;
+    }
+
+    /// An agent job assigned to this computer runs here while another computer holds the
+    /// supervisor lease: its pane is launched through the job launcher, which the lease does not
+    /// gate, and the run settles as it does on the holder.
+    #[tokio::test]
+    async fn an_agent_job_runs_on_a_computer_without_the_supervisor_lease() {
+        let pool = crate::storage::memory().await.unwrap();
+        save_agent(&pool).await;
+        let due = Utc::now() - TimeDelta::minutes(1);
+        insert_payload(&pool, "agent", serde_json::json!({"prompt": "report"}), due).await;
+        let panes = Panes::install(&pool).await;
+        let standby: crate::holder::HolderGate = std::sync::Arc::new(|| false);
+        crate::holder::scope(
+            standby,
+            a_bot().scope(async {
+                assert!(crate::supervisor::pane_host::launcher().is_none());
+                let job = claim_due_now(&pool).await.unwrap().remove(0);
+                let run_id = job.run_id.clone();
+                assert!(start_claim(&pool, &run_id).await.unwrap());
+                panes.answer(&run_id, finished("done on standby"));
+                execute_claimed_now(&pool, job).await.unwrap();
+                assert_eq!(run_row(&pool, &run_id).await.0, "succeeded");
+                assert_eq!(panes.host.state().launches.len(), 1);
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
+            }),
+        )
+        .await;
     }
 
     /// A turn past the job's ceiling is interrupted and the run fails.

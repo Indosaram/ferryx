@@ -179,6 +179,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/supervisor/chat/threads/{id}/stream", Device, "Resume a supervisor chat thread's live frame ring from afterSeq."),
     route("POST", "/api/v1/supervisor/chat/threads/{id}/turns", Device, "Send one turn (requestId required); a standby may queue it."),
     route("POST", "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel", Device, "Cancel an in-flight supervisor chat turn."),
+    route("POST", "/api/v1/supervisor/chat/threads/{id}/continue", Device, "Continue a History thread in an ordinary agent pane on the holder."),
     route("GET", "/api/v1/supervisor/chat/outbox", Device, "This machine's queued and failed chat sends."),
     route("POST", "/api/v1/supervisor/chat/pane", Device, "The chat of the supervisor's pane sessions."),
     route("DELETE", "/api/v1/supervisor/chat/outbox/{requestId}", Device, "Discard one queued or failed chat send."),

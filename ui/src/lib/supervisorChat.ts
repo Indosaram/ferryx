@@ -258,6 +258,8 @@ export function phoneChatRoute(op: ChatOp): PhoneRoute | null {
     case "supervisorChoose":
     case "supervisorPane":
       return { method: "POST", path: `${BASE}/chat/pane`, body: op };
+    case "continueThread":
+      return { method: "POST", path: `${BASE}/chat/threads/${id(op.threadId)}/continue` };
   }
 }
 
@@ -412,6 +414,7 @@ export type SupervisorChatClient = {
   supervisorOpenSession(title: string): Promise<ChatResult<ChatAnswers["supervisorOpenSession"]>>;
   supervisorChoose(session: string, choice: SupervisorSessionChoice): Promise<ChatResult<ChatAnswers["supervisorChoose"]>>;
   supervisorPane(session: string, request: unknown): Promise<ChatResult<ChatAnswers["supervisorPane"]>>;
+  continueThread(threadId: string): Promise<ChatResult<ChatAnswers["continueThread"]>>;
   subscribe(handler: (event: ChatEvent) => void): () => void;
   watchThread(threadId: string, onChange: () => void): () => void;
 };
@@ -447,6 +450,7 @@ export function createSupervisorChatClient(transport: SupervisorChatTransport): 
     supervisorOpenSession: (title) => transport.run({ op: "supervisorOpenSession", title }),
     supervisorChoose: (session, choice) => transport.run({ op: "supervisorChoose", session, ...choice }),
     supervisorPane: (session, request) => transport.run({ op: "supervisorPane", session, request }),
+    continueThread: (threadId) => transport.run({ op: "continueThread", threadId }),
     subscribe: (handler) => transport.subscribe(handler),
     watchThread: (threadId, onChange) => transport.watchThread(threadId, onChange),
   };

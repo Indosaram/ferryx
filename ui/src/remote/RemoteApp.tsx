@@ -18,6 +18,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
+import { onOpenPaneRequest } from "../lib/openPaneRequest";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
 import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
 import {
@@ -5493,6 +5494,14 @@ export const RemoteHostConnection: React.FC<{
   const [phoneOpening, setPhoneOpening] = useState<string | null>(null);
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
   const openPanelSessionRef = useRef<(sessionRef: string) => void>(() => {});
+  /* A pane the supervisor's computer opened for the owner (a continued History chat) opens once
+     its computer lists it. */
+  const openListedPaneRef = useRef<(sessionId: string) => boolean>(() => false);
+  const [paneToOpen, setPaneToOpen] = useState<string | null>(null);
+  useEffect(() => onOpenPaneRequest(({ sessionId }) => setPaneToOpen(sessionId)), []);
+  useEffect(() => {
+    if (paneToOpen && openListedPaneRef.current(paneToOpen)) setPaneToOpen(null);
+  }, [paneToOpen, accountDiscovery.accountOptions]);
   const phoneSessionLost = phoneHome && phoneNav.screen.kind === "session" && !token && !initialAccountTarget && phoneOpening === null;
   // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
   // show, so the screen returns to the home it came from.
@@ -9407,6 +9416,13 @@ export const RemoteHostConnection: React.FC<{
     else void selectAccountOption(option);
   };
   openPanelSessionRef.current = openPanelSession;
+  openListedPaneRef.current = (sessionId) => {
+    const option = accountDiscovery.accountOptions.find((candidate) => candidate.sessionId === sessionId && !candidate.unavailable);
+    if (!option) return false;
+    if (phoneHome) openPhoneSession(option);
+    else void selectAccountOption(option);
+    return true;
+  };
   const activeSupervisorSnapshot = phoneHome && activeMachineId
     ? phoneSupervisor.machines.find((machine) => machine.machineId === activeMachineId)?.snapshot ?? null
     : null;

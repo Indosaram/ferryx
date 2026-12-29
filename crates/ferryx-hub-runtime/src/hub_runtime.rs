@@ -141,6 +141,9 @@ pub struct DaemonBridge {
     /// The hub generation whose supervisor dispatches this bridge delivers
     /// ([`DaemonBridge::for_generation`]); `None` outside one.
     pub(crate) generation: Option<BridgeGeneration>,
+    /// Whom the pane requests of this bridge are sent as: the supervisor, or the scheduler for
+    /// its agent jobs ([`DaemonBridge::for_jobs`]).
+    pub(crate) sender: crate::agent_control::fence::Sender,
 }
 
 /// What a generation's bridge checks before it sends a supervisor dispatch: the generation's
