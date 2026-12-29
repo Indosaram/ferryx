@@ -44,6 +44,21 @@ export function resolveMailLanguage(override: MailLanguage | null = readMailLang
   return override ?? appLanguage();
 }
 
+/**
+ * A table of words in both languages that reads in the language current at each lookup, so a
+ * shared `COPY.title` follows the app language without every caller passing it.
+ */
+export function localized<T extends object>(copies: Readonly<Record<MailLanguage, T>>): T {
+  return new Proxy(copies.en, {
+    get: (_target, key) => Reflect.get(copies[resolveMailLanguage()], key),
+  });
+}
+
+/** One phrase in the language current at the call: for words used in a single place. */
+export function tr(en: string, ko: string): string {
+  return resolveMailLanguage() === "ko" ? ko : en;
+}
+
 /** BCP 47 locale for Intl formatters in the given mail language. */
 export function intlLocale(language: string | undefined): string {
   return language === "ko" ? "ko-KR" : "en-US";

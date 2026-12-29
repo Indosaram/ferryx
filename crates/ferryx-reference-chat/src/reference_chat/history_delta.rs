@@ -18,7 +18,7 @@ use super::history::{
 };
 use super::types::{
     ReferenceHistoryAnchor, ReferenceHistoryCursor, ReferenceHistoryDeltaResponse,
-    ReferenceHistoryPage, ReferenceHistoryResetReason, ReferenceTurn,
+    ReferenceHistoryPage, ReferenceHistoryResetReason, ReferenceSessionSelection, ReferenceTurn,
     REFERENCE_HISTORY_CURSOR_AND_AFTER,
 };
 
@@ -119,6 +119,7 @@ fn delta_or_reset(
             .turns
             .last()
             .is_some_and(|turn| reference_turn_is_open(turn, true)),
+        selection: page_selection(page),
         turns,
     }
 }
@@ -196,6 +197,25 @@ fn prefix_reason(
             None
         }
         _ => Some(ReferenceHistoryResetReason::AnchorPrevMismatch),
+    }
+}
+
+/// What the page says its session runs at. A page read from a paired host arrives with the
+/// controls already filled in instead.
+fn page_selection(page: &ReferenceHistoryPage) -> ReferenceSessionSelection {
+    let Some(composer) = page.composer.as_ref() else {
+        return page.selection.clone();
+    };
+    ReferenceSessionSelection {
+        model: composer
+            .models
+            .as_ref()
+            .and_then(|models| models.current.clone()),
+        effort: composer
+            .options
+            .iter()
+            .find(|option| option.id == super::control::CONTROL_EFFORT_ID)
+            .and_then(|option| option.current.clone()),
     }
 }
 
@@ -299,6 +319,7 @@ mod tests {
             generation: "gen-1".into(),
             unavailable_reason: None,
             composer: None,
+            selection: Default::default(),
         }
     }
 
@@ -330,6 +351,7 @@ mod tests {
                     turns,
                     next_anchor,
                     tail_open,
+                    ..
                 } => {
                     assert_eq!(source, page.source);
                     assert_eq!(generation, page.generation);
@@ -364,6 +386,24 @@ mod tests {
             Ok(ReferenceHistoryRead::Page(_)) => panic!("expected a reset, got a rev2 page"),
             Err(error) => panic!("expected a reset, refused {}", error.message),
         }
+    }
+
+    #[test]
+    fn a_delta_names_the_model_the_session_runs_now() {
+        let mut page = native_page(vec![
+            text_turn(Some("ask"), ReferenceTurnRole::User, "ask"),
+            text_turn(Some("reply"), ReferenceTurnRole::Assistant, "one"),
+        ]);
+        let anchor = anchor(&page, "reply");
+        page.selection.model = Some("provider/new".into());
+        let Ok(ReferenceHistoryRead::Negotiated(body)) =
+            reference_history_negotiate(&page, STREAM, None, Some(&anchor))
+        else {
+            panic!("expected a negotiated body");
+        };
+        let wire = serde_json::to_value(&*body).unwrap();
+        assert_eq!(wire["selection"]["model"], "provider/new");
+        assert!(wire["selection"].get("effort").is_none());
     }
 
     #[test]

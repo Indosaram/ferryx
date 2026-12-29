@@ -1,6 +1,49 @@
 import { Check, ChevronRight, Copy } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
+import { localized, tr } from "../../mail/app/i18n/language";
+
+const DECISION_COPY = localized({
+  en: {
+    collapseCommand: "Collapse the command",
+    showCommand: "Show the full command",
+    commandCopied: "Command copied",
+    copyCommand: "Copy the command",
+    askedTimes: (count: number) => `Asked ${count} times`,
+    replyTo: "Reply to",
+    writeReply: "Write a reply",
+    send: "Send",
+    reply: "Reply",
+    questionFrom: (name: string) => `Question from ${name}`,
+    openTerminal: (name: string) => `Open ${name} terminal`,
+    decisionFor: (name: string) => `Decision for ${name}`,
+    noRecommendation: "No recommendation. ",
+    recommended: (index: number) => `Recommended: ${index}. `,
+    sendingIn: (index: number, label: string, seconds: number) => `Sending ${index}. ${label} in ${seconds}s`,
+    sendNow: "Send now",
+    recommendedKey: "⏎ recommended · ",
+    pickHint: (last: number) => `1–${last} pick an option · Esc cancel`,
+  },
+  ko: {
+    collapseCommand: "명령 접기",
+    showCommand: "명령 전체 보기",
+    commandCopied: "명령을 복사했습니다",
+    copyCommand: "명령 복사",
+    askedTimes: (count: number) => `${count}회 질문`,
+    replyTo: "답장:",
+    writeReply: "답장 쓰기",
+    send: "보내기",
+    reply: "답장",
+    questionFrom: (name: string) => `${name}의 질문`,
+    openTerminal: (name: string) => `${name} 터미널 열기`,
+    decisionFor: (name: string) => `${name}의 결정`,
+    noRecommendation: "추천 없음. ",
+    recommended: (index: number) => `추천: ${index}. `,
+    sendingIn: (index: number, label: string, seconds: number) => `${seconds}초 후 보냄: ${index}. ${label}`,
+    sendNow: "지금 보내기",
+    recommendedKey: "⏎ 추천 · ",
+    pickHint: (last: number) => `1–${last} 선택 · Esc 취소`,
+  },
+});
 
 import { cn } from "../../lib/cn";
 import type { PromptOrigin } from "../../lib/supervisorPanel/contract";
@@ -41,7 +84,7 @@ function CommandBlock({ command, touch }: { command: string; touch?: boolean }) 
       <button
         type="button"
         aria-expanded={expanded}
-        aria-label={expanded ? "Collapse the command" : "Show the full command"}
+        aria-label={expanded ? DECISION_COPY.collapseCommand : DECISION_COPY.showCommand}
         onClick={() => setExpanded((value) => !value)}
         className={cn(
           "min-w-0 flex-1 rounded-md px-2.5 py-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -53,7 +96,7 @@ function CommandBlock({ command, touch }: { command: string; touch?: boolean }) 
       </button>
       <button
         type="button"
-        aria-label={copied ? "Command copied" : "Copy the command"}
+        aria-label={copied ? DECISION_COPY.commandCopied : DECISION_COPY.copyCommand}
         onClick={() => {
           void copyText(command).then((ok) => {
             setCopied(ok);
@@ -116,7 +159,7 @@ function RepeatBadge({ count, touch }: { count: number; touch?: boolean }) {
   return (
     <span
       data-testid="decision-repeat"
-      aria-label={`Asked ${count} times`}
+      aria-label={DECISION_COPY.askedTimes(count)}
       className={cn(
         "shrink-0 rounded-full px-1.5 tabular-nums",
         touch ? "bg-chat-border/45 text-phone-label text-chat-foreground-secondary" : "bg-secondary text-xs text-muted-foreground",
@@ -149,7 +192,7 @@ function ReplyForm({
     <form onSubmit={onSubmit} className="flex items-center gap-2">
       <textarea
         rows={2}
-        aria-label={`${label ?? "Reply to"} ${sessionName}`}
+        aria-label={`${label ?? DECISION_COPY.replyTo} ${sessionName}`}
         value={value}
         disabled={locked}
         onChange={(event) => onChange(event.target.value)}
@@ -159,7 +202,7 @@ function ReplyForm({
           event.preventDefault();
           event.currentTarget.form?.requestSubmit();
         }}
-        placeholder={label ?? "Write a reply"}
+        placeholder={label ?? DECISION_COPY.writeReply}
         className={cn(
           "min-w-0 flex-1 resize-none rounded-lg border border-input bg-background px-3 py-1.5 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
           touch ? "min-h-11 text-phone-input" : "min-h-8 text-[13px]",
@@ -173,7 +216,7 @@ function ReplyForm({
           touch ? "min-h-11 px-3.5 text-sm" : "h-8 px-3 text-xs",
         )}
       >
-        {label ? "Send" : "Reply"}
+        {label ? DECISION_COPY.send : DECISION_COPY.reply}
       </button>
     </form>
   );
@@ -230,7 +273,7 @@ function InboxAskCard({
       ref={cardRef}
       data-testid="decision-card"
       data-origin="inboxAsk"
-      aria-label={`Question from ${sessionName}`}
+      aria-label={DECISION_COPY.questionFrom(sessionName)}
       className={cn(
         "flex flex-col",
         touch ? "gap-3 rounded-[20px] bg-chat-surface-raised p-[18px]" : "gap-2.5 rounded-xl border border-border bg-card p-3.5",
@@ -240,7 +283,7 @@ function InboxAskCard({
       <button
         type="button"
         onClick={onOpenTerminal}
-        aria-label={`Open ${sessionName} terminal`}
+        aria-label={DECISION_COPY.openTerminal(sessionName)}
         className={cn(
           "flex w-full items-center gap-1.5 rounded-md text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           touch
@@ -304,7 +347,7 @@ function InboxAskCard({
       ) : null}
       {answered ? (
         <p role="status" className={cn(touch ? "text-sm text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
-          Answer sent.
+          {tr("Answer sent.", "답변을 보냈습니다.")}
         </p>
       ) : null}
       {error ? (
@@ -392,7 +435,7 @@ export function DecisionCard({
   return (
     <article
       data-testid="decision-card"
-      aria-label={`Decision for ${sessionName}`}
+      aria-label={DECISION_COPY.decisionFor(sessionName)}
       aria-keyshortcuts={touch ? undefined : "Enter 1 2 3 4 5 6 7 8 9"}
       tabIndex={touch ? undefined : 0}
       onKeyDown={onKeyDown}
@@ -407,7 +450,7 @@ export function DecisionCard({
       <button
         type="button"
         onClick={onOpenTerminal}
-        aria-label={`Open ${sessionName} terminal`}
+        aria-label={DECISION_COPY.openTerminal(sessionName)}
         className={cn(
           "flex w-full items-center gap-1.5 rounded-md text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           touch
@@ -436,7 +479,7 @@ export function DecisionCard({
       {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
       <p className={cn("leading-snug", touch ? "text-phone-body text-chat-foreground-secondary" : inShelf ? "text-xs text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
         <span className={cn("font-medium", touch || inShelf ? "text-chat-foreground" : "text-foreground")}>
-          {recommendation.index === null ? (resolveMailLanguage() === "ko" ? "추천 없음. " : "No recommendation. ") : `Recommended: ${recommendation.index + 1}. `}
+          {recommendation.index === null ? DECISION_COPY.noRecommendation : DECISION_COPY.recommended(recommendation.index + 1)}
         </span>
         {recommendation.reason}
       </p>
@@ -449,7 +492,7 @@ export function DecisionCard({
           )}
         >
           <span role="status" className="min-w-0 flex-1">
-            {`Sending ${queued.index + 1}. ${queued.label} in ${queued.secondsLeft}s`}
+            {DECISION_COPY.sendingIn(queued.index + 1, queued.label, queued.secondsLeft)}
           </span>
           <button
             type="button"
@@ -469,7 +512,7 @@ export function DecisionCard({
               touch ? "min-h-11 px-3.5 text-sm" : "h-7 px-3 text-xs",
             )}
           >
-            Send now
+            {DECISION_COPY.sendNow}
           </button>
         </div>
       ) : (
@@ -525,7 +568,7 @@ export function DecisionCard({
       {showShortcuts && !touch && !queued ? (
         // Always takes its line: a hint that appeared on focus moved the buttons out from under the pointer mid-click.
         <p aria-hidden className="invisible text-xs text-muted-foreground group-focus-within:visible">
-          {recommendation.index !== null ? "⏎ recommended · " : ""}1–{Math.min(options.length, 9)} pick an option · Esc cancel
+          {recommendation.index !== null ? DECISION_COPY.recommendedKey : ""}{DECISION_COPY.pickHint(Math.min(options.length, 9))}
         </p>
       ) : null}
       {error ? (

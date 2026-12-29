@@ -988,6 +988,60 @@ impl DaemonBridge {
         }
     }
 
+    /// Records that `session_id` runs on the private folder of `launch`, then removes the
+    /// older versions of that folder no listed pane runs on any more (`agent_home`). A folder
+    /// whose panes cannot be read, or a list the daemon does not give, is kept.
+    async fn claim_private_folder(
+        &self,
+        launch: &ferryx_hub::supervisor::pane_host::PaneLaunch,
+        session_id: &str,
+    ) {
+        let Some(private) = private_agent(launch) else {
+            return;
+        };
+        private_panes::launched(session_id, private.home.clone());
+        let id = session_id.to_owned();
+        let versions = ferryx_foundation::blocking::run_blocking(move || {
+            if let Err(error) = private.claim(&id) {
+                tracing::warn!(%error, "a pane's use of its private agent folder was not recorded");
+            }
+            Ok(private.unused_versions())
+        })
+        .await
+        .unwrap_or_default();
+        if versions.is_empty() {
+            return;
+        }
+        let Ok(listed) = self.pane_control(AgentControlOp::List).await else {
+            return;
+        };
+        let live: std::collections::HashSet<&str> = listed
+            .get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.get("running").and_then(Value::as_bool) != Some(false))
+            .filter_map(|entry| entry.get("sessionId").and_then(Value::as_str))
+            .collect();
+        for (dir, panes) in versions {
+            let Some(panes) = panes else {
+                continue;
+            };
+            if panes.iter().any(|pane| live.contains(pane.as_str())) {
+                continue;
+            }
+            super::agent_login::unwatch(&dir);
+            let removed = ferryx_foundation::blocking::run_blocking(move || {
+                std::fs::remove_dir_all(&dir)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            })
+            .await;
+            if let Err(error) = removed {
+                tracing::warn!(%error, "an unused private agent folder was not removed");
+            }
+        }
+    }
+
     /// Whether the pane `session_id` is still listed by the daemon.
     async fn pane_listed(
         &self,
@@ -1167,23 +1221,25 @@ fn trusts_folder(launch: &ferryx_hub::supervisor::pane_host::PaneLaunch) -> bool
 /// their close syncs the logins. A pane launched by an earlier hub process is not here; its
 /// login changes still reach the owner through the folder watcher and the next launch's sync.
 mod private_panes {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock, PoisonError};
 
-    fn panes() -> &'static Mutex<HashSet<String>> {
-        static PANES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    fn panes() -> &'static Mutex<HashMap<String, PathBuf>> {
+        static PANES: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
         PANES.get_or_init(Mutex::default)
     }
 
-    pub(super) fn launched(session_id: &str) {
+    /// `session_id` runs on the private folder `home`.
+    pub(super) fn launched(session_id: &str, home: PathBuf) {
         panes()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(session_id.to_owned());
+            .insert(session_id.to_owned(), home);
     }
 
-    /// Whether `session_id` was such a pane; it is one no longer.
-    pub(super) fn closed(session_id: &str) -> bool {
+    /// The private folder `session_id` ran on, when it was such a pane; it is one no longer.
+    pub(super) fn closed(session_id: &str) -> Option<PathBuf> {
         panes()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1194,11 +1250,16 @@ mod private_panes {
     mod tests {
         #[test]
         fn only_a_pane_launched_with_a_private_folder_syncs_at_its_close_once() {
-            super::launched("pane-private");
-            assert!(!super::closed("pane-owner"), "an owner pane never syncs");
-            assert!(super::closed("pane-private"));
-            assert!(
-                !super::closed("pane-private"),
+            super::launched("pane-private", "home-v1".into());
+            assert_eq!(
+                super::closed("pane-owner"),
+                None,
+                "an owner pane never syncs"
+            );
+            assert_eq!(super::closed("pane-private"), Some("home-v1".into()));
+            assert_eq!(
+                super::closed("pane-private"),
+                None,
                 "a second close syncs nothing"
             );
         }
@@ -1516,16 +1577,20 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             )
         })?;
         // Refused only on a sure miss: when the login shell's PATH is not known, the pane opens
-        // and its shell decides.
-        if launch.role == ferryx_hub::supervisor::pane_host::PaneRole::Ordinary
-            && tokio::task::spawn_blocking(move || agent_presence(spec))
-                .await
-                .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
-                == ferryx_scope::agent_discovery::AgentPresence::Missing
+        // and its shell decides. Every role is checked (M-4): a supervisor, worker or job pane
+        // whose agent is gone would otherwise open a shell that never answers.
+        if tokio::task::spawn_blocking(move || agent_presence(spec))
+            .await
+            .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?
+            == ferryx_scope::agent_discovery::AgentPresence::Missing
         {
             return Err(PaneError::new(
                 ferryx_hub::supervisor::pane_host::AGENT_NOT_INSTALLED,
-                format!("{} is not installed on this computer", spec.display_name),
+                format!(
+                    "{} is not installed on this computer (its command {} is not on the PATH). Install it, then send the message again: this one is not kept",
+                    spec.display_name,
+                    spec.command_names.first().copied().unwrap_or(spec.id)
+                ),
             ));
         }
         let private_pane = launch.memory.runs_for_others()
@@ -1612,7 +1677,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             })?
             .to_owned();
         if private_pane {
-            private_panes::launched(&session_id);
+            self.claim_private_folder(launch, &session_id).await;
         }
         Ok(LaunchedPane {
             session_id,
@@ -1753,6 +1818,31 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         })
     }
 
+    async fn later_answers(
+        &self,
+        request_id: &str,
+    ) -> Result<
+        Vec<ferryx_hub::supervisor::pane_host::LaterAnswer>,
+        ferryx_hub::supervisor::pane_host::PaneError,
+    > {
+        use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
+        let mut reply = self
+            .pane_control(AgentControlOp::TurnResult {
+                request_id: request_id.to_owned(),
+            })
+            .await?;
+        // A daemon older than later answers names none.
+        match reply.get_mut("laterAnswers").map(Value::take) {
+            Some(later) => serde_json::from_value(later).map_err(|error| {
+                PaneError::new(
+                    PANE_HOST_FAILED,
+                    format!("the daemon's later answers could not be read: {error}"),
+                )
+            }),
+            None => Ok(Vec::new()),
+        }
+    }
+
     async fn wait_result(
         &self,
         session_id: &str,
@@ -1866,16 +1956,19 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             .map_err(|error| PaneError::new(PANE_HOST_FAILED, error.to_string()))?;
         // A login a pane for others refreshed in its last moments reaches the owner. Only such a
         // pane: any other close never waits on the owner's auth.json lock.
-        if !private_panes::closed(session_id) {
+        let Some(home) = private_panes::closed(session_id) else {
             return Ok(());
-        }
-        if let Some(owner) = ferryx_hub::meta::supervisor::agent_dir() {
-            let _ = ferryx_foundation::blocking::run_blocking(move || {
+        };
+        let owner = ferryx_hub::meta::supervisor::agent_dir();
+        let session_id = session_id.to_owned();
+        let _ = ferryx_foundation::blocking::run_blocking(move || {
+            super::agent_home::PrivateAgent::release(&home, &session_id);
+            if let Some(owner) = owner {
                 super::agent_login::sync_all(&owner);
-                Ok(())
-            })
-            .await;
-        }
+            }
+            Ok(())
+        })
+        .await;
         Ok(())
     }
 }

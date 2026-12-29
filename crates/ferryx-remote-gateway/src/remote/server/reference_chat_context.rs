@@ -327,7 +327,7 @@ pub fn reference_chat_result_failure(request_id: &str, error: &ScopeError) -> Re
                 "code": reference_chat_wire_code(error.code),
                 "message": error.message,
                 "retryable": error.retryable,
-                "details": serde_json::Value::Null,
+                "details": error.details,
             },
             "requestId": request_id,
         })),

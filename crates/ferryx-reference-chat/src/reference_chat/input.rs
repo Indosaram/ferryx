@@ -253,6 +253,30 @@ pub fn shape_reference_submit(text: &str, bracketed_paste: bool) -> Result<Strin
     Ok(shaped)
 }
 
+/// Shape a message whose images are pasted as files: the text without their mentions, then each
+/// image's path in a paste of its own, which is what makes the program attach it.
+fn shape_reference_submit_with_images(
+    text: &str,
+    images: &[ReferencePastedImage],
+) -> Result<String, ScopeErrorCode> {
+    let text = text
+        .split_inclusive(char::is_whitespace)
+        .filter(|word| !images.iter().any(|image| image.mention == word.trim_end()))
+        .collect::<String>();
+    let mut shaped = if text.trim().is_empty() {
+        String::new()
+    } else {
+        shape_reference_submit(&text, true)?
+    };
+    for image in images {
+        shaped.push_str(&shape_reference_submit(&image.path, true)?);
+    }
+    if shaped.len() + REFERENCE_SUBMIT_ENTER.len() > REFERENCE_SUBMIT_MAX_BYTES {
+        return Err(ScopeErrorCode::PayloadTooLarge);
+    }
+    Ok(shaped)
+}
+
 /// The body a composer message types, without its paste markers and without its submit.
 ///
 /// Split out because the shape of the body is the part with a wire meaning: the markers are a
@@ -604,6 +628,9 @@ pub struct ReferenceSubmitRequest<'a> {
     /// before the first byte, so a message that waited behind another is shaped for the mode the
     /// pane is in when it is typed, not the one it was in when the request arrived.
     pub bracketed_paste: &'a (dyn Fn() -> bool + Send + Sync),
+    /// Staged images the pane's program attaches when their path is pasted on its own. Each one's
+    /// mention leaves the text while the pane takes bracketed paste.
+    pub pasted_images: &'a [ReferencePastedImage],
     /// The prompt the pane is holding, when the caller's screen read saw one. A chat message is
     /// not typed into it; the explicit terminal is how the user answers.
     pub blocked_prompt: Option<&'a str>,
@@ -615,6 +642,15 @@ pub struct ReferenceSubmitRequest<'a> {
     /// Whether this caller may mutate at all. Asked before the first byte and again before the
     /// Enter, so a revoke that lands mid-flight cannot be ignored.
     pub authorize: &'a dyn ReferenceAuthorizer,
+}
+
+/// One staged image as the message names it and as the pane's program takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferencePastedImage {
+    /// The `@path` mention inside the message text.
+    pub mention: String,
+    /// The file's absolute path on this host.
+    pub path: String,
 }
 
 /// One Stop the route layer has authorized and wants sent.
@@ -971,7 +1007,12 @@ impl ReferenceInputQueue {
         // Shaped here, under the step and right before the first byte: an earlier message's Enter
         // may have moved the pane in or out of bracketed paste while this one waited.
         let bracketed_paste = (request.bracketed_paste)();
-        let shaped = match shape_reference_submit(&request.payload.text, bracketed_paste) {
+        let shaped = if bracketed_paste && !request.pasted_images.is_empty() {
+            shape_reference_submit_with_images(&request.payload.text, request.pasted_images)
+        } else {
+            shape_reference_submit(&request.payload.text, bracketed_paste)
+        };
+        let shaped = match shaped {
             Ok(shaped) => shaped,
             Err(code) => {
                 return ReferenceInputOutcome::not_typed(
@@ -1324,6 +1365,7 @@ mod tests {
             request_id: "draft",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: clock.now_ms(),
             last_typed_at_ms: None,
@@ -1422,6 +1464,7 @@ mod tests {
             request_id: "race",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -1495,6 +1538,7 @@ mod tests {
             request_id: "race",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -1588,6 +1632,7 @@ mod tests {
             request_id: "chunks",
             payload: &payload,
             bracketed_paste: &|| false,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -1668,6 +1713,7 @@ mod tests {
             request_id,
             payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -1727,6 +1773,7 @@ mod tests {
             request_id,
             payload,
             bracketed_paste: &mode,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -1813,6 +1860,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2018,6 +2066,7 @@ mod tests {
             request_id,
             payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2184,6 +2233,27 @@ mod tests {
 
     // ---- the ordered submit transaction ------------------------------------------------------
 
+    #[test]
+    fn a_pasted_image_leaves_the_text_and_follows_it_as_its_own_paste() {
+        let images = [ReferencePastedImage {
+            mention: "@.staged/1/shot.png".into(),
+            path: "/repo/.staged/1/shot.png".into(),
+        }];
+        let paste = |body: &str| format!("{REFERENCE_PASTE_START}{body}{REFERENCE_PASTE_END}");
+
+        assert_eq!(
+            shape_reference_submit_with_images(
+                "@.staged/1/shot.png what is this?\nsee @src/a.rs",
+                &images
+            ),
+            Ok(paste("what is this?\rsee @src/a.rs") + &paste("/repo/.staged/1/shot.png"))
+        );
+        assert_eq!(
+            shape_reference_submit_with_images("@.staged/1/shot.png ", &images),
+            Ok(paste("/repo/.staged/1/shot.png"))
+        );
+    }
+
     #[tokio::test]
     async fn submit_writes_the_paste_then_waits_the_gap_then_writes_its_enter() {
         let queue = ReferenceInputQueue::new();
@@ -2291,6 +2361,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2351,6 +2422,7 @@ mod tests {
                 request_id: "r1",
                 payload: &payload,
                 bracketed_paste: &paste_on,
+                pasted_images: &[],
                 blocked_prompt: None,
                 arrived_at_ms,
                 last_typed_at_ms: None,
@@ -2394,6 +2466,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: Some("Would you like to run the following command?"),
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2414,6 +2487,7 @@ mod tests {
             request_id: "r2",
             payload: &terminal_payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: Some("Would you like to run the following command?"),
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2438,6 +2512,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2467,6 +2542,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 1_000,
             last_typed_at_ms: Some(900),
@@ -2607,6 +2683,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2655,6 +2732,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2743,6 +2821,7 @@ mod tests {
             request_id: "r-async-revoke",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2904,6 +2983,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -2968,6 +3048,7 @@ mod tests {
             request_id: "r1",
             payload: &held_payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: 0,
             last_typed_at_ms: None,
@@ -3098,6 +3179,7 @@ mod tests {
             request_id: "r1",
             payload: &payload,
             bracketed_paste: &paste_on,
+            pasted_images: &[],
             blocked_prompt: Some("Approve?"),
             arrived_at_ms: 0,
             last_typed_at_ms: None,

@@ -163,6 +163,28 @@ describe("ModelReasoningSheet", () => {
     expect(claudeOptions).toEqual(["Full access", "Auto", "Auto-accept edits", "Supervised"]);
   });
 
+  it("says a permission choice waits for the next chat only when the running agent cannot take it", () => {
+    const sheet = (nextChat: boolean) => (
+      <ModelReasoningSheet
+        open
+        onClose={vi.fn()}
+        selectedHarness="antigravity"
+        selectedModelId={null}
+        selectedEffort="standard"
+        selectedPermissionMode="full-access"
+        permissionAppliesToNextChat={nextChat}
+        onSelectHarness={vi.fn()}
+        onSelectModel={vi.fn()}
+        onSelectEffort={vi.fn()}
+        onSelectPermissionMode={vi.fn()}
+      />
+    );
+    const { rerender } = render(sheet(true));
+    expect(screen.getByText("For your next chat")).toBeInTheDocument();
+    rerender(sheet(false));
+    expect(screen.queryByText("For your next chat")).not.toBeInTheDocument();
+  });
+
   it("hides reasoning effort slider for agents without confirmed effort flags", () => {
     render(
       <ModelReasoningSheet

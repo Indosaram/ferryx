@@ -331,6 +331,20 @@ impl AgentStateHub {
             if previous == Some(&state) {
                 return;
             }
+        } else if let Some(held) = previous.filter(|held| {
+            state.provider_session.is_none()
+                && held.provider_session.is_some()
+                && match (&held.agent, &state.agent) {
+                    (Some(held), Some(named)) => {
+                        ferryx_terminal::foreground::same_agent_family(held, named)
+                    }
+                    _ => false,
+                }
+        }) {
+            // A report that names no conversation did not leave it: mhc reports a question it
+            // waits on without one, and the pane's chat must keep reading the same transcript.
+            state.provider_session = held.provider_session.clone();
+            launch_argv = self.names_launch_argv(held);
         }
         let Some((_, activity)) = self.decide(previous, AgentStateInput::Report, Some(&state))
         else {
@@ -1712,6 +1726,34 @@ mod tests {
             owned.receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn a_report_that_names_no_conversation_keeps_the_one_the_same_agent_named() {
+        let hub = Arc::new(AgentStateHub::new(8));
+        hub.publish_canonical(AgentState {
+            provider_session: Some(provider("asked-here")),
+            ..state("s1", "working")
+        });
+        hub.publish_canonical(state("s1", "blocked"));
+        let current = hub.current("s1").unwrap();
+        assert_eq!(current.state, "blocked");
+        assert_eq!(current.provider_session, Some(provider("asked-here")));
+
+        // Another agent's report never takes it over.
+        hub.publish_canonical(AgentState {
+            agent: Some("claude".into()),
+            ..state("s1", "working")
+        });
+        assert_eq!(hub.current("s1").unwrap().provider_session, None);
+
+        // An id known only from the launch arguments stays marked as that.
+        assert!(hub.publish_launch_argv(discovered("s2", "claude", "old"), None));
+        hub.publish_canonical(AgentState {
+            agent: Some("claude".into()),
+            ..state("s2", "blocked")
+        });
+        assert_eq!(hub.launch_argv_session("s2"), Some(provider("old")));
     }
 
     #[test]

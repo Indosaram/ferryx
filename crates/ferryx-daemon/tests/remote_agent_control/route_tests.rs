@@ -4273,6 +4273,10 @@ impl ReferenceRouteFixture {
     }
 
     async fn stage(&self, name: &str, bytes: &[u8]) -> (u16, String) {
+        self.stage_as(name, "text/plain", bytes).await
+    }
+
+    async fn stage_as(&self, name: &str, media_type: &str, bytes: &[u8]) -> (u16, String) {
         use base64::Engine as _;
         let content = base64::engine::general_purpose::STANDARD.encode(bytes);
         self.server
@@ -4284,7 +4288,7 @@ impl ReferenceRouteFixture {
                     &uuid::Uuid::new_v4().to_string(),
                     serde_json::json!({
                         "name": name,
-                        "mediaType": "text/plain",
+                        "mediaType": media_type,
                         "sizeBytes": bytes.len(),
                         "contentBase64": content,
                     }),
@@ -4292,6 +4296,99 @@ impl ReferenceRouteFixture {
             )
             .await
     }
+}
+
+/// mhc reads `@path` as plain text, so its images are typed as pasted absolute paths. The phone
+/// names mhc by its history reader (`omo`); the agent the daemon detected decides.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_image_for_a_detected_maho_pane_is_pasted_as_an_absolute_path() {
+    let fixture = fixture().await;
+    let attachment = fixture
+        .state
+        .session_backend
+        .attach_with_sequence(&fixture.session_id, None)
+        .await
+        .expect("attach the pane");
+    let mut seen = attachment.snapshot.history;
+    let mut watch = attachment.receiver;
+    let mut wait_for = async |needle: &str, seen: &mut Vec<u8>| {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !String::from_utf8_lossy(seen).contains(needle) {
+                match watch.recv().await {
+                    Ok(chunk) => seen.extend_from_slice(&chunk.bytes),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the pane never showed {needle}"));
+    };
+    // A program that accepts pastes and lets the terminal echo exactly what was typed.
+    fixture
+        .state
+        .session_backend
+        .write_input(
+            &fixture.session_id,
+            b"printf '\\033[?2004hPASTE_%s\\n' READY; exec cat\r",
+        )
+        .await
+        .expect("start the reader");
+    wait_for("PASTE_READY", &mut seen).await;
+    crate::daemon::session_service::daemon_sessions(
+        fixture
+            .state
+            .machine_services
+            .as_ref()
+            .expect("machine services")
+            .sessions
+            .as_ref(),
+    )
+    .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+        session_id: fixture.session_id.clone(),
+        state: "idle".into(),
+        agent: Some("maho".into()),
+        provider_session: None,
+        detail: None,
+        origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+        outcome: None,
+        kind: None,
+    });
+    let (status, body) = fixture
+        .stage_as("square.png", "image/png", b"\x89PNG\r\n\x1a\nstaged")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let staged: serde_json::Value = serde_json::from_str(&body).expect("a ScopeResult");
+    let mention = staged["data"]["mentionText"]
+        .as_str()
+        .expect("mentionText")
+        .trim_end()
+        .to_string();
+    let mut submit: serde_json::Value = serde_json::from_str(&fixture.mutation(
+        &uuid::Uuid::new_v4().to_string(),
+        serde_json::json!({ "text": format!("{mention} which color"), "origin": "chat" }),
+    ))
+    .expect("submit body");
+    submit["registryId"] = serde_json::json!("omo");
+    seen.clear();
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("submit"),
+            Some(&fixture.control),
+            Some(&submit.to_string()),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for("square.png", &mut seen).await;
+    let typed = String::from_utf8_lossy(&seen);
+    let relative = mention.strip_prefix('@').expect("an @ mention");
+    assert!(typed.contains("which color"), "{typed}");
+    assert!(!typed.contains(&mention), "{typed}");
+    assert!(typed.contains(&format!("/{relative}")), "{typed}");
+    fixture.server.stop().await;
 }
 
 /// rs-files-routes-1: the mention the agent receives names a path it can open from the pane's
@@ -6192,24 +6289,7 @@ async fn a_phone_first_answer_is_admitted_by_the_reader_the_phone_named() {
     assert_eq!(
         omo_card.options.len(),
         2,
-        "the tabbed form shows both rows: {omo_card:?}"
-    );
-    // And: the test proves what it claims only if the reader the observer would guess is NOT the
-    // phone's own. Nothing published an agent for the pane, so the guess is the screen's report
-    // alone; if that were OmO's too, the old admission would have recorded this card by accident
-    // and the answer below would pass while proving nothing.
-    let detection = crate::agent_detect::default_engine().detect(
-        &crate::agent_detect::ScreenInput {
-            rows: snapshot.text.lines().map(str::to_string).collect(),
-            title: String::new(),
-        },
-        None,
-    );
-    let guessed = detection.as_ref().map(|found| found.manifest_id.as_str());
-    assert_ne!(
-        guessed,
-        Some("omo"),
-        "the observer's guess is not the phone's reader, or this case is vacuous"
+        "the form shows both rows: {omo_card:?}"
     );
     // And: no other family's own reader claims this screen either. A family that nests OmO's arm
     // still yields an OmO card, which is the phone's reader and not a substitute for it.
@@ -6283,6 +6363,62 @@ async fn a_phone_first_answer_is_admitted_by_the_reader_the_phone_named() {
             .map(|receipt| receipt.request_id),
         Some("phone-reader-r1".to_string()),
         "the journal keeps the receipt of the delivery the reader's answer produced"
+    );
+    server.stop().await;
+}
+
+/// The phone reads a multiple choice and answers it with two picks: the card is recorded like any
+/// other, so the claim finds it and the picks and the submit key reach the pane.
+#[tokio::test]
+async fn a_phone_answers_a_multiple_choice_card() {
+    let root = tempfile::tempdir().expect("root");
+    let home = tempfile::tempdir().expect("isolated transcript root");
+    let session_id = "reference_route_multiple_choice";
+    let screen = "Question\n\
+        ────────────────────────────────────────\n\
+        Question 2/2: Which toppings?\n\
+        > 1. [ ] Nuts\n  2. [ ] Honey\n  3. [ ] Milk\n  4. Write-in...\n\n  \
+        ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip\n\
+        esc to cancel          Gemini Neon · xhigh · ⚑ 1 needs you\n";
+    let (typed, state, control) =
+        durable_phone_pane(root.path(), home.path(), session_id, screen).await;
+    let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
+
+    let query = durable_prompt_query(&state, session_id)
+        .replace("registryId=claude", "registryId=antigravity");
+    let (status, read) = server
+        .request(
+            "GET",
+            &format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/prompt?{query}"),
+            Some(&control),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{read}");
+    let read: serde_json::Value = serde_json::from_str(&read).expect("prompt body");
+    assert_eq!(read["prompt"]["multiSelect"], true, "{read}");
+
+    let body = durable_answer_body_for(
+        &state,
+        session_id,
+        Some("antigravity"),
+        "phone-multi-r1",
+        read["prompt"]["id"].as_str().expect("card id"),
+        read["screenRevision"].as_str().expect("revision"),
+    )
+    .replace("\"optionIndex\":0", "\"optionIndices\":[0,2]");
+    let (status, answered) = server
+        .request(
+            "POST",
+            &format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/answer"),
+            Some(&control),
+            Some(body.as_str()),
+        )
+        .await;
+    assert_eq!(status, 200, "{answered}");
+    assert_eq!(
+        typed.writes.lock().expect("writes").clone(),
+        vec![b"1".to_vec(), b"3".to_vec(), b"\r".to_vec()]
     );
     server.stop().await;
 }

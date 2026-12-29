@@ -13,6 +13,8 @@ import {
 import type { CanonicalDeliveryState, InboxAnswerPayload, TriageState } from "../scopedContracts";
 import type { HoldItem, RankBand } from "./holdOrder";
 import { elapsedLabel } from "./timeFormat";
+import { isQueueReason, queueReasonPill } from "../queueReasons";
+import { localized, resolveMailLanguage, type MailLanguage } from "../../mail/app/i18n/language";
 import type {
   ActionEntry,
   ActionKind,
@@ -409,6 +411,39 @@ function stallThresholdMs(rules: StandingRule[]): number {
   return (typeof secs === "number" && secs > 0 ? secs : DEFAULT_STALL_THRESHOLD_SECS) * 1000;
 }
 
+const MODEL_COPY = localized({
+  en: {
+    retryEvery: (every: string) => `retries upstream errors every ${every}`,
+    retryBackoff: "retries upstream errors on a backoff",
+    restartSilent: (after: string) => `restarts sessions silent for ${after}`,
+    resumeQuota: "resumes after usage limits reset",
+    askIrreversible: "asks before anything irreversible",
+    scopedExtra: (count: number) => ` (+${count} ${count === 1 ? "rule" : "rules"} for specific projects)`,
+    noRules: (extra: string) => `No standing rules${extra}.`,
+    joinRules: (parts: readonly string[]) => {
+      const head = parts.slice(0, -1).join(", ");
+      const body = head ? `${head}, and ${parts[parts.length - 1]}` : parts[0];
+      return `${body.charAt(0).toUpperCase()}${body.slice(1)}`;
+    },
+    screenUnchanged: (age: string) => `screen unchanged for ${age}`,
+    waiting: (age: string) => `waiting ${age}`,
+    deciding: "supervisor deciding",
+  },
+  ko: {
+    retryEvery: (every: string) => `서버 오류를 ${every}마다 재시도`,
+    retryBackoff: "서버 오류를 간격을 늘려 가며 재시도",
+    restartSilent: (after: string) => `${after} 동안 응답 없는 세션을 다시 시작`,
+    resumeQuota: "사용량 한도가 풀리면 재개",
+    askIrreversible: "되돌릴 수 없는 작업 전에 묻기",
+    scopedExtra: (count: number) => ` (특정 프로젝트 규칙 +${count}개)`,
+    noRules: (extra: string) => `정해 둔 규칙이 없습니다${extra}.`,
+    joinRules: (parts: readonly string[]) => parts.join(", "),
+    screenUnchanged: (age: string) => `${age} 동안 화면 변화 없음`,
+    waiting: (age: string) => `${age}째 대기`,
+    deciding: "수퍼바이저 판단 중",
+  },
+});
+
 export function formatRulesLine(rules: StandingRule[]): string {
   const parts: string[] = [];
   const retry = latestGlobalRule(rules, "upstreamRetry");
@@ -419,28 +454,25 @@ export function formatRulesLine(rules: StandingRule[]): string {
     const every = retry.params.thenEverySecs;
     const fixed =
       typeof every === "number" && every > 0 && Array.isArray(backoff) && backoff.every((secs) => secs === every);
-    parts.push(fixed ? `retries upstream errors every ${formatMinutes(every * 1000)}` : "retries upstream errors on a backoff");
+    parts.push(fixed ? MODEL_COPY.retryEvery(formatMinutes(every * 1000)) : MODEL_COPY.retryBackoff);
   }
   const stall = latestGlobalRule(rules, "stallRestart");
   if (stall) {
-    parts.push(`restarts sessions silent for ${formatMinutes(stallThresholdMs(rules))}`);
+    parts.push(MODEL_COPY.restartSilent(formatMinutes(stallThresholdMs(rules))));
   }
   if (latestGlobalRule(rules, "quotaResume")) {
-    parts.push("resumes after usage limits reset");
+    parts.push(MODEL_COPY.resumeQuota);
   }
   const ask = latestGlobalRule(rules, "askBeforeIrreversible");
   if (ask && ask.params.enabled !== false) {
-    parts.push("asks before anything irreversible");
+    parts.push(MODEL_COPY.askIrreversible);
   }
   const scoped = rules.filter(
     (rule) => rule.scope.repo || rule.scope.hostId || rule.scope.agent,
   ).length;
-  const extra =
-    scoped > 0 ? ` (+${scoped} ${scoped === 1 ? "rule" : "rules"} for specific projects)` : "";
-  if (parts.length === 0) return `No standing rules${extra}.`;
-  const head = parts.slice(0, -1).join(", ");
-  const body = head ? `${head}, and ${parts[parts.length - 1]}` : parts[0];
-  return `${body.charAt(0).toUpperCase()}${body.slice(1)}${extra}.`;
+  const extra = scoped > 0 ? MODEL_COPY.scopedExtra(scoped) : "";
+  if (parts.length === 0) return MODEL_COPY.noRules(extra);
+  return `${MODEL_COPY.joinRules(parts)}${extra}.`;
 }
 
 const GROUP_GLYPH: Record<AttentionGroup, SessionGlyph> = {
@@ -495,14 +527,14 @@ function sessionRow(
     nowMs - session.screenChangedAtMs >= stallMs;
   let age: string | null = null;
   if (stalled && session.screenChangedAtMs !== null) {
-    age = `screen unchanged for ${formatMinutes(nowMs - session.screenChangedAtMs)}`;
+    age = MODEL_COPY.screenUnchanged(formatMinutes(nowMs - session.screenChangedAtMs));
   } else if (session.state === "blocked" && group === "needsYou") {
     // Only a row that needs the owner says how long it has waited; an acknowledged (seen) or
     // supervisor-handled prompt must not read like one that still needs them.
     const waited =
-      session.stateSinceMs !== null ? `waiting ${formatMinutes(nowMs - session.stateSinceMs)}` : null;
+      session.stateSinceMs !== null ? MODEL_COPY.waiting(formatMinutes(nowMs - session.stateSinceMs)) : null;
     // Plain words, not the hub's term: the supervisor holds this prompt and has not decided yet.
-    age = judging ? (waited ? `supervisor deciding \u00b7 ${waited}` : "supervisor deciding") : waited;
+    age = judging ? (waited ? `${MODEL_COPY.deciding} \u00b7 ${waited}` : MODEL_COPY.deciding) : waited;
   }
   return {
     sessionRef: session.sessionRef,
@@ -1077,16 +1109,6 @@ export function parseMutationFailedEvent(frame: unknown): MutationFailedEvent | 
 // ---------------------------------------------------------------------------
 // Canonical delivery state pills
 
-/** Every `QueueReason` wire value (`src-tauri/src/agent_control/send_queue.rs`) and its words. */
-const QUEUE_REASON_LABELS: Readonly<Record<string, string>> = {
-  AGENT_BUSY: "agent busy",
-  HUMAN_DRAFT_PRESENT: "draft held",
-  HUMAN_DRAFT_UNKNOWN: "draft held",
-  SCHEDULED_TIME: "scheduled",
-  AWAITING_NEXT_WAKE: "next wake",
-  OFFLINE_OR_THROTTLED: "offline",
-};
-
 /** Refusal codes that mean "not yet", never "failed": they map to the queue reason they wait on. */
 const QUEUE_ALIASES: Readonly<Record<string, string>> = {
   BUSY: "AGENT_BUSY",
@@ -1106,7 +1128,8 @@ function wireCode(code: string): string {
 /** The queue reason a code waits on, or null when the code is not a wait. */
 export function queueReasonOf(code: string): string | null {
   const wire = wireCode(code);
-  if (QUEUE_REASON_LABELS[wire]) return wire;
+  // A pane with no agent refuses a send outright ("start an agent first"): that is no wait.
+  if (isQueueReason(wire) && wire !== "NO_AGENT") return wire;
   return QUEUE_ALIASES[wire] ?? null;
 }
 
@@ -1127,19 +1150,24 @@ export interface DeliveryPillView {
 
 export const UNKNOWN_DELIVERY_LABEL = "unknown(held) \u2014 do not resend";
 
-export function deliveryPill(state: CanonicalDeliveryState): DeliveryPillView {
+const DELIVERY_WORDS: Readonly<Record<MailLanguage, { sent: string; queued: (why: string) => string; failed: (why: string) => string; unknown: string }>> = {
+  en: { sent: "sent", queued: (why) => `queued(${why})`, failed: (why) => `failed(${why})`, unknown: UNKNOWN_DELIVERY_LABEL },
+  ko: { sent: "보냄", queued: (why) => `대기(${why})`, failed: (why) => `실패(${why})`, unknown: "결과 알 수 없음(보관) \u2014 다시 보내지 마세요" },
+};
+
+export function deliveryPill(state: CanonicalDeliveryState, language: MailLanguage = resolveMailLanguage()): DeliveryPillView {
+  const words = DELIVERY_WORDS[language];
   switch (state.state) {
     case "sent":
-      return { tone: "sent", label: "sent", resendAllowed: false };
+      return { tone: "sent", label: words.sent, resendAllowed: false };
     case "queued": {
-      const reason = queueReasonOf(state.reason);
-      const words = reason ? QUEUE_REASON_LABELS[reason] : state.reason.toLowerCase();
-      return { tone: "queued", label: `queued(${words})`, resendAllowed: false };
+      const wire = wireCode(state.reason);
+      return { tone: "queued", label: words.queued(queueReasonPill(QUEUE_ALIASES[wire] ?? wire, language)), resendAllowed: false };
     }
     case "failed":
-      return { tone: "failed", label: `failed(${plainReason(state.message.trim() || state.code)})`, resendAllowed: true };
+      return { tone: "failed", label: words.failed(plainReason(state.message.trim() || state.code)), resendAllowed: true };
     case "unknown":
-      return { tone: "unknown", label: UNKNOWN_DELIVERY_LABEL, resendAllowed: false };
+      return { tone: "unknown", label: words.unknown, resendAllowed: false };
   }
 }
 

@@ -15,6 +15,7 @@ pub mod history_pi;
 pub mod human_draft;
 pub mod model_discovery;
 pub mod prompt_aider;
+pub mod prompt_antigravity;
 pub mod prompt_claude;
 pub mod prompt_cline;
 pub mod prompt_codex;

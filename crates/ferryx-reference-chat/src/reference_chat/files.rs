@@ -62,6 +62,7 @@ use ferryx_foundation::scoped_contracts::{
     ATTACHMENT_MAX_TURN_BYTES, ATTACHMENT_UNREFERENCED_TTL_MS,
 };
 
+use super::transcript_image::{image_media_type, DecodedReferenceImage};
 use super::types::{
     reference_chat_route, ReferenceFileReceipt, ReferenceFileStagePayload, ReferenceSubmitOrigin,
     ReferenceSubmitPayload,
@@ -81,6 +82,9 @@ pub use ferryx_foundation::constants::{
 pub const REFERENCE_FILE_MAX_NAME_BYTES: usize = 255;
 /// Route suffix for the file routes, under the frozen reference-chat prefix.
 pub const REFERENCE_FILE_ROUTE_SUFFIX: &str = "files";
+
+/// Prefix of the image ref that names a staged file, as `staged:<attachment id>/<file name>`.
+pub const REFERENCE_STAGED_IMAGE_REF: &str = "staged:";
 
 pub const REFERENCE_PREVIEW_HANDLE_LIMIT: usize = 64;
 
@@ -286,6 +290,42 @@ pub fn resolve_reference_preview_path(
         return Err(ScopeErrorCode::Forbidden);
     }
     Ok(canonical_candidate)
+}
+
+/// Read a picture staged below `worktree`, named as `<attachment id>/<file name>`.
+pub fn read_reference_staged_image(
+    worktree: &Path,
+    staged: &str,
+) -> Result<DecodedReferenceImage, ScopeErrorCode> {
+    use std::io::Read as _;
+
+    let names_a_file = staged.split_once('/').is_some_and(|(id, name)| {
+        uuid::Uuid::parse_str(id).is_ok() && validate_reference_file_name(name).is_ok()
+    });
+    if !names_a_file {
+        return Err(ScopeErrorCode::InvalidRequest);
+    }
+    let base = reference_staging_base_dir(worktree);
+    verify_reference_staging_base(&base).map_err(|_| ScopeErrorCode::NotFound)?;
+    let path = resolve_reference_preview_path(&base, staged)?;
+    if !path.is_file() {
+        return Err(ScopeErrorCode::NotFound);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(ATTACHMENT_MAX_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| ScopeErrorCode::NotFound)?;
+    if bytes.len() as u64 > ATTACHMENT_MAX_FILE_BYTES {
+        return Err(ScopeErrorCode::PayloadTooLarge);
+    }
+    let media_type = image_media_type(&bytes).ok_or(ScopeErrorCode::NotFound)?;
+    Ok(DecodedReferenceImage {
+        media_type: media_type.into(),
+        bytes,
+    })
 }
 
 /// The bounds a turn's staged files must respect, from the frozen scoped limits.
@@ -946,6 +986,35 @@ mod tests {
         assert!(!reference_mention_path_is_safe(&windows_absolute));
         assert!(!reference_mention_path_is_safe(&backslash_relative));
         assert!(!reference_mention_path_is_safe(&control));
+    }
+
+    #[test]
+    fn a_staged_image_is_read_back_and_nothing_else_is() {
+        let root = scratch_dir();
+        let id = "4043a140-3e75-41d7-b7a0-f7c13ab3e4d5";
+        let base = reference_staging_base_dir(&root);
+        ensure_reference_staging_base(&base).expect("staging base");
+        std::fs::create_dir_all(base.join(id)).expect("attachment dir");
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        std::fs::write(base.join(id).join("shot.png"), png).expect("write image");
+        std::fs::write(base.join(id).join("notes.png"), b"not a picture").expect("write text");
+        std::fs::write(root.join("outside.png"), png).expect("write outside");
+
+        let image = read_reference_staged_image(&root, &format!("{id}/shot.png")).expect("image");
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(image.bytes, png);
+        for refused in [
+            format!("{id}/notes.png"),
+            format!("{id}/missing.png"),
+            format!("{id}/../../outside.png"),
+            "../outside.png".to_string(),
+            "outside.png".to_string(),
+        ] {
+            assert!(
+                read_reference_staged_image(&root, &refused).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

@@ -146,7 +146,6 @@ export interface ChatDensityClasses {
   /** Header token-usage badge sizing and typography. */
   readonly headerTokenUsage: string;
   /** Header Chat/Terminal view switch sizing. */
-  readonly headerViewSwitch: string;
   /** Scroll-to-latest floating pill button sizing. */
   readonly scrollPill: string;
 }
@@ -213,7 +212,6 @@ const DESKTOP: ChatDensityClasses = {
   headerTitle: "text-sm font-medium",
   headerSubtitle: "text-sm text-chat-foreground-secondary",
   headerTokenUsage: "h-7 px-1.5 text-xs",
-  headerViewSwitch: "h-7 text-xs",
   scrollPill: "min-h-8 px-3 text-xs",
 };
 
@@ -279,7 +277,6 @@ const MOBILE: ChatDensityClasses = {
   headerTitle: "text-sm font-semibold",
   headerSubtitle: "font-mono text-xs text-chat-foreground-secondary",
   headerTokenUsage: "",
-  headerViewSwitch: "h-11 text-[13px]",
   scrollPill: "min-h-11 px-4 text-sm",
 };
 

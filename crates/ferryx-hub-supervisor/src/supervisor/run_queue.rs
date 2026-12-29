@@ -1491,8 +1491,19 @@ impl RunQueue {
         tx.commit().await?;
         if held {
             super::after_settle(&self.pool, &self.runtime, goal_id, RunState::AwaitingOwner).await;
+            self.tell_unconfirmed(goal_id, run_id, why).await;
         }
         Ok(())
+    }
+
+    /// 3a/3b: a goal held on a run whose end is not known reaches the owner's messenger, not only
+    /// the app's transcript.
+    async fn tell_unconfirmed(&self, goal_id: &str, run_id: &str, why: &str) {
+        if let Err(error) =
+            crate::spend_guard::tell_run_unconfirmed(&self.pool, goal_id, run_id, why).await
+        {
+            tracing::warn!(%error, run_id, "a held run was not told to the owner");
+        }
     }
 
     async fn succeed(
@@ -1901,6 +1912,12 @@ impl RunQueue {
                 )),
             )
             .await?;
+            self.tell_unconfirmed(
+                goal_id,
+                run_id,
+                "Ferryx stopped while it ran, and it may still be running",
+            )
+            .await;
         }
         Ok(())
     }

@@ -324,6 +324,45 @@ fn agent_failed() -> TurnOutcome {
     }
 }
 
+/// M-3: when the fallback fails too, the sender reads that neither answered, with both failures,
+/// and never that the fallback answered. On the old code the note "X did not answer; Y answered."
+/// was stored at hand-over and the post named only the fallback's own failure.
+#[tokio::test]
+async fn a_fallback_that_fails_too_says_both_failed_and_why() {
+    let rig = rig(true).await;
+    set_fallback(&rig.pool, "backup-model").await;
+    let route = route_of(&rig);
+    route
+        .submit(in_thread_from(OWNER, "o1", "summarize the day"))
+        .await
+        .unwrap();
+    route.tick().await.unwrap();
+    settle(&route, &rig.host, "o1", agent_failed()).await;
+    route.tick().await.unwrap();
+    let failed_too = TurnOutcome::Failed {
+        code: "AGENT_FAILED".to_owned(),
+        message: "model offline".to_owned(),
+    };
+    settle(&route, &rig.host, "o1:fallback", failed_too).await;
+
+    let told = outbox(&rig.pool).await;
+    let both = told
+        .iter()
+        .find(|(_, text)| text.contains("model offline"))
+        .unwrap_or_else(|| panic!("{told:?}"));
+    let neither = crate::locale::text("아무도 답하지 못했습니다", "neither answered");
+    assert!(both.1.contains("upstream 500"), "{both:?}");
+    assert!(both.1.contains(&neither), "{both:?}");
+    let claimed = crate::locale::text("대신 답했습니다", " answered.");
+    assert!(
+        !told.iter().any(|(_, text)| text.contains(&claimed)),
+        "nobody is said to have answered: {told:?}"
+    );
+    let shown = route.message("o1").await.unwrap().unwrap();
+    let reply = shown.reply.unwrap_or_default();
+    assert!(reply.contains(&neither), "{reply}");
+}
+
 /// P7: when the configured agent fails and the owner set a fallback, the fallback answers, the
 /// reply says so, and the session gets its own agent back.
 #[tokio::test]
@@ -610,6 +649,7 @@ async fn a_crash_after_the_fallback_was_recorded_keeps_its_owners_choice() {
         to: "maho (backup-model)".to_owned(),
         choice: backup_choice(),
         original: his.clone(),
+        why: "AGENT_FAILED: upstream 500".to_owned(),
     };
     insert_fallback(&rig.pool, "o1:fallback", &recorded)
         .await

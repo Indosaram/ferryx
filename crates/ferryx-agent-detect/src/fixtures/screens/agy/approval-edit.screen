@@ -1,0 +1,22 @@
+status: running
+      ▄▀▀▄        Antigravity CLI 1.6.5
+     ▀▀▀▀▀▀       framelink.official@gmail.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini Helium (Low)
+   ▄▀▀    ▀▀▄     /workspace/demo-app
+  ▄▀▀      ▀▀▄
+────────────────────────────────────────────────────────────
+> Run this exact shell command: rm -f probe.txt && curl -s https://example.com -o page3.html
+● Ran (rm -f probe.txt && curl -s https://example.com -o page3.html) (ctrl+o to expand)
+  Ran rm -f probe.txt && curl -s https://example.com -o page3.html — exited with code 0 (no output).
+────────────────────────────────────────────────────────────
+> Create a file notes.txt containing hello using your file write tool.
+● Edited 1 file (notes.txt) (ctrl+o to expand)
+Create file
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/workspace/demo-app/notes.txt  +1
+  1  +  hello
+Allow creation of this file?
+> 1. Yes, allow creation
+  2. No, deny creation
+  ↑/↓ Navigate · f full diff
+esc to cancel                                                         Gemini Helium · low · ⚑ 1 needs you · alt+[ agents

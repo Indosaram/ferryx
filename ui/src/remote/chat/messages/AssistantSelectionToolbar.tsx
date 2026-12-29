@@ -3,6 +3,7 @@ import { MessageSquareQuote } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * Assistant text selection toolbar (t3code AssistantSelectionToolbar). While a
  * selection lives inside the assistant body, a small "Cite in composer" button
@@ -68,7 +69,7 @@ export const AssistantSelectionToolbar: React.FC<{
       )}
     >
       <MessageSquareQuote aria-hidden="true" className="size-3.5" />
-      Cite in composer
+      {tr("Cite in composer", "입력창에 인용")}
     </button>
   );
 };

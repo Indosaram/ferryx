@@ -160,7 +160,7 @@ function PhoneChatView({
     }
   };
   const harnessButton = (
-    <button type="button" data-testid="phone-chat-open-harnesses" aria-label={resolveMailLanguage() === "ko" ? "에이전트" : "Harnesses"} onClick={openHarnessesSheet} className={buttonClass}>
+    <button type="button" data-testid="phone-chat-open-harnesses" aria-label={resolveMailLanguage() === "ko" ? "하네스" : "Harnesses"} onClick={openHarnessesSheet} className={buttonClass}>
       <Cpu aria-hidden className="size-4" />
     </button>
   );
@@ -262,7 +262,7 @@ function PhoneChatView({
                   label={resolveMailLanguage() === "ko" ? "수퍼바이저 메뉴" : "More supervisor actions"}
                   trigger={<Ellipsis aria-hidden className="size-4" />}
                   items={[
-                    { label: resolveMailLanguage() === "ko" ? "에이전트" : "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
+                    { label: resolveMailLanguage() === "ko" ? "하네스" : "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
                     ...menuItems,
                   ]}
                 />
@@ -291,7 +291,7 @@ function PhoneChatView({
           computerLabel={holderLabel}
           readOnly={!routing.holderReachable}
           forceSheet
-          title={sheet === "harnesses" ? (resolveMailLanguage() === "ko" ? "에이전트" : "Harnesses") : resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
+          title={sheet === "harnesses" ? (resolveMailLanguage() === "ko" ? "하네스" : "Harnesses") : resolveMailLanguage() === "ko" ? "세부 정보" : "Details"}
           testId={sheet === "harnesses" ? "phone-chat-harness-sheet" : "supervisor-details"}
           variant={surfaceVariant}
         />

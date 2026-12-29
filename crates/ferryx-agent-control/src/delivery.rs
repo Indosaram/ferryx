@@ -521,7 +521,13 @@ impl GateRefusal {
             code,
             message: self.message(),
             retryable: self.waits(),
-            details: serde_json::json!({ "refusalCode": self.code() }),
+            // `noAgent` is the cause every chat client reads to say a message met a plain shell.
+            details: match self {
+                Self::Shell => {
+                    serde_json::json!({ "refusalCode": self.code(), "cause": "noAgent" })
+                }
+                _ => serde_json::json!({ "refusalCode": self.code() }),
+            },
         }
     }
 
@@ -1178,13 +1184,17 @@ mod tests {
         };
         let held = pane_verdict(&bus, "s", &maho);
         assert!(matches!(held, PaneVerdict::Booting { .. }), "{held:?}");
-        assert!(unrecognized_due_in(&bus, "s").is_some(), "the wait is bounded");
+        assert!(
+            unrecognized_due_in(&bus, "s").is_some(),
+            "the wait is bounded"
+        );
         let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).expect("bound");
         clock.store(10_000 + bound, std::sync::atomic::Ordering::SeqCst);
         let told = pane_verdict(&bus, "s", &maho);
         assert!(matches!(told, PaneVerdict::Unrecognized { .. }), "{told:?}");
         assert_eq!(
-            told.refusal(TypingMode::WhenIdle).map(|refusal| refusal.code()),
+            told.refusal(TypingMode::WhenIdle)
+                .map(|refusal| refusal.code()),
             Some(SCREEN_UNRECOGNIZED)
         );
     }

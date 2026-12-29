@@ -1600,6 +1600,60 @@ pub async fn tell_job_cut_short(
     .await
 }
 
+/// Tells the owner, once per run, that run `run_id` of scheduled job `job_id` waits on its agent's
+/// own dialog `why` in its pane: nothing of the job ran, and it starts once he answers there.
+pub async fn tell_job_dialog(
+    pool: &SqlitePool,
+    job_id: &str,
+    run_id: &str,
+    why: &str,
+) -> Result<()> {
+    tell_owner(
+        pool,
+        &format!("dialog-job:{job_id}:{run_id}"),
+        &crate::locale::text(
+            &format!("예약 작업 {job_id}이 에이전트의 질문에서 멈춰 아직 시작하지 않았습니다: {why}\n그 질문에 답하면 작업이 한 번 실행되고 결과가 옵니다."),
+            &format!("Scheduled job {job_id} has not started: its agent waits on a question of its own: {why}\nOnce you answer it, the job runs once and its result comes to you."),
+        ),
+    )
+    .await
+}
+
+/// Tells the owner, once per run, that run `run_id` of goal `goal_id` is held for him because
+/// what became of it is not known (`why`, such as a daemon or hub that stopped under it): it is
+/// never run again by itself, so it cannot run twice, and he decides what happens next.
+pub async fn tell_run_unconfirmed(
+    pool: &SqlitePool,
+    goal_id: &str,
+    run_id: &str,
+    why: &str,
+) -> Result<()> {
+    tell_owner(
+        pool,
+        &format!("unconfirmed-run:{run_id}"),
+        &crate::locale::text(
+            &format!("목표 {goal_id}의 실행 {run_id}이 어떻게 끝났는지 알 수 없어 멈춰 두었습니다: {why}\n두 번 실행되지 않도록 저절로 다시 시작하지 않습니다. 작업 폴더나 패널을 확인한 뒤 앱에서 목표를 다시 시작하거나 취소하세요."),
+            &format!("Run {run_id} of goal {goal_id} is held for you because what became of it is not known: {why}\nIt never starts again by itself, so it cannot run twice. Check its folder or pane, then resume or cancel the goal in the app."),
+        ),
+    )
+    .await
+}
+
+/// Tells the owner, once a day per goal, that goal `goal_id` waits because this computer is short
+/// of disk or memory; `why` names what is low and the free space it needs.
+pub async fn tell_lane_resources(pool: &SqlitePool, goal_id: &str, why: &str) -> Result<()> {
+    let day = chrono::Utc::now().date_naive();
+    tell_owner(
+        pool,
+        &format!("lane-resources:{goal_id}:{day}"),
+        &crate::locale::text(
+            &format!("목표 {goal_id}이 자원이 부족해 시작을 기다립니다: {why}\n공간을 비우면 저절로 시작합니다. 기준은 FERRYX_HUB_LANE_MIN_FREE_DISK_GB와 FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT로 바꿀 수 있습니다."),
+            &format!("Goal {goal_id} waits to start because this computer is short of room: {why}\nIt starts by itself once there is room. The bounds are set with FERRYX_HUB_LANE_MIN_FREE_DISK_GB and FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT."),
+        ),
+    )
+    .await
+}
+
 /// Takes the lines for the owner along from this machine's replaced database, attached as `other`,
 /// at a take-over; those already delivered too, so that none is sent again, not even one that still
 /// waits in the outbox here. A line that is still in the outbox there is sent from here.

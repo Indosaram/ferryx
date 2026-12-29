@@ -371,3 +371,118 @@ async fn an_unproven_agent_is_refused_and_an_exhausted_quota_holds_the_job() {
     );
     assert!(s.host.state().launches.is_empty());
 }
+
+/// M-1, jobs: a job whose agent stands on its own dialog in front of the work tells the owner
+/// once and waits in its own pane; when he answers, the work runs once and its result is the
+/// job's. Meanwhile another job runs to its end. On the old code the job's pane was stopped at the
+/// bound, nobody was told, and the run was skipped.
+#[tokio::test]
+async fn a_job_behind_its_agents_dialog_tells_the_owner_and_runs_once_answered() {
+    let s = setup("omo-compatible").await;
+    add_run(&s.pool, "digest", "run-1").await;
+    add_run(&s.pool, "other", "run-2").await;
+    s.host
+        .state()
+        .answers
+        .push_back(crate::supervisor::pane_host::Handover::Queued {
+            reason: "a prompt is open".to_owned(),
+        });
+    let digest = turn(Some("run-1"), &s.dir.0);
+    let waiting = run_job(&s.pool, &s.launcher, &digest, Duration::from_secs(60));
+    let driver = async {
+        // The work is handed (and held by the queue) before the dialog shows.
+        while s.host.state().handed.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let pane = s.host.state().handed[0].0.clone();
+        let mut dialog = FakeHost::live_reading(None);
+        dialog.activity = crate::supervisor::pane_host::PaneActivity::Blocked;
+        dialog.prompt_open = true;
+        dialog.prompt_id = Some("p-1".to_owned());
+        dialog.prompt = Some(crate::supervisor::pane_prompt::OpenPrompt {
+            id: "p-1".to_owned(),
+            screen_revision: "r-1".to_owned(),
+            title: None,
+            question: "Trust project folder?".to_owned(),
+            options: vec!["Yes".to_owned(), "No".to_owned()],
+            custom: None,
+            approval: true,
+        });
+        s.host.set_reading(&pane, Some(dialog.clone()));
+        // The dialog's bound is the behaviour under test; the same reading again wakes the
+        // follow's read once the bound has passed.
+        tokio::time::sleep(crate::supervisor::run_queue::pane::START_DIALOG_BOUND * 2).await;
+        s.host.set_reading(&pane, Some(dialog));
+        let notice = async {
+            loop {
+                let told: Vec<String> = sqlx::query_scalar(
+                    "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:dialog-job:digest:%'",
+                )
+                .fetch_all(&s.pool)
+                .await
+                .unwrap();
+                if !told.is_empty() {
+                    return told;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(20), notice)
+            .await
+            .expect("the owner was told of the dialog");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("Trust project folder?"), "{}", told[0]);
+        // Another job is not held by the waiting one.
+        s.host.set_result("run-2", finished("other done"));
+        let other = run_job(
+            &s.pool,
+            &s.launcher,
+            &JobTurn {
+                job_id: "other",
+                ..turn(Some("run-2"), &s.dir.0)
+            },
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(other.starts_with("other done"), "{other}");
+        // The owner answers the dialog: the queue types the work and the agent finishes it.
+        s.host.type_queued("run-1");
+        s.host
+            .set_reading(&pane, Some(FakeHost::live_reading(None)));
+        s.host.set_result("run-1", finished("digest done"));
+    };
+    let (text, ()) = tokio::join!(waiting, driver);
+    let text = text.unwrap();
+    assert!(text.starts_with("digest done"), "{text}");
+    let handed = s
+        .host
+        .state()
+        .handed
+        .iter()
+        .filter(|(_, request, _)| request == "run-1")
+        .count();
+    assert_eq!(handed, 1, "the work is handed once");
+}
+
+/// 3b: a job whose pane went away under its turn (the daemon stopped) is cut short, so the owner
+/// is told once and it is not run again. On the old code the error had no JOB_CUT lead and no
+/// line reached him.
+#[tokio::test]
+async fn a_job_whose_pane_dies_under_its_turn_is_cut_short() {
+    let s = setup("omo-compatible").await;
+    add_run(&s.pool, "digest", "run-1").await;
+    let digest = turn(Some("run-1"), &s.dir.0);
+    let running = run_job(&s.pool, &s.launcher, &digest, Duration::from_secs(60));
+    let driver = async {
+        while s.host.state().handed.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let pane = s.host.state().handed[0].0.clone();
+        s.host.set_reading(&pane, None);
+    };
+    let (error, ()) = tokio::join!(running, driver);
+    let error = error.unwrap_err().to_string();
+    assert!(error.starts_with(JOB_CUT), "{error}");
+    assert!(error.contains(worker::PANE_GONE), "{error}");
+}

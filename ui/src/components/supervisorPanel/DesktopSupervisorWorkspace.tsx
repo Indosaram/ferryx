@@ -27,7 +27,6 @@ import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { supervisorHolderAwayText } from "../../lib/supervisorPaneChat";
-import { resolveMailLanguage } from "../../mail/app/i18n/language";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
@@ -54,6 +53,8 @@ import { TranscriptSection } from "./TranscriptSection";
 import { OrchestrationPanel } from "./OrchestrationPanel";
 import type { HubMessenger } from "../../lib/supervisorModel";
 import type { GlyphState } from "./types";
+import { localized, resolveMailLanguage, tr } from "../../mail/app/i18n/language";
+import { CHAT_COPY } from "../../remote/chat/chatCopy";
 
 const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
   ready: "working",
@@ -70,7 +71,8 @@ const WORK_GLYPH: Record<SupervisorRunState, GlyphState> = {
   cancelled: "idle",
 };
 
-const WORK_STATE_LABEL: Record<SupervisorRunState, string> = {
+const WORK_STATE_LABEL = localized<Record<SupervisorRunState, string>>({
+  en: {
   ready: "Queued",
   dispatching: "Starting",
   running: "Running",
@@ -83,13 +85,27 @@ const WORK_STATE_LABEL: Record<SupervisorRunState, string> = {
   degraded: "Degraded",
   completed: "Done",
   cancelled: "Cancelled",
-};
+  },
+  ko: {
+    ready: "대기 중",
+    dispatching: "시작 중",
+    running: "실행 중",
+    waiting_children: "하위 목표 대기 중",
+    waiting_event: "이벤트 대기 중",
+    verifying: "확인 중",
+    awaiting_owner: "확인 필요",
+    delivery_uncertain: "전달 여부 불확실",
+    paused: "일시 중지됨",
+    degraded: "문제 있음",
+    completed: "완료",
+    cancelled: "취소됨",
+  },
+});
 
-const WORK_ORIGIN_LABEL: Record<WorkOrigin, string> = {
-  owner: "You",
-  cron: "Cron",
-  system: "Hub",
-};
+const WORK_ORIGIN_LABEL = localized<Record<WorkOrigin, string>>({
+  en: { owner: "You", cron: "Cron", system: "Hub" },
+  ko: { owner: "나", cron: "예약 작업", system: "허브" },
+});
 
 /** Below this width the right column folds under the main one. */
 const FOLD_RIGHT_PX = 1180;
@@ -240,9 +256,11 @@ function useElementWidth<T extends HTMLElement>() {
 
 function connectionLabel(connection: SupervisorConnection | undefined, nowMs: number): string | null {
   if (!connection) return null;
-  if (connection.error) return "Can't reach the supervisor";
+  const ko = resolveMailLanguage() === "ko";
+  if (connection.error) return ko ? "수퍼바이저에 연결할 수 없습니다" : "Can't reach the supervisor";
   if (connection.updatedAtMs === null) return null;
   const age = nowMs - connection.updatedAtMs;
+  if (ko) return age < 60_000 ? "방금 업데이트됨" : `${elapsedLabel(age)} 전 업데이트됨`;
   return age < 60_000 ? "Updated just now" : `Updated ${elapsedLabel(age)} ago`;
 }
 
@@ -395,7 +413,7 @@ export function DesktopSupervisorWorkspace({
         data-testid="session-row"
         data-state={item.glyph}
         aria-current={isSelected ? "true" : undefined}
-        title="Show details · double-click to open the terminal"
+        title={tr("Show details · double-click to open the terminal", "세부 정보 보기 · 두 번 클릭하면 터미널 열기")}
         onClick={() => setSelectedRef(isSelected ? null : item.sessionRef)}
         onDoubleClick={() => actions.openSession(item.sessionRef)}
         className={cn(
@@ -470,7 +488,7 @@ export function DesktopSupervisorWorkspace({
                             ) : null}
                             {item.doneMeans.length > 0 ? (
                               <ul
-                                aria-label={`Done means for ${item.title}`}
+                                aria-label={tr(`Done means for ${item.title}`, `${item.title} 완료 기준`)}
                                 className={cn("mt-1.5 flex list-disc flex-col gap-0.5 pl-4 leading-snug text-muted-foreground", SECONDARY)}
                               >
                                 {item.doneMeans.map((text, index) => (
@@ -515,7 +533,7 @@ export function DesktopSupervisorWorkspace({
   const sectionTabs = automations ? (
     <div
       role="tablist"
-      aria-label="Supervisor workspace sections"
+      aria-label={tr("Supervisor workspace sections", "수퍼바이저 화면 섹션")}
       className="flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-card/60 p-0.5"
     >
       {SUPERVISOR_WORKSPACE_SECTIONS.map((section) => {
@@ -556,7 +574,7 @@ export function DesktopSupervisorWorkspace({
       id: `decision:${decision.promptId}`,
       label: decision.sessionTitle
         ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
-        : "Needs your answer",
+        : CHAT_COPY.needsYourAnswer,
       tone: decision.blocking ? "danger" : "warning",
       kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
       content: (
@@ -672,7 +690,7 @@ export function DesktopSupervisorWorkspace({
                 <p className={cn("text-chat-foreground-secondary", SECONDARY)}>{SUPERVISOR_COPY.pausedDetail}</p>
               </div>
               <Button type="button" size="sm" disabled={controls.pausing || readOnly} onClick={() => void controls.togglePause()} className="h-7">
-                Resume
+                {tr("Resume", "재개")}
               </Button>
             </div>
           ) : null}
@@ -692,7 +710,7 @@ export function DesktopSupervisorWorkspace({
             data-testid="supervisor-connection"
             data-state={connection?.error ? "error" : "live"}
             role="img"
-            aria-label={status ?? (readOnly ? "Supervisor unreachable" : "Supervisor connected")}
+            aria-label={status ?? (readOnly ? tr("Supervisor unreachable", "수퍼바이저에 연결할 수 없음") : tr("Supervisor connected", "수퍼바이저 연결됨"))}
             title={status ?? undefined}
             className={cn("absolute right-0 top-3 size-2 rounded-full", connection?.error || readOnly ? "bg-status-warning" : view.paused ? "bg-muted-foreground" : "bg-status-success")}
           />
@@ -735,15 +753,15 @@ export function DesktopSupervisorWorkspace({
           data-testid="supervisor-details-toggle"
           aria-expanded={detailsOpen}
           aria-controls="supervisor-details"
-          title="Work, pull requests and rules"
+          title={tr("Work, pull requests and rules", "작업, 풀 리퀘스트, 규칙")}
           onClick={() => setDetailsOpen((open) => !open)}
           className={cn("h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground", detailsOpen && "bg-accent text-foreground")}
         >
           <PanelRight aria-hidden className="size-4" />
-          Details
+          {tr("Details", "세부 정보")}
         </Button>
         <OverflowMenu
-          label="More supervisor actions"
+          label={tr("More supervisor actions", "수퍼바이저 메뉴")}
           trigger={<Ellipsis aria-hidden className="size-4" />}
           items={[
             {
@@ -835,12 +853,12 @@ export function DesktopSupervisorWorkspace({
             <span className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.allSessions}</span>
           </div>
 
-          <div className="flex gap-1 px-2.5 pb-2 pt-0.5" role="tablist" aria-label="Filter sessions">
+          <div className="flex gap-1 px-2.5 pb-2 pt-0.5" role="tablist" aria-label={tr("Filter sessions", "세션 필터")}>
             {(
               [
-                ["all", `All ${allSessions.length}`],
-                ["waiting", `Waiting ${waitingSessions.length}`],
-                ["running", `Running ${runningSessions.length}`],
+                ["all", `${resolveMailLanguage() === "ko" ? "전체" : "All"} ${allSessions.length}`],
+                ["waiting", `${resolveMailLanguage() === "ko" ? "대기" : "Waiting"} ${waitingSessions.length}`],
+                ["running", `${resolveMailLanguage() === "ko" ? "실행 중" : "Running"} ${runningSessions.length}`],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -880,7 +898,7 @@ export function DesktopSupervisorWorkspace({
           {chat ? null : (
           <button
             type="button"
-            aria-label={listOpen ? "Hide the session list" : "Show the session list"}
+            aria-label={listOpen ? tr("Hide the session list", "세션 목록 숨기기") : tr("Show the session list", "세션 목록 보기")}
             aria-keyshortcuts="Meta+\ Control+\"
             aria-expanded={listOpen}
             title={listOpen ? "Hide the session list (⌘\\)" : "Show the session list (⌘\\)"}
@@ -926,7 +944,7 @@ export function DesktopSupervisorWorkspace({
                 />
               ) : null}
               <OverflowMenu
-                label="More supervisor actions"
+                label={tr("More supervisor actions", "수퍼바이저 메뉴")}
                 trigger={<Ellipsis aria-hidden className="size-4" />}
                 items={[
                   ...(ready && view
@@ -1016,7 +1034,7 @@ export function DesktopSupervisorWorkspace({
                         onClick={() => void controls.togglePause()}
                         className="inline-flex h-7 items-center rounded-md bg-primary/15 px-3 text-xs font-semibold text-status-working disabled:opacity-50"
                       >
-                        Resume
+                        {tr("Resume", "재개")}
                       </button>
                     </div>
                   ) : null}
@@ -1025,7 +1043,7 @@ export function DesktopSupervisorWorkspace({
                     <section
                       ref={detailRef}
                       role="region"
-                      aria-label="Selected session"
+                      aria-label={tr("Selected session", "선택한 세션")}
                       tabIndex={-1}
                       data-testid="supervisor-session-detail"
                       className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -1046,14 +1064,14 @@ export function DesktopSupervisorWorkspace({
                           {SUPERVISOR_COPY.openTerminal}
                         </button>
                         <OverflowMenu
-                          label={`Actions for ${selected.title}`}
+                          label={tr(`Actions for ${selected.title}`, `${selected.title} 메뉴`)}
                           trigger={<Ellipsis aria-hidden className="size-4" />}
                           triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
                           items={triageItemsFor(selected.sessionRef)}
                         />
                         <button
                           type="button"
-                          aria-label="Close session details"
+                          aria-label={tr("Close session details", "세션 세부 정보 닫기")}
                           onClick={() => setSelectedRef(null)}
                           className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                         >
@@ -1076,7 +1094,7 @@ export function DesktopSupervisorWorkspace({
                         />
                       ) : null}
                       {!selectedDecision && !selectedHandling ? (
-                        <p className={cn("text-muted-foreground", SECONDARY)}>Nothing is waiting on you here.</p>
+                        <p className={cn("text-muted-foreground", SECONDARY)}>{tr("Nothing is waiting on you here.", "여기서 확인할 항목이 없습니다.")}</p>
                       ) : null}
                     </section>
                   ) : null}
@@ -1135,14 +1153,14 @@ export function DesktopSupervisorWorkspace({
                             <Button
                               type="button"
                               size="sm"
-                              aria-label={`Open ${row.title} terminal`}
+                              aria-label={tr(`Open ${row.title} terminal`, `${row.title} 터미널 열기`)}
                               onClick={() => actions.openSession(row.sessionRef)}
                               className="h-7 flex-1 font-semibold"
                             >
                               {SUPERVISOR_COPY.openTerminal}
                             </Button>
                             <OverflowMenu
-                              label={`Actions for ${row.title}`}
+                              label={tr(`Actions for ${row.title}`, `${row.title} 메뉴`)}
                               trigger={<Ellipsis aria-hidden className="size-4" />}
                               triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
                               items={triageItemsFor(row.sessionRef)}

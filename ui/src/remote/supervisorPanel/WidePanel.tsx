@@ -30,6 +30,7 @@ import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneCha
 import { panelErrorText } from "./PhoneSupervisorHome";
 import type { PanelState } from "./usePhonePanel";
 
+import { tr } from "../../mail/app/i18n/language";
 export type WidePanelProps = {
   readonly state: PanelState;
   readonly now: number;
@@ -92,7 +93,7 @@ export function WidePanel({
       id: `decision:${decision.promptId}`,
       label: decision.sessionTitle
         ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
-        : "Needs your answer",
+        : tr("Needs your answer", "답변 필요"),
       tone: decision.blocking ? "danger" : "warning",
       kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
       content: <LiveDecision decision={decision} actions={actions} showShortcuts />,

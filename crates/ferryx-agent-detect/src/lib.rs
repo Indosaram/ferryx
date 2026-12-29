@@ -50,9 +50,57 @@ pub fn resolve_agent_identity(reported: Option<&str>, detected: Option<&str>) ->
     }
 }
 
+/// Whether the screen says the user stopped the last turn: the "Interrupted" line is the last thing
+/// above an idle composer (`>` or `❯` between two rules). Such a turn ends without the end-of-turn
+/// report its agent sends otherwise, so its last report keeps saying it works.
+pub fn screen_shows_interrupted_turn(text: &str) -> bool {
+    let is_rule = |row: &str| row.chars().count() >= 20 && row.chars().all(|cell| cell == '─');
+    let rows: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|row| !row.is_empty())
+        .collect();
+    let Some(at) = rows.iter().rposition(|row| {
+        row.strip_prefix('⎿')
+            .is_some_and(|line| line.trim_start().starts_with("Interrupted ·"))
+    }) else {
+        return false;
+    };
+    let below = &rows[at + 1..];
+    let [rule, composer, rest @ ..] = below else {
+        return false;
+    };
+    let Some(bottom) = rest.iter().position(|row| is_rule(row)) else {
+        return false;
+    };
+    let footer = &rest[bottom + 1..];
+    is_rule(rule)
+        && composer.starts_with(['>', '❯'])
+        && footer.len() <= 4
+        && !footer
+            .iter()
+            .any(|row| is_rule(row) || row.starts_with("esc to"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_turn_is_read_only_right_above_an_idle_composer() {
+        let stopped = include_str!("fixtures/screens/agy/interrupted.screen");
+        assert!(screen_shows_interrupted_turn(stopped));
+        assert!(!screen_shows_interrupted_turn(include_str!(
+            "fixtures/screens/agy/working.screen"
+        )));
+        // The next message runs below the old line.
+        let rule = "─".repeat(120);
+        let next = format!(
+            "{}\n{rule}\n> go on\n⣾ Thinking 3s\n{rule}\n>\n{rule}\nesc to cancel   Gemini Neon\n",
+            stopped.split("Interrupted ·").next().unwrap().to_owned() + "Interrupted · What next?"
+        );
+        assert!(!screen_shows_interrupted_turn(&next));
+    }
 
     #[test]
     fn engine_self_report_yields_to_the_screen() {
@@ -1065,6 +1113,15 @@ mod parity_screens {
                 (fixture!("agy", "working"), Working),
                 (fixture!("agy", "lc-working"), Working),
                 (fixture!("agy", "trust"), Blocked),
+                (fixture!("agy", "approval"), Blocked),
+                (fixture!("agy", "approval-long"), Blocked),
+                (fixture!("agy", "approval-narrow"), Blocked),
+                (fixture!("agy", "approval-edit"), Blocked),
+                (fixture!("agy", "approval-read"), Blocked),
+                (fixture!("agy", "question"), Blocked),
+                (fixture!("agy", "question-multi-1"), Blocked),
+                (fixture!("agy", "question-multi-2"), Blocked),
+                (fixture!("agy", "question-narrow"), Blocked),
             ],
         );
     }

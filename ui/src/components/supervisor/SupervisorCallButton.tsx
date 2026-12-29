@@ -8,6 +8,7 @@ import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/u
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { desktopVoicePort } from "../../lib/voiceCallPort";
 import { VoiceCallSurface } from "./VoiceCallSurface";
+import { resolveMailLanguage } from "../../mail/app/i18n/language";
 
 function isDesktopTauriRuntime(): boolean {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false;
@@ -84,13 +85,14 @@ export function SupervisorCallButton({
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const ko = resolveMailLanguage() === "ko";
   return (
     <>
       <button
         type="button"
         onClick={() => setOpen(true)}
-        aria-label="Start a voice call with the supervisor"
-        title="Call the supervisor"
+        aria-label={ko ? "수퍼바이저와 음성 통화 시작" : "Start a voice call with the supervisor"}
+        title={ko ? "수퍼바이저와 통화" : "Call the supervisor"}
         data-testid="supervisor-call"
         className={cn(
           variant === "pill"
@@ -106,7 +108,7 @@ export function SupervisorCallButton({
         ) : (
           <>
             <Phone className={variant === "pill" ? "size-3.5" : "size-3"} aria-hidden />
-            {variant === "pill" ? <span>Call supervisor</span> : null}
+            {variant === "pill" ? <span>{ko ? "수퍼바이저와 통화" : "Call supervisor"}</span> : null}
           </>
         )}
       </button>

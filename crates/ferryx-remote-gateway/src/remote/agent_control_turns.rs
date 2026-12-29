@@ -10,9 +10,9 @@ use super::*;
 use crate::agent_control::delivery::pane_ready;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
-    exit_result, judge_turn, locate_turn, work_entries, LocatedTurn, TurnAnchor, TurnEnd,
-    TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict, TypedTurn, WorkEntry,
-    SLASH_COMMAND,
+    exit_result, judge_turn, later_answers, locate_turn, typed_entry, work_entries, LocatedTurn,
+    TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError, TurnVerdict,
+    TypedTurn, WorkEntry, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
 use ferryx_agent_control_proto::{
@@ -699,7 +699,11 @@ fn typed_but_never_taken(
     let bound = i64::try_from(TYPED_NOT_TAKEN_BOUND.as_millis()).unwrap_or(i64::MAX);
     let typed_at = i64::try_from(record.created_at_ms).unwrap_or(i64::MAX);
     let ready_since = reading.state_since_ms.unwrap_or(typed_at).max(typed_at);
-    state.agent_events.lease_deadline(0).saturating_sub(ready_since) >= bound
+    state
+        .agent_events
+        .lease_deadline(0)
+        .saturating_sub(ready_since)
+        >= bound
 }
 
 /// How long an agent may stay ready for input after a message was typed into it, with no turn
@@ -833,19 +837,104 @@ pub(super) async fn query(
         .await
         .map_err(store_error)?;
     let session_id = record.as_ref().map(|record| record.session_id.clone());
-    let result = match (lost, record) {
+    let result = match (lost, record.clone()) {
         (Some(reason), _) => TurnResult::Unknown {
             reason: Some(reason),
         },
         (None, Some(record)) => evaluate(state, &tracker, record, false).await?,
         (None, None) => TurnResult::unknown(),
     };
-    serde_json::to_value(TurnResultEvent {
+    let later = match &record {
+        Some(record) if !matches!(result, TurnResult::Running) => {
+            later_in_conversation(state, &tracker, record).await
+        }
+        _ => Vec::new(),
+    };
+    let mut answer = serde_json::to_value(TurnResultEvent {
         request_id,
         session_id,
         result,
     })
-    .map_err(store_error)
+    .map_err(store_error)?;
+    if !later.is_empty() {
+        answer["laterAnswers"] = serde_json::Value::Array(later);
+    }
+    Ok(answer)
+}
+
+/// The later answers ([`later_answers`]) of the conversation the settled message `record` went
+/// to: what the agent said in turns it started itself, which no message's result carries. Each
+/// is keyed by its conversation and transcript stamp, so whoever delivers it can do so once.
+/// `outside` is true only when this daemon saw no input reach the pane between the record before
+/// the text and the text: a turn someone typed into the pane himself, or one this run cannot
+/// account for, is never posted beyond the owner's own app. Empty for an agent whose transcript
+/// records no background notices.
+async fn later_in_conversation(
+    state: &Arc<RemoteGatewayState>,
+    tracker: &Tracker,
+    record: &TurnRecord,
+) -> Vec<serde_json::Value> {
+    let Some(typed) = record.typed.as_ref() else {
+        return Vec::new();
+    };
+    let Some(conversation) = typed.conversation_id.clone() else {
+        return Vec::new();
+    };
+    let transcript = read_transcript(
+        state,
+        &record.session_id,
+        &record.agent,
+        &conversation,
+        typed.transcript_path.as_deref(),
+        false,
+    )
+    .await;
+    let (Some(work), Some(page)) = (transcript.work.as_deref(), transcript.page.as_ref()) else {
+        return Vec::new();
+    };
+    let held = {
+        let conversation = conversation.clone();
+        match tracker
+            .read(move |store| store.settled_in(&conversation))
+            .await
+        {
+            Ok(held) => held,
+            Err(error) => {
+                tracing::error!(%error, "turn records were not read for later answers");
+                return Vec::new();
+            }
+        }
+    };
+    let located: Vec<(usize, &TurnRecord)> = held
+        .iter()
+        .filter_map(|held| {
+            let anchor = &held.typed.as_ref()?.anchor;
+            let at_ms = match locate_turn(anchor, &held.text, &page.turns, page.has_more) {
+                LocatedTurn::Open { at_ms } | LocatedTurn::Answer { at_ms, .. } => at_ms,
+                LocatedTurn::NotWritten | LocatedTurn::Uncertain => return None,
+            };
+            Some((typed_entry(work, at_ms)?, held))
+        })
+        .collect();
+    later_answers(work, &located)
+        .into_iter()
+        .map(|later| {
+            let outside = later.after_ms.is_some_and(|after| {
+                state.agent_events.input_between(
+                    &record.session_id,
+                    i64::try_from(after).unwrap_or(i64::MAX),
+                    i64::try_from(later.at_ms).unwrap_or(i64::MAX),
+                ) == Some(false)
+            });
+            serde_json::json!({
+                "answerId": format!("{conversation}:{}", later.at_ms),
+                "text": later.text,
+                "atMs": later.at_ms,
+                "requestId": later.request_id,
+                "outside": outside,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn spawn_prompt_id(spawn_request_id: &str) -> String {

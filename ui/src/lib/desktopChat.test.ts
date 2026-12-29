@@ -6,6 +6,7 @@ import {
   desktopChatStopCapability,
   desktopChatTargetFor,
   desktopChatTransportFrom,
+  desktopChatUserTextCount,
   type DesktopChatHandlers,
 } from "./desktopChat";
 import type { TerminalSession } from "./types";
@@ -172,5 +173,13 @@ describe("desktopChat", () => {
         attempts: 2,
       }),
     ]);
+  });
+});
+
+describe("desktopChatUserTextCount", () => {
+  it("counts a turn the agent recorded without the staged image's mention", () => {
+    const turn = { role: "user" as const, id: "u1", parts: [{ kind: "text" as const, text: "what is this?" }] };
+    expect(desktopChatUserTextCount([turn], "@.ferryx-reference-chat-files/a1/shot.png what is this?")).toBe(1);
+    expect(desktopChatUserTextCount([turn], "what is that?")).toBe(0);
   });
 });

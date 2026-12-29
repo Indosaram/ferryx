@@ -16,6 +16,7 @@ import { answerVoiceTurn, type VoiceCallPort, type VoiceCallStatus } from "../..
 import { useModalDialog } from "../useModalDialog";
 import { PixelCallCanvas } from "./PixelCallCanvas";
 
+import { tr } from "../../mail/app/i18n/language";
 type Phase = "opening" | "unavailable" | "idle" | "listening" | "transcribing" | "thinking" | "speaking" | "error";
 
 type Line = { id: number; itemId?: string; who: "owner" | "supervisor"; text: string };
@@ -73,7 +74,7 @@ export function VoiceCallSurface({
   const [decisionNotices, setDecisionNotices] = useState<DecisionNotice[]>([]);
   const [lines, setLines] = useState<Line[]>([]);
   const [error, setError] = useState<string | null>(
-    hasAnyPort ? null : "Voice is not configured here. Type below instead.",
+    hasAnyPort ? null : tr("Voice is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요."),
   );
   const [draft, setDraft] = useState("");
   const [muted, setMuted] = useState(false);
@@ -211,7 +212,7 @@ export function VoiceCallSurface({
           if (!alive.current) return;
           setStatus(next);
           setPhase(next.available ? "idle" : "unavailable");
-          if (!next.available) setError(next.reason ?? "Voice is not available on this computer.");
+          if (!next.available) setError(next.reason ?? tr("Voice is not available on this computer.", "이 컴퓨터에서는 음성을 사용할 수 없습니다."));
         })
         .catch((cause: unknown) => {
           if (!alive.current) return;
@@ -452,22 +453,22 @@ export function VoiceCallSurface({
   const orbLabel = liveMode
     ? phase === "speaking"
       ? "Interrupt"
-      : "Listening"
+      : tr("Listening", "듣는 중")
     : phase === "speaking"
-      ? "Stop speaking"
+      ? tr("Stop speaking", "말하기 중지")
       : phase === "listening"
-        ? "Stop listening"
-        : "Start talking";
+        ? tr("Stop listening", "듣기 중지")
+        : tr("Start talking", "말하기 시작");
   const hintText = liveMode
     ? phase === "speaking"
-      ? "Tap to interrupt."
-      : "Live voice is on. Speak naturally."
+      ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
+      : tr("Live voice is on. Speak naturally.", "실시간 음성이 켜졌습니다. 자연스럽게 말하세요.")
     : phase === "listening"
-      ? "Speak. It stops when you pause."
+      ? tr("Speak. It stops when you pause.", "말하세요. 말이 멈추면 녹음이 끝납니다.")
       : phase === "speaking"
-        ? "Tap to interrupt."
+        ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
         : phase === "unavailable"
-          ? "Speech is not configured here. Type below instead."
+          ? tr("Speech is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요.")
           : 'Tap and speak a task, or say "status".';
 
   const hasStatusTray = lines.length > 0 || error !== null || toolStatus !== null || decisionNotices.length > 0;
@@ -478,7 +479,7 @@ export function VoiceCallSurface({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Supervisor call"
+        aria-label={tr("Supervisor call", "수퍼바이저 통화")}
         data-testid="voice-call"
         data-phase={phase}
         data-mode={liveMode ? "live" : "turn"}
@@ -486,7 +487,7 @@ export function VoiceCallSurface({
       >
         <header className="flex shrink-0 items-center gap-2.5 border-b border-[#1b1e24] px-4 py-3">
           <Phone className="size-4 text-status-working" aria-hidden />
-          <span className="text-sm font-semibold text-[#fafafa]">Supervisor call</span>
+          <span className="text-sm font-semibold text-[#fafafa]">{tr("Supervisor call", "수퍼바이저 통화")}</span>
           {liveMode && liveProvider ? (
             <span
               data-testid="voice-call-provider"
@@ -583,8 +584,8 @@ export function VoiceCallSurface({
                 void sendTyped();
               }
             }}
-            aria-label="Type instead of speaking"
-            placeholder="Type instead of speaking…"
+            aria-label={tr("Type instead of speaking", "말하는 대신 입력하기")}
+            placeholder={tr("Type instead of speaking…", "말하는 대신 입력하기…")}
             data-testid="voice-call-input"
             className="h-11 min-w-0 flex-1 rounded-[10px] border border-[#2a2f38] bg-[#181b21] px-3 text-[15px] text-[#f5f5f5] placeholder:text-[#8b8f97] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-[34px] md:rounded-lg md:text-[12.5px]"
           />
@@ -595,12 +596,12 @@ export function VoiceCallSurface({
             data-testid="voice-call-send"
             className="inline-flex h-11 shrink-0 items-center justify-center rounded-[10px] bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50 md:h-[34px] md:rounded-lg md:px-3 md:text-[12.5px]"
           >
-            Send
+            {tr("Send", "보내기")}
           </button>
           <button
             type="button"
             onClick={toggleMute}
-            aria-label={muted ? "Unmute" : "Mute"}
+            aria-label={muted ? tr("Unmute", "음소거 해제") : tr("Mute", "음소거")}
             aria-pressed={muted}
             data-testid="voice-call-mute"
             className="inline-flex h-11 w-11 shrink-0 items-center justify-center gap-1.5 rounded-[10px] bg-[#232730] text-[#fafafa] transition-colors hover:bg-[#2d323e] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-[34px] md:w-auto md:rounded-lg md:px-3 md:text-[12.5px] md:font-semibold"
@@ -611,12 +612,12 @@ export function VoiceCallSurface({
           <button
             type="button"
             onClick={onClose}
-            aria-label="End the call"
+            aria-label={tr("End the call", "통화 종료")}
             data-testid="voice-call-end"
             className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-[10px] bg-[#e5484d] px-3.5 text-[15px] font-semibold text-white transition-colors hover:bg-[#d63e43] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-[34px] md:rounded-lg md:px-3 md:text-[12.5px]"
           >
             <PhoneOff className="size-4 md:size-3.5" aria-hidden />
-            <span>End</span>
+            <span>{tr("End", "종료")}</span>
           </button>
         </footer>
       </div>

@@ -34,11 +34,13 @@ const KO: Readonly<Record<string, string>> = {
   "Default": "기본",
   "Effort": "추론 강도",
   "Favorites": "즐겨찾기",
-  "Choose a harness and model": "에이전트와 모델 선택",
-  "Harnesses": "에이전트",
+  "Choose a harness and model": "하네스와 모델 선택",
+  "Harnesses": "하네스",
   "Search models": "모델 검색",
   "No models found": "모델이 없습니다",
   "No starred models yet": "즐겨찾는 모델이 없습니다",
+  "Starred": "별표",
+  "Default model": "기본 모델",
 };
 const tr = (text: string): string => (resolveMailLanguage() === "ko" ? (KO[text] ?? text) : text);
 
@@ -219,6 +221,7 @@ export type SupervisorModelPickerProps = {
   /** Said under the rows, such as what changing the harness does to this conversation. */
   readonly notice?: string | null;
   readonly mobile: boolean;
+  readonly className?: string;
 };
 
 export function SupervisorModelPicker({
@@ -232,6 +235,7 @@ export function SupervisorModelPicker({
   onToggleFavorite,
   notice = null,
   mobile,
+  className,
 }: SupervisorModelPickerProps) {
   const [tab, setTab] = useState(selectedHarnessId);
   const [query, setQuery] = useState("");
@@ -266,7 +270,7 @@ export function SupervisorModelPicker({
     const starred = open.models.filter((model) => favoriteSet.has(favoriteKey(open.id, model.id)));
     const others = open.models.filter((model) => !starred.includes(model));
     return [
-      ...(starred.length > 0 ? [{ key: "starred", title: "Starred", rows: starred.map((model) => ({ harness: open, model })) }] : []),
+      ...(starred.length > 0 ? [{ key: "starred", title: tr("Starred"), rows: starred.map((model) => ({ harness: open, model })) }] : []),
       ...harnessSections(open, others, false),
     ];
   }, [favoriteSet, harnesses, open, query, searching]);
@@ -323,7 +327,7 @@ export function SupervisorModelPicker({
 
   const renderRow = ({ harness, model }: Row, withLogo: boolean) => {
     const isSelected = harness.id === selectedHarnessId && (model?.id ?? null) === selectedModelId;
-    const name = model ? modelLabel(model) : "Default model";
+    const name = model ? modelLabel(model) : tr("Default model");
     const key = model ? favoriteKey(harness.id, model.id) : null;
     const starred = key !== null && favoriteSet.has(key);
     const context = contextLabel(model?.contextTokens);
@@ -399,6 +403,7 @@ export function SupervisorModelPicker({
         mobile
           ? "h-[min(60dvh,520px)] w-full flex-col"
           : "h-[360px] w-full rounded-xl border border-chat-border shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
+        className,
       )}
     >
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">

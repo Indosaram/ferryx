@@ -1,0 +1,18 @@
+status: running
+      ▄▀▀▄        Antigravity CLI 1.6.5
+     ▀▀▀▀▀▀       framelink.official@gmail.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini Helium (Low)
+   ▄▀▀    ▀▀▄     /workspace/demo-app
+  ▄▀▀      ▀▀▄
+────────────────────────────────────────────────────────────
+> Run this exact shell command: rm -f probe.txt && curl -s https://example.com -o page3.html
+● Ran (rm -f probe.txt && curl -s https://example.com -o page3.html) (ctrl+o to expand)
+Command
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Requesting permission for:
+   rm -f probe.txt && curl -s https://example.com -o page3.html
+Run this command?
+> 1. Yes, run command
+  2. No, cancel
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                         Gemini Helium · low · ⚑ 1 needs you · alt+[ agents

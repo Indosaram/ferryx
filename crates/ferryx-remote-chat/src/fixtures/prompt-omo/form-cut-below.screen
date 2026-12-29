@@ -1,0 +1,17 @@
+────────────────────────────────────────────────────────────────────────────────
+
+ Ask user · 30m
+ → Plan    Submit
+ Which migration plan should we follow for the storage layer, given the
+ deadline and the size of the team?
+ → 1. Alpha
+      Migrate incrementally while keeping the current storage available,
+ reducing risk and easing work for a small team. The tradeoff is a potentially
+ longer period of dual operation.
+   2. Beta
+      Coordinate a single cutover during a short freeze window to meet a tight
+ deadline. This requires thorough preparation and a reliable rollback plan.
+   3. Gamma
+      Divide the migration by service or data domain so several workstreams can
+ proceed in parallel. This can speed delivery, but needs enough people to
+ coordinate dependencies.

@@ -2006,7 +2006,7 @@ pub fn reference_history_page_from_window(
             let mut titles = reference_history_task_titles(&view[..page_start]);
             let text = String::from_utf8_lossy(page_bytes);
             if stream.kind == ReferenceNativeHistoryKind::Omo {
-                super::history_omo::parse_omo_transcript(&text, usize::MAX, false, &mut titles)
+                super::history_omo::parse_omo_transcript(&text, usize::MAX, true, &mut titles)
             } else {
                 super::history_omp::parse_omp_transcript_with_titles(&text, titles)
             }
@@ -2045,7 +2045,19 @@ pub fn reference_history_page_from_window(
         page_bytes,
         &mut turns,
     );
-    super::payload::bind_reference_payload_refs(&generation, page_bytes, &mut turns);
+    super::payload::bind_reference_payload_refs(stream.kind, &generation, page_bytes, &mut turns);
+
+    let selection = match stream.kind {
+        ReferenceNativeHistoryKind::Omo => {
+            super::history_omo::omo_session_selection(&String::from_utf8_lossy(&view))
+        }
+        ReferenceNativeHistoryKind::Antigravity => {
+            super::history_antigravity::antigravity_session_selection(&String::from_utf8_lossy(
+                &view,
+            ))
+        }
+        _ => Default::default(),
+    };
 
     let next_cursor = (start_index > 0).then(|| ReferenceHistoryCursor {
         stream_id: stream.stream_id.clone(),
@@ -2075,6 +2087,7 @@ pub fn reference_history_page_from_window(
         unavailable_reason,
 
         composer: None,
+        selection,
     })
 }
 
@@ -2465,6 +2478,7 @@ fn scrollback_page(stream: &ReferenceHistoryStream) -> ReferenceHistoryPage {
         ),
 
         composer: None,
+        selection: Default::default(),
     }
 }
 
@@ -2484,6 +2498,7 @@ fn not_started_page(stream: &ReferenceHistoryStream) -> ReferenceHistoryPage {
         ),
 
         composer: None,
+        selection: Default::default(),
     }
 }
 
@@ -2500,6 +2515,7 @@ fn unreadable_page(stream: &ReferenceHistoryStream, reason: &str) -> ReferenceHi
         )),
 
         composer: None,
+        selection: Default::default(),
     }
 }
 

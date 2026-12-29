@@ -6,6 +6,7 @@ import { VoiceConversationButton } from '../supervisor/VoiceConversationButton';
 import { parseMentions } from '../../lib/supervisorPanel/model';
 import type { ComposerProps, ComposerSendResult, MentionOption } from './types';
 
+import { tr } from "../../mail/app/i18n/language";
 const MENTION_AT_CARET = /(^|\s)@([^\s@]*)$/;
 const MAX_COMPOSER_HEIGHT_PX = 192;
 
@@ -141,7 +142,7 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
         <ul
           id={listId}
           role="listbox"
-          aria-label="Sessions"
+          aria-label={tr("Sessions", "세션")}
           className="absolute inset-x-0 bottom-full mb-2 flex flex-col overflow-hidden rounded-lg border border-border bg-popover py-1"
         >
           {options.map((option, i) => (
@@ -174,8 +175,8 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
           onInput={(e) => resizeTextarea(e.currentTarget)}
           onKeyDown={onKeyDown}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
-          placeholder="Tell the supervisor anything"
-          aria-label="Tell the supervisor anything"
+          placeholder={tr("Tell the supervisor anything", "수퍼바이저에게 무엇이든 말하세요")}
+          aria-label={tr("Tell the supervisor anything", "수퍼바이저에게 무엇이든 말하세요")}
           aria-haspopup={open ? 'listbox' : undefined}
           aria-expanded={open ? true : undefined}
           aria-controls={open ? listId : undefined}
@@ -190,7 +191,7 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
           type="button"
           onClick={() => void send()}
           disabled={sending}
-          aria-label="Send"
+          aria-label={tr("Send", "보내기")}
           className={cn(
             'grid shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50',
             touch ? 'size-11' : 'size-8',
@@ -209,7 +210,7 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
         <p data-testid="supervisor-reply" className={cn('mt-2 px-1 leading-snug text-foreground', touch ? 'text-sm' : 'text-xs')}>
           {reply.text}
           {reply.unverified ? (
-            <span className="ml-1.5 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Unverified</span>
+            <span className="ml-1.5 rounded-sm bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">{tr("Unverified", "미확인")}</span>
           ) : null}
         </p>
       ) : null}

@@ -3,6 +3,7 @@ import { Code, Eye } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
+import { tr } from "../../../mail/app/i18n/language";
 /**
  * Mermaid code blocks render as diagrams (t3code MarkdownMermaidCodeBlock /
  * MermaidDiagram). mermaid loads lazily, only for a `mermaid` fence; the theme
@@ -127,7 +128,7 @@ export const MermaidCodeBlock: React.FC<{
               )}
             >
               <Eye aria-hidden="true" className="size-3" />
-              Show diagram
+              {tr("Show diagram", "다이어그램 보기")}
             </button>
           </div>
         )}
@@ -166,7 +167,7 @@ export const MermaidCodeBlock: React.FC<{
             )}
           >
             <Code aria-hidden="true" className="size-3" />
-            Show code
+            {tr("Show code", "코드 보기")}
           </button>
         </div>
       )}

@@ -1,0 +1,40 @@
+ commit command with the bash tool and stop   
+ when it returns.                             
+
+                                              
+ ╭─ ⠸ Run the exa… · eval js running · 1m 27s 
+ │ const r = await tool.bash({command:"git    
+ │ commit -m 'second commit with a rather     
+ │ long message that wraps in a narrow        
+ │ pane'"});                                  
+ │ print(r);                                  
+ │                                            
+ ╰─                                           
+                                              
+
+ Tip: Use /fork to create a separate session  
+ from an earlier user message.                
+ ↳ Want the full story on any tip? Ask about  
+ it — the give-me-tips skill has the tour.    
+
+──────────────────────────────────────────────
+
+ Permission required: bash                    
+                                              
+ Command: $ git commit -m 'second commit with 
+ a rather long message that wraps in a narrow 
+ pane'                                        
+                                              
+ Patterns:                                    
+   - git commit                               
+
+ → Allow once                                 
+   Allow always                               
+   Deny                                       
+   Deny with feedback                         
+
+ ↑↓ navigate  enter select  esc/ctrl+c cancel 
+
+──────────────────────────────────────────────
+…/mhc  main    ctx 8% 22K/272K  gpt-6-luna low
+☕ Maho Code

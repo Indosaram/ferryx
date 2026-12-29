@@ -129,7 +129,7 @@ export default function (pi): void {
 
   let agentActive = false;
   let lastState: AgentState | undefined;
-  let lastProviderSessionId: string | undefined;
+  let lastProviderSession: unknown;
   let rootSession = false;
 
   // Questions the user must answer, keyed by request id, valued by the text to show.
@@ -167,15 +167,17 @@ export default function (pi): void {
 
   function publishState(force = false, ctx?: unknown): void {
     const next = desiredState();
-    const providerSession = providerSessionFromContext(ctx);
+    // Question events carry no context. The conversation they belong to is the one last reported:
+    // a report that names none makes Ferryx forget it and read another transcript in the cwd.
+    const providerSession = ctx === undefined && lastProviderSession ? lastProviderSession : providerSessionFromContext(ctx);
     const providerSessionId = (providerSession as { id?: string } | undefined)?.id;
     // Starting a new conversation (`/new`) leaves the activity state untouched, so a rotated
     // session id is news in its own right. Suppressing it here leaves Ferryx resuming the
     // conversation this pane opened with, whatever the rest of the pipeline does.
-    const rotated = typeof providerSessionId === "string" && providerSessionId !== lastProviderSessionId;
+    const rotated = typeof providerSessionId === "string" && providerSessionId !== (lastProviderSession as { id?: string } | undefined)?.id;
     if (!force && !rotated && next === lastState) return;
     lastState = next;
-    if (typeof providerSessionId === "string") lastProviderSessionId = providerSessionId;
+    if (typeof providerSessionId === "string") lastProviderSession = providerSession;
     send(next, providerSession, blockedDetail(), [...permissions.values()]);
   }
 

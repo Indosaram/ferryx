@@ -39,6 +39,7 @@ import {
   ThinkingBlock,
   ToolCallCard,
 } from "./MobileChatComponents";
+import { referenceSplitStagedFiles } from "./referenceFiles";
 import { ReferenceTurnUsage } from "./referenceWorkGroup";
 import type {
   ReferenceAbandonedBranch,
@@ -46,7 +47,9 @@ import type {
   ReferenceTurnMeta,
   ReferenceTurnSource,
 } from "./referenceTypes";
+import { CHAT_COPY } from "./chatCopy";
 
+import { tr } from "../../mail/app/i18n/language";
 export interface MobileChatMessageProps {
   id: string;
   role: "user" | "assistant" | "system";
@@ -219,7 +222,9 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     : "";
   // `content` of a native turn also carries its thinking and compaction text; only the text
   // parts are the prose a reader sees, copies, or (on a user turn) wrote.
-  const copyText = hasRichParts ? richText : content;
+  const prose = hasRichParts ? richText : content;
+  const sent = isUser ? referenceSplitStagedFiles(prose) : { text: prose, files: [] };
+  const copyText = sent.text;
   const hasProse = Boolean(copyText && copyText.trim().length > 0);
   // A skill chip is drawn by the turn's skill list, never inside the parts drawn in order: the
   // reference filters `skill` out of the parts it renders (`ChatView.tsx:322`).
@@ -269,7 +274,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     const controller = new AbortController();
     menuAbortRef.current = controller;
     const items: NativeMenuEntry[] = [
-      { kind: "item", id: "copy", label: "Copy Message" },
+      { kind: "item", id: "copy", get label() { return tr("Copy Message", "메시지 복사"); } },
     ];
     void openContextMenu(
       "cmd_native_popup_menu",
@@ -278,7 +283,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
       (actionId) => {
         if (actionId === "copy") void copyTextToClipboard(copyText);
       },
-      { signal: controller.signal, ariaLabel: "Message actions" },
+      { signal: controller.signal, get ariaLabel() { return tr("Message actions", "메시지 메뉴"); } },
     ).catch(() => undefined);
   };
 
@@ -309,7 +314,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   const metaRow = <MessageActionsBar copyText={copyText} formattedTime={formattedTime} />;
 
   const turnLabel = [
-    isRuntime ? "Runtime message" : isUser ? "You" : role === "system" ? "System" : "Assistant",
+    isRuntime ? CHAT_COPY.runtimeMessage : isUser ? CHAT_COPY.you : role === "system" ? CHAT_COPY.system : CHAT_COPY.assistant,
     formattedTime,
   ]
     .filter(Boolean)
@@ -358,7 +363,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     } else if (activityState) {
       const statusText =
         activityState === "waiting_for_input"
-          ? "Waiting for you"
+          ? tr("Waiting for you", "내 답변 대기 중")
           : activityState === "thinking"
             ? "Thinking"
             : "Working";
@@ -459,18 +464,28 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                 dc.userBubble,
               )}
             >
-              <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>
+              {hasProse && <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>}
               {pending && (
                 <span
                   data-testid="user-message-sending"
                   className="mt-1 flex items-center gap-1.5 text-xs text-chat-foreground-secondary"
                 >
                   <Loader2 aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />
-                  {pendingLabel ?? "Sending…"}
+                  {pendingLabel ?? tr("Sending…", "보내는 중…")}
                 </span>
               )}
               {attachments.length > 0 && (
                 <AttachmentList attachments={attachments} className="mt-1" />
+              )}
+              {attachments.length === 0 && !userExtraParts.some((part) => part.kind === "image") && (
+                <AttachmentList
+                  attachments={sent.files.map(({ name, image }, index) => {
+                    // A picture shows once its host serves it; until then, or from an older host, its name does.
+                    const url = image && referenceContext?.resolveImageUrl?.(image);
+                    return { id: `staged-${index}`, name, type: url ? "image" : "file", ...(url ? { url } : {}) };
+                  })}
+                  className={hasProse ? "mt-1" : "pt-0"}
+                />
               )}
               {userExtraParts.length > 0 && (
                 <ReferencePartList
@@ -552,7 +567,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                   workExpanded && "rotate-90",
                 )}
               />
-              <span>Worked for <WorkedDuration startedAt={durationStartedAt} fallback={settledDurationLabel} /></span>
+              <span>{CHAT_COPY.workedFor} <WorkedDuration startedAt={durationStartedAt} fallback={settledDurationLabel} /></span>
             </button>
           )}
 

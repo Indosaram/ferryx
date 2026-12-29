@@ -1574,19 +1574,18 @@ impl DaemonServer {
                 host.restore()
             }));
         }
-        // A successor of a handover leaves the installed reporter, plugin and hooks alone: the
-        // agents of the adopted panes watch those folders and reload what changes under them, and
-        // a message typed while one reloads is lost (sps-fix3-queue, nirvana-build: a handover
-        // rewrote ferryx-agent-state.ts, maho hot-reloaded it and never saw the next message). A
-        // cold start, which has no running agents, installs this build's copies.
+        // A successor of a handover leaves the installed reporter, plugin and hooks alone while an
+        // adopted pane runs an agent: those agents watch the folders and reload what changes
+        // under them, and a message typed while one reloads is lost (sps-fix3-queue,
+        // nirvana-build: a handover rewrote ferryx-agent-state.ts, maho hot-reloaded it and never
+        // saw the next message). It installs this build's copies once no agent runs, so later
+        // panes get them; a cold start, which has no running agents, installs them at once.
         if handover_from.is_none() {
             crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
                 &self.agent_integration,
             );
         } else {
-            tracing::info!(
-                "Handover successor: the agent integrations stay as installed until a cold start"
-            );
+            self.spawn_install_once_no_agent_runs();
         }
         self.spawn_git_guard_staging();
         self.spawn_trash_sweeper(TRASH_SWEEP_INTERVAL);

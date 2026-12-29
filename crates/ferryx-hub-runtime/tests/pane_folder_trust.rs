@@ -188,9 +188,23 @@ async fn a_pane_in_a_folder_the_hub_made_starts_without_the_folder_question() {
     // The channel pane starts with the hub's tools on the private agent folder, where the
     // owner's global MCP servers, extensions and skills do not exist, and keeps its conversations
     // where the owner's are, so every transcript reader finds them.
-    let private = role_root.join(AGENT_HOME_DIR).join("maho");
     let owner_agent = ferryx_hub::meta::supervisor::agent_dir().expect("the owner's agent folder");
     let folder = |name: &str| channel_env.get(name).map(PathBuf::from);
+    // Versioned by the content this build writes there, so a running pane keeps the files it
+    // loaded when a later build writes others.
+    let private = folder("MAHO_CODING_AGENT_DIR").expect("a private agent folder");
+    assert_eq!(
+        private.parent(),
+        Some(role_root.join(AGENT_HOME_DIR).as_path())
+    );
+    assert!(
+        private
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("maho-"))
+            .is_some_and(|hash| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit())),
+        "{private:?}"
+    );
     for name in [
         "MAHO_CODING_AGENT_DIR",
         "SENPI_CODING_AGENT_DIR",

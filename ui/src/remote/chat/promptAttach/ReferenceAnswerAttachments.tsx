@@ -14,6 +14,7 @@ import { Loader2, Paperclip, RotateCcw, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import type { ReferenceAnswerAttachment } from "./referencePromptAttach";
 
+import { tr } from "../../../mail/app/i18n/language";
 export interface ReferenceAnswerAttachmentsProps {
   readonly attachments: readonly ReferenceAnswerAttachment[];
   readonly disabled: boolean;
@@ -51,7 +52,7 @@ export function ReferenceAnswerAttachments({
         onClick={() => inputRef.current?.click()}
       >
         <Paperclip className="size-3.5" aria-hidden="true" />
-        <span>Attach files</span>
+        <span>{tr("Attach files", "파일 첨부")}</span>
       </button>
       <input
         ref={inputRef}
@@ -100,7 +101,7 @@ export function ReferenceAnswerAttachments({
               <button
                 type="button"
                 data-testid={`reference-answer-attachment-retry-${each.id}`}
-                aria-label={`Retry uploading ${each.displayName}`}
+                aria-label={tr(`Retry uploading ${each.displayName}`, `${each.displayName} 업로드 다시 시도`)}
                 disabled={disabled}
                 className="shrink-0 rounded p-1 text-chat-foreground-secondary hover:text-chat-foreground disabled:opacity-50"
                 onClick={() => onRetry(each.id)}
@@ -111,7 +112,7 @@ export function ReferenceAnswerAttachments({
             <button
               type="button"
               data-testid={`reference-answer-attachment-remove-${each.id}`}
-              aria-label={`Remove ${each.displayName}`}
+              aria-label={tr(`Remove ${each.displayName}`, `${each.displayName} 제거`)}
               disabled={disabled}
               className="shrink-0 rounded p-1 text-chat-foreground-secondary hover:text-chat-foreground disabled:opacity-50"
               onClick={() => onRemove(each.id)}

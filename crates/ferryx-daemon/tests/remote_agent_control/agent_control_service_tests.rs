@@ -613,13 +613,13 @@ async fn a_stop_by_session_ref_interrupts_the_pane_with_no_hub_open() {
 }
 
 #[tokio::test]
-async fn a_decision_tap_on_a_stale_screen_is_a_typed_conflict_and_types_nothing() {
+async fn a_decision_tap_on_another_card_is_a_typed_conflict_and_types_nothing() {
     let session_id = "agent-control-decision-stale";
     let (backend, state) = pane(session_id, CLAUDE_APPROVAL);
     let (prompt_id, revision) = pending_prompt(&state, session_id).await;
-    let tap = |revision: &str| {
+    let tap = |prompt_id: &str| {
         let body = DecisionAnswerBody {
-            prompt_id: prompt_id.clone(),
+            prompt_id: prompt_id.to_string(),
             screen_revision: revision.to_string(),
             option_index: Some(0),
             custom_text: None,
@@ -629,9 +629,14 @@ async fn a_decision_tap_on_a_stale_screen_is_a_typed_conflict_and_types_nothing(
         decision_answer_op(session_id.to_string(), body)
     };
 
-    let stale = handle_as(&state, tap("not-the-current-revision"), "device-1", None)
-        .await
-        .expect_err("a stale revision is refused");
+    let stale = handle_as(
+        &state,
+        tap(&another_occurrence(&prompt_id)),
+        "device-1",
+        None,
+    )
+    .await
+    .expect_err("a card the pane no longer shows is refused");
     assert_eq!(
         stale.code,
         ScopeErrorCode::RequestConflict,
@@ -647,9 +652,9 @@ async fn a_decision_tap_on_a_stale_screen_is_a_typed_conflict_and_types_nothing(
         "REQUEST_CONFLICT"
     );
 
-    handle_as(&state, tap(&revision), "device-1", None)
+    handle_as(&state, tap(&prompt_id), "device-1", None)
         .await
-        .expect("the current revision is typed");
+        .expect("the current card is answered");
     assert!(!backend.writes.lock().expect("writes").is_empty());
     assert_eq!(state.agent_control_audit.latest(1)[0].op, "answer");
 }
@@ -1887,9 +1892,19 @@ fn golden_screens() -> Vec<(&'static str, &'static str, Option<&'static str>)> {
         };
     }
     vec![
+            golden!("agy/approval-edit", None),
+            golden!("agy/approval-long", None),
+            golden!("agy/approval-narrow", None),
+            golden!("agy/approval-read", None),
+            golden!("agy/approval", None),
             golden!("agy/idle", None),
+            golden!("agy/interrupted", None),
             golden!("agy/lc-idle", None),
             golden!("agy/lc-working", None),
+            golden!("agy/question-multi-1", None),
+            golden!("agy/question-multi-2", None),
+            golden!("agy/question-narrow", None),
+            golden!("agy/question", None),
             golden!("agy/resume", None),
             golden!("agy/trust", None),
             golden!("agy/working", None),
@@ -2411,6 +2426,11 @@ fn answer(
     }
 }
 
+/// The same question asked another time: a card the pane is not showing.
+fn another_occurrence(prompt_id: &str) -> String {
+    reference_prompts::reference_prompt_public_id(prompt_id, 7)
+}
+
 #[tokio::test]
 async fn an_answer_to_the_prompt_on_the_screen_is_typed() {
     let session_id = "agent-control-answer-ok";
@@ -2446,17 +2466,17 @@ async fn an_answer_to_the_prompt_on_the_screen_is_typed() {
 }
 
 #[tokio::test]
-async fn an_answer_for_a_screen_that_moved_on_types_nothing() {
+async fn an_answer_for_another_card_types_nothing() {
     let session_id = "agent-control-answer-stale";
     let (backend, state) = pane(session_id, CLAUDE_APPROVAL);
-    let (prompt_id, _) = pending_prompt(&state, session_id).await;
+    let (prompt_id, revision) = pending_prompt(&state, session_id).await;
 
     let error = handle(
         &state,
-        answer(session_id, &prompt_id, "not-the-current-revision", None),
+        answer(session_id, &another_occurrence(&prompt_id), &revision, None),
     )
     .await
-    .expect_err("a stale revision is refused");
+    .expect_err("a card the pane no longer shows is refused");
 
     assert_eq!(
         error.code,
@@ -4324,20 +4344,16 @@ async fn a_definitely_untyped_answer_leaves_the_card_answerable() {
         .expect("a revision")
         .to_string();
 
-    let refused = handle(
-        &state,
-        answer(
-            session_id,
-            &prompt_id,
-            "a-revision-the-pane-moved-past",
-            Some("r1"),
-        ),
-    )
-    .await
-    .expect_err("a stale revision is refused before a key");
+    let mut no_such_option = answer(session_id, &prompt_id, &revision, Some("r1"));
+    if let AgentControlOp::Answer { answer, .. } = &mut no_such_option {
+        answer.option_index = Some(99);
+    }
+    let refused = handle(&state, no_such_option)
+        .await
+        .expect_err("an option the card does not have is refused before a key");
     assert_eq!(
         refused.code,
-        ScopeErrorCode::RequestConflict,
+        ScopeErrorCode::InvalidRequest,
         "{}",
         refused.message
     );
@@ -4601,7 +4617,7 @@ async fn agent_prompt_get_reads_a_three_option_menu_as_a_choice() {
 }
 
 #[tokio::test]
-async fn agent_prompt_answer_with_a_stale_revision_is_refused_and_types_nothing() {
+async fn agent_prompt_answer_for_another_card_is_refused_and_types_nothing() {
     let session_id = "agent-prompt-answer-stale";
     let (backend, state) = pane(session_id, CODEX_MENU);
     let prompt = desktop_prompt(&state, session_id).await;
@@ -4609,13 +4625,13 @@ async fn agent_prompt_answer_with_a_stale_revision_is_refused_and_types_nothing(
     let error = prompt_answer(
         &state,
         session_id.into(),
-        prompt.prompt_id,
-        "not-the-current-revision".into(),
+        another_occurrence(&prompt.prompt_id),
+        prompt.screen_revision,
         pick("2"),
         Some("codex".into()),
     )
     .await
-    .expect_err("a stale revision is refused");
+    .expect_err("a card the pane no longer shows is refused");
 
     assert_eq!(
         error.code,

@@ -15,12 +15,16 @@ use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde::Deserialize;
 
-use super::input::ReferenceInputQueue;
+use super::history_antigravity::antigravity_model_effort;
+use super::input::{
+    shape_reference_submit, ReferenceInputQueue, REFERENCE_SUBMIT_DELAY_MS, REFERENCE_SUBMIT_ENTER,
+};
 use super::model_discovery::{
-    self, DiscoveredModels, DiscoveryError, CLAUDE_PROBE_ARGS, CLAUDE_PROBE_PROGRAM,
-    CODEX_PROBE_ARGS, CODEX_PROBE_PROGRAM, DISCOVERY_PROBE_TIMEOUT, DISCOVERY_STDOUT_LIMIT,
-    GROK_PROBE_ARGS, GROK_PROBE_PROGRAM, MAHO_PROBE_ARGS, MAHO_PROBE_PROGRAM, OMO_PROBE_ARGS,
-    OMO_PROBE_PROGRAM, OPENCODE_PROBE_ARGS, OPENCODE_PROBE_PROGRAM, TABLE_DISCOVERY_STDOUT_LIMIT,
+    self, DiscoveredModels, DiscoveryError, ANTIGRAVITY_PROBE_ARGS, ANTIGRAVITY_PROBE_PROGRAM,
+    CLAUDE_PROBE_ARGS, CLAUDE_PROBE_PROGRAM, CODEX_PROBE_ARGS, CODEX_PROBE_PROGRAM,
+    DISCOVERY_PROBE_TIMEOUT, DISCOVERY_STDOUT_LIMIT, GROK_PROBE_ARGS, GROK_PROBE_PROGRAM,
+    MAHO_PROBE_ARGS, MAHO_PROBE_PROGRAM, OMO_PROBE_ARGS, OMO_PROBE_PROGRAM, OPENCODE_PROBE_ARGS,
+    OPENCODE_PROBE_PROGRAM, PI_PROBE_STDIN, TABLE_DISCOVERY_STDOUT_LIMIT,
 };
 use super::prompt_codex::{
     parse_reference_codex_prompt, ReferenceCodexPrompt, ReferenceCodexResponder,
@@ -33,8 +37,8 @@ use super::types::{
     reference_draft_key, ReferenceComposerCapabilities, ReferenceComposerModelApply,
     ReferenceComposerModelChoice, ReferenceComposerModels, ReferenceComposerOption,
     ReferenceComposerOptionApply, ReferenceFollowUpCapabilities, ReferenceHistoryAvailability,
-    ReferenceHistoryPage, ReferenceKeyStep, ReferenceNativeHistoryKind, ReferenceSlashCommand,
-    ReferenceTargetRef, REFERENCE_OUTCOME_UNKNOWN_CODE,
+    ReferenceHistoryPage, ReferenceKeyStep, ReferenceNativeHistoryKind, ReferenceSessionSelection,
+    ReferenceSlashCommand, ReferenceTargetRef, REFERENCE_OUTCOME_UNKNOWN_CODE,
 };
 
 /// Advertised once the control route and its tests exist.
@@ -428,14 +432,14 @@ pub fn probe_spec_for(provider: &str, cwd: Option<&str>) -> Option<ProbeSpec> {
         "maho" => Some(ProbeSpec {
             program: MAHO_PROBE_PROGRAM,
             args: MAHO_PROBE_ARGS,
-            stdin: String::new(),
+            stdin: PI_PROBE_STDIN.to_string(),
             cwd,
             stdout_limit: TABLE_DISCOVERY_STDOUT_LIMIT,
         }),
         "omo" => Some(ProbeSpec {
             program: OMO_PROBE_PROGRAM,
             args: OMO_PROBE_ARGS,
-            stdin: String::new(),
+            stdin: PI_PROBE_STDIN.to_string(),
             cwd,
             stdout_limit: TABLE_DISCOVERY_STDOUT_LIMIT,
         }),
@@ -445,6 +449,13 @@ pub fn probe_spec_for(provider: &str, cwd: Option<&str>) -> Option<ProbeSpec> {
             stdin: String::new(),
             cwd,
             stdout_limit: TABLE_DISCOVERY_STDOUT_LIMIT,
+        }),
+        "antigravity" => Some(ProbeSpec {
+            program: ANTIGRAVITY_PROBE_PROGRAM,
+            args: ANTIGRAVITY_PROBE_ARGS,
+            stdin: String::new(),
+            cwd,
+            stdout_limit: DISCOVERY_STDOUT_LIMIT,
         }),
         _ => None,
     }
@@ -461,8 +472,9 @@ fn parse_probe(provider: &str, raw: ProbeRaw) -> Result<DiscoveredModels, Discov
         "claude" => model_discovery::parse_claude_list_models(&stdout),
         "codex" => model_discovery::parse_codex_model_list(&stdout),
         "grok" => model_discovery::parse_grok_models(&stdout),
-        "maho" | "omo" => model_discovery::parse_maho_list_models(&stdout),
+        "maho" | "omo" => model_discovery::parse_pi_available_models(&stdout),
         "opencode" => model_discovery::parse_opencode_models(&stdout),
+        "antigravity" => model_discovery::parse_antigravity_models(&stdout),
         _ => Err(DiscoveryError::UnsupportedVersion),
     }
 }
@@ -551,15 +563,9 @@ pub fn composer_from_models(
                 options.push(ReferenceComposerOption {
                     id: CONTROL_EFFORT_ID.to_string(),
                     label: "Effort".to_string(),
-                    values: vec![
-                        "low".into(),
-                        "medium".into(),
-                        "high".into(),
-                        "xhigh".into(),
-                        "max".into(),
-                    ],
+                    values: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                     current: None,
-                    apply: ReferenceComposerOptionApply::StartOnly,
+                    apply: ReferenceComposerOptionApply::Command,
                 });
             }
         }
@@ -639,7 +645,16 @@ pub struct ComposerHost {
     probe_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     records: Mutex<HashMap<String, ControlDisposition>>,
     slots: Mutex<HashMap<String, Slot>>,
+    /// Changes agy confirmed, by target. Its transcript names a model only on the next answer.
+    agy_changes: Mutex<HashMap<String, AgyChange>>,
     cli: Arc<dyn CliIdentityLookup>,
+}
+
+/// A confirmed agy change and the transcript's selection it replaced.
+struct AgyChange {
+    control_id: String,
+    value_id: String,
+    replaced: Option<ReferenceSessionSelection>,
 }
 
 /// Probe and clock for one composer discovery.
@@ -708,7 +723,53 @@ impl ComposerHost {
             probe_gates: Mutex::new(HashMap::new()),
             records: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
+            agy_changes: Mutex::new(HashMap::new()),
             cli,
+        }
+    }
+
+    fn note_agy_change(&self, target: &ReferenceTargetRef, control_id: &str, value_id: &str) {
+        self.agy_changes.lock().insert(
+            reference_draft_key(target),
+            AgyChange {
+                control_id: control_id.to_string(),
+                value_id: value_id.to_string(),
+                replaced: None,
+            },
+        );
+    }
+
+    /// What the composer shows for a session whose transcript says `written`: a change confirmed
+    /// since then wins until the transcript names something else.
+    pub fn shown_selection(
+        &self,
+        target: &ReferenceTargetRef,
+        written: ReferenceSessionSelection,
+    ) -> ReferenceSessionSelection {
+        let key = reference_draft_key(target);
+        let mut changes = self.agy_changes.lock();
+        let Some(change) = changes.get_mut(&key) else {
+            return written;
+        };
+        if *change.replaced.get_or_insert_with(|| written.clone()) != written {
+            changes.remove(&key);
+            return written;
+        }
+        if change.control_id == CONTROL_MODEL_ID {
+            return ReferenceSessionSelection {
+                effort: antigravity_model_effort(&change.value_id).map(str::to_string),
+                model: Some(change.value_id.clone()),
+            };
+        }
+        let model = written.model.map(|model| {
+            let base = antigravity_model_effort(&model)
+                .and_then(|effort| model.strip_suffix(effort))
+                .map(str::to_string);
+            base.map_or(model, |base| format!("{base}{}", change.value_id))
+        });
+        ReferenceSessionSelection {
+            model,
+            effort: Some(change.value_id.clone()),
         }
     }
 
@@ -738,7 +799,7 @@ impl ComposerHost {
         else {
             return;
         };
-        page.composer = Some(composer);
+        page.composer = Some(at_selection(composer, &page.selection));
     }
 
     pub async fn composer_for(
@@ -903,7 +964,7 @@ impl ComposerHost {
                 "composer controls are not currently available for this pane",
             );
         };
-        let Some(command) = mapped_command(&composer, control_id, value_id) else {
+        let Some(command) = mapped_command(&provider, &composer, control_id, value_id) else {
             return rejected(
                 "UNSUPPORTED",
                 "that control is not in the current capabilities",
@@ -918,6 +979,15 @@ impl ComposerHost {
             }
             return apply_codex_picker(request, &composer).await;
         };
+        let expected_label = if control_id == CONTROL_MODEL_ID {
+            composer
+                .models
+                .as_ref()
+                .and_then(|models| models.choices.iter().find(|c| c.id == value_id))
+                .map(|c| c.label.clone())
+        } else {
+            None
+        };
         let session_target = target.clone();
         queue
             .run_under_step(&session_target, async move {
@@ -925,6 +995,21 @@ impl ComposerHost {
                     return rejected("FORBIDDEN", message);
                 }
                 let before = pane.screen().await;
+                if is_senpi(&provider) || provider == "antigravity" {
+                    let before = before.as_deref();
+                    let change = PastedChange {
+                        provider: &provider,
+                        line: &line,
+                        control_id,
+                        value_id,
+                        label: expected_label.as_deref(),
+                    };
+                    let outcome = apply_pasted_line(pane, clock, before, &change).await;
+                    if outcome == ControlDisposition::Applied && provider == "antigravity" {
+                        self.note_agy_change(target, control_id, value_id);
+                    }
+                    return outcome;
+                }
                 let typed = format!("{line}\r");
                 if pane.write(typed.as_bytes()).await.is_err() {
                     return ControlDisposition::Unverified {
@@ -1019,7 +1104,13 @@ struct MappedCommand {
     line: Option<String>,
 }
 
+/// maho code and omo are both the senpi TUI, so they take the same commands and answer alike.
+fn is_senpi(provider: &str) -> bool {
+    matches!(provider, "maho" | "omo")
+}
+
 fn mapped_command(
+    provider: &str,
     composer: &ReferenceComposerCapabilities,
     control_id: &str,
     value_id: &str,
@@ -1048,7 +1139,11 @@ fn mapped_command(
     }
     Some(match option.apply {
         ReferenceComposerOptionApply::Command => MappedCommand {
-            line: Some(format!("/effort {value_id}")),
+            line: Some(if is_senpi(provider) {
+                format!("/thinking {value_id}")
+            } else {
+                format!("/effort {value_id}")
+            }),
         },
         ReferenceComposerOptionApply::AgentPicker | ReferenceComposerOptionApply::StartOnly => {
             MappedCommand { line: None }
@@ -1068,6 +1163,195 @@ fn rejected(code: &str, message: impl Into<String>) -> ControlDisposition {
         code: code.to_string(),
         message: message.into(),
     }
+}
+
+/// The discovered controls with what this session stands at. The discovery itself is shared by
+/// every session of the provider, so it cannot name either.
+fn at_selection(
+    mut composer: ReferenceComposerCapabilities,
+    selection: &ReferenceSessionSelection,
+) -> ReferenceComposerCapabilities {
+    if let (Some(models), Some(model)) = (composer.models.as_mut(), &selection.model) {
+        models.current = Some(model.clone());
+    }
+    if let Some(effort) = &selection.effort {
+        for option in &mut composer.options {
+            if option.id == CONTROL_EFFORT_ID {
+                option.current = Some(effort.clone());
+            }
+        }
+    }
+    composer
+}
+
+/// How long the senpi TUI has to answer a command before the apply counts as unverified.
+const SENPI_APPLY_SETTLE_MS: u64 = 3_000;
+/// The rows under the input box: the status line, and what a narrow pane wraps of it.
+const SENPI_STATUS_ROWS: usize = 3;
+
+const SENPI_THINKING_LEVELS: [&str; 7] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// One control command for a TUI that takes it as a paste and answers on screen.
+struct PastedChange<'a> {
+    provider: &'a str,
+    line: &'a str,
+    control_id: &'a str,
+    value_id: &'a str,
+    /// The chosen model's label, which agy answers with instead of its id.
+    label: Option<&'a str>,
+}
+
+/// Run one command in a senpi or agy TUI and wait for its answer.
+///
+/// Typed text opens the command menu, whose first Enter only accepts the suggestion and leaves the
+/// command in the box. A paste opens no menu, so the Enter after it runs the command.
+async fn apply_pasted_line(
+    pane: &dyn ControlPane,
+    clock: &dyn DiscoveryClock,
+    before: Option<&str>,
+    change: &PastedChange<'_>,
+) -> ControlDisposition {
+    let unwritten = || ControlDisposition::Unverified {
+        message: "the pane write could not be confirmed".into(),
+    };
+    let Ok(pasted) = shape_reference_submit(change.line, true) else {
+        return rejected("INVALID_REQUEST", "the control id is too long to type");
+    };
+    if pane.write(pasted.as_bytes()).await.is_err() {
+        return unwritten();
+    }
+    clock.sleep_ms(REFERENCE_SUBMIT_DELAY_MS).await;
+    if pane.write(REFERENCE_SUBMIT_ENTER).await.is_err() {
+        return unwritten();
+    }
+    let deadline = clock.now_ms().saturating_add(SENPI_APPLY_SETTLE_MS);
+    loop {
+        clock.sleep_ms(REFERENCE_PROMPT_OPEN_POLL_MS).await;
+        if let Some(after) = pane.screen().await {
+            let answer = if change.provider == "antigravity" {
+                antigravity_answer(before, &after, change)
+            } else {
+                senpi_answer(before, &after, change.control_id, change.value_id)
+            };
+            if let Some(answer) = answer {
+                return answer;
+            }
+        }
+        if clock.now_ms() >= deadline {
+            return ControlDisposition::Unverified {
+                message: "the agent did not confirm the change".into(),
+            };
+        }
+    }
+}
+
+/// What agy said to a `/model` or `/effort` command; `None` while it has said nothing.
+///
+/// Its answer is a new `⎿` line. The status line under the input box also counts for a model,
+/// because an answer that scrolled an older identical one away adds no line.
+fn antigravity_answer(
+    before: Option<&str>,
+    after: &str,
+    change: &PastedChange<'_>,
+) -> Option<ControlDisposition> {
+    let answers = |text: &str, matches: &dyn Fn(&str) -> bool| {
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix('⎿'))
+            .filter(|line| matches(line.trim()))
+            .count()
+    };
+    let new_answer = |matches: &dyn Fn(&str) -> bool| {
+        answers(after, matches) > answers(before.unwrap_or(""), matches)
+    };
+    let applied = if change.control_id == CONTROL_MODEL_ID {
+        let label = change.label?;
+        let status = label.replace(" (", " · ").replace(')', "").to_lowercase();
+        let footer = after.lines().rev().find(|line| !line.trim().is_empty());
+        new_answer(&|line| line == format!("Model set to {label}"))
+            || footer.is_some_and(|line| line.trim_end().to_lowercase().ends_with(&status))
+    } else {
+        new_answer(&|line| line == format!("Effort set to {}", change.value_id))
+    };
+    if applied {
+        return Some(ControlDisposition::Applied);
+    }
+    let refused = |line: &str| {
+        line.starts_with("Invalid model ")
+            || (line.contains(" has no \"") && line.contains("\" effort"))
+    };
+    new_answer(&refused).then(|| {
+        let message = after
+            .lines()
+            .rev()
+            .filter_map(|line| line.trim().strip_prefix('⎿'))
+            .map(str::trim)
+            .find(|line| refused(line))
+            .unwrap_or("the provider rejected the control");
+        rejected("REJECTED", message)
+    })
+}
+
+/// The status line among the rows under the input box: the one that shows the context use. mhc puts
+/// its own name under it.
+fn senpi_status_row(rows: &[Vec<String>]) -> Option<&Vec<String>> {
+    rows.iter()
+        .find(|words| words.iter().any(|word| word == "ctx"))
+}
+
+/// The model the status line ends with, before its thinking level if it shows one.
+fn senpi_status_model(rows: &[Vec<String>]) -> Option<&str> {
+    let words = senpi_status_row(rows)?;
+    words
+        .iter()
+        .rev()
+        .find(|word| !SENPI_THINKING_LEVELS.contains(&word.as_str()))
+        .map(String::as_str)
+}
+
+/// What the senpi TUI said to a model or thinking command; `None` while it has said nothing.
+///
+/// The command's own text proves nothing: it is on screen while it is still unsent. Only a new
+/// answer line or the status line under the input box does.
+fn senpi_answer(
+    before: Option<&str>,
+    after: &str,
+    control_id: &str,
+    value_id: &str,
+) -> Option<ControlDisposition> {
+    let new_line = |matches: &dyn Fn(&str) -> bool| {
+        let count = |text: &str| text.lines().filter(|line| matches(line.trim())).count();
+        count(after) > count(before.unwrap_or(""))
+    };
+    let status = |text: &str| -> Vec<Vec<String>> {
+        text.lines()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(SENPI_STATUS_ROWS)
+            .map(|line| line.split_whitespace().map(str::to_string).collect())
+            .collect()
+    };
+    let applied = if control_id == CONTROL_MODEL_ID {
+        let (provider, model) = value_id.split_once('/')?;
+        let answer = format!("Model: {model}");
+        new_line(&|line| line == answer)
+            || status(after)
+                .iter()
+                .any(|words| words.windows(2).any(|pair| pair == [provider, model]))
+            // mhc's status line leaves the provider out, so the model must be new there.
+            || (senpi_status_model(&status(after)) == Some(model)
+                && senpi_status_model(&status(before.unwrap_or(""))) != Some(model))
+    } else {
+        let answer = format!("Thinking level: {value_id}");
+        new_line(&|line| line == answer)
+            || senpi_status_row(&status(after))
+                .is_some_and(|words| words.last().is_some_and(|word| word == value_id))
+    };
+    if applied {
+        return Some(ControlDisposition::Applied);
+    }
+    new_line(&|line| rejection_in(line) || line.to_ascii_lowercase().contains("unknown command"))
+        .then(|| rejected("REJECTED", "the provider rejected the control"))
 }
 
 /// Confirm a command apply from the screen delta. No new text is unverified, never applied.
@@ -1613,6 +1897,7 @@ pub fn probed_kind(registry_id: &str) -> Option<ReferenceNativeHistoryKind> {
         ReferenceNativeHistoryKind::Grok => Some(ReferenceNativeHistoryKind::Grok),
         ReferenceNativeHistoryKind::Omo => Some(ReferenceNativeHistoryKind::Omo),
         ReferenceNativeHistoryKind::Opencode => Some(ReferenceNativeHistoryKind::Opencode),
+        ReferenceNativeHistoryKind::Antigravity => Some(ReferenceNativeHistoryKind::Antigravity),
         _ => None,
     }
 }
@@ -1734,6 +2019,7 @@ mod tests {
             generation: "g".into(),
             unavailable_reason: None,
             composer: None,
+            selection: Default::default(),
         }
     }
 
@@ -2445,6 +2731,132 @@ mod tests {
             .join("|")
     }
 
+    async fn apply_senpi(
+        screens: &[&str],
+        control_id: &str,
+        value_id: &str,
+    ) -> (ControlDisposition, String) {
+        let pane = SeqPane {
+            screens: screens.iter().map(|screen| screen.to_string()).collect(),
+            writes: Mutex::new(Vec::new()),
+        };
+        let clock = ManualClock(AtomicUsize::new(10));
+        let line = match control_id {
+            CONTROL_MODEL_ID => format!("/model {value_id}"),
+            _ => format!("/thinking {value_id}"),
+        };
+        let outcome = apply_pasted_line(
+            &pane,
+            &clock,
+            Some(screens[0]),
+            &PastedChange {
+                provider: "maho",
+                line: &line,
+                control_id,
+                value_id,
+                label: None,
+            },
+        )
+        .await;
+        (outcome, joined_writes(&pane))
+    }
+
+    #[tokio::test]
+    async fn a_senpi_command_is_pasted_and_sent_by_its_own_enter() {
+        let footer =
+            |model: &str, level: &str| format!("> \n~/repo ctx 0% mahoquot {model} {level}");
+        let old = footer("claude-opus-5-6", "low");
+        let echoed = format!("> /model mahoquot/gpt-6-luna\n{old}");
+
+        let answered = format!("Model: gpt-6-luna\n{old}");
+        let (outcome, writes) =
+            apply_senpi(&[&old, &echoed, &answered], "model", "mahoquot/gpt-6-luna").await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+        assert_eq!(
+            writes,
+            "\u{1b}[200~/model mahoquot/gpt-6-luna\u{1b}[201~|\r"
+        );
+
+        let moved = footer("gpt-6-luna", "low");
+        let (outcome, _) =
+            apply_senpi(&[&old, &echoed, &moved], "model", "mahoquot/gpt-6-luna").await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+
+        let thinking = footer("claude-opus-5-6", "high");
+        let (outcome, writes) = apply_senpi(&[&old, &old, &thinking], "effort", "high").await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+        assert_eq!(writes, "\u{1b}[200~/thinking high\u{1b}[201~|\r");
+    }
+
+    #[tokio::test]
+    async fn an_mhc_status_line_without_a_provider_confirms_the_change() {
+        let footer = |model: &str, level: &str| {
+            format!(
+                "❯\n────\n/…/w-m  main   ctx 8% 21K/272K   {model} {level}\n☕ Maho Code   Paused"
+            )
+        };
+        let old = footer("gpt-6-luna", "low");
+        let (outcome, _) = apply_senpi(
+            &[&old, &old, &footer("gpt-5.6-luna", "low")],
+            "model",
+            "mahoquot/gpt-5.6-luna",
+        )
+        .await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+
+        let (outcome, _) = apply_senpi(
+            &[&old, &old, &footer("gpt-6-luna", "high")],
+            "effort",
+            "high",
+        )
+        .await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+
+        let (outcome, _) = apply_senpi(&[&old, &old], "model", "mahoquot/gpt-5.6-luna").await;
+        assert!(matches!(outcome, ControlDisposition::Unverified { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_senpi_command_still_in_the_box_is_not_an_applied_one() {
+        let old = "> \n~/repo ctx 0% mahoquot claude-opus-5-6 low";
+        let echoed = format!("> /model mahoquot/gpt-6-luna\n{old}");
+        let (outcome, _) = apply_senpi(&[old, &echoed], "model", "mahoquot/gpt-6-luna").await;
+        assert!(matches!(outcome, ControlDisposition::Unverified { .. }));
+
+        let refused = format!("Unknown command /thinking\n{old}");
+        let (outcome, _) = apply_senpi(&[old, old, &refused], "effort", "high").await;
+        assert!(matches!(outcome, ControlDisposition::Rejected { .. }));
+    }
+
+    #[test]
+    fn the_session_selection_names_the_current_model_and_effort() {
+        let discovered = DiscoveredModels {
+            current: Some("mahoquot/default".into()),
+            models: vec![model_discovery::DiscoveredModel {
+                id: "mahoquot/picked".into(),
+                label: "Picked".into(),
+                efforts: Vec::new(),
+            }],
+            slash_commands: Vec::new(),
+        };
+        let shared = composer_from_models("maho", &discovered);
+        let selection = ReferenceSessionSelection {
+            model: Some("mahoquot/picked".into()),
+            effort: Some("high".into()),
+        };
+        let composer = at_selection(shared.clone(), &selection);
+        assert_eq!(
+            composer.models.expect("models").current.as_deref(),
+            Some("mahoquot/picked")
+        );
+        let effort = composer
+            .options
+            .iter()
+            .find(|option| option.id == CONTROL_EFFORT_ID);
+        assert_eq!(effort.expect("effort").current.as_deref(), Some("high"));
+        assert_eq!(at_selection(shared.clone(), &Default::default()), shared);
+    }
+
     #[tokio::test]
     async fn codex_model_apply_opens_the_picker_and_answers_the_menu() {
         let host = scripted_host();
@@ -2675,11 +3087,19 @@ mod tests {
             probed_kind("opencode"),
             Some(ReferenceNativeHistoryKind::Opencode)
         );
+        assert_eq!(
+            probed_kind("antigravity"),
+            Some(ReferenceNativeHistoryKind::Antigravity)
+        );
         assert_eq!(probe_spec_for("maho", None).map(|s| s.program), Some("mhc"));
         assert_eq!(probe_spec_for("omo", None).map(|s| s.program), Some("omo"));
         assert_eq!(
             probe_spec_for("opencode", None).map(|s| s.program),
             Some("opencode")
+        );
+        assert_eq!(
+            probe_spec_for("antigravity", None).map(|s| s.program),
+            Some("agy")
         );
         assert!(probe_spec_for("copilot", None).is_none());
 
@@ -2700,6 +3120,13 @@ mod tests {
             .options
             .iter()
             .any(|o| o.id == "mode" && o.values.contains(&"plan".to_string())));
+        let agy_effort = agy_caps
+            .options
+            .iter()
+            .find(|o| o.id == CONTROL_EFFORT_ID)
+            .expect("antigravity effort option");
+        assert_eq!(agy_effort.apply, ReferenceComposerOptionApply::Command);
+        assert_eq!(agy_effort.values, ["low", "medium", "high", "xhigh"]);
         let maho_caps = composer_from_models("maho", &empty);
         assert!(maho_caps
             .options
@@ -2808,14 +3235,21 @@ mod tests {
     #[tokio::test]
     async fn maho_composer_host_loads_over_256kib_table_cuts_per_choice_efforts_and_refuses_past_table_cap(
     ) {
-        let mut large_maho = String::from(
-            "provider                    model                                                           context  max-out  thinking  images\n",
-        );
-        for i in 0..2200 {
-            large_maho.push_str(&format!(
-                "alibaba-token-plan          model-catalog-entry-{i:04}-long-name-for-size-check               1M       131.1K   yes       yes   \n"
-            ));
-        }
+        let rows: Vec<serde_json::Value> = (0..2200)
+            .map(|i| {
+                serde_json::json!({
+                    "provider": "alibaba-token-plan",
+                    "id": format!("model-catalog-entry-{i:04}-long-name-for-size-check"),
+                    "supportedThinkingLevels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+                })
+            })
+            .collect();
+        let large_maho = serde_json::json!({
+            "type": "response",
+            "command": "get_available_models",
+            "data": { "models": rows },
+        })
+        .to_string();
         assert!(large_maho.len() > DISCOVERY_STDOUT_LIMIT);
         assert!(large_maho.len() <= TABLE_DISCOVERY_STDOUT_LIMIT);
 
@@ -2954,7 +3388,7 @@ mod tests {
             for option in &composer.options {
                 if option.apply == ReferenceComposerOptionApply::Command {
                     for value in &option.values {
-                        let mapped = mapped_command(&composer, &option.id, value);
+                        let mapped = mapped_command(provider, &composer, &option.id, value);
                         assert!(
                             mapped.as_ref().and_then(|cmd| cmd.line.as_ref()).is_some(),
                             "provider {provider} advertises Command option {}={value}, so mapped_command must produce a command line",
@@ -2971,5 +3405,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn apply_agy(
+        before: &str,
+        after: &str,
+        control_id: &str,
+        value_id: &str,
+    ) -> (ControlDisposition, String) {
+        let pane = SeqPane {
+            screens: [before, after].map(str::to_string).into(),
+            writes: Mutex::new(Vec::new()),
+        };
+        let clock = ManualClock(AtomicUsize::new(0));
+        let line = match control_id {
+            CONTROL_MODEL_ID => format!("/model {value_id}"),
+            _ => format!("/effort {value_id}"),
+        };
+        let change = PastedChange {
+            provider: "antigravity",
+            line: &line,
+            control_id,
+            value_id,
+            label: Some("Gemini Helium (Medium)"),
+        };
+        let outcome = apply_pasted_line(&pane, &clock, Some(before), &change).await;
+        (outcome, joined_writes(&pane))
+    }
+
+    #[tokio::test]
+    async fn an_agy_change_is_confirmed_by_its_new_answer_or_its_status_line() {
+        let footer = "> \n? for shortcuts    Gemini Helium · low";
+        let stale = format!("  ⎿  Model set to Gemini Helium (Medium)\n{footer}");
+        let answered = format!("  ⎿  Model set to Gemini Helium (Medium)\n{stale}");
+        let id = "gemini-helium-medium";
+
+        let (outcome, writes) = apply_agy(&stale, &answered, "model", id).await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+        assert_eq!(
+            writes,
+            "\u{1b}[200~/model gemini-helium-medium\u{1b}[201~|\r"
+        );
+        let (outcome, _) = apply_agy(&stale, &stale, "model", id).await;
+        assert!(matches!(outcome, ControlDisposition::Unverified { .. }));
+        let moved = stale.replace("· low", "· medium");
+        let (outcome, _) = apply_agy(&stale, &moved, "model", id).await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+
+        let effort = format!("  ⎿  Effort set to high\n{footer}");
+        let (outcome, writes) = apply_agy(footer, &effort, "effort", "high").await;
+        assert_eq!(outcome, ControlDisposition::Applied);
+        assert_eq!(writes, "\u{1b}[200~/effort high\u{1b}[201~|\r");
+    }
+
+    #[tokio::test]
+    async fn an_agy_refusal_carries_its_own_message() {
+        let footer = "> \n? for shortcuts    Gemini Helium · low";
+        for (control_id, message) in [
+            (
+                "model",
+                "Invalid model \"x\" (available: gemini-helium-low)",
+            ),
+            (
+                "effort",
+                "gemini-helium has no \"max\" effort (available: low, medium, high, xhigh)",
+            ),
+        ] {
+            let after = format!("  ⎿  {message}\n{footer}");
+            let (outcome, _) = apply_agy(footer, &after, control_id, "x").await;
+            let ControlDisposition::Rejected { message: said, .. } = outcome else {
+                panic!("{control_id} must be rejected, got {outcome:?}");
+            };
+            assert_eq!(said, message);
+        }
+    }
+
+    #[test]
+    fn an_applied_agy_change_shows_until_the_transcript_moves_on() {
+        let host = scripted_host();
+        let target = target("agy");
+        let written = ReferenceSessionSelection {
+            model: Some("gemini-helium-low".into()),
+            effort: Some("low".into()),
+        };
+        host.note_agy_change(&target, CONTROL_EFFORT_ID, "high");
+        let shown = host.shown_selection(&target, written.clone());
+        assert_eq!(shown.model.as_deref(), Some("gemini-helium-high"));
+        assert_eq!(shown.effort.as_deref(), Some("high"));
+
+        host.note_agy_change(&target, CONTROL_MODEL_ID, "gemini-4-neon-xhigh");
+        let shown = host.shown_selection(&target, written.clone());
+        assert_eq!(shown.model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(shown.effort.as_deref(), Some("xhigh"));
+
+        let next_turn = ReferenceSessionSelection {
+            model: Some("claude-opus-5-5-low".into()),
+            effort: Some("low".into()),
+        };
+        assert_eq!(host.shown_selection(&target, next_turn.clone()), next_turn);
+        assert_eq!(host.shown_selection(&target, written.clone()), written);
     }
 }

@@ -3623,6 +3623,7 @@ async fn send_text_async(
             request_id: &request_id,
             payload: &payload,
             bracketed_paste: &move || hub.is_bracketed_paste_enabled(&paste_session),
+            pasted_images: &[],
             blocked_prompt: None,
             arrived_at_ms: clock.now_ms(),
             last_typed_at_ms: None,
@@ -3705,17 +3706,22 @@ async fn prompt_agent(
     Ok(registry_agent(&observe(state, session_id).await?))
 }
 
-/// The desktop's view of one detected card. The "type your own answer" row is not an option:
-/// it is answered with free text. A multi-select card has no view: the shared answer path
-/// refuses it, and the phone drops it too, so both Inboxes leave it to the pane.
+/// The desktop's view of one detected card. A multi-select card has none: that view's answer
+/// names one option, so its Inbox leaves the card to the chat and the pane.
 pub fn prompt_view(
     prompt: &reference_types::ReferencePrompt,
     screen_revision: String,
 ) -> Option<crate::daemon::protocol::AgentPromptView> {
+    (!prompt.multi_select).then(|| card_view(prompt, screen_revision))
+}
+
+/// What a card says, of any kind: what its durable record keeps. The "type your own answer" row
+/// is not an option: it is answered with free text.
+fn card_view(
+    prompt: &reference_types::ReferencePrompt,
+    screen_revision: String,
+) -> crate::daemon::protocol::AgentPromptView {
     use crate::daemon::protocol::{AgentPromptView, AgentPromptViewKind, AgentPromptViewOption};
-    if prompt.multi_select {
-        return None;
-    }
     let options: Vec<AgentPromptViewOption> = prompt
         .options
         .iter()
@@ -3742,7 +3748,7 @@ pub fn prompt_view(
         option_index: Some(0),
         ..Default::default()
     });
-    Some(AgentPromptView {
+    AgentPromptView {
         prompt_id: prompt.id.clone(),
         screen_revision,
         question,
@@ -3753,7 +3759,7 @@ pub fn prompt_view(
         answer_status: (prompt.answer_status.as_deref()
             == Some(reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY))
         .then(|| reference_prompts::REFERENCE_PROMPT_TERMINAL_ONLY.to_string()),
-    })
+    }
 }
 
 fn pending_open_error(error: String) -> ScopeError {
@@ -3838,9 +3844,9 @@ pub async fn record_reference_card(
     screen_revision: &str,
     prompt: Option<&reference_types::ReferencePrompt>,
 ) {
-    let found = prompt
-        .and_then(|prompt| prompt_view(prompt, screen_revision.to_string()))
-        .map(|view| pending_input_of(session_id, &view));
+    let found = prompt.map(|prompt| {
+        pending_input_of(session_id, &card_view(prompt, screen_revision.to_string()))
+    });
     let session_owned = session_id.to_string();
     let now = pending_now_secs();
     if let Some(Err(error)) = on_pending_journal(state, move |journal| {
@@ -3889,7 +3895,7 @@ async fn admit_answer_card(
         .pending
         .as_ref()
         .filter(|prompt| prompt.id == prompt_id)
-        .and_then(|prompt| prompt_view(prompt, snapshot.revision.clone()))
+        .map(|prompt| card_view(prompt, snapshot.revision.clone()))
     else {
         return Ok(());
     };
@@ -3963,7 +3969,7 @@ async fn admit_answer_card_for_reader(
     let Some(view) = found
         .as_ref()
         .filter(|prompt| prompt.id == prompt_id)
-        .and_then(|prompt| prompt_view(prompt, snapshot.revision.clone()))
+        .map(|prompt| card_view(prompt, snapshot.revision.clone()))
     else {
         return Ok(());
     };
@@ -4342,6 +4348,11 @@ pub async fn prompt_get(
             &snapshot.revision,
         )
         .await?;
+        if let Some(prompt) = prompt.as_ref().filter(|prompt| prompt.multi_select) {
+            // On the pane and answerable from the chat, but not through this view.
+            record_reference_card(state, session_id, &snapshot.revision, Some(prompt)).await;
+            return Ok(None);
+        }
         prompt
             .as_ref()
             .and_then(|prompt| prompt_view(prompt, snapshot.revision.clone()))
