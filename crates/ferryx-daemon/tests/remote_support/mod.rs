@@ -16,6 +16,29 @@ use ferryx_paired_host_runtime::{inventory, secure_http, service};
 
 pub mod test_support {
     pub use super::hermetic_home;
+
+    /// Stands for the first reading of `session_id`: an idle agent, as its own report would say.
+    /// A pane whose agent the caller names (`registryId`) but this host sees no process of is
+    /// typed into only once it has been read at all (`PaneOccupant::Named`), and these fixtures
+    /// run no observer loop to read their shell panes.
+    pub fn read_as_idle_agent(
+        bus: &ferryx_agent_control::events::AgentEventBus,
+        session_id: &str,
+    ) {
+        bus.publish(ferryx_agent_control::events::ObservationDraft {
+            session_id: session_id.to_string(),
+            state: ferryx_agent_control::AgentControlState::Idle,
+            state_source: ferryx_agent_control::AgentStateSource::Provider,
+            tier: ferryx_agent_control::AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+    }
     #[cfg(unix)]
     pub use ferryx_foundation::private_file::file_modes_are_enforced;
 

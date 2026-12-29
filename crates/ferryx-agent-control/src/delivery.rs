@@ -964,6 +964,44 @@ mod tests {
         assert!(!booting(pane_verdict(&bus, "s", &detected)));
     }
 
+    /// A quiet agent that reported idle itself before the daemon noted its presence is up: its
+    /// first message is typed. An idle screen read before the presence may still be the shell's.
+    #[test]
+    fn an_agent_idle_by_its_own_report_before_its_presence_takes_its_first_message() {
+        let detected = PaneOccupant::Agent {
+            registry: "claude".into(),
+            reported: false,
+        };
+        for (source, tier, booting) in [
+            (AgentStateSource::Provider, AgentTier::Native, false),
+            (AgentStateSource::Screen, AgentTier::Screen, true),
+        ] {
+            let bus = AgentEventBus::new(16);
+            bus.publish(crate::events::ObservationDraft {
+                session_id: "s".into(),
+                state: AgentControlState::Idle,
+                state_source: source,
+                tier,
+                prompt_id: None,
+                kind: None,
+                screen_revision: Some("idle".into()),
+                workspace_id: None,
+                outcome: None,
+                interrupted: false,
+                lease_expires_at_ms: None,
+            });
+            let verdict = pane_verdict(&bus, "s", &detected);
+            assert_eq!(
+                matches!(verdict, PaneVerdict::Booting { .. }),
+                booting,
+                "{source:?}: {verdict:?}"
+            );
+            if !booting {
+                assert_eq!(verdict.refusal(TypingMode::WhenIdle), None, "{verdict:?}");
+            }
+        }
+    }
+
     #[test]
     fn an_unrecorded_pane_whose_screen_just_went_quiet_may_still_be_booting() {
         let reading = |state, source, changed: Option<i64>| AgentObservation {

@@ -23,6 +23,7 @@ async fn setup(harness: &str) -> Setup {
     };
     save_settings(&pool, &settings).await.unwrap();
     let dir = TempDir::new("job-pane");
+    crate::supervisor::run_queue::pane::agent_panes::serve_control(&dir.0);
     let host = Arc::new(FakeHost::default());
     let launcher = Arc::new(launcher(&pool, &dir, Arc::clone(&host)));
     Setup {
@@ -157,6 +158,31 @@ async fn a_succeeded_run_closes_its_pane_and_a_failed_one_keeps_it() {
         assert_eq!(pane_of(&s.pool, run).await.1.as_deref(), Some(kept), "{run}");
     }
     assert_eq!(s.host.state().closed.len(), 1);
+}
+
+#[tokio::test]
+async fn a_job_that_keeps_failing_keeps_only_its_newest_failed_pane() {
+    let s = setup("omo-compatible").await;
+    let mut sessions = Vec::new();
+    for run in ["run-1", "run-2", "run-3"] {
+        add_run(&s.pool, "digest", run).await;
+        let failed = TurnOutcome::Failed {
+            code: "TOOL_FAILED".to_owned(),
+            message: "the build broke".to_owned(),
+        };
+        answer_with(&s.host, run, failed);
+        run_job(&s.pool, &s.launcher, &turn(Some(run), &s.dir.0), Duration::from_secs(60))
+            .await
+            .unwrap_err();
+        finish(&s.pool, run, "failed").await;
+        settle_job_pane(&s.pool, Some(&s.launcher), run).await.unwrap();
+        sessions.push(pane_of(&s.pool, run).await.0.unwrap());
+    }
+    // Each launch closed the kept panes older than the newest one before it.
+    assert_eq!(s.host.state().closed, [sessions[0].clone()]);
+    assert_eq!(pane_of(&s.pool, "run-1").await.1.as_deref(), Some("closed"));
+    assert_eq!(pane_of(&s.pool, "run-2").await.1.as_deref(), Some("kept"));
+    assert_eq!(pane_of(&s.pool, "run-3").await.1.as_deref(), Some("kept"));
 }
 
 #[tokio::test]

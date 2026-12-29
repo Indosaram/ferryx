@@ -188,6 +188,7 @@ pub async fn run_job(
             "{JOB_HELD}the previous run of this job is still working in its pane {busy}"
         )));
     }
+    close_older_kept(pool, launcher, job.job_id).await?;
     let request = job
         .run_id
         .map(str::to_owned)
@@ -335,6 +336,36 @@ async fn still_working(
         }
     }
     Ok(None)
+}
+
+/// Closes the panes earlier failed runs of `job_id` kept for the owner, all but the newest: a job
+/// that keeps failing leaves one idle agent for him to read, not one per run. Called once no
+/// earlier run still works ([`still_working`]); a pane that does not close stays kept.
+async fn close_older_kept(
+    pool: &SqlitePool,
+    launcher: &Arc<PaneLauncher>,
+    job_id: &str,
+) -> Result<()> {
+    if job_id.is_empty() {
+        return Ok(());
+    }
+    let kept: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, pane_session FROM cron_runs
+          WHERE job_id = ? AND pane_session IS NOT NULL AND pane_state = 'kept'
+          ORDER BY started_at DESC, rowid DESC",
+    )
+    .bind(job_id)
+    .fetch_all(pool)
+    .await?;
+    for (run_id, session) in kept.into_iter().skip(1) {
+        match launcher.close(&session).await {
+            Ok(()) => mark_gone(pool, &session).await?,
+            Err(error) => {
+                tracing::warn!(%error, run_id, "an older kept job pane was not closed");
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn mark_gone(pool: &SqlitePool, pane: &str) -> Result<()> {

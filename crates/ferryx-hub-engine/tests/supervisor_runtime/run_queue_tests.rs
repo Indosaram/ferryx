@@ -44,6 +44,9 @@ struct FakeHost {
     steers: AtomicBool,
     /// No harness can be started while this is set.
     signed_out: AtomicBool,
+    /// While set, a run is announced on `runs` but its start never answers: a hand-over still under
+    /// way when the hub stops.
+    park_runs: AtomicBool,
     /// What the hub told the harness: `steer <text>`, `answer <json>`, `stop <thread>`.
     calls: mpsc::UnboundedSender<String>,
 }
@@ -72,6 +75,9 @@ impl AgentHost for FakeHost {
     ) -> ferryx_hub_core::error::Result<mpsc::Receiver<RunEvent>> {
         let (events, receiver) = mpsc::channel(8);
         let _ = self.runs.send((request, events));
+        if self.park_runs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(receiver)
     }
     async fn steer(&self, _thread: &str, text: &str) -> ferryx_hub_core::error::Result<()> {
@@ -147,6 +153,7 @@ async fn fixture_at(repo: &str) -> Fixture {
         stopped: Mutex::default(),
         steers: AtomicBool::new(false),
         signed_out: AtomicBool::new(false),
+        park_runs: AtomicBool::new(false),
         calls: call_tx,
     });
     let runtime = SupervisorRuntime::of_test_thread();
@@ -702,6 +709,80 @@ async fn a_restart_stops_the_live_run_before_queueing_the_goal_again() {
     );
     let queued = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(queued.run_state, RunState::Ready);
+}
+
+#[tokio::test]
+async fn a_pane_opened_before_a_restart_is_found_stopped_and_closed() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.host.park_runs.store(true, Ordering::SeqCst);
+    f.dispatcher.drain().await;
+    // The work is being handed over: the pane is on record before anything is typed.
+    next(&mut f.runs).await;
+    let (session, state) = pane_of(&f.pool, &goal).await;
+    let session = session.expect("the opened pane is recorded");
+    assert_eq!(state.as_deref(), Some("open"));
+    // The owning process ends with the hand-over still under way.
+    drop(f.dispatcher);
+
+    f.queue.recover().await.unwrap();
+
+    assert_eq!(f.panes.closed(), [session]);
+    let queued = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(queued.run_state, RunState::Ready);
+}
+
+#[tokio::test]
+async fn a_start_refused_for_want_of_a_guard_waits_without_using_up_a_retry() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    // The goal's latest run was given up a moment ago: no hub control socket listened yet.
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, failure, created_at, ended_at)
+         VALUES('waited', ?, 1, 'alpha', 'stopped', ?, 'now', ?)",
+    )
+    .bind(&goal)
+    .bind(format!("{GUARD_WAIT}GUARD_UNAVAILABLE: no control socket"))
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let results = f.dispatcher.drain().await;
+    assert!(
+        matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
+        "{results:?}"
+    );
+    assert!(f.runs.try_recv().is_err(), "nothing starts during the pause");
+    // After the pause the goal starts on the same agent: the wait was no failed attempt.
+    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'waited'")
+        .bind((chrono::Utc::now() - chrono::TimeDelta::minutes(1)).to_rfc3339())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.dispatcher.drain().await;
+    let (request, _) = next(&mut f.runs).await;
+    assert_eq!(request.harness_id, "alpha");
+}
+
+#[tokio::test]
+async fn a_launch_whose_pane_is_not_known_holds_the_goal_for_the_owner() {
+    let f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    // A run that asked the daemon for its pane and recorded no answer before the hub stopped.
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, pane_launch, created_at)
+         VALUES('lost', ?, 1, 'alpha', 'running', 'lost:launch', 'now')",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    f.queue.recover().await.unwrap();
+
+    assert_eq!(run_states(&f.pool, &goal).await, [("alpha".into(), "stopped".into())]);
+    let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(held.run_state, RunState::AwaitingOwner);
 }
 
 #[tokio::test]

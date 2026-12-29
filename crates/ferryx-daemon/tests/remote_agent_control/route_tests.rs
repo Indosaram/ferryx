@@ -360,6 +360,7 @@ async fn fixture() -> ReferenceRouteFixture {
         .as_str()
         .expect("daemonEpoch")
         .to_string();
+    crate::test_support::read_as_idle_agent(&state.agent_events, &session_id);
     ReferenceRouteFixture {
         _root: root,
         server,
