@@ -87,6 +87,7 @@ mod instance_lock_deadline_tests;
 mod live_inventory_paired_tests;
 mod live_relay_apply_tests;
 mod long_poll_ask_tests;
+mod vault_barred_requests_tests;
 #[cfg(feature = "hub")]
 mod paired_fleet_standby_tests;
 #[cfg(unix)]

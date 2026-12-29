@@ -5668,6 +5668,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "ferryx-agent-control-proto",
  "ferryx-agent-detect",
  "ferryx-core",
  "ferryx-daemon-client",

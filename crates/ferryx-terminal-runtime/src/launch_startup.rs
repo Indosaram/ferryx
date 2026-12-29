@@ -11,9 +11,14 @@
 //!   `omo.toml`), `omo`, `omp`, `opencode`, `pi`.
 //! - No explicit idle rule: `droid` (`droid.toml` only matches login/confirmation blockers because
 //!   its logged-in idle and working screens are unverified).
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ferryx_agent_control_proto::{LaunchPermission, LaunchProfile};
+
 pub const AGENT_LAUNCH_UNSUPPORTED: &str = "AGENT_LAUNCH_UNSUPPORTED";
+/// A conversation whose launch profile was retired after going unused.
+pub const LAUNCH_PROFILE_EXPIRED: &str = "LAUNCH_PROFILE_EXPIRED";
 pub const AGENT_NOT_INSTALLED: &str = "AGENT_NOT_INSTALLED";
 
 const MAX_LAUNCH_OPTION_BYTES: usize = 256;
@@ -23,6 +28,96 @@ pub struct AgentLaunchPlan {
     pub agent_id: &'static str,
     pub command: String,
     pub args: Vec<String>,
+}
+
+/// One capability entry from `crates/ferryx-agent-detect/src/launch_capabilities.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentCapabilityEntry {
+    pub supported: bool,
+    pub argv: Vec<String>,
+}
+
+/// Per-agent launch capability record for `LaunchProfile` translation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentLaunchCapabilityRecord {
+    pub per_launch_mcp: AgentCapabilityEntry,
+    pub instructions: AgentCapabilityEntry,
+    pub read_only: AgentCapabilityEntry,
+}
+
+/// Lookup of per-agent launch capabilities. No agent has a record yet, so every profile is
+/// refused. Join point for `crates/ferryx-agent-detect/src/launch_capabilities.json`: replace
+/// this body with the registry's typed lookup.
+pub fn launch_capability_for_agent(_agent_id: &str) -> Option<AgentLaunchCapabilityRecord> {
+    None
+}
+
+/// Translates a [`LaunchProfile`] into CLI arguments for `agent_id` using `capability`.
+/// An agent without a capability record, and any request the record does not mark supported,
+/// is refused with [`AGENT_LAUNCH_UNSUPPORTED`].
+pub fn translate_launch_profile(
+    agent_id: &str,
+    profile: &LaunchProfile,
+    capability: Option<&AgentLaunchCapabilityRecord>,
+    mcp_config_path: Option<&Path>,
+) -> Result<Vec<String>, &'static str> {
+    let capability = capability.ok_or(AGENT_LAUNCH_UNSUPPORTED)?;
+    validate_profile_env(&profile.env)?;
+    let mut args = Vec::new();
+    if let Some(instructions_file) = profile.instructions_file.as_deref() {
+        if !capability.instructions.supported
+            || !Path::new(instructions_file).is_absolute()
+            || instructions_file.chars().any(char::is_control)
+        {
+            return Err(AGENT_LAUNCH_UNSUPPORTED);
+        }
+        args.extend(capability.instructions.argv.iter().cloned());
+        args.push(instructions_file.to_string());
+    }
+    if !profile.mcp_servers.is_empty() {
+        if !capability.per_launch_mcp.supported {
+            return Err(AGENT_LAUNCH_UNSUPPORTED);
+        }
+        for server in &profile.mcp_servers {
+            if server.name.trim().is_empty() || server.command.trim().is_empty() {
+                return Err(AGENT_LAUNCH_UNSUPPORTED);
+            }
+        }
+        let path = mcp_config_path.ok_or(AGENT_LAUNCH_UNSUPPORTED)?;
+        args.extend(capability.per_launch_mcp.argv.iter().cloned());
+        args.push(path.to_string_lossy().into_owned());
+    }
+    match profile.permission {
+        None => {}
+        Some(LaunchPermission::ReadOnly) => {
+            if !capability.read_only.supported {
+                return Err(AGENT_LAUNCH_UNSUPPORTED);
+            }
+            args.extend(capability.read_only.argv.iter().cloned());
+        }
+        Some(mode) => {
+            let plan = resolve_agent_launch_plan(agent_id, None, None, Some(mode.as_str()))?;
+            args.extend(plan.args);
+        }
+    }
+    Ok(args)
+}
+
+/// A profile may not set the variables Ferryx itself owns: that would hand a pane a vault
+/// rendezvous or an identity it was not given.
+fn validate_profile_env(env: &BTreeMap<String, String>) -> Result<(), &'static str> {
+    let refused = env.iter().any(|(key, value)| {
+        let upper = key.to_ascii_uppercase();
+        key.is_empty()
+            || key.contains(['=', '\0'])
+            || value.contains('\0')
+            || upper.starts_with("FERRYX_")
+            || upper.starts_with("KEYFERRYX_")
+    });
+    if refused {
+        return Err(AGENT_LAUNCH_UNSUPPORTED);
+    }
+    Ok(())
 }
 
 fn validate_option_value(raw: &str) -> Result<&str, &'static str> {
@@ -291,6 +386,90 @@ pub fn is_launch_command_installed_in(command: &str, search_paths: &[PathBuf]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile() -> LaunchProfile {
+        LaunchProfile {
+            role: ferryx_agent_control_proto::LaunchRole::Worker,
+            instructions_file: Some(
+                std::env::temp_dir()
+                    .join("instructions.md")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            mcp_servers: vec![ferryx_agent_control_proto::LaunchMcpServer {
+                name: "core".into(),
+                command: "core-mcp".into(),
+                args: vec!["--token=secret".into()],
+                env: BTreeMap::from([("CORE_TOKEN".into(), "secret".into())]),
+            }],
+            permission: Some(LaunchPermission::ReadOnly),
+            env: BTreeMap::new(),
+            vault: false,
+        }
+    }
+
+    fn capability(flags: [&str; 3]) -> AgentLaunchCapabilityRecord {
+        let entry = |flag: &str| AgentCapabilityEntry {
+            supported: true,
+            argv: vec![flag.to_string()],
+        };
+        AgentLaunchCapabilityRecord {
+            instructions: entry(flags[0]),
+            per_launch_mcp: entry(flags[1]),
+            read_only: entry(flags[2]),
+        }
+    }
+
+    #[test]
+    fn profile_argv_follows_each_agents_record_and_holds_no_secret() {
+        let profile = profile();
+        let instructions = profile.instructions_file.clone().unwrap();
+        let mcp = Path::new("mcp.json");
+        for (agent, flags) in [
+            ("claude", ["--append-file", "--mcp-config", "--plan"]),
+            ("codex", ["-i", "-m", "--sandbox-ro"]),
+            ("omo", ["--system", "--mcp", "--ro"]),
+            ("maho", ["--system", "--mcp", "--ro"]),
+        ] {
+            let args =
+                translate_launch_profile(agent, &profile, Some(&capability(flags)), Some(mcp))
+                    .unwrap();
+            assert_eq!(
+                args,
+                [flags[0], instructions.as_str(), flags[1], "mcp.json", flags[2]]
+            );
+            assert!(!args.iter().any(|arg| arg.contains("secret")));
+        }
+    }
+
+    #[test]
+    fn profile_is_refused_without_a_record_or_a_supported_capability() {
+        let profile = profile();
+        let mcp = Path::new("mcp.json");
+        assert_eq!(
+            translate_launch_profile("claude", &profile, None, Some(mcp)),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
+        let mut record = capability(["-a", "-b", "-c"]);
+        record.read_only.supported = false;
+        assert_eq!(
+            translate_launch_profile("claude", &profile, Some(&record), Some(mcp)),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
+        let mut vault_env = profile;
+        vault_env
+            .env
+            .insert("KEYFERRYX_SOCKET".into(), "stolen".into());
+        assert_eq!(
+            translate_launch_profile(
+                "claude",
+                &vault_env,
+                Some(&capability(["-a", "-b", "-c"])),
+                Some(mcp)
+            ),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
+    }
 
     #[test]
     fn claude_flags_match_confirmed_cli_contract() {

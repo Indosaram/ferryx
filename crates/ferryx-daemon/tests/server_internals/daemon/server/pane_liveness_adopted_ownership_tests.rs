@@ -28,6 +28,7 @@ fn owner_record(workspace_id: &str, worktree: Option<WorktreeIdentity>) -> Store
             startup: None,
             requested_session_id: None,
         },
+        launch_profile: None,
     }
 }
 

@@ -179,6 +179,114 @@ pub struct NextActionHint {
     pub suggested_command: Option<String>,
 }
 
+/// Role of a launched agent pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchRole {
+    Supervisor,
+    Channel,
+    Worker,
+    Job,
+}
+
+/// Permission mode for a launched agent pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchPermission {
+    Supervised,
+    #[serde(rename = "auto-accept-edits")]
+    AutoAcceptEdits,
+    Auto,
+    #[serde(rename = "full-access")]
+    FullAccess,
+    ReadOnly,
+}
+
+impl LaunchPermission {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supervised => "supervised",
+            Self::AutoAcceptEdits => "auto-accept-edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full-access",
+            Self::ReadOnly => "readOnly",
+        }
+    }
+}
+
+/// Per-launch MCP server entry passed in [`LaunchProfile`].
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchMcpServer {
+    pub name: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// Arguments and environment values can carry secrets, so they never reach a log.
+impl std::fmt::Debug for LaunchMcpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchMcpServer")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args.len())
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Optional launch profile for an agent pane, stored and reapplied on resume.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchProfile {
+    pub role: LaunchRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<LaunchMcpServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<LaunchPermission>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub vault: bool,
+}
+
+impl std::fmt::Debug for LaunchProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchProfile")
+            .field("role", &self.role)
+            .field("instructions_file", &self.instructions_file)
+            .field("mcp_servers", &self.mcp_servers)
+            .field("permission", &self.permission)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("vault", &self.vault)
+            .finish()
+    }
+}
+
+impl LaunchProfile {
+    /// The profile without any value that may be a secret, for stored metadata, inventory and
+    /// request comparison: names stay, MCP arguments and every environment value are blanked.
+    pub fn redacted(&self) -> Self {
+        let mut profile = self.clone();
+        for value in profile.env.values_mut() {
+            value.clear();
+        }
+        for server in &mut profile.mcp_servers {
+            server.args.iter_mut().for_each(String::clear);
+            server.env.values_mut().for_each(String::clear);
+        }
+        profile
+    }
+}
+
+/// Refusal of a launch profile that did not come from this computer's owner or hub.
+pub const LAUNCH_PROFILE_REMOTE_REFUSED_CODE: &str = "LAUNCH_PROFILE_REMOTE_REFUSED";
+
 /// One control operation, carried inside `DaemonRequest::AgentControl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -282,6 +390,8 @@ pub enum AgentControlOp {
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<LaunchProfile>,
         request_id: String,
     },
     /// An agent's question to the person, recorded in the inbox. Allowed while the machine's
@@ -835,6 +945,7 @@ mod tests {
             command: None,
             args: Vec::new(),
             request_id: "r".into(),
+            profile: None,
         };
         assert_eq!(
             required_capability(&op, None),

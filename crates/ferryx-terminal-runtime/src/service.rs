@@ -729,6 +729,7 @@ impl TerminalService {
                 registry.remove(&session_id);
             }
         });
+        lifecycle_rx
     }
 
     /// Whether `session_id` is served by the keeper rather than by a master this process holds.
@@ -1373,7 +1374,8 @@ impl TerminalService {
         &self,
         session_id: String,
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    ) {
+    ) -> watch::Receiver<()> {
+        let (lifecycle_tx, lifecycle_rx) = watch::channel(());
         // The imported mirror was seeded muted; from here on it answers like a fresh session.
         self.output_hub.enable_program_status(&session_id);
         self.output_hub.enable_daemon_query_replies(&session_id);
@@ -1382,6 +1384,7 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         ferryx_foundation::task::spawn(async move {
+            let _lifecycle_tx = lifecycle_tx;
             pump_output(
                 &reply_service,
                 &session_id,

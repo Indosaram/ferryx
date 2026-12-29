@@ -771,6 +771,7 @@ fn spawn_claims_collide_on_request_requested_id_and_conversation() {
                 None => TerminalStartup::AgentResume {
                     agent_type: agent.into(),
                     provider_session,
+                    profile: None,
                 },
                 Some(mode) => TerminalStartup::AgentContinue {
                     agent_type: agent.into(),
@@ -827,6 +828,7 @@ fn session_meta_table_indexes_sessions_by_request() {
             startup: None,
             requested_session_id: None,
         },
+        launch_profile: None,
     };
     let mut table = SessionMetaTable::default();
     table.insert("a".into(), meta("r1"));

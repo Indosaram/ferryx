@@ -878,6 +878,7 @@ pub async fn agent_spawn<L: DaemonLifecycle>(
             command: None,
             args: Vec::new(),
             request_id: args.request_id,
+            profile: None,
         },
         host_id: None,
         // The owner's own hand-off: never a supervisor request, so it carries no lease fence.

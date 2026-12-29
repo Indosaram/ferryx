@@ -4726,6 +4726,7 @@ fn spawn_op(
         command: Some(command),
         args,
         request_id: request_id.to_string(),
+        profile: None,
     }
 }
 
@@ -4745,6 +4746,71 @@ async fn finish(server: &crate::daemon::server::DaemonServer, outcome: std::thre
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+fn with_worker_profile(mut op: AgentControlOp) -> AgentControlOp {
+    if let AgentControlOp::Spawn { profile, .. } = &mut op {
+        *profile = Some(ferryx_agent_control_proto::LaunchProfile {
+            role: ferryx_agent_control_proto::LaunchRole::Worker,
+            instructions_file: None,
+            mcp_servers: Vec::new(),
+            permission: None,
+            env: Default::default(),
+            vault: false,
+        });
+    }
+    op
+}
+
+#[tokio::test]
+async fn a_profile_for_an_agent_without_a_record_is_refused_before_a_pane_exists() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    let binary = std::path::Path::new(&cwd).join(if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    });
+    std::fs::write(&binary, b"").expect("stand-in agent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let mut op = with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "no-record"));
+    if let AgentControlOp::Spawn { command, args, .. } = &mut op {
+        *command = Some(binary.to_string_lossy().into_owned());
+        args.clear();
+    }
+
+    let error = handle(server.remote_state(), op)
+        .await
+        .expect_err("no capability record");
+
+    assert_eq!(control_wire_code(&error), "AGENT_LAUNCH_UNSUPPORTED");
+    assert!(server
+        .remote_state()
+        .session_backend
+        .list_sessions()
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_device_cannot_spawn_with_a_launch_profile() {
+    let (_root, server, cwd) = spawn_fixture().await;
+    let op = with_worker_profile(spawn_op(&cwd, None, Some("spawn-ws"), "device-profile"));
+
+    let error = handle_as(server.remote_state(), op, "device-1", None)
+        .await
+        .expect_err("a device sets no profile");
+
+    assert_eq!(control_wire_code(&error), "LAUNCH_PROFILE_REMOTE_REFUSED");
+    assert!(server
+        .remote_state()
+        .session_backend
+        .list_sessions()
+        .await
+        .is_empty());
 }
 
 #[tokio::test]

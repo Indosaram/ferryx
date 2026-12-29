@@ -30,6 +30,7 @@ async fn test_spawn_startup_command_omo() {
             id: "fake-test-session".to_string(),
             transcript_path: None,
         },
+        profile: None,
     };
     let cmd = ferryx_terminal::shell::resolve_startup_command(None, Some(&startup))
         .expect("resolve startup command");

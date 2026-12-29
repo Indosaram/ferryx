@@ -40,6 +40,8 @@ pub mod keeper_launchd;
 pub mod keeper_session;
 #[cfg(target_os = "macos")]
 pub mod keeper_startup;
+pub mod launch_profiles;
+pub mod vault_gate;
 pub mod launchd;
 pub use ferryx_foundation::logging;
 pub mod mail_service;

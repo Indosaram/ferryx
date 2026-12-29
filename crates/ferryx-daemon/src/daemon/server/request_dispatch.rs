@@ -100,6 +100,48 @@ impl DaemonServer {
             .await
     }
 
+    /// The requests a vault-off pane may make: its own agent hooks, asks and mail, reading the
+    /// session list, spawning children (vault-off themselves) and driving vault-off panes.
+    pub fn open_to_vault_barred(&self, request: &DaemonRequest) -> bool {
+        use crate::agent_control::AgentControlOp as Op;
+        let barred = |id: &str| self.session_service.launch_profile_store().is_barred(id);
+        match request {
+            DaemonRequest::Handshake { .. }
+            | DaemonRequest::Ping
+            | DaemonRequest::GetCapabilities
+            | DaemonRequest::Spawn { .. }
+            | DaemonRequest::SpawnOperationStatus { .. }
+            | DaemonRequest::CancelSpawnOperation { .. }
+            | DaemonRequest::ListSessions
+            | DaemonRequest::ListSessionSummaries
+            | DaemonRequest::DescribeLiveSessions
+            | DaemonRequest::DirectPathStatus
+            | DaemonRequest::AgentMemoryBlock { .. }
+            | DaemonRequest::Mail { .. }
+            | DaemonRequest::Browser { .. }
+            | DaemonRequest::WorkloadWindowAcquire { .. }
+            | DaemonRequest::WorkloadWindowRelease { .. } => true,
+            DaemonRequest::AgentControl {
+                host_id: None,
+                request,
+                ..
+            } => match request {
+                Op::List
+                | Op::Read { .. }
+                | Op::Wait { .. }
+                | Op::WaitMulti { .. }
+                | Op::Spawn { .. }
+                | Op::Ask(_) => true,
+                Op::Send { session_id, .. }
+                | Op::Deliver { session_id, .. }
+                | Op::Answer { session_id, .. }
+                | Op::Stop { session_id, .. } => barred(session_id),
+                _ => false,
+            },
+            _ => request_session_id(request).is_some_and(barred),
+        }
+    }
+
     pub(super) async fn handle_client_on_transport<S>(
         self: &Arc<Self>,
         stream: S,
@@ -121,6 +163,7 @@ impl DaemonServer {
         // awareness (`SetAppSeen(Aware)`) before opening `SubscribeRemoteEvents`. An attached
         // desktop that never announced lock support counts as `Old` regardless of bundled version.
         let mut announced_profile_lock = false;
+        let mut vault_barred = None;
         // Set once the connection has presented this boot's transport token. Unix inherits the
         // socket's ownership boundary and never needs the check.
         #[cfg(not(unix))]
@@ -251,7 +294,26 @@ impl DaemonServer {
                         }
                         _ => None,
                     };
-                    let peer_refusal = if owner_decision {
+                    // A vault-off pane gets only what an agent needs for its own work: anything
+                    // else could type into a permitted pane, read its screen or hand this pane
+                    // a credential. A connection's process does not change, so it is read once.
+                    let barred = match vault_barred {
+                        Some(barred) => barred,
+                        None => {
+                            let barred = self.peer_is_vault_barred(origin).await;
+                            vault_barred = Some(barred);
+                            barred
+                        }
+                    };
+                    let vault_refused = barred
+                        && matches!(req.as_ref(), Ok(request) if !self.open_to_vault_barred(request));
+                    let peer_refusal = if vault_refused {
+                        Some(DaemonResponse::Error {
+                            code: Some("denied".into()),
+                            message: "a pane whose vault is off may not make this request".into(),
+                            details: None,
+                        })
+                    } else if owner_decision {
                         self.supervisor_peer_refusal(origin).await.map(|message| DaemonResponse::Error {
                             code: Some(crate::daemon::supervisor_peer::FORBIDDEN.into()),
                             message,
@@ -1113,14 +1175,18 @@ impl DaemonServer {
                             }
                         }
                     } else {
-                    let res = Box::pin(self.session_service.handle_spawn_requested(
+                    let spawn = Box::pin(self.session_service.handle_spawn_requested(
                         &client_request_id,
                         &workspace_id,
                         crate::daemon::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
                         startup,
                         requested_session_id,
-                    ))
-                    .await;
+                    ));
+                    let res = if barred {
+                        crate::daemon::session_service::VAULT_BARRED_CALLER.scope((), spawn).await
+                    } else {
+                        spawn.await
+                    };
                     match res {
                         Ok(session_id) => match self.handle_describe_session(&session_id) {
                             DaemonResponse::DescribeSessionOk { session, .. } => {
@@ -3535,6 +3601,16 @@ impl DaemonServer {
                                     }
                                 }
                             }
+                        }
+                    };
+                    // A pane spawned on a vault-off pane's behalf is vault-off too.
+                    let serve = async {
+                        if barred {
+                            crate::daemon::session_service::VAULT_BARRED_CALLER
+                                .scope((), serve)
+                                .await
+                        } else {
+                            serve.await
                         }
                     };
                     if long_poll_ask {

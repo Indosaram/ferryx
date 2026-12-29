@@ -5875,6 +5875,7 @@ mod tests {
                             id: "claude-session-123".to_string(),
                             transcript_path: Some("/path/to/transcript.json".to_string()),
                         },
+                        profile: None,
                     }
                 );
             }
@@ -5888,6 +5889,7 @@ mod tests {
             command: "claude".to_string(),
             args: vec!["--model".to_string(), "opus".to_string()],
             account_id: None,
+            profile: None,
         };
         let json = serde_json::to_value(&launch).expect("serialize agent launch");
         assert_eq!(

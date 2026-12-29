@@ -142,6 +142,34 @@ impl DaemonServer {
         .unwrap_or_else(|error| Some(format!("the peer check failed: {error}")))
     }
 
+    /// The vault's view of this daemon's panes, for the agent surface and the control socket.
+    pub(super) fn vault_gate(&self) -> crate::daemon::vault_gate::DaemonVaultGate {
+        crate::daemon::vault_gate::DaemonVaultGate {
+            terminal_service: Arc::clone(&self.terminal_service),
+            session_metadata: Arc::clone(&self.session_service.session_metadata),
+            launch_profiles: self.session_service.launch_profile_store(),
+            barred_spawns: self.vault.barred_spawns(),
+        }
+    }
+
+    /// Whether the process behind this control connection runs in a vault-off pane. A peer
+    /// the daemon cannot identify is not one: paired and relay frames have no local process.
+    pub(super) async fn peer_is_vault_barred(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+    ) -> bool {
+        use crate::daemon::supervisor_peer::PeerOrigin;
+        if !matches!(origin, PeerOrigin::Process(_)) {
+            return false;
+        }
+        let gate = self.vault_gate();
+        ferryx_foundation::task::spawn_blocking(move || {
+            gate.standing(origin, None) == ferryx_vault::peer_gate::PeerStanding::Barred
+        })
+        .await
+        .unwrap_or(true)
+    }
+
     /// Raw daemon frames admitted over a paired/relay connection must never acquire
     /// the owner socket's tunnel capability, even when the daemon also serves UDS.
     pub async fn handle_paired_client<S>(self: Arc<Self>, stream: S)

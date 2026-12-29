@@ -716,6 +716,11 @@ impl AgentStateHub {
         state
     }
 
+    /// Every session's updates, for a daemon-wide reader that keeps no snapshot.
+    pub fn subscribe_all(&self) -> broadcast::Receiver<AgentStateUpdate> {
+        self.tx.subscribe()
+    }
+
     /// The session's state as readers may act on it. An identity known only from the launch
     /// arguments is left out: the agent may have left that conversation, and a client can hold
     /// the newer one. [`Self::launch_argv_session`] and subscribers get it as what it is.
