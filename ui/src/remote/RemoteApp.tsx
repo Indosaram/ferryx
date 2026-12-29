@@ -2272,8 +2272,8 @@ export const RemoteHostConnection: React.FC<{
     if (host) remoteHostStore.upsertHost({ ...host, deviceToken: fresh });
     setToken((current) => (current === previous ? fresh : current));
   }), [hostId]);
-  const [model, setModel] = useState<RemoteWorkspaceModel>(EMPTY_MODEL);
-  const modelRef = useRef(model);
+  const [publishedModel, setModel] = useState<RemoteWorkspaceModel>(EMPTY_MODEL);
+  const modelRef = useRef(publishedModel);
   /** The session opened on this phone, including continuation, kept over desktop refreshes. */
   const localSessionRef = useRef<{ workspaceId: string; tabId: string; terminal: RemoteTerminalItem } | null>(null);
   /** Direct-mode freshly launched pane kept over early /workspace/state refreshes before desktop adoption. */
@@ -2287,7 +2287,7 @@ export const RemoteHostConnection: React.FC<{
   // Set by every user-driven selection that names a session or tab: the read-only
   // desktop-context sync must never replace an independently chosen session.
   const independentSessionRef = useRef(false);
-  modelRef.current = model;
+  modelRef.current = publishedModel;
   const [pending, setPending] = useState<RemoteContextOption | null>(null);
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -2746,7 +2746,35 @@ export const RemoteHostConnection: React.FC<{
   const directHostRowsRef = useRef(directHostRows);
   /** A direct connection's pick of a held pane. `desktop` is where the desktop stood when it was
       made (or since it reached the pane), so a later report elsewhere means it moved on. */
-  const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string } | null>(null);
+  const [heldPick, setHeldPick] = useState<{ sessionId: string; tabId: string | null; desktop: string;
+    place: { workspaceId: string; worktreeSlug: string | null; worktreeLabel: string | null; worktreePath: string | null } } | null>(null);
+  /** What this device shows. With no desktop window the owner's context stays where it was, so a
+      held pick names the project itself: the header, the tab strip and New terminal follow it. */
+  const model = useMemo<RemoteWorkspaceModel>(() => {
+    if (!heldPick || publishedModel.context.activeTabId) return publishedModel;
+    const { workspaceId, worktreeSlug, worktreeLabel, worktreePath } = heldPick.place;
+    const entries = directHostRows?.inventory.entries ?? [];
+    const entry = entries.find((row) => row.sessionId === heldPick.sessionId);
+    return {
+      ...publishedModel,
+      context: {
+        ...publishedModel.context,
+        workspaceId,
+        worktreeSlug,
+        worktreeLabel,
+        worktreePath,
+        daemonEpoch: entry?.daemonEpoch ?? publishedModel.context.daemonEpoch,
+        activeTerminal: {
+          sessionId: heldPick.sessionId,
+          running: entry?.running ?? false,
+          title: entry?.title ?? "Terminal",
+          workspaceId,
+          worktreeLabel,
+        },
+        terminalTabs: machineTabsFromInventory(entries, workspaceId, worktreeSlug, worktreeLabel, { worktreePath }),
+      },
+    };
+  }, [directHostRows, heldPick, publishedModel]);
   const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
   /** The pane being retried, under its current id. */
   const paneRetryInFlightRef = useRef<string | null>(null);
@@ -4249,8 +4277,8 @@ export const RemoteHostConnection: React.FC<{
     const attemptIsCurrent = () => pendingSelectionRef.current === option || lateSelectionRef.current === option;
     setCreationError(null);
     creationSessionsRef.current = createTerminal ? new Set([
-      ...(model.context.terminalTabs?.flatMap((tab) => tab.sessionId ? [tab.sessionId] : []) ?? []),
-      ...(model.context.activeTerminal ? [model.context.activeTerminal.sessionId] : []),
+      ...(modelRef.current.context.terminalTabs?.flatMap((tab) => tab.sessionId ? [tab.sessionId] : []) ?? []),
+      ...(modelRef.current.context.activeTerminal ? [modelRef.current.context.activeTerminal.sessionId] : []),
     ]) : null;
     pendingSelectionRef.current = option;
     selectionRequestAcceptedRef.current = false;
@@ -4878,6 +4906,12 @@ export const RemoteHostConnection: React.FC<{
         tabId: requestedOption.tabId
           ?? model.context.terminalTabs?.find((tab) => tab.sessionId === held.sessionId)?.id ?? null,
         desktop: JSON.stringify([model.context.activeTabId ?? null, model.context.activeTerminal?.sessionId ?? null]),
+        place: {
+          workspaceId: held.workspaceId,
+          worktreeSlug: held.worktreeSlug,
+          worktreeLabel: held.worktreeLabel ?? requestedOption.worktreeLabel ?? null,
+          worktreePath: held.worktreeSlug ? null : requestedOption.worktreePath ?? null,
+        },
       });
       setOptimisticSessionId(null);
       void remoteFetch(transportBaseUrl, "/api/v1/workspace/select", {

@@ -491,6 +491,21 @@ it("opens a tapped worktree's held pane with no desktop", async () => {
   await screen.findByRole("button", { name: "Retry" });
 });
 
+it("names the project of a pane picked with no desktop and starts the next terminal there", async () => {
+  const { pickFromSheet } = await openWithoutDesktop();
+  await pickFromSheet("s-away");
+  await screen.findByRole("button", { name: "Retry" });
+
+  expect(screen.getByRole("button", { name: "Change workspace context" }).textContent).toContain("fix");
+  await act(async () => { screen.getByRole("button", { name: "New terminal tab" }).click(); });
+
+  const created = vi.mocked(fetch).mock.calls.flatMap(([, init]) => {
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
+    return body.createTerminal === true ? [body] : [];
+  });
+  expect(created).toEqual([expect.objectContaining({ workspaceId: "ws-other", worktreeSlug: "fix" })]);
+});
+
 async function findDrawerRow(workspaceId: string, slug: string) {
   await act(async () => { screen.getByRole("button", { name: "Change workspace context" }).click(); });
   return findSidebarRow(workspaceId, slug);
