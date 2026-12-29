@@ -128,7 +128,9 @@ mod tests {
                 .unwrap();
             assert!(matches!(held, Admission::Held(_)), "{held:?}");
         }
-        let refused = admit(&pool, OWNER, work("m3", Origin::Person)).await.unwrap();
+        let refused = admit(&pool, OWNER, work("m3", Origin::Person))
+            .await
+            .unwrap();
         assert!(matches!(refused, Admission::Refused(_)), "{refused:?}");
         let gate: Vec<(String, String)> =
             sqlx::query_as("SELECT decision, source FROM report_suppressions")
@@ -146,7 +148,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ready(&pool).await.unwrap(), ["m1", "m2"]);
-        let started = admit(&pool, OWNER, work("m1", Origin::Internal)).await.unwrap();
+        let started = admit(&pool, OWNER, work("m1", Origin::Internal))
+            .await
+            .unwrap();
         assert_eq!(started, Admission::Start);
         forget(&pool, "m2").await.unwrap();
         assert!(ready(&pool).await.unwrap().is_empty());
@@ -156,7 +160,9 @@ mod tests {
         usage_limits::record_turn(&pool, "again", None, Some(2))
             .await
             .unwrap();
-        admit(&pool, OWNER, work("m4", Origin::Internal)).await.unwrap();
+        admit(&pool, OWNER, work("m4", Origin::Internal))
+            .await
+            .unwrap();
         assert_eq!(told(&pool).await, 2);
         pool.close().await;
         std::fs::remove_dir_all(folder).unwrap();

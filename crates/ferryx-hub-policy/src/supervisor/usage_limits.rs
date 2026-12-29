@@ -194,7 +194,7 @@ async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
                 told_key: format!("{WARNED_PREFIX}day:held:{}", day_start(now).to_rfc3339()),
                 why: format!("the daily usage limit is reached ({used} of {max} tokens{unknown})"),
                 held_line: crate::locale::text(
-                    &format!("오늘 사용량이 {used}/{max} 토큰으로 한도에 닿아 새 작업을 잠시 멈췄습니다. 한도가 풀리면 이어서 실행합니다."),
+                    &format!("오늘 사용량이 {used}/{max} 토큰으로 한도에 닿아 새 작업을 잠시 멈췄습니다. 한도가 풀리면 이어서 실행됩니다."),
                     &format!("Today's usage is {used} of {max} tokens, at the limit, so background work waits. It runs when the limit resets."),
                 ),
             }));
@@ -208,7 +208,7 @@ async fn reached(pool: &SqlitePool, goal_id: &str) -> Result<Option<Reached>> {
                 told_key: format!("{WARNED_PREFIX}goal:held:{root}"),
                 why: format!("this task's usage limit is reached ({used} of {max} tokens)"),
                 held_line: crate::locale::text(
-                    &format!("작업 {root}의 사용량이 {used}/{max} 토큰으로 한도에 닿아 이 작업을 잠시 멈췄습니다. 한도를 올리면 이어서 실행합니다."),
+                    &format!("작업 {root}의 사용량이 {used}/{max} 토큰으로 한도에 닿아 이 작업을 잠시 멈췄습니다. 한도를 올리면 이어서 실행됩니다."),
                     &format!("Task {root} has used {used} of {max} tokens, at its limit, so it waits. It runs when the limit is raised."),
                 ),
             }));
@@ -336,8 +336,12 @@ mod tests {
     #[tokio::test]
     async fn a_turn_is_recorded_once_and_unknown_usage_is_never_zero() {
         let pool = pool().await;
-        record_turn(&pool, "m1", Some("child"), Some(40)).await.unwrap();
-        record_turn(&pool, "m1", Some("child"), Some(40)).await.unwrap();
+        record_turn(&pool, "m1", Some("child"), Some(40))
+            .await
+            .unwrap();
+        record_turn(&pool, "m1", Some("child"), Some(40))
+            .await
+            .unwrap();
         record_turn(&pool, "m1", Some("child"), None).await.unwrap();
         record_turn(&pool, "m2", None, None).await.unwrap();
         record_turn(&pool, "m2", None, None).await.unwrap();
@@ -357,6 +361,27 @@ mod tests {
         record_turn(&pool, "m2", None, Some(9)).await.unwrap();
         assert_eq!(used_today(&pool, Utc::now()).await.unwrap(), 45);
         assert_eq!(unknown_runs_today(&pool, Utc::now()).await.unwrap(), 0);
+    }
+
+    /// The report gate keeps a line that reads as working narration to itself, and the owner
+    /// would then never hear that work is held.
+    #[tokio::test]
+    async fn held_lines_are_ones_the_gate_posts_in_either_language() {
+        use crate::locale::OwnerLocale;
+        for owner in [OwnerLocale::korean(), OwnerLocale::english_utc()] {
+            crate::locale::scope(owner, async {
+                let pool = pool().await;
+                set_limit(&pool, Scope::Goal, Some(1)).await.unwrap();
+                run(&pool, "r1", "parent", 1).await;
+                let by_goal = reached(&pool, "parent").await.unwrap().unwrap();
+                set_limit(&pool, Scope::Day, Some(1)).await.unwrap();
+                let by_day = reached(&pool, "parent").await.unwrap().unwrap();
+                for line in [by_goal.held_line, by_day.held_line] {
+                    assert!(!crate::report_gate::is_leak(&line), "{line}");
+                }
+            })
+            .await;
+        }
     }
 
     #[tokio::test]
