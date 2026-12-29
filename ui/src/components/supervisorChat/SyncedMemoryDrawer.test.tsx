@@ -2,26 +2,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
-import { polledChatTransport } from "../../lib/supervisorDesktopBot";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
-import type { ChatOp, CoreHarnessView, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
+import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import type { VoiceCallPort } from "../../lib/voiceCall";
-import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
-import { keepUnconfirmed, revokeDrafts, saveDraft } from "../../remote/chat/composer/draftStorage";
-import { RuntimeStampPill } from "./RuntimeStampPill";
+import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
 const drawn = vi.hoisted(() => ({ stamps: 0 }));
-vi.mock("./RuntimeStampPill", async (importOriginal) => {
-  const original = await importOriginal<typeof import("./RuntimeStampPill")>();
-  return {
-    ...original,
-    RuntimeStampPill: (props: Parameters<typeof original.RuntimeStampPill>[0]) => {
-      drawn.stamps += 1;
-      return original.RuntimeStampPill(props);
-    },
-  };
-});
 
 const AT = "2026-12-16T00:00:00Z";
 
@@ -31,34 +18,7 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-const STAMP: RuntimeStamp = {
-  stampId: "stamp-1",
-  threadId: "thr-a",
-  turnId: "turn-a2",
-  harnessId: "claude",
-  harnessKind: "claude_code",
-  cliBinary: "claude",
-  cliVersion: "2.1.0",
-  model: "claude-sonnet-5",
-  hostId: "mac-studio",
-  byok: { provider: "anthropic", envVar: "ANTHROPIC_API_KEY", configured: true },
-  permissionMode: "supervised",
-  workspacePath: null,
-  createdAt: AT,
-};
 
-function turn(overrides: Partial<SupervisorTurn> & Pick<SupervisorTurn, "turnId" | "threadId" | "role" | "content">): SupervisorTurn {
-  return {
-    status: "completed",
-    stampId: null,
-    stamp: null,
-    recalledMemoryIds: [],
-    durationMs: null,
-    error: null,
-    createdAt: AT,
-    ...overrides,
-  };
-}
 
 function memory(memoryId: string, content: string, editedByUser = false): SyncedMemory {
   return {
@@ -99,76 +59,15 @@ async function openMemoryWith(sync: MemorySync | undefined) {
   await screen.findByTestId(sync ? "memory-sync" : "memory-empty");
 }
 
-function outboxEntry(requestId: string, state: "queued" | "failed", lastError?: string): OutboxEntry {
-  return {
-    requestId,
-    threadId: "thr-a",
-    prompt: `prompt ${requestId}`,
-    originMachineId: "mach-fake",
-    createdAt: AT,
-    state,
-    ...(lastError ? { lastError } : {}),
-  };
-}
 
 async function seedThread(fake: FakeChatTransport, threadId: string, title: string, parentThreadId?: string) {
   await fake.run({ op: "createThread", input: { threadId, title, ...(parentThreadId ? { parentThreadId } : {}) } });
   fake.calls.splice(0);
 }
 
-function sends(fake: FakeChatTransport) {
-  return fake.calls.filter((op): op is Extract<ChatOp, { op: "sendTurn" }> => op.op === "sendTurn");
-}
 
-function harnessView(id: string, name: string, defaultModel: string, models: HarnessView["models"]): HarnessView {
-  return {
-    id,
-    name,
-    label: name,
-    kind: id === "codex" ? "codex" : "claude_code",
-    command: id,
-    args: [],
-    defaultModel,
-    models,
-    byok: { provider: null, envVar: null, configured: false },
-    permissionMode: "supervised",
-    enabled: true,
-    available: true,
-    createdAt: AT,
-    updatedAt: AT,
-  };
-}
 
-function typeAndSend(text: string) {
-  fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: text } });
-  fireEvent.click(screen.getByTestId("chat-send"));
-}
 
-function fakeVoicePort(transcript: string): VoiceCallPort {
-  return {
-    status: vi.fn(async () => ({
-      available: true,
-      reason: null,
-      sttModel: "whisper-1",
-      ttsModel: "tts-1",
-      sttSource: "key" as const,
-      speakAvailable: false,
-      speakReason: null,
-      ttsVoice: "alloy",
-      sampleRate: 24_000,
-      channels: 1,
-      maxUtteranceMs: 30_000,
-      minSpeechMs: 400,
-      silenceMs: 700,
-    })),
-    record: vi.fn(async () => "UklGRg=="),
-    stopRecording: vi.fn(),
-    transcribe: vi.fn(async () => transcript),
-    speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
-    play: vi.fn(async () => undefined),
-    stopPlayback: vi.fn(),
-  };
-}
 
 describe("synced memory from the chat header", () => {
   it("searches memories, forgets one and refreshes on memoryChanged", async () => {
@@ -287,12 +186,7 @@ describe("synced memory from the chat header", () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");
     render(
-      <SupervisorChatSurface
-        client={createSupervisorChatClient(fake)}
-        variant="desktop"
-       
-        projectBinding="ferryx"
-      />,
+      <SyncedMemoryDrawer client={createSupervisorChatClient(fake)} open onOpenChange={() => undefined} threadId={null} variant="desktop" projectBinding="ferryx" />,
     );
 
     fireEvent.click(await screen.findByTestId("chat-memory-button"));
