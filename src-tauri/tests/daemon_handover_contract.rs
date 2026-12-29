@@ -151,6 +151,7 @@ impl TestDaemonClient {
         let resp = self
             .send_request(&DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                purpose: Default::default(),
             })
             .await?;
         match resp {

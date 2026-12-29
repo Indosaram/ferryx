@@ -4,7 +4,7 @@ use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::{RemoteGatewayConfig, RemoteNetworkMode};
 use crate::session::PersistedWorkspaceSession;
 use crate::terminal::output_hub::ReplayGap;
-use crate::terminal::TerminalSignal;
+use crate::terminal::{ClosePurpose, TerminalSignal};
 use crate::worktree::WorktreeIdentity;
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -971,6 +971,10 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     Close {
         session_id: String,
+        /// A stop of the pane's work also ends its process tree. Left out for an ordinary close,
+        /// so an older daemon, which ignores the field, reads the same request.
+        #[serde(default, skip_serializing_if = "ClosePurpose::is_pane")]
+        purpose: ClosePurpose,
     },
     #[serde(rename_all = "camelCase")]
     Hibernate {

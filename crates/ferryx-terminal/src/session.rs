@@ -519,6 +519,24 @@ pub enum TerminalSignal {
     Continue,
 }
 
+/// Why a pane is closed. Only a stop of the work in it (the supervisor's Stop, Stop everything, a
+/// worker or scheduled-job stop) ends what the pane's program started outside its own process
+/// group and terminal session. A pane closed by hand, a shell exit, layout cleanup and daemon
+/// shutdown or handover keep such processes (`nohup job &`), as a terminal emulator does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClosePurpose {
+    #[default]
+    Pane,
+    Stop,
+}
+
+impl ClosePurpose {
+    pub fn is_pane(&self) -> bool {
+        matches!(self, Self::Pane)
+    }
+}
+
 pub struct PtySessionConfig {
     #[cfg(windows)]
     pub input: windows_input::WindowsInput,

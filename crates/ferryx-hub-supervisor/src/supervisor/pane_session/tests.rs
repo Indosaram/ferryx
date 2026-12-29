@@ -76,6 +76,7 @@ fn wanted() -> Demand {
         idle: true,
         fresh_process: false,
         start: false,
+        stop: false,
     }
 }
 
@@ -141,7 +142,7 @@ async fn a_failed_resume_starts_a_seeded_conversation() {
     let first = rig.sessions.ensure("default", wanted()).await.unwrap();
     assert!(first.conversation.is_some());
     rig.host.state().failing_resumes = true;
-    rig.host.close(&first.pane).await.unwrap();
+    rig.host.close(&first.pane, PaneClose::Done).await.unwrap();
 
     let again = rig.sessions.ensure("default", wanted()).await.unwrap();
 
@@ -196,7 +197,7 @@ async fn a_webhook_session_runs_read_only_without_tools_and_never_resumes() {
         .await
         .unwrap();
     let first = rig.sessions.ensure("webhook:ci", wanted()).await.unwrap();
-    rig.host.close(&first.pane).await.unwrap();
+    rig.host.close(&first.pane, PaneClose::Done).await.unwrap();
 
     rig.sessions.ensure("webhook:ci", wanted()).await.unwrap();
 

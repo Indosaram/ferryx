@@ -412,6 +412,7 @@ impl LegacyPeer {
         let resp = self
             .send_request(&DaemonRequest::Close {
                 session_id: session_id.to_string(),
+                purpose: Default::default(),
             })
             .await?;
         self.remove_session(session_id);

@@ -31,6 +31,7 @@ fn a_vault_off_pane_may_not_drive_another_pane_or_change_what_others_may_do() {
     let mine = scope(&["mine"]);
     let close = |session: &str| DaemonRequest::Close {
         session_id: session.to_string(),
+        purpose: Default::default(),
     };
 
     assert!(DaemonServer::open_to_vault_barred(
@@ -90,6 +91,7 @@ fn a_vault_off_pane_reaches_only_its_own_pane_and_its_children_never_another_per
         }),
         DaemonRequest::Close {
             session_id: "channel-b".into(),
+            purpose: Default::default(),
         },
         control(Op::Spawn {
             agent: "maho".into(),

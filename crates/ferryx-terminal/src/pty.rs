@@ -5,7 +5,7 @@ use crate::session::PtySessionExport;
 use crate::session::PtySessionSnapshot;
 use crate::{
     session::{ChildExitWatch, PtySessionConfig},
-    PtyError, PtySession, PtySessionState, TerminalSignal,
+    ClosePurpose, PtyError, PtySession, PtySessionState, TerminalSignal,
 };
 use parking_lot::{Mutex, RwLock};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize, PtySystem};
@@ -2192,6 +2192,15 @@ impl PtyManager {
     }
 
     pub async fn close_session(&self, session_id: &str) -> Result<(), PtyError> {
+        self.close_session_for(session_id, ClosePurpose::Pane).await
+    }
+
+    /// [`Self::close_session`] for `purpose`: a stop also ends the pane's process tree.
+    pub async fn close_session_for(
+        &self,
+        session_id: &str,
+        purpose: ClosePurpose,
+    ) -> Result<(), PtyError> {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::ensure_local_owner_control();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -2221,11 +2230,11 @@ impl PtyManager {
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let result = self
-            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())))
+            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())), purpose)
             .await;
         #[cfg(not(all(feature = "local-split-qa", feature = "native-terminal")))]
         let result = self
-            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())))
+            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())), purpose)
             .await;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if let Some(session) = session.as_ref() {
@@ -2263,6 +2272,7 @@ impl PtyManager {
         session_id: &str,
         grace: Duration,
         authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+        purpose: ClosePurpose,
     ) -> Result<(), PtyError> {
         authorize().map_err(PtyError::Other)?;
         let Some(session) = self.get_session(session_id) else {
@@ -2331,13 +2341,15 @@ impl PtyManager {
             }
         };
 
-        // Read before anything is signalled: once the pane's program exits, its children are
-        // re-parented and nothing links them to this pane any more.
+        // A stop ends the pane's whole tree. Read before anything is signalled: once the pane's
+        // program exits, its children are re-parented and nothing links them to this pane any more.
         #[cfg(any(unix, windows))]
-        let tree = match (exit_code, session.is_reaped(), session.pid()) {
-            (None, false, Some(pid)) => crate::foreground::tree::descendants(pid),
+        let tree = match (purpose, exit_code, session.is_reaped(), session.pid()) {
+            (ClosePurpose::Stop, None, false, Some(pid)) => crate::foreground::tree::descendants(pid),
             _ => Vec::new(),
         };
+        #[cfg(not(any(unix, windows)))]
+        let _ = purpose;
 
         if exit_code.is_none() && !session.is_reaped() {
             if let Err(signal_error) = session.signal(TerminalSignal::Terminate) {
@@ -2395,9 +2407,10 @@ impl PtyManager {
             }
         }
 
-        // What the pane's program started outside its own process group and terminal session (a
-        // command an agent moved to the background, a helper that called setsid) outlives the
-        // signals above; end exactly that tree, asking first and forcing after a bounded wait.
+        // On a stop, what the pane's program started outside its own process group and terminal
+        // session (a command an agent moved to the background, a helper that called setsid)
+        // outlives the signals above; end exactly that tree, asking first and forcing after a
+        // bounded wait.
         #[cfg(any(unix, windows))]
         Self::end_tree(&tree, grace).await;
 
@@ -4768,7 +4781,7 @@ mod tests {
         let authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(|| Ok(()));
         let started = tokio::time::Instant::now();
         let (first, second) = tokio::join!(
-            manager.close_authorized(&session_id, Duration::from_secs(6), authorize),
+            manager.close_authorized(&session_id, Duration::from_secs(6), authorize, ClosePurpose::Pane),
             manager.close_session(&session_id),
         );
         let elapsed = started.elapsed();
@@ -4844,7 +4857,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let (first, second) = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
             tokio::join!(
-                manager.close_authorized(&session_id, grace, authorize),
+                manager.close_authorized(&session_id, grace, authorize, ClosePurpose::Pane),
                 manager.close_session(&session_id),
             )
         })
@@ -4957,7 +4970,7 @@ mod tests {
                 let started = tokio::time::Instant::now();
                 let (first, second) = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
                     tokio::join!(
-                        manager.close_authorized(&session_id, grace, authorize),
+                        manager.close_authorized(&session_id, grace, authorize, ClosePurpose::Pane),
                         manager.close_session(&session_id),
                     )
                 })

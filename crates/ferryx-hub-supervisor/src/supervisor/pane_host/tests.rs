@@ -29,6 +29,8 @@ pub struct FakeState {
     /// The prompt answers given, as `(pane, prompt id, answer, request id)`.
     pub prompt_answers: Vec<(String, String, serde_json::Value, String)>,
     pub closed: Vec<String>,
+    /// The closes among `closed` that were a stop of the pane's work.
+    pub stopped: Vec<String>,
     pub refused_agents: HashSet<String>,
     pub no_read_only: HashSet<String>,
     /// Agents [`PaneHost::check_isolated`] refuses.
@@ -305,10 +307,13 @@ impl PaneHost for FakeHost {
         Ok(())
     }
 
-    async fn close(&self, session_id: &str) -> Result<(), PaneError> {
+    async fn close(&self, session_id: &str, how: PaneClose) -> Result<(), PaneError> {
         let mut state = self.state();
         state.panes.remove(session_id);
         state.closed.push(session_id.to_owned());
+        if how == PaneClose::Stop {
+            state.stopped.push(session_id.to_owned());
+        }
         drop(state);
         self.changed.notify_waiters();
         Ok(())

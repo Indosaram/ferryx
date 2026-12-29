@@ -367,6 +367,11 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
     assert_eq!(rig.host.state().interrupts.len(), 1);
     assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
     assert!(!route.message("o1").await.unwrap().unwrap().stopping);
+    assert_eq!(
+        rig.host.state().stopped.len(),
+        1,
+        "the restart closes the old process as a stop, so what the turn started ends too"
+    );
     let relaunched = rig.host.state().launches.clone();
     assert_eq!(relaunched.len(), launches + 1, "a fresh process");
     assert!(
@@ -375,6 +380,22 @@ async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on
     );
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
+}
+
+/// Stop everything gives each running supervisor turn the single Stop.
+#[tokio::test]
+async fn stop_everything_stops_the_supervisor_turns_like_the_single_stop() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+
+    let (stopped, failed) = route.stop_every_turn().await;
+
+    assert_eq!((stopped, failed), (1, Vec::<String>::new()));
+    assert_eq!(rig.host.state().interrupts.len(), 1);
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
 }
 
 /// R2A-3: a hub-event turn ran with no owner authority, so the owner's next turn in that pane

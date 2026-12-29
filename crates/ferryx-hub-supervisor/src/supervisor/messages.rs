@@ -1652,6 +1652,7 @@ impl Messages {
                         idle: true,
                         fresh_process: true,
                         start: false,
+                        stop: true,
                     };
                     self.sessions.ensure(session, restart).await?;
                     outcome = TurnOutcome::Stopped;
@@ -1689,6 +1690,39 @@ impl Messages {
         self.stop_locked(session, by, true).await?;
         self.sessions.stop(session).await?;
         Ok(())
+    }
+
+    /// The owner's "stop everything" for the supervisor sessions: every running turn gets the
+    /// single Stop ([`Self::stop`]), so its pane ends what the turn started. Returns how many it
+    /// stopped and what it could not stop.
+    pub async fn stop_every_turn(&self) -> (usize, Vec<String>) {
+        let sessions: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT DISTINCT session FROM supervisor_messages
+              WHERE state = 'typed' AND joined IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await;
+        let sessions = match sessions {
+            Ok(sessions) => sessions,
+            Err(error) => return (0, vec![format!("supervisor sessions: {error}")]),
+        };
+        let owner = match self.owner().await {
+            Ok(Some(owner)) => owner,
+            Ok(None) if sessions.is_empty() => return (0, Vec::new()),
+            Ok(None) => return (0, vec!["supervisor sessions: no owner to stop them as".to_owned()]),
+            Err(error) => return (0, vec![format!("supervisor sessions: {}", error.message)]),
+        };
+        let by = SenderIn::Person(owner);
+        let mut stopped = 0;
+        let mut failed = Vec::new();
+        for session in sessions {
+            match self.stop(&session, &by).await {
+                Ok(Some(_)) => stopped += 1,
+                Ok(None) => {}
+                Err(error) => failed.push(format!("session {session}: {}", error.message)),
+            }
+        }
+        (stopped, failed)
     }
 
     /// The owner's start of a session he stopped.
@@ -2045,6 +2079,7 @@ impl Messages {
                     idle: true,
                     fresh_process,
                     start: next.sender_kind == "owner",
+                    stop: false,
                 },
             )
             .await
@@ -2672,6 +2707,7 @@ impl Messages {
                     idle: true,
                     fresh_process: false,
                     start: false,
+                    stop: false,
                 },
             )
             .await;

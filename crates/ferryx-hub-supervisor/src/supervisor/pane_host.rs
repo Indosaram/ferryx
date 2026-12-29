@@ -369,8 +369,17 @@ pub trait PaneHost: Send + Sync {
     /// The agent's interrupt key: ends the running turn, leaves the pane.
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError>;
 
-    /// Ends the pane and its process.
-    async fn close(&self, session_id: &str) -> Result<(), PaneError>;
+    /// Ends the pane and its process; `how` says whether it is a stop of the pane's work.
+    async fn close(&self, session_id: &str, how: PaneClose) -> Result<(), PaneError>;
+}
+
+/// Why the hub closes a pane. A stop of its work (the supervisor's Stop, Stop everything, a worker
+/// or scheduled-job stop) also ends what the agent started in the background; a pane closed once
+/// its work is done or for a restart keeps the terminal's ordinary close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneClose {
+    Done,
+    Stop,
 }
 
 static INSTALLED: Mutex<Option<Arc<PaneLauncher>>> = Mutex::new(None);
@@ -732,7 +741,16 @@ impl PaneLauncher {
 
     /// Closes the pane `session_id` and ends its guard once it is gone.
     pub async fn close(&self, session_id: &str) -> Result<(), PaneError> {
-        self.host.close(session_id).await?;
+        self.end(session_id, PaneClose::Done).await
+    }
+
+    /// [`Self::close`] for a stop of the pane's work: what its agent started ends with it.
+    pub async fn stop(&self, session_id: &str) -> Result<(), PaneError> {
+        self.end(session_id, PaneClose::Stop).await
+    }
+
+    async fn end(&self, session_id: &str, how: PaneClose) -> Result<(), PaneError> {
+        self.host.close(session_id, how).await?;
         self.pane_gone(session_id);
         Ok(())
     }

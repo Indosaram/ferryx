@@ -268,6 +268,7 @@ pub async fn guard_role_panes(sessions: &Arc<ferryx_hub::supervisor::pane_sessio
                     idle: true,
                     fresh_process: true,
                     start: false,
+                    stop: false,
                 },
             )
             .await;

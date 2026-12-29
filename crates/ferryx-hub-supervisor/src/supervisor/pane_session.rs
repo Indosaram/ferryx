@@ -41,7 +41,7 @@ use sqlx::SqlitePool;
 use super::command_guard::LiveRequest;
 use super::instructions::{self, SessionKind as InstructionsKind};
 use super::pane_host::{
-    LaunchedGuarded, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
+    LaunchedGuarded, PaneClose, PaneError, PaneLaunch, PaneLauncher, PanePermission, PaneRole,
     AGENT_UNSUPPORTED, LAUNCH_CHOICE_UNSUPPORTED,
 };
 use super::pane_tools::{self, PaneTools, TurnEnd};
@@ -433,6 +433,8 @@ pub struct Demand {
     pub fresh_process: bool,
     /// The owner asks for the pane (his message): a session he stopped starts again.
     pub start: bool,
+    /// The restart ends a turn the owner stopped: what that turn started ends with its process.
+    pub stop: bool,
 }
 
 /// The time source, replaceable in tests.
@@ -750,11 +752,16 @@ impl PaneSessions {
                         });
                     }
                     resume = conversation;
-                    self.end_pane(session, &pane).await?;
+                    let how = if demand.stop {
+                        PaneClose::Stop
+                    } else {
+                        PaneClose::Done
+                    };
+                    self.end_pane(session, &pane, how).await?;
                 }
                 Some(reading) => {
                     resume = reading.conversation.or(resume);
-                    self.end_pane(session, &pane).await?;
+                    self.end_pane(session, &pane, PaneClose::Done).await?;
                 }
                 None => {
                     self.launcher.pane_gone(&pane);
@@ -856,7 +863,7 @@ impl PaneSessions {
             let row = self.load(session).await?;
             tracing::warn!(session, reason, "restarting a stuck supervisor pane");
             if let Some(pane) = &row.pane {
-                self.end_pane(session, pane).await?;
+                self.end_pane(session, pane, PaneClose::Done).await?;
             }
             self.note_failure(&row, reason, false).await?;
         }
@@ -880,7 +887,7 @@ impl PaneSessions {
                 .close_session(session, TurnEnd::Stopped)
                 .await
                 .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
-            self.launcher.close(pane).await?;
+            self.launcher.stop(pane).await?;
         }
         sqlx::query(
             "UPDATE supervisor_pane_sessions
@@ -903,6 +910,7 @@ impl PaneSessions {
                 idle: true,
                 fresh_process: false,
                 start: true,
+                stop: false,
             },
         )
         .await
@@ -922,7 +930,7 @@ impl PaneSessions {
         let Some(pane) = &row.pane else {
             return Ok(false);
         };
-        self.end_pane(session, pane).await?;
+        self.end_pane(session, pane, PaneClose::Done).await?;
         Ok(true)
     }
 
@@ -1005,12 +1013,20 @@ impl PaneSessions {
 
     /// Closes the pane of `session` whose agent is gone or must restart. Its open turn ends as
     /// the pane exited first, so nothing of it can call a tool.
-    async fn end_pane(&self, session: &str, pane: &str) -> Result<(), SessionError> {
+    async fn end_pane(
+        &self,
+        session: &str,
+        pane: &str,
+        how: PaneClose,
+    ) -> Result<(), SessionError> {
         self.tools
             .close_session(session, TurnEnd::PaneExited)
             .await
             .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
-        self.launcher.close(pane).await?;
+        match how {
+            PaneClose::Done => self.launcher.close(pane).await?,
+            PaneClose::Stop => self.launcher.stop(pane).await?,
+        }
         self.forget_pane(session, pane).await
     }
 

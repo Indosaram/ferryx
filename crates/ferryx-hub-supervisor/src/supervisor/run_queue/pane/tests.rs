@@ -189,6 +189,19 @@ async fn closing_twice_closes_once() {
     pane.stop().await.unwrap();
     assert_eq!(host.state().closed.len(), 1);
     assert!(host.state().interrupts.is_empty());
+    assert!(host.state().stopped.is_empty(), "a finished pane closes as done");
+}
+
+/// A worker stop is a stop of the pane's work: the close asks the daemon to end what the agent
+/// started too, while a finished pane closes as an ordinary close.
+#[tokio::test]
+async fn a_stopped_worker_closes_its_pane_as_a_stop() {
+    let (launcher, host, _dir) = setup().await;
+    let pane = started(start(&launcher, spec("run-1"), "do it").await);
+    pane.stop().await.unwrap();
+    let state = host.state();
+    assert_eq!(state.interrupts.len(), 1);
+    assert_eq!(state.stopped, [pane.session_id().to_owned()]);
 }
 
 #[tokio::test]
