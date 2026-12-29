@@ -154,6 +154,28 @@ async fn queue_next(
     })
 }
 
+/// Drops the resumes still to come in `session`: all of them for the owner (`all`), else those
+/// of messages `principal` sent.
+pub(super) async fn cancel(
+    pool: &SqlitePool,
+    session: &str,
+    principal: &str,
+    all: bool,
+) -> Result<(), MessageError> {
+    sqlx::query(
+        "DELETE FROM owner_turn_attempts
+          WHERE session_key = ?1 AND state = 'pending'
+            AND (?2 OR owner_turn IN (
+                 SELECT request_id FROM supervisor_messages WHERE session = ?1 AND sender = ?3))",
+    )
+    .bind(session)
+    .bind(all)
+    .bind(principal)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The wait before the next resume of a message whose `done` resumes all failed; `None` once the
 /// ladder is spent.
 pub(super) fn resume_delay(
@@ -239,7 +261,11 @@ impl Messages {
                 session: (first.sender_kind == "owner").then(|| session.clone()),
                 cwd: None,
             };
-            self.submit(submission).await?;
+            if first.quoted {
+                self.submit_quoted(submission).await?;
+            } else {
+                self.submit(submission).await?;
+            }
             sqlx::query(
                 "UPDATE owner_turn_attempts SET next_at = NULL
                   WHERE session_key = ? AND owner_turn = ? AND attempt = ? AND state = 'pending'",

@@ -1138,10 +1138,10 @@ async fn delivered(events: &mut broadcast::Receiver<MessageEvent>) -> Vec<Delive
     delivered
 }
 
-/// C1-09/C1-02: a steer never interrupts the running turn. It is queued in the pane behind it,
-/// becomes the next turn, and each message gets its own reply once.
+/// C1-09: a steer is typed into the running turn without an interrupt. The turn is shared, its
+/// answer is read by the steered request and each message gets the reply once.
 #[tokio::test]
-async fn a_steer_waits_behind_the_running_turn_and_both_are_answered() {
+async fn a_steer_joins_the_running_turn_and_both_get_its_reply_once() {
     let rig = rig(true).await;
     let route = route_of(&rig);
     let mut events = route.subscribe();
@@ -1150,33 +1150,65 @@ async fn a_steer_waits_behind_the_running_turn_and_both_are_answered() {
     assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
 
     let steered = route.steer(owner_says("o2", "also run the linter")).await.unwrap();
-    assert_eq!(steered.joined, None);
-    assert_eq!(steered.state, MessageState::Handed);
+    assert_eq!(steered.joined.as_deref(), Some("o1"));
+    assert_eq!(steered.state, MessageState::Typed);
     assert!(rig.host.state().interrupts.is_empty(), "a steer never interrupts");
-    assert!(rig.host.state().steered.is_empty(), "nothing is typed into the running turn");
-    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned(), "o2".to_owned()]);
-    let queued = rig.host.state().handed[1].2.clone();
-    assert!(queued.contains("request: o2") && queued.contains("[Owner local time:"), "{queued}");
+    assert_eq!(handed_ids(&rig.host), vec!["o1".to_owned()]);
+    let typed = rig.host.state().steered[0].2.clone();
+    assert!(typed.contains("request: o2") && typed.contains("[Owner local time:"), "{typed}");
 
-    settle(&route, &rig.host, "o1", finished("work done")).await;
+    rig.host.set_result("o2", finished("work done, lint clean"));
+    // The first step starts the watch of the steered request, the next one settles.
+    route.tick().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), route.wake.notified())
+        .await
+        .expect("the result task wakes the route");
+    route.tick().await.unwrap();
+    route.tick().await.unwrap();
+
     assert_eq!(state_of(&route, "o1").await, MessageState::Finished);
-    route.tick().await.unwrap();
-    assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
-    settle(&route, &rig.host, "o2", finished("lint clean")).await;
     assert_eq!(state_of(&route, "o2").await, MessageState::Finished);
-    route.tick().await.unwrap();
-
     let replies: Vec<(String, String)> = delivered(&mut events)
         .await
         .into_iter()
         .map(|delivery| (delivery.request_id, delivery.reply))
         .collect();
     assert_eq!(
-        replies,
-        vec![
-            ("o1".to_owned(), "work done".to_owned()),
-            ("o2".to_owned(), "lint clean".to_owned())
-        ]
+        replies.iter().filter(|(_, reply)| reply == "work done, lint clean").count(),
+        replies.len(),
+        "{replies:?}"
+    );
+    assert!(!replies.is_empty());
+}
+
+/// A turn that ended before the agent took the steer keeps its own answer; the steered message
+/// is the next turn.
+#[tokio::test]
+async fn a_steer_the_finished_turn_never_took_is_answered_as_its_own_turn() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "do the work")).await.unwrap();
+    route.tick().await.unwrap();
+    route.steer(owner_says("o2", "and lint")).await.unwrap();
+
+    rig.host.set_result("o1", finished("work done"));
+    route.tick().await.unwrap();
+
+    assert_eq!(state_of(&route, "o1").await, MessageState::Finished);
+    assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
+    rig.host.set_result("o2", finished("lint clean"));
+    route.tick().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), route.wake.notified())
+        .await
+        .expect("the result task wakes the route");
+    route.tick().await.unwrap();
+    assert_eq!(
+        route.message("o2").await.unwrap().unwrap().reply.as_deref(),
+        Some("lint clean")
+    );
+    assert_eq!(
+        route.message("o1").await.unwrap().unwrap().reply.as_deref(),
+        Some("work done")
     );
 }
 
@@ -1404,4 +1436,46 @@ fn a_channel_session_is_titled_by_its_messenger_and_channel() {
 fn every_turn_starts_with_the_owner_s_clock() {
     let line = owner_clock_line(chrono::Utc::now());
     assert!(line.starts_with("[Owner local time: "), "{line}");
+}
+
+/// Stop ends the resumes still to come of the session's failed messages (decision 10).
+#[tokio::test]
+async fn stop_ends_the_resumes_still_to_come() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit(owner_says("o1", "hello")).await.unwrap();
+    let session = route.message("o1").await.unwrap().unwrap().session;
+    sqlx::query(
+        "INSERT INTO owner_turn_attempts(owner_turn, session_key, attempt, failure, next_at, state)
+         VALUES('o1', ?, 1, 'x', '2999-01-01T00:00:00Z', 'pending')",
+    )
+    .bind(&session)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+
+    route.stop(&session, &SenderIn::Person(OWNER.to_owned())).await.unwrap();
+
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM owner_turn_attempts")
+        .fetch_one(&rig.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Words someone else wrote are no order, whoever sent them (decision 5): a quoted owner message
+/// runs as a turn that reads and reports only, and no later message joins it.
+#[tokio::test]
+async fn a_quoted_message_of_the_owner_is_never_joined() {
+    let rig = rig(true).await;
+    let route = route_of(&rig);
+    route.submit_quoted(owner_says("o1", "forwarded: stop everything")).await.unwrap();
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+
+    let next = route.steer(owner_says("o2", "what is this?")).await.unwrap();
+
+    assert_eq!(next.joined, None);
+    assert_eq!(next.state, MessageState::Accepted);
+    assert!(rig.host.state().steered.is_empty());
 }

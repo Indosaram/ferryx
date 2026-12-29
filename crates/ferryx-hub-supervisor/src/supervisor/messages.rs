@@ -17,10 +17,9 @@
 //!   through the chat outbox in the same transaction, an app origin through [`Messages::subscribe`]
 //!   and [`Messages::message`]. Internal messages are never posted: the supervisor asks the owner
 //!   through its question tools when a decision is his.
-//! - **Steer and stop.** [`Messages::steer`] queues a message in the pane behind the running turn
-//!   without interrupting it; the daemon types it when that turn ends and it is answered as its
-//!   own turn, once, to its own origin. Its sender's limits are checked like any message's.
-//!   [`Messages::stop`] interrupts the turn,
+//! - **Steer and stop.** [`Messages::steer`] types a message into the running turn without
+//!   interrupting it; the turn is then shared and each origin of it gets its reply once. Its
+//!   sender's limits are checked like any message's. [`Messages::stop`] interrupts the turn,
 //!   ends it as stopped, replaces the session's credential and reopens its question.
 //! - **Restart.** [`Messages::reconcile`] reopens the turns the daemon still runs and settles the
 //!   ones that ended; a handed message is asked about again by its request id and exact text, and
@@ -28,9 +27,8 @@
 //! - **Rights.** A turn runs with its requester's rights. Before a turn of someone with more rights
 //!   than the requester of the session's previous turn starts, the pane is restarted (continuing
 //!   its conversation), so nothing an earlier, less privileged turn left running in the pane can
-//!   act with the new turn's rights. A steered message is queued behind a running turn only when
-//!   its sender has at most the rights of that turn's requester; else it waits for the ordinary
-//!   hand-over.
+//!   act with the new turn's rights. A steered message joins a running turn only when its sender
+//!   has the rights of that turn's requester; else it waits for the ordinary hand-over.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -48,6 +46,7 @@ use super::pane_session::{
     Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
     SessionRow, DEFAULT_SESSION, SESSION_RETIRED, SESSION_STOPPED,
 };
+use super::panel_contract::SessionRef;
 use super::pane_tools::{self, OpenTurn, PaneTools, TurnEnd, PANE_TURN_OPEN, PANE_TURN_SEEN};
 use super::questions::{self, TurnEnded};
 use super::session_tools::FleetSource;
@@ -435,10 +434,12 @@ struct Row {
     result_json: Option<String>,
     owner_wait: Option<String>,
     accepted_at: String,
+    /// Carries words someone else wrote ([`Messages::submit_quoted`]).
+    quoted: bool,
 }
 
 const COLUMNS: &str = "request_id, session, sender_kind, sender, origin_json, origin_address, \
-    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, owner_wait, accepted_at";
+    text, handed_text, run_as_kind, run_as, batch_key, state, joined, detail, result_json, owner_wait, accepted_at, quoted";
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
@@ -770,7 +771,7 @@ impl Messages {
         self.may_cancel(&row, by).await?;
         let lock = self.step_lock(&row.session);
         let _held = lock.lock().await;
-        let (stored, repeated) = self.store_replacing(&submission, Some(&row)).await?;
+        let (stored, repeated) = self.store_replacing(&submission, Some(&row), row.quoted).await?;
         if !repeated {
             self.progress(&submission.request_id).await?;
         }
@@ -852,7 +853,21 @@ impl Messages {
 
     /// Stores `submission` and wakes the hand-over. See the module notes.
     pub async fn submit(&self, submission: Submission) -> Result<Accepted, MessageError> {
-        let (row, repeated) = self.store(&submission).await?;
+        self.submit_marked(submission, false).await
+    }
+
+    /// [`Self::submit`] for a message carrying words someone else wrote (a forward or share): its
+    /// turn reads and reports only and a submit it makes waits for the owner, whoever sent it.
+    pub async fn submit_quoted(&self, submission: Submission) -> Result<Accepted, MessageError> {
+        self.submit_marked(submission, true).await
+    }
+
+    async fn submit_marked(
+        &self,
+        submission: Submission,
+        quoted: bool,
+    ) -> Result<Accepted, MessageError> {
+        let (row, repeated) = self.store_replacing(&submission, None, quoted).await?;
         if !repeated {
             self.progress(&submission.request_id).await?;
         }
@@ -867,13 +882,14 @@ impl Messages {
     }
 
     async fn store(&self, submission: &Submission) -> Result<(Row, bool), MessageError> {
-        self.store_replacing(submission, None).await
+        self.store_replacing(submission, None, false).await
     }
 
     async fn store_replacing(
         &self,
         submission: &Submission,
         replaces: Option<&Row>,
+        quoted: bool,
     ) -> Result<(Row, bool), MessageError> {
         let submission = &*bounded(submission)?;
         if submission.request_id.trim().is_empty() || submission.text.trim().is_empty() {
@@ -931,8 +947,8 @@ impl Messages {
         let inserted = sqlx::query(
             "INSERT INTO supervisor_messages
                 (request_id, session, sender_kind, sender, origin_json, origin_address, text,
-                 run_as_kind, run_as, batch_key, post_state, seq)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                 run_as_kind, run_as, batch_key, post_state, quoted, seq)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                      (SELECT COALESCE(MAX(seq), 0) + 1 FROM supervisor_messages))
              ON CONFLICT(request_id) DO NOTHING",
         )
@@ -947,6 +963,7 @@ impl Messages {
         .bind(&run_as)
         .bind(&batch_key)
         .bind(post_state)
+        .bind(quoted)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 0 {
@@ -1128,7 +1145,7 @@ impl Messages {
                     &address,
                     SessionKind::Person,
                     address.clone(),
-                    principal,
+                    &person_title(principal),
                     submission.cwd.as_deref(),
                 )
                 .await
@@ -1193,26 +1210,26 @@ impl Messages {
         }
     }
 
-    /// Stores `submission` as guidance for its session's running turn: it is queued in the pane
-    /// right behind that turn, without interrupting it, ahead of every other waiting message, and
-    /// runs as its own turn whose reply goes to its own origin. Limits are asked for it as for
-    /// any message. With no running turn, a turn not typed yet, or a sender with more rights
-    /// than that turn's requester (the pane restarts first), it waits as an ordinary message.
+    /// Stores `submission` and types it into the running turn of its session, without
+    /// interrupting it: the two share that turn and its reply goes to each origin once. Limits are
+    /// asked for it as for any message. With no running turn, a turn not typed yet, a turn that
+    /// answers hub events, or a sender with other rights than that turn's requester, it waits as
+    /// an ordinary message.
     pub async fn steer(&self, submission: Submission) -> Result<Accepted, MessageError> {
         let (row, repeated) = self.store(&submission).await?;
         if repeated || row.state() != MessageState::Accepted || row.sender_kind == "internal" {
             self.wake.notify_one();
             return Ok(Accepted {
-                request_id: row.request_id.clone(),
-                session: row.session.clone(),
-                state: row.state(),
+                request_id: row.request_id,
+                session: row.session,
+                state: MessageState::parse(&row.state),
                 repeated,
                 joined: row.joined.clone(),
             });
         }
         let lock = self.step_lock(&row.session);
         let _held = lock.lock().await;
-        self.queue_behind_running(&row).await?;
+        self.join_running(&row).await?;
         self.wake.notify_one();
         let row = self.row(&row.request_id).await?.unwrap_or(row);
         Ok(Accepted {
@@ -1220,18 +1237,20 @@ impl Messages {
             session: row.session.clone(),
             state: row.state(),
             repeated,
-            joined: None,
+            joined: row.joined.clone(),
         })
     }
 
-    /// Queues `row` in its session's pane behind the running turn when allowed (see
-    /// [`Self::steer`]). The daemon types it once that turn ends; it becomes the session's next
-    /// turn, so its turn opens and its result is read by its own request id.
-    async fn queue_behind_running(&self, row: &Row) -> Result<(), MessageError> {
+    /// Joins `row` to its session's running turn when [`Self::steer`] allows it.
+    async fn join_running(&self, row: &Row) -> Result<(), MessageError> {
         let Some(leader) = self.leader(&row.session).await? else {
             return Ok(());
         };
-        if leader.state() != MessageState::Typed {
+        if leader.state() != MessageState::Typed
+            || leader.sender_kind == "internal"
+            || leader.quoted
+            || row.quoted
+        {
             return Ok(());
         }
         let owner = self.owner().await?;
@@ -1241,12 +1260,12 @@ impl Messages {
         ) else {
             return Ok(());
         };
-        // More rights than the pane last ran with need a fresh process: the ordinary hand-over.
-        if rank(&steerer, owner.as_deref()) > rank(&running, owner.as_deref()) {
+        // Fewer rights must not speak into the turn; more rights would be cut to the turn's.
+        if rank(&steerer, owner.as_deref()) != rank(&running, owner.as_deref()) {
             return Ok(());
         }
         let session = self.sessions.load(&row.session).await?;
-        let Some(pane) = session.pane else {
+        let Some(pane) = session.pane.clone() else {
             return Ok(());
         };
         match self.admit(row).await? {
@@ -1255,17 +1274,18 @@ impl Messages {
             Admission::Held(why) => return self.note(&row.request_id, &held_words(&why)).await,
             Admission::Refused(why) => return self.refuse(row, &why).await,
         }
-        let queued = self.queue_started(row, &pane, &session).await;
+        let typed = self.type_into(&leader, row, &pane, &session).await;
         if let Err(error) = held_work::release(&self.pool, &row.request_id, &self.claimant).await {
             tracing::warn!(%error, request = %row.request_id, "a message's start claim was not given back");
         }
-        queued
+        typed
     }
 
-    /// [`Self::queue_behind_running`] once `row` may start. It is composed like every turn (the
-    /// hub's block naming its request id, the owner's clock), so its chat row and context hold.
-    async fn queue_started(
+    /// [`Self::join_running`] once `row` may start. It is composed like every turn (the hub's
+    /// block naming its request id, the owner's clock), so its chat row and context hold.
+    async fn type_into(
         &self,
+        leader: &Row,
         row: &Row,
         pane: &str,
         session: &SessionRow,
@@ -1289,15 +1309,16 @@ impl Messages {
         .await
         .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
         let mut tx = self.pool.begin().await?;
-        let handed = sqlx::query(
-            "UPDATE supervisor_messages SET state = 'handed', handed_text = ?, detail = NULL
+        let joined = sqlx::query(
+            "UPDATE supervisor_messages SET joined = ?, state = 'handed', handed_text = ?, detail = NULL
               WHERE request_id = ? AND state = 'accepted'",
         )
+        .bind(&leader.request_id)
         .bind(&composed.text)
         .bind(&row.request_id)
         .execute(&mut *tx)
         .await?;
-        if handed.rows_affected() == 0 {
+        if joined.rows_affected() == 0 {
             return Ok(());
         }
         held_work::confirm(&mut *tx, &row.request_id)
@@ -1309,7 +1330,7 @@ impl Messages {
             .sessions
             .launcher()
             .host()
-            .hand_over(
+            .steer(
                 pane,
                 &row.request_id,
                 &composed.text,
@@ -1321,21 +1342,27 @@ impl Messages {
                 .await
                 .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
         }
-        self.after_queued(&row.request_id, handover).await
+        self.after_steer(&row.request_id, handover).await
     }
 
-    /// What became of a message queued behind the running turn. Typed or queued, it stays handed:
-    /// it is the session's next turn, which [`Self::follow`] opens once the running one settled
-    /// (asking the daemon again by its request id, which answers what became of it).
-    async fn after_queued(&self, request_id: &str, handover: Handover) -> Result<(), MessageError> {
+    async fn after_steer(&self, request_id: &str, handover: Handover) -> Result<(), MessageError> {
         match handover {
-            Handover::Typed => Ok(()),
+            Handover::Typed => {
+                sqlx::query(&format!(
+                    "UPDATE supervisor_messages SET state = 'typed', typed_at = {NOW}
+                      WHERE request_id = ? AND state = 'handed'"
+                ))
+                .bind(request_id)
+                .execute(&self.pool)
+                .await?;
+                self.progress(request_id).await
+            }
             Handover::Queued { reason } => self.note(request_id, &reason).await,
             Handover::Refused { code, message } => {
-                // Nothing was typed: it waits as an ordinary message.
+                // Nothing was typed: it waits as a message of its own.
                 sqlx::query(
                     "UPDATE supervisor_messages
-                        SET state = 'accepted', handed_text = NULL, detail = ?
+                        SET joined = NULL, state = 'accepted', handed_text = NULL, detail = ?
                       WHERE request_id = ? AND state = 'handed'",
                 )
                 .bind(format!("{code}: {message}"))
@@ -1349,6 +1376,134 @@ impl Messages {
                     .await
             }
         }
+    }
+
+    /// The steered messages of `leader`, oldest first.
+    async fn steered(&self, leader: &Row) -> Result<Vec<Row>, MessageError> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE joined = ? AND state IN ('handed', 'typed') AND sender_kind != 'internal'
+              ORDER BY seq"
+        ))
+        .bind(&leader.request_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Follows a turn other messages were steered into. The agent records a steered message as a
+    /// row of its own, so the turn's answer is read by the newest steered request id. A leader
+    /// that finished before the agent took the steer keeps its own answer, and the steered
+    /// messages become the next turn.
+    async fn follow_steered(
+        &self,
+        leader: &Row,
+        steered: Vec<Row>,
+        pane: &str,
+        session: &SessionRow,
+    ) -> Result<(), MessageError> {
+        let host = Arc::clone(self.sessions.launcher().host());
+        for row in steered.iter().filter(|row| row.state() == MessageState::Handed) {
+            let handed = row.handed_text.clone().unwrap_or_else(|| row.text.clone());
+            let handover = host
+                .steer(pane, &row.request_id, &handed, session.conversation.as_deref())
+                .await;
+            self.after_steer(&row.request_id, handover).await?;
+        }
+        let steered = self.steered(leader).await?;
+        let Some(newest) = steered
+            .iter()
+            .rev()
+            .find(|row| row.state() == MessageState::Typed)
+        else {
+            // Nothing steered was typed: the turn is the leader's alone.
+            self.watch(pane, &leader.request_id);
+            return match self.reported(&leader.request_id) {
+                Some(outcome) => self.conclude(leader, outcome, pane, session).await,
+                None => self.check_deadline(leader, pane, session).await,
+            };
+        };
+        let own = match self.reported(&leader.request_id) {
+            Some(outcome) => Some(outcome),
+            None => host.turn_result(&leader.request_id).await.ok(),
+        };
+        match own {
+            Some(outcome @ TurnOutcome::Finished { .. }) => {
+                self.finish_alone_and_promote(leader, outcome, &steered, session)
+                    .await
+            }
+            Some(outcome @ (TurnOutcome::Stopped | TurnOutcome::PaneGone)) => {
+                self.conclude(leader, outcome, pane, session).await
+            }
+            _ => match self.reported(&newest.request_id) {
+                Some(outcome) => self.conclude(leader, outcome, pane, session).await,
+                None => {
+                    self.watch(pane, &newest.request_id);
+                    self.check_deadline(leader, pane, session).await
+                }
+            },
+        }
+    }
+
+    /// Settles `leader` with its own answer and makes the first message steered at it the next
+    /// turn, the others joined to that one.
+    async fn finish_alone_and_promote(
+        &self,
+        leader: &Row,
+        outcome: TurnOutcome,
+        steered: &[Row],
+        session: &SessionRow,
+    ) -> Result<(), MessageError> {
+        let Some(next) = steered.first() else {
+            return Ok(());
+        };
+        sqlx::query(
+            "UPDATE supervisor_messages SET joined = NULL
+              WHERE joined = ? AND sender_kind != 'internal'",
+        )
+        .bind(&leader.request_id)
+        .execute(&self.pool)
+        .await?;
+        let end = end_of(&outcome);
+        self.settle(leader, outcome, end, Some(&session.current.agent))
+            .await?;
+        for row in &steered[1..] {
+            sqlx::query("UPDATE supervisor_messages SET joined = ? WHERE request_id = ?")
+                .bind(&next.request_id)
+                .bind(&row.request_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if next.state() == MessageState::Typed {
+            let owner = self.owner().await?;
+            if let Some(requester) = next.requester(owner.as_deref()) {
+                self.open(next, requester, false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The result the watcher of `request_id` reported, taken once.
+    fn reported(&self, request_id: &str) -> Option<TurnOutcome> {
+        self.outcomes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(request_id)
+    }
+
+    /// Settles the open turn of `leader` with the result its pane reported.
+    async fn conclude(
+        &self,
+        leader: &Row,
+        outcome: TurnOutcome,
+        pane: &str,
+        session: &SessionRow,
+    ) -> Result<(), MessageError> {
+        let end = end_of(&outcome);
+        if matches!(outcome, TurnOutcome::PaneGone) {
+            self.sessions.launcher().pane_gone(pane);
+        }
+        self.settle(leader, outcome, end, Some(&session.current.agent))
+            .await
     }
 
     /// Stops the running turn of `session`. Only the owner and the turn's requester may. Returns
@@ -1369,10 +1524,16 @@ impl Messages {
         session: &str,
         by: &SenderIn,
     ) -> Result<Option<String>, MessageError> {
+        let owner = self.owner().await?;
+        // Stop also ends the resumes still to come: the owner's all of the session's, anyone
+        // else's only those of their own messages.
+        if let SenderIn::Person(principal) = by {
+            resume::cancel(&self.pool, session, principal, owner.as_deref() == Some(principal.as_str()))
+                .await?;
+        }
         let Some(leader) = self.leader(session).await? else {
             return Ok(None);
         };
-        let owner = self.owner().await?;
         let allowed = match by {
             SenderIn::Person(principal) => {
                 owner.as_deref() == Some(principal.as_str())
@@ -1921,8 +2082,10 @@ impl Messages {
         }
         // An internal event in a shared channel never carries the owner's rights: other people
         // write that session's history.
-        let hub_event = matches!(leader.sender(), Sender::Internal(_));
-        let member_only = kind == SessionKind::Channel && hub_event;
+        let internal = matches!(leader.sender(), Sender::Internal(_));
+        let member_only = kind == SessionKind::Channel && internal;
+        // Words someone else wrote are no order either (decision 5).
+        let hub_event = internal || leader.quoted;
         // Work ordered from a messenger chat reports back to that chat and thread (R-2).
         let binding_id = match &origin.reply {
             Reply::Messenger { session } => bind_origin(&self.pool, origin.surface, session).await,
@@ -2052,20 +2215,15 @@ impl Messages {
                 .after_handover(leader, &live, handover, requester, None)
                 .await;
         }
-        let reported = self
-            .outcomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&leader.request_id);
-        match reported {
-            Some(outcome) => {
-                let end = end_of(&outcome);
-                if matches!(outcome, TurnOutcome::PaneGone) {
-                    self.sessions.launcher().pane_gone(&pane);
-                }
-                self.settle(leader, outcome, end, Some(&session.current.agent))
-                    .await
+        let steered = self.steered(leader).await?;
+        if !steered.is_empty() {
+            if session.kind != SessionKind::Owner {
+                self.tell_owner_wait(leader, &pane).await?;
             }
+            return self.follow_steered(leader, steered, &pane, &session).await;
+        }
+        match self.reported(&leader.request_id) {
+            Some(outcome) => self.conclude(leader, outcome, &pane, &session).await,
             None => {
                 self.watch(&pane, &leader.request_id);
                 if session.kind != SessionKind::Owner {
@@ -2222,8 +2380,10 @@ impl Messages {
             // A fresh mark each time: waiting for a person is never a stall.
             uuid::Uuid::new_v4().to_string()
         } else {
+            // The agent's own reports and words, not its screen: a spinner repaints forever.
+            let (reported_at, last_line) = self.agent_signs(pane).await;
             format!(
-                "{:?}|{:?}|{:?}|{:?}",
+                "{:?}|{:?}|{:?}|{:?}|{reported_at:?}|{last_line:?}",
                 reading.activity, reading.conversation, reading.prompt_id, reading.compaction
             )
         };
@@ -2279,6 +2439,25 @@ impl Messages {
             tracing::warn!(%error, session = %session.session, "the stalled supervisor pane was not restarted; the next message starts it");
         }
         Ok(())
+    }
+
+    /// When the agent in `pane` last reported (a tool or turn event) and what it last said,
+    /// read from the fleet; nothing when there is no fleet or it does not list the pane.
+    async fn agent_signs(&self, pane: &str) -> (Option<i64>, Option<String>) {
+        let Some(fleet) = &self.fleet else {
+            return (None, None);
+        };
+        let sessions = fleet.list().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "the fleet was not read for a turn's progress");
+            Vec::new()
+        });
+        let id = backend_id(pane);
+        sessions
+            .into_iter()
+            .find(|listed| listed.session_ref.backend_session_id() == id)
+            .map_or((None, None), |listed| {
+                (listed.agent_reported_at_ms, listed.last_assistant_line)
+            })
     }
 
     /// Settles a steered message alone, whose typing cannot be known.
@@ -2473,6 +2652,8 @@ impl Messages {
             self.observe_spend(leader, &outcome, &harness).await;
         }
         self.pass_claims(&outcome, &posted, session_row.as_ref());
+        // The next waiting message is handed over now, not at the next tick.
+        self.wake.notify_one();
         self.after_commit(&leader.session, posted).await
     }
 
@@ -2789,16 +2970,39 @@ mod resume;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// The daemon session a pane names, with or without its host.
+fn backend_id(pane: &str) -> String {
+    SessionRef::parse(pane)
+        .map(|session| session.backend_session_id().to_owned())
+        .unwrap_or_else(|_| pane.to_owned())
+}
+
+/// The title a person's session shows: their messenger and user id (`Slack U123`), never the
+/// stored principal.
+fn person_title(principal: &str) -> String {
+    match principal.split_once(':') {
+        Some((platform, rest)) => {
+            let user = rest.rsplit(':').next().unwrap_or(rest);
+            format!("{} {user}", capitalized(platform))
+        }
+        None => principal.to_owned(),
+    }
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
 /// The title a channel session shows: its messenger and channel (`Slack #C123`, with the thread
 /// when there is one), never the stored, length-prefixed address.
 fn channel_title(address: &str) -> String {
     let Ok(key) = SessionKey::from_storage_key(address) else {
         return address.to_owned();
     };
-    let mut platform = key.platform.clone();
-    if let Some(first) = platform.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
+    let platform = capitalized(&key.platform);
     match key.thread_id.as_deref().filter(|thread| !thread.is_empty()) {
         Some(thread) => format!("{platform} #{} ({thread})", key.channel_id),
         None => format!("{platform} #{}", key.channel_id),
