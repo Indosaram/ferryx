@@ -1283,12 +1283,14 @@ impl Messages {
             "SELECT s.session FROM supervisor_pane_sessions s
               WHERE s.kind IN ('channel', 'person', 'webhook') AND s.state = 'live'
                 AND s.pane IS NOT NULL
-                AND julianday(COALESCE(
-                      (SELECT MAX(COALESCE(m.settled_at, m.accepted_at))
+                AND COALESCE(
+                      (SELECT MAX(CAST(strftime('%s', COALESCE(m.settled_at, m.accepted_at))
+                                       AS INTEGER))
                          FROM supervisor_messages m WHERE m.session = s.session),
-                      s.updated_at)) < julianday(?)",
+                      CAST(strftime('%s', s.updated_at) AS INTEGER)) < ?",
         )
-        .bind(cutoff.to_rfc3339())
+        // Every stored time is compared as whole Unix seconds, whatever text form it has.
+        .bind(cutoff.timestamp())
         .fetch_all(&self.pool)
         .await?;
         let mut parked = Vec::new();
@@ -1755,11 +1757,13 @@ impl Messages {
             "소유자가 슈퍼바이저를 멈춰 두었습니다. 소유자가 다시 시작하면 이 메시지를 이어서 처리합니다.",
             "The owner stopped the supervisor. This message is taken up once the owner starts it again.",
         );
-        let id = crate::chat::reply::enqueue(&mut *tx, session, &notice, true)
+        let queued = crate::chat::reply::enqueue_reply(&mut *tx, session, &notice)
             .await
             .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
         tx.commit().await?;
-        crate::chat::reply::post_queued(&self.pool, id, session).await;
+        if let Some(id) = queued {
+            crate::chat::reply::post_queued(&self.pool, id, session).await;
+        }
         Ok(())
     }
 
@@ -1794,10 +1798,10 @@ impl Messages {
                     "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
                     "This is waiting for the owner. It goes on once the owner answers.",
                 );
-                let id = crate::chat::reply::enqueue(&mut *tx, session, &notice, true)
+                crate::chat::reply::enqueue_reply(&mut *tx, session, &notice)
                     .await
-                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
-                Some((id, session.clone()))
+                    .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?
+                    .map(|id| (id, session.clone()))
             }
             _ => None,
         };
@@ -2011,11 +2015,49 @@ impl Messages {
         for (outbox_id, key) in posted {
             // A post that fails stays in the outbox, whose retry sends it once.
             crate::chat::reply::post_queued(&self.pool, outbox_id, &key).await;
+            self.track_commitments(outbox_id, &key).await;
         }
         self.deliver_pending(session).await?;
         self.settled.send_modify(|count| *count = count.wrapping_add(1));
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// Records a promise the reply in outbox row `outbox_id` makes ("I will report when it is
+    /// done") in the commitment ledger, keyed by the conversation `key`, so its overdue
+    /// follow-up is posted there; a reply that delivers an open promise closes it. A ledger that
+    /// cannot be written is logged: the reply itself is already queued.
+    async fn track_commitments(&self, outbox_id: i64, key: &SessionKey) {
+        let text: Option<String> =
+            match sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
+                .bind(outbox_id)
+                .fetch_optional(&self.pool)
+                .await
+            {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::warn!(%error, outbox_id, "a reply was not read for its commitments");
+                    return;
+                }
+            };
+        let Some(text) = text else {
+            return;
+        };
+        let judge = crate::judge::Judge::from_config(crate::judge::typesafe_from_env());
+        let thread_ref = key.storage_key();
+        if let Err(error) = crate::commitments::track(
+            &self.pool,
+            &judge,
+            &key.channel_id,
+            &thread_ref,
+            &format!("outbox:{outbox_id}"),
+            &text,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            tracing::warn!(%error, outbox_id, "the commitments of a reply were not recorded");
+        }
     }
 
     /// Hands the settled app replies of `session` to the subscribers and marks them posted.
@@ -2094,9 +2136,17 @@ async fn post(
         return Ok(None);
     };
     let text = reply_text(state, outcome, detail);
-    let outbox_id = crate::chat::reply::enqueue(&mut *conn, &session, &text, true)
+    let queued = crate::chat::reply::enqueue_reply(&mut *conn, &session, &text)
         .await
         .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+    let Some(outbox_id) = queued else {
+        // A reply that says nothing (`[SILENT]`) is not posted; its stored result stays.
+        sqlx::query("UPDATE supervisor_messages SET post_state = 'none' WHERE request_id = ?")
+            .bind(&row.request_id)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(None);
+    };
     sqlx::query(
         "UPDATE supervisor_messages SET post_state = 'posted', outbox_id = ? WHERE request_id = ?",
     )

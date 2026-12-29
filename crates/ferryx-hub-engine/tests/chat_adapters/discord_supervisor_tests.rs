@@ -103,6 +103,7 @@ async fn a_channel_message_is_the_supervisors_only_when_it_mentions_the_bot_or_i
     let mention = MessageFacts {
         mentions_bot: true,
         forwarded: false,
+        replied: None,
     };
     let message = inbound(Some("G1"), "902", "m4", "look at this");
     assert_eq!(
@@ -166,6 +167,7 @@ async fn without_the_supervisor_the_owner_is_told_in_his_dm_and_a_forward_is_no_
     let forwarded = MessageFacts {
         mentions_bot: false,
         forwarded: true,
+        replied: None,
     };
     let (handled, posted, _) = run(
         &pool,
