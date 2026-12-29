@@ -3,7 +3,7 @@
 // which the daemon inventory cannot show because a stopped supervisor has no pane.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { rememberRolePaneTitles, rolePaneKey, type RolePane } from "../lib/rolePanes";
+import { rolePaneKey, type RolePane } from "../lib/rolePanes";
 import type { SupervisorSession } from "../lib/supervisorChatTypes";
 import { DEFAULT_PANE_SESSION, sessionStatusText } from "../lib/supervisorPaneChat";
 import { REMOTE_ROLE_PANES_HIDDEN_STORAGE_KEY } from "../lib/storageKeys";
@@ -103,8 +103,6 @@ export async function readStoppedSupervisor(
       sessions?: unknown;
     } | null;
     if (!Array.isArray(data?.sessions)) return "unknown";
-    // The same list names channel panes readably on the phone's list.
-    rememberRolePaneTitles(data.sessions as SupervisorSession[]);
     return stoppedSupervisor(data.sessions as SupervisorSession[]);
   } catch {
     return "unknown";

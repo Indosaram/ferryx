@@ -23,7 +23,7 @@ import { cn } from "../lib/cn";
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
-import { rolePaneLabel, useRolePaneTitles } from "../lib/rolePanes";
+import { rolePaneLabel } from "../lib/rolePanes";
 import { intlLocale, resolveMailLanguage } from "../mail/app/i18n/language";
 import { phoneRolePaneKey, type PhoneStoppedSupervisor } from "./phoneRolePanes";
 import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
@@ -1632,8 +1632,6 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
  * instead of a filter and a scroller per machine.
  */
 export function RemoteSidebar(sidebar: RemoteSidebarProps) {
-  // Channel rows take the readable names the hub's session list gives; redraw when they arrive.
-  useRolePaneTitles();
   const [ownQuery, setQuery] = useState("");
   const [ownSelectedMachineId, setSelectedMachineId] = useState<string>("all");
   const hasExternalFilter = sidebar.externalFilter !== undefined;

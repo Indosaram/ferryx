@@ -1060,10 +1060,8 @@ impl Messages {
                     address,
                     SessionKind::Channel,
                     format!("channel:{address}"),
-                    &submission
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| channel_title(address)),
+                    readable(submission),
+                    channel_title(address),
                     submission.cwd.as_deref(),
                 )
                 .await;
@@ -1097,10 +1095,8 @@ impl Messages {
                     &address,
                     SessionKind::Person,
                     address.clone(),
-                    &submission
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| person_title(principal)),
+                    readable(submission),
+                    person_title(principal),
                     submission.cwd.as_deref(),
                 )
                 .await
@@ -1111,7 +1107,8 @@ impl Messages {
                     &address,
                     SessionKind::Webhook,
                     address.clone(),
-                    source,
+                    None,
+                    source.to_owned(),
                     submission.cwd.as_deref(),
                 )
                 .await
@@ -1140,17 +1137,25 @@ impl Messages {
         address: &str,
         kind: SessionKind,
         name: String,
-        title: &str,
+        named: Option<&str>,
+        generated: String,
         cwd: Option<&str>,
     ) -> Result<String, MessageError> {
         if let Some(row) = self.sessions.by_address(address).await? {
+            // A session made before its real name was known takes it now (S2-05).
+            if let Some(named) = named.filter(|named| *named != row.title) {
+                self.sessions
+                    .name_generated(&row.session, &generated, named)
+                    .await?;
+            }
             return Ok(row.session);
         }
+        let title = named.map_or(generated, str::to_owned);
         let new = |session: String| NewSession {
             session,
             kind,
             address: Some(address.to_owned()),
-            title: title.to_owned(),
+            title: title.clone(),
             cwd: cwd.unwrap_or(&self.defaults.cwd).to_owned(),
             choice: self.defaults.choice.clone(),
         };
@@ -3174,6 +3179,15 @@ fn capitalized(word: &str) -> String {
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
+}
+
+/// The channel's or person's name as its messenger shows it, when the message carries one.
+fn readable(submission: &Submission) -> Option<&str> {
+    submission
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
 }
 
 /// The title a channel session shows: its messenger and channel (`Slack #C123`, with the thread
