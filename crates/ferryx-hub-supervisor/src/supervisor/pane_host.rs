@@ -300,7 +300,9 @@ pub trait PaneHost: Send + Sync {
         conversation: Option<&str>,
     ) -> Handover;
 
-    /// Types `text` into the running turn now (steering), under `request_id`.
+    /// Types `text` into the running turn now (steering), under `request_id`, as a person typing
+    /// it would: never with the interrupt key, so the turn goes on. An agent that cannot take it
+    /// now (booting, an open prompt) answers `Refused` with the reason and keeps nothing.
     async fn steer(
         &self,
         session_id: &str,

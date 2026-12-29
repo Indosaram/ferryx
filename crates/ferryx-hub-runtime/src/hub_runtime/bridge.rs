@@ -1005,28 +1005,49 @@ impl DaemonBridge {
             }))
     }
 
-    /// A message for `session_id` through the daemon's queue under `request_id`.
+    /// A message through the daemon's queue: `request` is a [`pane_send_request`].
     async fn pane_send(
         &self,
-        session_id: &str,
-        request_id: &str,
-        text: &str,
-        conversation: Option<&str>,
-        mode: ferryx_agent_control_proto::SendMode,
+        request: AgentControlOp,
     ) -> ferryx_hub::supervisor::pane_host::Handover {
-        pane_handover(
-            self.pane_control(AgentControlOp::ScheduledSend(
-                ferryx_agent_control_proto::ScheduledSendPayload {
-                    request_id: request_id.to_owned(),
-                    session_id: session_id.to_owned(),
-                    text: text.to_owned(),
-                    mode,
-                    expected_conversation_id: conversation.map(str::to_owned),
-                },
-            ))
-            .await,
-        )
+        pane_handover(self.pane_control(request).await)
     }
+}
+
+/// The daemon request that queues `text` for the pane `session_id` under `request_id`.
+pub fn pane_send_request(
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+    conversation: Option<&str>,
+    mode: ferryx_agent_control_proto::SendMode,
+) -> AgentControlOp {
+    AgentControlOp::ScheduledSend(ferryx_agent_control_proto::ScheduledSendPayload {
+        request_id: request_id.to_owned(),
+        session_id: session_id.to_owned(),
+        text: text.to_owned(),
+        mode,
+        expected_conversation_id: conversation.map(str::to_owned),
+    })
+}
+
+/// The daemon request of [`DaemonBridge`]'s steer: typed into the running turn now, as a person
+/// typing it would, never after the interrupt key (which would stop that turn and lose both
+/// messages' answers). A pane that cannot take it now (a booting agent, an open prompt) refuses
+/// it with the reason and keeps nothing, so the message waits in the hub as one of its own.
+pub fn steer_request(
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+    conversation: Option<&str>,
+) -> AgentControlOp {
+    pane_send_request(
+        session_id,
+        request_id,
+        text,
+        conversation,
+        ferryx_agent_control_proto::SendMode::Now,
+    )
 }
 
 /// What became of a scheduled send, from the daemon's reply. An answer that cannot be read may
@@ -1509,13 +1530,13 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         text: &str,
         conversation: Option<&str>,
     ) -> ferryx_hub::supervisor::pane_host::Handover {
-        self.pane_send(
+        self.pane_send(pane_send_request(
             session_id,
             request_id,
             text,
             conversation,
             ferryx_agent_control_proto::SendMode::AfterTurn,
-        )
+        ))
         .await
     }
 
@@ -1526,14 +1547,8 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         text: &str,
         conversation: Option<&str>,
     ) -> ferryx_hub::supervisor::pane_host::Handover {
-        self.pane_send(
-            session_id,
-            request_id,
-            text,
-            conversation,
-            ferryx_agent_control_proto::SendMode::Interrupt,
-        )
-        .await
+        self.pane_send(steer_request(session_id, request_id, text, conversation))
+            .await
     }
 
     async fn turn_result(

@@ -785,6 +785,10 @@ pub enum SendMode {
     Interrupt,
     /// Once the running turn ends.
     AfterTurn,
+    /// Now, into the running turn, as a person typing it would: never with the interrupt key,
+    /// and never into a shell, a booting or stopped agent, or an open prompt. A pane that cannot
+    /// take it now does not keep it: the send fails with the reason, having typed nothing.
+    Now,
     /// When the host next wakes the session.
     NextWake,
     /// At this wall-clock time, in Unix milliseconds.
@@ -1111,6 +1115,7 @@ mod tests {
         for (mode, wire) in [
             (SendMode::Interrupt, "interrupt"),
             (SendMode::AfterTurn, "afterTurn"),
+            (SendMode::Now, "now"),
             (SendMode::NextWake, "nextWake"),
         ] {
             assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(wire));
