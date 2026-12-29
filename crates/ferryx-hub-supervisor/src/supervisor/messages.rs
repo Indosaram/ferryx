@@ -1699,8 +1699,12 @@ impl Messages {
             [(leader, pane, prompt, answer)]
                 if named.is_some() || !own_prompt || leader.session == row.session =>
             {
-                let lock = self.step_lock(&leader.session);
-                let _held = lock.lock().await;
+                // The submit already holds the step lock of the owner's own session.
+                let lock = (leader.session != row.session).then(|| self.step_lock(&leader.session));
+                let _held = match &lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
                 let host = Arc::clone(self.sessions.launcher().host());
                 if let Err(error) = host
                     .answer(pane, prompt, answer.clone(), &row.request_id)
