@@ -59,6 +59,28 @@ pub enum PanePermission {
     ReadOnly,
 }
 
+/// Which of the agent's own memory a pane runs with. Every launch names it; an agent whose
+/// launch cannot hold it to that is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "camelCase")]
+pub enum AgentMemory {
+    /// The owner's one named memory identity ([`OWNER_MEMORY_AGENT`]), the same in every folder
+    /// and on every computer. The owner's sessions only.
+    Owner,
+    /// What the agent remembers in that folder, as when the owner starts it there himself:
+    /// workers and jobs the owner ordered.
+    Folder,
+    /// A memory of this session's own, which never holds anything of the owner's.
+    Session(String),
+    /// No memory that outlives the pane or that anything else reads.
+    Off,
+}
+
+/// The agent whose own memory a launch can bind (`MAHO_MEMORY_HOME` and its project config).
+pub const MEMORY_AGENT: &str = "maho";
+/// The named memory identity of the owner's sessions.
+pub const OWNER_MEMORY_AGENT: &str = "ferryx-supervisor";
+
 /// One pane to open.
 #[derive(Clone)]
 pub struct PaneLaunch {
@@ -78,6 +100,9 @@ pub struct PaneLaunch {
     /// Whether the pane may use the vault. Off for channel, person, webhook and job panes, and for
     /// workers a non-owner ordered.
     pub vault: bool,
+    pub memory: AgentMemory,
+    /// Appended to the agent's command line (a job's tool limits).
+    pub args: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     /// The provider conversation to continue; `None` starts a new one.
@@ -99,6 +124,8 @@ impl std::fmt::Debug for PaneLaunch {
             .field("permission", &self.permission)
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("vault", &self.vault)
+            .field("memory", &self.memory)
+            .field("args", &self.args)
             .field("model", &self.model)
             .field("effort", &self.effort)
             .field("resume", &self.resume)
@@ -387,6 +414,7 @@ impl PaneLauncher {
             launch.model.as_deref(),
             launch.effort.as_deref(),
         )?;
+        self.bind_memory(&mut launch).await?;
         let spec = self.spec(&launch.cwd, goal_id.clone(), Arc::clone(&live_request));
         let armed = guard::create(spec)
             .await
@@ -412,6 +440,60 @@ impl PaneLauncher {
             pane,
             guard_id: armed.pane_id,
         })
+    }
+
+    /// Holds the agent's own memory to `launch.memory`. Only maho's can be bound per launch: its
+    /// memory root (`MAHO_MEMORY_HOME`) moves to a folder of the session's own, and the owner's
+    /// sessions run in a folder whose project config names his one identity. Any other agent
+    /// runs only with [`AgentMemory::Folder`].
+    async fn bind_memory(&self, launch: &mut PaneLaunch) -> Result<(), PaneError> {
+        let memory_root = self.guard.state_dir.join("agent-memory");
+        let root = match &launch.memory {
+            AgentMemory::Folder => return Ok(()),
+            _ if launch.agent != MEMORY_AGENT => {
+                return Err(PaneError::new(
+                    AGENT_UNSUPPORTED,
+                    format!(
+                        "{} cannot be held to {:?} memory at launch; only {MEMORY_AGENT}'s own memory can",
+                        launch.agent, launch.memory
+                    ),
+                ))
+            }
+            AgentMemory::Owner => {
+                let home = memory_root.join("owner");
+                let config = home.join(".omo");
+                let failed = |error: std::io::Error| {
+                    PaneError::new(
+                        PANE_HOST_FAILED,
+                        format!("the owner session's memory config could not be written: {error}"),
+                    )
+                };
+                tokio::fs::create_dir_all(&config).await.map_err(failed)?;
+                let document = serde_json::json!({ "memory": { "agent": OWNER_MEMORY_AGENT } });
+                tokio::fs::write(config.join("omo.jsonc"), document.to_string())
+                    .await
+                    .map_err(failed)?;
+                launch.cwd = home.to_string_lossy().into_owned();
+                return Ok(());
+            }
+            AgentMemory::Session(session) => memory_root
+                .join("sessions")
+                .join(&super::sha256_hex(session)[..16]),
+            AgentMemory::Off => memory_root
+                .join("off")
+                .join(&super::sha256_hex(&launch.launch_request)[..16]),
+        };
+        tokio::fs::create_dir_all(&root).await.map_err(|error| {
+            PaneError::new(
+                PANE_HOST_FAILED,
+                format!("the pane's own memory folder could not be made: {error}"),
+            )
+        })?;
+        launch.env.insert(
+            "MAHO_MEMORY_HOME".to_owned(),
+            root.to_string_lossy().into_owned(),
+        );
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Guarded>> {

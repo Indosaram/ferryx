@@ -234,9 +234,19 @@ impl SystemTurns {
     /// batches, and a turn that ends in that gap (a failed launch) frees `busy`, so the tick
     /// itself refuses every batch after its first admission; the rest wait for the next tick.
     pub async fn tick(&self, now: chrono::DateTime<chrono::Utc>) -> crate::Result<usize> {
-        let mut admitted = false;
         // Lane events go to the wake service of the generation whose work tools the engine runs.
         let runtime = self.supervisor.runtime();
+        if let Some(route) = crate::supervisor::messages::installed() {
+            // The supervisor's pane session takes them as internal messages: after every owner
+            // message, never interrupting a turn, and posted nowhere unless the supervisor asks
+            // the owner for a decision.
+            return crate::lanes::dispatch::dispatch_tick(&self.pool, &runtime, now, |key, text| {
+                let route = Arc::clone(&route);
+                async move { submit_events(&route, &key, text).await }
+            })
+            .await;
+        }
+        let mut admitted = false;
         crate::lanes::dispatch::dispatch_tick(&self.pool, &runtime, now, |key, text| {
             let admit = !admitted && self.admit(key, text);
             admitted |= admit;
@@ -293,6 +303,38 @@ impl SystemTurns {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn settled(&self) {
         drop(self.busy.lock().await);
+    }
+}
+
+/// Hands the lane events `text` addressed to `key` to the pane session as one internal message.
+/// False leaves them queued for the next tick.
+async fn submit_events(
+    route: &crate::supervisor::messages::Messages,
+    key: &SessionKey,
+    text: String,
+) -> bool {
+    use crate::supervisor::messages::{Origin, Place, Reply, SenderIn, Submission};
+    let submission = Submission {
+        request_id: format!("lane-events:{}", uuid::Uuid::new_v4()),
+        sender: SenderIn::Internal {
+            source: SYSTEM_TURN_SOURCE.to_owned(),
+            goal: None,
+        },
+        origin: Origin {
+            surface: ChannelProvider::SYSTEM,
+            place: Place::Private,
+            reply: Reply::Silent,
+        },
+        text,
+        session: None,
+        cwd: None,
+    };
+    match route.submit(submission).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(lead = %key.storage_key(), %error, "lane events were not handed to the supervisor's session; they stay queued");
+            false
+        }
     }
 }
 

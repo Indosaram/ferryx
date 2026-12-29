@@ -12,6 +12,8 @@ use super::*;
 #[derive(Default)]
 pub struct FakeHost {
     pub inner: Mutex<FakeState>,
+    /// Woken when a result is set or a pane goes, for [`PaneHost::wait_result`].
+    pub changed: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -43,11 +45,14 @@ impl FakeHost {
             Some(reading) => state.panes.insert(pane.to_owned(), reading),
             None => state.panes.remove(pane),
         };
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     /// Settles (or sets) the result of the message `request_id`.
     pub fn set_result(&self, request_id: &str, outcome: TurnOutcome) {
         self.state().results.insert(request_id.to_owned(), outcome);
+        self.changed.notify_waiters();
     }
 
     pub fn live_reading(conversation: Option<&str>) -> PaneReading {
@@ -170,16 +175,27 @@ impl PaneHost for FakeHost {
         &self,
         session_id: &str,
         request_id: &str,
-        _timeout: std::time::Duration,
+        timeout: std::time::Duration,
     ) -> Result<TurnOutcome, PaneError> {
-        let state = self.state();
-        if let Some(outcome) = state.results.get(request_id) {
-            return Ok(outcome.clone());
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the state is read, so a change in between is not missed.
+            changed.as_mut().enable();
+            {
+                let state = self.state();
+                if let Some(outcome) = state.results.get(request_id) {
+                    return Ok(outcome.clone());
+                }
+                if !state.panes.contains_key(session_id) {
+                    return Ok(TurnOutcome::PaneGone);
+                }
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return Ok(TurnOutcome::Running);
+            }
         }
-        if !state.panes.contains_key(session_id) {
-            return Ok(TurnOutcome::PaneGone);
-        }
-        Ok(TurnOutcome::Running)
     }
 
     async fn interrupt(&self, session_id: &str, request_id: &str) -> Result<(), PaneError> {
@@ -190,6 +206,8 @@ impl PaneHost for FakeHost {
         state
             .results
             .insert(request_id.to_owned(), TurnOutcome::Stopped);
+        drop(state);
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -197,6 +215,8 @@ impl PaneHost for FakeHost {
         let mut state = self.state();
         state.panes.remove(session_id);
         state.closed.push(session_id.to_owned());
+        drop(state);
+        self.changed.notify_waiters();
         Ok(())
     }
 }
@@ -244,6 +264,8 @@ pub fn plain_launch(request: &str) -> PaneLaunch {
         permission: Some(PanePermission::Auto),
         env: BTreeMap::from([("WORKER".to_owned(), "1".to_owned())]),
         vault: false,
+        memory: AgentMemory::Folder,
+        args: Vec::new(),
         model: None,
         effort: None,
         resume: None,
@@ -361,5 +383,63 @@ mod cases {
                 .is_none(),
             "the closed pane's guard is gone for good"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sessions_memory_is_its_own_and_the_owners_is_one_named_identity() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir::new("pane-host");
+        let host = Arc::new(FakeHost::default());
+        let launcher = launcher(&pool, &dir, Arc::clone(&host));
+        let with = |request: &str, memory: AgentMemory| PaneLaunch {
+            memory,
+            ..plain_launch(request)
+        };
+
+        for (request, memory) in [
+            ("spawn-a", AgentMemory::Session("channel:a".to_owned())),
+            ("spawn-b", AgentMemory::Session("channel:b".to_owned())),
+            ("spawn-o", AgentMemory::Owner),
+            ("spawn-f", AgentMemory::Folder),
+        ] {
+            launcher.launch(with(request, memory), None, no_turn()).await.unwrap();
+        }
+
+        let launches = host.state().launches.clone();
+        let root = |index: usize| launches[index].env.get("MAHO_MEMORY_HOME").cloned();
+        assert!(root(0).is_some() && root(1).is_some());
+        assert_ne!(root(0), root(1), "two sessions never share a memory");
+        assert_eq!(root(2), None, "the owner keeps his own memory root");
+        let config = std::path::Path::new(&launches[2].cwd).join(".omo").join("omo.jsonc");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+        assert_eq!(written["memory"]["agent"], OWNER_MEMORY_AGENT);
+        assert_eq!(root(3), None);
+        assert_eq!(launches[3].cwd, plain_launch("x").cwd, "a folder agent runs where it is");
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_memory_cannot_be_bound_runs_only_as_a_folder_agent() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dir = TempDir::new("pane-host");
+        let host = Arc::new(FakeHost::default());
+        let launcher = launcher(&pool, &dir, Arc::clone(&host));
+        let claude = |request: &str, memory: AgentMemory| PaneLaunch {
+            agent: "claude".to_owned(),
+            memory,
+            ..plain_launch(request)
+        };
+
+        let refused = launcher
+            .launch(claude("spawn-1", AgentMemory::Off), None, no_turn())
+            .await
+            .unwrap_err();
+        launcher
+            .launch(claude("spawn-2", AgentMemory::Folder), None, no_turn())
+            .await
+            .unwrap();
+
+        assert_eq!(refused.code, AGENT_UNSUPPORTED);
+        assert_eq!(host.state().launches.len(), 1);
     }
 }
