@@ -58,6 +58,15 @@ export function isPairedProxySessionId(backendSessionId: string | null | undefin
 }
 
 /**
+ * Whether a pane of an SSH document only names a session on its machine that this computer's daemon
+ * has not attached to. The daemon keeps no session under such an id, so not knowing it says nothing
+ * about the terminal.
+ */
+export function isPendingSshSessionId(backendSessionId: string | null | undefined): boolean {
+  return backendSessionId?.startsWith("ssh-pending:") === true;
+}
+
+/**
  * The per-pane chat rule. A pane in a local project always serves chat. A pane in a remote project
  * serves it only when this computer's daemon proxies it to the machine that owns it.
  */

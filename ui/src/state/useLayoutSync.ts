@@ -216,6 +216,8 @@ export type UseLayoutSyncOptions = {
   dispatch: (action: WorkspaceAction) => void;
   /** Registration and restore must have completed: sync starts from the first real layout. */
   enabled: boolean;
+  /** The saved layout is shown, so the person can edit it, even while `enabled` waits; `enabled` by default. */
+  restored?: boolean;
   adapter?: PairedDaemonProjectAdapter | null;
   onError?: (error: unknown) => void;
   debounceMs?: number;
@@ -249,6 +251,7 @@ export function useLayoutSync({
   getState,
   dispatch,
   enabled,
+  restored = enabled,
   adapter,
   onError,
   debounceMs = 300,
@@ -277,6 +280,8 @@ export function useLayoutSync({
   // What each document's last loop knew, so switching away and back loses no edit it had not sent.
   const memoriesRef = useRef<Map<string, { workspaceId: string; memory: LayoutSyncMemory }>>(new Map());
   const loopRef = useRef<ReturnType<typeof createLayoutSyncLoop> | null>(null);
+  // The layout as it was restored: the first loop's edits count from here, not from its own start.
+  const startRef = useRef<{ key: string; tabs: SharedTab[] } | null>(null);
 
   const paired = project.target?.kind === "pairedDaemon" ? project : null;
   const isPaired = paired !== null;
@@ -341,14 +346,30 @@ export function useLayoutSync({
       layout.activeTabId,
     ), [contentRoot, isPaired, pairedHostBackends]);
 
+  const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
+  const documentKey = JSON.stringify([workspaceId, hostId, remoteWorkspaceId, wireKey]);
+
+  const startsLoop = enabled && (!isPaired || Boolean(adapter && remoteWorkspaceId));
+
+  // A loop created right away reads its own start. An empty layout is read again: the saved one can follow it.
+  useEffect(() => {
+    if (!restored || startsLoop || loopRef.current) return;
+    if (startRef.current?.key === documentKey && startRef.current.tabs.length > 0) return;
+    const live = stateRef.current;
+    if (live.workspaceId !== undefined && live.workspaceId !== workspaceId) return;
+    if (localWorktreePath !== null && live.activeWorktreePath !== localWorktreePath) return;
+    orderRef.current = [];
+    unshownRef.current = [];
+    followRef.current = createStandaloneFollow();
+    startRef.current = { key: documentKey, tabs: readShared(live.layout, live.sessions) };
+  });
+
   useEffect(() => {
     if (!enabled) return;
     if (isPaired && (!adapter || !remoteWorkspaceId)) return;
     const transport = adapter && remoteWorkspaceId && isPaired
       ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
       : layoutSyncHostTransport(workspaceId, wireKey);
-    const hostId = project.target?.kind === "pairedDaemon" ? project.target.hostId : null;
-    const documentKey = JSON.stringify([workspaceId, hostId, remoteWorkspaceId, wireKey]);
     const resume = memoriesRef.current.get(documentKey)?.memory;
     orderRef.current = resume?.mine.map((tab) => tab.id) ?? [];
     unshownRef.current = [];
@@ -762,6 +783,7 @@ export function useLayoutSync({
 
     const loop = createLayoutSyncLoop({
       resume,
+      start: startRef.current?.key === documentKey && startRef.current.tabs.length > 0 ? startRef.current.tabs : undefined,
       transport,
       isPaired,
       ownerSessions,
@@ -783,6 +805,7 @@ export function useLayoutSync({
       debounceMs,
     });
     loopRef.current = loop;
+    startRef.current = null;
     snapshotRef.current = JSON.stringify(readShared(stateRef.current.layout, stateRef.current.sessions));
     prevLayoutRef.current = stateRef.current.layout;
     recordPublishedIds(stateRef.current.sessions, prevIdsRef.current);
@@ -813,7 +836,7 @@ export function useLayoutSync({
       loop.stop();
       memoriesRef.current.set(documentKey, { workspaceId, memory: loop.memory() });
     };
-  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, readShared, project.repoRoot, contentRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
+  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, readShared, project.repoRoot, contentRoot, documentKey, hostId, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 
   // Runs after the cleanup above, so the memory of a project removed while shown goes too.
   useEffect(() => {

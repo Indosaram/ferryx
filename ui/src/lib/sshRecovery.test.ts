@@ -2056,7 +2056,7 @@ describe("SSH recovery auto-retry limit", () => {
     };
   }
 
-  function harness(status?: () => Promise<RemoteSessionStatusResponse>) {
+  function harness(status?: () => Promise<RemoteSessionStatusResponse>, backendSessionId = "stable", slowProbeIntervalMs?: number) {
     let probeGeneration = 100;
     let virtualTime = 0;
     let timerSeq = 0;
@@ -2085,7 +2085,8 @@ describe("SSH recovery auto-retry limit", () => {
     });
     let emit: (status: TerminalRemoteStatus) => Promise<void> | void = () => {};
     const recovery = startSshRecovery({
-      sessions: [session],
+      sessions: [{ ...session, backendSessionId }],
+      slowProbeIntervalMs,
       dispatch,
       onError: error => { throw error; },
       subscribe: async handler => { emit = handler; return () => {}; },
@@ -2151,6 +2152,33 @@ describe("SSH recovery auto-retry limit", () => {
       expect(h.retry).toHaveBeenCalledTimes(SSH_MISSING_CONFIRMATIONS);
       expect(h.pausedDispatches(true)).toBe(0);
       expect(h.timers.size).toBe(0);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("never calls a pending pane gone because this daemon does not know its session", async () => {
+    // As gone, a plain shell would be replaced by a new one that nobody asked for.
+    const pending = "ssh-pending:4:hostended";
+    const h = harness(async () => unknownToDaemon, pending, 30_000);
+    try {
+      const paused = h.pauses.next(value => value, "paused dispatch");
+      let next = h.outcomes.next(o => o.backendSessionId === pending && o.phase === "retryable" && o.attempt === 1, "attempt 1");
+      await h.recovery.subscribed;
+      for (let attempt = 1; attempt < SSH_AUTO_RETRY_LIMIT; attempt++) {
+        await next;
+        next = h.outcomes.next(o => o.backendSessionId === pending && o.phase === "retryable" && o.attempt === attempt + 1, `attempt ${attempt + 1}`);
+        h.advance(4000);
+      }
+      await next;
+      await paused;
+      for (let probe = 1; probe <= SSH_MISSING_CONFIRMATIONS; probe++) {
+        const dialed = h.retries.next(count => count === SSH_AUTO_RETRY_LIMIT + probe, `slow probe ${probe}`);
+        h.advance(30_000);
+        await dialed;
+        await vi.waitFor(() => expect(h.timers.size).toBe(1));
+      }
+      expect(goneDispatches(h)).toBe(0);
     } finally {
       h.recovery.stop();
     }

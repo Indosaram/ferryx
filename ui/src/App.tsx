@@ -2798,6 +2798,7 @@ function WorkspaceApp({
       && registeredProjectId === activeProject.workspaceId
       && workspaceRestoreStatus === "restored"
       && (activeProject.target?.kind !== "pairedDaemon" || pairedMachineFeaturesEnabled),
+    restored: isNativeRuntime && workspaceRestoreStatus === "restored",
     onError: (error) => console.error("Layout sync failed:", error),
   });
   useUnsavedPanes({

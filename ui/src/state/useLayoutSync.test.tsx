@@ -283,6 +283,33 @@ describe("useLayoutSync standalone tabs", () => {
   });
 });
 
+describe("useLayoutSync before the project is ready", () => {
+  it("keeps a new shell opened in a restored SSH pane before the sync began", async () => {
+    const project: RegisteredProject = { workspaceId: "ssh:host:repo", repoRoot: REPO_ROOT, target: { kind: "ssh", hostId: "host" } };
+    const saved: SharedLayout = { ...doc(1, [terminalTab("tab", "old")]), workspaceId: project.workspaceId };
+    parkedRead(saved);
+    mocks.layoutPut.mockReset();
+    mocks.layoutPut.mockImplementation(async (workspaceId: string, baseRevision: number, tabs: SharedTab[]) =>
+      ({ layout: { workspaceId, revision: baseRevision + 1, tabs }, conflict: false }));
+    let current = applySharedLayoutToState({ ...stateWith([], null), workspaceId: project.workspaceId }, saved).state;
+    const view = renderHook(({ state, enabled }) => useLayoutSync({
+      project, state, enabled, restored: true, adapter: null, debounceMs: 0,
+      dispatch: (action) => { if (action.type === "RESTORE_WORKSPACE") current = action.state; },
+    }), { initialProps: { state: current, enabled: false } });
+
+    const [pane] = Object.values(current.sessions);
+    current = { ...current, sessions: { [pane.id]: { ...pane, backendSessionId: "new" } } };
+    view.rerender({ state: current, enabled: false });
+    view.rerender({ state: current, enabled: true });
+
+    await waitFor(() => expect(mocks.layoutPut).toHaveBeenCalled());
+    expect(mocks.layoutPut.mock.calls[0][2]).toEqual([terminalTab("tab", "new")]);
+    const shown = current.layout.layoutsByTabId.tab.sessionIdsByLeafId["tab-leaf"];
+    expect(current.sessions[shown]).toMatchObject({ id: pane.id, backendSessionId: "new" });
+    view.unmount();
+  });
+});
+
 describe("useLayoutSync standalone tab convergence", () => {
   afterEach(() => {
     syncMocks.stubLoop = false;
