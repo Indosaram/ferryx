@@ -471,6 +471,8 @@ impl Messages {
                 text,
                 session: (leader.sender_kind == "owner").then(|| leader.session.clone()),
                 cwd: None,
+                // The session exists already: the fallback runs in it, so nothing is created.
+                title: None,
             };
             if leader.quoted {
                 self.submit_quoted(submission).await

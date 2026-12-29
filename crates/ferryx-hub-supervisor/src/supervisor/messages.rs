@@ -46,7 +46,7 @@ use super::pane_session::{
     Demand, LivePane, NewSession, PaneSessions, SessionChoice, SessionError, SessionKind,
     SessionRow, DEFAULT_SESSION, SESSION_RETIRED, SESSION_STOPPED,
 };
-use super::pane_tools::{self, OpenTurn, PaneTools, TurnEnd, PANE_TURN_OPEN, PANE_TURN_SEEN};
+use super::pane_tools::{OpenTurn, PaneTools, TurnEnd, PANE_TURN_OPEN, PANE_TURN_SEEN};
 use super::panel_contract::SessionRef;
 use super::questions::{self, TurnEnded};
 use super::session_tools::FleetSource;
