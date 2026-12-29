@@ -1412,7 +1412,7 @@ pub async fn reference_chat_submit_with_clock(
                                     | AttachmentMediaType::Webp
                             )
                     }) {
-                        if let Some(name) = Path::new(path).file_name() {
+                        if let Some(name) = Path::new(word.trim_start_matches('@')).file_name() {
                             pasted_images.push(reference_input::ReferencePastedImage {
                                 mention: word.to_string(),
                                 path: entry.dir.join(name).to_string_lossy().into_owned(),
