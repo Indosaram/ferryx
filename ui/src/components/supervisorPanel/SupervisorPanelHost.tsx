@@ -539,7 +539,7 @@ export function SupervisorPanelHost({
     layout === 'sidebar' && Boolean(sidebarChatClient) && !standbyCard && Boolean(shownSnapshot && !shownSnapshot.setupRequired);
   const usesChatVoice = layout === 'workspace' || sidebarUsesChat;
   // Legacy actions.converse voice is only used when the fallback PanelSurface is mounted; chat surfaces
-  // route voice directly through SupervisorChatClient.sendTurn.
+  // send what they hear through the pane chat.
   const voiceConversation = useVoiceConversation({
     port: usesChatVoice || awayBot ? null : resolvedVoicePort,
     send: (text) =>

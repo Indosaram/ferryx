@@ -190,7 +190,7 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly transcript?: Pick<TranscriptSource, "messages" | "exportFile">;
   /** Free-form voice inside the composer; absent hides the talk button. */
   readonly voiceConversation?: VoiceConversationProps;
-  /** Voice port for Live voice inside supervisor chat (routed directly to `client.sendTurn`). */
+  /** Voice port for Live voice inside supervisor chat (what it hears is sent like typed text). */
   readonly voicePort?: VoiceCallPort | null;
   readonly connection?: SupervisorConnection;
   readonly trafficLightClearancePx?: number;

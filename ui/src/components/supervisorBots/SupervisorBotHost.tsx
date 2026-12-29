@@ -8,7 +8,6 @@ import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
 import { desktopBots, desktopBotSources } from '../../lib/supervisorDesktopBot';
 import {
-  DEFAULT_BOT_ID,
   botPlace,
   heldElsewhere,
   holderLabel,
