@@ -89,7 +89,7 @@ pub const IDLE_PARK: Duration = Duration::from_secs(30 * 60);
 /// core turn deadline did; a turn that keeps showing progress is never cut.
 pub const TURN_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// How long a stop waits for the pane to say what became of the interrupted turn.
-const STOP_SETTLE_WAIT: Duration = Duration::from_secs(10);
+const STOP_SETTLE_WAIT: Duration = Duration::from_secs(5);
 /// How long one wait for a turn result lasts before it is asked again.
 const WAIT_SLICE: Duration = Duration::from_secs(10 * 60);
 /// Results kept for a subscriber that falls behind.
@@ -550,11 +550,8 @@ fn detail_words(detail: &str) -> String {
 
 /// Why a message did not start (`spend_guard::hold`'s reason), in the owner's language.
 /// What a stopped turn whose agent goes on working tells its sender.
-fn still_working_words() -> String {
-    crate::locale::text(
-        "멈춤을 보냈지만 에이전트가 아직 이 작업을 계속하고 있습니다. 답이 나오면 여기로 오고, 다음 메시지는 이 작업이 끝날 때까지 기다립니다.",
-        "Stop was sent, but the agent is still working on this. Its answer still comes here, and the next message waits until it ends.",
-    )
+fn stopping_words() -> String {
+    crate::locale::text("멈추는 중입니다…", "Stopping…")
 }
 
 fn held_words(why: &str) -> String {
@@ -1570,11 +1567,14 @@ impl Messages {
         self.stop_locked(session, by, false).await
     }
 
-    /// [`Self::stop`] under the session's step lock, held by the caller. The turn is settled from
-    /// what the pane did with the interrupt key, so the hub never calls a turn over while its
-    /// agent still works on it: one that answered anyway is delivered, and one that goes on
-    /// working stays open (its answer still comes, and later messages visibly wait for it). Only
-    /// a pane that is closed right after (`pane_closes`) is settled as stopped at once.
+    /// [`Self::stop`] under the session's step lock, held by the caller. Stop means the turn
+    /// ends: the agent's own interrupt key first (its launch profile's), and when the pane still
+    /// works after [`STOP_SETTLE_WAIT`] (an agent that ignores the key, or a command it moved to
+    /// the background), the session's process is ended and started again resuming its
+    /// conversation, which ends every process that turn started and keeps the conversation. The
+    /// message reads "stopping" until then and is settled as stopped; a late answer of the turn is
+    /// never posted as its answer. A pane that is closed right after (`pane_closes`) is settled at
+    /// once.
     async fn stop_locked(
         &self,
         session: &str,
@@ -1615,17 +1615,24 @@ impl Messages {
             let host = self.sessions.launcher().host();
             host.interrupt(pane, &leader.request_id).await?;
             if !pane_closes {
+                self.note(&leader.request_id, &stopping_words()).await?;
                 outcome = host
                     .wait_result(pane, &leader.request_id, STOP_SETTLE_WAIT)
                     .await?;
+                if outcome == TurnOutcome::Running {
+                    // The keys did not end it: a fresh process resuming the conversation does.
+                    let restart = Demand {
+                        idle: true,
+                        fresh_process: true,
+                        start: false,
+                    };
+                    self.sessions.ensure(session, restart).await?;
+                    outcome = TurnOutcome::Stopped;
+                }
             }
         }
         self.tools().stop(session).await?;
         match (outcome, &row.pane) {
-            (TurnOutcome::Running, _) => {
-                self.note(&leader.request_id, &still_working_words())
-                    .await?;
-            }
             (
                 outcome @ (TurnOutcome::Finished { .. }
                 | TurnOutcome::Failed { .. }
@@ -1639,6 +1646,7 @@ impl Messages {
                     .await?;
             }
         }
+        self.wake.notify_one();
         Ok(Some(leader.request_id))
     }
 

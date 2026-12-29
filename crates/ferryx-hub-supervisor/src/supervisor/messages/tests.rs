@@ -330,40 +330,37 @@ async fn stop_ends_only_its_sessions_turn_and_only_for_its_sender_or_the_owner()
     );
 }
 
-/// LV-5: a stop whose agent goes on working does not call the turn over while the pane still
-/// works on it: the turn stays open, its sender is told why, and the answer that comes later is
-/// delivered rather than thrown away.
+/// The live defect: an agent that goes on after Stop's keys (its command ran on in the background)
+/// kept the pane working, and the next message waited minutes. Stop now restarts the session's
+/// process resuming its conversation, settles the turn as stopped, and hands the next message.
 #[tokio::test]
-async fn a_stopped_turn_whose_agent_works_on_stays_open_and_its_answer_is_delivered() {
+async fn a_stop_the_agent_ignores_restarts_the_pane_and_the_next_message_goes_on() {
     let rig = rig(true).await;
     let route = route_of(&rig);
     route.submit(owner_says("o1", "do the work")).await.unwrap();
     route.tick().await.unwrap();
     assert_eq!(state_of(&route, "o1").await, MessageState::Typed);
+    route.submit(owner_says("o2", "and then this")).await.unwrap();
     rig.host.state().interrupt_ignored = true;
     let session = route.message("o1").await.unwrap().unwrap().session;
+    let launches = rig.host.state().launches.len();
 
     let stopped = route
         .stop(&session, &SenderIn::Person(OWNER.to_owned()))
         .await
         .unwrap();
+
     assert_eq!(stopped.as_deref(), Some("o1"));
     assert_eq!(rig.host.state().interrupts.len(), 1);
-    let message = route.message("o1").await.unwrap().unwrap();
-    assert_eq!(
-        message.state,
-        MessageState::Typed,
-        "the pane still works on it"
-    );
+    assert_eq!(state_of(&route, "o1").await, MessageState::Cancelled);
+    let relaunched = rig.host.state().launches.clone();
+    assert_eq!(relaunched.len(), launches + 1, "a fresh process");
     assert!(
-        message.detail.is_some(),
-        "its sender is told the agent works on"
+        relaunched.last().unwrap().resume.is_some(),
+        "that resumes the conversation"
     );
-
-    settle(&route, &rig.host, "o1", finished("DONE")).await;
-    let message = route.message("o1").await.unwrap().unwrap();
-    assert_eq!(message.state, MessageState::Finished);
-    assert_eq!(message.reply.as_deref(), Some("DONE"));
+    route.tick().await.unwrap();
+    assert_eq!(state_of(&route, "o2").await, MessageState::Typed);
 }
 
 /// R2A-3: a hub-event turn ran with no owner authority, so the owner's next turn in that pane
