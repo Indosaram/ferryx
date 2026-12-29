@@ -7,7 +7,7 @@ import { DESKTOP_CHAT_STOP_FAILED } from "../../lib/desktopChat";
 import type { ChatAnswer, ChatOp, ChatResult, SupervisorChatTransport } from "../../lib/supervisorChatTypes";
 import { paneAnswer, paneHolder, paneRefusal, paneSession } from "../../lib/supervisorPaneFake";
 import type { VoiceCallPort } from "../../lib/voiceCall";
-import { SupervisorChatSurface } from "./SupervisorChatSurface";
+import { SupervisorChatSurface, resetSupervisorChatPlacesForTest } from "./SupervisorChatSurface";
 
 it("opens a new session and selects it", async () => {
   const fake = createFakeChatTransport();
@@ -28,6 +28,9 @@ it("opens the pane session a notification names, not History", () => {
 
 afterEach(() => {
   cleanup();
+  // The surface keeps each bot's open session for the next mount; a test that opened another
+  // session must not decide which one the next test starts on.
+  resetSupervisorChatPlacesForTest();
   window.localStorage.clear();
 });
 
@@ -80,7 +83,11 @@ it.each(["desktop", "mobile"] as const)("sends what Live voice hears to the open
     stopPlayback: vi.fn(),
   };
   render(<SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant={variant} voicePort={port} />);
-  fireEvent.click(await screen.findByRole("button", { name: /live|voice/i }));
+  // Without a live mode the button is named "Talk to this conversation" (VoiceConversationButton);
+  // it is enabled once the port's status has been read.
+  const talk = await screen.findByTestId("voice-conversation-button");
+  await waitFor(() => expect(talk).toBeEnabled());
+  fireEvent.click(talk);
   await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default" }), { timeout: 3000 });
 });
 

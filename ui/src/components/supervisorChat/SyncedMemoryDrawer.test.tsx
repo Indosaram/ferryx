@@ -185,10 +185,9 @@ describe("synced memory from the chat header", () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");
     render(
-      <SyncedMemoryDrawer client={createSupervisorChatClient(fake)} open onOpenChange={() => undefined} threadId={null} variant="desktop" projectBinding="ferryx" />,
+      <SyncedMemoryDrawer client={createSupervisorChatClient(fake)} open onOpenChange={() => undefined} threadId="thr-a" variant="desktop" projectBinding="ferryx" />,
     );
 
-    fireEvent.click(await screen.findByTestId("chat-memory-button"));
     const drawer = await screen.findByTestId("synced-memory-drawer");
     expect(drawer.querySelector("select")).toBeNull();
 

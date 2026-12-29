@@ -33,7 +33,8 @@ it("searches the models of every harness and picks one with the keys", () => {
 
 it("says why a harness cannot run", () => {
   picker();
-  expect(document.body.innerHTML).toContain("Codex is not installed");
+  fireEvent.click(screen.getByRole("button", { name: "Codex (unavailable)" }));
+  expect(screen.getByTestId("chat-harness-unavailable")).toHaveTextContent("Codex is not installed");
 });
 
 it("groups models by provider and walks them with the arrows", () => {

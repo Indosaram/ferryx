@@ -4,6 +4,19 @@ import {
   type WorkspaceActivityViews,
   type WorkspaceState,
 } from "../state/workspaceStore";
+import type { RolePaneMenu } from "../state/useRolePanes";
+
+/**
+ * The role-pane slice for a `useWorkspaceStore` double: no hub-launched pane is live. The real store
+ * always returns it (`useRolePanes`), so every double that App renders must too.
+ */
+export const NO_ROLE_PANES: RolePaneMenu = {
+  hidden: [],
+  reopen: async () => undefined,
+  stopSupervisor: async () => null,
+  startSupervisor: async () => ({ ok: true }),
+  runningIn: () => [],
+};
 
 function sameShallow(a: Partial<WorkspaceActivityViews>, b: Partial<WorkspaceActivityViews>): boolean {
   const left = a as Record<string, unknown>;

@@ -74,7 +74,12 @@ const shows = (session: string) => waitFor(() => expect(openRow()).toHaveAttribu
 const composerText = () => screen.getByTestId<HTMLTextAreaElement>("chat-composer-textarea");
 
 async function openOlder() {
-  const row = await waitFor(() => screen.getAllByTestId("chat-session-row").find((entry) => entry.dataset.session === "older")!);
+  // The default row is drawn before the session list lands; wait for the older one itself.
+  const row = await waitFor(() => {
+    const older = screen.getAllByTestId("chat-session-row").find((entry) => entry.dataset.session === "older");
+    expect(older).toBeDefined();
+    return older!;
+  });
   fireEvent.click(row);
   await shows("older");
 }

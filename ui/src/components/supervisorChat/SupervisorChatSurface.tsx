@@ -104,6 +104,11 @@ const EMPTY_FEED: readonly ChatFeedEntry[] = [];
 /** The session each bot's chat showed last, so returning to it keeps the place. */
 const lastSession = new Map<string, string>();
 
+/** Forgets the place kept per bot; tests start from the default session. */
+export function resetSupervisorChatPlacesForTest(): void {
+  lastSession.clear();
+}
+
 export function SupervisorChatSurface({
   client,
   variant,
