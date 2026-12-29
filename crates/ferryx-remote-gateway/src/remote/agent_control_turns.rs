@@ -600,11 +600,29 @@ async fn evaluate(
             Ok(result)
         };
     }
+    let latest = state.agent_events.latest(&record.session_id);
+    // The transcript shows this message's turn over (its final answer, or the interrupt) while
+    // the agent still reports working: only work it left in the background goes on (maho keeps
+    // reporting working while a background shell or monitor runs). The turn settles now, and the
+    // pane takes the next message ([`AgentEventBus::note_turn_over`]).
+    let located = page.map(|(turns, has_more)| locate_turn(&typed.anchor, &record.text, turns, has_more));
+    let over = match transcript.end {
+        Some(TurnEnd::Completed) => matches!(located, Some(LocatedTurn::Answer { .. })),
+        Some(TurnEnd::Interrupted) => {
+            matches!(located, Some(LocatedTurn::Open { .. } | LocatedTurn::Answer { .. }))
+        }
+        _ => false,
+    };
+    if let Some(reading) = latest.as_ref().filter(|_| over && !gone) {
+        state.agent_events.note_turn_over(reading);
+    }
     let working = !gone
-        && matches!(
-            state.agent_events.state_of(&record.session_id),
-            Some(AgentControlState::Working | AgentControlState::Blocked)
-        );
+        && latest.as_ref().is_some_and(|reading| {
+            matches!(
+                reading.state,
+                AgentControlState::Working | AgentControlState::Blocked
+            ) && !state.agent_events.turn_over_covers(reading)
+        });
     let evidence = TurnEvidence {
         page,
         conversation_id: current.as_deref(),

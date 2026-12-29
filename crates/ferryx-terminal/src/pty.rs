@@ -196,11 +196,12 @@ pub fn apply_vault_env(cmd: &mut CommandBuilder, vault_env: Option<&VaultSession
 /// values, the `<NAME>_FILE` paths of their private files), and without vault access none of
 /// the broker variables the daemon's environment may carry. `Err` (a refusal to start the pane,
 /// with its reason) when a pane without vault access cannot be given its mark (see
-/// [`mark_vault_off`]).
+/// [`mark_vault_off`]); `reaper_record` is where a pane reaper records itself (Linux).
 pub fn apply_profile_env(
     cmd: &mut CommandBuilder,
     vault: bool,
     env: &std::collections::BTreeMap<String, String>,
+    reaper_record: Option<&Path>,
 ) -> Result<(), String> {
     if !vault {
         let inherited: Vec<std::ffi::OsString> = cmd
@@ -215,7 +216,7 @@ pub fn apply_profile_env(
         for key in inherited {
             cmd.env_remove(key);
         }
-        mark_vault_off(cmd)?;
+        mark_vault_off(cmd, reaper_record)?;
     }
     for (key, value) in env {
         cmd.env(key, value);
@@ -306,15 +307,13 @@ pub const VAULT_OFF_CGROUP_PREFIX: &str = "ferryx-vault-off-";
 /// Gives a vault-off pane a mark its descendants keep after they leave the pane, so the daemon can
 /// prove later that a process came from it: Windows already places every pane child in a job of
 /// its own (`daemon::supervisor_peer_win`); macOS runs it under the [`vault_off_seatbelt`] profile;
-/// Linux places it in a cgroup of its own below the daemon's.
-///
-/// Linux refuses the pane where the daemon may not create that cgroup (no cgroup v2, or a tree it
-/// may not write: WSL without systemd, many containers, a daemon started in a root-owned login
-/// scope). No other mark there outlives the pane: a subreaper's orphans go to init once it exits,
-/// so a process that left the pane would pass as the owner's afterwards (review round 4, M2). The
-/// systemd user unit delegates its cgroup (`Delegate=yes`), so a resource drop-in cannot take
-/// this away. Blocking (Linux creates a directory).
-fn mark_vault_off(cmd: &mut CommandBuilder) -> Result<(), String> {
+/// Linux places it in a cgroup of its own below the daemon's, or, where the daemon may not create
+/// one (no cgroup v2, or a tree it may not write: WSL without systemd, containers, a daemon started
+/// in a root-owned login scope), runs it below a pane reaper that lives as long as any of its
+/// descendants (`pane_reaper`). The systemd user unit delegates its cgroup (`Delegate=yes`), so a
+/// resource drop-in cannot take the cgroup away. Refused only when neither can be had. Blocking
+/// (Linux creates a directory).
+fn mark_vault_off(cmd: &mut CommandBuilder, reaper_record: Option<&Path>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         if !vault_off_seatbelt::available() {
@@ -325,9 +324,16 @@ fn mark_vault_off(cmd: &mut CommandBuilder) -> Result<(), String> {
         )));
     }
     #[cfg(target_os = "linux")]
-    cmd.set_inherited_mark(Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(
-        vault_off_cgroup().ok_or_else(|| VAULT_OFF_UNMARKABLE_REASON.to_string())?,
-    )));
+    cmd.set_inherited_mark(Some(
+        match vault_off_cgroup() {
+            Some(dir) => Some(portable_pty::cmdbuilder::InheritedMark::Cgroup(dir)),
+            None => reaper_record
+                .and_then(|record| crate::pane_reaper::mark(record.to_path_buf())),
+        }
+        .ok_or_else(|| VAULT_OFF_UNMARKABLE_REASON.to_string())?,
+    ));
+    #[cfg(not(target_os = "linux"))]
+    let _ = reaper_record;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = cmd;
     Ok(())
@@ -428,7 +434,7 @@ pub mod vault_off_seatbelt {
 /// Why a pane without vault access is not started on a Linux host where the daemon cannot give it
 /// a cgroup of its own.
 #[cfg(target_os = "linux")]
-const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access needs a cgroup of its own, and this daemon may not create one below its cgroup (no cgroup v2, or a cgroup tree it may not write, as under WSL without systemd or in a container); run the daemon as the Ferryx systemd user unit";
+const VAULT_OFF_UNMARKABLE_REASON: &str = "a pane without vault access needs a cgroup of its own or a pane reaper, and this daemon can make neither (no writable cgroup below its own, and its executable cannot be named)";
 
 /// A new, empty cgroup v2 directory below this process's own one, which this process may move a
 /// child into, or `None` when it may not (no cgroup v2, a cgroup tree it may not write, as in many
@@ -740,6 +746,7 @@ mod vault_env_tests {
             &mut cmd,
             false,
             &std::collections::BTreeMap::from([("MODE".into(), "worker".into())]),
+            None,
         );
 
         assert!(cmd.get_env("FERRYX_VAULT_JOIN_TOKEN").is_none());
@@ -786,9 +793,9 @@ mod vault_env_tests {
             .all(|(key, _)| key == "KEYFERRYX_SOCKET" || key == "KEYFERRYX_SESSION_TOKEN"));
     }
 
-    /// A pane child that cannot join its vault-off cgroup is not started: it would run with no mark
-    /// that outlives it (review round 4, M2). On 4f796d862 the child fell back to a subreaper and
-    /// the spawn succeeded.
+    /// A pane child that cannot join the vault-off cgroup it was given is not started: it would run
+    /// unmarked (review round 4, M2). On 4f796d862 the child fell back to a subreaper that ended
+    /// with the pane and the spawn succeeded.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_vault_off_pane_that_cannot_join_its_cgroup_is_not_started() {
@@ -820,7 +827,8 @@ mod vault_env_tests {
         keep_only_neutral_owner_env(&mut cmd);
         let mut profile = std::collections::BTreeMap::new();
         profile.insert("HOME".to_owned(), "/private/home".to_owned());
-        apply_profile_env(&mut cmd, true, &profile).expect("a pane with vault access has no mark");
+        apply_profile_env(&mut cmd, true, &profile, None)
+            .expect("a pane with vault access has no mark");
         for key in inherited
             .iter()
             .filter(|key| !is_neutral_owner_env(key) && *key != "HOME")

@@ -5695,6 +5695,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "ctor",
  "ferryx-agent-detect",
  "ferryx-core",
  "ferryx-daemon-protocol",
