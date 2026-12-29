@@ -841,6 +841,9 @@ pub struct OwnerText {
     /// turn.
     #[serde(default)]
     pub reply_to: Option<String>,
+    /// The text of an older message it replies to that the bot did not write, as quoted context.
+    #[serde(default)]
+    pub replied: Option<(String, String)>,
     /// The user id of the bot that got the message. Empty without a configured bot and in a
     /// request stored before the bot was recorded, which keeps the source id it was stored under.
     #[serde(default)]
@@ -1038,6 +1041,17 @@ impl Telegram {
                             owner_authored,
                         } => (prompt, owner_authored),
                     };
+                let replied = reply_to
+                    .as_ref()
+                    .filter(|replied| {
+                        replied.from_id.map(|id| id.to_string()).as_deref() != Some(bot.as_str())
+                    })
+                    .map(|replied| {
+                        let author = replied
+                            .from_id
+                            .map_or_else(|| "someone".to_owned(), |id| format!("user {id}"));
+                        (author, replied.text.clone())
+                    });
                 if let Some(notice) = reply_to.filter(|_| owner_authored) {
                     if let Err(error) = name_notice(&self.pool, &bot, &chat, &notice).await {
                         tracing::warn!(%error, "a notice stored without its bot was not read");
@@ -1050,6 +1064,7 @@ impl Telegram {
                     owner_authored,
                     files,
                     reply_to: message.reply_to,
+                    replied,
                     bot,
                 };
                 acknowledge_receipt(&message.bot, &message.chat, message.message_id).await;
@@ -1162,7 +1177,15 @@ impl Telegram {
             principal: owner,
             channel: None,
             reply: Self::session(&message.chat),
-            text,
+            text: super::intake::with_context(
+                text,
+                message.replied.as_ref().and_then(|replied| {
+                    super::intake::quoted_context(
+                        "the older message this replies to",
+                        std::slice::from_ref(replied),
+                    )
+                }),
+            ),
             cwd: None,
         })
         .await;
