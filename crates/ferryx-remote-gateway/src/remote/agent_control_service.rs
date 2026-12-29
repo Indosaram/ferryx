@@ -2100,6 +2100,11 @@ async fn spawn_agent(
     };
     // Recorded before the pane exists. A store that cannot be written does not refuse the spawn:
     // the prompt's result is then Unknown. Only the same id with another brief refuses it.
+    // Only a pane without a parent can be a role pane (`SessionService::role_pane`).
+    let role = profile
+        .as_ref()
+        .filter(|_| lineage.is_none())
+        .map(|profile| profile.role);
     let prompt_request_id = turns::spawn_prompt_id(&request_id);
     let prompt_record = match &prompt {
         Some(prompt) => turns::record_queued(state, &prompt_request_id, "", prompt, None).await?,
@@ -2116,6 +2121,7 @@ async fn spawn_agent(
             args,
             profile,
             lineage: lineage.clone(),
+            name: name.clone().filter(|_| lineage.is_none()),
         })
         .await;
     let session_id = match spawned {
@@ -2141,6 +2147,7 @@ async fn spawn_agent(
             "cwd": cwd,
             "agent": spec.id,
             "name": name,
+            "role": role,
             "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
         }),
     );
@@ -4928,6 +4935,30 @@ pub async fn http_device_async(
     authorize_http_device(state, device, mutation).map_err(|error| reference_chat_refusal(&error))
 }
 
+/// [`http_device_async`] for a read of one pane's content (its state, its turn's reply). A device
+/// that may not use agent control is told no such pane exists, as every other read of a pane it
+/// may not see tells it ([`http_sees`]): the answer must not reveal which panes exist.
+async fn http_pane_reader(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Response> {
+    let token = extract_token(headers)
+        .ok_or_else(|| reference_chat_error(ScopeErrorCode::Unauthorized, "missing auth token"))?;
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| {
+            reference_chat_error(ScopeErrorCode::Unauthorized, "invalid or revoked token")
+        })?;
+    if device.access_scope != crate::remote::auth::DeviceAccessScope::Machine {
+        return Err(reference_chat_refusal(
+            &crate::remote::server::reference_chat_unknown_session(),
+        ));
+    }
+    authorize_http_device(state, device, false).map_err(|error| reference_chat_refusal(&error))
+}
+
 fn authorize_http_device(
     state: &RemoteGatewayState,
     device: DeviceInfo,
@@ -5169,7 +5200,7 @@ pub async fn http_session(
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    let device = match http_device_async(&state, &headers, false).await {
+    let device = match http_pane_reader(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -5229,7 +5260,7 @@ pub async fn http_turn_result(
     headers: HeaderMap,
     query: Result<Query<TurnResultQuery>, QueryRejection>,
 ) -> Response {
-    let device = match http_device_async(&state, &headers, false).await {
+    let device = match http_pane_reader(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return response,
     };

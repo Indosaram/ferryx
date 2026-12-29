@@ -6,6 +6,8 @@ export const SIDEBAR_WIDTH_STORAGE_KEY = "ferryx.sidebar.width";
 export const ACTIVITY_MODE_STORAGE_KEY = "ferryx.activity.mode";
 export const SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY = "ferryx.sidebar.collapsedProjects";
 export const SIDEBAR_WORKTREE_ORDER_STORAGE_KEY = "ferryx.sidebar.worktreeOrder";
+/** Role panes (supervisor, channel, worker, job) whose tab the user closed: hidden, never killed. */
+export const ROLE_PANES_HIDDEN_STORAGE_KEY = "ferryx.rolePanes.hidden";
 export const TERMINAL_SETTINGS_STORAGE_KEY = "ferryx.terminal.settings";
 export const NOTIFICATION_SETTINGS_STORAGE_KEY = "ferryx.settings.notifications:v1";
 export const APPEARANCE_SETTINGS_STORAGE_KEY = "ferryx.settings.appearance";

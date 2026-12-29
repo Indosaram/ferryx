@@ -506,8 +506,14 @@ where
     SF: std::future::Future<Output = Option<Generation>>,
 {
     use crate::supervisor_checkpoint::MoveError;
-    let was_running = stand_down(running).await;
-    let error = match publish().await {
+    // Intake, the supervisor's panes, the turns and the credentials end before anything is
+    // published: the target continues from a state nothing here changes any more.
+    let handed = super::supervisor_move::stand_down_handing_on(running).await;
+    let was_running = handed.ran;
+    let error = if !handed.unstopped.is_empty() {
+        super::supervisor_move::panes_running(&handed.unstopped)
+    } else {
+        match publish().await {
         Ok(id) => {
             if release().await {
                 return Ok(id);
@@ -519,7 +525,10 @@ where
             )
         }
         Err(error) => MoveError::new(500, "CHECKPOINT_EXPORT_FAILED", error),
+        }
     };
+    // The supervisor stays here: its panes may start again.
+    super::supervisor_move::resume_role_spawns();
     if was_running {
         let mut slot = running.lock().await;
         if slot.is_none() {

@@ -1,4 +1,5 @@
 import { hasValidProjectTarget } from "./projectIdentity";
+import { parseRolePane } from "./rolePanes";
 import { localSplitIntent } from "./localSplitLifecycle";
 import { createLayoutState, normalizeLayout, pruneTabWithoutSessions } from "../state/layout";
 import { collectLeafIds, createLeafNode, removeLeaf, type PaneNode } from "../state/paneTree";
@@ -476,6 +477,7 @@ export function serializeWorkspaceState(
       incarnation: sess.incarnation ?? null,
       attachTuple: sess.attachTuple,
       spawnIntent: localSplitIntent(sess),
+      ...(sess.rolePane ? { rolePane: sess.rolePane } : {}),
     };
   }
 
@@ -906,6 +908,7 @@ export function deserializeWorkspaceState(
     // A cwd persisted before the value was validated can be probe output rather than a path
     // (`cwd|rtd info error: …`); such a value must never become a pane's cwd again.
     const restoredCwd = isAbsoluteTerminalCwd(sess.cwd) ? sess.cwd : null;
+    const restoredRolePane = parseRolePane(sess.rolePane);
     sessions[localSessionId] = {
       id: localSessionId,
       cwd: restoredCwd ?? worktreePath,
@@ -923,6 +926,7 @@ export function deserializeWorkspaceState(
       agentType: migratedAgentType,
       agentSessionId,
       providerSession: restoredProviderSession,
+      ...(restoredRolePane ? { rolePane: restoredRolePane } : {}),
       reconnectLifecycle: isBlockedConflict ? "failed" : "idle",
       reconnectError: isBlockedConflict
         ? {

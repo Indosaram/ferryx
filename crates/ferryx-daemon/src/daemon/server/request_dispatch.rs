@@ -1708,6 +1708,7 @@ impl DaemonServer {
                             if recovery.is_err() { return None; }
                             match self.describe_session_identity(&session_id).await {
                                 DaemonResponse::DescribeSessionOk { session, daemon_epoch } => {
+                                    let role_pane = self.session_service.role_pane(&session_id);
                                     Some(crate::daemon::protocol::SessionSummaryEntry {
                                         session_id,
                                         cwd: session.cwd,
@@ -1715,6 +1716,7 @@ impl DaemonServer {
                                         daemon_epoch,
                                         incarnation: session.incarnation,
                                         target_epoch: session.target_epoch,
+                                        role_pane,
                                     })
                                 }
                                 _ => None,
@@ -3568,6 +3570,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
+                    let role_launch = crate::daemon::role_panes::is_role_launch(&request);
                     let serve = async {
                         // A card answer mutates the hosted bot's hub; the fence below keeps
                         // its own per-pane meaning of `supervisorId`.
@@ -3624,6 +3627,14 @@ impl DaemonServer {
                                     }
                                 }
                             }
+                        }
+                    };
+                    // The supervisor's own launch of its pane may resume that pane's conversation.
+                    let serve = async {
+                        if role_launch {
+                            crate::daemon::role_panes::hub_launch(serve).await
+                        } else {
+                            serve.await
                         }
                     };
                     // A pane spawned on a vault-off pane's behalf is vault-off too.

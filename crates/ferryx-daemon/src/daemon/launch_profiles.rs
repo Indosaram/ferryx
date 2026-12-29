@@ -128,7 +128,7 @@ pub fn startup_agent_id(startup: Option<&TerminalStartup>) -> Option<&'static st
     Some(id)
 }
 
-fn conversation_of(startup: &TerminalStartup) -> Option<(&str, &str)> {
+pub(crate) fn conversation_of(startup: &TerminalStartup) -> Option<(&str, &str)> {
     match startup {
         TerminalStartup::AgentResume {
             agent_type,
@@ -206,7 +206,7 @@ fn system_clock() -> u64 {
 
 /// One name per conversation store: an alias or command name (`mhc`, `senpi`) reads and writes
 /// the record of its registry agent, and omo and maho share one.
-fn conversation_file(agent: &str, id: &str) -> String {
+pub(crate) fn conversation_file(agent: &str, id: &str) -> String {
     let agent = crate::agent_detect::registry::resolve(agent).map_or_else(
         || agent.trim().to_ascii_lowercase(),
         |spec| spec.id.to_string(),
@@ -485,6 +485,24 @@ impl LaunchProfileStore {
         self.write(path, &record)
     }
 
+    /// A pane's session ended: [`Self::end`], and a role pane's record goes with it.
+    pub fn end_pane(
+        &self,
+        session_id: &str,
+        stored: &StoredLaunchProfile,
+        last_state: Option<&AgentState>,
+    ) {
+        self.end(&stored.record, last_state);
+        if crate::daemon::role_panes::is_role(stored.profile.role) {
+            self.role_panes().ended(session_id);
+        }
+    }
+
+    /// The role pane records beside this store.
+    pub fn role_panes(&self) -> crate::daemon::role_panes::RolePanes {
+        crate::daemon::role_panes::RolePanes::beside(&self.root)
+    }
+
     /// A pane's session ended: its conversations count as used now, and its secret files go.
     pub fn end(&self, record: &str, last_state: Option<&AgentState>) {
         if let Some(state) = last_state {
@@ -632,17 +650,27 @@ impl LaunchProfileStore {
                     if state.provider_session.is_none() {
                         continue;
                     }
-                    let record = metadata
+                    let stored = metadata
                         .read()
                         .get(&state.session_id)
                         .and_then(|meta| meta.launch_profile.as_ref())
-                        .map(|stored| stored.record.clone());
-                    let Some(record) = record else {
+                        .map(|stored| (stored.record.clone(), stored.profile.role));
+                    let Some((record, role)) = stored else {
                         continue;
                     };
                     let store = store.clone();
                     let bound = ferryx_foundation::task::spawn_blocking(move || {
-                        store.bind_state(&record, &state)
+                        store.bind_state(&record, &state)?;
+                        match (&state.agent, &state.provider_session) {
+                            (Some(agent), Some(provider))
+                                if crate::daemon::role_panes::is_role(role) =>
+                            {
+                                store
+                                    .role_panes()
+                                    .bind(&state.session_id, agent, &provider.id)
+                            }
+                            _ => Ok(()),
+                        }
                     })
                     .await;
                     match bound {

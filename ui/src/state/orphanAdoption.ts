@@ -49,6 +49,7 @@ export function planOrphanAdoption(
         sessionId,
         daemonEpoch: summary.targetEpoch ?? summary.daemonEpoch ?? null,
         incarnation: summary.incarnation ?? null,
+        ...(summary.rolePane ? { rolePane: summary.rolePane } : {}),
         ...(attemptGenerations[sessionId] !== undefined ? { attemptGeneration: attemptGenerations[sessionId] } : {}),
       },
     });
@@ -64,7 +65,7 @@ export function planOrphanAdoption(
  * recover from. Counting those entries as attached made the recovery queue treat the session as
  * already on screen and return without doing anything.
  */
-function attachedBackendSessionIds(state: WorkspaceState): Set<string> {
+export function attachedBackendSessionIds(state: WorkspaceState): Set<string> {
   const shown = new Set<string>();
   const layouts = [state.layout, ...Object.values(state.worktreeLayouts ?? {})];
   for (const layout of layouts) {
@@ -114,6 +115,8 @@ export function planWorktreeSessionAdoption(
   const attached = attachedBackendSessionIds(state);
   for (const summary of liveSessions) {
     if (summary.running === false) continue;
+    // A role pane is the supervisor's, never the shell a worktree click opens.
+    if (summary.rolePane) continue;
     if (attached.has(summary.sessionId)) continue;
     if (canonicalPath(summary.worktreePath) !== key) continue;
     return {

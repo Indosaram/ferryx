@@ -185,6 +185,49 @@ describe("InboxPopover", () => {
     );
   });
 
+  const approval = { type: "toolApproval", toolName: "bash", summary: "bun test" } as const;
+  const approvalItems = () => fixtureDecisionItems().map((item) => ({ ...item, promptAction: approval }));
+
+  it("answers an approval with an agent's third option from the card, by prompt id and revision", async () => {
+    const panelActions = actions();
+    const snapshot: PanelSnapshot = {
+      ...panelSnapshotFixture,
+      decisions: panelSnapshotFixture.decisions.map((decision) => ({
+        ...decision,
+        prompt: { ...decision.prompt, options: ["Allow", "Allow all", "Reject"] },
+      })),
+    };
+    renderInbox({ actions: panelActions, attentionItems: approvalItems(), snapshot });
+
+    const popup = await screen.findByTestId("inbox-popover");
+    const relay = await within(popup).findByRole("article", { name: "Decision for Fix relay reconnect" });
+    expect(within(popup).queryByText("Look at the terminal to answer.")).toBeNull();
+    fireEvent.click(within(relay).getByRole("button", { name: "Reject" }));
+    fireEvent.click(within(relay).getByRole("button", { name: "Send now" }));
+
+    await waitFor(() =>
+      expect(panelActions.answer).toHaveBeenCalledWith(
+        { sessionRef: "mac:relay", promptId: "prompt-relay-1", screenRevision: "rev-relay-41" },
+        2,
+      ),
+    );
+  });
+
+  it("offers only the pane when an older daemon sends no prompt for an approval", async () => {
+    const onFocusSession = vi.fn();
+    renderInbox({
+      onFocusSession,
+      attentionItems: approvalItems(),
+      snapshot: { ...panelSnapshotFixture, decisions: [] },
+    });
+
+    const popup = await screen.findByTestId("inbox-popover");
+    expect(within(popup).queryByRole("button", { name: "Allow" })).toBeNull();
+    fireEvent.click(within(popup).getAllByRole("button", { name: "Open pane" })[0]!);
+
+    expect(onFocusSession).toHaveBeenCalledWith("mac:relay");
+  });
+
   it("opens the session's terminal from a card's header", async () => {
     const onFocusSession = vi.fn();
     const onClose = vi.fn();
@@ -332,13 +375,13 @@ describe("InboxPopover", () => {
         id: "s1",
         shelf: "stage",
         title: "Approve bash",
-        promptAction: { type: "toolApproval", toolName: "bash", summary: "bun test" },
+        promptAction: { type: "askOverlay", question: "Run it?", options: ["Approve", "Deny"] },
       }),
       makeItem({
         id: "s2",
         shelf: "stage",
         title: "Approve write",
-        promptAction: { type: "toolApproval", toolName: "write", summary: "edit config" },
+        promptAction: { type: "askOverlay", question: "Run it?", options: ["Approve", "Deny"] },
       }),
       makeItem({
         id: "s3",
@@ -383,7 +426,7 @@ describe("InboxPopover", () => {
     fireEvent.click(within(stage).getAllByRole("button", { name: "Approve" })[0]!);
     await waitFor(() =>
       expect(onRespondPromptAction).toHaveBeenCalledWith(
-        { episodeId: "ep-s1", actionChoice: "approve" },
+        { episodeId: "ep-s1", actionChoice: "Approve" },
         expect.objectContaining({ sessionRef: "local:s1" }),
       ),
     );
@@ -473,7 +516,7 @@ describe("InboxPopover", () => {
         id: "s-ipc-fail",
         shelf: "stage",
         title: "Approve deploy",
-        promptAction: { type: "toolApproval", toolName: "bash", summary: "deploy" },
+        promptAction: { type: "askOverlay", question: "Run it?", options: ["Approve", "Deny"] },
       });
       setAttentionSnapshotForTests(makeSnapshot([item]));
       tauriMocks.dispatchAttentionAction.mockRejectedValueOnce(new Error("daemon disconnected"));

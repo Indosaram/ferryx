@@ -157,6 +157,8 @@ pub struct AgentPaneRequest<'a> {
     pub args: Vec<String>,
     pub profile: Option<ferryx_agent_control_proto::LaunchProfile>,
     pub lineage: Option<Lineage>,
+    /// The name a pane without a parent was launched with; a child's is in its lineage.
+    pub name: Option<String>,
 }
 
 /// What an earlier agent-control spawn with one request id asked for, read back for a retry.
@@ -361,6 +363,14 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
     /// Whether this daemon holds the pane at all (live or not): a PTY, a keeper session or a
     /// remote connection of its own. A pane it does not hold is one it cannot judge.
     fn session_is_held(&self, session_id: &str) -> bool;
+
+    /// The hub hands the supervisor on: no role pane (supervisor, channel or job) starts until
+    /// [`Self::resume_role_spawns`], and every running one is closed. Returns the panes that
+    /// could not be closed, with why. Ordinary panes and workers keep running.
+    fn stop_role_panes<'a>(&'a self) -> BoxFuture<'a, Vec<(String, String)>>;
+
+    /// Role panes may start again: this computer runs the supervisor (again).
+    fn resume_role_spawns(&self);
 
     fn subscribe_lineage(&self) -> tokio::sync::watch::Receiver<u64>;
 

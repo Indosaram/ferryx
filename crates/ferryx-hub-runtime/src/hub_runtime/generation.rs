@@ -48,6 +48,38 @@ const KIBITZER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 
 const BRIEF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 impl Generation {
+    /// The first step of handing the supervisor on (`supervisor_move`): no message is taken or
+    /// handed to a pane any more. The route and every other task of the generation stop, and the
+    /// route and launcher are withdrawn, while the panes and their credentials still exist, so a
+    /// message is never typed into a pane that is about to stop. [`Self::end`] follows.
+    pub async fn stop_intake(&mut self) {
+        self.supervisor.cancel_generation();
+        for task in &self.tasks {
+            task.abort();
+        }
+        for task in self.tasks.drain(..) {
+            if let Err(error) = task.await {
+                if !error.is_cancelled() {
+                    tracing::error!(%error, "a supervisor task failed while the supervisor was handed on");
+                }
+            }
+        }
+        if let Some(mine) = &self.installed.messages {
+            if ferryx_hub::supervisor::messages::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::messages::install(None);
+            }
+        }
+        if let Some(mine) = &self.installed.launcher {
+            if ferryx_hub::supervisor::pane_host::installed()
+                .is_some_and(|current| Arc::ptr_eq(&current, mine))
+            {
+                ferryx_hub::supervisor::pane_host::install(None);
+            }
+        }
+    }
+
     /// Aborts the generation's tasks and waits for them to end, so a following start
     /// reconciles only after the predecessor dispatcher stopped. On every platform: a setup
     /// restart, a lease stand-down and `hub stop` end the generation before the next starts.
@@ -181,6 +213,8 @@ async fn start_pane_sessions(
     if let Err(error) = route.reconcile().await {
         tracing::error!(%error, "the supervisor messages a previous hub left open were not reconciled; the route retries them as it runs");
     }
+    // Decision L: the panes the previous hub left are resumed before the route takes messages.
+    supervisor_move::resume_role_panes(Arc::clone(route.sessions())).await;
     messages::install(Some(Arc::clone(&route)));
     (launcher, route)
 }

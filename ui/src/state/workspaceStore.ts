@@ -27,6 +27,8 @@ import { isAbsoluteTerminalCwd } from "../lib/terminalCwd";
 import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
+import { hideRolePane, type RolePane } from "../lib/rolePanes";
+import { useRolePanes } from "./useRolePanes";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
@@ -942,6 +944,8 @@ export type PreSpawnedBackend = {
   /** Attach generation the session last had in another window. The new pane attaches with a
    *  strictly higher one, because the backend rejects an attach older than its resident binding. */
   attemptGeneration?: number;
+  /** A pane the supervisor's hub launched: the session keeps it, so closing only hides it. */
+  rolePane?: RolePane;
 };
 
 export {
@@ -1888,6 +1892,7 @@ function useWorkspaceStoreCore({
         worktree: worktreeIdentity(worktree),
         backendSessionId,
         ...(backendOverride?.agentType ? { agentType: backendOverride.agentType } : {}),
+        ...(backendOverride?.rolePane ? { rolePane: backendOverride.rolePane } : {}),
         ...(setup ? { setupCommand: setup.command } : {}),
         ...(daemonEpoch !== null ? { daemonEpoch } : {}),
         ...(incarnation !== null ? { incarnation } : {}),
@@ -2197,7 +2202,7 @@ function useWorkspaceStoreCore({
    * with the pane's activity and exit routed to whichever one the tab happened to hold.
    */
   const adoptBackendSession = useCallback(
-    async (worktree: Worktree, backend: PreSpawnedBackend, label?: string, options?: { activate?: boolean }) => {
+    async (worktree: Worktree, backend: PreSpawnedBackend, label?: string, options?: { activate?: boolean; pinned?: boolean }) => {
       await services.ensureTerminalEvents();
       const survivor = Object.values(stateRef.current.sessions).find(
         (session) =>
@@ -2208,9 +2213,10 @@ function useWorkspaceStoreCore({
             (candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(sessionWorktreePath(session)),
           ),
       );
-      const binding = survivor
+      const created = survivor
         ? { tab: { id: createId("tab"), label: label ?? nextTabLabel(worktree), sessionId: survivor.id } satisfies TerminalTab }
         : await createSpawnedTab(worktree, label, backend);
+      const binding = options?.pinned ? { ...created, tab: { ...created.tab, pinned: true } } : created;
       if (mountedWorkspaceIdRef.current !== workspaceId) return null;
       // The surviving entry remembers the project its PTY was opened in; the tab follows it there so
       // the pane cannot claim to belong to a worktree the process never ran in.
@@ -2265,6 +2271,17 @@ function useWorkspaceStoreCore({
       unlisten?.();
     };
   }, [dispatch, workspaceId]);
+
+  // Panes the supervisor's hub launched open here once, without a parent and without focus.
+  const rolePaneMenu = useRolePanes({
+    workspaceId,
+    state: renderedState,
+    stateRef,
+    mountedWorkspaceIdRef,
+    adopt: adoptBackendSession,
+    dropTab: (tabId) => dispatch({ type: "CLOSE_TAB", tabId }),
+    list: services.listTerminalSessions,
+  });
 
   const sshRearmsRef = useRef(new Map<string, number>());
   const sshRecoveryRef = useRef<ReturnType<typeof startSshRecovery> | null>(null);
@@ -4198,6 +4215,7 @@ function useWorkspaceStoreCore({
     openBrowserPane,
     adoptBrowserSession,
     adoptBackendSession,
+    rolePaneMenu,
     duplicateBrowserTab,
     navigateBrowserTab: navigateBrowserTabAction,
     reloadBrowserTab: reloadBrowserTabAction,
@@ -7075,6 +7093,11 @@ function isAmbiguousRendererTransportError(error: unknown): boolean {
 }
 
 async function closeBackendSession(session: TerminalSession | undefined, services: WorkspaceServices) {
+  // A role pane belongs to the supervisor's hub: closing its tab only hides it.
+  if (session?.rolePane) {
+    hideRolePane(session.rolePane);
+    return;
+  }
   if (session && localSplitIntent(session)) {
     await cancelLocalSplit(session.id);
     return;
@@ -7115,6 +7138,10 @@ function warnRejectedCloses(results: PromiseSettledResult<unknown>[], sessions: 
 }
 
 async function closeBackendSessionAndWait(session: TerminalSession | undefined, services: WorkspaceServices) {
+  if (session?.rolePane) {
+    hideRolePane(session.rolePane);
+    return;
+  }
   if (session && localSplitIntent(session)) {
     await cancelLocalSplit(session.id);
     return;

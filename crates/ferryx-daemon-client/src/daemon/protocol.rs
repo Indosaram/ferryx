@@ -392,6 +392,19 @@ pub enum SupervisorBotsAction {
         supervisor_id: String,
         to: String,
     },
+    /// The owner's "Stop supervisor": the running turn of the supervisor's own session stops,
+    /// its pane closes and it stays stopped (its conversation kept) until `StartSession` or his
+    /// next message. Never restarted on its own. `supervisor_id`, when named, must be the bot this
+    /// machine hosts.
+    StopSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
+    },
+    /// The owner's start of the supervisor session he stopped.
+    StartSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
+    },
     /// The bot group a machine that hosts no bot syncs agent memory with; `None` syncs nothing.
     SyncGroup {
         #[serde(default)]
@@ -3336,6 +3349,7 @@ mod tests {
                 daemon_epoch: Some("7".into()),
                 incarnation: Some("inc-1".into()),
                 target_epoch: Some("41".into()),
+                role_pane: None,
             },
             SessionSummaryEntry {
                 session_id: "legacy".into(),
@@ -3344,6 +3358,7 @@ mod tests {
                 daemon_epoch: None,
                 incarnation: None,
                 target_epoch: None,
+                role_pane: None,
             },
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
@@ -3363,6 +3378,47 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_session_summary_names_a_role_pane_and_an_older_one_names_none() {
+        let older: SessionSummaryEntry = serde_json::from_value(serde_json::json!({
+            "sessionId": "s", "cwd": null, "running": true, "daemonEpoch": null, "incarnation": null,
+        }))
+        .unwrap();
+        assert_eq!(older.role_pane, None);
+        let role: SessionSummaryEntry = serde_json::from_value(serde_json::json!({
+            "sessionId": "s", "cwd": "/repo", "running": true, "daemonEpoch": "1", "incarnation": null,
+            "rolePane": {"role": "channel", "name": "#ops"},
+        }))
+        .unwrap();
+        assert_eq!(
+            role.role_pane,
+            Some(ferryx_agent_control_proto::RolePane {
+                role: ferryx_agent_control_proto::LaunchRole::Channel,
+                name: Some("#ops".into()),
+            })
+        );
+        assert!(!serde_json::to_string(&older).unwrap().contains("rolePane"));
+    }
+
+    #[test]
+    fn the_owner_stop_and_start_of_the_supervisor_session_are_bot_actions() {
+        let stop: SupervisorBotsAction = serde_json::from_value(serde_json::json!({
+            "action": "stopSession", "supervisorId": "work",
+        }))
+        .unwrap();
+        assert!(matches!(
+            &stop,
+            SupervisorBotsAction::StopSession { supervisor_id: Some(bot) } if bot == "work"
+        ));
+        assert!(stop.mutates());
+        let start: SupervisorBotsAction =
+            serde_json::from_value(serde_json::json!({"action": "startSession"})).unwrap();
+        assert!(matches!(
+            start,
+            SupervisorBotsAction::StartSession { supervisor_id: None }
+        ));
     }
 
     #[test]

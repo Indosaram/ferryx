@@ -1647,6 +1647,11 @@ impl SendQueueWorker {
         rows: &[QueuedSend],
     ) -> std::result::Result<(), SendQueueError> {
         self.release_settled(session_id, rows).await?;
+        // A pane the daemon will resume is not gone: its rows wait until it runs again, or fail
+        // once it will not come back.
+        if crate::resume_hold::is_held(session_id) {
+            return Ok(());
+        }
         if !self.dispatcher.alive(session_id.to_string()).await {
             return self.drain_exited(session_id).await;
         }
@@ -1861,6 +1866,7 @@ impl SendQueueWorker {
     pub async fn run(self: Arc<Self>) {
         let mut observations = self.bus.subscribe();
         let mut removals = self.bus.subscribe_removals();
+        let mut resumes = crate::resume_hold::holds().subscribe();
         if let Err(error) = self.recover().await {
             tracing::warn!(%error, "the send queue was not recovered");
         }
@@ -1886,6 +1892,12 @@ impl SendQueueWorker {
                 removed = removals.recv() => match removed {
                     Ok((session_id, _)) => self.session_exited(&session_id),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => self.poke_pending(),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                released = resumes.recv() => match released {
+                    Ok(crate::resume_hold::Released::Session(session_id)) => self.poke(&session_id),
+                    Ok(crate::resume_hold::Released::All)
+                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => self.poke_pending(),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 },
                 () = self.wake.notified() => {}

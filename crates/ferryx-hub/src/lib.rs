@@ -32,8 +32,10 @@ pub use ferryx_hub_engine::{
     inbox_sources, inbox_watch, install, judge, lane_pr_sync, lane_settle, ledger, mail_brief,
     mirror, outages, outbound_rate, outbound_redact, owner_alert, owner_directives, paired_lane,
     report_adoption, report_feedback, report_gate, report_mutation, report_rules, schedule,
-    secret_from_env, secretary, security, spend_guard, supervisor, usage, voice_session, HubConfig,
+    secret_from_env, secretary, security, spend_guard, supervisor, usage, HubConfig,
 };
+#[cfg(feature = "hub-discord")]
+pub use ferryx_hub_engine::voice_session;
 
 pub mod lanes {
     pub use ferryx_hub_engine::lanes::*;

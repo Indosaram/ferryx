@@ -829,6 +829,7 @@ fn session_meta_table_indexes_sessions_by_request() {
             requested_session_id: None,
         },
         launch_profile: None,
+        pane_name: None,
     };
     let mut table = SessionMetaTable::default();
     table.insert("a".into(), meta("r1"));
