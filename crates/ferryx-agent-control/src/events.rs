@@ -2963,6 +2963,39 @@ impl AgentEventBus {
     }
 }
 
+/// How many of a screen's last non-empty lines [`asks_before_work`] reads: where a login or update
+/// screen asks its question, below whatever the conversation printed.
+const ASKING_LINES: usize = 6;
+
+/// MINOR 9, for an agent whose manifest cannot show its ready input: a quiet screen that asks to
+/// log in or to update is no ready input either. It stays Unknown, so no work is typed into it,
+/// and the send queue reports SCREEN_UNRECOGNIZED once the bound passes.
+fn asks_before_work(text: &str) -> bool {
+    const ASKS: [&str; 13] = [
+        "log in",
+        "login",
+        "sign in",
+        "sign-in",
+        "authenticate",
+        "authorization code",
+        "paste the code",
+        "api key",
+        "update available",
+        "new version",
+        "to update",
+        "updating",
+        "press enter to continue",
+    ];
+    text.lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(ASKING_LINES)
+        .any(|line| {
+            let line = line.to_lowercase();
+            ASKS.iter().any(|ask| line.contains(ask))
+        })
+}
+
 /// Screen + provider reading the observer publishes.
 ///
 /// A self-reported provider state is left alone. A prompt on the screen is blocked. For an
@@ -3022,6 +3055,7 @@ pub fn classify_screen(
         && !agent
             .as_deref()
             .is_some_and(|agent| engine.knows_ready_input(agent))
+        && !asks_before_work(text)
     {
         status.state = AgentControlState::Idle;
         status.source = AgentStateSource::Screen;
@@ -3541,6 +3575,15 @@ mod tests {
         let droid = classify_screen(Some(&screen_of("droid")), 80, 24, "hello", "", true, &[]);
         assert_eq!(droid.state, AgentControlState::Idle);
         assert_eq!(droid.state_source, AgentStateSource::Screen);
+        // Nor does a quiet login or update screen of an agent without idle rules read Idle: the
+        // quiet timer moved both to Idle before, and queued work was typed into them.
+        for asking in [
+            "Welcome to Droid\n\nPlease sign in to continue:\n> ",
+            "Droid v2.1\n\nA new version is available. Press Enter to continue",
+        ] {
+            let held = classify_screen(Some(&screen_of("droid")), 80, 24, asking, "", true, &[]);
+            assert_eq!(held.state, AgentControlState::Unknown, "{asking}");
+        }
     }
 
     #[test]

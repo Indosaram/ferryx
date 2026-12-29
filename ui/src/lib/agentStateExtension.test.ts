@@ -281,7 +281,40 @@ describe("ferryx-agent-state extension", () => {
     await waitFor(() => captured.at(-1)?.state === "idle");
   });
 
-  // omo and pi (senpi) share one extensions directory when SENPI_CODING_AGENT_DIR=~/.omo/agent,
+  // sps-fix3-queue, nirvana-build: after a hand-over maho hot-reloaded this file. The new copy
+  // never saw `session_start`, so it reported nothing and the daemon kept the retired copy's
+  // reading; the next message waited AGENT_BUSY.
+  it("a copy loaded by a reload inside a running session reports from its first run event", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.at(-1)?.state === "working");
+
+    h.emit("agent_settled", { mode: "tui", isIdle: () => true });
+    await waitFor(() => captured.at(-1)?.state === "idle");
+  });
+
+  // maho printed "This extension ctx is stale after session replacement or reload" for every read
+  // of a retired context. A handler that throws there is an agent-visible error and reports nothing.
+  it("a retired context never throws and a live one still reports", async () => {
+    const load = await loadExtension();
+    const h = makeHarness();
+    load(h.pi);
+    const stale = new Proxy({}, {
+      get() {
+        throw new Error("This extension ctx is stale after session replacement or reload");
+      },
+    });
+
+    expect(() => h.emit("session_start", stale)).not.toThrow();
+    expect(() => h.emit("agent_start", stale)).not.toThrow();
+    expect(() => h.emit("agent_settled", stale)).not.toThrow();
+
+    h.emit("agent_start", h.tuiCtx);
+    await waitFor(() => captured.at(-1)?.state === "working");
+  }); share one extensions directory when SENPI_CODING_AGENT_DIR=~/.omo/agent,
   // so whichever identity the file declares, the report must name the process that loaded it.
   // Measured argv: omo runs `bun …/senpi/dist/bundle/cli.js --extension …/omo-ai/plugin`, pi runs
   // `bun …/senpi/dist/bundle/cli.js` (.omo-parity/facts/local-1.md:295,370).
