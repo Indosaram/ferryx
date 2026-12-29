@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 #[cfg(feature = "hub-voice")]
-use crate::discord_surface::{interaction_channel, interaction_user, voice_channel_option};
+use crate::discord_surface::{interaction_user, voice_channel_option};
 use crate::discord_surface::{
     interaction_guild, voice_gateway_update, voice_state_payload, voice_subcommand,
     VoiceGatewayUpdate,
@@ -162,7 +162,6 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
         let bot = BOT_USER
             .get()
             .ok_or("Discord gateway has not identified yet.")?;
-        let text_channel = interaction_channel(data).unwrap_or_default();
         let (generation, epoch) = retire(guild_id).await;
         let mut notices = notices().subscribe();
         send_state(guild_id, Some(voice_channel)).await?;
@@ -211,18 +210,12 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
         let silence = settings.silence();
         let min_speech = settings.min_speech();
         let max_speech = settings.max_speech();
-        if !text_channel.is_empty() {
-            crate::voice_session::bind(
-                voice_channel,
-                crate::voice_session::discord_text_session(guild_id, &text_channel),
-            );
-        }
+        crate::voice_session::bind(voice_channel, user_id);
         let owned = settings.clone();
         crate::running_bot::spawn(listen(
             packet_rx,
             driver,
             owned,
-            text_channel,
             voice_channel,
             bot,
             stop_rx,
@@ -233,7 +226,7 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
             max_speech,
         ));
         Ok(format!(
-            "Joined <#{voice_channel}>. I will answer in this text channel and play the audio in voice."
+            "Joined <#{voice_channel}>. I answer your speech out loud there."
         ))
     }
 }
@@ -414,7 +407,6 @@ async fn listen(
     mut receiver: mpsc::Receiver<VoicePacket>,
     driver: Arc<Mutex<songbird::Driver>>,
     settings: VoiceSettings,
-    text_channel: String,
     voice_channel_id: u64,
     bot_user_id: u64,
     mut stop: watch::Receiver<bool>,
@@ -470,12 +462,10 @@ async fn listen(
         let mine = turn.fetch_add(1, Ordering::AcqRel) + 1;
         let settings = settings.clone();
         let driver = driver.clone();
-        let text_channel = text_channel.clone();
         let turn = turn.clone();
         let generation = generation.clone();
         worker = Some(crate::running_bot::spawn(speak_turn(
             driver,
-            text_channel,
             settings,
             utterance,
             voice_channel_id,
@@ -489,14 +479,12 @@ async fn listen(
         handle.abort();
     }
     driver.lock().await.stop();
-    let _ = voice_channel_id;
 }
 
 #[cfg(feature = "hub-voice")]
 #[allow(clippy::too_many_arguments)]
 async fn speak_turn(
     driver: Arc<Mutex<songbird::Driver>>,
-    text_channel: String,
     settings: VoiceSettings,
     utterance: Utterance,
     voice_channel_id: u64,
@@ -540,7 +528,9 @@ async fn speak_turn(
         match crate::voice_session::respond_bound(voice_channel_id, utterance.user_id, &transcript)
             .await
         {
-            Ok(text) => text,
+            // Nothing to say: not the owner, an empty reply, or one an earlier utterance speaks.
+            Ok(None) => return,
+            Ok(Some(text)) => text,
             Err(error) => {
                 tracing::warn!(%error, "voice turn failed");
                 return;
@@ -551,9 +541,6 @@ async fn speak_turn(
         || turn.load(Ordering::Acquire) != mine
     {
         return;
-    }
-    if !text_channel.is_empty() {
-        let _ = crate::chat::discord::deliver(&text_channel, &response).await;
     }
     let voice = settings.tts_voice().to_owned();
     let pcm = match crate::voice::synthesize_pcm(&tts, &voice, &response).await {
