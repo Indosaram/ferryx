@@ -441,50 +441,6 @@ async fn load_gateway_pending_decisions(
     extract_pending_decisions(&panel)
 }
 
-/// Formats a supervisor chat `SendTurn` response JSON into a concise text reply for voice models.
-pub(crate) fn extract_supervisor_turn_reply(value: &Value) -> Result<String, String> {
-    if let Some(status) = value.get("status").and_then(Value::as_str) {
-        match status {
-            "queued" => {
-                return Ok(
-                    "Your request has been queued for the supervisor and will run once connected."
-                        .to_owned(),
-                );
-            }
-            "running" => {
-                return Ok(
-                    "The supervisor accepted your request and is working on it now.".to_owned(),
-                );
-            }
-            "error" => {
-                let err = value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("The supervisor turn failed.");
-                return Err(err.to_owned());
-            }
-            _ => {}
-        }
-    }
-    if let Some(reply) = value
-        .pointer("/assistantTurn/content")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(reply.to_owned());
-    }
-    if let Some(err) = value
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Err(err.to_owned());
-    }
-    Ok("The supervisor finished processing your request.".to_owned())
-}
-
 struct GatewayToolExecutor {
     state: Arc<RemoteGatewayState>,
     device_id: String,
