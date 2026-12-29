@@ -1574,9 +1574,20 @@ impl DaemonServer {
                 host.restore()
             }));
         }
-        crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
-            &self.agent_integration,
-        );
+        // A successor of a handover leaves the installed reporter, plugin and hooks alone: the
+        // agents of the adopted panes watch those folders and reload what changes under them, and
+        // a message typed while one reloads is lost (sps-fix3-queue, nirvana-build: a handover
+        // rewrote ferryx-agent-state.ts, maho hot-reloaded it and never saw the next message). A
+        // cold start, which has no running agents, installs this build's copies.
+        if handover_from.is_none() {
+            crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
+                &self.agent_integration,
+            );
+        } else {
+            tracing::info!(
+                "Handover successor: the agent integrations stay as installed until a cold start"
+            );
+        }
         self.spawn_git_guard_staging();
         self.spawn_trash_sweeper(TRASH_SWEEP_INTERVAL);
         self.start_browser_agent_server(handover_from.is_some());
