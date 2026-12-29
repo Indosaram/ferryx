@@ -28,8 +28,18 @@ pub const BROWSER_SERVER: McpServerSpec = McpServerSpec {
     args: &["browser", "mcp"],
 };
 
-/// Both Ferryx stdio MCP servers registered together by `ferryx-cli mcp register|unregister|status`.
-pub const UNIFIED_SERVERS: [McpServerSpec; 2] = [BROWSER_SERVER, mcp_register::VAULT_SERVER];
+/// The remote desktop MCP server as registered in agent configs.
+pub const RD_SERVER: McpServerSpec = McpServerSpec {
+    name: "ferryx-rd",
+    args: &["rd", "mcp"],
+};
+
+/// All Ferryx stdio MCP servers registered together by `ferryx-cli mcp register|unregister|status`.
+pub const UNIFIED_SERVERS: [McpServerSpec; 3] = [
+    BROWSER_SERVER,
+    mcp_register::VAULT_SERVER,
+    RD_SERVER,
+];
 
 /// `ferryx browser mcp <status|register|unregister>` and `ferryx-cli mcp <status|register|unregister>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,12 +60,19 @@ pub enum McpAdminCommand {
 
 pub const MCP_ADMIN_USAGE: &str = "usage: ferryx browser mcp [--controller <uuid>]\n       ferryx browser mcp status [--json]\n       ferryx browser mcp register <claude|codex|opencode|mhc|--all> [--json]\n       ferryx browser mcp unregister <claude|codex|opencode|mhc|--all> [--json]";
 
+pub const RD_MCP_ADMIN_USAGE: &str = "usage: ferryx-cli rd mcp [--host <id>]\n       ferryx-cli rd mcp status [--json]\n       ferryx-cli rd mcp register <claude|codex|opencode|mhc|--all> [--json]\n       ferryx-cli rd mcp unregister <claude|codex|opencode|mhc|--all> [--json]";
+
 pub const UNIFIED_MCP_ADMIN_USAGE: &str = "usage: ferryx-cli mcp [--bot <id>]\n       ferryx-cli mcp status [--json]\n       ferryx-cli mcp register <claude|codex|opencode|mhc|--all> [--json]\n       ferryx-cli mcp unregister <claude|codex|opencode|mhc|--all> [--json]";
 
 /// Parses the words after `browser mcp`; `None` when they are not an admin command (the stdio
 /// server itself takes no words).
 pub fn parse_admin(words: &[String]) -> Option<Result<McpAdminCommand, String>> {
     parse_admin_with_usage(words, MCP_ADMIN_USAGE)
+}
+
+/// Parses the words after `rd mcp`; `None` when they are not an admin command.
+pub fn parse_rd_admin(words: &[String]) -> Option<Result<McpAdminCommand, String>> {
+    parse_admin_with_usage(words, RD_MCP_ADMIN_USAGE)
 }
 
 /// Parses the words after `ferryx-cli mcp`; `None` when they are not a registration admin command
@@ -258,7 +275,98 @@ pub fn unified_status(
             status: row,
         });
     }
+    for row in mcp_register::list_server_registrations(RD_SERVER, home_override)? {
+        rows.push(UnifiedMcpStatusRow {
+            server: RD_SERVER.name,
+            status: row,
+        });
+    }
     Ok(rows)
+}
+
+/// Runs `ferryx-cli rd mcp <status|register|unregister>`.
+pub fn run_rd_admin(
+    command: McpAdminCommand,
+    home_override: Option<&Path>,
+    runner: &dyn CliRunner,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let io = |error: std::io::Error| error.to_string();
+    match command {
+        McpAdminCommand::Status { json } => {
+            let rows = mcp_register::list_server_registrations(RD_SERVER, home_override)
+                .map_err(|error| describe(&error))?;
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string(&rows).map_err(|error| error.to_string())?
+                )
+                .map_err(io)?;
+                return Ok(());
+            }
+            for row in rows.iter().filter(|row| row.supported) {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    RD_SERVER.name,
+                    row.agent,
+                    state_label(row.state),
+                    row.config_path.display()
+                )
+                .map_err(io)?;
+            }
+            Ok(())
+        }
+        McpAdminCommand::Register { agent, json } | McpAdminCommand::Unregister { agent, json } => {
+            let enabled = matches!(command, McpAdminCommand::Register { .. });
+            let agents: Vec<McpAgent> =
+                agent.map_or_else(|| McpAgent::ALL.to_vec(), |agent| vec![agent]);
+            let mut changes = Vec::new();
+            let mut first_error = None;
+            for agent in agents {
+                match set_server_registration(RD_SERVER, agent, enabled, home_override, runner) {
+                    Ok(change) => changes.push(change),
+                    Err(error) => {
+                        if !json {
+                            writeln!(
+                                out,
+                                "{}\t{agent}\tfailed\t{}",
+                                RD_SERVER.name,
+                                describe(&error)
+                            )
+                            .map_err(io)?;
+                        }
+                        first_error.get_or_insert_with(|| describe(&error));
+                    }
+                }
+            }
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string(&changes).map_err(|error| error.to_string())?
+                )
+                .map_err(io)?;
+            } else {
+                for change in &changes {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}",
+                        change.server,
+                        change.agent,
+                        state_label(change.state),
+                        change.config_path
+                    )
+                    .map_err(io)?;
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+    }
 }
 
 /// Runs a unified `ferryx-cli mcp <status|register|unregister>` command covering BOTH
@@ -689,9 +797,10 @@ mod tests {
         );
         result.unwrap();
         let changes: Vec<serde_json::Value> = serde_json::from_str(output.trim()).unwrap();
-        assert_eq!(changes.len(), 2);
+        assert_eq!(changes.len(), 3);
         assert_eq!(changes[0]["server"], "ferryx-browser");
         assert_eq!(changes[1]["server"], "ferryx-vault");
+        assert_eq!(changes[2]["server"], "ferryx-rd");
 
         let written_first = std::fs::read_to_string(&claude_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written_first).unwrap();
@@ -702,6 +811,10 @@ mod tests {
         assert_eq!(
             parsed["mcpServers"]["ferryx-vault"]["args"],
             serde_json::json!(["vault", "mcp"])
+        );
+        assert_eq!(
+            parsed["mcpServers"]["ferryx-rd"]["args"],
+            serde_json::json!(["rd", "mcp"])
         );
         assert_eq!(
             parsed["mcpServers"]["sibling"]["command"],
@@ -719,15 +832,16 @@ mod tests {
         result.unwrap();
         let second_changes: Vec<serde_json::Value> =
             serde_json::from_str(second_output.trim()).unwrap();
-        assert_eq!(second_changes.len(), 2);
+        assert_eq!(second_changes.len(), 3);
         assert_eq!(second_changes[0]["method"], "already-installed");
         assert_eq!(second_changes[1]["method"], "already-installed");
+        assert_eq!(second_changes[2]["method"], "already-installed");
         assert_eq!(
             std::fs::read_to_string(&claude_path).unwrap(),
             written_first
         );
 
-        // Unified status reports both servers enabled for claude.
+        // Unified status reports all three servers enabled for claude.
         let (result, status_out) = run_unified(McpAdminCommand::Status { json: true }, home.path());
         result.unwrap();
         let rows: Vec<serde_json::Value> = serde_json::from_str(status_out.trim()).unwrap();
@@ -737,8 +851,11 @@ mod tests {
         assert!(rows.iter().any(|row| row["server"] == "ferryx-vault"
             && row["agent"] == "claude"
             && row["enabled"] == true));
+        assert!(rows.iter().any(|row| row["server"] == "ferryx-rd"
+            && row["agent"] == "claude"
+            && row["enabled"] == true));
 
-        // Unified unregister removes BOTH Ferryx entries while keeping sibling untouched.
+        // Unified unregister removes all Ferryx entries while keeping sibling untouched.
         let (result, _) = run_unified(
             McpAdminCommand::Unregister {
                 agent: Some(McpAgent::Claude),
@@ -751,6 +868,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
         assert!(after["mcpServers"].get("ferryx-browser").is_none());
         assert!(after["mcpServers"].get("ferryx-vault").is_none());
+        assert!(after["mcpServers"].get("ferryx-rd").is_none());
         assert_eq!(
             after["mcpServers"]["sibling"]["command"],
             "/usr/bin/sibling"
@@ -793,6 +911,7 @@ mod tests {
             std::fs::read_to_string(home.path().join(".codex").join("config.toml")).unwrap();
         assert!(codex.contains("[mcp_servers.ferryx-browser]"), "{codex}");
         assert!(codex.contains("[mcp_servers.ferryx-vault]"), "{codex}");
+        assert!(codex.contains("[mcp_servers.ferryx-rd]"), "{codex}");
 
         let opencode: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(
@@ -806,6 +925,7 @@ mod tests {
         .unwrap();
         assert_eq!(opencode["mcp"]["ferryx-browser"]["command"][1], "browser");
         assert_eq!(opencode["mcp"]["ferryx-vault"]["command"][1], "vault");
+        assert_eq!(opencode["mcp"]["ferryx-rd"]["command"][1], "rd");
 
         // A user-edited vault entry refuses with NAME_TAKEN without touching the user's entry,
         // while still installing `ferryx-browser` cleanly beside it.

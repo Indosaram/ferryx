@@ -132,15 +132,22 @@ fn protocol_errors_notifications_and_tool_names() {
         [
             "remote_mouse_click",
             "remote_mouse_move",
+            "remote_mouse_down",
+            "remote_mouse_up",
             "remote_mouse_drag",
             "remote_mouse_scroll",
             "remote_key_press",
+            "remote_key_down",
+            "remote_key_up",
             "remote_hotkey",
             "remote_type_text",
             "remote_release_all",
             "remote_get_screen_info",
             "remote_take_screenshot",
-            "remote_wait_for_screen_change"
+            "remote_wait_for_screen_change",
+            "remote_switch_display",
+            "remote_clipboard_read",
+            "remote_clipboard_write"
         ]
     );
     assert_eq!(backend.sent.load(Ordering::SeqCst), 0);

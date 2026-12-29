@@ -91,12 +91,25 @@ pub async fn host_set<R: Runtime, L: DaemonLifecycle>(
     allow_input: bool,
     allow_clipboard: bool,
     allow_microphone: Option<bool>,
+    allow_agent_control: Option<bool>,
 ) -> Result<RdHostState, IpcError> {
     let mic_supported = daemon
         .supports_capability_or_false(REMOTE_DESKTOP_MIC_CAPABILITY)
         .await;
-    // Only an explicit grant turns the microphone on; an omitted one keeps it off.
-    let allow_microphone = allow_microphone.unwrap_or(false);
+    // Preserve the daemon's current microphone grant when omitted on a mic-capable daemon;
+    // keep it off on outdated daemons that cannot store microphone policy.
+    let allow_microphone = match allow_microphone {
+        Some(explicit) => explicit,
+        None if mic_supported => {
+            state_from(
+                daemon
+                    .send_request(DaemonRequest::RemoteDesktopHostGet)
+                    .await?,
+            )?
+            .allow_microphone
+        }
+        None => false,
+    };
     if allow_microphone && !mic_supported {
         return Err(mic_daemon_outdated());
     }
@@ -107,6 +120,53 @@ pub async fn host_set<R: Runtime, L: DaemonLifecycle>(
                 allow_input,
                 allow_clipboard,
                 allow_microphone,
+                allow_agent_control,
+            })
+            .await?,
+    )?;
+    Ok(with_gui_mic(
+        state,
+        mic_supported,
+        resource_dir(app).as_deref(),
+    ))
+}
+
+/// Immediately stops any active agent control session on this host, releases all held inputs,
+/// and drops the active driver lease.
+pub async fn host_kick_agent<R: Runtime, L: DaemonLifecycle>(
+    app: &AppHandle<R>,
+    daemon: &DaemonClient<L>,
+) -> Result<RdHostState, IpcError> {
+    let mic_supported = daemon
+        .supports_capability_or_false(REMOTE_DESKTOP_MIC_CAPABILITY)
+        .await;
+    let state = state_from(
+        daemon
+            .send_request(DaemonRequest::RemoteDesktopHostKickAgent)
+            .await?,
+    )?;
+    Ok(with_gui_mic(
+        state,
+        mic_supported,
+        resource_dir(app).as_deref(),
+    ))
+}
+
+/// Resolves a pending remote desktop agent human-handoff request from the desktop UI.
+pub async fn host_resolve_handoff<R: Runtime, L: DaemonLifecycle>(
+    app: &AppHandle<R>,
+    daemon: &DaemonClient<L>,
+    request_id: Option<String>,
+    outcome: Option<String>,
+) -> Result<RdHostState, IpcError> {
+    let mic_supported = daemon
+        .supports_capability_or_false(REMOTE_DESKTOP_MIC_CAPABILITY)
+        .await;
+    let state = state_from(
+        daemon
+            .send_request(DaemonRequest::RemoteDesktopHostResolveHandoff {
+                request_id,
+                outcome,
             })
             .await?,
     )?;
@@ -361,11 +421,14 @@ mod tests {
             running: true,
             allow_input: true,
             allow_clipboard: false,
+            allow_agent_control: true,
             sessions: Vec::new(),
             pending: Vec::new(),
             error: None,
             allow_microphone: false,
             mic: None,
+            agent_lease: None,
+            agent_handoff: None,
         };
         let ok = DaemonResponse::RemoteDesktopHostState {
             state: state.clone(),
@@ -409,11 +472,14 @@ mod tests {
             running: true,
             allow_input: true,
             allow_clipboard: true,
+            allow_agent_control: true,
             sessions: Vec::new(),
             pending: Vec::new(),
             error: None,
             allow_microphone,
             mic,
+            agent_lease: None,
+            agent_handoff: None,
         }
     }
 
@@ -513,6 +579,7 @@ mod tests {
             running: false,
             allow_input: true,
             allow_clipboard: true,
+            allow_agent_control: true,
             sessions: vec![ferryx_daemon_protocol::protocol::RdHostSession {
                 session_id: "s".into(),
                 client_name: "Laptop".into(),
@@ -524,9 +591,12 @@ mod tests {
             error: None,
             allow_microphone: false,
             mic: None,
+            agent_lease: None,
+            agent_handoff: None,
         };
         let value = serde_json::to_value(state).unwrap();
         assert_eq!(value["allowInput"], true);
+        assert_eq!(value["allowAgentControl"], true);
         assert_eq!(value["allowMicrophone"], false);
         assert_eq!(value["sessions"][0]["sessionId"], "s");
         assert_eq!(value["pending"][0]["requestId"], "r");

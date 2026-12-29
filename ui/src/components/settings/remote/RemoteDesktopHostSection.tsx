@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Laptop, Mic, ShieldCheck, Users } from "lucide-react";
+import { Bot, Laptop, Mic, ShieldCheck, Users } from "lucide-react";
 import {
   listRemoteDevices,
   revokeRemoteDevice,
@@ -8,13 +8,18 @@ import {
 } from "../../../lib/tauri";
 import {
   onRdHostConsent,
+  onRdHostHandoffChanged,
   onRdHostMic,
+  onRdHostStateChanged,
   rdErrorMessage,
+  rdHostKickAgent,
   rdHostMicDriver,
+  rdHostResolveHandoff,
   rdHostRespond,
   rdHostSet,
   rdHostState,
   useRemoteDesktopSupported,
+  type RdHandoffRecord,
   type RdHostConsentRequest,
   type RdHostMicDriverAction,
   type RdHostMicSink,
@@ -35,6 +40,11 @@ const TOGGLES: ReadonlyArray<{ key: ToggleKey; label: string; description: strin
   { key: "enabled", label: "Allow remote desktop", description: "Let your paired devices view this machine's screen." },
   { key: "allowInput", label: "Allow input", description: "Viewers can control the mouse and keyboard." },
   { key: "allowClipboard", label: "Allow clipboard", description: "Share the clipboard with viewers." },
+  {
+    key: "allowAgentControl",
+    label: "Allow agent control",
+    description: "Let coding agents view and drive this desktop through Ferryx.",
+  },
   {
     key: "allowMicrophone",
     label: "Allow microphone",
@@ -178,11 +188,23 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
       if (disposed) dispose();
       else unlistenMic = dispose;
     });
+    let unlistenState: (() => void) | null = null;
+    void onRdHostStateChanged(() => refresh()).then((dispose) => {
+      if (disposed) dispose();
+      else unlistenState = dispose;
+    });
+    let unlistenHandoff: (() => void) | null = null;
+    void onRdHostHandoffChanged(() => refresh()).then((dispose) => {
+      if (disposed) dispose();
+      else unlistenHandoff = dispose;
+    });
     return () => {
       mountedRef.current = false;
       disposed = true;
       unlisten?.();
       unlistenMic?.();
+      unlistenState?.();
+      unlistenHandoff?.();
     };
   }, [refresh]);
 
@@ -201,6 +223,9 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         allowInput: current.allowInput,
         allowClipboard: current.allowClipboard,
         allowMicrophone: !micRevokedRef.current && (current.allowMicrophone ?? false),
+        ...(current.allowAgentControl !== undefined
+          ? { allowAgentControl: current.allowAgentControl }
+          : {}),
         [key]: value,
       });
       showState(next);
@@ -217,6 +242,34 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     } finally {
       if (mountedRef.current) setBusy(false);
     }
+  };
+
+  const handleKickAgent = () => {
+    setBusy(true);
+    rdHostKickAgent()
+      .then((next) => {
+        showState(next);
+        if (mountedRef.current) setError(null);
+      }, (err: unknown) => {
+        if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+      })
+      .finally(() => {
+        if (mountedRef.current) setBusy(false);
+      });
+  };
+
+  const handleResolveHandoff = (requestId: string, outcome: "completed" | "cancelled") => {
+    setBusy(true);
+    rdHostResolveHandoff(requestId, outcome)
+      .then((next) => {
+        showState(next);
+        if (mountedRef.current) setError(null);
+      }, (err: unknown) => {
+        if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+      })
+      .finally(() => {
+        if (mountedRef.current) setBusy(false);
+      });
   };
 
   const handleRespondPending = (requestId: string, approve: boolean) => {
@@ -320,7 +373,13 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
               <Switch
                 id={id}
                 aria-label={label}
-                checked={state ? (state[key] ?? false) : false}
+                checked={
+                  state
+                    ? key === "allowAgentControl"
+                      ? (state.allowAgentControl ?? true)
+                      : (state[key] ?? false)
+                    : false
+                }
                 disabled={disabled}
                 onCheckedChange={(value) => void handleToggle(key, value)}
               />
@@ -328,6 +387,71 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
           );
         })}
       </div>
+
+      {state?.agentLease ? (
+        <div
+          className={cn("flex items-center justify-between gap-3 py-3", !embedded && "px-4")}
+          data-testid="rd-host-agent-lease"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Bot aria-hidden="true" className="size-4 shrink-0 text-status-warning" />
+            <div className="min-w-0">
+              <p className="truncate text-[13px] font-medium text-foreground">
+                Agent controlling desktop: {state.agentLease.label || state.agentLease.controllerId}
+              </p>
+              <p className="text-[12px] text-muted-foreground">
+                An agent currently holds the desktop driver lease.
+              </p>
+            </div>
+          </div>
+          <MicroButton
+            type="button"
+            variant="outline"
+            className="h-9 shrink-0 border-destructive/40 bg-destructive/10 px-3 text-[13px] text-destructive shadow-none transition-colors hover:bg-destructive/20 md:h-7 md:px-2.5"
+            disabled={busy}
+            onClick={handleKickAgent}
+          >
+            Stop agent
+          </MicroButton>
+        </div>
+      ) : null}
+
+      {state?.agentHandoff?.status === "pending" ? (
+        <div
+          className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}
+          data-testid="rd-host-agent-handoff"
+        >
+          <div className="space-y-2 rounded-lg border border-status-warning-border/40 bg-status-warning-container/45 px-3 py-2.5">
+            <div className="flex items-center gap-1.5 text-[13px] font-semibold text-status-warning">
+              <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
+              <span>Agent requested your help</span>
+            </div>
+            <p className="text-pretty text-[13px] leading-snug text-foreground">
+              {state.agentHandoff.reason || "Complete the step on screen, then return control to the agent."}
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <MicroButton
+                type="button"
+                variant="default"
+                className="h-9 px-3 text-[13px] md:h-7 md:px-2.5"
+                disabled={busy}
+                onClick={() => handleResolveHandoff(state.agentHandoff!.requestId, "completed")}
+              >
+                Done (return control)
+              </MicroButton>
+              <MicroButton
+                type="button"
+                variant="outline"
+                className="h-9 border-border/80 bg-panel px-3 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2.5"
+                disabled={busy}
+                onClick={() => handleResolveHandoff(state.agentHandoff!.requestId, "cancelled")}
+              >
+                Cancel
+              </MicroButton>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {showDependentControls && state?.mic ? (
         <RemoteDesktopHostMicrophone
@@ -663,13 +787,31 @@ function RemoteDesktopHostMicrophone({
 export function RemoteDesktopConsentDialog() {
   const supported = useRemoteDesktopSupported();
   const [queue, setQueue] = useState<RdHostConsentRequest[]>([]);
+  const [handoff, setHandoff] = useState<RdHandoffRecord | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!supported) return;
     let unlisten: (() => void) | null = null;
+    let unlistenHandoff: (() => void) | null = null;
     let disposed = false;
+    // Hydrate any handoff or consent request that was already pending before mount or reload.
+    void rdHostState()
+      .then((initial) => {
+        if (disposed) return;
+        if (initial.agentHandoff?.status === "pending") {
+          setHandoff((current) => current ?? initial.agentHandoff ?? null);
+        }
+        if (initial.pending?.length) {
+          setQueue((current) => {
+            const seen = new Set(current.map((item) => item.requestId));
+            const additions = initial.pending.filter((item) => !seen.has(item.requestId));
+            return additions.length ? [...current, ...additions] : current;
+          });
+        }
+      })
+      .catch(() => undefined);
     void onRdHostConsent((request) => {
       setQueue((current) =>
         current.some((item) => item.requestId === request.requestId) ? current : [...current, request],
@@ -678,9 +820,16 @@ export function RemoteDesktopConsentDialog() {
       if (disposed) dispose();
       else unlisten = dispose;
     });
+    void onRdHostHandoffChanged((record) => {
+      setHandoff(record && record.status === "pending" ? record : null);
+    }).then((dispose) => {
+      if (disposed) dispose();
+      else unlistenHandoff = dispose;
+    });
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenHandoff?.();
     };
   }, [supported]);
 
@@ -707,6 +856,90 @@ export function RemoteDesktopConsentDialog() {
       )
       .finally(() => setBusy(false));
   };
+
+  const resolveHandoff = (outcome: "completed" | "cancelled") => {
+    if (!handoff) return;
+    setBusy(true);
+    setError(null);
+    rdHostResolveHandoff(handoff.requestId, outcome)
+      .then(
+        () => {
+          setHandoff(null);
+        },
+        (err: unknown) => {
+          const ipcError = toIpcError(err);
+          if (ipcError.code === "RD_NOT_FOUND") {
+            setHandoff(null);
+            return;
+          }
+          setError(rdErrorMessage(ipcError));
+        },
+      )
+      .finally(() => setBusy(false));
+  };
+
+  if (!current && handoff?.status === "pending") {
+    return (
+      <Dialog open onOpenChange={(open) => { if (!open && !busy) resolveHandoff("cancelled"); }}>
+        <DialogContent
+          className="max-w-[420px] gap-4 border-border bg-popover p-5 shadow-elevation-4"
+          closeDisabled={busy}
+          onInteractOutside={(event) => event.preventDefault()}
+          data-testid="remote-desktop-handoff-dialog"
+        >
+          <div className="flex items-start gap-3 pr-6">
+            <span
+              aria-hidden="true"
+              className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-status-warning-border/35 bg-status-warning-container/60 text-status-warning"
+            >
+              <Bot className="size-4" />
+            </span>
+            <div className="min-w-0 space-y-0.5">
+              <DialogTitle className="text-[16px] font-semibold leading-snug text-foreground">
+                Agent requested your help
+              </DialogTitle>
+              <p className="text-[13px] text-muted-foreground">
+                Remote desktop agent control is paused
+              </p>
+            </div>
+          </div>
+          <DialogDescription className="rounded-lg border border-border/70 bg-background/75 px-3 py-2 text-pretty text-[13px] font-medium leading-relaxed text-foreground">
+            {handoff.reason || "Complete the action on this desktop, then return control to the agent."}
+          </DialogDescription>
+          {error ? (
+            <p
+              role="alert"
+              className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
+            >
+              {error}
+            </p>
+          ) : null}
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-9 px-3.5 text-[13px] md:h-8"
+              disabled={busy}
+              onClick={() => resolveHandoff("cancelled")}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="h-9 px-4 text-[13px] md:h-8"
+              autoFocus
+              disabled={busy}
+              onClick={() => resolveHandoff("completed")}
+            >
+              Done (return control)
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    );
+  }
 
   if (!current) return null;
   const clientName = current.clientName || "A paired device";

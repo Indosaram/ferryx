@@ -27,7 +27,7 @@ set -eu
 # the install fails when no source matches.
 #
 # Exit codes: 0 installed, 1 install failure, 2 usage error or unsupported platform
-# (an architecture other than x86_64 and arm64), otherwise the exit code of "ferryx-cli up".
+# (an Intel Mac, or an architecture other than x86_64 and arm64), otherwise the exit code of "ferryx-cli up".
 
 FERRYX_INSTALL_KEY="${FERRYX_INSTALL_KEY:-}"
 INSTALL_EMAIL=""
@@ -164,12 +164,15 @@ case "$ARCH" in
     PLATFORM_ARCH="arm64"
     ;;
   *)
-    echo "Error: ${OS} ${ARCH} has no prebuilt ferryx-cli; build from source: ${BUILD_FROM_SOURCE_URL}" >&2
-    exit 2
+    PLATFORM_ARCH=""
     ;;
 esac
+if [ -z "$PLATFORM_ARCH" ] || [ "$PLATFORM_OS:$PLATFORM_ARCH" = "darwin:amd64" ]; then
+  echo "Error: ${OS} ${ARCH} has no prebuilt ferryx-cli; build from source: ${BUILD_FROM_SOURCE_URL}" >&2
+  exit 2
+fi
 
-# 3. Determine download artifact name: ferryx-cli-{linux,darwin}-{amd64,arm64}, or the thin
+# 3. Determine download artifact name: ferryx-cli-{linux-amd64,linux-arm64,darwin-arm64}, or the thin
 # static musl binary (ferryx-cli-linux-amd64-headless) on Linux amd64 when --headless /
 # FERRYX_HEADLESS=1 is set or the host is musl-only (e.g. Alpine). Linux arm64 already ships as a
 # static musl headless binary; Linux amd64 default and macOS arm64 keep remote desktop + FFmpeg.
@@ -354,7 +357,6 @@ artifact_matches_platform() {
         cffaedfe)
           case "$PLATFORM_ARCH:$(field 9 16)" in
             arm64:0c000001) ;;
-            amd64:07000001) ;;
             *) return 1 ;;
           esac
           [ "$(field 25 32)" = "02000000" ] || return 1

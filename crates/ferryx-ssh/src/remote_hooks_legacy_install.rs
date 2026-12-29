@@ -49,16 +49,19 @@ pub(super) fn install_change(
                 )),
             }
         }
-        Kind::Skill => match existing.as_deref() {
-            Some(text) if text == SKILL_SOURCE || !is_ferryx_skill(text) => None,
-            _ => Some((
-                expect,
-                Change::Write {
-                    bytes: SKILL_SOURCE.as_bytes().to_vec(),
-                    executable: false,
-                },
-            )),
-        },
+        Kind::Skill => {
+            let source = managed_skill_source_for_rel(&file.rel).unwrap_or(SKILL_SOURCE);
+            match existing.as_deref() {
+                Some(text) if text == source || !is_ferryx_skill(text) => None,
+                _ => Some((
+                    expect,
+                    Change::Write {
+                        bytes: source.as_bytes().to_vec(),
+                        executable: false,
+                    },
+                )),
+            }
+        }
     }
 }
 

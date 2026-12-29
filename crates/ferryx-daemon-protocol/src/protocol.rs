@@ -152,6 +152,10 @@ pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 /// update the background service instead of sending a grant the daemon would drop.
 pub const REMOTE_DESKTOP_MIC_CAPABILITY: &str = "remoteDesktopMicV1";
 
+/// Advertised beside [`REMOTE_DESKTOP_CAPABILITY`] by a daemon whose host serves RD agent
+/// automation (`POST /api/v1/remote-desktop/agent` and `DaemonRequest::RemoteDesktopAgent`).
+pub const REMOTE_DESKTOP_AGENT_CAPABILITY: &str = "remoteDesktopAgentV1";
+
 /// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
 pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 
@@ -958,6 +962,289 @@ pub struct RdHostPending {
     pub client_name: String,
 }
 
+fn rd_default_true() -> bool {
+    true
+}
+
+/// Active RD agent driver lease summary shown in host state and status replies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdAgentLeaseSummary {
+    pub controller_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_machine_id: Option<String>,
+    pub claimed_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RdHandoffStatus {
+    Idle,
+    Pending,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdHandoffRecord {
+    pub request_id: String,
+    pub status: RdHandoffStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_id: Option<String>,
+    pub requested_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RdAgentScreenshotFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdAgentCropRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub normalized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RdAgentMouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RdAgentInputAction {
+    MouseMove {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        normalized: bool,
+    },
+    MouseDown {
+        #[serde(default)]
+        button: RdAgentMouseButton,
+    },
+    MouseUp {
+        #[serde(default)]
+        button: RdAgentMouseButton,
+    },
+    Click {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: RdAgentMouseButton,
+        #[serde(default = "rd_default_click_count")]
+        count: u32,
+        #[serde(default)]
+        normalized: bool,
+    },
+    Drag {
+        start_x: f32,
+        start_y: f32,
+        end_x: f32,
+        end_y: f32,
+        #[serde(default)]
+        button: RdAgentMouseButton,
+        #[serde(default = "rd_default_drag_steps")]
+        steps: u32,
+        #[serde(default = "rd_default_drag_duration")]
+        duration_ms: u64,
+        #[serde(default)]
+        normalized: bool,
+    },
+    Scroll {
+        dx: f32,
+        dy: f32,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default)]
+        normalized: bool,
+    },
+    KeyDown {
+        key: String,
+    },
+    KeyUp {
+        key: String,
+    },
+    KeyPress {
+        key: String,
+        #[serde(default = "rd_default_key_hold_ms")]
+        hold_ms: u64,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
+    TypeText {
+        text: String,
+        #[serde(default = "rd_default_type_delay_ms")]
+        delay_ms: u64,
+        #[serde(default)]
+        paste_mode: bool,
+    },
+    ReleaseAll,
+}
+
+fn rd_default_click_count() -> u32 {
+    1
+}
+fn rd_default_drag_steps() -> u32 {
+    10
+}
+fn rd_default_drag_duration() -> u64 {
+    200
+}
+fn rd_default_key_hold_ms() -> u64 {
+    50
+}
+fn rd_default_type_delay_ms() -> u64 {
+    20
+}
+
+/// FFmpeg-free JSON wire protocol for `remoteDesktopAgentV1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum RdAgentOp {
+    Status,
+    #[serde(rename_all = "camelCase")]
+    DriverClaim {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    DriverHeartbeat {
+        lease_token: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    DriverRelease {
+        lease_token: String,
+    },
+    ScreenInfo,
+    #[serde(rename_all = "camelCase")]
+    Screenshot {
+        #[serde(default)]
+        format: RdAgentScreenshotFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_edge: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<RdAgentCropRect>,
+        #[serde(default)]
+        include_cursor: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    WaitScreenChange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_frame_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SwitchDisplay {
+        display_index: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Action {
+        action: RdAgentInputAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Batch {
+        actions: Vec<RdAgentInputAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReleaseAll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
+    ClipboardRead,
+    #[serde(rename_all = "camelCase")]
+    ClipboardWrite {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequestHelp {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
+    HandoffStatus,
+    #[serde(rename_all = "camelCase")]
+    DoneHandoff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+    },
+    Disconnect,
+}
+
+impl RdAgentOp {
+    pub fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::SwitchDisplay { .. }
+                | Self::Action { .. }
+                | Self::Batch { .. }
+                | Self::ReleaseAll { .. }
+                | Self::ClipboardWrite { .. }
+                | Self::RequestHelp { .. }
+                | Self::DoneHandoff { .. }
+                | Self::DriverClaim { .. }
+                | Self::DriverRelease { .. }
+                | Self::Disconnect
+        )
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::DriverClaim { .. } => "driverClaim",
+            Self::DriverHeartbeat { .. } => "driverHeartbeat",
+            Self::DriverRelease { .. } => "driverRelease",
+            Self::ScreenInfo => "screenInfo",
+            Self::Screenshot { .. } => "screenshot",
+            Self::WaitScreenChange { .. } => "waitScreenChange",
+            Self::SwitchDisplay { .. } => "switchDisplay",
+            Self::Action { .. } => "action",
+            Self::Batch { .. } => "batch",
+            Self::ReleaseAll { .. } => "releaseAll",
+            Self::ClipboardRead => "clipboardRead",
+            Self::ClipboardWrite { .. } => "clipboardWrite",
+            Self::RequestHelp { .. } => "requestHelp",
+            Self::HandoffStatus => "handoffStatus",
+            Self::DoneHandoff { .. } => "doneHandoff",
+            Self::Disconnect => "disconnect",
+        }
+    }
+}
+
 /// The remote desktop host as the Settings section shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -969,13 +1256,22 @@ pub struct RdHostState {
     pub sessions: Vec<RdHostSession>,
     pub pending: Vec<RdHostPending>,
     pub error: Option<String>,
-    /// Whether guests may talk into this host's virtual microphone. Off unless the owner turns
-    /// it on; a daemon without `remoteDesktopMicV1` omits it.
+    /// Whether guests may talk into this host's virtual microphone. On by default; a daemon
+    /// without `remoteDesktopMicV1` omits it.
     #[serde(default)]
     pub allow_microphone: bool,
     /// The host's virtual microphone; absent from a daemon without `remoteDesktopMicV1`.
     #[serde(default)]
     pub mic: Option<RdHostMicState>,
+    /// Whether coding agents may view and drive this host through `remoteDesktopAgentV1`.
+    #[serde(default = "rd_default_true")]
+    pub allow_agent_control: bool,
+    /// Active RD agent driver lease, if an agent currently holds input control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_lease: Option<RdAgentLeaseSummary>,
+    /// Current or latest RD human handoff request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_handoff: Option<RdHandoffRecord>,
 }
 
 /// Readiness of the host's virtual microphone (the wire `MicSinkState`).

@@ -280,6 +280,21 @@ impl<P: Pasteboard> MacClipboard<P> {
         Ok(self.suppressor.observe_text(&text).then_some(text))
     }
 
+    /// Reads the current non-concealed clipboard text on demand (e.g. for `ClipboardSyncRequest`),
+    /// ignoring change-count diffing while still honoring concealed-type and size limits.
+    pub fn read_snapshot(&self) -> Result<Option<String>, ClipboardError> {
+        if !self.pasteboard.available() || self.concealed() {
+            return Ok(None);
+        }
+        let Some(text) = self.pasteboard.text() else {
+            return Ok(None);
+        };
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    }
+
     pub fn apply_remote_text(&mut self, text: &str) -> Result<(), ClipboardError> {
         if text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
             return Err(ClipboardError::TooLarge);

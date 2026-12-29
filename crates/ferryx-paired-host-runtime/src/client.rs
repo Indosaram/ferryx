@@ -159,6 +159,27 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "JOB_LIMIT_REACHED"
         | "JOB_NOT_RUNNING"
         | "INVALID_SIGNAL"
+        // Remote Desktop agent refusals (`remoteDesktopAgentV1`).
+        | "RD_UNSUPPORTED"
+        | "RD_HOST_DISABLED"
+        | "RD_AGENT_DISABLED"
+        | "RD_INPUT_DISABLED"
+        | "RD_CLIPBOARD_DISABLED"
+        | "RD_PERMISSION_DENIED"
+        | "RD_HOST_UNAVAILABLE"
+        | "RD_NO_DISPLAY"
+        | "RD_NO_FRAME"
+        | "RD_DISPLAY_SESSION_UNAVAILABLE"
+        | "RD_SESSION_DISCONNECTED"
+        | "RD_DRIVER_REQUIRED"
+        | "RD_DRIVER_BUSY"
+        | "RD_DRIVER_EXPIRED"
+        | "RD_HANDOFF_ACTIVE"
+        | "RD_SCREENSHOT_TOO_LARGE"
+        | "RD_NOT_FOUND"
+        | "RD_DISPLAY_SWITCH_FAILED"
+        | "RD_CLIPBOARD_FAILED"
+        | "RD_INPUT_FAILED"
         | "MACHINE_SERVICES_UNAVAILABLE" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
@@ -933,6 +954,57 @@ impl MachineClient {
             .await;
         let (bytes, _rotated) = self.http_rotating(&host, &lease, &route).await?;
         Ok(bytes)
+    }
+
+    /// `POST /api/v1/remote-desktop/agent` on a Machine-scope Control paired host (`remoteDesktopAgentV1`).
+    /// Never retries when `mutating == true`, so a lost answer surfaces as `OPERATION_OUTCOME_UNKNOWN`.
+    pub async fn remote_desktop_agent(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        body: Vec<u8>,
+        mutating: bool,
+    ) -> Result<Vec<u8>> {
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        if host.grant_scope != GrantScope::Machine {
+            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
+        }
+        let route = Route {
+            method: Method::POST,
+            segments: vec!["remote-desktop".to_owned(), "agent".to_owned()],
+            query: vec![],
+            body: Some(body),
+            capability: Some("remoteDesktopAgentV1"),
+            conversation_guard_capability: None,
+            bots_capability: None,
+            bot_wire_id: None,
+            request_id: None,
+            response_limit: 8 * 1024 * 1024,
+            request_limit: 2 * 1024 * 1024,
+            too_large: "PAYLOAD_TOO_LARGE",
+            idempotent: !mutating,
+            budget_secs: Some(45),
+            conflict_is_answer: false,
+            saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            e2e_only: false,
+        };
+        let http = self.http_client();
+        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
+            .await;
+        match self.http_rotating(&host, &lease, &route).await {
+            Ok((bytes, _rotated)) => Ok(bytes),
+            Err(err)
+                if mutating
+                    && matches!(
+                        err.code.as_str(),
+                        "TIMEOUT" | "HOST_UNAVAILABLE" | "NETWORK_ERROR" | "MACHINE_SERVICE_UNAVAILABLE"
+                    ) =>
+            {
+                Err(ClientError::local("OPERATION_OUTCOME_UNKNOWN"))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Opens the remote desktop byte-bridge socket on a Machine-scope paired host, over

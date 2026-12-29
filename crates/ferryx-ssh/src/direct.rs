@@ -264,6 +264,14 @@ pub fn use_master(plan: &mut ShellCommandPlan, socket: &std::path::Path) {
     }
 }
 
+/// Default terminal capability exports for interactive POSIX SSH panes. OpenSSH strips
+/// `COLORTERM`, `TERM_PROGRAM`, and `PI_IMAGE_PROTOCOL` unless `SendEnv`/`AcceptEnv` is configured
+/// on both ends; exporting them when unset lets remote TUIs keep truecolor and Kitty graphics
+/// while preserving any explicitly forwarded values.
+const REMOTE_TERMINAL_ENV_POSIX: &str = "[ -n \"${COLORTERM:-}\" ] || export COLORTERM=truecolor; \
+     [ -n \"${TERM_PROGRAM:-}\" ] || export TERM_PROGRAM=ghostty; \
+     [ -n \"${PI_IMAGE_PROTOCOL:-}\" ] || export PI_IMAGE_PROTOCOL=kitty;";
+
 pub fn shell_plan_with_session(
     host: &SshHost,
     root: &str,
@@ -279,7 +287,8 @@ pub fn shell_plan_with_session(
             // built-in herdr reporter can use it as on a local pane (pty.rs `apply_herdr_env`). A
             // remote shell that already has HERDR_ENV runs real herdr and keeps its own variables.
             format!(
-                "export FERRYX_SESSION_ID={sid} FERRYX_AGENT_STATE_SOCKET={sock}; \
+                "{REMOTE_TERMINAL_ENV_POSIX} \
+                 export FERRYX_SESSION_ID={sid} FERRYX_AGENT_STATE_SOCKET={sock}; \
                  [ -n \"${{HERDR_ENV:-}}\" ] || export HERDR_ENV=1 HERDR_SOCKET_PATH={sock} HERDR_PANE_ID={sid}; \
                  cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
                 quote_posix(root),
@@ -289,14 +298,16 @@ pub fn shell_plan_with_session(
         }
         (Some(sid), None) => {
             format!(
-                "export FERRYX_SESSION_ID={}; cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+                "{REMOTE_TERMINAL_ENV_POSIX} \
+                 export FERRYX_SESSION_ID={}; cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
                 quote_posix(sid),
                 quote_posix(root)
             )
         }
         _ => {
             format!(
-                "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+                "{REMOTE_TERMINAL_ENV_POSIX} \
+                 cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
                 quote_posix(root)
             )
         }

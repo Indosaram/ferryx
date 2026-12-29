@@ -1325,19 +1325,17 @@ impl PtyManager {
         // COLORTERM instead, and degrade to a reduced palette when it is missing.
         cmd.env("COLORTERM", "truecolor");
 
-        // Pi/Senpi otherwise disables images for an unknown TERM_PROGRAM.
-        #[cfg(feature = "native-terminal")]
+        // Pi/Senpi otherwise disables images for an unknown TERM_PROGRAM. Headless daemons also
+        // serve paired Ferryx desktop clients running libghostty-vt, so do not gate on desktop
+        // features.
         if cmd.get_env("PI_IMAGE_PROTOCOL").is_none() {
             cmd.env("PI_IMAGE_PROTOCOL", "kitty");
         }
 
-        // A Pi client only uses Kitty unicode placeholders for a VT engine it
-        // trusts, and that is the form Ferryx renders best: an image becomes
-        // placeholder cells, so it scrolls with its text and survives in the
-        // scrollback. Without it every inline image degrades to a cursor
-        // anchored overlay pinned to one content row. Ferryx's engine is
-        // libghostty-vt and its renderer resolves placeholder placements.
-        #[cfg(feature = "native-terminal")]
+        // Clients such as Pi and Antigravity CLI check TERM_PROGRAM before enabling Kitty
+        // unicode placeholders and inline images. Ferryx's VT engine (and every paired host's
+        // screen mirror) is libghostty-vt, and the desktop renderer resolves placeholder
+        // placements.
         if cmd.get_env("TERM_PROGRAM").is_none() {
             cmd.env("TERM_PROGRAM", "ghostty");
         }

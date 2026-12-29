@@ -114,15 +114,17 @@ async function runInstaller({ bin, installDir, version, args = [], extraEnv = {}
   return { code, stdout, stderr };
 }
 
-test("an architecture with no prebuilt ferryx-cli exits 2 and points to the source build", async () => {
-  const box = sandbox({ arch: "riscv64" });
-  const result = await runInstaller(box);
-  expect(result.code).toBe(2);
-  expect(result.stderr).toContain(
-    "Linux riscv64 has no prebuilt ferryx-cli; build from source: https://github.com/Indosaram/ferryx/blob/main/CONTRIBUTING.md#build-prerequisites",
-  );
-  expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
-});
+for (const [os, arch] of [["Linux", "riscv64"], ["Darwin", "x86_64"]]) {
+  test(`${os} ${arch} has no prebuilt ferryx-cli: exits 2 and points to the source build`, async () => {
+    const box = sandbox({ os, arch });
+    const result = await runInstaller(box);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(
+      `${os} ${arch} has no prebuilt ferryx-cli; build from source: https://github.com/Indosaram/ferryx/blob/main/CONTRIBUTING.md#build-prerequisites`,
+    );
+    expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
+  });
+}
 
 // The first 20 bytes the installer's header gate reads: a 64-bit little-endian ELF executable with
 // the given e_machine, or a thin 64-bit Mach-O executable with the given cputype.
@@ -135,7 +137,7 @@ const machoHeader = (cputype) =>
 // executing it: which asset it asks for, and whether that asset's header is this platform's.
 for (const { os, archs, artifact, native, foreign, platform } of [
   { os: "Linux", archs: ["aarch64", "arm64"], artifact: "ferryx-cli-linux-arm64", native: elfHeader(0xb7), foreign: elfHeader(0x3e), platform: "linux/arm64" },
-  { os: "Darwin", archs: ["x86_64"], artifact: "ferryx-cli-darwin-amd64", native: machoHeader(0x07), foreign: machoHeader(0x0c), platform: "darwin/amd64" },
+  { os: "Darwin", archs: ["arm64"], artifact: "ferryx-cli-darwin-arm64", native: machoHeader(0x0c), foreign: machoHeader(0x07), platform: "darwin/arm64" },
 ]) {
   for (const arch of archs) {
     test(`${os} ${arch} downloads ${artifact} and accepts its header`, async () => {

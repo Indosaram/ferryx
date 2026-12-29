@@ -13,6 +13,11 @@ use ferryx_terminal_types::preferences::TerminalAppearance;
 /// Start of the OSC 7501 support query reply (`OSC 7501 ; ? : states=...`).
 pub(crate) const PROGRAM_STATUS_REPLY_PREFIX: &[u8] = b"\x1b]7501;?";
 
+/// Identity reported for XTVERSION (`CSI > q`) queries, matching Ghostty's `"ghostty <version>"`
+/// format for the vendored `libghostty-vt` engine so remote TUIs (e.g. over SSH or paired hosts)
+/// recognize truecolor and Kitty graphics support instead of seeing the bare `"libghostty"` default.
+pub const TERMINAL_XTVERSION: &str = "ghostty 1.4.0";
+
 #[cfg(test)]
 #[path = "color_scheme_tests.rs"]
 mod color_scheme_tests;
@@ -107,6 +112,19 @@ pub unsafe extern "C" fn terminal_size_callback(
         };
     }
     true
+}
+
+/// Safe C callback for XTVERSION queries (`CSI > q`).
+///
+/// Returns a static `GhosttyString` slice valid for the process lifetime and never unwinds.
+pub unsafe extern "C" fn terminal_xtversion_callback(
+    _terminal: GhosttyTerminal,
+    _userdata: *mut c_void,
+) -> GhosttyString {
+    GhosttyString {
+        ptr: TERMINAL_XTVERSION.as_ptr(),
+        len: TERMINAL_XTVERSION.len(),
+    }
 }
 
 /// Safe C callback for terminal BEL character (0x07) events.
@@ -311,4 +329,40 @@ pub(crate) fn encode_color_scheme_report(
     };
     NativeTerminalError::from_c_result(result, "ghostty_color_scheme_report_encode")?;
     Ok(buf[..written.min(buf.len())].to_vec())
+}
+
+#[cfg(test)]
+mod xtversion_tests {
+    use super::TERMINAL_XTVERSION;
+    use crate::engine::TerminalEngine;
+    use crate::NativeTerminal;
+
+    #[test]
+    fn xtversion_query_reports_ghostty_identity_instead_of_libghostty() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("terminal");
+        terminal
+            .feed_str("\x1b[>q\x1b[>0q")
+            .expect("feed xtversion");
+        let expected = format!("\x1bP>|{TERMINAL_XTVERSION}\x1b\\").into_bytes();
+        let replies: Vec<Vec<u8>> = terminal
+            .buffered_pty_writes()
+            .into_iter()
+            .map(|record| record.data)
+            .collect();
+        assert_eq!(replies, vec![expected.clone(), expected]);
+    }
+
+    #[test]
+    fn xtversion_reply_respects_suppression_and_vt_query_capture() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("terminal");
+        terminal.set_pty_writes_suppressed(true);
+        terminal.feed_str("\x1b[>0q").expect("feed suppressed");
+        assert!(terminal.buffered_pty_writes().is_empty());
+        assert!(terminal.take_program_status_replies().is_empty());
+
+        terminal.set_vt_query_reply_capture(true);
+        terminal.feed_str("\x1b[>0q").expect("feed captured");
+        let expected = format!("\x1bP>|{TERMINAL_XTVERSION}\x1b\\").into_bytes();
+        assert_eq!(terminal.take_program_status_replies(), vec![expected]);
+    }
 }

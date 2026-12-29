@@ -29,5 +29,6 @@ pub mod browser_bridge;
 pub mod harness;
 pub mod mcp;
 pub mod mcp_client;
+pub mod rd_bridge;
 pub mod supervisor_chat;
 pub mod tools;

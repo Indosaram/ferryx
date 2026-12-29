@@ -473,7 +473,6 @@ export function forceSegv({
     const signalDeliveries = [];
     // Assigned once the exit watcher exists; a readiness failure must cancel it, or a caller that
     // never sees an exit keeps a live timer and the process alive with it.
-    let clearExitTimer = () => {};
     // Only ever `child.kill` on the ChildProcess object: that signals the pid this run spawned and
     // nothing else, so no other process can be hit by the retry either.
     const deliverSegv = (attempt) => {
@@ -553,14 +552,22 @@ export function forceSegv({
       );
     });
     const exited = new Promise((resolveExit) => {
-      const timer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Already gone.
-        }
-      }, exitDeadlineMs);
-      clearExitTimer = () => clearTimeout(timer);
+      let timer = null;
+      // Counted from the crash signal: counted from the spawn, it would kill a daemon that is still
+      // booting inside its longer readiness window. A daemon that never gets ready is killed below.
+      ready.then(
+        () => {
+          if (hasExited) return;
+          timer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Already gone.
+            }
+          }, exitDeadlineMs);
+        },
+        () => {},
+      );
       child.once("exit", (code, signal) => {
         hasExited = true;
         clearRetry();
@@ -606,7 +613,6 @@ export function forceSegv({
           // Already gone.
         }
         clearRetry();
-        clearExitTimer();
         reject(error);
       },
     );

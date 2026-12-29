@@ -618,15 +618,16 @@ pub fn remove_hooks_into_report(
                 error: error.to_string(),
             }),
         }
-        let Some(skill) = &target.skill else { continue };
-        let display = skill.to_string_lossy().into_owned();
-        match crate::daemon::agent_hook_install::remove_skill_from(target) {
-            Ok(false) => {}
-            Ok(true) => report.removed.push(display),
-            Err(error) => report.failed.push(RemovalFailure {
-                path: display,
-                error: error.to_string(),
-            }),
+        for (skill, outcome) in crate::daemon::agent_hook_install::remove_skills_from(target) {
+            let display = skill.to_string_lossy().into_owned();
+            match outcome {
+                Ok(false) => {}
+                Ok(true) => report.removed.push(display),
+                Err(error) => report.failed.push(RemovalFailure {
+                    path: display,
+                    error: error.to_string(),
+                }),
+            }
         }
     }
 }

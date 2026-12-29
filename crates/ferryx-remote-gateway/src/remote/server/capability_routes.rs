@@ -255,6 +255,7 @@ pub async fn get_capabilities(
         && state.remote_desktop.is_capable().await
     {
         capability_names.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+        capability_names.push(crate::daemon::protocol::REMOTE_DESKTOP_AGENT_CAPABILITY);
     }
     // The team-machine flags travel to a machine peer that may control this host, the only caller
     // that can reach their operations (inbox, triage, guard rules, history search, landing).

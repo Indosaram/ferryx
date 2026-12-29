@@ -29,6 +29,17 @@ impl AgentServerBackend for RecordedBackend {
     fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         Some((64, 64, Arc::new(vec![128; 64 * 64 * 3 / 2])))
     }
+    fn read_clipboard(&self) -> Result<String, String> {
+        Ok("fixture clipboard".into())
+    }
+    fn write_clipboard(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn switch_display(&self, display_index: u8) -> Result<crate::agent_input::ExtendedScreenInfo, String> {
+        let mut info = self.get_extended_screen_info();
+        info.active_display = display_index;
+        Ok(info)
+    }
 }
 
 #[test]
@@ -57,7 +68,7 @@ fn successful_down_then_failed_up_is_followed_by_reset() {
     assert!(down < reset);
 }
 
-fn dispatch_contract_cases() -> [(&'static str, Value, Option<InputEventType>); 11] {
+fn dispatch_contract_cases() -> [(&'static str, Value, Option<InputEventType>); 18] {
     [
         (
             "remote_mouse_click",
@@ -68,6 +79,16 @@ fn dispatch_contract_cases() -> [(&'static str, Value, Option<InputEventType>); 
             "remote_mouse_move",
             json!({"x":1,"y":2}),
             Some(InputEventType::MouseMove),
+        ),
+        (
+            "remote_mouse_down",
+            json!({"button":"left"}),
+            Some(InputEventType::LeftMouseDown),
+        ),
+        (
+            "remote_mouse_up",
+            json!({"button":"left"}),
+            Some(InputEventType::LeftMouseUp),
         ),
         (
             "remote_mouse_drag",
@@ -83,6 +104,16 @@ fn dispatch_contract_cases() -> [(&'static str, Value, Option<InputEventType>); 
             "remote_key_press",
             json!({"key":"Enter"}),
             Some(InputEventType::KeyDown),
+        ),
+        (
+            "remote_key_down",
+            json!({"key":"Shift"}),
+            Some(InputEventType::KeyDown),
+        ),
+        (
+            "remote_key_up",
+            json!({"key":"Shift"}),
+            Some(InputEventType::KeyUp),
         ),
         (
             "remote_hotkey",
@@ -102,6 +133,9 @@ fn dispatch_contract_cases() -> [(&'static str, Value, Option<InputEventType>); 
             json!({"last_frame_id":6,"timeout_ms":0}),
             None,
         ),
+        ("remote_switch_display", json!({"display_index":0}), None),
+        ("remote_clipboard_read", json!({}), None),
+        ("remote_clipboard_write", json!({"text":"hi"}), None),
     ]
 }
 

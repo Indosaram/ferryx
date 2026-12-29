@@ -3151,3 +3151,38 @@ fn resource_processes_and_kill_process_routes_are_e2e_only_and_preserve_error_co
         assert!(!projected.message.contains("remote prose"));
     }
 }
+
+#[test]
+fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
+    for (status, code) in [
+        (reqwest::StatusCode::CONFLICT, "RD_HOST_DISABLED"),
+        (reqwest::StatusCode::CONFLICT, "RD_AGENT_DISABLED"),
+        (reqwest::StatusCode::CONFLICT, "RD_INPUT_DISABLED"),
+        (reqwest::StatusCode::CONFLICT, "RD_CLIPBOARD_DISABLED"),
+        (reqwest::StatusCode::CONFLICT, "RD_DRIVER_REQUIRED"),
+        (reqwest::StatusCode::CONFLICT, "RD_DRIVER_BUSY"),
+        (reqwest::StatusCode::CONFLICT, "RD_DRIVER_EXPIRED"),
+        (reqwest::StatusCode::CONFLICT, "RD_HANDOFF_ACTIVE"),
+        (reqwest::StatusCode::FORBIDDEN, "RD_PERMISSION_DENIED"),
+        (reqwest::StatusCode::PAYLOAD_TOO_LARGE, "RD_SCREENSHOT_TOO_LARGE"),
+        (reqwest::StatusCode::SERVICE_UNAVAILABLE, "RD_NO_DISPLAY"),
+        (reqwest::StatusCode::SERVICE_UNAVAILABLE, "RD_SESSION_DISCONNECTED"),
+    ] {
+        let envelope = m::ErrorEnvelope {
+            error: m::MachineError {
+                code: code.into(),
+                message: "remote desktop refusal".into(),
+                retryable: false,
+                request_id: "11111111-1111-1111-1111-111111111111".into(),
+                details: Default::default(),
+            },
+        };
+        let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
+        let mapped = map_operation_http_error(status, None, None, &bytes);
+        assert_eq!(mapped.code, code, "status {status} lost typed code {code}");
+        assert_eq!(
+            mapped.machine_error.as_ref().map(|m| m.code.as_str()),
+            Some(code)
+        );
+    }
+}

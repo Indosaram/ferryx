@@ -5551,6 +5551,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-paired-host",
  "ferryx-paired-host-runtime",
+ "ferryx-rd-app",
  "ferryx-rd-host",
  "ferryx-rd-proto",
  "ferryx-remote-core",
@@ -5566,6 +5567,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.29.0",
  "tracing",
+ "uuid",
  "windows-sys 0.59.0",
 ]
 

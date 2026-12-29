@@ -1214,7 +1214,7 @@ for dir in "$CARGO_TARGET_DIR" "$HOME/.cache/tauri"; do
 done
 # linuxdeploy rewrites the rpath of every ELF file it packs, which corrupts the bundled Bun (its
 # program is appended to the executable). Bun needs only glibc, so its rpath edits are skipped.
-system_patchelf="$(command -v patchelf)"
+system_patchelf="$(command -v patchelf)" || { echo "patchelf is missing on this build host" >&2; exit 1; }
 cat > "$workspace/patchelf" <<PATCHELF_WRAPPER
 #!/bin/sh
 for arg in "\\$@"; do
@@ -1982,19 +1982,13 @@ function nestedHelperBundles(appPath) {
  * Rejects non-Mach-O, Intel and multi-architecture release binaries.
  */
 export function assertMacosArm64(binaryPath, exec = execFileSync) {
-  assertMacosArch(binaryPath, "arm64", exec);
-}
-
-/** Requires a thin Mach-O of exactly `arch` (`arm64` or `x86_64`). */
-export function assertMacosArch(binaryPath, arch, exec = execFileSync) {
-  const other = arch === "arm64" ? "x86_64" : "arm64";
   const description = exec("file", ["-b", binaryPath], { encoding: "utf8" }).trim();
   if (
     !/^Mach-O\b/.test(description) ||
-    !new RegExp(`\\b${arch}\\b`).test(description) ||
-    new RegExp(`${other}|universal binary`).test(description)
+    !/\barm64\b/.test(description) ||
+    /x86_64|universal binary/.test(description)
   ) {
-    throw new Error(`macOS binary must contain only ${arch}: ${binaryPath} (${description})`);
+    throw new Error(`macOS binary must contain only arm64: ${binaryPath} (${description})`);
   }
 }
 
@@ -2080,20 +2074,19 @@ export function verifyMacosFfmpegBundle({ appPath, payloadDir, exec = macExec })
 }
 
 /**
- * Packages a self-contained macOS `ferryx-cli-darwin-<arch>.tar.gz` bundle containing:
+ * Packages the self-contained macOS `ferryx-cli-darwin-arm64.tar.gz` bundle containing:
  * - `ferryx-cli` (signed with Hardened Runtime + secure timestamp)
  * - `Ferryx Daemon.app` (signed with the same identity and `CFBundleIdentifier=com.ferryx.app.daemon`
  *   via `assembleDaemonBundleFromBinary`, so launchd-managed bare-CLI daemons keep one bundle-id
  *   TCC identity across upgrades)
- * - optional `ffmpeg/*.dylib` runtime when `ffmpegRuntimeDir` is non-null (arm64 ships FFmpeg;
- *   Intel amd64 builds with `--no-default-features` and passes `ffmpegRuntimeDir: null`)
+ * - the `ffmpeg/*.dylib` runtime from `ffmpegRuntimeDir`
  *
  * Every bundled dylib, the CLI binary, and `Ferryx Daemon.app` are signed and strictly verified
  * before archiving so dyld Library Validation and macOS TCC attribution succeed on clean hosts.
  */
 export function packageMacosCliBundle({
   cliPath,
-  ffmpegRuntimeDir = null,
+  ffmpegRuntimeDir,
   outArchivePath,
   stageDir,
   signingIdentity = null,
@@ -2106,15 +2099,11 @@ export function packageMacosCliBundle({
   if (!existsSync(cliPath)) {
     throw new Error(`macOS ferryx-cli binary not found: ${cliPath}`);
   }
-  const hasFfmpeg = ffmpegRuntimeDir !== null && ffmpegRuntimeDir !== undefined;
-  if (hasFfmpeg) {
-    if (!existsSync(ffmpegRuntimeDir)) {
-      throw new Error(`macOS FFmpeg runtime directory not found for CLI bundle: ${ffmpegRuntimeDir}`);
-    }
-    const dylibEntries = readdirSync(ffmpegRuntimeDir).filter((name) => name.endsWith(".dylib"));
-    if (dylibEntries.length === 0) {
-      throw new Error(`macOS FFmpeg runtime directory has no dylibs for CLI bundle: ${ffmpegRuntimeDir}`);
-    }
+  if (!existsSync(ffmpegRuntimeDir)) {
+    throw new Error(`macOS FFmpeg runtime directory not found for CLI bundle: ${ffmpegRuntimeDir}`);
+  }
+  if (!readdirSync(ffmpegRuntimeDir).some((name) => name.endsWith(".dylib"))) {
+    throw new Error(`macOS FFmpeg runtime directory has no dylibs for CLI bundle: ${ffmpegRuntimeDir}`);
   }
   if (!signingIdentity) {
     throw new Error("packageMacosCliBundle requires signingIdentity (\"-\" for ad-hoc)");
@@ -2128,18 +2117,14 @@ export function packageMacosCliBundle({
     const stagedCli = join(stageDir, "ferryx-cli");
     cpSync(cliPath, stagedCli);
     chmodSync(stagedCli, 0o755);
-    const archiveMembers = ["ferryx-cli"];
-    if (hasFfmpeg) {
-      const cliFfmpegDir = join(stageDir, "ffmpeg");
-      mkdirSync(cliFfmpegDir, { recursive: true });
-      cpSync(ffmpegRuntimeDir, cliFfmpegDir, { recursive: true, verbatimSymlinks: true });
-      for (const name of readdirSync(cliFfmpegDir).sort()) {
-        if (!name.endsWith(".dylib")) continue;
-        const item = join(cliFfmpegDir, name);
-        if (!lstatSync(item).isFile()) continue;
-        exec("codesign", [...codesignArgs(signingIdentity), item]);
-      }
-      archiveMembers.push("ffmpeg");
+    const cliFfmpegDir = join(stageDir, "ffmpeg");
+    mkdirSync(cliFfmpegDir, { recursive: true });
+    cpSync(ffmpegRuntimeDir, cliFfmpegDir, { recursive: true, verbatimSymlinks: true });
+    for (const name of readdirSync(cliFfmpegDir).sort()) {
+      if (!name.endsWith(".dylib")) continue;
+      const item = join(cliFfmpegDir, name);
+      if (!lstatSync(item).isFile()) continue;
+      exec("codesign", [...codesignArgs(signingIdentity), item]);
     }
     exec("codesign", [...codesignArgs(signingIdentity), stagedCli]);
     exec("codesign", ["--verify", "--strict", stagedCli]);
@@ -2155,7 +2140,6 @@ export function packageMacosCliBundle({
       exec,
     });
     exec("codesign", ["--verify", "--strict", stagedDaemonBundle]);
-    archiveMembers.push(HELPER_BUNDLE_NAME);
 
     if (approveNotarization && notaryProfile && signingIdentity !== "-") {
       const notaryZip = join(stageDir, ".cli-bundle-notary.zip");
@@ -2169,7 +2153,7 @@ export function packageMacosCliBundle({
 
     exec(
       "tar",
-      ["--no-xattrs", "-czf", outArchivePath, "-C", stageDir, ...archiveMembers],
+      ["--no-xattrs", "-czf", outArchivePath, "-C", stageDir, "ferryx-cli", "ffmpeg", HELPER_BUNDLE_NAME],
       { env: { ...process.env, COPYFILE_DISABLE: "1" } },
     );
   } finally {
@@ -2215,15 +2199,13 @@ function importPrebuiltDsym({ prebuiltDir, name, outPath }) {
  * source tree, so the macbook stage can sign, notarize and package it without compiling here.
  *
  * `prebuiltDir` is the unpacked output of scripts/release-macos-prebuilt.sh: `release/` holds the
- * unstripped arm64 executables (ferryx, ferryx-cli, ferryx-rd-client) plus the
- * x86_64 `ferryx-cli-x86_64` for Intel Macs, `dsyms/`
- * their dSYMs (extracted on the build host, where the debug maps' object files exist), `bundle/macos/Ferryx.app` the unsigned app, `ffmpeg-payload/aarch64-apple-darwin` the
+ * unstripped arm64 executables (ferryx, ferryx-cli, ferryx-rd-client), `dsyms/` their dSYMs (extracted on the build host, where the debug maps' object files exist), `bundle/macos/Ferryx.app` the unsigned app, `ffmpeg-payload/aarch64-apple-darwin` the
  * staged LGPL payload it links, and `prebuilt-receipt.json` the identity it was built from. The
  * receipt must repeat this plan's commit, tag, version and SOURCE_DATE_EPOCH; anything else is
  * refused, because signing another tree's bytes under this release's name is exactly what the plan
  * identity exists to prevent.
  */
-export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64Rel, x86_64Rel }) {
+export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64Rel }) {
   const receiptPath = join(prebuiltDir, "prebuilt-receipt.json");
   if (!existsSync(receiptPath)) throw new Error(`macOS prebuilt receipt missing: ${receiptPath}`);
   const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
@@ -2238,23 +2220,15 @@ export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64
       throw new Error(`macOS prebuilt ${key} is ${JSON.stringify(receipt[key])}, plan expects ${JSON.stringify(value)}`);
     }
   }
-  const binaries = [
-    ...["ferryx", "ferryx-cli", "ferryx-rd-client"].map((name) => ({
-      name,
-      arch: "arm64",
-      to: join(aarch64Rel, name),
-    })),
-    { name: "ferryx-cli-x86_64", arch: "x86_64", to: join(x86_64Rel, "ferryx-cli") },
-  ];
-  for (const { name, arch, to } of binaries) {
+  for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client"]) {
     const from = join(prebuiltDir, "release", name);
     if (!isFile(from)) throw new Error(`macOS prebuilt binary missing: ${from}`);
     if (!existsSync(join(prebuiltDir, "dsyms", `${name}.dSYM`))) {
       throw new Error(`macOS prebuilt dSYM missing for ${name}: ${join(prebuiltDir, "dsyms")}`);
     }
-    assertMacosArch(from, arch);
-    mkdirSync(dirname(to), { recursive: true });
-    cpSync(from, to);
+    assertMacosArm64(from);
+    mkdirSync(aarch64Rel, { recursive: true });
+    cpSync(from, join(aarch64Rel, name));
   }
   const app = join(prebuiltDir, "bundle", "macos", "Ferryx.app");
   if (!existsSync(join(app, "Contents", "MacOS", "ferryx"))) throw new Error(`macOS prebuilt app missing: ${app}`);
@@ -2640,11 +2614,10 @@ export async function buildHost({
         ? join(hostConfig.root, "cargo-target")
         : join(workspaceDir, "cargo-target");
       const aarch64Rel = join(cargoTargetDir, "aarch64-apple-darwin", "release");
-      const x86_64Rel = join(cargoTargetDir, "x86_64-apple-darwin", "release");
       let buildEnv;
       let ffmpeg;
       if (prebuiltDir) {
-        importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64Rel, x86_64Rel });
+        importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64Rel });
         buildEnv = { ...process.env, CARGO_TARGET_DIR: cargoTargetDir };
       } else {
         // Frozen UI install
@@ -2733,18 +2706,6 @@ export async function buildHost({
             { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
           );
         }
-        // ferryx-cli for Intel Macs reached over SSH: the one x86_64 macOS artifact (AGENTS.md
-        // "macOS Is arm64 Only"). It leaves out remote-desktop, which would need an x86_64 FFmpeg
-        // build that the same rule forbids.
-        runMacExec(
-          "cargo",
-          [
-            "build", "--manifest-path", join(isolatedSource, "src-tauri", "Cargo.toml"), "--release",
-            "--no-default-features", "--features", "cli-full", "--target", "x86_64-apple-darwin", "--bin", "ferryx-cli",
-          ],
-          { cwd: isolatedSource, env: buildEnv, stdio: "pipe", timeout: buildTimeoutMs },
-        );
-
         // Pre-sign arm64 binaries with hardened runtime so Tauri bundler packages valid signed components
         if (hostConfig.signingIdentity) {
           for (const binName of ["ferryx", "ferryx-cli", "ferryx-account", "ferryx-relay"]) {
@@ -2841,10 +2802,9 @@ export async function buildHost({
       const dsymDir = join(runDir, "dsyms");
       // One dSYM per shipped executable, built from its single-architecture debug map.
       const shipped = [
-        { name: "ferryx", arch: "arm64", slices: [join(aarch64Rel, "ferryx")], binary: join(appPath, "Contents", "MacOS", "ferryx") },
-        { name: "ferryx-cli", arch: "arm64", slices: [join(aarch64Rel, "ferryx-cli")], binary: join(aarch64Rel, "ferryx-cli") },
-        { name: "ferryx-cli-x86_64", arch: "x86_64", slices: [join(x86_64Rel, "ferryx-cli")], binary: join(x86_64Rel, "ferryx-cli") },
-        { name: "ferryx-rd-client", arch: "arm64", slices: [join(aarch64Rel, "ferryx-rd-client")], binary: join(aarch64Rel, "ferryx-rd-client") },
+        { name: "ferryx", slices: [join(aarch64Rel, "ferryx")], binary: join(appPath, "Contents", "MacOS", "ferryx") },
+        { name: "ferryx-cli", slices: [join(aarch64Rel, "ferryx-cli")], binary: join(aarch64Rel, "ferryx-cli") },
+        { name: "ferryx-rd-client", slices: [join(aarch64Rel, "ferryx-rd-client")], binary: join(aarch64Rel, "ferryx-rd-client") },
       ].filter((entry) => isFile(entry.binary));
       const archived = shipped.map((entry) => {
         const slices = entry.slices.filter((slice) => isFile(slice));
@@ -2871,9 +2831,9 @@ export async function buildHost({
         }
       }
       const dsymGate = shipped.map((entry) => {
-        assertMacosArch(entry.binary, entry.arch);
+        assertMacosArm64(entry.binary);
         const gate = assertDsymGate({ binaryPath: entry.binary, dsymDir });
-        if (gate.binaryUuids.length !== 1) throw new Error(`${entry.name}: expected exactly one ${entry.arch} UUID`);
+        if (gate.binaryUuids.length !== 1) throw new Error(`${entry.name}: expected exactly one arm64 UUID`);
         return gate;
       });
       const relative = (path) => (path.startsWith(`${runDir}/`) ? path.slice(runDir.length + 1) : path);
@@ -2975,24 +2935,6 @@ export async function buildHost({
           ffmpegRuntimeDir: join(isolatedSource, FFMPEG_PAYLOAD_REL, "aarch64-apple-darwin", "runtime"),
           outArchivePath: join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"),
           stageDir: join(isolatedSource, ".ferryx-cli-bundle-darwin-arm64"),
-          signingIdentity: macSigningIdentity,
-          version: plan.appVersion,
-          daemonEntitlements: existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null,
-          notaryProfile: hostConfig.notaryProfile ?? null,
-          approveNotarization,
-        });
-      }
-      // Signed with the Developer ID above, after its strip, like every standalone executable.
-      // Its .tar.gz bundle ships the same x86_64 CLI alongside a signed Ferryx Daemon.app (no
-      // FFmpeg) so Intel macOS SSH targets also keep a stable bundle-id TCC identity across upgrades.
-      const intelCli = join(x86_64Rel, "ferryx-cli");
-      if (existsSync(intelCli)) {
-        execFileSync("cp", [intelCli, join(artifactsOutDir, "ferryx-cli-darwin-amd64")]);
-        packageMacosCliBundle({
-          cliPath: intelCli,
-          ffmpegRuntimeDir: null,
-          outArchivePath: join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"),
-          stageDir: join(isolatedSource, ".ferryx-cli-bundle-darwin-amd64"),
           signingIdentity: macSigningIdentity,
           version: plan.appVersion,
           daemonEntitlements: existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null,
