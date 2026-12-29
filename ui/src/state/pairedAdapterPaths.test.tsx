@@ -174,7 +174,7 @@ it("keeps worktrees dragged before the owner's first answer and stores their ord
   owner.gate = new Promise<void>((resolve) => { answer = resolve; });
   const { store } = followViews();
 
-  const dragged = store.reorder(project.workspaceId, ["wt:a", "main"]);
+  const dragged = store.reorder(project.workspaceId, ["wt:a", "main"], ["main", "wt:a"]);
   answer();
   await dragged;
 

@@ -46,11 +46,20 @@ type Follow = {
   readonly noteAnswered: () => void;
   /** A dropped order shown while its write waits or is in flight. */
   pendingOrder?: string[];
+  /** The order shown before the first drag that still waits for the owner's first answer. */
+  draggedFrom?: readonly string[];
   writes: Promise<void>;
   importing: boolean;
   stopped: boolean;
   wake?: () => void;
 };
+
+/** Whether two orders agree on the rows both name. */
+function isSameOrder(one: readonly string[], other: readonly string[]): boolean {
+  const shared = one.filter((key) => other.includes(key));
+  const others = other.filter((key) => one.includes(key));
+  return shared.length === others.length && shared.every((key, index) => key === others[index]);
+}
 
 export function createWorkspaceViewStore() {
   const follows = new Map<string, Follow>();
@@ -193,21 +202,29 @@ export function createWorkspaceViewStore() {
 
     /**
      * A drag. Ignored without an owner order: an older owner, or a hub holds it. One made before the
-     * owner's first answer is kept and sent after it.
+     * owner's first answer is kept, and sent after it only if the owner still has the rows in the
+     * order they were dragged from (`fromKeys`): another desktop's newer order wins.
      */
-    async reorder(workspaceId: string, rowKeys: readonly string[]): Promise<void> {
+    async reorder(workspaceId: string, rowKeys: readonly string[], fromKeys: readonly string[]): Promise<void> {
       const follow = follows.get(workspaceId);
       if (!follow || (follow.view && !follow.view.worktreeOrder)) return;
       // The owner refuses repeated keys.
       const keys = [...new Set(rowKeys)];
+      // A second early drag starts from the first one's result, which the owner never saw.
+      const from = follow.view ? null : follow.draggedFrom ??= [...new Set(fromKeys)];
       follow.pendingOrder = keys;
       publish();
       try {
-        if (!follow.view) await follow.answered;
-        await write(follow, (view) => (view.worktreeOrder ? { worktreeOrder: keys, read: [] } : null));
+        if (from) await follow.answered;
+        await write(follow, (view) => {
+          if (!view.worktreeOrder) return null;
+          if (from && (follow.pendingOrder !== keys || !isSameOrder(from, view.worktreeOrder))) return null;
+          return { worktreeOrder: keys, read: [] };
+        });
       } finally {
         if (follow.pendingOrder === keys) {
           follow.pendingOrder = undefined;
+          follow.draggedFrom = undefined;
           publish();
         }
       }

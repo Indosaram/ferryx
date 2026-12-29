@@ -28,13 +28,40 @@ describe("owner workspace view", () => {
     second.follow([owner.owner]);
     await Promise.all([first, second].map((store) => whenViews(store, () => orderOf(store) !== undefined)));
 
-    await first.reorder("ws", ["wt:a", "main"]);
+    await first.reorder("ws", ["wt:a", "main"], ["main", "wt:a"]);
     await whenViews(second, () => orderOf(second)?.[0] === "wt:a");
     await second.markRead("ws", "leaf");
     await whenViews(first, () => markOf(first)?.readAt !== undefined);
 
     expect(orderOf(first)).toEqual(["wt:a", "main"]);
     expect(owner.view.worktreeOrder).toEqual(["wt:a", "main"]);
+  });
+
+  it.each([
+    ["sends a drag once when the owner's order is unchanged", ["main", "wt:a", "wt:b"], ["wt:b", "main", "wt:a"], 1],
+    ["sends a drag when only rows one side does not know differ", ["wt:new", "main", "wt:b"], ["wt:b", "main", "wt:a"], 1],
+    ["keeps an order changed on another desktop meanwhile", ["wt:a", "main", "wt:b"], ["wt:a", "main", "wt:b"], 0],
+    ["gives the dragged order to an owner without one", [], ["wt:b", "main", "wt:a"], 1],
+  ])("before the owner's first answer: %s", async (_, stored, expected, writes) => {
+    const owner = createFakeViewOwner("ws", { worktreeOrder: stored });
+    const inner = owner.owner.connect();
+    let answer!: () => void;
+    const reachable = new Promise<void>((resolve) => { answer = resolve; });
+    const store = client();
+    store.follow([{ ...owner.owner, connect: () => ({
+      read: async (afterRevision) => { await reachable; return inner.read(afterRevision); },
+      write: inner.write,
+    }) }]);
+
+    // Two drags: only the last order counts, compared with what was shown before the first.
+    const first = store.reorder("ws", ["wt:a", "main", "wt:b"], ["main", "wt:a", "wt:b"]);
+    const last = store.reorder("ws", ["wt:b", "main", "wt:a"], ["wt:a", "main", "wt:b"]);
+    answer();
+    await Promise.all([first, last]);
+
+    expect(owner.writes).toHaveLength(writes);
+    expect(owner.view.worktreeOrder).toEqual(expected);
+    expect(orderOf(store)).toEqual(expected);
   });
 
   it("imports a local order once, whenever the stored order is empty", async () => {
@@ -76,7 +103,7 @@ describe("owner workspace view", () => {
     store.follow([owner.owner]);
     await whenViews(store, () => store.getSnapshot().views.ws !== undefined);
 
-    await store.reorder("ws", ["main"]);
+    await store.reorder("ws", ["main"], ["main"]);
     await store.importOrder("ws", ["main"]);
 
     expect(owner.writes).toEqual([]);
@@ -99,7 +126,7 @@ describe("owner workspace view", () => {
     }) }]);
     await whenViews(store, () => orderOf(store) !== undefined);
 
-    const write = store.reorder("ws", ["wt:a", "main"]);
+    const write = store.reorder("ws", ["wt:a", "main"], ["main", "wt:a"]);
     await whenViews(store, () => store.getSnapshot().views.ws?.revision === 1);
     owner.change({ worktreeOrder: ["main", "wt:b"] });
     await whenViews(store, () => store.getSnapshot().views.ws?.revision === owner.view.revision);

@@ -931,10 +931,10 @@ export function Sidebar({
     // Each member workspace's owner takes its own rows' new order.
     const moved = arrayMove([...rows], fromIndex, toIndex);
     const movedWorkspaceId = rows[fromIndex].workspaceId ?? active.workspaceId;
-    const ownerKeys = moved
+    const ownerKeysOf = (ordered: readonly Worktree[]) => ordered
       .filter((row) => (row.workspaceId ?? active.workspaceId) === movedWorkspaceId)
       .map((row) => ownerRowKey(row, dedupedProjects.find((project) => project.workspaceId === movedWorkspaceId)?.repoRoot));
-    void workspaceViewStore.reorder(movedWorkspaceId, ownerKeys).catch((error: unknown) => {
+    void workspaceViewStore.reorder(movedWorkspaceId, ownerKeysOf(moved), ownerKeysOf(rows)).catch((error: unknown) => {
       console.error("Worktree order write to its owner failed.", error);
       setLaneOrderError("Could not save worktree order. The displayed order is temporary.");
     });
