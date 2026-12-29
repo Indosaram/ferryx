@@ -1,6 +1,8 @@
 //! The supervisor's pane sessions (plan todo 12): the one place that makes sure a session's agent
 //! runs in a pane. It finds the session's pane, resumes its conversation when the pane is gone,
-//! else starts a new conversation seeded from task records and the session's recent exchange.
+//! else starts a new conversation seeded from task records and the session's recent exchange. The
+//! seed is part of the new conversation's instructions, never a message typed into the pane: a
+//! request of the earlier conversation is context, so it never runs again as new work.
 //!
 //! - **One live pane per session.** [`PaneSessions::ensure`] runs under the session's own lock and
 //!   records the spawn request id before it launches, so two concurrent calls start one pane, and a
@@ -67,6 +69,10 @@ const BACKOFF: [Duration; 4] = [
 const SEED_MESSAGES: i64 = 12;
 /// Characters of one message or reply kept in a seed.
 const SEED_CHARS: usize = 1_200;
+/// What a seed says under a message whose turn an update or restart cut off.
+const SEED_CUT_OFF: &str = "[note] An update or restart cut this message off while it was handled: \
+     it may be partly done. Do not do it again unless it is sent again; if it is, check first what \
+     is already done.";
 
 /// A session that does not exist.
 pub const SESSION_UNKNOWN: &str = "SUPERVISOR_SESSION_UNKNOWN";
@@ -1106,7 +1112,7 @@ impl PaneSessions {
             cwd,
             role: row.kind.role(),
             title: row.title.clone(),
-            instructions_file: Some(instructions),
+            instructions_file: Some(instructions.clone()),
             mcp_servers,
             permission: Some(if webhook {
                 PanePermission::ReadOnly
@@ -1142,8 +1148,20 @@ impl PaneSessions {
                 }
             }
         }
+        // What the session knew is read with the instructions; nothing is typed as a turn.
+        let instructions_file = match self.seed(row).await? {
+            Some(seed) => instructions::write_seeded_instructions(
+                &self.data_dir,
+                &instructions,
+                &row.session,
+                &seed,
+            )
+            .await
+            .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?,
+            None => instructions,
+        };
         let launch = PaneLaunch {
-            prompt: self.seed(row).await?,
+            instructions_file: Some(instructions_file),
             ..base
         };
         match self.launch(row, launch, attempt_error.is_none()).await {
@@ -1223,13 +1241,13 @@ impl PaneSessions {
         Ok(launched)
     }
 
-    /// What a new conversation of `row` starts with: the session's recent exchange and, for the
-    /// owner's sessions alone, the open task records. `None` when there is nothing to carry (a new
-    /// install): the conversation then starts with the next message itself.
+    /// What a new conversation of `row` knows from the start: the session's recent exchange and,
+    /// for the owner's sessions alone, the open task records, each message whose turn was cut off
+    /// marked so. `None` when there is nothing to carry (a new install).
     async fn seed(&self, row: &SessionRow) -> Result<Option<String>, SessionError> {
-        let exchange: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT sender, text, json_extract(result_json, '$.text') FROM (
-                 SELECT sender, text, result_json, seq FROM supervisor_messages
+        let exchange: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT sender, text, state, json_extract(result_json, '$.text') FROM (
+                 SELECT sender, text, state, result_json, seq FROM supervisor_messages
                   WHERE session = ? AND state IN ('finished', 'failed', 'cancelled', 'uncertain')
                     AND joined IS NULL
                   ORDER BY seq DESC LIMIT ?)
@@ -1250,8 +1268,9 @@ impl PaneSessions {
             return Ok(None);
         }
         let mut seed = String::from(
-            "This is a new conversation of a supervisor session that ran before. Do not act on \
-             anything below by itself: it is what the session knew. Wait for the next message.\n",
+            "This conversation continues a supervisor session that ran before. What follows is \
+             what that session knew, not a request: do not act on any of it by itself. Act only \
+             on the messages you are sent.\n",
         );
         if !tasks.is_empty() {
             seed.push_str("\nOpen tasks:\n");
@@ -1261,8 +1280,12 @@ impl PaneSessions {
         }
         if !exchange.is_empty() {
             seed.push_str("\nThe recent exchange of this session:\n");
-            for (sender, text, reply) in exchange {
+            for (sender, text, state, reply) in exchange {
                 seed.push_str(&format!("[{sender}] {}\n", clipped(&text, SEED_CHARS)));
+                if state == "uncertain" {
+                    seed.push_str(SEED_CUT_OFF);
+                    seed.push('\n');
+                }
                 if let Some(reply) = reply {
                     seed.push_str(&format!("[supervisor] {}\n", clipped(&reply, SEED_CHARS)));
                 }
