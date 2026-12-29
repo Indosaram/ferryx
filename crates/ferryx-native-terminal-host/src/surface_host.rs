@@ -11347,19 +11347,10 @@ mod tests {
         // An unexpected frame would drain the script and panic.
         let mut harness = DirectRenderHarness::with_deferred_direct_frames(vec![
             // Presented while the window is hidden.
-            Frame,
-            Frame,
-            // The window is shown.
-            Frame,
-            // Shown again, and the owed frame fails once.
-            Fatal,
-            Frame,
-            // Shown again, and rendering stays broken.
-            Fatal,
-            Fatal,
-            Fatal,
-            Fatal,
-            // A later frame for another reason.
+            Frame, Frame, // The window is shown.
+            Frame, // Shown again, and the owed frame fails once.
+            Fatal, Frame, // Shown again, and rendering stays broken.
+            Fatal, Fatal, Fatal, Fatal, // A later frame for another reason.
             Frame,
         ]);
         let id = harness.request.session_id.clone();
@@ -11393,7 +11384,10 @@ mod tests {
         shown(); // the server may report more than one change
         harness.execute_dispatched().await;
         assert_eq!(presented(&harness), 3, "the shown window got its frame");
-        assert!(!harness.state.is_session_render_pending(&id), "and only one");
+        assert!(
+            !harness.state.is_session_render_pending(&id),
+            "and only one"
+        );
 
         shown();
         harness.execute_dispatched().await;
