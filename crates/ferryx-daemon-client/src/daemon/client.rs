@@ -1082,6 +1082,9 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RemoteDesktopHostSet { .. } => "remoteDesktopHostSet",
         DaemonRequest::RemoteDesktopHostMicRefresh => "remoteDesktopHostMicRefresh",
         DaemonRequest::RemoteDesktopHostRespond { .. } => "remoteDesktopHostRespond",
+        DaemonRequest::RemoteDesktopHostKickAgent => "remoteDesktopHostKickAgent",
+        DaemonRequest::RemoteDesktopHostResolveHandoff { .. } => "remoteDesktopHostResolveHandoff",
+        DaemonRequest::RemoteDesktopAgent { .. } => "remoteDesktopAgent",
         DaemonRequest::RemoteDesktopLocalPair { .. } => "remoteDesktopLocalPair",
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
         DaemonRequest::AgentMemoryBlock { .. } => "agentMemoryBlock",
@@ -1676,6 +1679,7 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
+        DaemonRequest::RemoteDesktopAgent { .. } => DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT,
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
         DaemonRequest::ReferenceChatFile { .. } => REFERENCE_CHAT_FILE_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
@@ -4369,6 +4373,46 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
         self.prepare_supervisor_bot_request(&mut req).await?;
         self.send_on_connection(&self.connection, req).await
+    }
+
+    /// Runs one `remoteDesktopAgentV1` operation locally (`host: None`) or on a paired host
+    /// (`host: Some`). Uses a one-shot daemon socket so long `waitScreenChange` calls never stall
+    /// unrelated requests on the shared daemon connection.
+    pub async fn remote_desktop_agent(
+        &self,
+        host: Option<String>,
+        controller_id: String,
+        controller_label: String,
+        op: crate::daemon::protocol::RdAgentOp,
+    ) -> Result<serde_json::Value, IpcError> {
+        let reply = self
+            .send_request_one_shot(DaemonRequest::RemoteDesktopAgent {
+                host,
+                controller_id,
+                controller_label,
+                op,
+            })
+            .await?;
+        match reply {
+            DaemonResponse::RemoteDesktopAgentOk { value } => Ok(value),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let err = IpcError::new(
+                    IpcErrorCode::Custom(code.unwrap_or_else(|| "RD_AGENT_ERROR".into())),
+                    message,
+                );
+                Err(match details {
+                    Some(details) => err.with_details(details),
+                    None => err,
+                })
+            }
+            _ => Err(IpcError::internal(
+                "Unexpected daemon response for RemoteDesktopAgent",
+            )),
+        }
     }
 
     /// Negotiate on the very connection that sends the optional operation. A predecessor

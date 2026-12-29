@@ -294,7 +294,9 @@ fn removal_reports_settings_files_it_cleaned() {
     remove_hooks_into_report(&hooks, &mut report);
     let files: Vec<String> = hooks
         .iter()
-        .flat_map(|target| std::iter::once(&target.file).chain(target.skill.as_ref()))
+        .flat_map(|target| {
+            std::iter::once(&target.file).chain(target.skills.iter().map(|skill| &skill.path))
+        })
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     assert_eq!(

@@ -1,0 +1,1535 @@
+//! `ferryx-cli [<host>] rd ...`: FFmpeg-free Remote Desktop agent CLI (`remoteDesktopAgentV1`).
+//!
+//! Every command prints one structured JSON value on stdout:
+//! - Success: `{"ok": true, ...}` (exit 0)
+//! - Failure: `{"ok": false, "code": "<CODE>", "message": "..."}` (exit 2/3/4/5)
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use ferryx_daemon_protocol::protocol::{
+    RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp, RdAgentScreenshotFormat,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::browser_mcp::mcp_registration::{self, parse_rd_admin, run_rd_admin};
+
+pub const RD_SUBCOMMAND: &str = "rd";
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_INVALID: i32 = 2;
+pub const EXIT_NOT_FOUND: i32 = 3;
+pub const EXIT_REFUSED: i32 = 4;
+pub const EXIT_OTHER: i32 = 5;
+
+const USAGE: &str = "usage: ferryx-cli [<host>] rd <status|info|screenshot|wait-change|display switch <index>|click|move|mouse-down|mouse-up|drag|scroll|key|key-down|key-up|hotkey|type|release-all|clipboard <read|write>|driver <claim|heartbeat|release>|handoff <request|status|done>|disconnect|mcp>";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RdCliCommand {
+    Op {
+        host: Option<String>,
+        op: RdAgentOp,
+        screenshot_out: Option<PathBuf>,
+        screenshot_base64: bool,
+    },
+    McpServe {
+        host: Option<String>,
+    },
+    McpAdmin(mcp_registration::McpAdminCommand),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredRdLease {
+    controller_id: String,
+    lease_token: String,
+}
+
+fn sanitize_host_key(host: Option<&str>) -> String {
+    match host {
+        None => "local".to_owned(),
+        Some(h) if h.is_empty() => "remote".to_owned(),
+        Some(h) => {
+            // Percent-encode every byte outside `[A-Za-z0-9-]` so distinct hosts
+            // like `host.1` and `host_1` never collide on disk.
+            let mut out = String::with_capacity(h.len());
+            for byte in h.bytes() {
+                if byte.is_ascii_alphanumeric() || byte == b'-' {
+                    out.push(byte as char);
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "%{byte:02x}");
+                }
+            }
+            if out.is_empty() {
+                "remote".to_owned()
+            } else {
+                out
+            }
+        }
+    }
+}
+
+fn lease_file_path(host: Option<&str>) -> Option<PathBuf> {
+    let base = ferryx_foundation::worktree_naming::data_dir_with_env(|k| std::env::var_os(k))?;
+    Some(
+        base.join("rd-leases")
+            .join(format!("{}.json", sanitize_host_key(host))),
+    )
+}
+
+fn load_stored_lease(host: Option<&str>) -> Option<StoredRdLease> {
+    let path = lease_file_path(host)?;
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_stored_lease(host: Option<&str>, lease: &StoredRdLease) {
+    let Some(path) = lease_file_path(host) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(lease) {
+        let _ = std::fs::write(&path, bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn clear_stored_lease(host: Option<&str>) {
+    if let Some(path) = lease_file_path(host) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn default_screenshot_path(format: RdAgentScreenshotFormat, frame_id: Option<u64>) -> Result<PathBuf, String> {
+    let base = ferryx_foundation::worktree_naming::data_dir_with_env(|k| std::env::var_os(k))
+        .ok_or_else(|| "cannot resolve Ferryx data directory for screenshot output".to_string())?;
+    let dir = base.join("agent-screenshots").join("rd");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create screenshot dir: {e}"))?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let ext = match format {
+        RdAgentScreenshotFormat::Png => "png",
+        RdAgentScreenshotFormat::Jpeg => "jpg",
+    };
+    let fid = frame_id.unwrap_or(0);
+    Ok(dir.join(format!("rd-{now_ms}-f{fid}.{ext}")))
+}
+
+fn write_screenshot_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create screenshot parent dir: {e}"))?;
+        }
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("failed to write screenshot file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn parse_button(value: &str) -> Result<RdAgentMouseButton, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "left" => Ok(RdAgentMouseButton::Left),
+        "right" => Ok(RdAgentMouseButton::Right),
+        "middle" => Ok(RdAgentMouseButton::Middle),
+        other => Err(format!("invalid button `{other}`; expected left, right, or middle")),
+    }
+}
+
+fn parse_f32_flag(name: &str, value: &str) -> Result<f32, String> {
+    let parsed: f32 = value
+        .parse()
+        .map_err(|_| format!("{name} must be a number, got `{value}`"))?;
+    if !parsed.is_finite() {
+        return Err(format!("{name} must be a finite number"));
+    }
+    Ok(parsed)
+}
+
+fn parse_crop(raw: &str, normalized: bool) -> Result<RdAgentCropRect, String> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .map(|p| parse_f32_flag("--crop", p.trim()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if parts.len() != 4 {
+        return Err("--crop expects x,y,width,height".into());
+    }
+    if parts[2] <= 0.0 || parts[3] <= 0.0 {
+        return Err("--crop width and height must be positive".into());
+    }
+    Ok(RdAgentCropRect {
+        x: parts[0],
+        y: parts[1],
+        width: parts[2],
+        height: parts[3],
+        normalized,
+    })
+}
+
+fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
+    if raw_args.get(1).map(String::as_str) != Some(RD_SUBCOMMAND) {
+        return Err(USAGE.to_string());
+    }
+    let args = raw_args;
+    let mut resolved_host: Option<String> = None;
+
+    // Consume leading `--host <id>` / `--json` flags that appear before the subcommand verb.
+    let mut verb_idx = 2;
+    while verb_idx < args.len() {
+        match args[verb_idx].as_str() {
+            "--host" => {
+                let value = args
+                    .get(verb_idx + 1)
+                    .ok_or_else(|| "--host requires a value".to_string())?
+                    .to_owned();
+                resolved_host = Some(value);
+                verb_idx += 2;
+            }
+            "--json" => {
+                verb_idx += 1;
+            }
+            _ => break,
+        }
+    }
+    let verb = args
+        .get(verb_idx)
+        .map(String::as_str)
+        .ok_or_else(|| USAGE.to_string())?;
+    let raw_tail = &args[verb_idx + 1..];
+
+    if verb == "mcp" {
+        if let Some(parsed) = parse_rd_admin(raw_tail) {
+            if resolved_host.is_some() {
+                return Err("`rd mcp status|register|unregister` runs locally and does not accept --host".into());
+            }
+            return parsed.map(RdCliCommand::McpAdmin);
+        }
+        // `rd mcp [--host <id>]`
+        let mut mcp_host = resolved_host;
+        let mut i = 0;
+        while i < raw_tail.len() {
+            match raw_tail[i].as_str() {
+                "--host" => {
+                    mcp_host = Some(next_val(raw_tail, &mut i, "--host")?.to_owned());
+                }
+                "--json" => {}
+                other => return Err(format!("unknown argument for `rd mcp`: `{other}`")),
+            }
+            i += 1;
+        }
+        return Ok(RdCliCommand::McpServe { host: mcp_host });
+    }
+
+    // For freeform text/key verbs, keep raw tokens intact so literal `--json` / `--host` inside
+    // user text is never silently stripped or reinterpreted as a target host.
+    let preserves_freeform = matches!(
+        verb,
+        "type" | "clipboard" | "key" | "key-down" | "key-up" | "hotkey"
+    );
+    let mut tail: Vec<String> = Vec::new();
+    if preserves_freeform {
+        tail.extend(raw_tail.iter().cloned());
+    } else {
+        let mut idx = 0;
+        while idx < raw_tail.len() {
+            match raw_tail[idx].as_str() {
+                "--host" => {
+                    resolved_host = Some(next_val(raw_tail, &mut idx, "--host")?.to_owned());
+                }
+                "--json" => {}
+                other => tail.push(other.to_owned()),
+            }
+            idx += 1;
+        }
+    }
+
+    let op_cmd = |op: RdAgentOp| {
+        Ok(RdCliCommand::Op {
+            host: resolved_host.clone(),
+            op,
+            screenshot_out: None,
+            screenshot_base64: false,
+        })
+    };
+
+    match verb {
+        "status" => {
+            if !tail.is_empty() {
+                return Err(format!("unexpected arguments for `rd status`: {}", tail.join(" ")));
+            }
+            op_cmd(RdAgentOp::Status)
+        }
+        "info" => {
+            if !tail.is_empty() {
+                return Err(format!("unexpected arguments for `rd info`: {}", tail.join(" ")));
+            }
+            op_cmd(RdAgentOp::ScreenInfo)
+        }
+        "disconnect" => {
+            if !tail.is_empty() {
+                return Err(format!("unexpected arguments for `rd disconnect`: {}", tail.join(" ")));
+            }
+            op_cmd(RdAgentOp::Disconnect)
+        }
+        "release-all" => {
+            let mut lease_token = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                    other => return Err(format!("unknown argument for `rd release-all`: `{other}`")),
+                }
+                i += 1;
+            }
+            op_cmd(RdAgentOp::ReleaseAll { lease_token })
+        }
+        "screenshot" => {
+            let mut format = RdAgentScreenshotFormat::Jpeg;
+            let mut quality = None;
+            let mut max_edge = None;
+            let mut crop_raw: Option<String> = None;
+            let mut normalized = false;
+            let mut include_cursor = true;
+            let mut out: Option<PathBuf> = None;
+            let mut base64_flag = false;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--format" => {
+                        format = match next_val(&tail, &mut i, "--format")?.to_ascii_lowercase().as_str() {
+                            "png" => RdAgentScreenshotFormat::Png,
+                            "jpeg" | "jpg" => RdAgentScreenshotFormat::Jpeg,
+                            other => return Err(format!("invalid --format `{other}`; expected png or jpeg")),
+                        };
+                    }
+                    "--quality" => {
+                        let q: u8 = next_val(&tail, &mut i, "--quality")?
+                            .parse()
+                            .map_err(|_| "--quality must be an integer 1..=100".to_string())?;
+                        if !(1..=100).contains(&q) {
+                            return Err("--quality must be in 1..=100".into());
+                        }
+                        quality = Some(q);
+                    }
+                    "--max-edge" => {
+                        let edge: u32 = next_val(&tail, &mut i, "--max-edge")?
+                            .parse()
+                            .map_err(|_| "--max-edge must be a non-negative integer".to_string())?;
+                        if edge > 3840 {
+                            return Err("--max-edge must be <= 3840".into());
+                        }
+                        max_edge = Some(edge);
+                    }
+                    "--crop" => crop_raw = Some(next_val(&tail, &mut i, "--crop")?.to_owned()),
+                    "--normalized" => normalized = true,
+                    "--cursor" => include_cursor = true,
+                    "--no-cursor" => include_cursor = false,
+                    "--out" => out = Some(PathBuf::from(next_val(&tail, &mut i, "--out")?)),
+                    "--base64" => base64_flag = true,
+                    other => return Err(format!("unknown argument for `rd screenshot`: `{other}`")),
+                }
+                i += 1;
+            }
+            let crop = match crop_raw {
+                Some(raw) => Some(parse_crop(&raw, normalized)?),
+                None => None,
+            };
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Screenshot {
+                    format,
+                    quality,
+                    max_edge,
+                    crop,
+                    include_cursor,
+                },
+                screenshot_out: out,
+                screenshot_base64: base64_flag,
+            })
+        }
+        "wait-change" => {
+            let mut last_frame_id = None;
+            let mut timeout_ms = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--last-frame-id" => {
+                        last_frame_id = Some(
+                            next_val(&tail, &mut i, "--last-frame-id")?
+                                .parse::<u64>()
+                                .map_err(|_| "--last-frame-id must be an integer".to_string())?,
+                        );
+                    }
+                    "--timeout-ms" => {
+                        timeout_ms = Some(
+                            next_val(&tail, &mut i, "--timeout-ms")?
+                                .parse::<u64>()
+                                .map_err(|_| "--timeout-ms must be an integer".to_string())?,
+                        );
+                    }
+                    other => return Err(format!("unknown argument for `rd wait-change`: `{other}`")),
+                }
+                i += 1;
+            }
+            op_cmd(RdAgentOp::WaitScreenChange {
+                last_frame_id,
+                timeout_ms,
+            })
+        }
+        "display" => {
+            if tail.first().map(String::as_str) != Some("switch") {
+                return Err("usage: ferryx-cli [<host>] rd display switch <index> [--lease <token>]".into());
+            }
+            let raw_idx = tail
+                .get(1)
+                .ok_or_else(|| "display switch requires <index>".to_string())?;
+            let display_index: u8 = raw_idx
+                .parse()
+                .map_err(|_| format!("invalid display index `{raw_idx}`"))?;
+            let mut lease_token = None;
+            let mut i = 2;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                    other => return Err(format!("unknown argument for `rd display switch`: `{other}`")),
+                }
+                i += 1;
+            }
+            op_cmd(RdAgentOp::SwitchDisplay {
+                display_index,
+                lease_token,
+            })
+        }
+        "click" => {
+            let mut x = None;
+            let mut y = None;
+            let mut button = RdAgentMouseButton::Left;
+            let mut count = 1u32;
+            let mut normalized = false;
+            let mut lease_token = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--x" => x = Some(parse_f32_flag("--x", next_val(&tail, &mut i, "--x")?)?),
+                    "--y" => y = Some(parse_f32_flag("--y", next_val(&tail, &mut i, "--y")?)?),
+                    "--button" => button = parse_button(next_val(&tail, &mut i, "--button")?)?,
+                    "--count" => {
+                        count = next_val(&tail, &mut i, "--count")?
+                            .parse()
+                            .map_err(|_| "--count must be a positive integer".to_string())?;
+                        if count == 0 {
+                            return Err("--count must be >= 1".into());
+                        }
+                    }
+                    "--normalized" => normalized = true,
+                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                    other => return Err(format!("unknown argument for `rd click`: `{other}`")),
+                }
+                i += 1;
+            }
+            let (Some(x), Some(y)) = (x, y) else {
+                return Err("`rd click` requires --x and --y".into());
+            };
+            op_cmd(RdAgentOp::Action {
+                action: RdAgentInputAction::Click {
+                    x,
+                    y,
+                    button,
+                    count,
+                    normalized,
+                },
+                lease_token,
+            })
+        }
+        "move" => {
+            let mut x = None;
+            let mut y = None;
+            let mut normalized = false;
+            let mut lease_token = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--x" => x = Some(parse_f32_flag("--x", next_val(&tail, &mut i, "--x")?)?),
+                    "--y" => y = Some(parse_f32_flag("--y", next_val(&tail, &mut i, "--y")?)?),
+                    "--normalized" => normalized = true,
+                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                    other => return Err(format!("unknown argument for `rd move`: `{other}`")),
+                }
+                i += 1;
+            }
+            let (Some(x), Some(y)) = (x, y) else {
+                return Err("`rd move` requires --x and --y".into());
+            };
+            op_cmd(RdAgentOp::Action {
+                action: RdAgentInputAction::MouseMove { x, y, normalized },
+                lease_token,
+            })
+        }
+        "mouse-down" | "mouse-up" => {
+            let mut button = RdAgentMouseButton::Left;
+            let mut lease_token = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--button" => button = parse_button(next_val(&tail, &mut i, "--button")?)?,
+                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                    other => return Err(format!("unknown argument for `rd {verb}`: `{other}`")),
+                }
+                i += 1;
+            }
+            let action = if verb == "mouse-down" {
+                RdAgentInputAction::MouseDown { button }
+            } else {
+                RdAgentInputAction::MouseUp { button }
+            };
+            op_cmd(RdAgentOp::Action {
+                action,
+                lease_token,
+            })
+        }
+        "drag" => {
+            let mut start_x = None;
+            let mut start_y = None;
+            let mut end_x = None;
+            let mut end_y = None;
+            let mut button = RdAgentMouseButton::Left;
+            let mut steps = 10u32;
+            let mut duration_ms = 200u64;
+            let mut normalized = false;
+            let mut lease_token = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--start-x" => {
+                        start_x = Some(parse_f32_flag("--start-x", next_val(&tail, &mut i, "--start-x")?)?)
+                    }
+                    "--start-y" => {
+                        start_y = Some(parse_f32_flag("--start-y", next_val(&tail, &mut i, "--start-y")?)?)
+                    }
+                    "--end-x" => {
+                        end_x = Some(parse_f32_flag("--end-x", next_val(&tail, &mut i, "--end-x")?)?)
+                    }
+                    "--end-y" => {
+                        end_y = Some(parse_f32_flag("--end-y", next_val(&tail, &mut i, "--end-y")?)?)
+                    }
+                    "--button" => button = parse_button(next_val(&tail, &mut i, "--button")?)?,
+                    "--steps" => {
+                        steps = next_val(&tail, &mut i, "--steps")?
+                            .parse()
+                            .map_err(|_| "--steps must be an integer".to_string())?;
+                    }
+                    "--duration-ms" => {
+                        duration_ms = next_val(&tail, &mut i, "--duration-ms")?
+                            .parse()
+                            .map_err(|_| "--duration-ms must be an integer".to_string())?;
+                    }
+                    "--normalized" => normalized = true,
+                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                    other => return Err(format!("unknown argument for `rd drag`: `{other}`")),
+                }
+                i += 1;
+            }
+            let (Some(start_x), Some(start_y), Some(end_x), Some(end_y)) =
+                (start_x, start_y, end_x, end_y)
+            else {
+                return Err("`rd drag` requires --start-x, --start-y, --end-x, and --end-y".into());
+            };
+            op_cmd(RdAgentOp::Action {
+                action: RdAgentInputAction::Drag {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    button,
+                    steps,
+                    duration_ms,
+                    normalized,
+                },
+                lease_token,
+            })
+        }
+        "scroll" => {
+            let mut dx = 0.0f32;
+            let mut dy = 0.0f32;
+            let mut saw_delta = false;
+            let mut x = None;
+            let mut y = None;
+            let mut normalized = false;
+            let mut lease_token = None;
+            let mut i = 0;
+            while i < tail.len() {
+                match tail[i].as_str() {
+                    "--dx" => {
+                        dx = parse_f32_flag("--dx", next_val(&tail, &mut i, "--dx")?)?;
+                        saw_delta = true;
+                    }
+                    "--dy" => {
+                        dy = parse_f32_flag("--dy", next_val(&tail, &mut i, "--dy")?)?;
+                        saw_delta = true;
+                    }
+                    "--x" => x = Some(parse_f32_flag("--x", next_val(&tail, &mut i, "--x")?)?),
+                    "--y" => y = Some(parse_f32_flag("--y", next_val(&tail, &mut i, "--y")?)?),
+                    "--normalized" => normalized = true,
+                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                    other => return Err(format!("unknown argument for `rd scroll`: `{other}`")),
+                }
+                i += 1;
+            }
+            if !saw_delta {
+                return Err("`rd scroll` requires --dx and/or --dy".into());
+            }
+            op_cmd(RdAgentOp::Action {
+                action: RdAgentInputAction::Scroll {
+                    dx,
+                    dy,
+                    x,
+                    y,
+                    normalized,
+                },
+                lease_token,
+            })
+        }
+        "key" => {
+            let mut key: Option<String> = None;
+            let mut hold_ms = 50u64;
+            let mut lease_token = None;
+            let mut literal = false;
+            let mut i = 0;
+            while i < tail.len() {
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--host" if key.is_none() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" => {
+                            i += 1;
+                            continue;
+                        }
+                        "--hold-ms" => {
+                            hold_ms = next_val(&tail, &mut i, "--hold-ms")?
+                                .parse()
+                                .map_err(|_| "--hold-ms must be an integer".to_string())?;
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        flag if flag.len() > 1 && flag.starts_with('-') => {
+                            return Err(format!("unknown flag for `rd key`: `{flag}`"));
+                        }
+                        _ => {}
+                    }
+                }
+                if key.is_some() {
+                    return Err("`rd key` accepts one key name".into());
+                }
+                key = Some(tok.to_owned());
+                i += 1;
+            }
+            let key = key.ok_or_else(|| "`rd key` requires a key name".to_string())?;
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::KeyPress { key, hold_ms },
+                    lease_token,
+                },
+                screenshot_out: None,
+                screenshot_base64: false,
+            })
+        }
+        "key-down" | "key-up" => {
+            let mut key: Option<String> = None;
+            let mut lease_token = None;
+            let mut literal = false;
+            let mut i = 0;
+            while i < tail.len() {
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--host" if key.is_none() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" => {
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        flag if flag.len() > 1 && flag.starts_with('-') => {
+                            return Err(format!("unknown flag for `rd {verb}`: `{flag}`"));
+                        }
+                        _ => {}
+                    }
+                }
+                if key.is_some() {
+                    return Err(format!("`rd {verb}` accepts one key name"));
+                }
+                key = Some(tok.to_owned());
+                i += 1;
+            }
+            let key = key.ok_or_else(|| format!("`rd {verb}` requires a key name"))?;
+            let action = if verb == "key-down" {
+                RdAgentInputAction::KeyDown { key }
+            } else {
+                RdAgentInputAction::KeyUp { key }
+            };
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action,
+                    lease_token,
+                },
+                screenshot_out: None,
+                screenshot_base64: false,
+            })
+        }
+        "hotkey" => {
+            let mut keys: Vec<String> = Vec::new();
+            let mut lease_token = None;
+            let mut literal = false;
+            let mut i = 0;
+            while i < tail.len() {
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--host" if keys.is_empty() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" => {
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        flag if flag.len() > 1 && flag.starts_with('-') => {
+                            return Err(format!("unknown flag for `rd hotkey`: `{flag}`"));
+                        }
+                        _ => {}
+                    }
+                }
+                if tok == "+" {
+                    keys.push("+".to_owned());
+                } else {
+                    for part in tok.split('+').filter(|p| !p.trim().is_empty()) {
+                        keys.push(part.trim().to_owned());
+                    }
+                }
+                i += 1;
+            }
+            if keys.is_empty() {
+                return Err("`rd hotkey` requires at least one key".into());
+            }
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::Hotkey { keys },
+                    lease_token,
+                },
+                screenshot_out: None,
+                screenshot_base64: false,
+            })
+        }
+        "type" => {
+            let mut words: Vec<String> = Vec::new();
+            let mut delay_ms = 20u64;
+            let mut paste_mode = false;
+            let mut lease_token = None;
+            let mut literal = false;
+            let mut i = 0;
+            while i < tail.len() {
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--host" if words.is_empty() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" if words.is_empty() => {
+                            i += 1;
+                            continue;
+                        }
+                        "--delay-ms" => {
+                            delay_ms = next_val(&tail, &mut i, "--delay-ms")?
+                                .parse()
+                                .map_err(|_| "--delay-ms must be an integer".to_string())?;
+                            i += 1;
+                            continue;
+                        }
+                        "--paste" => {
+                            paste_mode = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                words.push(tok.to_owned());
+                i += 1;
+            }
+            let text = words.join(" ");
+            if text.is_empty() {
+                return Err("`rd type` requires non-empty text".into());
+            }
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::TypeText {
+                        text,
+                        delay_ms,
+                        paste_mode,
+                    },
+                    lease_token,
+                },
+                screenshot_out: None,
+                screenshot_base64: false,
+            })
+        }
+        "clipboard" => match tail.first().map(String::as_str) {
+            Some("read") => {
+                let mut i = 1;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--host" => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                        }
+                        "--json" => {}
+                        _ => return Err("`rd clipboard read` takes no extra arguments".into()),
+                    }
+                    i += 1;
+                }
+                Ok(RdCliCommand::Op {
+                    host: resolved_host,
+                    op: RdAgentOp::ClipboardRead,
+                    screenshot_out: None,
+                    screenshot_base64: false,
+                })
+            }
+            Some("write") => {
+                let mut words: Vec<String> = Vec::new();
+                let mut from_stdin = false;
+                let mut lease_token = None;
+                let mut literal = false;
+                let mut i = 1;
+                while i < tail.len() {
+                    let tok = tail[i].as_str();
+                    if !literal {
+                        match tok {
+                            "--" => {
+                                literal = true;
+                                i += 1;
+                                continue;
+                            }
+                            "--host" if words.is_empty() => {
+                                resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                                i += 1;
+                                continue;
+                            }
+                            "--json" if words.is_empty() => {
+                                i += 1;
+                                continue;
+                            }
+                            "--stdin" => {
+                                from_stdin = true;
+                                i += 1;
+                                continue;
+                            }
+                            "--lease" => {
+                                lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                                i += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    words.push(tok.to_owned());
+                    i += 1;
+                }
+                let text = if from_stdin {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("failed reading stdin: {e}"))?;
+                    buf
+                } else {
+                    words.join(" ")
+                };
+                if text.is_empty() {
+                    return Err("`rd clipboard write` requires text or --stdin".into());
+                }
+                Ok(RdCliCommand::Op {
+                    host: resolved_host,
+                    op: RdAgentOp::ClipboardWrite { text, lease_token },
+                    screenshot_out: None,
+                    screenshot_base64: false,
+                })
+            }
+            _ => Err("usage: ferryx-cli [<host>] rd clipboard <read|write <text>|--stdin>".into()),
+        },
+        "driver" => match tail.first().map(String::as_str) {
+            Some("claim") => {
+                let mut ttl_secs = None;
+                let mut i = 1;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--ttl-secs" => {
+                            ttl_secs = Some(
+                                next_val(&tail, &mut i, "--ttl-secs")?
+                                    .parse::<u64>()
+                                    .map_err(|_| "--ttl-secs must be an integer".to_string())?,
+                            );
+                        }
+                        other => return Err(format!("unknown argument for `rd driver claim`: `{other}`")),
+                    }
+                    i += 1;
+                }
+                op_cmd(RdAgentOp::DriverClaim { ttl_secs })
+            }
+            Some("heartbeat") => {
+                let mut lease_token = String::new();
+                let mut i = 1;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--lease" => lease_token = next_val(&tail, &mut i, "--lease")?.to_owned(),
+                        other => return Err(format!("unknown argument for `rd driver heartbeat`: `{other}`")),
+                    }
+                    i += 1;
+                }
+                op_cmd(RdAgentOp::DriverHeartbeat { lease_token })
+            }
+            Some("release") => {
+                let mut lease_token = String::new();
+                let mut i = 1;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--lease" => lease_token = next_val(&tail, &mut i, "--lease")?.to_owned(),
+                        other => return Err(format!("unknown argument for `rd driver release`: `{other}`")),
+                    }
+                    i += 1;
+                }
+                op_cmd(RdAgentOp::DriverRelease { lease_token })
+            }
+            _ => Err("usage: ferryx-cli [<host>] rd driver <claim|heartbeat|release>".into()),
+        },
+        "handoff" => match tail.first().map(String::as_str) {
+            Some("request") => {
+                let mut reason = None;
+                let mut lease_token = None;
+                let mut i = 1;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--reason" => reason = Some(next_val(&tail, &mut i, "--reason")?.to_owned()),
+                        "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
+                        other => return Err(format!("unknown argument for `rd handoff request`: `{other}`")),
+                    }
+                    i += 1;
+                }
+                let reason = reason.ok_or_else(|| "`rd handoff request` requires --reason <text>".to_string())?;
+                op_cmd(RdAgentOp::RequestHelp {
+                    reason,
+                    lease_token,
+                })
+            }
+            Some("status") => {
+                if tail.len() > 1 {
+                    return Err("`rd handoff status` takes no extra arguments".into());
+                }
+                op_cmd(RdAgentOp::HandoffStatus)
+            }
+            Some("done") => {
+                let mut outcome = None;
+                let mut i = 1;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--outcome" => {
+                            let val = next_val(&tail, &mut i, "--outcome")?.to_ascii_lowercase();
+                            if !matches!(val.as_str(), "completed" | "cancelled") {
+                                return Err("--outcome must be completed or cancelled".into());
+                            }
+                            outcome = Some(val);
+                        }
+                        other => return Err(format!("unknown argument for `rd handoff done`: `{other}`")),
+                    }
+                    i += 1;
+                }
+                op_cmd(RdAgentOp::DoneHandoff { outcome })
+            }
+            _ => Err("usage: ferryx-cli [<host>] rd handoff <request --reason <text>|status|done>".into()),
+        },
+        other => Err(format!("unknown `rd` subcommand `{other}`\n{USAGE}")),
+    }
+}
+
+fn exit_code_for_error(code: &str) -> i32 {
+    match code {
+        "INVALID_REQUEST" | "INVALID_PARAMS" | "PAYLOAD_TOO_LARGE" | "RD_SCREENSHOT_TOO_LARGE" => {
+            EXIT_INVALID
+        }
+        "NOT_FOUND" | "RD_NOT_FOUND" | "DAEMON_UNAVAILABLE" | "HOST_UNAVAILABLE"
+        | "PAIRED_HOST_UNAVAILABLE" => EXIT_NOT_FOUND,
+        "RD_UNSUPPORTED"
+        | "RD_HOST_DISABLED"
+        | "RD_AGENT_DISABLED"
+        | "RD_INPUT_DISABLED"
+        | "RD_CLIPBOARD_DISABLED"
+        | "RD_PERMISSION_DENIED"
+        | "RD_DRIVER_REQUIRED"
+        | "RD_DRIVER_BUSY"
+        | "RD_DRIVER_EXPIRED"
+        | "RD_HANDOFF_ACTIVE"
+        | "AMBIGUOUS_HOST"
+        | "MACHINE_ACCESS_REQUIRED"
+        | "UNAUTHORIZED"
+        | "FORBIDDEN" => EXIT_REFUSED,
+        _ => EXIT_OTHER,
+    }
+}
+
+fn print_err(code: &str, message: &str, details: Option<Value>) {
+    let mut payload = json!({
+        "ok": false,
+        "code": code,
+        "message": message,
+    });
+    if let Some(details) = details {
+        payload["details"] = details;
+    }
+    println!("{payload}");
+}
+
+fn attach_stored_lease(op: &mut RdAgentOp, stored: Option<&StoredRdLease>) {
+    let Some(stored) = stored else {
+        return;
+    };
+    let token = stored.lease_token.clone();
+    match op {
+        RdAgentOp::DriverHeartbeat { lease_token } | RdAgentOp::DriverRelease { lease_token } => {
+            if lease_token.is_empty() {
+                *lease_token = token;
+            }
+        }
+        RdAgentOp::SwitchDisplay { lease_token, .. }
+        | RdAgentOp::Action { lease_token, .. }
+        | RdAgentOp::Batch { lease_token, .. }
+        | RdAgentOp::ReleaseAll { lease_token }
+        | RdAgentOp::ClipboardWrite { lease_token, .. }
+        | RdAgentOp::RequestHelp { lease_token, .. } => {
+            if lease_token.is_none() {
+                *lease_token = Some(token);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn run_rd_cli(args: &[String]) -> i32 {
+    let parsed = match parse_rd_cli(args) {
+        Ok(cmd) => cmd,
+        Err(message) => {
+            print_err("INVALID_REQUEST", &message, None);
+            return EXIT_INVALID;
+        }
+    };
+
+    match parsed {
+        RdCliCommand::McpAdmin(admin_cmd) => {
+            let runner = crate::vault::mcp_register::SystemCliRunner::default();
+            let mut stdout = std::io::stdout();
+            match run_rd_admin(admin_cmd, None, &runner, &mut stdout) {
+                Ok(()) => EXIT_OK,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
+        RdCliCommand::McpServe { host } => crate::rd_mcp::run_rd_mcp_stdio(host),
+        RdCliCommand::Op {
+            host,
+            mut op,
+            screenshot_out,
+            screenshot_base64,
+        } => {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    print_err("INTERNAL_ERROR", &format!("runtime init failed: {err}"), None);
+                    return EXIT_OTHER;
+                }
+            };
+
+            let client = crate::daemon::DaemonClient::existing_only(
+                crate::daemon::daemon_restart_wait_from_env(),
+            );
+            // Canonicalize paired host reference (label/machineId -> hostId) so the local lease
+            // cache stays consistent regardless of how the host was addressed.
+            let lease_key: Option<String> = match host.as_deref() {
+                None => None,
+                Some(raw) => {
+                    let canonical = rt
+                        .block_on(client.paired_host_list())
+                        .ok()
+                        .and_then(|hosts| {
+                            hosts.into_iter().find_map(|h| {
+                                (h.host_id.eq_ignore_ascii_case(raw)
+                                    || h.machine_id.eq_ignore_ascii_case(raw)
+                                    || h.display_label.eq_ignore_ascii_case(raw))
+                                .then_some(h.host_id)
+                            })
+                        });
+                    Some(canonical.unwrap_or_else(|| raw.to_owned()))
+                }
+            };
+            let stored = load_stored_lease(lease_key.as_deref())
+                .or_else(|| load_stored_lease(host.as_deref()));
+            let controller_id = stored
+                .as_ref()
+                .map(|s| s.controller_id.clone())
+                .unwrap_or_else(|| format!("cli-{}", uuid::Uuid::new_v4()));
+            let controller_label = "ferryx-cli".to_owned();
+            attach_stored_lease(&mut op, stored.as_ref());
+
+            if matches!(
+                &op,
+                RdAgentOp::DriverHeartbeat { lease_token } | RdAgentOp::DriverRelease { lease_token }
+                    if lease_token.is_empty()
+            ) {
+                print_err(
+                    "RD_DRIVER_REQUIRED",
+                    "no stored driver lease for this host; run `rd driver claim` first or pass --lease <token>",
+                    None,
+                );
+                return EXIT_REFUSED;
+            }
+
+            // A local human operator running `ferryx-cli rd handoff done` outside an agent pane
+            // uses the owner host-resolve request so the agent-side self-resolution guard never
+            // blocks the owner even when the local lease file is present.
+            let in_agent_pane =
+                std::env::var_os("FERRYX_SESSION_ID").is_some_and(|id| !id.is_empty());
+            if host.is_none() && !in_agent_pane {
+                if let RdAgentOp::DoneHandoff { outcome } = op {
+                    match rt.block_on(client.send_request(
+                        crate::daemon::protocol::DaemonRequest::RemoteDesktopHostResolveHandoff {
+                            request_id: None,
+                            outcome,
+                        },
+                    )) {
+                        Ok(crate::daemon::protocol::DaemonResponse::RemoteDesktopHostState {
+                            state,
+                        }) => {
+                            println!("{}", json!({ "ok": true, "handoff": state.agent_handoff }));
+                            return EXIT_OK;
+                        }
+                        Ok(crate::daemon::protocol::DaemonResponse::Error {
+                            message,
+                            code,
+                            details,
+                        }) => {
+                            let code = code.unwrap_or_else(|| "INTERNAL_ERROR".to_owned());
+                            print_err(&code, &message, details);
+                            return exit_code_for_error(&code);
+                        }
+                        Ok(_) => {
+                            print_err(
+                                "INTERNAL_ERROR",
+                                "unexpected daemon response while resolving handoff",
+                                None,
+                            );
+                            return EXIT_OTHER;
+                        }
+                        Err(error) => {
+                            let code = error.code.to_string();
+                            print_err(&code, &error.message, error.details);
+                            return exit_code_for_error(&code);
+                        }
+                    }
+                }
+            }
+
+            let is_claim = matches!(op, RdAgentOp::DriverClaim { .. });
+            let is_release_or_disconnect =
+                matches!(op, RdAgentOp::DriverRelease { .. } | RdAgentOp::Disconnect);
+            let screenshot_format = match &op {
+                RdAgentOp::Screenshot { format, .. } => Some(*format),
+                _ => None,
+            };
+
+            let result = rt.block_on(client.remote_desktop_agent(
+                host.clone(),
+                controller_id.clone(),
+                controller_label,
+                op,
+            ));
+
+            match result {
+                Ok(mut value) => {
+                    if is_claim {
+                        if let Some(token) = value.get("leaseToken").and_then(Value::as_str) {
+                            save_stored_lease(
+                                lease_key.as_deref(),
+                                &StoredRdLease {
+                                    controller_id,
+                                    lease_token: token.to_owned(),
+                                },
+                            );
+                        }
+                    } else if is_release_or_disconnect {
+                        clear_stored_lease(lease_key.as_deref());
+                        if lease_key != host {
+                            clear_stored_lease(host.as_deref());
+                        }
+                    }
+
+                    if let Some(fmt) = screenshot_format {
+                        if let Some(b64) = value.get("base64").and_then(Value::as_str) {
+                            match base64::engine::general_purpose::STANDARD.decode(b64) {
+                                Ok(raw) => {
+                                    let frame_id = value.get("frameId").and_then(Value::as_u64);
+                                    let dest = match screenshot_out {
+                                        Some(p) => Ok(p),
+                                        None => default_screenshot_path(fmt, frame_id),
+                                    };
+                                    match dest.and_then(|p| write_screenshot_file(&p, &raw).map(|()| p)) {
+                                        Ok(path) => {
+                                            value["path"] = json!(path.to_string_lossy());
+                                            if !screenshot_base64 {
+                                                if let Some(obj) = value.as_object_mut() {
+                                                    obj.remove("base64");
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            print_err("IO_ERROR", &err, None);
+                                            return EXIT_OTHER;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    print_err(
+                                        "INTERNAL_ERROR",
+                                        &format!("failed to decode screenshot payload: {err}"),
+                                        None,
+                                    );
+                                    return EXIT_OTHER;
+                                }
+                            }
+                        }
+                    }
+
+                    println!("{value}");
+                    EXIT_OK
+                }
+                Err(error) => {
+                    let code = error.code.to_string();
+                    if matches!(code.as_str(), "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED") {
+                        clear_stored_lease(lease_key.as_deref());
+                        if lease_key != host {
+                            clear_stored_lease(host.as_deref());
+                        }
+                    }
+                    print_err(&code, &error.message, error.details);
+                    exit_code_for_error(&code)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_core_rd_verbs_and_host_flag() {
+        let cmd = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "--host",
+            "maho-win",
+            "screenshot",
+            "--format",
+            "jpeg",
+            "--quality",
+            "85",
+            "--max-edge",
+            "1280",
+            "--crop",
+            "0.1,0.2,0.5,0.5",
+            "--normalized",
+            "--cursor",
+        ]))
+        .expect("parse screenshot");
+        assert!(matches!(
+            cmd,
+            RdCliCommand::Op {
+                host: Some(ref h),
+                op: RdAgentOp::Screenshot {
+                    format: RdAgentScreenshotFormat::Jpeg,
+                    quality: Some(85),
+                    max_edge: Some(1280),
+                    crop: Some(RdAgentCropRect { normalized: true, .. }),
+                    include_cursor: true,
+                },
+                ..
+            } if h == "maho-win"
+        ));
+
+        let click = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "click",
+            "--x",
+            "0.5",
+            "--y",
+            "0.25",
+            "--button",
+            "right",
+            "--count",
+            "2",
+            "--normalized",
+        ]))
+        .expect("parse click");
+        assert!(matches!(
+            click,
+            RdCliCommand::Op {
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::Click {
+                        button: RdAgentMouseButton::Right,
+                        count: 2,
+                        normalized: true,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let typed = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "type",
+            "--paste",
+            "안녕",
+            "Ferryx",
+        ]))
+        .expect("parse type");
+        assert!(matches!(
+            typed,
+            RdCliCommand::Op {
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::TypeText {
+                        ref text,
+                        paste_mode: true,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if text == "안녕 Ferryx"
+        ));
+
+        let hotkey = parse_rd_cli(&argv(&["ferryx-cli", "rd", "hotkey", "Command+Space"]))
+            .expect("parse hotkey");
+        assert!(matches!(
+            hotkey,
+            RdCliCommand::Op {
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::Hotkey { ref keys },
+                    ..
+                },
+                ..
+            } if keys == &vec!["Command".to_string(), "Space".to_string()]
+        ));
+
+        let handoff = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "handoff",
+            "request",
+            "--reason",
+            "2FA login",
+        ]))
+        .expect("parse handoff");
+        assert!(matches!(
+            handoff,
+            RdCliCommand::Op {
+                op: RdAgentOp::RequestHelp { ref reason, .. },
+                ..
+            } if reason == "2FA login"
+        ));
+
+        let mcp = parse_rd_cli(&argv(&["ferryx-cli", "rd", "mcp", "--host", "air"]))
+            .expect("parse rd mcp");
+        assert!(matches!(mcp, RdCliCommand::McpServe { host: Some(ref h) } if h == "air"));
+
+        let admin = parse_rd_cli(&argv(&["ferryx-cli", "rd", "mcp", "register", "claude"]))
+            .expect("parse rd mcp admin");
+        assert!(matches!(admin, RdCliCommand::McpAdmin(_)));
+    }
+
+    #[test]
+    fn preserves_freeform_flags_supports_double_dash_minus_key_and_unique_host_keys() {
+        let typed = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "type",
+            "ferryx-cli rd status --json --host prod",
+        ]))
+        .expect("parse type with flag-like text");
+        assert!(matches!(
+            typed,
+            RdCliCommand::Op {
+                host: None,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::TypeText { ref text, .. },
+                    ..
+                },
+                ..
+            } if text == "ferryx-cli rd status --json --host prod"
+        ));
+
+        let typed_dd = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "type",
+            "--paste",
+            "--",
+            "--paste",
+            "--json",
+        ]))
+        .expect("parse type after --");
+        assert!(matches!(
+            typed_dd,
+            RdCliCommand::Op {
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::TypeText { ref text, paste_mode: true, .. },
+                    ..
+                },
+                ..
+            } if text == "--paste --json"
+        ));
+
+        let clip = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "clipboard",
+            "write",
+            "--",
+            "--stdin",
+            "--host",
+            "prod",
+        ]))
+        .expect("parse clipboard write after --");
+        assert!(matches!(
+            clip,
+            RdCliCommand::Op {
+                host: None,
+                op: RdAgentOp::ClipboardWrite { ref text, .. },
+                ..
+            } if text == "--stdin --host prod"
+        ));
+
+        let minus = parse_rd_cli(&argv(&["ferryx-cli", "rd", "key", "-"]))
+            .expect("parse literal minus key");
+        assert!(matches!(
+            minus,
+            RdCliCommand::Op {
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::KeyPress { ref key, .. },
+                    ..
+                },
+                ..
+            } if key == "-"
+        ));
+
+        let default_shot = parse_rd_cli(&argv(&["ferryx-cli", "rd", "screenshot"]))
+            .expect("parse default screenshot");
+        assert!(matches!(
+            default_shot,
+            RdCliCommand::Op {
+                op: RdAgentOp::Screenshot {
+                    format: RdAgentScreenshotFormat::Jpeg,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        assert_ne!(
+            sanitize_host_key(Some("host.1")),
+            sanitize_host_key(Some("host_1"))
+        );
+    }
+}

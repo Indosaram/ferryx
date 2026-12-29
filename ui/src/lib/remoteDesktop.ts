@@ -352,17 +352,41 @@ export type RdHostMicState = {
   daemonOutdated: boolean;
 };
 
+export type RdAgentLeaseSummary = {
+  controllerId: string;
+  label: string;
+  sourceMachineId?: string | null;
+  claimedAtMs: number;
+  expiresAtMs: number;
+};
+
+export type RdHandoffStatus = "idle" | "pending" | "completed" | "cancelled";
+
+export type RdHandoffRecord = {
+  requestId: string;
+  status: RdHandoffStatus;
+  reason?: string | null;
+  controllerId?: string | null;
+  requestedAtMs: number;
+  updatedAtMs: number;
+  resolvedBy?: string | null;
+};
+
 export type RdHostState = {
   enabled: boolean;
   running: boolean;
   allowInput: boolean;
   allowClipboard: boolean;
+  /** On by default; absent from an older backend predating `remoteDesktopAgentV1`. */
+  allowAgentControl?: boolean;
   sessions: RdHostSession[];
   pending: RdHostPending[];
   error: string | null;
-  /** Off unless the owner turns it on; absent from an older backend. */
+  /** Absent from an older backend predating `remoteDesktopMicV1`. */
   allowMicrophone?: boolean;
   mic?: RdHostMicState | null;
+  agentLease?: RdAgentLeaseSummary | null;
+  agentHandoff?: RdHandoffRecord | null;
 };
 
 export type RdHostSettings = {
@@ -370,6 +394,7 @@ export type RdHostSettings = {
   allowInput: boolean;
   allowClipboard: boolean;
   allowMicrophone: boolean;
+  allowAgentControl?: boolean;
 };
 
 export type RdHostMicDriverAction = "install" | "uninstall";
@@ -377,6 +402,8 @@ export type RdHostMicDriverAction = "install" | "uninstall";
 export type RdHostConsentRequest = { requestId: string; clientName: string };
 
 export const RD_HOST_CONSENT_EVENT = "rd-host-consent";
+export const RD_HOST_STATE_CHANGED_EVENT = "rd-host-state-changed";
+export const RD_HOST_HANDOFF_CHANGED_EVENT = "rd-host-handoff-changed";
 /** `{activeGuests: string[]}` whenever the guests talking into the virtual microphone change. */
 export const RD_HOST_MIC_EVENT = "rd-host-mic";
 
@@ -1088,7 +1115,23 @@ export function rdHostSet(settings: RdHostSettings): Promise<RdHostState> {
     allowInput: settings.allowInput,
     allowClipboard: settings.allowClipboard,
     allowMicrophone: settings.allowMicrophone,
+    ...(settings.allowAgentControl !== undefined
+      ? { allowAgentControl: settings.allowAgentControl }
+      : {}),
   });
+}
+
+/** Immediately releases all held agent inputs, revokes the active driver lease, and drops the agent session. */
+export function rdHostKickAgent(): Promise<RdHostState> {
+  return rdInvoke<RdHostState>("cmd_rd_host_kick_agent");
+}
+
+/** Resolves a pending remote desktop agent human-handoff request. */
+export function rdHostResolveHandoff(
+  requestId: string | null,
+  outcome: "completed" | "cancelled",
+): Promise<RdHostState> {
+  return rdInvoke<RdHostState>("cmd_rd_host_resolve_handoff", { requestId, outcome });
 }
 
 /** Installs, updates (`install` again) or removes the virtual microphone behind the admin prompt. */
@@ -1217,10 +1260,36 @@ export async function onRdHostMic(handler: (activeGuests: string[]) => void): Pr
   });
 }
 
+export async function onRdHostStateChanged(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<unknown>(RD_HOST_STATE_CHANGED_EVENT, () => {
+    handler();
+  });
+}
+
+export async function onRdHostHandoffChanged(
+  handler: (handoff: RdHandoffRecord | null) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<RdHandoffRecord | null>(RD_HOST_HANDOFF_CHANGED_EVENT, (event) => {
+    const payload = event.payload;
+    if (payload && typeof payload === "object" && typeof payload.requestId === "string") {
+      handler(payload);
+    } else {
+      handler(null);
+    }
+  });
+}
+
 const RD_ERROR_MESSAGES: Record<string, string> = {
   RD_UNSUPPORTED: "Remote desktop is not available in this build.",
   RD_HOST_OFFLINE: "The machine is offline or unreachable.",
   RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
+  RD_AGENT_DISABLED: "Agent control of remote desktop is turned off on that machine.",
+  RD_INPUT_DISABLED: "Remote input is turned off on that machine.",
+  RD_CLIPBOARD_DISABLED: "Remote clipboard sharing is turned off on that machine.",
+  RD_DRIVER_BUSY: "Another agent currently holds control of that desktop.",
+  RD_HANDOFF_ACTIVE: "Agent control is paused while waiting for human handoff.",
   RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
   RD_REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
   RD_NOT_FOUND: "The remote desktop session no longer exists.",

@@ -9,7 +9,7 @@
 # them and strips what ships.
 #
 # Usage: bash scripts/release-macos-prebuilt.sh <commit-sha> <tag> <source-date-epoch> <out-dir>
-# Produces <out-dir>/{release/<bin>, release/ferryx-cli-x86_64, dsyms/<bin>.dSYM, bundle/macos/Ferryx.app,
+# Produces <out-dir>/{release/<bin>, dsyms/<bin>.dSYM, bundle/macos/Ferryx.app,
 # ffmpeg-payload/aarch64-apple-darwin, prebuilt-receipt.json}. Run from a clean checkout of <commit-sha> with the ghostty submodule.
 set -euo pipefail
 
@@ -115,10 +115,6 @@ bun scripts/fetch-fap.mjs --target "$triple" --prune
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features cli-full,remote-desktop --target "$triple" --bin ferryx-cli
-# ferryx-cli for Intel Macs reached over SSH: the one x86_64 macOS artifact (AGENTS.md "macOS Is
-# arm64 Only"). It keeps cli-full while leaving out remote-desktop, which would need an x86_64
-# FFmpeg build that the same rule forbids.
-cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features cli-full --target x86_64-apple-darwin --bin ferryx-cli
 cargo build --manifest-path crates/ferryx-account/Cargo.toml --release --target "$triple" --bin ferryx-account
 cargo build --manifest-path crates/ferryx-relay/Cargo.toml --release --target "$triple" --bin ferryx-relay
 # crates/ferryx-rd resolves openssl-src to a different build-script hash than src-tauri, so keep
@@ -136,8 +132,6 @@ for bin in ferryx ferryx-cli; do
 done
 cp "$rd_rel/ferryx-rd-client" "$out/release/ferryx-rd-client"
 dsymutil "$rd_rel/ferryx-rd-client" -o "$out/dsyms/ferryx-rd-client.dSYM"
-cp "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/ferryx-cli" "$out/release/ferryx-cli-x86_64"
-dsymutil "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/ferryx-cli" -o "$out/dsyms/ferryx-cli-x86_64.dSYM"
 cp -R "$rel/bundle/macos/Ferryx.app" "$out/bundle/macos/Ferryx.app"
 for bin in "$out"/release/* "$out/bundle/macos/Ferryx.app/Contents/MacOS/ferryx"; do
   if otool -L "$bin" | tail -n +2 | grep -vE '^[[:space:]]+(/System/|/usr/lib/|@rpath/|@executable_path/|@loader_path/)'; then

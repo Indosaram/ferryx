@@ -519,6 +519,80 @@ pub fn tool_list() -> Vec<Value> {
                 &[],
             ),
         ),
+        (
+            "rd.status",
+            "Inspect remote desktop host policy, hostOs, active driver lease, and human handoff state.",
+            schema(json!({"host": host}), &[]),
+        ),
+        (
+            "rd.screen_info",
+            "Read screen dimensions, DPI scale, multi-monitor list, active display, and cursor position.",
+            schema(json!({"host": host}), &[]),
+        ),
+        (
+            "rd.screenshot",
+            "Capture a remote desktop screenshot (with frameId, ageMs, dimensions, and cursor metadata).",
+            schema(
+                json!({
+                    "host": host,
+                    "format": {"type": "string", "enum": ["png", "jpeg"]},
+                    "maxEdge": {"type": "integer"},
+                    "includeCursor": {"type": "boolean"},
+                    "base64": {"type": "boolean"}
+                }),
+                &[],
+            ),
+        ),
+        (
+            "rd.wait_change",
+            "Wait for a newer video frame than lastFrameId on the remote desktop.",
+            schema(
+                json!({
+                    "host": host,
+                    "lastFrameId": {"type": "integer"},
+                    "timeoutMs": {"type": "integer"}
+                }),
+                &[],
+            ),
+        ),
+        (
+            "rd.display",
+            "Switch the active captured display on a multi-monitor desktop host.",
+            schema(
+                json!({"host": host, "displayIndex": {"type": "integer"}}),
+                &["displayIndex"],
+            ),
+        ),
+        (
+            "rd.clipboard",
+            "Read (omit text) or write (pass text) the remote desktop clipboard.",
+            schema(json!({"host": host, "text": {"type": "string"}}), &[]),
+        ),
+        (
+            "rd.act",
+            "Perform a remote desktop input action (click, move, drag, scroll, key, hotkey, type, release-all, driver-claim, driver-release).",
+            schema(
+                json!({
+                    "host": host,
+                    "kind": {"type": "string"},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "normalized": {"type": "boolean"},
+                    "button": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "key": {"type": "string"},
+                    "keys": {"type": "array", "items": {"type": "string"}},
+                    "text": {"type": "string"},
+                    "pasteMode": {"type": "boolean"}
+                }),
+                &["kind"],
+            ),
+        ),
+        (
+            "rd.request_help",
+            "Pause agent desktop control and request human handoff for 2FA, CAPTCHA, or OS approval dialogs.",
+            schema(json!({"host": host, "reason": {"type": "string"}}), &["reason"]),
+        ),
     ];
     tools
         .into_iter()
@@ -585,11 +659,42 @@ async fn call_tool(
             return browser_tool_call("browser.screenshot", "screenshot", args).await;
         }
         "browser.upload" => return browser_tool_call("browser.upload", "upload", args).await,
+        "rd.status" => return rd_tool_call("rd.status", "status", args).await,
+        "rd.screen_info" => return rd_tool_call("rd.screen_info", "screen_info", args).await,
+        "rd.screenshot" => return rd_tool_call("rd.screenshot", "screenshot", args).await,
+        "rd.wait_change" => return rd_tool_call("rd.wait_change", "wait_change", args).await,
+        "rd.display" => return rd_tool_call("rd.display", "display", args).await,
+        "rd.clipboard" => return rd_tool_call("rd.clipboard", "clipboard", args).await,
+        "rd.act" => return rd_tool_call("rd.act", "act", args).await,
+        "rd.request_help" => return rd_tool_call("rd.request_help", "request_help", args).await,
         _ => {}
     }
     call_standard_tool(context, name, args)
         .await
         .map_err(RpcError::from)
+}
+
+async fn rd_tool_call(
+    tool_name: &str,
+    action: &str,
+    args: &Value,
+) -> std::result::Result<Value, RpcError> {
+    // Route through `tools::rd_action(..., false)` so unapproved Hub MCP calls can never
+    // bypass owner approval for mutating remote desktop actions.
+    crate::tools::rd_action(action, args, false)
+        .await
+        .map_err(|error| {
+            let msg = error.to_string();
+            let approval_required = msg.contains("owner approval");
+            let mut data = json!({
+                "tool": tool_name,
+                "approvalRequired": approval_required,
+            });
+            if approval_required {
+                data["code"] = json!("OWNER_APPROVAL_REQUIRED");
+            }
+            RpcError::with_data(-32000, msg, data)
+        })
 }
 
 async fn browser_tool_call(
@@ -2134,8 +2239,9 @@ mod tests {
         // 28 with `browser.navigate`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
         // and `browser.upload`;
         // 29 with `deliver_output`;
-        // 30 with `ferryx_agent_accounts_quota`.
-        assert_eq!(tools.len(), 30);
+        // 30 with `ferryx_agent_accounts_quota`;
+        // 38 with the 8 `rd.*` remote desktop agent tools.
+        assert_eq!(tools.len(), 38);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(
@@ -3592,5 +3698,42 @@ mod tests {
             recorded,
             vec![(Some("mac-mini".to_owned()), Some("claude".to_owned()))]
         );
+    }
+
+    #[tokio::test]
+    async fn rd_mcp_tools_enforce_owner_approval_for_mutating_actions() {
+        let pool = crate::storage::memory().await.unwrap();
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let ctx = McpContext {
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("s1")),
+            pool,
+            runtime,
+            meta_session_id: "meta-rd-gate".to_owned(),
+            tracker_token: "tok".to_owned(),
+            owner_route: None,
+            cron_deliver: None,
+            account_quota: None,
+        };
+
+        for (tool, args) in [
+            ("rd.act", json!({ "kind": "click", "x": 10, "y": 20 })),
+            ("rd.display", json!({ "displayIndex": 1 })),
+            ("rd.clipboard", json!({ "text": "hello" })),
+            ("rd.request_help", json!({ "reason": "2FA" })),
+        ] {
+            let err = call_tool(&ctx, tool, &args)
+                .await
+                .expect_err("mutating Hub MCP RD tool must require owner approval");
+            assert_eq!(err.code, -32000);
+            assert!(err.message.contains("owner approval"), "{tool}: {}", err.message);
+            assert_eq!(
+                err.data
+                    .as_ref()
+                    .and_then(|d| d.get("code"))
+                    .and_then(Value::as_str),
+                Some("OWNER_APPROVAL_REQUIRED")
+            );
+        }
     }
 }

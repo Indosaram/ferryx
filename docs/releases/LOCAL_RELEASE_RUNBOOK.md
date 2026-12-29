@@ -380,12 +380,10 @@ their standalone crates (`crates/ferryx-account` and `crates/ferryx-relay`) and 
 | `ferryx-cli-linux-amd64` | yes, FFmpeg and PipeWire in the `.tar.gz` bundle | zig cross-build against glibc 2.28 (`build-cli-runtime-glibc-floor.sh`) |
 | `ferryx-cli-darwin-arm64` | yes, dylibs in the `.tar.gz` bundle | the same arm64 FFmpeg the app ships |
 | `ferryx-cli-linux-arm64` | no | `pin.json` has no aarch64 Linux SDK, and `build-ffmpeg-lgpl.sh` / `build-cli-runtime-glibc-floor.sh` cross-build FFmpeg and PipeWire for x86_64 only |
-| `ferryx-cli-darwin-amd64` | no | AGENTS.md "macOS Is arm64 Only" forbids an x86_64 FFmpeg build |
 | `ferryx-cli-windows-amd64.exe` | no | FFmpeg builds on `maho-win`, but the CLI would then load its DLLs at start and `install.ps1` installs one `.exe`; a bare `.exe` exits `0xC0000135` without them, as the RD client did. Shipping it needs a zip and an `install.ps1` that unpacks it |
 
-The three assets without remote desktop are the daemon for SSH targets: one self-contained file
-each, with no bundle. They need `rustup target add aarch64-unknown-linux-gnu` on `omaki` and
-`rustup target add x86_64-apple-darwin` on the macbook (or its Darwin build host).
+The two assets without remote desktop are the daemon for SSH targets: one self-contained file
+each, with no bundle. They need `rustup target add aarch64-unknown-linux-gnu` on `omaki`.
 
 Each host stages `src-tauri/resources/ffmpeg/payload/<triple>/` (gitignored) through
 `scripts/stage-ffmpeg.mjs` before building and runs `stage-ffmpeg.mjs --check` again right before
@@ -536,7 +534,7 @@ checkout. Which host builds which asset:
 
 | Host | Assets |
 | --- | --- |
-| `macbook` | `Ferryx_aarch64.app.tar.gz` (+`.sig`), `Ferryx_aarch64.dmg`, `ferryx-cli-darwin-arm64`, `ferryx-cli-darwin-amd64` (Developer ID signed) |
+| `macbook` | `Ferryx_aarch64.app.tar.gz` (+`.sig`), `Ferryx_aarch64.dmg`, `ferryx-cli-darwin-arm64` (Developer ID signed) |
 | `omaki` | `Ferryx_amd64.AppImage` (+`.sig`), `Ferryx_amd64.deb`, `ferryx-cli-linux-amd64`, `ferryx-cli-linux-arm64` |
 | `maho-win` | `Ferryx_x64.msix`, `ferryx-cli-windows-amd64.exe`, and `Ferryx_x64-setup.exe` (+`.sig`) when NSIS migration is selected |
 | `macbook` (coordinator) | `latest.json`, `SHA256SUMS.txt`, `ferryx.rb`, `ferryx-cli.rb`, the SBOMs, `provenance.json`, `SHA256SUMS`, `SHA256SUMS.minisig` |

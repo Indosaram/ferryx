@@ -47,10 +47,10 @@ sha256sum -c SHA256SUMS.txt
 
 Local release assembly stages the headless `ferryx-cli` beside the Linux AppImage and `.deb`
 (as `ferryx-cli-linux-amd64`) and, when the macOS CLI is present, as `ferryx-cli-darwin-arm64`.
-Linux arm64, Intel macOS and Windows x64 get `ferryx-cli-linux-arm64`, `ferryx-cli-darwin-amd64`
+Linux arm64 and Windows x64 get `ferryx-cli-linux-arm64`
 and `ferryx-cli-windows-amd64.exe`, built without remote desktop.
 The installer resolves a current artifact when the release publishes one and otherwise fails
-closed. Other architectures have no prebuilt `ferryx-cli`; the installer exits with code 2 there
+closed. Intel Macs and other architectures have no prebuilt `ferryx-cli`; the installer exits with code 2 there
 and points to the source build. It checks the downloaded `ferryx-cli` against the release's
 `SHA256SUMS.txt` and refuses a mismatch.
 

@@ -20,11 +20,11 @@ use ferryx_foundation::constants::HOOK_AGENTS;
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_scope::agent_hook_install::{
     ferryx_script_event, is_ferryx_skill, script_file_name_for, stripped_settings_text, HookShape,
-    HOOK_FILES, SKILL_FILES,
+    HOOK_FILES, MANAGED_SKILLS,
 };
 #[cfg(test)]
 use ferryx_scope::agent_hook_install::{
-    hook_script_for, merged_settings_text, Reporter, SKILL_SOURCE,
+    hook_script_for, managed_skill_source_for_rel, merged_settings_text, Reporter, SKILL_SOURCE,
 };
 use std::future::Future;
 use std::time::Duration;
@@ -79,11 +79,11 @@ pub(super) fn hook_files(platform: RemotePlatform) -> Vec<RemoteHookFile> {
                 kind: Kind::Settings(shape, events),
             });
         }
-        if let Some((_, rel)) = SKILL_FILES.iter().find(|(name, _)| *name == agent) {
+        for skill in MANAGED_SKILLS.iter().filter(|spec| spec.agent == agent) {
             files.push(RemoteHookFile {
                 agent,
                 dir,
-                rel: rel.to_string(),
+                rel: skill.rel.to_string(),
                 kind: Kind::Skill,
             });
         }

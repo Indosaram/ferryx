@@ -35,23 +35,17 @@ import {
   importMacosPrebuilt,
   requireMacosSigningIdentity,
   assertMacosArm64,
-  assertMacosArch,
 } from "./lib/release-platforms.mjs";
 import { parseReceipt } from "./lib/release-contract.mjs";
 import { quoteSh } from "./lib/release-hosts.mjs";
 import { REQUIRED_FILES as FAP_REQUIRED_FILES } from "./fetch-fap.mjs";
 import { writeRdClientArtifact } from "./fixtures/rd-client-artifact.mjs";
-import { writeSshTargetCliArtifact } from "./fixtures/ssh-target-cli-artifact.mjs";
 
 test("macOS architecture gate accepts only a thin arm64 Mach-O", () => {
   const inspect = (text) => () => text;
   assert.doesNotThrow(() => assertMacosArm64("app", inspect("Mach-O 64-bit executable arm64")));
   for (const description of ["Mach-O 64-bit executable x86_64", "Mach-O universal binary with 2 architectures arm64 x86_64", "ASCII text"]) {
     assert.throws(() => assertMacosArm64("app", inspect(description)), /must contain only arm64/);
-  }
-  assert.doesNotThrow(() => assertMacosArch("cli", "x86_64", inspect("Mach-O 64-bit executable x86_64")));
-  for (const description of ["Mach-O 64-bit executable arm64", "Mach-O universal binary with 2 architectures arm64 x86_64", "ASCII text"]) {
-    assert.throws(() => assertMacosArch("cli", "x86_64", inspect(description)), /must contain only x86_64/);
   }
 });
 
@@ -477,9 +471,7 @@ test("buildHost: reuses existing host-scoped bundles when present", async () => 
       writeFileSync(dummyDmg, "MOCK_DMG_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
-      writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"), "MOCK_INTEL_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
-      writeSshTargetCliArtifact(artifactsOutDir, "darwin");
       return {
         exitCode: 0,
         toolchains: { node: "22.22.3", bun: "1.4.0", zig: "0.17.0", rust: "1.92.0" },
@@ -582,9 +574,7 @@ test("buildHost: creates host-scoped bundles into platform subdirectory when sha
       writeFileSync(dummyDmg, "MOCK_DMG_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
-      writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"), "MOCK_INTEL_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
-      writeSshTargetCliArtifact(artifactsOutDir, "darwin");
       return {
         exitCode: 0,
         toolchains: { node: "22.22.3", bun: "1.4.0", zig: "0.17.0", rust: "1.92.0" },
@@ -884,9 +874,7 @@ test("buildHost: executes builder fixture, stages artifacts, and writes valid re
       writeFileSync(dummyDmg, "MOCK_DMG_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64"), "MOCK_CLI_CONTENT");
       writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"), "MOCK_CLI_BUNDLE_CONTENT");
-      writeFileSync(join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"), "MOCK_INTEL_CLI_BUNDLE_CONTENT");
       writeRdClientArtifact(artifactsOutDir, "darwin");
-      writeSshTargetCliArtifact(artifactsOutDir, "darwin");
 
       return {
         exitCode: 0,
@@ -909,7 +897,7 @@ test("buildHost: executes builder fixture, stages artifacts, and writes valid re
 
     assert.equal(receipt.host, "macbook");
     assert.equal(receipt.exitCode, 0);
-    assert.deepEqual(receipt.artifacts.map(({ kind }) => kind).sort(), ["cli-bundle-darwin-amd64", "cli-bundle-darwin-arm64", "cli-darwin-amd64", "cli-darwin-arm64", "dmg", "macos-updater", "rd-client-darwin-arm64"]);
+    assert.deepEqual(receipt.artifacts.map(({ kind }) => kind).sort(), ["cli-bundle-darwin-arm64", "cli-darwin-arm64", "dmg", "macos-updater", "rd-client-darwin-arm64"]);
 
     const receiptPath = join(runDir, "receipts", "build-receipt-macbook.json");
     assert.ok(existsSync(receiptPath));
@@ -1480,6 +1468,10 @@ fi
     // Mock zig
     writeFileSync(join(binDir, "zig"), "#!/usr/bin/env bash\necho '0.17.0'\n");
     chmodSync(join(binDir, "zig"), 0o755);
+
+    // Mock patchelf
+    writeFileSync(join(binDir, "patchelf"), "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(join(binDir, "patchelf"), 0o755);
 
     // Mock rustc
     writeFileSync(join(binDir, "rustc"), "#!/usr/bin/env bash\necho 'rustc 1.92.0 (mock)'\n");
@@ -2406,7 +2398,7 @@ test("finalizeMacosBundle: refuses a signed release that skips notarization", ()
   }
 });
 
-test("packageMacosCliBundle: signs bundled FFmpeg dylibs, ferryx-cli, and Ferryx Daemon.app before archiving and supports Intel amd64 without FFmpeg", () => {
+test("packageMacosCliBundle: signs bundled FFmpeg dylibs, ferryx-cli, and Ferryx Daemon.app before archiving", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-mac-cli-bundle-"));
   try {
     const cliPath = join(tmp, "ferryx-cli");
@@ -2465,32 +2457,6 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs, ferryx-cli, and Ferryx
     assert.match(plistInsideStage, /<key>CFBundleShortVersionString<\/key>\s*<string>2026\.1216\.1<\/string>/);
     assert.equal(existsSync(stageDir), false, "temporary stage dir must be cleaned up");
 
-    // Intel darwin-amd64 builds without FFmpeg (`ffmpegRuntimeDir: null`) still ship signed Ferryx Daemon.app.
-    const intelCalls = [];
-    const intelArchive = join(tmp, "ferryx-cli-darwin-amd64.tar.gz");
-    packageMacosCliBundle({
-      cliPath,
-      ffmpegRuntimeDir: null,
-      outArchivePath: intelArchive,
-      stageDir,
-      signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-      version: "2026.1216.1",
-      exec: (command, args) => {
-        intelCalls.push({ command, args });
-        if (command === "tar") writeFileSync(intelArchive, "INTEL_TAR");
-        return { status: 0, stdout: "", stderr: "" };
-      },
-    });
-    const intelSigned = intelCalls
-      .filter((c) => c.command === "codesign" && c.args.includes("--sign"))
-      .map((c) => c.args.at(-1));
-    assert.equal(intelSigned.length, 2, "Intel bundle signs ferryx-cli and Ferryx Daemon.app only");
-    assert.ok(intelSigned[0].endsWith("/ferryx-cli"));
-    assert.ok(intelSigned[1].endsWith("/Ferryx Daemon.app"));
-    const intelTar = intelCalls.find((c) => c.command === "tar");
-    assert.deepEqual(intelTar.args.slice(-2), ["ferryx-cli", "Ferryx Daemon.app"]);
-    assert.ok(!intelTar.args.includes("ffmpeg"), "Intel bundle must not archive ffmpeg");
-
     const emptyRuntime = join(tmp, "empty-runtime");
     mkdirSync(emptyRuntime, { recursive: true });
     assert.throws(
@@ -2510,7 +2476,7 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs, ferryx-cli, and Ferryx
       () =>
         packageMacosCliBundle({
           cliPath,
-          ffmpegRuntimeDir: null,
+          ffmpegRuntimeDir: runtimeDir,
           outArchivePath,
           stageDir,
           signingIdentity: null,
@@ -2523,7 +2489,7 @@ test("packageMacosCliBundle: signs bundled FFmpeg dylibs, ferryx-cli, and Ferryx
       () =>
         packageMacosCliBundle({
           cliPath,
-          ffmpegRuntimeDir: null,
+          ffmpegRuntimeDir: runtimeDir,
           outArchivePath,
           stageDir,
           signingIdentity: "-",
@@ -2720,8 +2686,6 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
       execFileSync("cc", ["-arch", "arm64", main, "-o", join(prebuilt, "release", name)]);
       mkdirSync(join(prebuilt, "dsyms", `${name}.dSYM`), { recursive: true });
     }
-    execFileSync("cc", ["-arch", "x86_64", main, "-o", join(prebuilt, "release", "ferryx-cli-x86_64")]);
-    mkdirSync(join(prebuilt, "dsyms", "ferryx-cli-x86_64.dSYM"), { recursive: true });
     mkdirSync(join(prebuilt, "bundle", "macos", "Ferryx.app", "Contents", "MacOS"), { recursive: true });
     writeFileSync(join(prebuilt, "bundle", "macos", "Ferryx.app", "Contents", "MacOS", "ferryx"), "app");
     mkdirSync(join(prebuilt, "ffmpeg-payload", "aarch64-apple-darwin", "runtime"), { recursive: true });
@@ -2730,41 +2694,38 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
     const writeReceipt = (value) => writeFileSync(join(prebuilt, "prebuilt-receipt.json"), JSON.stringify(value));
     const source = join(tmp, "source");
     const rel = join(tmp, "target", "aarch64-apple-darwin", "release");
-    const intelRel = join(tmp, "target", "x86_64-apple-darwin", "release");
 
     writeReceipt(receipt);
-    importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel });
+    importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel });
     for (const name of ["ferryx", "ferryx-cli", "ferryx-rd-client"]) {
       assert.ok(existsSync(join(rel, name)), `${name} is staged where the macbook stage reads it`);
     }
-    assert.ok(existsSync(join(intelRel, "ferryx-cli")), "the Intel ferryx-cli is staged where the macbook stage reads it");
     assert.equal(readFileSync(join(rel, "bundle", "macos", "Ferryx.app", "Contents", "MacOS", "ferryx"), "utf8"), "app");
     assert.ok(existsSync(join(source, "src-tauri", "resources", "ffmpeg", "payload", "aarch64-apple-darwin", "stage.json")));
 
     for (const [key, value] of [["commit", "b".repeat(40)], ["tag", "v2026.1203.2"], ["appVersion", "2026.1203.2"], ["sourceDateEpoch", 1]]) {
       writeReceipt({ ...receipt, [key]: value });
       assert.throws(
-        () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
+        () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
         new RegExp(`macOS prebuilt ${key} is`),
       );
     }
     writeReceipt(receipt);
     rmSync(join(prebuilt, "dsyms", "ferryx-cli.dSYM"), { recursive: true });
     assert.throws(
-      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
       /dSYM missing for ferryx-cli/,
     );
     mkdirSync(join(prebuilt, "dsyms", "ferryx-cli.dSYM"), { recursive: true });
-    // An arm64 build in the Intel slot is refused rather than shipped as ferryx-cli-darwin-amd64.
-    cpSync(join(prebuilt, "release", "ferryx-cli"), join(prebuilt, "release", "ferryx-cli-x86_64"));
+    execFileSync("cc", ["-arch", "x86_64", main, "-o", join(prebuilt, "release", "ferryx-cli")]);
     assert.throws(
-      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
-      /must contain only x86_64/,
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
+      /must contain only arm64/,
     );
-    execFileSync("cc", ["-arch", "x86_64", main, "-o", join(prebuilt, "release", "ferryx-cli-x86_64")]);
+    execFileSync("cc", ["-arch", "arm64", main, "-o", join(prebuilt, "release", "ferryx-cli")]);
     rmSync(join(prebuilt, "ffmpeg-payload"), { recursive: true });
     assert.throws(
-      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel, x86_64Rel: intelRel }),
+      () => importMacosPrebuilt({ prebuiltDir: prebuilt, plan, isolatedSource: source, aarch64Rel: rel }),
       /FFmpeg payload missing/,
     );
   } finally {

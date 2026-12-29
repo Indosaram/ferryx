@@ -716,6 +716,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
         #[cfg(feature = "remote-desktop")]
         if request_state.remote_desktop.is_capable().await {
             expected_capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+            expected_capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_AGENT_CAPABILITY);
         }
         expected_capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
         // This device is the host owner (Machine+Control, no account machine id), so mail is offered

@@ -24,6 +24,7 @@ pub mod direct;
 pub mod direct_trust;
 pub mod join_link;
 pub mod notify_diag;
+pub mod rd;
 pub mod run_window;
 #[cfg(feature = "hub")]
 pub use ferryx_hub_runtime::cli::{
@@ -14957,7 +14958,15 @@ mod act_postcondition_cli_tests {
                 "<label>" => "agent".to_string(),
                 "<file>" => "out.png".to_string(),
                 "<key>" => "Enter".to_string(),
-                "<n>" | "<rev>" => "1".to_string(),
+                "<keys...>" => "Control+Shift+t".to_string(),
+                "<n>" | "<rev>" | "<index>" => "1".to_string(),
+                "<ms>" => "1000".to_string(),
+                "<px>" => "1280".to_string(),
+                "<1-100>" => "85".to_string(),
+                "<x,y,w,h>" => "0,0,100,100".to_string(),
+                "<left|right|middle>" => "left".to_string(),
+                "<png|jpeg>" => "png".to_string(),
+                "<completed|cancelled>" => "completed".to_string(),
                 "<dir>" => "/tmp".to_string(),
                 "<cmd...>" => "echo".to_string(),
                 "<email-id>" => "msg-1".to_string(),
@@ -14991,188 +15000,233 @@ mod act_postcondition_cli_tests {
         let mut saw_browser_sync = false;
         let mut saw_mcp_register = false;
         let mut saw_browser_all = false;
+        let mut saw_rd = false;
 
-        for raw_line in skill.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("```") {
-                in_fence = !in_fence;
-                continue;
-            }
-            if !in_fence || !trimmed.starts_with("ferryx-cli ") {
-                continue;
-            }
-            let argv = materialize_skill_argv(trimmed);
-            assert!(argv.len() >= 2, "incomplete command in SKILL.md: {trimmed}");
-            checked += 1;
+        let skills = [
+            ("ferryx/SKILL.md", skill),
+            (
+                "ferryx-computer-use/SKILL.md",
+                crate::daemon::agent_hook_install::COMPUTER_USE_SKILL_SOURCE,
+            ),
+        ];
 
-            // `vault` dispatches directly before host-prefix rewriting (matches `bin/cli.rs`).
-            if argv[1] == "vault" {
-                saw_vault = true;
-                let sub = argv.get(2).map(String::as_str).unwrap_or("");
-                let known_vault_sub = matches!(
-                    sub,
-                    "mcp"
-                        | "status"
-                        | "whoami"
-                        | "list"
-                        | "request"
-                        | "exec"
-                        | "http"
-                        | "fill"
-                        | "need"
-                        | "grant"
-                        | "provider"
-                        | "set"
-                        | "holder"
-                        | "approver"
-                        | "polkit-policy"
-                        | "register"
-                        | "leases"
-                        | "devices"
-                        | "init"
-                        | "add"
-                        | "edit"
-                        | "rm"
-                        | "reveal"
-                        | "approvals"
-                        | "approve"
-                        | "reject"
-                        | "revoke"
-                        | "policy"
-                        | "audit"
-                        | "import"
-                        | "import-env"
-                        | "join"
-                );
+        for (skill_name, skill_body) in skills {
+            in_fence = false;
+            for raw_line in skill_body.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.starts_with("```") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if !in_fence || !trimmed.starts_with("ferryx-cli ") {
+                    continue;
+                }
+                let argv = materialize_skill_argv(trimmed);
                 assert!(
-                    known_vault_sub,
-                    "SKILL.md documents unknown `vault` subcommand `{sub}` in: {trimmed}"
+                    argv.len() >= 2,
+                    "incomplete command in {skill_name}: {trimmed}"
                 );
-                continue;
-            }
+                checked += 1;
 
-            let mut rewritten = host_ref::apply_host_prefix(&argv).unwrap_or_else(|refusal| {
-                panic!(
-                    "SKILL.md command rejected by host_ref ({}: {}): {trimmed}",
-                    refusal.code, refusal.message
-                )
-            });
-            let group = rewritten[1].clone();
-            assert!(
-                api_catalog::CLI_GROUPS.contains(&group.as_str()),
-                "SKILL.md command uses unknown group `{group}`: {trimmed}"
-            );
+                // `vault` dispatches directly before host-prefix rewriting (matches `bin/cli.rs`).
+                if argv[1] == "vault" {
+                    saw_vault = true;
+                    let sub = argv.get(2).map(String::as_str).unwrap_or("");
+                    let known_vault_sub = matches!(
+                        sub,
+                        "mcp"
+                            | "status"
+                            | "whoami"
+                            | "list"
+                            | "request"
+                            | "exec"
+                            | "http"
+                            | "fill"
+                            | "need"
+                            | "grant"
+                            | "provider"
+                            | "set"
+                            | "holder"
+                            | "approver"
+                            | "polkit-policy"
+                            | "register"
+                            | "leases"
+                            | "devices"
+                            | "init"
+                            | "add"
+                            | "edit"
+                            | "rm"
+                            | "reveal"
+                            | "approvals"
+                            | "approve"
+                            | "reject"
+                            | "revoke"
+                            | "policy"
+                            | "audit"
+                            | "import"
+                            | "import-env"
+                            | "join"
+                    );
+                    assert!(
+                        known_vault_sub,
+                        "{skill_name} documents unknown `vault` subcommand `{sub}` in: {trimmed}"
+                    );
+                    continue;
+                }
 
-            match group.as_str() {
-                "browser" => {
-                    if rewritten.get(2).map(String::as_str) == Some("sync") {
-                        saw_browser_sync = true;
-                    }
-                    if let Some(parsed) = parse_browser_adapter_cli_with_host(&rewritten) {
-                        parsed.unwrap_or_else(|error| {
-                            panic!("SKILL.md browser adapter failed to parse ({error}): {trimmed}")
-                        });
-                    } else if let Some(host) = host_ref::take_host_flag(&mut rewritten) {
-                        if host == "all" {
-                            saw_browser_all = true;
+                let mut rewritten = host_ref::apply_host_prefix(&argv).unwrap_or_else(|refusal| {
+                    panic!(
+                        "{skill_name} command rejected by host_ref ({}: {}): {trimmed}",
+                        refusal.code, refusal.message
+                    )
+                });
+                let group = rewritten[1].clone();
+                assert!(
+                    api_catalog::CLI_GROUPS.contains(&group.as_str()),
+                    "{skill_name} command uses unknown group `{group}`: {trimmed}"
+                );
+
+                match group.as_str() {
+                    "browser" => {
+                        if rewritten.get(2).map(String::as_str) == Some("sync") {
+                            saw_browser_sync = true;
                         }
-                        if let Some(parsed) = parse_browser_driver_cli(&rewritten) {
+                        if let Some(parsed) = parse_browser_adapter_cli_with_host(&rewritten) {
                             parsed.unwrap_or_else(|error| {
                                 panic!(
-                                    "SKILL.md browser driver failed to parse ({error}): {trimmed}"
+                                    "{skill_name} browser adapter failed to parse ({error}): {trimmed}"
+                                )
+                            });
+                        } else if let Some(host) = host_ref::take_host_flag(&mut rewritten) {
+                            if host == "all" {
+                                saw_browser_all = true;
+                            }
+                            if let Some(parsed) = parse_browser_driver_cli(&rewritten) {
+                                parsed.unwrap_or_else(|error| {
+                                    panic!(
+                                        "{skill_name} browser driver failed to parse ({error}): {trimmed}"
+                                    )
+                                });
+                            } else {
+                                parse_browser_cli(&rewritten).unwrap_or_else(|error| {
+                                    panic!(
+                                        "{skill_name} host browser command failed to parse ({error}): {trimmed}"
+                                    )
+                                });
+                            }
+                        } else if let Some(parsed) = parse_browser_sync_cli(&rewritten) {
+                            parsed.unwrap_or_else(|error| {
+                                panic!(
+                                    "{skill_name} browser sync failed to parse ({error}): {trimmed}"
+                                )
+                            });
+                        } else if let Some(parsed) = parse_browser_controllers_cli(&rewritten) {
+                            parsed.unwrap_or_else(|error| {
+                                panic!(
+                                    "{skill_name} browser controllers failed to parse ({error}): {trimmed}"
                                 )
                             });
                         } else {
                             parse_browser_cli(&rewritten).unwrap_or_else(|error| {
-                                panic!("SKILL.md host browser command failed to parse ({error}): {trimmed}")
+                                panic!(
+                                    "{skill_name} browser command failed to parse ({error}): {trimmed}"
+                                )
                             });
                         }
-                    } else if let Some(parsed) = parse_browser_sync_cli(&rewritten) {
-                        parsed.unwrap_or_else(|error| {
-                            panic!("SKILL.md browser sync failed to parse ({error}): {trimmed}")
-                        });
-                    } else if let Some(parsed) = parse_browser_controllers_cli(&rewritten) {
-                        parsed.unwrap_or_else(|error| {
+                    }
+                    "rd" => {
+                        saw_rd = true;
+                        crate::cli::rd::parse_rd_cli(&rewritten).unwrap_or_else(|error| {
                             panic!(
-                                "SKILL.md browser controllers failed to parse ({error}): {trimmed}"
+                                "{skill_name} rd command failed to parse ({error}): {trimmed}"
                             )
                         });
-                    } else {
-                        parse_browser_cli(&rewritten).unwrap_or_else(|error| {
-                            panic!("SKILL.md browser command failed to parse ({error}): {trimmed}")
+                    }
+                    "mcp" => {
+                        if rewritten.get(2).map(String::as_str) == Some("register") {
+                            saw_mcp_register = true;
+                        }
+                        let words = &rewritten[2..];
+                        if !crate::browser::agent::mcp_registration::is_unified_help(words) {
+                            let parsed =
+                                crate::browser::agent::mcp_registration::parse_unified_admin(words)
+                                    .unwrap_or_else(|| {
+                                        panic!("{skill_name} mcp command unrecognized: {trimmed}")
+                                    });
+                            parsed.unwrap_or_else(|error| {
+                                panic!(
+                                    "{skill_name} mcp command failed to parse ({error}): {trimmed}"
+                                )
+                            });
+                        }
+                    }
+                    "agents" => {
+                        // `apply_host_prefix` inserts `--host <id>` right after `agents`; move it to
+                        // the tail so `parse_agents_cli` sees the verb at `args[2]`.
+                        if rewritten.get(2).map(String::as_str) == Some("--host") {
+                            let host = rewritten.remove(3);
+                            rewritten.remove(2);
+                            rewritten.push("--host".to_string());
+                            rewritten.push(host);
+                        }
+                        crate::agent_control::parse_agents_cli(&rewritten).unwrap_or_else(|error| {
+                            panic!(
+                                "{skill_name} agents command failed to parse ({error:?}): {trimmed}"
+                            )
                         });
                     }
-                }
-                "mcp" => {
-                    if rewritten.get(2).map(String::as_str) == Some("register") {
-                        saw_mcp_register = true;
+                    "mail" => {
+                        crate::cli::mail::parse_mail_cli(&rewritten, |_| Ok(String::new()))
+                            .unwrap_or_else(|error| {
+                                panic!(
+                                    "{skill_name} mail command failed to parse ({error:?}): {trimmed}"
+                                )
+                            });
                     }
-                    let words = &rewritten[2..];
-                    if !crate::browser::agent::mcp_registration::is_unified_help(words) {
-                        let parsed =
-                            crate::browser::agent::mcp_registration::parse_unified_admin(words)
-                                .unwrap_or_else(|| {
-                                    panic!("SKILL.md mcp command unrecognized: {trimmed}")
-                                });
-                        parsed.unwrap_or_else(|error| {
-                            panic!("SKILL.md mcp command failed to parse ({error}): {trimmed}")
+                    "capabilities" => {
+                        assert!(
+                            host_ref::take_host_flag(&mut rewritten).is_some(),
+                            "{skill_name} capabilities command must carry a host: {trimmed}"
+                        );
+                    }
+                    "ssh" | "ssh-config" | "ssh-proxy" => {
+                        assert!(
+                            api_catalog::describe_json(group.as_str()).is_ok(),
+                            "{skill_name} ssh group missing from api_catalog: {trimmed}"
+                        );
+                    }
+                    "file" => {
+                        crate::cli::file_cp::parse_file_cp(&rewritten).unwrap_or_else(|error| {
+                            panic!("{skill_name} file command failed to parse ({error}): {trimmed}")
                         });
                     }
-                }
-                "agents" => {
-                    // `apply_host_prefix` inserts `--host <id>` right after `agents`; move it to
-                    // the tail so `parse_agents_cli` sees the verb at `args[2]`.
-                    if rewritten.get(2).map(String::as_str) == Some("--host") {
-                        let host = rewritten.remove(3);
-                        rewritten.remove(2);
-                        rewritten.push("--host".to_string());
-                        rewritten.push(host);
-                    }
-                    crate::agent_control::parse_agents_cli(&rewritten).unwrap_or_else(|error| {
-                        panic!("SKILL.md agents command failed to parse ({error:?}): {trimmed}")
-                    });
-                }
-                "mail" => {
-                    crate::cli::mail::parse_mail_cli(&rewritten, |_| Ok(String::new()))
-                        .unwrap_or_else(|error| {
-                            panic!("SKILL.md mail command failed to parse ({error:?}): {trimmed}")
+                    "cloud" => {
+                        #[cfg(feature = "cloud-host")]
+                        crate::cloud_host::cli::parse_cloud_cli(&rewritten).unwrap_or_else(|error| {
+                            panic!(
+                                "{skill_name} cloud command failed to parse ({error}): {trimmed}"
+                            )
                         });
+                    }
+                    "remote" => {
+                        parse_remote_cli(&rewritten).unwrap_or_else(|error| {
+                            panic!(
+                                "{skill_name} remote command failed to parse ({error}): {trimmed}"
+                            )
+                        });
+                    }
+                    other => panic!("unexpected group `{other}` in {skill_name}: {trimmed}"),
                 }
-                "capabilities" => {
-                    assert!(
-                        host_ref::take_host_flag(&mut rewritten).is_some(),
-                        "SKILL.md capabilities command must carry a host: {trimmed}"
-                    );
-                }
-                "ssh" | "ssh-config" | "ssh-proxy" => {
-                    assert!(
-                        api_catalog::describe_json(group.as_str()).is_ok(),
-                        "SKILL.md ssh group missing from api_catalog: {trimmed}"
-                    );
-                }
-                "file" => {
-                    crate::cli::file_cp::parse_file_cp(&rewritten).unwrap_or_else(|error| {
-                        panic!("SKILL.md file command failed to parse ({error}): {trimmed}")
-                    });
-                }
-                "cloud" => {
-                    #[cfg(feature = "cloud-host")]
-                    crate::cloud_host::cli::parse_cloud_cli(&rewritten).unwrap_or_else(|error| {
-                        panic!("SKILL.md cloud command failed to parse ({error}): {trimmed}")
-                    });
-                }
-                "remote" => {
-                    parse_remote_cli(&rewritten).unwrap_or_else(|error| {
-                        panic!("SKILL.md remote command failed to parse ({error}): {trimmed}")
-                    });
-                }
-                other => panic!("unexpected group `{other}` in SKILL.md: {trimmed}"),
             }
         }
 
         assert!(
-            checked >= 45,
-            "expected >= 45 SKILL.md CLI lines, got {checked}"
+            checked >= 65,
+            "expected >= 65 SKILL.md CLI lines across base + computer-use skills, got {checked}"
+        );
+        assert!(
+            saw_rd,
+            "SKILL.md + ferryx-computer-use/SKILL.md must document `ferryx-cli rd` commands"
         );
         assert!(
             saw_vault,

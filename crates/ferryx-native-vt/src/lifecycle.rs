@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64};
 use super::bell::{
     terminal_bell_callback, terminal_clipboard_write_deny_callback, terminal_color_scheme_callback,
     terminal_desktop_notification_callback, terminal_size_callback,
-    terminal_title_changed_callback, terminal_write_pty_callback, TerminalContext,
+    terminal_title_changed_callback, terminal_write_pty_callback, terminal_xtversion_callback,
+    TerminalContext,
 };
 use super::error::NativeTerminalError;
 use super::sys::constants::{
@@ -16,7 +17,7 @@ use super::sys::constants::{
     GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
     GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
     GHOSTTY_TERMINAL_OPT_SIZE, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, GHOSTTY_TERMINAL_OPT_USERDATA,
-    GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+    GHOSTTY_TERMINAL_OPT_WRITE_PTY, GHOSTTY_TERMINAL_OPT_XTVERSION,
 };
 use super::sys::ffi::{ghostty_terminal_free, ghostty_terminal_new, ghostty_terminal_set};
 use super::sys::types::{GhosttyTerminal, GhosttyTerminalImpl};
@@ -142,6 +143,18 @@ pub fn create_native_terminal(
         )
     };
     if let Err(e) = NativeTerminalError::from_c_result(reg_write_pty, "set(OPT_WRITE_PTY)") {
+        unsafe { ghostty_terminal_free(non_null.as_ptr()) };
+        return Err(e);
+    }
+
+    let reg_xtversion = unsafe {
+        ghostty_terminal_set(
+            non_null.as_ptr(),
+            GHOSTTY_TERMINAL_OPT_XTVERSION,
+            terminal_xtversion_callback as *const c_void,
+        )
+    };
+    if let Err(e) = NativeTerminalError::from_c_result(reg_xtversion, "set(OPT_XTVERSION)") {
         unsafe { ghostty_terminal_free(non_null.as_ptr()) };
         return Err(e);
     }
@@ -288,6 +301,7 @@ pub fn teardown_native_terminal(handle: NonNull<GhosttyTerminalImpl>) {
             null_ptr,
         );
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_WRITE_PTY, null_ptr);
+        let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_XTVERSION, null_ptr);
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, null_ptr);
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_SIZE, null_ptr);
         let _ = ghostty_terminal_set(

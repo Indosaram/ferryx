@@ -3484,6 +3484,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 | "cmd_rd_disconnect"
                 | "cmd_rd_host_state"
                 | "cmd_rd_host_set"
+                | "cmd_rd_host_kick_agent"
+                | "cmd_rd_host_resolve_handoff"
                 | "cmd_rd_host_mic_driver"
                 | "cmd_rd_host_respond"
                 | "cmd_rd_stats"
@@ -3537,6 +3539,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 crate::ipc::remote_desktop::commands::cmd_rd_write_local_clipboard,
                 crate::ipc::remote_desktop_host::cmd_rd_host_state,
                 crate::ipc::remote_desktop_host::cmd_rd_host_set,
+                crate::ipc::remote_desktop_host::cmd_rd_host_kick_agent,
+                crate::ipc::remote_desktop_host::cmd_rd_host_resolve_handoff,
                 crate::ipc::remote_desktop_host::cmd_rd_host_mic_driver,
                 crate::ipc::remote_desktop_host::cmd_rd_host_respond,
             ]);

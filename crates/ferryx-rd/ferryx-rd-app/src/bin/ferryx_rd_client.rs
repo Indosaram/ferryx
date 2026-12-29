@@ -11,16 +11,18 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use ferryx_rd_app::{
-    agent_input::{FrameMetadata, ScreenInfo},
+    agent_input::{
+        CursorOverlay, CursorSnapshot, ExtendedScreenInfo, FrameMetadata, MonitorInfo, ScreenInfo,
+    },
     agent_server::{AgentServer, AgentServerBackend},
     mcp_server::run_mcp_stdio_until,
-    ClientSession, LatencyRecorder, PairingRecord, PairingStore, ReceiverSnapshot, SessionConfig,
-    SessionEvent,
+    ClientSession, CursorState, LatencyRecorder, PairingRecord, PairingStore, ReceiverSnapshot,
+    SessionConfig, SessionEvent,
 };
 use ferryx_rd_decode::HevcDecoder;
 use ferryx_rd_proto::{
-    ControlMessage, InputEvent, InputEventType, Modifiers, StreamCodecPreference,
-    StreamOptionsRequest,
+    ClipboardSyncDirection, ClipboardSyncOrigin, ClipboardSyncRequest, ControlMessage, InputEvent,
+    InputEventType, Modifiers, StreamCodecPreference, StreamOptionsRequest,
 };
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -315,15 +317,31 @@ impl Cli {
 }
 
 #[derive(Clone)]
+struct LiveScreenState {
+    screen: ScreenInfo,
+    active_display: u8,
+    host_os: Option<String>,
+    allow_input: bool,
+    allow_clipboard: bool,
+    cursor: Option<CursorState>,
+    last_clipboard: Option<String>,
+}
+
+type LiveScreenHolder = Arc<std::sync::RwLock<LiveScreenState>>;
+
+#[derive(Clone)]
 struct ClientBackend {
     session: ClientSession,
     /// Stored pairing used to re-handshake when the host swaps its worker.
     pairing_id: Option<String>,
-    screen_info: ScreenInfo,
+    live_screen: LiveScreenHolder,
     latest_frame: LatestFrameHolder,
     frame_metadata: FrameMetadataHolder,
     frame_snapshot: FrameSnapshotHolder,
     frame_changed: Arc<tokio::sync::Notify>,
+    clipboard_cond: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    display_cond: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    request_id: Arc<std::sync::atomic::AtomicU32>,
     running: Arc<AtomicBool>,
 }
 
@@ -332,6 +350,9 @@ impl AgentServerBackend for ClientBackend {
         &self,
         event: ferryx_rd_proto::InputEvent,
     ) -> std::result::Result<(), String> {
+        if event.event_type != ferryx_rd_proto::InputEventType::Reset && !self.is_session_alive() {
+            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+        }
         match self.session.send_input(event) {
             Ok(()) => Ok(()),
             Err(error) if ferryx_rd_app::should_reconnect(&error) => {
@@ -354,8 +375,141 @@ impl AgentServerBackend for ClientBackend {
         }
     }
 
+    fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> std::result::Result<usize, String> {
+        if !self.is_session_alive() {
+            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+        }
+        self.session
+            .send_unicode_text_at(text, pos.0, pos.1)
+            .map(|()| text.chars().count().max(1))
+            .map_err(|e| e.to_string())
+    }
+
     fn get_screen_info(&self) -> ScreenInfo {
-        self.screen_info.clone()
+        self.live_screen
+            .read()
+            .map(|s| s.screen.clone())
+            .unwrap_or_else(|_| ScreenInfo {
+                width: 0,
+                height: 0,
+                scale: 1.0,
+                logical_width: None,
+                logical_height: None,
+                monitors: Vec::new(),
+                connected_host: String::new(),
+            })
+    }
+
+    fn get_extended_screen_info(&self) -> ExtendedScreenInfo {
+        let Ok(live) = self.live_screen.read() else {
+            return ExtendedScreenInfo::from(self.get_screen_info());
+        };
+        let cursor = live.cursor.map(|c| CursorSnapshot {
+            x: c.x,
+            y: c.y,
+            visible: c.x >= 0.0 && c.y >= 0.0,
+            cursor_type: c.cursor_type,
+            shape_id: c.shape_id,
+        });
+        ExtendedScreenInfo {
+            screen: live.screen.clone(),
+            active_display: live.active_display,
+            host_os: live.host_os.clone(),
+            allow_input: live.allow_input,
+            allow_clipboard: live.allow_clipboard,
+            cursor,
+        }
+    }
+
+    fn get_cursor_overlay(&self) -> Option<CursorOverlay> {
+        let cursor = self.live_screen.read().ok()?.cursor?;
+        if cursor.x < 0.0 || cursor.y < 0.0 {
+            return None;
+        }
+        let shape = if cursor.shape_id != 0 {
+            self.session.cursor_shape(cursor.shape_id).ok().flatten()
+        } else {
+            None
+        };
+        Some(CursorOverlay {
+            cursor: CursorSnapshot {
+                x: cursor.x,
+                y: cursor.y,
+                visible: true,
+                cursor_type: cursor.cursor_type,
+                shape_id: cursor.shape_id,
+            },
+            shape,
+        })
+    }
+
+    fn read_clipboard(&self) -> std::result::Result<String, String> {
+        if !self.is_session_alive() {
+            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+        }
+        let before = *self.clipboard_cond.0.lock().unwrap();
+        let req_id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .session
+            .send_control(ControlMessage::ClipboardSyncRequest(ClipboardSyncRequest {
+                request_id: req_id,
+                direction: ClipboardSyncDirection::HostToClient,
+                origin: ClipboardSyncOrigin::LocalPasteboard,
+            }));
+        let guard = self.clipboard_cond.0.lock().unwrap();
+        let _ = self.clipboard_cond.1.wait_timeout_while(
+            guard,
+            Duration::from_millis(350),
+            |seq| *seq == before,
+        );
+        Ok(self
+            .live_screen
+            .read()
+            .ok()
+            .and_then(|s| s.last_clipboard.clone())
+            .unwrap_or_default())
+    }
+
+    fn write_clipboard(&self, text: &str) -> std::result::Result<(), String> {
+        if !self.is_session_alive() {
+            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+        }
+        self.session
+            .send_clipboard_text(text.to_owned())
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut live) = self.live_screen.write() {
+            live.last_clipboard = Some(text.to_owned());
+        }
+        Ok(())
+    }
+
+    fn switch_display(&self, display_index: u8) -> std::result::Result<ExtendedScreenInfo, String> {
+        if !self.is_session_alive() {
+            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+        }
+        let before = *self.display_cond.0.lock().unwrap();
+        let req_id = self.request_id.fetch_add(1, Ordering::SeqCst);
+        self.session
+            .request_stream_options(StreamOptionsRequest {
+                request_id: req_id,
+                scale_permille: 1000,
+                fps: 30,
+                codec: StreamCodecPreference::Auto,
+                display_index,
+                bitrate: 0,
+            })
+            .map_err(|e| e.to_string())?;
+        let guard = self.display_cond.0.lock().unwrap();
+        let _ = self.display_cond.1.wait_timeout_while(
+            guard,
+            Duration::from_secs(3),
+            |seq| *seq == before,
+        );
+        Ok(self.get_extended_screen_info())
+    }
+
+    fn is_session_alive(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
     }
 
     fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
@@ -839,6 +993,39 @@ fn run_client(mut cli: Cli) -> Result<()> {
     let frame_metadata: FrameMetadataHolder = Arc::new(std::sync::Mutex::new(None));
     let frame_snapshot: FrameSnapshotHolder = Arc::new(std::sync::Mutex::new(None));
     let frame_changed = Arc::new(tokio::sync::Notify::new());
+    let clipboard_cond = Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+    let display_cond = Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+    let scale = ready.server.scale.max(0.1);
+    let logical_w = ready.server.width as u32;
+    let logical_h = ready.server.height as u32;
+    let phys_w = (logical_w as f32 * scale).round() as u32;
+    let phys_h = (logical_h as f32 * scale).round() as u32;
+    let live_screen: LiveScreenHolder = Arc::new(std::sync::RwLock::new(LiveScreenState {
+        screen: ScreenInfo {
+            width: phys_w,
+            height: phys_h,
+            scale: ready.server.scale,
+            logical_width: Some(logical_w),
+            logical_height: Some(logical_h),
+            monitors: vec![MonitorInfo {
+                id: 0,
+                name: "Primary Display".to_string(),
+                x: 0,
+                y: 0,
+                width: phys_w,
+                height: phys_h,
+                scale: ready.server.scale,
+                is_primary: true,
+            }],
+            connected_host: cli.host.clone(),
+        },
+        active_display: cli.display.unwrap_or(0),
+        host_os: session.host_os().map(str::to_owned),
+        allow_input: true,
+        allow_clipboard: true,
+        cursor: None,
+        last_clipboard: None,
+    }));
 
     let mut agent_server_handle: Option<std::thread::JoinHandle<std::io::Result<()>>> = None;
     let mut agent_spawn_result = Ok(());
@@ -846,36 +1033,17 @@ fn run_client(mut cli: Cli) -> Result<()> {
     let mut mcp_handle = None;
     let mut mcp_stop = None;
     if cli.agent_server.is_some() || cli.mcp {
-        let scale = ready.server.scale.max(0.1);
-        let logical_w = ready.server.width as u32;
-        let logical_h = ready.server.height as u32;
-        let phys_w = (logical_w as f32 * scale).round() as u32;
-        let phys_h = (logical_h as f32 * scale).round() as u32;
         let backend = Arc::new(ClientBackend {
             session: session.clone(),
             pairing_id: cli.pairing_id.clone(),
-            screen_info: ScreenInfo {
-                width: phys_w,
-                height: phys_h,
-                scale: ready.server.scale,
-                logical_width: Some(logical_w),
-                logical_height: Some(logical_h),
-                monitors: vec![ferryx_rd_app::agent_input::MonitorInfo {
-                    id: 0,
-                    name: "Primary Display".to_string(),
-                    x: 0,
-                    y: 0,
-                    width: phys_w,
-                    height: phys_h,
-                    scale: ready.server.scale,
-                    is_primary: true,
-                }],
-                connected_host: cli.host.clone(),
-            },
+            live_screen: live_screen.clone(),
             latest_frame: latest_frame.clone(),
             frame_metadata: frame_metadata.clone(),
             frame_snapshot: frame_snapshot.clone(),
             frame_changed: frame_changed.clone(),
+            clipboard_cond: clipboard_cond.clone(),
+            display_cond: display_cond.clone(),
+            request_id: Arc::new(std::sync::atomic::AtomicU32::new(1)),
             running: running.clone(),
         });
 
@@ -950,6 +1118,7 @@ fn run_client(mut cli: Cli) -> Result<()> {
         }
     }
 
+    let udp_live_screen = live_screen.clone();
     let udp_receiver_handle = std::thread::Builder::new()
         .name("ferryx-rd-client-udp-receiver".into())
         .spawn(move || {
@@ -971,6 +1140,11 @@ fn run_client(mut cli: Cli) -> Result<()> {
                                 debug!(%error, "media queue closed");
                                 break;
                             }
+                        }
+                    }
+                    Ok(SessionEvent::Cursor(cursor)) => {
+                        if let Ok(mut live) = udp_live_screen.write() {
+                            live.cursor = Some(cursor);
                         }
                     }
                     Ok(SessionEvent::Ping) => {
@@ -1048,11 +1222,24 @@ fn run_client(mut cli: Cli) -> Result<()> {
                 }
                 Ok(SessionEvent::Clipboard(text)) => {
                     info!("clipboard received: {} bytes", text.len());
+                    if let Ok(mut live) = live_screen.write() {
+                        live.last_clipboard = Some(text.clone());
+                    }
+                    {
+                        let mut seq = clipboard_cond.0.lock().unwrap();
+                        *seq = seq.wrapping_add(1);
+                        clipboard_cond.1.notify_all();
+                    }
                     #[cfg(target_os = "macos")]
                     if let Some(monitor) = clipboard_monitor.as_ref() {
                         if let Err(error) = monitor.apply_remote(&text) {
                             warn!(%error, "failed to apply host clipboard locally");
                         }
+                    }
+                }
+                Ok(SessionEvent::Cursor(cursor)) => {
+                    if let Ok(mut live) = live_screen.write() {
+                        live.cursor = Some(cursor);
                     }
                 }
                 Ok(SessionEvent::StreamConfig(ref msg)) => match msg {
@@ -1063,6 +1250,10 @@ fn run_client(mut cli: Cli) -> Result<()> {
                     ),
                     ControlMessage::GuestPermissions(p) => {
                         println!("effective permissions: keyboard={} mouse={} gamepad={} clipboard={} audio={}", p.keyboard, p.mouse, p.gamepad, p.clipboard, p.audio);
+                        if let Ok(mut live) = live_screen.write() {
+                            live.allow_input = p.keyboard && p.mouse;
+                            live.allow_clipboard = p.clipboard;
+                        }
                         resolve_clipboard_send(
                             &session,
                             &mut pending_clipboard_send,
@@ -1079,11 +1270,29 @@ fn run_client(mut cli: Cli) -> Result<()> {
                             true,
                         )?;
                         running.store(false, Ordering::SeqCst);
+                        frame_changed.notify_waiters();
                     }
                     ControlMessage::SecureAttentionResponse(response) => {
                         println!("secure attention: {:?}", response.result)
                     }
                     ControlMessage::HostDisplayList(list) => {
+                        if let Ok(mut live) = live_screen.write() {
+                            let s = live.screen.scale;
+                            live.screen.monitors = list
+                                .displays
+                                .iter()
+                                .map(|d| MonitorInfo {
+                                    id: u32::from(d.index),
+                                    name: d.name.clone(),
+                                    x: 0,
+                                    y: 0,
+                                    width: d.width,
+                                    height: d.height,
+                                    scale: s,
+                                    is_primary: d.primary,
+                                })
+                                .collect();
+                        }
                         for d in &list.displays {
                             let primary_str = if d.primary { " (primary)" } else { "" };
                             println!(
@@ -1097,6 +1306,10 @@ fn run_client(mut cli: Cli) -> Result<()> {
                             "host policy: input={} clipboard={}",
                             policy.allow_input, policy.allow_clipboard
                         );
+                        if let Ok(mut live) = live_screen.write() {
+                            live.allow_input = policy.allow_input;
+                            live.allow_clipboard = policy.allow_clipboard;
+                        }
                         resolve_clipboard_send(
                             &session,
                             &mut pending_clipboard_send,
@@ -1105,6 +1318,23 @@ fn run_client(mut cli: Cli) -> Result<()> {
                         )?;
                     }
                     ControlMessage::StreamOptionsActive(active) => {
+                        if let Ok(mut live) = live_screen.write() {
+                            live.active_display = active.display_index;
+                            if active.width > 0 && active.height > 0 {
+                                live.screen.width = active.width;
+                                live.screen.height = active.height;
+                                let s = live.screen.scale.max(0.1);
+                                live.screen.logical_width =
+                                    Some((active.width as f32 / s).round() as u32);
+                                live.screen.logical_height =
+                                    Some((active.height as f32 / s).round() as u32);
+                            }
+                        }
+                        {
+                            let mut seq = display_cond.0.lock().unwrap();
+                            *seq = seq.wrapping_add(1);
+                            display_cond.1.notify_all();
+                        }
                         frame_rx.reconfigure(FrameQueueConfig::for_fps(
                             u32::from(active.fps),
                             frame_rx.config()?.playout,

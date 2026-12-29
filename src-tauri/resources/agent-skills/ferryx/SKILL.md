@@ -167,11 +167,11 @@ Four ways in, all admitted by the same authority in the running desktop app or h
 
 `ferryx browser ...` (the app binary) works the same as `ferryx-cli browser ...` on this machine.
 
-### Register the browser and vault MCP servers
+### Register the browser, vault, and remote desktop MCP servers
 
 Registering is explicit and opt-in; starting Ferryx or running `ferryx-cli up` never edits an
-agent config on its own. One command registers BOTH `ferryx-browser` and `ferryx-vault` together
-for supported coding agents (`claude`, `codex`, `opencode`, `mhc`):
+agent config on its own. One command registers `ferryx-browser`, `ferryx-vault`, and `ferryx-rd`
+together for supported coding agents (`claude`, `codex`, `opencode`, `mhc`):
 
 ```
 ferryx-cli mcp status [--json]
@@ -180,10 +180,12 @@ ferryx-cli mcp unregister <claude|codex|opencode|mhc|--all> [--json]
 ```
 
 Single-server commands remain available when you only want one server:
-`ferryx-cli browser mcp status|register|unregister <agent|--all>` and
-`ferryx-cli vault mcp list|install <agent>|uninstall <agent|--all>`. Registering grants no
-permissions on its own: browser use still needs a paired controller, and vault use still goes
-through policy and owner presence.
+`ferryx-cli browser mcp status|register|unregister <agent|--all>`,
+`ferryx-cli vault mcp list|install <agent>|uninstall <agent|--all>`, and
+`ferryx-cli rd mcp status` / `ferryx-cli rd mcp register <claude|codex|opencode|mhc|--all>` /
+`ferryx-cli rd mcp unregister <claude|codex|opencode|mhc|--all>`. Registering grants no permissions on
+its own: browser use still needs a paired controller, vault use still goes through policy and
+owner presence, and remote desktop control follows the host's Remote Desktop policy.
 
 ### Pair and get grants
 
@@ -447,6 +449,24 @@ Match on the JSON `code`, never on human message text:
 | `DELIVERY_NOT_CONFIGURED` | Item has no allowed delivery hosts/header configured | Ask the owner to configure the item's allowed hosts and header in Settings > Vault |
 | `HOLDER_OFFLINE` | Machine holding the vault is unreachable | Inform the user and wait until the holder machine is online |
 | `BROKER_UNAVAILABLE` / `BROKER_BUSY` / `KEYCHAIN_UNAVAILABLE` | Daemon vault broker is degraded or keystore locked | Run `ferryx-cli vault status --json` and ask the owner to check the daemon/keystore |
+
+## Drive a desktop GUI: `ferryx-cli rd`
+
+Only use Remote Desktop when a task requires a native desktop app, OS dialog, or visual GUI
+inspection that `ssh`, `agents`, `browser` (DOM), and `vault` cannot handle. For full desktop
+control workflows, OS-specific shortcuts, leases, and human handoff rules, load the dedicated
+**`ferryx-computer-use`** skill.
+
+```
+ferryx-cli rd status
+ferryx-cli <host> rd screenshot [--max-edge <n>]
+ferryx-cli rd mcp [--host <id>]
+```
+
+- Every `rd` command accepts an optional `<host>` prefix or `--host <id>` and routes through the
+  target daemon's `remoteDesktopAgentV1` authority (no raw PIN or open port).
+- `ferryx-cli mcp register <claude|codex|opencode|mhc|--all>` registers `ferryx-rd` alongside
+  `ferryx-browser` and `ferryx-vault`.
 
 ## Read and send the owner's mail: `ferryx-cli mail`
 

@@ -45,6 +45,21 @@ pub enum HookShape {
     EventScripts,
 }
 
+/// One managed skill file Ferryx installs alongside an agent's hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedSkillSpec {
+    pub agent: &'static str,
+    pub rel: &'static str,
+    pub source: &'static str,
+}
+
+/// Concrete on-disk destination and embedded content for one managed skill on a target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedSkillTarget {
+    pub path: PathBuf,
+    pub source: &'static str,
+}
+
 /// One agent settings file Ferryx merges its hook entries into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookFileTarget {
@@ -56,8 +71,10 @@ pub struct HookFileTarget {
     pub file: PathBuf,
     pub events: &'static [&'static str],
     pub shape: HookShape,
-    /// Where the Ferryx agent skill goes for this agent, when it reads one ([`SKILL_FILES`]).
+    /// Where the primary Ferryx agent skill goes for this agent, when it reads one ([`SKILL_FILES`]).
     pub skill: Option<PathBuf>,
+    /// All Ferryx-managed skills installed for this agent (`ferryx` and `ferryx-computer-use`).
+    pub skills: Vec<ManagedSkillTarget>,
 }
 
 /// Each hook-style agent's config directory, the path Ferryx writes inside it, and that file's
@@ -108,13 +125,48 @@ pub const HOOK_FILES: [(&str, &str, &str, HookShape); 7] = [
 pub const SKILL_SOURCE: &str =
     include_str!("../../../src-tauri/resources/agent-skills/ferryx/SKILL.md");
 
-/// Each skill-reading agent and where its user skill lives, `/`-separated and relative to HOME:
-/// claude reads `~/.claude/skills`, codex reads the shared user skill directory `~/.agents/skills`.
-/// The skill is installed only where that agent's own config directory exists.
+/// Dedicated Ferryx Remote Desktop / Computer Use agent skill, installed alongside [`SKILL_SOURCE`].
+pub const COMPUTER_USE_SKILL_SOURCE: &str =
+    include_str!("../../../src-tauri/resources/agent-skills/ferryx-computer-use/SKILL.md");
+
+/// Each skill-reading agent and where its primary user skill lives, `/`-separated and relative to
+/// HOME: claude reads `~/.claude/skills`, codex reads the shared user skill directory
+/// `~/.agents/skills`. The skill is installed only where that agent's own config directory exists.
 pub const SKILL_FILES: [(&str, &str); 2] = [
     ("claude", ".claude/skills/ferryx/SKILL.md"),
     ("codex", ".agents/skills/ferryx/SKILL.md"),
 ];
+
+/// All Ferryx-managed skills installed for skill-reading agents (`ferryx` + `ferryx-computer-use`).
+pub const MANAGED_SKILLS: [ManagedSkillSpec; 4] = [
+    ManagedSkillSpec {
+        agent: "claude",
+        rel: ".claude/skills/ferryx/SKILL.md",
+        source: SKILL_SOURCE,
+    },
+    ManagedSkillSpec {
+        agent: "claude",
+        rel: ".claude/skills/ferryx-computer-use/SKILL.md",
+        source: COMPUTER_USE_SKILL_SOURCE,
+    },
+    ManagedSkillSpec {
+        agent: "codex",
+        rel: ".agents/skills/ferryx/SKILL.md",
+        source: SKILL_SOURCE,
+    },
+    ManagedSkillSpec {
+        agent: "codex",
+        rel: ".agents/skills/ferryx-computer-use/SKILL.md",
+        source: COMPUTER_USE_SKILL_SOURCE,
+    },
+];
+
+pub fn managed_skill_source_for_rel(rel: &str) -> Option<&'static str> {
+    MANAGED_SKILLS
+        .iter()
+        .find(|spec| spec.rel == rel)
+        .map(|spec| spec.source)
+}
 
 /// Whether a skill file is Ferryx's: its YAML frontmatter carries `ferryx-managed: true`.
 pub fn is_ferryx_skill(text: &str) -> bool {
@@ -152,13 +204,18 @@ pub fn hook_targets_with_env(get_env: impl Fn(&str) -> Option<OsString>) -> Vec<
                 Some(rest) => config_home.join(rest),
                 None => home.join(dir),
             };
-            let skill = SKILL_FILES
+            let skills: Vec<ManagedSkillTarget> = MANAGED_SKILLS
                 .iter()
-                .find(|(name, _)| name == agent)
-                .map(|(_, rel)| {
-                    rel.split('/')
-                        .fold(home.clone(), |path, part| path.join(part))
-                });
+                .filter(|spec| spec.agent == *agent)
+                .map(|spec| ManagedSkillTarget {
+                    path: spec
+                        .rel
+                        .split('/')
+                        .fold(home.clone(), |path, part| path.join(part)),
+                    source: spec.source,
+                })
+                .collect();
+            let skill = skills.first().map(|s| s.path.clone());
             Some(HookFileTarget {
                 agent,
                 file: agent_dir.join(file),
@@ -166,6 +223,7 @@ pub fn hook_targets_with_env(get_env: impl Fn(&str) -> Option<OsString>) -> Vec<
                 events,
                 shape: *shape,
                 skill,
+                skills,
             })
         })
         .collect()
@@ -850,22 +908,29 @@ pub fn install_hook_targets(targets: &[HookFileTarget], exe: &Path) {
     }
 }
 
-/// Writes the Ferryx skill for `target` and returns whether it wrote. Nothing is written for an
-/// agent without a skill path or without its config directory, and a file that is not a managed
-/// Ferryx skill (the user's own, or one they took over by deleting the marker) is left as is.
-/// Blocking: performs disk I/O.
+/// Writes all Ferryx-managed skills for `target` and returns whether any file was written.
+/// Nothing is written for an agent without skill paths or without its config directory, and a file
+/// that is not a managed Ferryx skill (the user's own, or one they took over by deleting the
+/// marker) is left as is. Blocking: performs disk I/O.
 pub fn install_skill_into(target: &HookFileTarget) -> std::io::Result<bool> {
-    let Some(path) = &target.skill else {
-        return Ok(false);
-    };
     if !target.agent_dir.is_dir() {
         return Ok(false);
     }
+    let mut wrote_any = false;
+    for entry in &target.skills {
+        if install_single_skill(&entry.path, entry.source)? {
+            wrote_any = true;
+        }
+    }
+    Ok(wrote_any)
+}
+
+fn install_single_skill(path: &Path, source: &str) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.file_type().is_file() => return Ok(false),
         Ok(_) => {
             let existing = std::fs::read_to_string(path)?;
-            if existing == SKILL_SOURCE || !is_ferryx_skill(&existing) {
+            if existing == source || !is_ferryx_skill(&existing) {
                 return Ok(false);
             }
         }
@@ -875,14 +940,14 @@ pub fn install_skill_into(target: &HookFileTarget) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    write_skill_file(path)?;
+    write_skill_file_contents(path, source)?;
     Ok(true)
 }
 
-/// Writes [`SKILL_SOURCE`] at `path` through a temporary file of its own, created exclusively
-/// under a random name beside it. A file or link someone else left at a guessable name is never
-/// written through or deleted, and the temporary file is removed again if the rename fails.
-fn write_skill_file(path: &Path) -> std::io::Result<()> {
+/// Writes `source` at `path` through a temporary file of its own, created exclusively under a
+/// random name beside it. A file or link someone else left at a guessable name is never written
+/// through or deleted, and the temporary file is removed again if the rename fails.
+fn write_skill_file_contents(path: &Path, source: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".SKILL.md.ferryx.").suffix(".tmp");
@@ -892,17 +957,17 @@ fn write_skill_file(path: &Path) -> std::io::Result<()> {
         builder.permissions(std::fs::Permissions::from_mode(0o644));
     }
     let mut tmp = builder.tempfile_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    tmp.write_all(SKILL_SOURCE.as_bytes())?;
+    tmp.write_all(source.as_bytes())?;
     tmp.persist(path)?;
     Ok(())
 }
 
-/// Deletes the skill file for `target` when it is a managed Ferryx skill, and its `ferryx`
-/// directory when that is left empty. Returns whether the file went. Blocking: performs disk I/O.
-pub fn remove_skill_from(target: &HookFileTarget) -> std::io::Result<bool> {
-    let Some(path) = &target.skill else {
-        return Ok(false);
-    };
+#[cfg(test)]
+fn write_skill_file(path: &Path) -> std::io::Result<()> {
+    write_skill_file_contents(path, SKILL_SOURCE)
+}
+
+fn remove_single_skill(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
         Ok(_) => return Ok(false),
@@ -918,6 +983,28 @@ pub fn remove_skill_from(target: &HookFileTarget) -> std::io::Result<bool> {
         let _ = std::fs::remove_dir(parent);
     }
     Ok(true)
+}
+
+/// Deletes every managed Ferryx skill file for `target`, and each skill's directory when left
+/// empty. Returns whether any file was deleted. Blocking: performs disk I/O.
+pub fn remove_skill_from(target: &HookFileTarget) -> std::io::Result<bool> {
+    let mut removed_any = false;
+    for entry in &target.skills {
+        if remove_single_skill(&entry.path)? {
+            removed_any = true;
+        }
+    }
+    Ok(removed_any)
+}
+
+/// Deletes every managed Ferryx skill file for `target`, returning per-file outcomes so callers
+/// (such as uninstall reports) can record each removed or failed skill path.
+pub fn remove_skills_from(target: &HookFileTarget) -> Vec<(PathBuf, std::io::Result<bool>)> {
+    target
+        .skills
+        .iter()
+        .map(|entry| (entry.path.clone(), remove_single_skill(&entry.path)))
+        .collect()
 }
 
 fn merge_for(shape: HookShape) -> Option<MergeShape> {
@@ -1993,25 +2080,70 @@ mod tests {
         let home = temp_home();
         let target = target(home.path(), "codex");
         std::fs::create_dir_all(&target.agent_dir).unwrap();
-        let skill = target.skill.clone().unwrap();
-        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
-        let mine: String = SKILL_SOURCE
-            .lines()
-            .filter(|line| line.trim() != "ferryx-managed: true")
-            .map(|line| format!("{line}\n"))
-            .collect();
-        assert!(!is_ferryx_skill(&mine));
-        std::fs::write(&skill, &mine).unwrap();
+        let mut owned_copies = Vec::new();
+        for entry in &target.skills {
+            std::fs::create_dir_all(entry.path.parent().unwrap()).unwrap();
+            let mine: String = entry
+                .source
+                .lines()
+                .filter(|line| line.trim() != "ferryx-managed: true")
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert!(!is_ferryx_skill(&mine));
+            std::fs::write(&entry.path, &mine).unwrap();
+            owned_copies.push((entry.path.clone(), mine));
+        }
 
         assert!(!install_skill_into(&target).unwrap());
-        assert_eq!(std::fs::read_to_string(&skill).unwrap(), mine);
+        for (path, mine) in &owned_copies {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), *mine);
+        }
         assert!(!remove_skill_from(&target).unwrap());
-        assert_eq!(std::fs::read_to_string(&skill).unwrap(), mine);
+        for (path, mine) in &owned_copies {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), *mine);
+        }
 
         // The marker counts only inside the frontmatter.
         assert!(!is_ferryx_skill("# notes\nferryx-managed: true\n"));
         assert!(!is_ferryx_skill(
             "---\nname: x\n---\nferryx-managed: true\n"
         ));
+    }
+
+    #[test]
+    fn computer_use_skill_is_installed_preserved_and_removed_alongside_base_skill() {
+        assert!(is_ferryx_skill(COMPUTER_USE_SKILL_SOURCE));
+        let mut lines = COMPUTER_USE_SKILL_SOURCE.lines().map(str::trim_end);
+        assert_eq!(lines.next(), Some("---"));
+        assert_eq!(lines.next(), Some("name: ferryx-computer-use"));
+
+        for (agent, expected_rel) in [
+            ("claude", ".claude/skills/ferryx-computer-use/SKILL.md"),
+            ("codex", ".agents/skills/ferryx-computer-use/SKILL.md"),
+        ] {
+            let home = temp_home();
+            let target = target(home.path(), agent);
+            std::fs::create_dir_all(&target.agent_dir).unwrap();
+            let cu_path = home.path().join(expected_rel);
+
+            assert!(install_skill_into(&target).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(&cu_path).unwrap(),
+                COMPUTER_USE_SKILL_SOURCE
+            );
+            assert!(!install_skill_into(&target).unwrap());
+
+            // User taking ownership by removing ferryx-managed survives reinstall & removal.
+            let owned = COMPUTER_USE_SKILL_SOURCE.replace("ferryx-managed: true\n", "");
+            std::fs::write(&cu_path, &owned).unwrap();
+            assert!(!install_skill_into(&target).unwrap());
+            assert_eq!(std::fs::read_to_string(&cu_path).unwrap(), owned);
+
+            // Re-installing managed content allows clean removal.
+            std::fs::write(&cu_path, COMPUTER_USE_SKILL_SOURCE).unwrap();
+            assert!(remove_skill_from(&target).unwrap());
+            assert!(!cu_path.exists());
+            assert!(!cu_path.parent().unwrap().exists());
+        }
     }
 }

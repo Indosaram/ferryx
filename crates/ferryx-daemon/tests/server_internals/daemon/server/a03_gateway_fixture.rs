@@ -199,6 +199,8 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
     #[cfg(feature = "remote-desktop")]
     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_MIC_CAPABILITY);
+    #[cfg(feature = "remote-desktop")]
+    capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_AGENT_CAPABILITY);
     // Mirrors GetCapabilities: vaultBrokerV1 is present when the broker holds its writer lock
     // (enabled via FERRYX_VAULT_HOME in tests) and absent when disabled or stopped.
     if server.vault.is_ready() {
@@ -379,6 +381,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             #[cfg(feature = "remote-desktop")]
             if server.remote_state.remote_desktop.is_capable().await {
                 capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
+                capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_AGENT_CAPABILITY);
             }
             capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
             // The grant pairs the host owner (Machine+Control, no account machine id), so mail is offered.
