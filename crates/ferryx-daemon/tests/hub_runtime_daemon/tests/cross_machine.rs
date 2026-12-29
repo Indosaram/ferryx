@@ -417,7 +417,7 @@ async fn a_standby_reads_the_holders_threads_and_never_opens_a_hub() {
         "the standby never opened a hub"
     );
 
-    // An older app's send is refused on the standby and never reaches the holder.
+    // An older app's send is refused on the standby as not sent and never reaches the holder.
     let refused = pair
         .b
         .op(json!({
@@ -427,7 +427,8 @@ async fn a_standby_reads_the_holders_threads_and_never_opens_a_hub() {
         }))
         .await
         .expect_err("retired");
-    assert_eq!(refused.code, ops::CHAT_TURN_RETIRED);
+    assert_eq!((refused.code.as_str(), refused.status), ("INVALID_REQUEST", 410));
+    assert!(refused.user_message.is_some(), "{refused:?}");
 
     pair.b.link.set_up(false);
     let cut = pair
