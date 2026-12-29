@@ -644,7 +644,7 @@ pub async fn hold(
                     )
                 })?;
         }
-        Ok(dirs)
+        Ok::<_, RequestFailure>(dirs)
     })
     .await??;
     Ok(Held { dirs: held })
