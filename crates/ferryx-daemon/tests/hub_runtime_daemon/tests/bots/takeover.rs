@@ -51,17 +51,56 @@ impl Leased {
 
     /// Hosts `work`, whose takeover stops at `stop`.
     async fn host_until(&self, stop: &TakeoverStop) {
-        let host = self.host("work");
-        tokio::pin!(host);
+        let start = std::time::Instant::now();
+        let mut early = None;
         let reached = async {
             tokio::select! {
-                () = stop.reached.notified() => {}
-                answer = &mut host => panic!("the takeover did not stop: {answer:?}"),
+                () = stop.reached.notified() => return,
+                answer = self.ask(json!({"action": "host", "supervisorId": "work"})) => match answer {
+                    // The daemon stopped waiting for a takeover that still runs.
+                    Ok(answer) if answer["reason"]["code"] == "SUPERVISOR_HUB_STARTING" => {
+                        early = Some((start.elapsed(), answer));
+                    }
+                    answer => panic!("the takeover did not stop: {answer:?}"),
+                },
             }
+            stop.reached.notified().await;
         };
-        tokio::time::timeout(LIMIT, reached)
-            .await
-            .expect("the takeover starts");
+        if tokio::time::timeout(LIMIT, reached).await.is_err() {
+            let state = self.takeover_state(start);
+            panic!(
+                "the takeover did not reach '{}'; early answer: {early:?}; {state}",
+                stop.at
+            );
+        }
+    }
+
+    /// How far the takeover of `work` came since `start`: which step it is at, and in the relay's
+    /// calls when each step before it ended.
+    fn takeover_state(&self, start: std::time::Instant) -> String {
+        let lease = lease_handle().map(|handle| (handle.state().role(), handle.current_fence()));
+        // The slot is locked while a generation starts.
+        let hub = supervisor_view().map(|(hub, running)| {
+            let slot = running.try_lock().map(|slot| slot.is_some()).ok();
+            (hub.pool.is_closed(), slot)
+        });
+        let home = crate::hub_runtime::bots::home().unwrap();
+        let staged = staged_database(&work_database(&home)).unwrap();
+        let staged = std::fs::metadata(staged).map(|file| file.len());
+        let state = cp::shared();
+        format!(
+            "hosted {:?}, lease (role, fence) {lease:?}, hub (pool closed, runs or None if locked) \
+             {hub:?}, followed {}, takeover {:?}, import owed {:?}, staged bytes {staged:?}, \
+             problem {:?}, block {:?}, A's calls:{}\nB's calls:{}",
+            hosted_state(),
+            *lease_followed().borrow(),
+            state.takeover(),
+            state.pending_import(),
+            state.takeover_problem(),
+            state.explained_block().map(|block| block.to_string()),
+            self.relay.calls_since(start),
+            self.other.calls_since(start),
+        )
     }
 
     /// The daemon starts again on the disk under `home` and runs `work`.

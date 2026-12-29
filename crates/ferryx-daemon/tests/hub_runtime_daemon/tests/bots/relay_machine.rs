@@ -171,6 +171,8 @@ pub(crate) struct RelayMachine {
     pub(crate) release_fault: Mutex<Option<ReleaseFault>>,
     /// Every lease release the relay answered.
     pub(crate) released: Mutex<Vec<SupervisorLeaseRelease>>,
+    /// Every request of this machine and its answer, with when each came.
+    calls: Mutex<Vec<(std::time::Instant, String)>>,
     /// What the machine told the relay it hosts, each sent once the relay recorded it.
     hosting: tokio::sync::watch::Sender<Vec<String>>,
     capability: tokio::sync::watch::Sender<Option<bool>>,
@@ -189,6 +191,7 @@ impl RelayMachine {
                 down: Default::default(),
                 release_fault: Default::default(),
                 released: Default::default(),
+                calls: Default::default(),
                 hosting: tokio::sync::watch::channel(Vec::new()).0,
                 capability: tokio::sync::watch::channel(Some(true)).0,
             })
@@ -203,6 +206,19 @@ impl RelayMachine {
     pub(crate) fn connect(&self, connected: bool) {
         self.down.store(!connected, Ordering::SeqCst);
         self.capability.send_replace(connected.then_some(true));
+    }
+
+    fn note(&self, call: String) {
+        self.calls.lock().push((std::time::Instant::now(), call));
+    }
+
+    /// The requests and answers since `start`, one per line, for a failure message.
+    pub(crate) fn calls_since(&self, start: std::time::Instant) -> String {
+        let calls = self.calls.lock();
+        let since = calls.iter().filter(|(at, _)| *at >= start);
+        since
+            .map(|(at, call)| format!("\n  +{:?} {call}", at.duration_since(start)))
+            .collect()
     }
 
     fn now(&self) -> u64 {
@@ -228,6 +244,7 @@ impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
         &self,
         request: SupervisorLeaseRequest,
     ) -> Result<SupervisorLeaseAck, crate::remote::relay_client::LeaseCallError> {
+        self.note(format!("asks {request:?}"));
         if self.down.load(Ordering::SeqCst) {
             return Err(crate::remote::relay_client::LeaseCallError::NotConnected);
         }
@@ -241,6 +258,7 @@ impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
             .state
             .test_answer_supervisor_lease(self.machine, &request, self.now())
             .await;
+        self.note(format!("is answered {ack:?}"));
         if let SupervisorLeaseRequest::SupervisorLeaseRelease(release) = request {
             self.released.lock().push(release);
         }
@@ -254,6 +272,7 @@ impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
         &self,
         request: SupervisorBotRequest,
     ) -> Result<SupervisorBotAck, crate::remote::relay_client::LeaseCallError> {
+        self.note(format!("asks {request:?}"));
         if self.down.load(Ordering::SeqCst) {
             return Err(crate::remote::relay_client::LeaseCallError::NotConnected);
         }
@@ -261,6 +280,7 @@ impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
             .state
             .test_answer_supervisor_bot(self.machine, &request, self.now())
             .await;
+        self.note(format!("is answered {:?}", ack.outcome));
         if let SupervisorBotRequest::SupervisorBotList(list) = request {
             if let Some(hosting) = list.hosting {
                 let lost = self
