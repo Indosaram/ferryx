@@ -2982,12 +2982,10 @@ async fn a_withdrawn_sender_is_refused_at_drain(
     );
 
     withdraw(&*state, &device.id);
-    // Ready before the worker starts, so its startup drain is the drain under test.
-    state.agent_events.publish(reading(
-        session_id,
-        AgentControlState::Idle,
-        AgentStateSource::Screen,
-    ));
+    // Ready before the worker starts, so its startup drain is the drain under test: the agent
+    // reports itself idle (a screen this gateway cannot see the process of counts only once it
+    // stayed quiet, `UNVERIFIED_BOOT_QUIET`).
+    crate::test_support::read_as_idle_agent(&state.agent_events, session_id);
     tokio::spawn(Arc::clone(&worker).run());
     let event = tokio::time::timeout(std::time::Duration::from_secs(10), failures.recv())
         .await
