@@ -684,7 +684,11 @@ impl SupervisorCore for AgentCore {
                                     self.collect(&key, &id, receiver, deadline, &mut log).await
                                 }
                                 Err(error) => {
-                                    lasting = true;
+                                    // Only a refused mode fails every retry the same way; a run
+                                    // that did not start for another reason may start next time.
+                                    lasting |= error
+                                        .to_string()
+                                        .contains(super::fap_host::PERMISSION_UNSUPPORTED);
                                     let failed = Failure::before(error);
                                     Err(Failure {
                                         limited: self

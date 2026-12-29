@@ -49,8 +49,8 @@ pub struct FakeState {
     pub interrupt_fails: bool,
     /// The open question changes just before an answer reaches it, so the answer is refused.
     pub prompt_changes_on_answer: bool,
-    /// What the daemon's queue answered for each handed request id. The same message handed again
-    /// is answered with what became of it and not queued twice, as the real queue does
+    /// The messages the daemon's queue held, by request id. The same message handed again is
+    /// answered with what became of it and not queued twice, as the real queue does
     /// ([`FakeHost::type_queued`] types a queued one).
     pub queue: HashMap<String, (String, Handover)>,
 }
@@ -124,7 +124,9 @@ impl FakeHost {
             self.changed.notify_waiters();
         }
         let outcome = state.answers.pop_front().unwrap_or(Handover::Typed);
-        if kind == "hand" {
+        // Only a held message stays in the queue under its id; a refused one typed nothing and
+        // is taken anew when offered again.
+        if kind == "hand" && matches!(outcome, Handover::Queued { .. }) {
             state
                 .queue
                 .insert(request_id.to_owned(), (text.to_owned(), outcome.clone()));
