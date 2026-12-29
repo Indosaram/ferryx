@@ -29,6 +29,8 @@ pub struct FakeState {
     pub closed: Vec<String>,
     pub refused_agents: HashSet<String>,
     pub no_read_only: HashSet<String>,
+    /// Agents [`PaneHost::check_isolated`] refuses.
+    pub not_isolated: HashSet<String>,
     pub failing_launches: usize,
     pub failing_resumes: bool,
     /// What [`PaneHost::agents`] lists.
@@ -127,6 +129,16 @@ impl PaneHost for FakeHost {
             return Err(PaneError::new(
                 AGENT_UNSUPPORTED,
                 format!("{agent} has no proven read-only launch"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_isolated(&self, agent: &str, with_tools: bool) -> Result<(), PaneError> {
+        if self.state().not_isolated.contains(agent) {
+            return Err(PaneError::new(
+                AGENT_UNSUPPORTED,
+                super::isolation_refusal(agent, with_tools),
             ));
         }
         Ok(())

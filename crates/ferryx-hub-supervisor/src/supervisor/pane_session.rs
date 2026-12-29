@@ -17,6 +17,10 @@
 //!   After [`TELL_AFTER`] failures in a row the owner is told why, once, until a start succeeds. An
 //!   agent the hub cannot run in a pane (no transcript reader, no turn-end signal, a model it cannot
 //!   be started with) is refused with one reason and not retried until the choice changes.
+//! - **Folders.** An owner session works where it was set up (his home folder by default). Every
+//!   channel, person and webhook session that names no bound project works in a private folder of
+//!   its own under the hub's role-pane folder, made with owner-only rights; a row that still points
+//!   at the home folder or the folder those sessions once shared is moved there at its next launch.
 //! - **Start dialogs.** A dialog the agent opens in its pane while no turn runs there (a first-run
 //!   question of the agent itself) is told to the owner once, with what to do: nothing typed into
 //!   the pane can pass it.
@@ -26,7 +30,7 @@
 //!   ends its credential ([`PaneTools::retire`]) and closes its pane.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -625,7 +629,8 @@ impl PaneSessions {
     /// Stores what the owner picked; it is applied when the session is next idle. A session
     /// refused for its old choice may be tried again with the new one.
     pub async fn choose(&self, session: &str, choice: &SessionChoice) -> Result<(), SessionError> {
-        super::registered_harness::check(&self.pool, choice).await?;
+        let kind = self.load(session).await?.kind;
+        super::registered_harness::check(&self.pool, choice, kind).await?;
         let updated = sqlx::query(
             "UPDATE supervisor_pane_sessions
                 SET wanted_agent = ?, wanted_model = ?, wanted_effort = ?, updated_at = ?,
@@ -753,7 +758,15 @@ impl PaneSessions {
             }
         }
         let wanted = row.wanted.clone();
-        let resolved = super::registered_harness::resolve(&self.pool, &wanted).await?;
+        let resolved = match super::registered_harness::resolve(&self.pool, &wanted, row.kind).await
+        {
+            Ok(resolved) => resolved,
+            Err(refusal) => {
+                let refusal = PaneError::new(&refusal.code, refusal.message);
+                self.refuse(&row, &refusal).await?;
+                return Err(refusal.into());
+            }
+        };
         if let Err(refusal) = self.launcher.host().check_agent(
             &resolved.agent,
             resolved.model.as_deref(),
@@ -764,6 +777,19 @@ impl PaneSessions {
         }
         if row.kind == SessionKind::Webhook {
             if let Err(refusal) = self.launcher.host().check_read_only(&resolved.agent) {
+                self.refuse(&row, &refusal).await?;
+                return Err(refusal.into());
+            }
+        }
+        // B2-2: a session for anyone but the owner starts without his own agent configuration;
+        // an agent that cannot is refused with the reason, never started with it.
+        if row.kind.memory(&row.session).runs_for_others() {
+            let with_tools = row.kind != SessionKind::Webhook;
+            if let Err(refusal) = self
+                .launcher
+                .host()
+                .check_isolated(&resolved.agent, with_tools)
+            {
                 self.refuse(&row, &refusal).await?;
                 return Err(refusal.into());
             }
@@ -1015,7 +1041,8 @@ impl PaneSessions {
         }
         .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
         // A registered harness runs as its pane agent, with its model and its own key.
-        let harness = super::registered_harness::resolve(&self.pool, choice).await?;
+        let harness = super::registered_harness::resolve(&self.pool, choice, row.kind).await?;
+        let cwd = self.working_folder(row).await?;
         let webhook = row.kind == SessionKind::Webhook;
         let mcp_servers = if webhook {
             // Webhook text orders nothing: no tools entry, and the agent runs read-only.
@@ -1034,7 +1061,7 @@ impl PaneSessions {
         let base = PaneLaunch {
             launch_request: String::new(),
             agent: harness.agent.clone(),
-            cwd: row.cwd.clone(),
+            cwd,
             role: row.kind.role(),
             title: row.title.clone(),
             instructions_file: Some(instructions),
@@ -1197,6 +1224,34 @@ impl PaneSessions {
         Ok(seed)
     }
 
+    /// The folder `row`'s pane works in (R2A-2). An owner session keeps its own; a channel,
+    /// person or webhook session bound to no project gets a private folder of its own, never the
+    /// home folder or one another session shares, and its row is moved there.
+    async fn working_folder(&self, row: &SessionRow) -> Result<String, SessionError> {
+        let cwd = Path::new(&row.cwd);
+        let shared = self.launcher.channel_folder();
+        let home = crate::hub_env::home_dir();
+        let folder = if row.kind == SessionKind::Owner {
+            // The owner's sessions never work in the folder channel sessions once shared.
+            match home.filter(|_| cwd == shared) {
+                Some(home) => home,
+                None => return Ok(row.cwd.clone()),
+            }
+        } else if row.cwd.is_empty() || cwd == shared || home.is_some_and(|home| cwd == home) {
+            self.launcher.private_folder(&row.session).await?
+        } else {
+            return Ok(row.cwd.clone());
+        };
+        let folder = folder.to_string_lossy().into_owned();
+        sqlx::query("UPDATE supervisor_pane_sessions SET cwd = ?, updated_at = ? WHERE session = ?")
+            .bind(&folder)
+            .bind(now_text((self.clock)()))
+            .bind(&row.session)
+            .execute(&self.pool)
+            .await?;
+        Ok(folder)
+    }
+
     /// Whether a turn of `session` is live in the turn registry.
     fn turn_runs(&self, session: &str) -> bool {
         let key = pane_tools::session_scope(session).channel_key;
@@ -1221,7 +1276,7 @@ impl PaneSessions {
             .told_dialogs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key)
+            .insert(key.clone())
         {
             return Ok(());
         }
@@ -1236,8 +1291,15 @@ impl PaneSessions {
                 row.title
             ),
         );
-        crate::owner_alert::notify_owner(&self.pool, &self.owner_session, &text)
-            .await
+        let told = crate::owner_alert::notify_owner(&self.pool, &self.owner_session, &text).await;
+        if !matches!(told, Ok(true)) {
+            // Not taken (or not stored): the next look at the pane tells it again.
+            self.told_dialogs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        }
+        told.map(|_| ())
             .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))
     }
 

@@ -166,6 +166,10 @@ impl PaneHost for AgentPanes {
         Ok(())
     }
 
+    fn check_isolated(&self, _agent: &str, _with_tools: bool) -> Result<(), PaneError> {
+        Ok(())
+    }
+
     /// The scripted host's harnesses stand for the installed agents.
     async fn agents(&self) -> Result<Vec<HarnessInfo>, PaneError> {
         self.host

@@ -48,6 +48,7 @@ import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
 import { ConfirmCloseTabDialog } from "./components/ConfirmCloseTabDialog";
+import { StopSupervisorDialog } from "./components/StopSupervisorDialog";
 import { TerminalLinkActions } from "./components/TerminalLinkActions";
 import { TerminalFileLinkActions } from "./components/TerminalFileLinkActions";
 import { Toaster, toast } from "./components/ui/sonner";
@@ -8050,6 +8051,7 @@ function WorkspaceApp({
   return (
     <div className="flex h-screen w-screen select-none overflow-hidden bg-background font-sans text-foreground">
       <Toaster />
+      <StopSupervisorDialog />
       {isNativeRuntime ? <BrowserAgentApprovalCard /> : null}
       {isNativeRuntime ? <VaultApprovalCard /> : null}
       <ShortcutHints

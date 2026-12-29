@@ -1,6 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { StopSupervisorDialog } from "../components/StopSupervisorDialog";
 import { confirmStopSupervisor, phoneSupervisorSession, STOP_SUPERVISOR_CONFIRM } from "./supervisorSession";
+
+afterEach(cleanup);
 
 describe("phoneSupervisorSession", () => {
   it("posts the owner's stop to the hosting computer's bot", async () => {
@@ -34,5 +38,37 @@ describe("confirmStopSupervisor", () => {
     const ask = vi.fn(async () => true);
     await expect(confirmStopSupervisor(ask, "ko")).resolves.toBe(true);
     expect(ask).toHaveBeenCalledExactlyOnceWith(STOP_SUPERVISOR_CONFIRM.ko);
+  });
+});
+
+describe("the stop question in the app's own dialog (D-04)", () => {
+  it("asks in the app's dialog, never the browser's, and stops only on its stop button", async () => {
+    const browserConfirm = vi.spyOn(window, "confirm");
+    render(<StopSupervisorDialog language="en" />);
+    let answer!: Promise<boolean>;
+    act(() => {
+      answer = confirmStopSupervisor(undefined, "en");
+    });
+    expect(screen.getByRole("dialog", { name: "Stop supervisor" }).textContent).toContain(STOP_SUPERVISOR_CONFIRM.en);
+    fireEvent.click(screen.getByRole("button", { name: "Stop supervisor" }));
+    await expect(answer).resolves.toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(browserConfirm).not.toHaveBeenCalled();
+  });
+
+  it("stops nothing on cancel or Escape", async () => {
+    render(<StopSupervisorDialog language="ko" />);
+    let first!: Promise<boolean>;
+    act(() => {
+      first = confirmStopSupervisor(undefined, "ko");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+    await expect(first).resolves.toBe(false);
+    let second!: Promise<boolean>;
+    act(() => {
+      second = confirmStopSupervisor(undefined, "ko");
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await expect(second).resolves.toBe(false);
   });
 });

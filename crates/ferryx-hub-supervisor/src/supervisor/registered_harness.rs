@@ -6,12 +6,14 @@
 //! pane agent's command line, except those that make the agent answer once and exit, which a
 //! pane cannot run. A profile that runs the owner's own command
 //! reports no turns, so it cannot be a supervisor session: choosing it is refused by name.
+//! The key and the arguments are the owner's own: only his sessions run a registered harness. A
+//! channel, person or webhook session that names one is refused with the reason (R2A-7).
 
 use std::collections::BTreeMap;
 
 use sqlx::SqlitePool;
 
-use super::pane_session::{SessionChoice, SessionError};
+use super::pane_session::{SessionChoice, SessionError, SessionKind};
 
 /// A registered harness that cannot run a supervisor session.
 pub const HARNESS_REFUSED: &str = "SUPERVISOR_HARNESS_REFUSED";
@@ -99,20 +101,30 @@ async fn profile(pool: &SqlitePool, id: &str) -> Result<Option<Profile>, Session
     ))
 }
 
-/// Refuses `choice` when it names a registered harness that cannot run a supervisor session.
-pub async fn check(pool: &SqlitePool, choice: &SessionChoice) -> Result<(), SessionError> {
-    resolve_with(pool, choice, |_| None).await.map(|_| ())
+/// Refuses `choice` when it names a registered harness that cannot run a supervisor session of
+/// `kind`.
+pub async fn check(
+    pool: &SqlitePool,
+    choice: &SessionChoice,
+    kind: SessionKind,
+) -> Result<(), SessionError> {
+    resolve_with(pool, choice, kind, |_| None).await.map(|_| ())
 }
 
-/// What `choice` launches: a registered harness's pane agent, model and key, or the choice as it
-/// is when it names no registered harness.
-pub async fn resolve(pool: &SqlitePool, choice: &SessionChoice) -> Result<Resolved, SessionError> {
-    resolve_with(pool, choice, |name| crate::hub_env::var(name).ok()).await
+/// What `choice` launches for a session of `kind`: a registered harness's pane agent, model and
+/// key, or the choice as it is when it names no registered harness.
+pub async fn resolve(
+    pool: &SqlitePool,
+    choice: &SessionChoice,
+    kind: SessionKind,
+) -> Result<Resolved, SessionError> {
+    resolve_with(pool, choice, kind, |name| crate::hub_env::var(name).ok()).await
 }
 
 async fn resolve_with(
     pool: &SqlitePool,
     choice: &SessionChoice,
+    kind: SessionKind,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Resolved, SessionError> {
     let Some(profile) = profile(pool, &choice.agent).await? else {
@@ -149,6 +161,23 @@ async fn resolve_with(
                 &format!(
                     "The registered harness '{}' runs its own command ({}) and reports no turns, so it cannot run a supervisor session. Pick an agent that reports turns (maho, claude, codex, opencode).",
                     profile.name, profile.command
+                ),
+            ),
+        ));
+    }
+    if kind != SessionKind::Owner {
+        return Err(SessionError::new(
+            HARNESS_REFUSED,
+            crate::locale::text(
+                &format!(
+                    "등록된 하네스 '{}'은(는) 소유자 자신의 키와 인수로 실행되므로 소유자의 세션만 맡을 수 있습니다. 이 {} 세션에는 등록하지 않은 에이전트(예: maho)를 고르세요.",
+                    profile.name,
+                    kind.as_str()
+                ),
+                &format!(
+                    "The registered harness '{}' runs with the owner's own key and arguments, so only the owner's sessions run it. Pick an agent that is not registered (such as maho) for this {} session.",
+                    profile.name,
+                    kind.as_str()
                 ),
             ),
         ));
@@ -236,7 +265,7 @@ mod tests {
             None,
         )
         .await;
-        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), |name| {
+        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), SessionKind::Owner, |name| {
             (name == "FX_TEST_KEY").then(|| "secret-value".to_owned())
         })
         .await
@@ -252,7 +281,7 @@ mod tests {
             model: Some("sonnet-test".into()),
             ..SessionChoice::agent("work-claude")
         };
-        let resolved = resolve_with(&pool, &chosen, |_| None).await.unwrap();
+        let resolved = resolve_with(&pool, &chosen, SessionKind::Owner, |_| None).await.unwrap();
         assert_eq!(
             resolved.model.as_deref(),
             Some("sonnet-test"),
@@ -263,7 +292,7 @@ mod tests {
             "no key on this computer, none handed over"
         );
 
-        let refused = check(&pool, &SessionChoice::agent("mine"))
+        let refused = check(&pool, &SessionChoice::agent("mine"), SessionKind::Owner)
             .await
             .unwrap_err();
         assert_eq!(refused.code, HARNESS_REFUSED);
@@ -278,7 +307,7 @@ mod tests {
             refused.message
         );
 
-        let plain = resolve(&pool, &SessionChoice::agent("codex"))
+        let plain = resolve(&pool, &SessionChoice::agent("codex"), SessionKind::Owner)
             .await
             .unwrap();
         assert_eq!(plain.agent, "codex");
@@ -302,7 +331,7 @@ mod tests {
             None,
         )
         .await;
-        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), |_| None)
+        let resolved = resolve_with(&pool, &SessionChoice::agent("work-claude"), SessionKind::Owner, |_| None)
             .await
             .unwrap();
         assert_eq!(resolved.args, ["--add-dir", "/srv/shared", "--verbose"]);

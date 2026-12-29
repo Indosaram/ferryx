@@ -62,7 +62,9 @@ if (args.detach) {
     console.error('--detach needs a Linux user systemd; run without it in a terminal that stays open');
     process.exit(2);
   }
-  const unit = `ferryx-pane-e2e-${Date.now()}`;
+  // Not `ferryx*`: the daemon takes every `ferryx*.service` unit as its own (own_unit in
+  // supervisor_peer.rs) and would stop this run with itself.
+  const unit = `spsqa-pane-e2e-${Date.now()}`;
   const log = join(work, `${unit}.log`);
   const argv = process.argv.slice(1).filter((word) => word !== '--detach');
   const started = Bun.spawnSync(['systemd-run', '--user', `--unit=${unit}`, `--working-directory=${process.cwd()}`, `--setenv=PATH=${process.env.PATH}`, '-p', `StandardOutput=file:${log}`, '-p', `StandardError=file:${log}`, process.execPath, ...argv], { stderr: 'inherit' });

@@ -48,6 +48,10 @@ pub struct AgentLaunchCapabilityRecord {
     pub read_only: AgentCapabilityEntry,
     /// Starts the agent in a folder the hub made without its first-run question about it.
     pub trust_folder: AgentCapabilityEntry,
+    /// Starts the agent with none of the owner's own configuration beyond its login.
+    pub isolated: AgentCapabilityEntry,
+    /// [`Self::isolated`] keeps the launch's own MCP servers.
+    pub isolated_with_mcp: AgentCapabilityEntry,
 }
 
 /// The launch capabilities observed for `agent_id` (an id, alias or command name), from the
@@ -66,6 +70,8 @@ pub fn launch_capability_for_agent(agent_id: &str) -> Option<AgentLaunchCapabili
         instructions: entry(&observed.instructions),
         read_only: entry(&observed.read_only),
         trust_folder: entry(&observed.trust_folder),
+        isolated: entry(&observed.isolated),
+        isolated_with_mcp: entry(&observed.isolated_with_mcp),
     })
 }
 
@@ -90,7 +96,8 @@ fn filled(argv: &[String], placeholder: &str, value: String) -> Vec<String> {
 /// An agent without a capability record, and any request the record does not mark supported,
 /// is refused with [`AGENT_LAUNCH_UNSUPPORTED`].
 ///
-/// A folder the hub made ([`HubPaneEnv::trust_folder`]) is trusted for this run first.
+/// The hub's own asks ([`HubPaneEnv::isolated`], [`HubPaneEnv::trust_folder`]) come first. An
+/// isolated launch ignores the folder's project files altogether, so it needs no folder trust.
 pub fn translate_launch_profile(
     agent_id: &str,
     profile: &LaunchProfile,
@@ -101,7 +108,17 @@ pub fn translate_launch_profile(
     validate_profile_env(&profile.env)?;
     validate_hub_env(&profile.hub_env)?;
     let mut args = Vec::new();
-    if profile.hub_env.trust_folder {
+    if profile.hub_env.isolated {
+        let entry = if profile.mcp_servers.is_empty() {
+            &capability.isolated
+        } else {
+            &capability.isolated_with_mcp
+        };
+        if !entry.supported {
+            return Err(AGENT_LAUNCH_UNSUPPORTED);
+        }
+        args.extend(entry.argv.iter().cloned());
+    } else if profile.hub_env.trust_folder {
         if !capability.trust_folder.supported {
             return Err(AGENT_LAUNCH_UNSUPPORTED);
         }

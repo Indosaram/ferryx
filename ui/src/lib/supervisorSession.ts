@@ -19,12 +19,47 @@ export const STOP_SUPERVISOR_CONFIRM: Readonly<Record<MailLanguage, string>> = {
   ko: "수퍼바이저를 중지할까요? 진행 중인 작업이 멈추고 pane이 닫힙니다. 다시 시작하거나 메시지를 보낼 때까지 중지된 상태로 남습니다.",
 };
 
-/** `window.confirm` answers at once in a browser and with a promise under the Tauri dialog plugin. */
+/** A stop the owner is being asked about in the app's own dialog (`StopSupervisorDialog`). */
+export type StopSupervisorQuestion = { readonly message: string; readonly answer: (stop: boolean) => void };
+
+let question: StopSupervisorQuestion | null = null;
+const listeners = new Set<() => void>();
+
+function setQuestion(next: StopSupervisorQuestion | null): void {
+  question = next;
+  for (const listener of listeners) listener();
+}
+
+/** The question `StopSupervisorDialog` shows, for `useSyncExternalStore`. */
+export const stopSupervisorQuestion = {
+  subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  },
+  current: (): StopSupervisorQuestion | null => question,
+};
+
+/** Asks in the app's own dialog; a question still open is answered "no" when a new one comes. */
+export function askInApp(message: string): Promise<boolean> {
+  if (listeners.size === 0) throw new Error("no StopSupervisorDialog is mounted to ask the owner");
+  question?.answer(false);
+  return new Promise<boolean>((resolve) => {
+    const asked: StopSupervisorQuestion = {
+      message,
+      answer: (stop) => {
+        if (question === asked) setQuestion(null);
+        resolve(stop);
+      },
+    };
+    setQuestion(asked);
+  });
+}
+
 export async function confirmStopSupervisor(
-  confirm: (message: string) => boolean | Promise<boolean> = (message) => window.confirm(message),
+  confirm: (message: string) => Promise<boolean> = askInApp,
   language: MailLanguage = resolveMailLanguage(),
 ): Promise<boolean> {
-  return Boolean(await confirm(STOP_SUPERVISOR_CONFIRM[language]));
+  return confirm(STOP_SUPERVISOR_CONFIRM[language]);
 }
 
 /** The desktop: the owner socket, for the bot this computer hosts (`supervisorId` absent). */

@@ -2,6 +2,7 @@ import { ChevronDown, LoaderCircle, MailPlus, Plus } from "lucide-react";
 import { turnWithoutHubContext } from "../lib/hubContext";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "../components/ui/sonner";
+import { StopSupervisorDialog } from "../components/StopSupervisorDialog";
 import { createCoalescedRunner } from "./coalescedRunner";
 import {
   createEndpointRefreshController,
@@ -9741,6 +9742,7 @@ export const RemoteHostConnection: React.FC<{
     <SessionMuteContext.Provider value={sessionMute}>
     <div className="flex h-[100dvh] min-h-0 min-w-0 flex-col overflow-hidden remote-app-root bg-background text-foreground" style={visualViewportBox ? { position: "fixed", insetInline: 0, top: visualViewportBox.top, height: visualViewportBox.height } : undefined}>
       <Toaster />
+      <StopSupervisorDialog />
       {dueSendPrompt(localMailShown, pairedMail?.takesSchedules ? pairedMail : null)}
       {showPhoneHome ? (
         <PhoneHomeView

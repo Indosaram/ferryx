@@ -210,6 +210,22 @@
         "--approve"
       ],
       "evidence": "maho 2026.12.25 on omarchy (2026-12-29): interactive launch with --append-system-prompt and --mcp-config in an untrusted folder holding .omo/omo.jsonc showed 'Trust project folder?' without the flag and no dialog with --approve; trust.json stayed absent (the trust holds for that run only, nothing is recorded)"
+    },
+    "isolated": {
+      "supported": true,
+      "argv": [
+        "--no-approve",
+        "--no-mcp",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates"
+      ],
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): with a test server in the agent dir's global mcp.json, a pane launched with --mcp-config alone started and called the owner's global server (marker 'started started called'; also with --no-extensions); with --no-mcp no global server started and no project-folder dialog came up"
+    },
+    "isolatedWithMcp": {
+      "supported": false,
+      "argv": [],
+      "evidence": "maho 2026.12.25 on omarchy (2026-12-29): --no-mcp also removes the --mcp-config flag ('Error: Unknown option: --mcp-config'), and no other launch flag keeps the launch MCP servers while dropping the global mcp.json; a private agent dir would split the login, whose auth.json is replaced by rename on every token refresh"
     }
   }
 }
