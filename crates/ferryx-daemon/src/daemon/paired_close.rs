@@ -365,6 +365,12 @@ impl DaemonSessionService {
 
     /// Takes the sessions that are being closed out of a session list.
     pub(crate) async fn hide_closing_sessions(&self, sessions: &mut Vec<String>) {
+        // Only a pane of another machine has a pending close. The first output of many panes asks
+        // for as many lists at once, and each read of the file would hold a thread.
+        let own = |id: &String| self.terminal_service.get_session(id).is_some();
+        if sessions.iter().all(own) {
+            return;
+        }
         let intents = self.close_intents().await;
         sessions.retain(|id| !intents.iter().any(|intent| intent.names(id)));
     }
