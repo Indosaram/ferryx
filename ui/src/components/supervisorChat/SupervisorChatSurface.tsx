@@ -100,6 +100,9 @@ export type ChatFeedEntry = {
 
 const EMPTY_FEED: readonly ChatFeedEntry[] = [];
 
+/** The session each bot's chat showed last, so returning to it keeps the place. */
+const lastSession = new Map<string, string>();
+
 export function SupervisorChatSurface({
   client,
   variant,
@@ -129,7 +132,8 @@ export function SupervisorChatSurface({
   const clicked = useSupervisorChatLink();
   const threadId = clicked ?? routed;
   const linked = threadId?.startsWith("pane:") ? threadId.slice(5).split("/") : null;
-  const [selected, setSelected] = useState(linked?.[0] ?? DEFAULT_PANE_SESSION);
+  const [selected, setSelected] = useState(linked?.[0] ?? lastSession.get(client.botId ?? "default") ?? DEFAULT_PANE_SESSION);
+  useEffect(() => void lastSession.set(client.botId ?? "default", selected), [client.botId, selected]);
   const [focusRequest, setFocusRequest] = useState(linked?.[1] ?? null);
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
   const [error, setError] = useState<string | null>(null);

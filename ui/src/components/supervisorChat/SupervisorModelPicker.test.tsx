@@ -1,0 +1,37 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+
+import { SupervisorModelPicker, type PickerHarness } from "./SupervisorModelPicker";
+
+afterEach(cleanup);
+
+const harnesses: readonly PickerHarness[] = [
+  {
+    id: "omo", label: "omo", logo: "omo", available: true, unavailableReason: null, defaultModel: "a/one", permissionModes: [],
+    models: [{ id: "a/one", name: "a/one", efforts: ["low", "high"] }, { id: "b/two", name: "b/two" }],
+  },
+  { id: "codex", label: "Codex", logo: "codex", available: false, unavailableReason: "Codex is not installed", defaultModel: null, models: [], permissionModes: [] },
+];
+
+function picker(onSelect = vi.fn()) {
+  render(
+    <SupervisorModelPicker
+      harnesses={harnesses} selectedHarnessId="omo" selectedModelId="a/one" onSelect={onSelect} effort="low"
+      onEffortChange={vi.fn()} notice={null} favorites={[]} onToggleFavorite={vi.fn()} mobile={false}
+    />,
+  );
+  return onSelect;
+}
+
+it("searches the models of every harness and picks one with the keys", () => {
+  const onSelect = picker();
+  const search = screen.getByRole("textbox", { name: "Search models" });
+  fireEvent.change(search, { target: { value: "two" } });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(onSelect).toHaveBeenCalledWith("omo", "b/two");
+});
+
+it("says why a harness cannot run", () => {
+  picker();
+  expect(document.body.innerHTML).toContain("Codex is not installed");
+});
