@@ -815,7 +815,7 @@ mod tests {
                 options: vec!["Allow".into(), "Deny".into()],
                 screen_revision: None,
             },
-            recommended_index: 1,
+            recommended_index: Some(1),
             reason: "non-local database".into(),
             created_at_ms: 3,
         };
@@ -1065,7 +1065,7 @@ mod tests {
                 options: Vec::new(),
                 screen_revision: None,
             },
-            recommended_index: 0,
+            recommended_index: Some(0),
             reason: "r".into(),
             created_at_ms: 1,
         };
@@ -1258,7 +1258,7 @@ mod tests {
                 blocking: false,
                 secret_meta: None,
             },
-            recommended_index: 0,
+            recommended_index: Some(0),
             reason: "needs owner".into(),
             created_at_ms: 1,
         }];

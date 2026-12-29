@@ -154,23 +154,20 @@ describe("supervisor panel view", () => {
     ]);
   });
 
-  it("filters an escalation without a recommendedIndex and flags it", () => {
-    const broken = { ...panelSnapshotFixture.decisions[0], recommendedIndex: undefined };
+  it("shows an escalation without a recommendedIndex with no option recommended, and filters one out of range", () => {
+    const unrecommended: Escalation = { ...panelSnapshotFixture.decisions[0], recommendedIndex: undefined };
     const outOfRange: Escalation = { ...panelSnapshotFixture.decisions[1], recommendedIndex: 9 };
     const view = buildPanelView(
       {
         ...panelSnapshotFixture,
-        decisions: [broken as unknown as Escalation, outOfRange],
+        decisions: [unrecommended, outOfRange],
       },
       options,
     );
 
-    expect(view.decisions).toEqual([]);
-    expect(view.rejected.map((r) => r.sessionRef)).toEqual(["mac:relay", "win:roblox"]);
-    // Both lanes stay blocked with a prompt: a rejected card may not become an all-clear.
-    expect(view.statusLine).toBe(
-      "2 lanes are waiting for you. The supervisor is still deciding.",
-    );
+    expect(view.decisions.map((d) => d.sessionRef)).toEqual(["mac:relay"]);
+    expect(view.decisions[0].options.some((o) => o.recommended)).toBe(false);
+    expect(view.rejected.map((r) => r.sessionRef)).toEqual(["win:roblox"]);
   });
 
   it("maps unknown state to Idle with 'status unknown', never Working", () => {

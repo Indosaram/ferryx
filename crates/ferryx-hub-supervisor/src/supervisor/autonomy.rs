@@ -40,21 +40,24 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// The option of a spend offer that declines it, recommended on the owner's card; the first one
-/// when none reads as a refusal.
-fn decline_index(options: &[String]) -> usize {
-    options
-        .iter()
-        .position(|option| {
-            let option = option.trim().to_lowercase();
-            option == "no"
-                || option.starts_with("no,")
-                || option.starts_with("no ")
-                || ["cancel", "decline", "don't", "do not", "not now", "skip", "stop", "아니", "취소"]
-                    .iter()
-                    .any(|word| option.contains(word))
-        })
-        .unwrap_or(0)
+/// The option of a spend offer that declines it, recommended on the owner's card: one that
+/// starts with a refusal and does not itself offer to spend. `None` when no option reads so:
+/// the card then recommends nothing.
+fn decline_index(options: &[String]) -> Option<usize> {
+    const REFUSALS: [&str; 9] = [
+        "no", "cancel", "decline", "don't", "do not", "not now", "stop", "아니", "취소",
+    ];
+    options.iter().position(|option| {
+        let lowered = option.trim().to_lowercase();
+        let refuses = REFUSALS.iter().any(|refusal| {
+            lowered.strip_prefix(refusal).is_some_and(|rest| {
+                // A whole word: "no" is not "now" or "note".
+                rest.chars().next().is_none_or(|next| !next.is_alphanumeric())
+            })
+        });
+        let offers = crate::spend_guard::spend_offer(&serde_json::json!({ "title": option }));
+        refuses && offers.is_none()
+    })
 }
 
 /// Undo-handle kind of an autonomous answer: the undo restores the decision card.
@@ -1088,14 +1091,14 @@ impl Autonomy {
         &self,
         session: &FleetSession,
         prompt: &PendingPrompt,
-        recommended_index: usize,
+        recommended_index: impl Into<Option<usize>>,
         reason: String,
     ) {
         let last = prompt.options.len().saturating_sub(1);
         let escalation = Escalation {
             session_ref: session.session_ref.clone(),
             prompt: prompt.clone(),
-            recommended_index: recommended_index.min(last),
+            recommended_index: recommended_index.into().map(|index| index.min(last)),
             reason,
             created_at_ms: now_ms(),
         };

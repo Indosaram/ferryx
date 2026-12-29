@@ -357,7 +357,7 @@ async fn an_unseen_question_becomes_a_published_decision_with_a_recommendation()
         .await
         .unwrap();
     assert_eq!(open.len(), 1);
-    assert!(open[0].recommended_index < 2);
+    assert!(open[0].recommended_index.is_some_and(|index| index < 2));
     assert!(!open[0].reason.is_empty());
     assert_eq!(fixture.frames.count("decision mac:s1 open"), 1);
     assert!(fixture.control.calls().is_empty(), "nothing was answered");
@@ -553,7 +553,7 @@ async fn pause_stops_autonomous_answers_but_the_card_still_appears() {
         .await
         .unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].recommended_index, 1);
+    assert_eq!(open[0].recommended_index, Some(1));
     let gate = fixture.autonomy.gate();
     let refused = gate
         .allow(
@@ -862,7 +862,7 @@ async fn undoing_an_autonomous_answer_restores_the_decision_card_without_a_secon
     assert_eq!(open.len(), 1, "the item is pending again");
     assert_eq!(open[0].prompt.prompt_id, "p4");
     assert_eq!(open[0].prompt.screen_revision.as_deref(), Some("rev-p4"));
-    assert_eq!(open[0].recommended_index, 1);
+    assert_eq!(open[0].recommended_index, Some(1));
     assert!(
         open[0].reason.contains("You chose pnpm the last 3 times"),
         "{}",
@@ -1045,7 +1045,7 @@ fn recovery_escalation(session_ref: &SessionRef) -> Escalation {
             options: vec!["Restart it again".to_owned(), "Leave it".to_owned()],
             screen_revision: None,
         },
-        recommended_index: 0,
+        recommended_index: Some(0),
         reason: "restarted once, stalled again".to_owned(),
         created_at_ms: 5,
     }
@@ -1257,7 +1257,7 @@ async fn a_low_confidence_verdict_escalates_with_the_engine_choice_as_recommenda
         .await
         .unwrap();
     assert_eq!(open.len(), 1);
-    assert_eq!(open[0].recommended_index, 1);
+    assert_eq!(open[0].recommended_index, Some(1));
     assert!(
         open[0].reason.contains("probably bun"),
         "{}",
@@ -1483,8 +1483,8 @@ async fn a_verdict_naming_an_option_that_does_not_exist_escalates() {
         .unwrap();
     // No recommendation from an index that is not an option.
     assert!(
-        open[0].recommended_index < 2,
-        "{}",
+        open[0].recommended_index.is_some_and(|index| index < 2),
+        "{:?}",
         open[0].recommended_index
     );
 }
@@ -1531,7 +1531,7 @@ async fn a_degraded_engine_escalates_every_prompt_including_learned_ones() {
         open[0].reason
     );
     // The learned recommendation still travels with the card.
-    assert_eq!(open[0].recommended_index, 1);
+    assert_eq!(open[0].recommended_index, Some(1));
 }
 
 #[tokio::test]
@@ -1821,7 +1821,42 @@ async fn a_spend_offer_in_the_owners_own_pane_is_his_decision_never_stopped_or_a
         let open = fixture.autonomy.escalation_source().pending().await.unwrap();
         assert_eq!(open.len(), 1, "{open:?}");
         assert_eq!(open[0].prompt.prompt_id, "p4");
-        assert_eq!(open[0].recommended_index, 1, "the card recommends No");
+        assert_eq!(open[0].recommended_index, Some(1), "the card recommends No");
         assert_eq!(spend_offers(&fixture.pool).await, 0, "his own pane is not fenced");
     }
+}
+
+/// A spend offer in his own pane recommends only an option that starts by refusing and does not
+/// itself spend; without one the card recommends nothing, so no one-tap answer can pick a
+/// spending option.
+#[tokio::test]
+async fn a_spend_card_recommends_only_a_real_refusal_or_nothing() {
+    let cases: [(&[&str], Option<usize>); 4] = [
+        (&["Continue without stopping", "Buy credits"], None),
+        (&["Skip the wait and buy credits", "Cancel"], Some(1)),
+        (&["Yes, purchase credits", "Not now"], Some(1)),
+        (&["No, buy credits instead", "Purchase credits"], None),
+    ];
+    for (options, recommended) in cases {
+        let fixture = fixture().await;
+        let prompt = PendingPrompt {
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+            ..question("p1", "Your quota is used up. Purchase credits to continue?", None)
+        };
+        fixture.autonomy.observe(&session(Some(prompt))).await;
+        let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+        assert_eq!(open.len(), 1, "{options:?}");
+        assert_eq!(open[0].recommended_index, recommended, "{options:?}");
+        let calls = fixture.control.calls();
+        assert!(calls.iter().all(|call| !call.starts_with("answer")), "{calls:?}");
+    }
+    let card = serde_json::to_value(Escalation {
+        session_ref: SessionRef::new("mac", "s1"),
+        prompt: question("p1", "Buy?", None),
+        recommended_index: None,
+        reason: "yours".to_owned(),
+        created_at_ms: 1,
+    })
+    .unwrap();
+    assert!(card.get("recommendedIndex").is_none(), "{card}");
 }
