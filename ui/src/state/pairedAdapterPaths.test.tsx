@@ -47,16 +47,18 @@ const RELAY = "https://relay.example";
 const HOST = remoteHostKey(RELAY, MACHINE);
 const GENERATION = "3";
 const PROXY_PREFIX = "daemon-session:";
+const REQUEST = "00000000-0000-4000-8000-000000000001";
 const project: RegisteredProject = {
   workspaceId: `daemon:${"b".repeat(64)}`, repoRoot: "/home/test/app",
   target: { kind: "pairedDaemon", hostId: HOST }, remoteWorkspaceId: "project-a",
 };
 
-type OwnerRow = { sessionId: string; running: boolean; continuity?: PaneContinuity };
+type OwnerRow = { sessionId: string; running: boolean; daemonEpoch?: string; continuity?: PaneContinuity };
 
 /** The owner machine behind the native commands; it does not answer while `gate` is pending. */
 function ownerMachine(rows: OwnerRow[] = []) {
   let waiting: (() => void)[] = [];
+  let layoutPolls: (() => void)[] = [];
   const owner = {
     rows, gate: Promise.resolve(), kinds: [] as string[], restored: [] as string[],
     view: { workspaceId: "project-a", revision: 1, worktreeOrder: ["main", "wt:a"], marks: [] as PaneMark[] },
@@ -66,8 +68,19 @@ function ownerMachine(rows: OwnerRow[] = []) {
     /** What a session list waits for, or fails with. */
     beforeListing: async (): Promise<void> => {},
     completeness: "complete", restoresPanes: true, exitCode: 1,
+    /** What the question about one session waits for, or fails with. */
+    beforeRecord: async (_sessionId: string): Promise<void> => {},
+    /** Stores another desktop's document and answers the polls for a newer one. */
+    publish: (tabs: SharedLayout["tabs"]): void => {
+      owner.layout = { ...owner.layout, revision: owner.layout.revision + 1, tabs };
+      const woken = layoutPolls;
+      layoutPolls = [];
+      for (const wake of woken) wake();
+    },
   };
-  const target = (sessionId: string) => ({ machineId: MACHINE, daemonEpoch: "7", sessionId });
+  const target = (sessionId: string) => ({
+    machineId: MACHINE, daemonEpoch: owner.rows.find((row) => row.sessionId === sessionId)?.daemonEpoch ?? "7", sessionId,
+  });
   const rowOf = ({ sessionId, running, continuity }: OwnerRow) => ({
     target: target(sessionId), workspaceId: "project-a", worktree: null, cwd: "/home/test/app", cols: 120, rows: 36,
     running, providerSession: null, startSequence: "0", endSequence: "0", ...(continuity ? { continuity } : {}),
@@ -94,12 +107,14 @@ function ownerMachine(rows: OwnerRow[] = []) {
           revision: "1", completeness: owner.completeness, unavailableWorkspaceIds: [], sessions: owner.rows.map(rowOf),
         } };
       case "session":
+        await owner.beforeRecord(operation.sessionId);
         return { kind: "session", data: {
           status: "exited", session: rowOf({ sessionId: operation.sessionId, running: false }), exit: { code: owner.exitCode, signal: null },
         } };
       case "layoutGet":
-        // Nothing changes the document again, so the poll for a newer one stays parked.
-        if (operation.afterRevision === owner.layout.revision) await new Promise<never>(() => {});
+        while (operation.afterRevision === owner.layout.revision) {
+          await new Promise<void>((wake) => { layoutPolls.push(wake); });
+        }
         return { kind: "layout", data: owner.layout };
       case "layoutPut":
         owner.layout = { ...owner.layout, revision: owner.layout.revision + 1, tabs: operation.tabs as SharedLayout["tabs"] };
@@ -245,6 +260,24 @@ it("follows a replaced pane, ends a held one and asks only once what the owner s
   expect(owner.kinds.filter((kind) => kind === "capabilities")).toHaveLength(1);
 });
 
+it("records a replacement without the epoch of the session it replaced", async () => {
+  const owner = ownerMachine([{ sessionId: "new", running: false, daemonEpoch: "8" }]);
+  const desktop = windowWith(paneOf("old", { daemonEpoch: "7", continuity: { state: "restoring", owned: true } }));
+  owner.beforeRecord = async (sessionId) => {
+    if (sessionId === "old") {
+      throw { machineError: { code: "SESSION_NOT_FOUND", message: "gone", retryable: false, requestId: REQUEST,
+        details: { replacementSessionId: "new" } }, ambiguous: false };
+    }
+  };
+  await followUnattachedPanes(desktop.context, HOST, () => [project]);
+  expect(desktop.pane("old")).toMatchObject({ ownerSessionId: "new", daemonEpoch: null, remoteConnectionState: "reconnecting" });
+
+  // The next check asks about the replacement under its own epoch.
+  owner.exitCode = 0;
+  await followUnattachedPanes(desktop.context, HOST, () => [project]);
+  expect(desktop.pane("old")).toBeUndefined();
+});
+
 it("offers Retry for a crashed agent once its owner's next start can resume it, and sends it there", async () => {
   const owner = ownerMachine();
   const desktop = windowWith(paneOf("agent", { lifecycle: "exited", continuity: { state: "none", owned: true, reason: "endedByOwner", mayReturn: true } }));
@@ -268,6 +301,7 @@ function desktopTakingSharedPane({ view = false } = {}) {
   let announce: (status: TerminalRemoteStatus) => void = () => undefined;
   const errors: unknown[] = [];
   let refresh = () => {};
+  let isDrawn = view;
   const context = {
     getState: () => state,
     dispatch: (_workspaceId: string, action: WorkspaceAction) => { state = workspaceReducer(state, action); refresh(); },
@@ -284,7 +318,7 @@ function desktopTakingSharedPane({ view = false } = {}) {
       project, state, getState: () => state, enabled: true, adapter: usePairedLayoutAdapter(project),
       dispatch: (action) => context.dispatch(project.workspaceId, action), onError: (error) => errors.push(error),
     });
-    return view && pane() ? (
+    return isDrawn && pane() ? (
       <TerminalPane
         session={pane()}
         active
@@ -294,6 +328,7 @@ function desktopTakingSharedPane({ view = false } = {}) {
   }
   const { unmount } = render(<Desktop />);
   return { context, errors, announce: (status: TerminalRemoteStatus) => announce(status), pane,
+    draw: () => act(() => { isDrawn = true; refresh(); }),
     close: () => { unmount(); stop(); } };
 }
 
@@ -327,13 +362,13 @@ describe("a pane of the shared layout without a proxy", () => {
   const notice = () => screen.getByTestId("terminal-pane-overlay");
 
   /** Shows the pane; the terminal view may also ask for things that are not the owner's. */
-  function show(owner: ReturnType<typeof ownerMachine>, leaf: object = {}) {
+  function show(owner: ReturnType<typeof ownerMachine>, leaf: object = {}, view = true) {
     owner.layout.tabs = sharedPane.map((tab) => ({ ...tab, paneTree: { ...tab.paneTree, ...leaf } }) as typeof tab);
     const answer = native.invoke.getMockImplementation()!;
     const answered = ["paired_host_operation", "cmd_paired_terminal_reattach", "cmd_terminal_describe"];
     native.invoke.mockImplementation(async (command: string, args: unknown) =>
       answered.includes(command) ? answer(command, args) : undefined);
-    return desktopTakingSharedPane({ view: true });
+    return desktopTakingSharedPane({ view });
   }
 
   it.each([
@@ -408,6 +443,64 @@ describe("a pane of the shared layout without a proxy", () => {
     await advance(1_000);
     expect(desktop.pane()).toMatchObject({ lifecycle: "exited", continuity: { reason: "endedByOwner" } });
     expect(notice()).toHaveTextContent("Remote session ended");
+    desktop.close();
+  });
+
+  /**
+   * Adopts `pty-1` at epoch 7; the owner then restarts, and its document names `pty-2` of epoch 8. The
+   * view is drawn after that: how a live terminal attaches is not the subject here.
+   */
+  async function restartOwner(owner: ReturnType<typeof ownerMachine>, leaf: object) {
+    const desktop = show(owner, leaf, false);
+    await advance(1_000);
+    expect(desktop.pane()).toMatchObject({ backendSessionId: `${PROXY_PREFIX}pty-1`, daemonEpoch: "7" });
+    owner.rows = [{ sessionId: "pty-2", running: false, daemonEpoch: "8" }];
+    await act(async () => {
+      owner.publish(sharedPane.map((tab) => ({ ...tab, paneTree: { ...tab.paneTree, ...leaf, backendSessionId: "pty-2" } }) as typeof tab));
+    });
+    await advance(1_000);
+    desktop.draw();
+    return desktop;
+  }
+  const agentLeaf = { agentType: "claude", providerSession: { key: "session_id", id: "conversation" } };
+
+  it.each([
+    ["crashed agent", 1, "at once"], ["crashed agent", 1, "after Retry"],
+    ["finished shell", 0, "at once"], ["finished shell", 0, "after Retry"],
+  ] as const)("reads the end of a %s (code %i) %s when its owner restarted it under another epoch", async (_what, exitCode, how) => {
+    const owner = ownerMachine([{ sessionId: "pty-1", running: true }]);
+    owner.exitCode = exitCode;
+    if (how === "after Retry") owner.beforeRecord = async () => { throw { code: "TIMEOUT", message: "TIMEOUT" }; };
+    const desktop = await restartOwner(owner, exitCode === 1 ? agentLeaf : {});
+
+    if (how === "after Retry") {
+      // Never the new id under the old epoch, and no proxy of the new session is claimed.
+      expect(desktop.pane()).toMatchObject({ ownerSessionId: "pty-2", daemonEpoch: null, remoteConnectionState: "reconnecting" });
+      await advance(11_000);
+      expect(notice()).toHaveTextContent("The machine isn't answering yet.");
+      owner.beforeRecord = async () => {};
+      fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" }));
+      await advance(0);
+    }
+    if (exitCode === 0) {
+      expect(desktop.pane()).toBeUndefined();
+      expect(desktop.context.getState().layout.tabs).toEqual([]);
+    } else {
+      expect(desktop.pane()).toMatchObject({ lifecycle: "exited", ownerSessionId: "pty-2", continuity: { reason: "endedByOwner" } });
+      expect(notice()).toHaveTextContent("Remote session ended");
+      expect(collectAutoResumeCandidates(desktop.context.getState())).toEqual([]);
+    }
+    desktop.close();
+  });
+
+  it("follows the restored session, with its epoch, once it runs", async () => {
+    const owner = ownerMachine([{ sessionId: "pty-1", running: true }]);
+    owner.beforeRecord = async () => { throw { code: "TIMEOUT", message: "TIMEOUT" }; };
+    const desktop = await restartOwner(owner, {});
+    owner.rows = [{ sessionId: "pty-2", running: true, daemonEpoch: "8" }];
+    fireEvent.focus(window);
+    await advance(1_000);
+    expect(desktop.pane()).toMatchObject({ backendSessionId: `${PROXY_PREFIX}pty-2`, ownerSessionId: "pty-2", daemonEpoch: "8" });
     desktop.close();
   });
 

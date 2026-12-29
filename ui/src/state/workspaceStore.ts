@@ -1191,8 +1191,8 @@ export type WorkspaceAction =
       sessionId: string;
       backendSessionId: string | null;
       continuity: import("../lib/types").PaneContinuity | null;
-      /** The paired owner's id of the session; absent for a local pane. */
-      ownerSessionId?: string;
+      /** The paired owner's session the pane belongs to; absent for a local pane. */
+      owner?: import("../lib/types").OwnerSessionRef;
       reconnecting: boolean;
       /** The owner keeps the pane but has no process for it. */
       ended?: boolean;
@@ -5900,11 +5900,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "PANE_CONTINUITY": {
       const session = state.sessions[action.sessionId];
       if (!session || session.backendSessionId !== action.backendSessionId) return state;
-      // The owner's own id is recorded, so the next answer is about the session it holds now.
+      // The owner's own session is recorded, so the next answer is about the session it holds now.
       return { ...state, sessions: { ...state.sessions, [session.id]: {
         ...session,
         continuity: action.continuity,
-        ...(action.ownerSessionId ? { ownerSessionId: action.ownerSessionId } : {}),
+        ...(action.owner ? { ownerSessionId: action.owner.sessionId, daemonEpoch: action.owner.daemonEpoch } : {}),
         ...(action.reconnecting
           ? { remoteConnectionState: "reconnecting" as const, recoveryState: null, backendUnavailableReason: null }
           : {}),

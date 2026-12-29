@@ -341,7 +341,7 @@ it.each([
     const outcome = await settleLostPairedPane({
       getState: () => one.state(),
       dispatch: (_workspaceId, action) => one.update((state) => workspaceReducer(state, action)),
-    }, project, { sessionId: agent.id, backendSessionId: proxyOf("pty-lost"), ownerSessionId: "pty-lost" });
+    }, project, { sessionId: agent.id, backendSessionId: proxyOf("pty-lost"), owner: { sessionId: "pty-lost", daemonEpoch: null } });
     expect(outcome).toBe("lost");
   });
   expect(one.state().sessions[agent.id].lifecycle).toBe("exited");
@@ -408,7 +408,7 @@ it("takes the tab of a shell that ended normally off both desktops", async () =>
     await settleExitedPairedPane({
       getState: () => windows[0].state(),
       dispatch: (_workspaceId, action) => windows[0].update((state) => workspaceReducer(state, action)),
-    }, project, { sessionId: "local-pty-2", backendSessionId: proxyOf("pty-2"), ownerSessionId: "pty-2" });
+    }, project, { sessionId: "local-pty-2", backendSessionId: proxyOf("pty-2"), owner: { sessionId: "pty-2", daemonEpoch: null } });
   });
   await settle();
   expect(owner.stored().tabs.map((tab) => tab.id)).toEqual(["near"]);
@@ -430,7 +430,7 @@ const settleLoss = async (window: ReturnType<typeof desktop>, sessionId: string)
     await settleLostPairedPane({
       getState: () => window.state(),
       dispatch: (_workspaceId, action) => window.update((state) => workspaceReducer(state, action)),
-    }, project, { sessionId: `local-${sessionId}`, backendSessionId: proxyOf(sessionId), ownerSessionId: sessionId });
+    }, project, { sessionId: `local-${sessionId}`, backendSessionId: proxyOf(sessionId), owner: { sessionId, daemonEpoch: null } });
   });
 };
 

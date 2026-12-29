@@ -442,9 +442,15 @@ export type TerminalSession = {
   setupCommand?: string;
   /** Transient: the owning daemon's continuity record of this pane, from its session row. Never persisted. */
   continuity?: PaneContinuity | null;
-  /** The owner's session id behind a paired proxy, kept so a pane lost across a restart can be found. */
+  /**
+   * The owner's session id behind a paired proxy, kept so a pane lost across a restart can be found.
+   * `daemonEpoch` is that session's epoch: whoever writes one of the two writes the other.
+   */
   ownerSessionId?: string | null;
 };
+
+/** A session of a paired owner. Its id means nothing under another session's epoch; null is unknown. */
+export type OwnerSessionRef = { sessionId: string; daemonEpoch: string | null };
 
 export type TerminalTab = {
   kind?: "terminal";

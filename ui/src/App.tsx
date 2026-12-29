@@ -3310,8 +3310,7 @@ function WorkspaceApp({
             {
               sessionId,
               backendSessionId: captured.backendSessionId,
-              ownerSessionId: target && "machineId" in target ? target.sessionId : null,
-              daemonEpoch: captured.daemonEpoch,
+              owner: target && "machineId" in target ? target : null,
             },
           );
           if (outcome === "lost") {

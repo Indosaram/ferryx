@@ -729,15 +729,18 @@ describe("paired panes whose owner restores them", () => {
       b.stop();
     });
 
-    it.each(["announced", "reported"] as const)("closes the tab of a shell that ended normally on both, once the end is %s", async (how) => {
+    it.each(["announced", "checked", "reported"] as const)("closes the tab of a shell that ended normally on both, once the end is %s", async (how) => {
       const { shared, owner } = sharedOwner(async () => ({ status: "exited", session: ownerRow("remote-1", { running: false }), exit: { code: 0, signal: null } }));
       const { a, b } = await twoDesktops(owner);
 
       shared.rows = [];
       a.status({ state: "expired", failure: null });
-      if (how === "announced") b.panesChanged();
-      else b.status({ state: "expired", failure: null });
+      // One process is one desktop and shares its question about a pane; here both run in one, so
+      // the first has its answer before the second asks.
       await vi.advanceTimersByTimeAsync(0);
+      if (how === "announced") b.panesChanged();
+      if (how === "reported") b.status({ state: "expired", failure: null });
+      await vi.advanceTimersByTimeAsync(how === "checked" ? PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS : 0);
 
       for (const window of [a, b]) expect(window.pane()).toBeUndefined();
       a.stop();

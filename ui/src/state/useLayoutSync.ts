@@ -6,7 +6,7 @@ import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { mapLimit } from "../lib/mapLimit";
 import { isPaneEnded, NO_RECORD_REASON, onPaneContinuityGained, OWNER_ENDED_REASON, paneContinuitySupport, recordedEnd } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
-import { followOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
+import { followOwnerSession, movedToOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId, pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId } from "../lib/remoteProject";
 import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, onLocalPanesChanged, onPairedHostPanesChanged, pairedTerminalReattach, toIpcError } from "../lib/tauri";
@@ -401,14 +401,15 @@ export function useLayoutSync({
           getState: () => (stillCurrent() ? currentBase() : null),
           dispatch: (_workspaceId: string, action: WorkspaceAction) => dispatchRef.current(action),
         };
-        // Panes the document moved to another host session keep their frontend session.
+        // Panes the document moved to another host session keep their frontend session. None waits
+        // for another's answer.
         for (const [sessionId, hostSessionId] of moved) {
           if (!stillCurrent()) return;
           const row = rows.get(hostSessionId);
           const session = currentBase().sessions[sessionId];
-          if (!row || !session) continue;
-          if (row.running) {
-            await followOwnerSession(
+          if (!session) continue;
+          if (row?.running) {
+            void followOwnerSession(
               context,
               adapter,
               workspaceId,
@@ -416,8 +417,9 @@ export function useLayoutSync({
               row,
             ).catch((error) => errorRef.current?.(error));
           } else if (session.backendSessionId) {
-            await readListedPane(context, adapter, project,
-              { sessionId, backendSessionId: session.backendSessionId, ownerSessionId: hostSessionId }, listed);
+            void readListedPane(context, adapter, project, { sessionId, backendSessionId: session.backendSessionId,
+              owner: row?.target ?? { sessionId: hostSessionId, daemonEpoch: null } }, listed)
+              .catch((error) => errorRef.current?.(error));
           }
         }
         if (cancelled || minted.size === 0) return;
@@ -500,7 +502,7 @@ export function useLayoutSync({
             ...(providerSession ? { providerSession } : {}),
             ...(row.agentType ? { agentType: row.agentType } : {}),
             ...(row.continuity ? { continuity: row.continuity } : {}),
-            ...(row.continuity || !proxySessionId ? { ownerSessionId: hostSessionId } : {}),
+            ...(row.continuity || !proxySessionId || pick.rebound || session.ownerSessionId ? { ownerSessionId: hostSessionId } : {}),
             lifecycle: row.running ? "working" : isEnded ? "exited" : "starting",
             processState: row.running ? "running" : "standby",
             // The proxy's own status corrects this; one that is attached already announces nothing.
@@ -714,7 +716,7 @@ export function useLayoutSync({
       unshownRef.current = unshownSharedTabs(doc, layout);
       orderRef.current = doc.tabs.map((tab) => tab.id);
       const sessions = { ...current.sessions, ...Object.fromEntries(minted) };
-      for (const [id, ownerSessionId] of moved) sessions[id] = { ...sessions[id], ownerSessionId };
+      for (const [id, ownerSessionId] of moved) sessions[id] = movedToOwnerSession(sessions[id], ownerSessionId);
       // The document is bucketed per worktree, so the parked copy of this worktree keeps the
       // synced layout too: switching away and back must not fall back to a stale tab set.
       const worktreeLayouts = localWorktreePath

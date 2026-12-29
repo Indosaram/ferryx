@@ -364,7 +364,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (!descriptorMatchesSession(status, project, session, requirePairedDescriptor)) return;
 
     const ownerTarget = asPairedDescriptor(status.descriptor)?.target;
-    const ownerSessionId = ownerTarget && "machineId" in ownerTarget ? ownerTarget.sessionId : null;
+    const owner = ownerTarget && "machineId" in ownerTarget ? ownerTarget : null;
 
     if (isGone) {
       disposeInFlight(project.workspaceId, session.id);
@@ -372,8 +372,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       void settleLostPairedPane(options, project, {
         sessionId: session.id,
         backendSessionId,
-        ownerSessionId,
-        daemonEpoch: ownerTarget && "machineId" in ownerTarget ? ownerTarget.daemonEpoch : null,
+        owner,
       });
       return;
     }
@@ -381,7 +380,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (isCleanExit) {
       disposeInFlight(project.workspaceId, session.id);
       maxObservedGeneration.delete(backendSessionId);
-      void settleExitedPairedPane(options, project, { sessionId: session.id, backendSessionId, ownerSessionId });
+      void settleExitedPairedPane(options, project, { sessionId: session.id, backendSessionId, owner });
       return;
     }
 
@@ -406,13 +405,13 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           current.recoveryState == null &&
           current.backendUnavailableReason == null &&
           current.remoteFailure == null &&
-          (!ownerSessionId || current.ownerSessionId === ownerSessionId)
+          (!owner || current.ownerSessionId === owner.sessionId)
         ) {
           return null;
         }
         return {
           ...current,
-          ...(ownerSessionId ? { ownerSessionId } : {}),
+          ...(owner ? { ownerSessionId: owner.sessionId, daemonEpoch: owner.daemonEpoch } : {}),
           lifecycle: "running",
           remoteConnectionState: "connected",
           remoteGeneration: status.generation,
@@ -444,13 +443,13 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           current.remoteConnectionState === "disconnected" &&
           (current.remoteFailure?.holder ?? null) === (status.failure?.holder ?? null) &&
           (current.remoteFailure?.takeover ?? false) === (status.failure?.takeover ?? false) &&
-          (!ownerSessionId || current.ownerSessionId === ownerSessionId)
+          (!owner || current.ownerSessionId === owner.sessionId)
         ) {
           return null;
         }
         return {
           ...current,
-          ...(ownerSessionId ? { ownerSessionId } : {}),
+          ...(owner ? { ownerSessionId: owner.sessionId, daemonEpoch: owner.daemonEpoch } : {}),
           recoveryState: { phase: "blocked", reason: failureMessage },
           backendUnavailableReason: failureMessage,
           remoteConnectionState: "disconnected",
