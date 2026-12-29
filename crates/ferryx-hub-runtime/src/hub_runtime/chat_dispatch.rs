@@ -2,17 +2,15 @@
 //! (`DaemonRequest::SupervisorChatV1`) and the phone's device routes
 //! (`remote/supervisor_chat_api.rs`).
 //!
-//! - Outbox ops (`outboxList`, `outboxDiscard`) are this daemon's own on every role.
+//! - An older app's chat turn, stream and outbox ops (`sendTurn`, `cancelTurn`, `resumeStream`,
+//!   `outboxList`, `outboxDiscard`) are refused `CHAT_TURN_RETIRED` here on every role.
 //! - Memory ops go to the local `MemoryBackend` on every role; they are never forwarded.
 //! - On the holder or an unleased daemon every other op runs on this machine's hub
 //!   ([`GenerationChatBackend`]) as the caller.
 //! - On a standby every other op goes to the holder once as `HolderCall::Chat`; the holder runs
 //!   it as this machine. A holder without `supervisorChatPeerV1` is refused before anything is
-//!   sent (`SUPERVISOR_HOLDER_OUTDATED`, naming the update). A `sendTurn` gets a `requestId`
-//!   here when the caller named none, and is queued in the chat outbox (`DeferredTurn::Queued`)
-//!   when the holder cannot be reached, when no holder is known, or when an earlier send to the
-//!   same thread is still queued (so turns reach the holder in order). Nothing on this path
-//!   opens the local hub database.
+//!   sent (`SUPERVISOR_HOLDER_OUTDATED`, naming the update). Nothing on this path opens the
+//!   local hub database.
 //!
 //! A paired device never registers or removes a harness, here or through the holder (it would
 //! arrive there as this machine, which may).
@@ -20,45 +18,34 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferryx_hub::supervisor::request::RequestFailure;
-use ferryx_hub::supervisor_chat::ops::{self, ChatCaller, ChatEvent, ChatOp};
+use ferryx_hub::supervisor_chat::ops::{self, ChatCaller, ChatOp};
 use ferryx_hub::sync::MemoryStore;
 use serde_json::Value;
 
-use super::chat_outbox::{self, Outbox};
 use super::chat_seams::{ChatBackend, HolderChannel, LinkHolderChannel, MemoryBackend};
 use super::holder_forward::HolderCall;
 use super::memory_sync::StoreMemoryBackend;
 use crate::remote::state::RemoteGatewayState;
-
-/// Where chat events go: the desktop and the owner machine sockets in production.
-pub type EventSink<'a> = dyn Fn(ChatEvent) + Send + Sync + 'a;
 
 /// Everything one chat op may reach.
 pub struct ChatRoute<'a> {
     pub chat: &'a dyn ChatBackend,
     pub memory: &'a dyn MemoryBackend,
     pub holder: &'a dyn HolderChannel,
-    pub outbox: &'a Outbox,
-    /// This machine's lease machine id (`originMachineId` of what it queues).
-    pub machine_id: String,
-    pub events: &'a EventSink<'a>,
 }
 
-impl<'a> ChatRoute<'a> {
+impl ChatRoute<'_> {
     /// This daemon's hub, memory store and holder link.
-    pub fn daemon(outbox: &'a Outbox, machine_id: String, events: &'a EventSink<'a>) -> Self {
+    pub fn daemon() -> Self {
         Self {
             chat: &GenerationChatBackend,
             memory: &StoreMemoryBackend,
             holder: &LinkHolderChannel,
-            outbox,
-            machine_id,
-            events,
         }
     }
 }
 
-/// Runs (or forwards, or queues) one chat op for `caller` on the hosted bot.
+/// Runs (or forwards) one chat op for `caller` on the hosted bot.
 /// An explicit foreign `supervisor_id` (or an unhosted machine) is refused before anything
 /// can touch the outbox (D15, D18).
 pub async fn handle(
@@ -99,19 +86,11 @@ async fn handle_admitted(
     if !super::is_bot_served(&bot) {
         return Err(super::not_hosted_failure(&bot, &hosted));
     }
-    let Some(outbox) = chat_outbox::daemon_outbox_for(&bot) else {
-        return Err(RequestFailure::new(
-            "SUPERVISOR_UNAVAILABLE",
-            "this machine has no data directory for supervisor chat",
-        ));
-    };
     // A standby forwards these like any other op; the holder answers them from its message route.
     if op.is_supervisor_pane() && LinkHolderChannel.holder().is_none() {
         return super::supervisor_pane_chat::run(state, op, caller).await;
     }
-    let events = |event: ChatEvent| super::chat_events::publish(state, &event);
-    let route = ChatRoute::daemon(outbox, super::lease_machine_id().await, &events);
-    dispatch(&route, op, caller).await
+    dispatch(&ChatRoute::daemon(), op, caller).await
 }
 
 fn device_harness_write(op: &ChatOp, caller: &ChatCaller) -> bool {
@@ -123,15 +102,6 @@ fn device_harness_write(op: &ChatOp, caller: &ChatCaller) -> bool {
                 | ChatOp::UpsertMcpServer { .. }
                 | ChatOp::DeleteMcpServer { .. }
         )
-}
-
-/// The holder could not take the op now: unreachable, not paired, not the holder any more, or
-/// its inventory could not be read. Any other refusal is the holder's answer.
-pub fn unreachable(failure: &RequestFailure) -> bool {
-    matches!(
-        failure.code.as_str(),
-        "SUPERVISOR_UNAVAILABLE" | "INVENTORY_INCOMPLETE" | ops::SUPERVISOR_STANDBY
-    )
 }
 
 /// A holder too old for supervisor chat, said in chat's terms.
@@ -155,8 +125,8 @@ pub async fn dispatch(
     op: ChatOp,
     caller: ChatCaller,
 ) -> Result<Value, RequestFailure> {
-    if op.is_outbox() {
-        return chat_outbox::serve(route, op).await;
+    if op.is_retired_chat_turn() {
+        return Err(ops::turn_retired());
     }
     if op.is_memory() {
         return route.memory.run(op).await;
@@ -167,44 +137,14 @@ pub async fn dispatch(
             "a paired device cannot register or remove a harness or MCP server",
         ));
     }
-    let Some(holder) = route.holder.holder() else {
+    if route.holder.holder().is_none() {
         return route.chat.run(op, caller).await;
-    };
-    let ChatOp::SendTurn {
-        thread_id,
-        mut input,
-    } = op
-    else {
-        return route
-            .holder
-            .send(HolderCall::Chat(op))
-            .await
-            .map_err(named_upgrade);
-    };
-    if input.request_id.is_none() {
-        input.request_id = Some(uuid::Uuid::new_v4().to_string());
     }
-    let waiting = chat_outbox::waits_for(route, &thread_id).await?;
-    let op = ChatOp::SendTurn { thread_id, input };
-    if holder.machine_id.is_none() {
-        return chat_outbox::queue(route, op, None, "no supervisor holder is known").await;
-    }
-    if waiting {
-        return chat_outbox::queue(
-            route,
-            op,
-            holder.machine_id,
-            "earlier sends to this thread are still queued",
-        )
-        .await;
-    }
-    match route.holder.send(HolderCall::Chat(op.clone())).await {
-        Err(failure) if unreachable(&failure) => {
-            tracing::info!(code = %failure.code, "supervisor chat send queued: the holder could not take it");
-            chat_outbox::queue(route, op, holder.machine_id, &failure.message).await
-        }
-        answer => answer.map_err(named_upgrade),
-    }
+    route
+        .holder
+        .send(HolderCall::Chat(op))
+        .await
+        .map_err(named_upgrade)
 }
 
 /// [`ChatBackend`] on this daemon's running hub generation.
@@ -218,13 +158,6 @@ impl ChatBackend for GenerationChatBackend {
             return Err(refusal);
         }
         let (pool, memory) = generation_stores().await?;
-        // Checked after the stores are taken: a switch drops the old ones before renaming the bot.
-        if !chat_outbox::bound_bot_is_hosted() {
-            return Err(RequestFailure::new(
-                super::SUPERVISOR_NOT_HOSTED,
-                "the hosted bot changed during this delivery",
-            ));
-        }
         let mutates = op.mutates();
         let memory_write = op.is_memory() && mutates;
         let value = ops::run_op(&pool, &memory, op, caller).await?;

@@ -1,11 +1,7 @@
 //! Transport-agnostic Supervisor Chat Interface backed by G1 BYO harnesses + RuntimeStamp and
 //! G2 multi-machine scoped memory + append-only synced session events.
 
-pub mod cancel;
 pub mod ops;
-
-pub use cancel::CancelTurnResult;
-pub use ops::CHAT_ATTACHMENTS_NOT_QUEUEABLE;
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;

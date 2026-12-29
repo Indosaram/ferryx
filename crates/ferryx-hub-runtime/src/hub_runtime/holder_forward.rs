@@ -131,22 +131,19 @@ pub async fn foreign_response(
     state: &Arc<RemoteGatewayState>,
     request: &DaemonRequest,
 ) -> Option<DaemonResponse> {
-    use ferryx_hub::supervisor_chat::ops::ChatOp;
     match request {
         DaemonRequest::SupervisorSnapshot { .. } => Some(DaemonResponse::SupervisorSnapshotOk {
             snapshot: foreign_snapshot(route).await,
         }),
-        // The outbox is each machine's own, and this machine queues nothing for the bot.
-        DaemonRequest::SupervisorChatV1 {
-            op: ChatOp::OutboxList {},
-            ..
-        } => Some(DaemonResponse::SupervisorChatOk {
-            value: json!({ "entries": [] }),
-        }),
-        DaemonRequest::SupervisorChatV1 {
-            op: ChatOp::OutboxDiscard { .. },
-            ..
-        } => None,
+        // An older app's chat turn, stream and outbox ops are refused here, never sent on.
+        DaemonRequest::SupervisorChatV1 { op, .. } if op.is_retired_chat_turn() => {
+            let failure = ferryx_hub::supervisor_chat::ops::turn_retired();
+            Some(DaemonResponse::Error {
+                message: failure.message.clone(),
+                code: Some(failure.code.clone()),
+                details: Some(failure.to_json()),
+            })
+        }
         // The bot's pane operations go to its machine even when this one reaches the pane too:
         // the holder runs them under the machine-to-machine rule. A recovery card has no pane.
         DaemonRequest::AgentControl {
@@ -246,7 +243,7 @@ pub enum HolderCall {
     },
     Control(SupervisorPeerControl),
     /// One supervisor chat op for the holder's hub (`supervisor/peer/chat`); the holder runs it
-    /// as this machine (`ChatCaller::PeerMachine`). Sent by `chat_dispatch` and `chat_outbox`.
+    /// as this machine (`ChatCaller::PeerMachine`). Sent by `chat_dispatch`.
     Chat(ferryx_hub::supervisor_chat::ops::ChatOp),
     /// One synced-memory exchange round (`supervisor/peer/memory-sync`), sent by `memory_sync`.
     MemorySync(ferryx_hub::sync::MemoryExchangeRequest),
@@ -442,14 +439,6 @@ async fn reached_directly(route: &HolderRoute<'_>, host_id: &str) -> bool {
 /// from the last snapshot read of this holder, or one snapshot read first.
 pub async fn forward(route: &HolderRoute<'_>, call: HolderCall) -> Result<Value, RequestFailure> {
     let read_snapshot = matches!(call, HolderCall::Read(SupervisorReadAction::Snapshot));
-    let stops_a_turn = matches!(
-        call,
-        HolderCall::Chat(ferryx_hub::supervisor_chat::ops::ChatOp::CancelTurn { .. })
-    );
-    let resumes_a_stream = matches!(
-        call,
-        HolderCall::Chat(ferryx_hub::supervisor_chat::ops::ChatOp::ResumeStream { .. })
-    );
     let seen = match route.link.seen_from(route.holder) {
         Some(seen) if !read_snapshot => seen,
         _ => {
@@ -464,24 +453,7 @@ pub async fn forward(route: &HolderRoute<'_>, call: HolderCall) -> Result<Value,
     let mut value = route
         .link
         .forward(route.holder, route.hosts, route.account, operation)
-        .await
-        .map_err(|failure| {
-            if stops_a_turn && failure.code == "INVALID_REQUEST" {
-                stop_unsupported(route.holder)
-            } else if resumes_a_stream && failure.code == "INVALID_REQUEST" {
-                // Older holder predates `resumeStream` and answers 400 INVALID_REQUEST: preserve
-                // `INVALID_REQUEST` (status 400) cleanly so UI clients silently fall back to
-                // `threadDetail` + `threadEvents` without surfacing a fatal connection error.
-                let mut mapped = RequestFailure::new("INVALID_REQUEST", failure.message);
-                mapped.status = 400;
-                mapped.holder = failure.holder;
-                mapped.user_message = failure.user_message;
-                mapped.action = failure.action;
-                mapped
-            } else {
-                failure
-            }
-        })?;
+        .await?;
     seen.names.localize(&mut value);
     Ok(value)
 }
@@ -526,19 +498,6 @@ pub async fn read_holder_snapshot(route: &HolderRoute<'_>) -> Result<HolderSeen,
     Ok(seen)
 }
 
-/// The holder does not know `cancelTurn`: it is older than stopping a reply, which goes on there.
-fn stop_unsupported(holder: &Holder) -> RequestFailure {
-    let name = holder
-        .label
-        .as_deref()
-        .or(holder.machine_id.as_deref())
-        .unwrap_or("The computer running this bot");
-    RequestFailure::new(
-        "CHAT_STOP_UNSUPPORTED",
-        format!("{name} runs an older Ferryx that can't stop a reply. The reply goes on there; update Ferryx on it to stop replies from here"),
-    )
-}
-
 fn unmapped(code: &str, host: &str) -> RequestFailure {
     RequestFailure::new(
         code,
@@ -555,9 +514,7 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
             .map_err(|code| unmapped(code, host))
     };
     let bot = Some(
-        super::chat_outbox::bound_bot()
-            .unwrap_or_else(crate::hub_runtime::hosted_bot_or_default)
-            .to_string(),
+        crate::hub_runtime::hosted_bot_or_default().to_string(),
     );
     Ok(match call {
         HolderCall::Read(request) => Operation::SupervisorRead {
@@ -688,58 +645,3 @@ pub async fn holder_snapshot(route: &HolderRoute<'_>, mut local: Value) -> Value
     local
 }
 
-#[cfg(test)]
-mod resume_stream_tests {
-    use super::*;
-    use crate::hub_runtime::holder_link::tests::{holder, host, FakeAccount, FakeHosts};
-    use crate::paired_host::client::ClientError;
-    use crate::paired_host::inventory::AuthStatus;
-    use ferryx_hub::supervisor_chat::ops::ChatOp;
-
-    #[tokio::test]
-    async fn resume_stream_invalid_request_from_older_holder_stays_400_invalid_request() {
-        let link = HolderLink::new();
-        let hosts = FakeHosts::default();
-        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
-        let holder = holder();
-        link.set_seen(HolderSeen {
-            holder: holder.machine_id.clone(),
-            names: HolderNames::default(),
-            snapshot: json!({}),
-            reached_at_ms: 1,
-        });
-        hosts.replies.lock().push_back(Err(ClientError {
-            code: "INVALID_REQUEST".into(),
-            machine_error: Some(Box::new(crate::remote::machine_protocol::MachineError {
-                code: "INVALID_REQUEST".into(),
-                message: "unknown chat op `resumeStream`".into(),
-                retryable: false,
-                request_id: "req-old".into(),
-                details: serde_json::Map::new(),
-            })),
-            request_id: None,
-            ambiguous: false,
-        }));
-        let account = FakeAccount {
-            session: true,
-            grants: parking_lot::Mutex::new(Vec::new()),
-        };
-        let route = HolderRoute {
-            link: &link,
-            holder: &holder,
-            hosts: &hosts,
-            account: &account,
-        };
-        let failure = forward(
-            &route,
-            HolderCall::Chat(ChatOp::ResumeStream {
-                thread_id: "thr-1".into(),
-                after_seq: Some(4),
-            }),
-        )
-        .await
-        .expect_err("older holder rejects unknown op");
-        assert_eq!(failure.code, "INVALID_REQUEST");
-        assert_eq!(failure.status, 400);
-    }
-}
