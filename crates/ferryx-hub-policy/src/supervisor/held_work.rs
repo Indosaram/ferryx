@@ -130,7 +130,12 @@ mod tests {
         }
         let refused = admit(&pool, OWNER, work("m3", Origin::Person)).await.unwrap();
         assert!(matches!(refused, Admission::Refused(_)), "{refused:?}");
-        assert_eq!(told(&pool).await, 1);
+        let gate: Vec<(String, String)> =
+            sqlx::query_as("SELECT decision, source FROM report_suppressions")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(told(&pool).await, 1, "{gate:?}");
         pool.close().await;
 
         let pool = crate::storage::connect(&database).await.unwrap();
