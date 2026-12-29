@@ -49,15 +49,6 @@ pub fn classify_attempt(result: &Result<TurnOutcome>) -> AttemptOutcome {
 /// Dedup tag for an ACK-timeout notice.
 pub const ACK_TIMEOUT_DEDUP_TAG: &str = "ack_timeout";
 
-#[derive(Debug, Clone, Default)]
-pub struct TurnRequest {
-    /// The harness thread to continue.
-    pub thread_id: Option<String>,
-    pub system_prompt: Option<String>,
-    pub model: Option<String>,
-    pub toolsets: Option<Vec<String>>,
-    pub text: String,
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnOutcome {
     pub thread_id: String,
@@ -129,9 +120,6 @@ pub fn final_reply(outcome: &TurnOutcome) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Compatibility constant for consumers; this transport never submits a hidden follow-up.
-pub const FINAL_ANSWER_PROMPT: &str = "You ran tools but did not write a reply. Reply now with the final answer for the user's last message: what you did, the result, and anything left. Do not run more tools unless the answer needs them.";
-
 /// A turn that ran tools, wrote nothing and relayed nothing: the user has seen no answer.
 pub fn needs_final_answer(result: &Result<TurnOutcome>) -> bool {
     matches!(result, Ok(outcome) if outcome.text.trim().is_empty()
@@ -153,17 +141,6 @@ pub fn is_model_switch_rejection(result: &Result<TurnOutcome>) -> bool {
 /// Prefix of a provider failure (quota, overload, an unknown or refused model) that mhc's own
 /// retry and model fallback did not recover, raised before the turn had any side effect.
 pub const PROVIDER_FAILURE_BEFORE_EFFECTS: &str = "provider failure before side effects:";
-
-/// True when a failed attempt had no side effect, so its retry replays the request unchanged:
-/// it produced nothing at all, or mhc reported a provider failure before any tool ran.
-pub fn replays_unchanged(result: &Result<TurnOutcome>) -> bool {
-    match result {
-        Ok(outcome) => {
-            outcome.text.is_empty() && outcome.tool_calls == 0 && outcome.messages_delivered == 0
-        }
-        Err(error) => error.to_string().contains(PROVIDER_FAILURE_BEFORE_EFFECTS),
-    }
-}
 
 /// omo-gateway's owner-facing Korean line for a failed turn; the raw error stays in the logs.
 /// Why an attempt of a turn did not produce an answer, or `None` when it did (or was stopped
@@ -190,32 +167,6 @@ pub fn retry_eligible(result: &Result<TurnOutcome>) -> bool {
             !error.contains(DENIAL_LIMIT) && !error.contains(TURN_START_ACK_TIMEOUT)
         }
         AttemptOutcome::Succeeded | AttemptOutcome::Ambiguous(_) => false,
-    }
-}
-
-/// Sentinel the retry of an attempt that failed after it started work begins with.
-pub const RETRY_PREAMBLE: &str = "[hub retry] The previous attempt at the message below stopped with an error after it had started work. Continue from where it stopped and answer the message; do not repeat actions that already completed.";
-
-/// The one automatic retry of a failed attempt, so the owner never has to resend. It resumes
-/// the attempt's engine session on the turn's own model (none: mhc's default), and mhc's own
-/// retry fallback picks another model when that one keeps failing. A turn that ran tools but wrote nothing is asked
-/// for its final answer; a failure after side effects is told to continue without repeating
-/// finished actions; a failure before any side effect replays the request unchanged.
-pub fn retry_request(request: &TurnRequest, first: &Result<TurnOutcome>) -> TurnRequest {
-    let text = if needs_final_answer(first) {
-        FINAL_ANSWER_PROMPT.to_owned()
-    } else if replays_unchanged(first) {
-        request.text.clone()
-    } else {
-        format!("{RETRY_PREAMBLE}\n\n{}", request.text)
-    };
-    TurnRequest {
-        thread_id: match first {
-            Ok(outcome) => Some(outcome.thread_id.clone()),
-            Err(_) => request.thread_id.clone(),
-        },
-        text,
-        ..request.clone()
     }
 }
 

@@ -150,7 +150,6 @@ async fn a_turn_allows_its_tools_and_its_work_names_the_message_and_requester() 
     let hub = hub_on(&owned_pool().await, &root.0).await;
     let issued = hub.tools.issue("default").await.unwrap();
     let secret = credential(&issued);
-    assert!(issued.env.is_empty());
     assert!(issued.mcp[0].env.is_empty());
     assert!(!issued.mcp[0].args.iter().any(|arg| arg.contains(&secret)));
     assert!(!issued.cli_instructions.contains(&secret));

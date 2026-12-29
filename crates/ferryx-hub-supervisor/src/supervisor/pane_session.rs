@@ -960,17 +960,16 @@ impl PaneSessions {
                 .await
                 .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))?;
         let webhook = row.kind == SessionKind::Webhook;
-        let (mcp_servers, env) = if webhook {
+        let mcp_servers = if webhook {
             // Webhook text orders nothing: no tools entry, and the agent runs read-only.
             self.launcher.host().check_read_only(&choice.agent)?;
-            (Vec::new(), BTreeMap::new())
+            Vec::new()
         } else {
-            let issued = self
-                .tools
+            self.tools
                 .issue(&row.session)
                 .await
-                .map_err(|failure| SessionError::new(&failure.code, failure.message))?;
-            (issued.mcp, issued.env.into_iter().collect::<BTreeMap<_, _>>())
+                .map_err(|failure| SessionError::new(&failure.code, failure.message))?
+                .mcp
         };
         // A read-only resume was never observed to stay read-only: a webhook session always
         // starts a new conversation.
@@ -988,7 +987,7 @@ impl PaneSessions {
             } else {
                 PanePermission::Auto
             }),
-            env,
+            env: BTreeMap::new(),
             vault: row.kind.vault(),
             memory: row.kind.memory(&row.session),
             args: Vec::new(),

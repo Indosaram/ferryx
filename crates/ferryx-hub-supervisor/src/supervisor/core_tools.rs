@@ -222,12 +222,11 @@ impl Grants {
     }
 }
 
-/// What a core thread is handed: the MCP server for a harness that takes one, or the environment
-/// of its process and the commands to name to a harness without MCP.
+/// What a core thread is handed: the MCP server for a harness that takes one, or the commands
+/// to name to a harness without MCP.
 #[derive(Clone, Default)]
 pub struct IssuedTools {
     pub mcp: Vec<McpServer>,
-    pub env: Vec<(String, String)>,
     pub cli_instructions: String,
 }
 
@@ -298,12 +297,11 @@ pub fn file_tools(file: &Path) -> IssuedTools {
         CREDENTIAL_FILE_FLAG.to_owned(),
         file.to_string_lossy().into_owned(),
     ];
-    issued(selector, Vec::new())
+    issued(selector)
 }
 
-/// `selector` names the credential to the `core-tools` subcommand; `env` is the process
-/// environment that carries it, if any.
-fn issued(selector: Vec<String>, env: Vec<(String, String)>) -> IssuedTools {
+/// `selector` names the credential to the `core-tools` subcommand.
+fn issued(selector: Vec<String>) -> IssuedTools {
     let quoted: String = selector.iter().map(|arg| format!(" \"{arg}\"")).collect();
     match std::env::current_exe() {
         Ok(path) => {
@@ -317,16 +315,14 @@ fn issued(selector: Vec<String>, env: Vec<(String, String)>) -> IssuedTools {
                     name: "ferryx-supervisor".to_owned(),
                     command: executable,
                     args,
-                    env: env.clone(),
+                    env: Vec::new(),
                 }],
-                env,
             }
         }
         Err(error) => {
             tracing::warn!(%error, "the hub's executable is unknown; the core gets no MCP server");
             IssuedTools {
                 mcp: Vec::new(),
-                env,
                 cli_instructions: instructions("ferryx-cli", &quoted),
             }
         }
