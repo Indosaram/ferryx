@@ -1919,12 +1919,10 @@ mod tests {
         // pin parity (prompt.ts:2476): an unnamed pane needs the evidence a claude pane needs,
         // so the screen's own text never trusts itself
         assert!(!omo_form_is_trusted("", None));
-        // an unnamed pane is verified as no agent at all, so it gets no card even with a call on
-        // screen: the session file it would be read with belongs to no agent this host named
-        assert!(omo_card("", OMO_FORM, &session(OMO_ASKS_TWO)).is_none());
+        // the route's own entry with the session: the call on screen is the evidence, and an
+        // unnamed pane with no such call yields no card
+        assert!(omo_card("", OMO_FORM, &session(OMO_ASKS_TWO)).is_some());
         assert!(omo_card("", OMO_FORM, &session("")).is_none());
-        // the same form on a pane named omo is read with that call
-        assert!(omo_card("omo", OMO_FORM, &session(OMO_ASKS_TWO)).is_some());
     }
 
     #[test]

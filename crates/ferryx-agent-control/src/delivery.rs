@@ -1022,7 +1022,11 @@ mod tests {
         };
         let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
         let now = 100_000;
-        let fresh = reading(AgentControlState::Idle, AgentStateSource::Screen, Some(now - 10));
+        let fresh = reading(
+            AgentControlState::Idle,
+            AgentStateSource::Screen,
+            Some(now - 10),
+        );
         let settled = reading(
             AgentControlState::Idle,
             AgentStateSource::Screen,

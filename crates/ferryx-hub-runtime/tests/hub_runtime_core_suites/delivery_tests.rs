@@ -814,6 +814,10 @@ async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_del
     // readiness check before the cursor passes; the Enter ahead is still to come.
     let mut after = draft(session_id, AgentControlState::Idle);
     after.screen_revision = Some("rev-composer-filled".into());
+    // The agent's own idle report: a pane this gateway cannot see is otherwise judged by its
+    // screen, which went quiet only now (UNVERIFIED_BOOT_QUIET).
+    after.state_source = AgentStateSource::Provider;
+    after.tier = AgentTier::Native;
     state.agent_events.publish(after);
     tokio::time::advance(input_settle_horizon()).await;
 

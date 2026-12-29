@@ -360,7 +360,6 @@ async fn fixture() -> ReferenceRouteFixture {
         .as_str()
         .expect("daemonEpoch")
         .to_string();
-    crate::test_support::read_as_idle_agent(&state.agent_events, &session_id);
     ReferenceRouteFixture {
         _root: root,
         server,
@@ -690,6 +689,7 @@ impl ReferenceRouteFixture {
         server: &ReferenceRouteServer,
         path: &str,
     ) {
+        crate::test_support::read_as_idle_agent(&self.state.agent_events, &self.session_id);
         let attachment = self
             .state
             .session_backend
@@ -797,6 +797,7 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
 
     // Given an isolated gateway, real PTY, and production E2E-only relay/client with synthetic keys.
     let fixture = fixture().await;
+    crate::test_support::read_as_idle_agent(&fixture.state.agent_events, &fixture.session_id);
     let relay_state = RelayState::new_with_key_store(
         vec!["reference-route-enrollment".to_string()],
         fixture._root.path().join("relay-keys.json"),
@@ -1729,6 +1730,7 @@ async fn a_queued_attachment_is_held_from_the_age_sweep() {
 #[tokio::test]
 async fn an_ordered_submit_is_deduplicated_and_never_resizes_the_pane() {
     let fixture = fixture().await;
+    crate::test_support::read_as_idle_agent(&fixture.state.agent_events, &fixture.session_id);
     let before = fixture.geometry().await;
     assert_eq!(before, (100, 30), "the fixture created a 100x30 pane");
 
@@ -4434,6 +4436,7 @@ async fn concurrent_stages_for_one_target_respect_the_file_cap() {
 #[tokio::test]
 async fn files_a_submitted_turn_referenced_free_the_per_turn_bounds() {
     let fixture = fixture().await;
+    crate::test_support::read_as_idle_agent(&fixture.state.agent_events, &fixture.session_id);
     let max = crate::scoped_contracts::ATTACHMENT_MAX_FILES_PER_TURN;
     let mut mentions = String::new();
     let mut paths = Vec::new();

@@ -1046,8 +1046,15 @@ impl AgentEventBus {
         }
     }
 
-    pub fn permissions(&self, session_id: &str) -> Vec<ferryx_remote_chat::types::PendingPermission> {
-        self.permissions.lock().get(session_id).cloned().unwrap_or_default()
+    pub fn permissions(
+        &self,
+        session_id: &str,
+    ) -> Vec<ferryx_remote_chat::types::PendingPermission> {
+        self.permissions
+            .lock()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Records (or clears, when `None` or empty) the latest observed `provider_session_id` for a

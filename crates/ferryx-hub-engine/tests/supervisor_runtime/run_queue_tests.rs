@@ -798,10 +798,40 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         .fetch_one(&f.pool)
         .await
         .unwrap();
+    // The daemon refuses a launch variable of its own namespace (decision 1) and names the pane
+    // itself; the run records that pane, which is who reports for it.
     assert!(
-        request.env.contains(&("FERRYX_SESSION_ID".to_owned(), run.clone())),
+        request.env.iter().all(|(name, _)| !name.starts_with("FERRYX_")),
         "{:?}",
         request.env
+    );
+    let pane = pane_of(&f.pool, &goal).await.0.expect("the run names its pane");
+    let lane: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&goal)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    use ferryx_hub_engine::lanes::evidence::{self, GitRemote, ReportInput, ReportKind, Reporter};
+    let worker = |session_id: &str| Reporter {
+        host_id: LOCAL_HOST_ID.into(),
+        session_id: session_id.into(),
+    };
+    let progress = ReportInput {
+        lane_key: &lane,
+        kind: ReportKind::Progress,
+        text: "carrying on",
+        files: &[],
+        receipts: &[],
+    };
+    evidence::report(&f.pool, &worker(&pane), &GitRemote, &progress, 1_000)
+        .await
+        .expect("the pane the daemon named reports for its run");
+    assert!(
+        evidence::report(&f.pool, &worker("another-pane"), &GitRemote, &progress, 1_000)
+            .await
+            .is_err(),
+        "another pane does not"
     );
     assert_eq!(request.run_id, run, "the request id of the work is the run id");
     for tokens in [6, 7] {
@@ -871,6 +901,7 @@ async fn a_command_of_a_run_waits_for_the_owner_and_is_refused_when_the_run_ends
 #[tokio::test]
 async fn a_correction_is_steered_into_a_run_that_can_take_it() {
     let mut f = fixture().await;
+    f.host.steers.store(true, Ordering::SeqCst);
     let goal = admit(&f.pool, "m-1").await;
     let (_, events) = start(&mut f, "thread-1").await;
     correct(&f, &goal).await;
@@ -1061,7 +1092,8 @@ async fn a_failed_run_keeps_its_pane_for_the_owner() {
 async fn a_worker_whose_pane_exits_fails_with_the_reason_and_is_retried() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
-    start(&mut f, "thread-1").await;
+    // The run's events stay open: a closed stream would end its turn as unknown first.
+    let _run = start(&mut f, "thread-1").await;
     let (session, _) = pane_of(&f.pool, &goal).await;
     f.panes.exit(&session.unwrap());
     next(&mut f.ended).await;
@@ -1323,11 +1355,15 @@ async fn a_computer_short_of_resources_keeps_the_goal_queued() {
         assert_eq!(stored.run_state, RunState::Ready);
         assert!(stored.state_detail.unwrap_or_default().starts_with(code));
 
-        let results = probed(ample).drain().await;
+        // The dispatcher owns the run it launched (`own_watch`): it stays alive while the run
+        // goes out, as the hub's dispatcher does for its generation.
+        let dispatcher = probed(ample);
+        let results = dispatcher.drain().await;
         assert!(
             matches!(&results[..], [DispatchResult::Launched { .. }]),
             "{results:?}"
         );
         next(&mut f.runs).await;
+        drop(dispatcher);
     }
 }

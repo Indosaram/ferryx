@@ -1036,8 +1036,9 @@ pub fn omo_card(
     screen: &str,
     session: &ReferencePromptSession<'_>,
 ) -> Option<OmoCard> {
-    // A pane with no agent name is not verified as anything, so it gets no card.
-    if agent.is_empty() || !omo_reads_forms(agent) {
+    // An unnamed pane reads OmO's question forms as on origin/main, with the call on screen as
+    // the evidence; only an approval card needs a verified agent (below).
+    if !omo_reads_forms(agent) {
         return None;
     }
     if omo_verified_agent(agent) {

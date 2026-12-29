@@ -102,9 +102,6 @@ pub async fn request_harness(
     Ok(())
 }
 
-/// The environment variable naming a worker's session to the hub tools.
-const SESSION_ENV: &str = "FERRYX_SESSION_ID";
-
 fn response_key(goal_id: &str) -> String {
     format!("run_response:{goal_id}")
 }
@@ -816,10 +813,9 @@ impl RunQueue {
             .await
             .map_err(guard_error)?,
         };
-        // Who the worker is to `lane_report` and `lane_ask`, which also refuse the owner's own
-        // actions to anything that names a session.
-        let mut env = BTreeMap::from([(SESSION_ENV.to_owned(), run.run_id.clone())]);
-        env.extend(run.account_env.iter().cloned());
+        // The daemon names the pane to `lane_report` and `lane_ask` (`FERRYX_SESSION_ID`, its own
+        // session id), which the run records as its pane before the work is handed over.
+        let env: BTreeMap<String, String> = run.account_env.iter().cloned().collect();
         let (reuse, resume) = self.continued(run).await?;
         let owner_ordered = vault_for(&self.pool, &run.goal.goal_id).await?;
         let spec = pane::WorkerSpec {
