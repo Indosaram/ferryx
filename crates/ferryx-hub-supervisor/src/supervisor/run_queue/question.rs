@@ -1,10 +1,7 @@
-//! A harness question of a live run. It is decided by the same gate as a session prompt: the
-//! owner's rules, the goal's contract, his past answers and the engine may answer it, and an
-//! irreversible or external step is his alone. What is left is asked where the work was asked and
-//! answered with `answer <code> <number or text>`. A question whose run ends is reported closed.
-//!
-//! A command of a run that [`super::super::command_guard`] holds is asked the same way, but is
-//! the owner's alone and may be open beside a question of the harness.
+//! A command of a live run that [`super::super::command_guard`] holds is the owner's alone: it is
+//! asked where the work was asked and answered with `answer <code> <number or text>`. A question
+//! whose run ends is reported closed. A harness's own question is a prompt in the worker's pane,
+//! answered there or through the fleet's session prompt gate.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,10 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
-use super::super::answer_history::irreversible_or_external;
-use super::super::panel_contract::{
-    AnswerDecision, FleetSession, PendingPrompt, PromptOrigin, SessionRef,
-};
 use super::{RunQueue, RUN_NEEDS_ANSWER};
 use crate::storage::now_rfc3339;
 use crate::supervisor::{SupervisorError, SupervisorGoal};
@@ -23,7 +16,7 @@ use crate::supervisor::{SupervisorError, SupervisorGoal};
 /// `hub_meta` key prefix of a goal's question waiting for the owner.
 const QUESTION_KEY: &str = "run_question:";
 /// Request id prefix of a command's question; its key is `<goal key>#<request id>`.
-pub(super) const COMMAND_REQUEST: &str = "command:";
+const COMMAND_REQUEST: &str = "command:";
 /// The waiting commands of a queue and its clones.
 pub(super) type Commands = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
 
@@ -60,95 +53,7 @@ struct OpenQuestion {
     question: String,
 }
 
-fn options_of(prompt: &Value) -> Vec<(String, String)> {
-    let text = |option: &Value, keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| option[*key].as_str().map(str::to_owned))
-    };
-    prompt["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|option| {
-            let id = option
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| text(option, &["optionId", "option_id", "id"]))?;
-            let label = text(option, &["name", "label"]).unwrap_or_else(|| id.clone());
-            Some((id, label))
-        })
-        .collect()
-}
-
-fn pending_prompt(request_id: &str, prompt: &Value, options: &[(String, String)]) -> PendingPrompt {
-    let question = [&prompt["title"], &prompt["description"]]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    // What the request is about decides whether it is the owner's alone, so all of it is read.
-    let command = match &prompt["subject"] {
-        Value::Null => None,
-        subject => Some(
-            subject["command"]
-                .as_str()
-                .map_or_else(|| subject.to_string(), str::to_owned),
-        ),
-    };
-    let kind = match prompt["request_kind"].as_str() {
-        Some("permission" | "approval") => "permission",
-        _ => "question",
-    };
-    PendingPrompt {
-        custom_option_index: None,
-        prompt_id: request_id.to_owned(),
-        kind: kind.to_owned(),
-        question,
-        command,
-        options: options.iter().map(|(_, label)| label.clone()).collect(),
-        screen_revision: None,
-        origin: PromptOrigin::Hook,
-        replace_key: None,
-        blocking: true,
-        secret_meta: None,
-    }
-}
-
 impl RunQueue {
-    /// Answers the question of a live run, or asks the owner.
-    pub(super) async fn needs_answer(
-        &self,
-        goal_id: &str,
-        run_id: &str,
-        thread: &str,
-        cwd: &str,
-        request_id: &str,
-        prompt: &Value,
-    ) -> Result<(), SupervisorError> {
-        let options = options_of(prompt);
-        let asked = pending_prompt(request_id, prompt, &options);
-        if let Some(option) = self.decided(thread, cwd, &asked).await {
-            if let Some((option_id, _)) = options.get(option) {
-                return self
-                    .answer(goal_id, request_id, json!({ "optionId": option_id }))
-                    .await;
-            }
-        }
-        let code: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_owned();
-        let mut question = asked.question.clone();
-        if let Some(command) = &asked.command {
-            question.push_str(&format!("\n{command}"));
-        }
-        let open = OpenQuestion {
-            code,
-            request_id: request_id.to_owned(),
-            options,
-            question,
-        };
-        let key = format!("{QUESTION_KEY}{goal_id}");
-        self.open_question(&key, goal_id, run_id, open).await
-    }
-
     /// Asks the owner whether a run of `goal_id` may run `command` and waits for the answer;
     /// the caller bounds the wait.
     pub async fn ask_command(
@@ -289,31 +194,6 @@ impl RunQueue {
             .map(drop)
     }
 
-    /// The option the gate picks, or `None` when the question is the owner's.
-    async fn decided(&self, thread: &str, cwd: &str, asked: &PendingPrompt) -> Option<usize> {
-        let gate = self.gate.as_ref()?;
-        if asked.options.is_empty() || irreversible_or_external(asked, Some(cwd)).is_some() {
-            return None;
-        }
-        // The harness reported this itself: a typed event of the session bound to the goal.
-        let session = session_of_run(
-            SessionRef::new(crate::agent_control::LOCAL_HOST_ID, thread),
-            cwd,
-            asked,
-        )?;
-        if gate.session_paused(&session.session_ref).await {
-            return None;
-        }
-        match gate.decide(&session, asked).await {
-            Ok(AnswerDecision::Answer { option_index, .. }) => Some(option_index),
-            Ok(AnswerDecision::Escalate { .. }) => None,
-            Err(error) => {
-                tracing::warn!(%error, "a run's question was not judged; the owner decides");
-                None
-            }
-        }
-    }
-
     /// The owner's `answer <code> <reply>`. `None` when no open question has that code.
     pub async fn answer_by_code(
         &self,
@@ -432,31 +312,4 @@ impl RunQueue {
             .map(|(goal, _)| goal)
             .collect())
     }
-}
-
-/// A hub run that asked `prompt`, as the decision gate reads a session. `None` only if the
-/// wire shape stops being readable.
-fn session_of_run(
-    session_ref: SessionRef,
-    cwd: &str,
-    prompt: &PendingPrompt,
-) -> Option<FleetSession> {
-    serde_json::from_value(serde_json::json!({
-        "sessionRef": session_ref,
-        "hostId": session_ref.host_id(),
-        "hostLabel": "",
-        "title": "",
-        "cwd": cwd,
-        "agent": "",
-        "state": "blocked",
-        "stateSource": "provider",
-        "stateSinceMs": null,
-        "screenChangedAtMs": null,
-        "pendingPrompt": prompt,
-        "lastAssistantLine": null,
-        "updatedAtMs": 0,
-        "stale": false,
-    }))
-    .map_err(|error| tracing::warn!(%error, "a run was not read as a session"))
-    .ok()
 }

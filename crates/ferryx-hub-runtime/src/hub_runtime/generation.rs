@@ -236,14 +236,11 @@ pub fn spawn_supervisor_dispatcher(
     .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe));
     // Without a harness host, goals keep launching in panes.
     if let Some(host) = agent_host {
-        let mut queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
+        let queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
             launch.hub.pool.clone(),
             Arc::clone(supervisor),
             host,
         );
-        if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
-            queue = queue.with_prompt_gate(autonomy.gate());
-        }
         ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
         dispatcher = dispatcher.with_run_queue(queue);
     }

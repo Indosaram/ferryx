@@ -4,6 +4,8 @@
 //! machine may start claiming ([`claim_hold_for`]: once it knows its definitions are current)
 //! and which machine writes job definitions ([`definition_refusal_for`]). Slack
 //! Socket Mode, the supervisor and `:9119` stay with the generation, on the lease holder only.
+//! Agent jobs run in `job` panes of that generation's pane launcher, so a machine without one
+//! keeps its agent jobs due ([`watch_job_panes`]).
 //! An owner-stopped hub (`hub_stopped=1`) runs no cron.
 use super::*;
 
@@ -550,7 +552,6 @@ fn claiming() -> &'static tokio::sync::Mutex<()> {
 pub async fn end_cron() {
     let _claiming = claiming().lock().await;
     CRON_TASKS.abort_all();
-    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().end().await;
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         if let Err(error) = ferryx_hub::schedule::settle_ended_runs(&hub.pool).await {
@@ -647,7 +648,6 @@ async fn settle_handed_over(
 /// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running.
 pub fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     CRON_TASKS.abort_all();
-    ferryx_hub::supervisor::core_agent::clear_for_jobs();
     cron_runs().open();
     slot_set(&CRON_POOL, Some(pool.clone()));
     // Cron posts on every lease role, so also where no generation runs.
@@ -664,32 +664,41 @@ pub fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
         ));
     }
     CRON_TASKS.track(&ferryx_foundation::task::spawn(
-        ferryx_hub::running_bot::carry(start_job_core(pool.clone())),
+        ferryx_hub::running_bot::carry(watch_job_panes(pool.clone())),
     ));
     CRON_TASKS.track(&ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(run_scheduler(pool)),
     ));
 }
 
-/// The pause between two tries of [`start_job_core`].
-const JOB_CORE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often [`watch_job_panes`] looks for a pane launcher that came or went.
+const JOB_PANES_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Starts the core this machine's agent jobs run on, on every lease role; until it is up those
-/// jobs stay due.
-async fn start_job_core(pool: ferryx_hub::goals::SqlitePool) {
-    let bot = hosted_bot_or_default();
-    let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
-    while let Err(error) = ferryx_hub::supervisor::core_agent::start_for_jobs(
-        &pool,
-        &data_dir,
-        Some(Arc::new(super::orchestration::StoredAccounts)),
-    )
-    .await
-    {
-        tracing::warn!(%error, "the core of scheduled agent jobs did not start; trying again");
-        tokio::time::sleep(JOB_CORE_RETRY).await;
+/// Agent jobs run in panes of the hub generation that holds the supervisor lease, so they stay due
+/// while no pane launcher is installed. Each time a launcher appears, the job panes earlier runs
+/// left are brought in line with it and the scheduler is woken for the jobs that waited.
+async fn watch_job_panes(pool: ferryx_hub::goals::SqlitePool) {
+    let mut seen: Option<Arc<ferryx_hub::supervisor::pane_host::PaneLauncher>> = None;
+    loop {
+        let now = ferryx_hub::supervisor::pane_host::launcher();
+        let fresh = match (&now, &seen) {
+            (Some(now), Some(seen)) => !Arc::ptr_eq(now, seen),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if fresh {
+            if let Some(launcher) = &now {
+                if let Err(error) =
+                    ferryx_hub::supervisor::restricted::reconcile_job_panes(&pool, launcher).await
+                {
+                    tracing::warn!(%error, "the job panes of earlier runs were not reconciled");
+                }
+            }
+            ferryx_hub::schedule::poke_scheduler();
+        }
+        seen = now;
+        tokio::time::sleep(JOB_PANES_CHECK).await;
     }
-    ferryx_hub::schedule::poke_scheduler();
 }
 
 /// Tells the owner why an agent job did not run. The hub generation sends these lines too; those

@@ -2,9 +2,9 @@
 //! observer that confirms a turn start lives. The `ferryx-cli mcp` process admits work but
 //! never transmits.
 //!
-//! With a [`RunQueue`] wired, a local worker runs on a registered harness through
-//! [`super::orchestration::AgentHost`] ([`super::run_queue`]) instead of a launched pane; the
-//! pane path below serves paired hosts, panes the owner bound, and hubs without an agent host.
+//! With a [`RunQueue`] wired, a local worker runs in a `worker` pane the queue drives by request
+//! id ([`super::run_queue`]); the lane-launch path below serves paired hosts, panes the owner
+//! bound, and hubs without an agent host.
 //! A goal short of a slot, memory or disk stays `ready` with the reason and is offered again.
 //!
 //! It acts only on committed ready intents ([`ready_dispatches`]). For each one it:
@@ -445,7 +445,7 @@ impl Dispatcher {
         let driver = super::delivery_driver::Driver::new(
             self.pool.clone(),
             Arc::clone(&self.runtime),
-            self.queue.as_ref().map(RunQueue::agent_host),
+            self.queue.as_ref().map(RunQueue::workers),
         );
         delivery.spawn(crate::running_bot::carry(driver.run()));
         loop {
