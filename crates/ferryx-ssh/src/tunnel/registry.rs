@@ -2191,7 +2191,11 @@ mod tests {
         for (exit_code, stderr, refused) in [
             (255, "Permission denied (publickey).", true),
             (255, "Host key verification failed.", true),
-            (255, "ssh: connect to host h port 22: No route to host", false),
+            (
+                255,
+                "ssh: connect to host h port 22: No route to host",
+                false,
+            ),
             (1, "Permission denied (publickey).", false),
         ] {
             let error = failed(serde_json::json!({"exitCode": exit_code, "stderr": stderr}));

@@ -1301,7 +1301,9 @@ impl DaemonSessionService {
         let (host, asking) = {
             let mut documents = self.ssh_documents.lock();
             let Some(host) = documents.unlinked.get(workspace_id).cloned() else {
-                return Err(IpcError::internal("The SSH host of this project is unknown"));
+                return Err(IpcError::internal(
+                    "The SSH host of this project is unknown",
+                ));
             };
             let asking = Arc::clone(documents.asking.entry(host.id.clone()).or_default());
             (host, asking)
