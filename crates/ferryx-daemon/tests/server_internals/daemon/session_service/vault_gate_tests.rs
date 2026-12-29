@@ -699,6 +699,9 @@ fn owner_terminal() -> Option<OwnerProcess> {
     Some(OwnerProcess(pid as u32))
 }
 
+#[cfg(target_os = "linux")]
+const READY_THEN_SLEEP: &str = "echo ready; exec sleep 60";
+
 /// Started in a scope of its own through the user's systemd, as a desktop starts a terminal:
 /// outside the test daemon's cgroup. `None` where the host has no user systemd.
 #[cfg(target_os = "linux")]
@@ -713,7 +716,7 @@ fn owner_terminal() -> Option<OwnerProcess> {
     // `systemd-run --scope` moves itself into the new scope and execs the command, which says
     // so on its first line once it runs there.
     let mut child = std::process::Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "sh", "-c", "echo ready; exec sleep 60"])
+        .args(["--user", "--scope", "--quiet", "sh", "-c", READY_THEN_SLEEP])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .ok()?;
