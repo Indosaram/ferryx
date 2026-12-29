@@ -290,7 +290,7 @@ import { findSessionByBackendId, localBackendSessionId } from "./components/supe
 import { extractNormalizedProviderSession, getAgentReconnectAffordance, getContinuationAffordance, getInPlaceRestartStartup, isExitedContinuationSource } from "./lib/agentResumeAffordance";
 import { persistActiveProjectId, persistProjects, persistSidebarOpen } from "./lib/appShellPersistence";
 import { createAppReconnectDependencies } from "./lib/appReconnectDependencies";
-import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./lib/sshRecovery";
+import { pairedRecoveryStatus, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./lib/sshRecovery";
 import { startParkedRemoteRecovery } from "./lib/parkedRemoteRecovery";
 import {
   isRemoteSessionGoneCode,
@@ -3125,6 +3125,8 @@ function WorkspaceApp({
           dispatchWorkspaceAction({ type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId, endRecorded: true });
         } else if (!paired?.replacement && !observed.failure) {
           dispatchWorkspaceAction({ type: "REMOTE_SESSION_EXITED", sessionId, backendSessionId: captured.backendSessionId });
+        } else if (paired && !paired.replacement) {
+          dispatchWorkspaceAction({ type: "SESSION_REMOTE_STATUS", status: pairedRecoveryStatus(captured.backendSessionId, paired) });
         }
         refuse("SESSION_EXPIRED");
       }

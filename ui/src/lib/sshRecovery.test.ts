@@ -7,6 +7,7 @@ import type { RemoteConnectionState, RemoteSessionStatusResponse, TerminalRemote
 import type { RecoveryClock, RecoveryOutcome } from "./sessionRecovery";
 import { REMOTE_SESSION_GONE_REASON } from "./sessionLifecycle";
 import { isOpenElsewhere } from "./recoveryReasonCopy";
+import { paneContinuityNotice } from "./paneContinuity";
 
 describe("SSH recovery", () => {
   const session = { id: "pane", workspaceId: "ssh:host:project", cwd: "/srv", worktree: null,
@@ -443,6 +444,26 @@ describe("SSH recovery", () => {
       await vi.advanceTimersByTimeAsync(SSH_PAUSED_PROBE_INTERVAL_MS);
       expect(isOpenElsewhere(pane())).toBe(false);
       expect(pane()).toMatchObject({ recoveryState: null, remoteFailure: null });
+      expect(retry).not.toHaveBeenCalled();
+      recovery.stop();
+    });
+
+    it.each([
+      ["This terminal could not be started again.", { state: "failed", owned: true, reason: "spawnFailed" }],
+      ["The previous process of this terminal is still running.", { state: "interrupted", owned: true, reason: "processSurvived" }],
+      ["This terminal could not be restored.", undefined],
+    ])("says why its machine could not restore it: %s", async (notice, continuity) => {
+      let paired: object = heldBy("Studio");
+      const { recovery, dispatch, retry } = start(async () => answer(paired));
+      await recovery.ready;
+      paired = { ...expired, failure: { kind: "disconnected", message: "CONTROL_CONFLICT" }, continuity };
+      await vi.advanceTimersByTimeAsync(SSH_PAUSED_PROBE_INTERVAL_MS);
+      const pane = dispatch.mock.calls.reduce((state, [action]) => workspaceReducer(state, action), {
+        worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: session },
+      } as WorkspaceState).sessions.pane;
+      expect(pane).toMatchObject({ backendSessionId: "stable", lifecycle: "exited", remoteConnectionState: "expired" });
+      expect(paneContinuityNotice(pane)).toBe(notice);
+      expect(isOpenElsewhere(pane)).toBe(false);
       expect(retry).not.toHaveBeenCalled();
       recovery.stop();
     });

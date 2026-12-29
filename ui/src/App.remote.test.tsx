@@ -466,11 +466,14 @@ describe("App SSH project lifecycle", () => {
     expect(native.retryTerminalRemoteSession).not.toHaveBeenCalled();
   });
   it.each([
-    ["the retry reports the exit", true, { state: "expired", generation: 0, failure: null }],
-    ["the status after it is a plain exit", false, { state: "expired", generation: 0, failure: null }],
+    ["the retry reports the exit", true, { state: "expired", generation: 0, failure: null }, "Remote session ended"],
+    ["the status after it is a plain exit", false, { state: "expired", generation: 0, failure: null }, "Remote session ended"],
     ["the machine recorded the end", false, { state: "expired", generation: 0, endedOnTarget: "ended",
-      failure: { kind: "disconnected", message: "CONTROL_CONFLICT" } }],
-  ] as const)("shows a held SSH pane as ended after Use here when %s", async (_how, affirmativeExit, after) => {
+      failure: { kind: "disconnected", message: "CONTROL_CONFLICT" } }, "Remote session ended"],
+    ["the machine could not restore it", false, { state: "expired", generation: 0,
+      continuity: { state: "failed", owned: true, reason: "spawnFailed" },
+      failure: { kind: "disconnected", message: "CONTROL_CONFLICT" } }, "Session can't be restored"],
+  ] as const)("shows a held SSH pane as over after Use here when %s", async (_how, affirmativeExit, after, heading) => {
     const sessionId = "daemon-session:shared";
     let paired: import("./lib/types").PairedSessionStatus = { state: "disconnected", generation: 0,
       failure: { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Studio", takeover: true } };
@@ -494,7 +497,7 @@ describe("App SSH project lifecycle", () => {
     await act(async () => { fireEvent.click(notice.getByRole("button", { name: "Use here" })); });
     await waitFor(() => expect(pane().lifecycle).toBe("exited"));
     view.rerender(shown());
-    expect(notice.getByRole("heading")).toHaveTextContent("Remote session ended");
+    expect(notice.getByRole("heading")).toHaveTextContent(heading);
     expect(notice.queryByRole("button", { name: "Use here" })).toBeNull();
     expect(native.retryPairedSession).toHaveBeenCalledTimes(1);
   });
@@ -1001,7 +1004,8 @@ describe("App SSH project lifecycle", () => {
     it("explains a silent machine within 15 seconds and opens the project when the machine is back", async () => {
       vi.useFakeTimers();
       const silent = deferred<Worktree[] | null>();
-      native.listPairedProjectWorktrees.mockReturnValueOnce(silent.promise).mockRejectedValue({ code: "TIMEOUT", message: "TIMEOUT" });
+      // The sidebar lists the project as well as the view, so every listing has to stay unanswered.
+      native.listPairedProjectWorktrees.mockReturnValue(silent.promise);
       setHost(true);
       seed([paired]);
       await mount();
@@ -1013,13 +1017,13 @@ describe("App SSH project lifecycle", () => {
       await act(async () => {
         reachability.set("offline");
         silent.reject({ code: "TIMEOUT", message: "TIMEOUT" });
-        await silent.promise.catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(0);
       });
       expect(status()).toHaveTextContent("host-a isn't answering.");
       expect(status()).not.toHaveTextContent("TIMEOUT");
 
       native.listPairedProjectWorktrees.mockResolvedValue([pairedRow("/srv/paired")]);
-      await act(async () => { reachability.set("online"); });
+      await act(async () => { reachability.set("online"); await vi.advanceTimersByTimeAsync(0); });
       expect(screen.queryByTestId("paired-workspace-status")).not.toBeInTheDocument();
       expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
     });

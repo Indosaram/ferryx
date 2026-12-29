@@ -5903,6 +5903,7 @@ impl DaemonSessionService {
             generation: 0,
             failure: None,
             ended_on_target: None,
+            continuity: None,
             replacement: Some(
                 ferryx_daemon_client::terminal::paired_runtime::PairedReplacement {
                     session_id: current.to_owned(),
@@ -5945,6 +5946,7 @@ impl DaemonSessionService {
             failure: None,
             replacement: None,
             ended_on_target: None,
+            continuity: None,
         };
         let (host_id, generation) = (&descriptor.host_id, descriptor.generation);
         let list = || daemon_route::list_target_sessions(&service, host_id, generation);
@@ -5982,8 +5984,10 @@ impl DaemonSessionService {
             LostSession::Gone {
                 target_restores: true,
                 ended,
+                continuity,
             } => Some(PairedSessionStatus {
                 ended_on_target: ended,
+                continuity,
                 state: RemoteConnectionState::Expired,
                 // Not an `expired` failure: that would make the client resume the pane.
                 failure: Some(RemoteFailure::new(RemoteFailureKind::Disconnected, refusal)),

@@ -633,6 +633,8 @@ pub enum LostSession {
         /// The end a target that restores its panes recorded for this one. A row it still lists,
         /// such as a failed restore, leaves this unset.
         ended: Option<ferryx_daemon_client::terminal::paired_runtime::TargetPaneEnd>,
+        /// Why the target could not restore a pane it still lists.
+        continuity: Option<ferryx_daemon_client::daemon::protocol::PaneContinuity>,
     },
 }
 
@@ -651,6 +653,7 @@ fn gone_session(
     LostSession::Gone {
         target_restores: ended.is_some(),
         ended,
+        continuity: None,
     }
 }
 
@@ -679,10 +682,12 @@ pub fn classify_replacement(
         Some(continuity) => LostSession::Gone {
             target_restores: continuity.owned,
             ended: None,
+            continuity: Some(continuity.clone()),
         },
         None => LostSession::Gone {
             target_restores: false,
             ended: None,
+            continuity: None,
         },
     })
 }

@@ -360,6 +360,8 @@ export type RemoteSessionStatusResponse = {
 export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure"> & {
   /** Set when the target owns the pane and runs nothing for it: it ended there, so nothing resumes it. */
   endedOnTarget?: "ended" | "closed";
+  /** Set when the target still lists the pane but could not restore it, with the reason. */
+  continuity?: PaneContinuity | null;
   /** Set when the target restored the pane under a new session: the pane moves there. */
   replacement?: {
     sessionId: string;
@@ -370,6 +372,8 @@ export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generati
 };
 export type SshRecoveryStatus = Omit<TerminalRemoteStatus, "state"> & {
   state: RemoteConnectionState | "missing" | "legacyLost";
+  /** Why the owner could not restore the pane; only with `expired`. */
+  continuity?: PaneContinuity | null;
 };
 
 export type TerminalSession = {

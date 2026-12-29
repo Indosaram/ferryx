@@ -5844,7 +5844,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         // The status names the serving daemon, but a proxy pane stores the paired machine's epoch.
         const daemonEpoch = isPairedProxySessionId(session.backendSessionId) ? null : action.daemonEpoch;
         const epochChanged = daemonEpoch != null && daemonEpoch !== session.daemonEpoch;
-        const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
+        const restoreFailure = action.status.state === "expired" ? action.status.continuity ?? null : null;
+        const lifecycle = action.status.state === "connected" ? "running" : restoreFailure ? "exited" : session.lifecycle;
         const clearsPause = action.status.state === "connected" && session.remoteAutoRetryPaused === true;
         const clearsRecovery = action.status.state === "connected" && (
           session.recoveryState != null
@@ -5865,8 +5866,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           && session.remoteGeneration === action.status.generation
           && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
           && sameData(session.remoteReplayGap ?? null, action.status.replayGap ?? null)
+          && (!restoreFailure || sameData(session.continuity ?? null, restoreFailure))
           && session.lifecycle === lifecycle) continue;
         changed = true;
+        if (restoreFailure) lostSessionIds.push(id);
         const { remoteAutoRetryPaused: _paused, ...rest } = session;
         sessions[id] = {
           ...(clearsPause ? rest : session),
@@ -5875,6 +5878,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
           lifecycle,
+          ...(restoreFailure ? { continuity: restoreFailure, processState: "standby" as const } : {}),
           ...(clearsConflict ? { recoveryState: null, backendUnavailableReason: null, reconnectLifecycle: "idle" as const } : {}),
           ...(action.status.state === "connected" && session.recoveryState != null ? { recoveryState: null } : {}),
           ...(action.status.state === "connected" && session.backendUnavailableReason != null ? { backendUnavailableReason: null } : {}),
