@@ -26,6 +26,11 @@ pub struct ScriptedPane {
 }
 
 impl ScriptedPane {
+    /// Every message as it was typed, the hub's context block included.
+    pub fn prompts(&self) -> Vec<String> {
+        self.host.state().handed.iter().map(|(_, _, text)| text.clone()).collect()
+    }
+
     /// The words of every message handed to the agent, in order, without the hub's context block
     /// and the owner's clock line that head them.
     pub fn messages(&self) -> Vec<String> {
@@ -99,6 +104,13 @@ pub struct ScriptedRoute {
 }
 
 pub async fn route(pool: &SqlitePool) -> ScriptedRoute {
+    let scripted = idle_route(pool).await;
+    crate::running_bot::spawn(Arc::clone(&scripted.route).run());
+    scripted
+}
+
+/// [`route`] that hands nothing over until the test steps it ([`Messages::tick`]).
+pub async fn idle_route(pool: &SqlitePool) -> ScriptedRoute {
     let dir = TempDir::new("scripted-pane");
     let root = TempDir::new("scripted-pane-tools");
     let runtime = SupervisorRuntime::new();
@@ -132,6 +144,5 @@ pub async fn route(pool: &SqlitePool) -> ScriptedRoute {
             choice: SessionChoice::agent(DEFAULT_AGENT),
         },
     ));
-    tokio::spawn(Arc::clone(&route).run());
     ScriptedRoute { route, pane, _dirs: (dir, root) }
 }

@@ -1322,7 +1322,8 @@ impl Messages {
             .conversation
             .clone()
             .unwrap_or_else(|| format!("pane:{pane}"));
-        let text = format!("{}\n{}", owner_clock_line(chrono::Utc::now()), row.text);
+        let words = self.close_named(row, session.kind, row.text.clone()).await?;
+        let text = format!("{}\n{words}", owner_clock_line(chrono::Utc::now()));
         let composed = pane_context::compose(
             &self.pool,
             self.fleet.as_deref(),
@@ -1775,6 +1776,10 @@ impl Messages {
                 return Ok(());
             }
         }
+        // A computer that lost the supervisor lease starts nothing: what waits here stays.
+        if !crate::holder::is_holder_now() {
+            return Ok(());
+        }
         let Some(next) = self.next(session).await? else {
             return Ok(());
         };
@@ -1943,6 +1948,7 @@ impl Messages {
             .chain(batch.iter().map(|row| row.text.as_str()))
             .collect::<Vec<_>>()
             .join("\n\n");
+        let words = self.close_named(next, live.kind, words).await?;
         // The owner's clock heads every turn, as on origin/main, so "tomorrow" means his tomorrow.
         let text = format!("{}\n{words}", owner_clock_line(chrono::Utc::now()));
         let request_ids = std::iter::once(next.request_id.as_str())
@@ -2008,6 +2014,30 @@ impl Messages {
             .await;
         self.after_handover(next, &live, handover, requester, Some(&composed))
             .await
+    }
+
+    /// `words` with what the owner's own messenger words closed in the project records in front,
+    /// as on origin/main (the app's conversation does it before it submits).
+    async fn close_named(
+        &self,
+        row: &Row,
+        kind: SessionKind,
+        words: String,
+    ) -> Result<String, MessageError> {
+        let his_own = kind == SessionKind::Owner
+            && !row.quoted
+            && matches!(row.sender(), Sender::Owner(_))
+            && matches!(row.origin()?.reply, Reply::Messenger { .. });
+        if !his_own {
+            return Ok(words);
+        }
+        Ok(crate::supervisor::project_record::owner_turn_message(
+            &self.pool,
+            &row.text,
+            &words,
+            chrono::Utc::now(),
+        )
+        .await)
     }
 
     /// The accepted internal messages batched with `next`: those of the same goal reporting to

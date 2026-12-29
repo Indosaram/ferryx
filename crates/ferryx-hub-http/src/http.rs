@@ -2296,7 +2296,10 @@ mod tests {
         assert_eq!(ok_body["targetId"], json!("thr-hook-ok"));
         assert_eq!(ok_body["status"], json!("accepted"));
 
-        // The lease is lost ever later in a delivery, until its turn is stored and then refused.
+        // The lease is lost ever later in a delivery, until its message is stored and then refused.
+        // The route hands nothing over until stepped below.
+        let scripted = crate::supervisor::scripted_pane::idle_route(&pool).await;
+        crate::supervisor::messages::install(Some(Arc::clone(&scripted.route)));
         let late = crate::supervisor_chat::create_thread(
             &pool,
             crate::supervisor_chat::CreateThreadInput {
@@ -2326,15 +2329,18 @@ mod tests {
             let response = crate::holder::scope(gate, app.clone().oneshot(request));
             async move { response.await.unwrap().status() }
         };
-        let turns = || async {
-            let stored: i64 = sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT request_id) FROM supervisor_chat_turns
-                  WHERE thread_id = 'thr-hook-late'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            stored
+        let stored = |state: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM supervisor_messages
+                      WHERE sender_kind = 'webhook' AND state = ?",
+                )
+                .bind(state)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
         };
         let mut refused_late = None;
         for passed in 0..8 {
@@ -2360,20 +2366,25 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(30), refused)
                 .await
                 .expect("the delivery ended as refused by a standby");
-            if turns().await == 1 {
+            assert_eq!(stored("accepted").await, 0, "a refused delivery leaves nothing waiting");
+            if stored("cancelled").await == 1 {
                 refused_late = Some(id);
                 break;
             }
         }
-        let id = refused_late.expect("a turn was stored before its last lease check");
+        let id = refused_late.expect("a message was stored before its last lease check");
         assert_eq!(deliver(id, usize::MAX).await, StatusCode::ACCEPTED);
-        let ran_again = async {
-            while turns().await < 2 {
+        let queued = async {
+            while stored("accepted").await < 1 {
                 tokio::task::yield_now().await;
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(30), ran_again)
+        tokio::time::timeout(std::time::Duration::from_secs(30), queued)
             .await
-            .expect("the delivery sent again starts a turn of its own");
+            .expect("the delivery sent again stores a message of its own");
+        scripted.route.tick().await.unwrap();
+        scripted.route.tick().await.unwrap();
+        crate::supervisor::messages::install(None);
+        assert_eq!(scripted.pane.messages().len(), 1, "exactly one turn, the refused one never");
     }
 }
