@@ -342,21 +342,6 @@ async fn a_barred_pane_is_denied_everything_and_a_permitted_pane_is_not() {
     vault.close(&[barred, permitted, thief]).await;
 }
 
-/// Whether this test daemon can tell its own descendants after they leave: it runs in a service
-/// unit of its own (Linux) or launchd holds it responsible for itself (macOS). A child it starts
-/// now is judged by the same product check the gate uses.
-fn daemon_knows_its_own_spawns() -> bool {
-    let mut child = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .expect("a child of the test daemon");
-    let known = ferryx_daemon::daemon::supervisor_peer::kinship(child.id())
-        == ferryx_daemon::daemon::supervisor_peer::Kinship::Descendant;
-    let _ = child.kill();
-    let _ = child.wait();
-    known
-}
-
 impl Vault {
     /// Waits for the owner to be asked for something and returns what is waiting.
     async fn asked(&self) -> Vec<keyferryx_core::service::protocol::ApprovalInfo> {
@@ -376,52 +361,17 @@ impl Vault {
     }
 }
 
+/// A process that left a vault-off pane by `setsid` and a double fork (its parent exits) keeps the
+/// pane's mark, on every system and whether or not the daemon runs in a service unit, so the vault
+/// refuses it outright.
 #[tokio::test]
 async fn a_detached_descendant_of_a_barred_pane_is_never_silently_allowed() {
     let vault = Vault::start().await;
-    let known = daemon_knows_its_own_spawns();
-    // Read in the run log: which of the two rules this system executed.
-    eprintln!(
-        "C1-11 branch: {}",
-        if known {
-            "known spawns, refused outright"
-        } else {
-            "unknown spawns, owner asked"
-        }
-    );
-
     let barred = vault.pane("detacher", false, &[(DETACH, "1")]).await;
-
-    if known {
-        // The daemon ties the orphan to the barred pane it left: refused outright.
-        assert_eq!(
-            vault.report().await["replies"],
-            json!({"request_lease": "denied", "list_items": "denied"})
-        );
-    } else {
-        // Started from a shell, the daemon cannot tie the orphan to any pane: it is an
-        // unverified caller, so what the policy allows everyone is asked of the owner first,
-        // and nothing is released before the answer.
-        let broker = vault.server.vault.try_broker().expect("broker");
-        for _ in ["request_lease", "list_items"] {
-            let pending = vault.asked().await;
-            assert_eq!(pending.len(), 1, "{pending:?}");
-            assert!(
-                tokio::time::timeout(Duration::ZERO, vault.reports.accept())
-                    .await
-                    .is_err(),
-                "the probe was answered before the owner"
-            );
-            broker
-                .owner_decide(pending[0].id, false, None, false)
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            vault.report().await["replies"],
-            json!({"request_lease": "REJECTED", "list_items": "REJECTED"})
-        );
-    }
+    assert_eq!(
+        vault.report().await["replies"],
+        json!({"request_lease": "denied", "list_items": "denied"})
+    );
     vault.close(&[barred]).await;
 }
 
@@ -435,7 +385,7 @@ impl Vault {
         }
     }
 
-    async fn placement(&self, pid: u32) -> ferryx_daemon::daemon::vault_gate::Placement {
+    async fn standing(&self, pid: u32) -> ferryx_vault::peer_gate::PeerStanding {
         let origin = ferryx_daemon::daemon::supervisor_peer::identify(Some(pid));
         assert!(
             matches!(
@@ -445,7 +395,7 @@ impl Vault {
             "process {pid} is readable"
         );
         let gate = self.gate();
-        tokio::task::spawn_blocking(move || gate.placement(origin, None))
+        tokio::task::spawn_blocking(move || gate.standing(origin, None))
             .await
             .unwrap()
     }
@@ -521,59 +471,74 @@ fn owner_requests(other: &str) -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// B2-3 (LV-6): a process that left a vault-off pane, without a terminal or with a new one of its
-/// own, is served none of the owner's requests and is never let through the vault silently,
-/// whether or not the daemon runs in a service unit of its own. Before the fix the terminal was
-/// tested first (a new one made it the owner's), and without a unit it was served everything.
-#[tokio::test]
-async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without_a_terminal() {
-    let vault = Vault::start().await;
-    let other = vault
-        .server
-        .handle_spawn(
-            "owners-pane",
-            "gated",
-            SpawnOptions {
-                worktree: None,
-                cwd: None,
-                cols: 80,
-                rows: 24,
-                shell: None,
-            },
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())
-        .unwrap();
-    let mut sessions = vec![other.clone()];
-    for terminal in [false, true] {
+impl Vault {
+    /// A pane of the owner's without a program of the test's, which the requests name.
+    async fn owners_pane(&self) -> String {
+        self.server
+            .handle_spawn(
+                "owners-pane",
+                "gated",
+                SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap()
+    }
+
+    /// Starts a pane (`vault` on or off) whose program leaves it: `setsid` and a double fork, and
+    /// with `terminal` a new controlling terminal of its own as `script` or `tmux` give. Returns
+    /// the session, the leaver's pid and the connection that keeps the leaver alive.
+    async fn leaver(
+        &self,
+        name: &str,
+        vault: bool,
+        terminal: bool,
+    ) -> (String, u32, tokio::net::unix::OwnedWriteHalf) {
         let mut extra = vec![(DETACH, "1"), (HOLD, "1")];
         if terminal {
             extra.push((NEW_TERMINAL, "1"));
         }
-        let name = if terminal { "leaver-tty" } else { "leaver" };
-        sessions.push(vault.pane(name, false, &extra).await);
-        let (stream, _) = tokio::time::timeout(WAIT, vault.reports.accept())
+        let session = self.pane(name, vault, &extra).await;
+        let (stream, _) = tokio::time::timeout(WAIT, self.reports.accept())
             .await
             .expect("the leaver reports")
             .unwrap();
-        let (read, _hold) = stream.into_split();
+        let (read, hold) = stream.into_split();
         let mut line = String::new();
         BufReader::new(read).read_line(&mut line).await.unwrap();
         let pid: u32 = line.trim().parse().unwrap();
         let info = ferryx_daemon::daemon::supervisor_peer::proc_info(pid).unwrap();
-        assert_eq!(
-            info.tty.is_some(),
-            terminal,
-            "{name}: the case this run exercises"
-        );
+        assert_eq!(info.tty.is_some(), terminal, "{name}: the case this run exercises");
+        (session, pid, hold)
+    }
+}
 
-        let placement = vault.placement(pid).await;
-        assert!(placement.restricted(), "{name}: {placement:?}");
-        assert_ne!(
-            placement.vault(),
-            ferryx_vault::peer_gate::PeerStanding::Open,
-            "{name}: the vault never lets it through without the owner"
+/// B2-3 (LV-6): a process that left a vault-off pane (`setsid`, a double fork, with or without a
+/// new terminal) is served none of the owner's requests and is never let through the vault
+/// silently, whether or not the daemon runs in a service unit of its own: it carries the pane's
+/// mark (Linux its cgroup or, where none can be made, its subreaper ancestry; macOS the pane child
+/// held responsible for it). On 68f2b087e the terminal was tested first, and without a unit it was
+/// served everything.
+#[tokio::test]
+async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without_a_terminal() {
+    let vault = Vault::start().await;
+    let other = vault.owners_pane().await;
+    let mut sessions = vec![other.clone()];
+    for terminal in [false, true] {
+        let name = if terminal { "leaver-tty" } else { "leaver" };
+        let (session, pid, hold) = vault.leaver(name, false, terminal).await;
+        sessions.push(session);
+        assert_eq!(
+            vault.standing(pid).await,
+            ferryx_vault::peer_gate::PeerStanding::Barred,
+            "{name}"
         );
         for (what, frame) in owner_requests(&other) {
             let code = vault.request_as(pid, frame).await;
@@ -582,43 +547,81 @@ async fn a_process_that_left_a_barred_pane_gets_no_owner_request_with_or_without
                 "{name}: {what} answered {code}"
             );
         }
-        drop(_hold);
+        drop(hold);
     }
     vault.close(&sessions).await;
 }
 
+/// B1/M1: a process that left a pane whose vault is on (`setsid`, a double fork, a terminal of its
+/// own as `tmux` gives) carries no vault-off mark and keeps the owner's requests. On 134d5d5b1
+/// one the daemon could not place was restricted.
+#[tokio::test]
+async fn a_process_that_left_an_owners_pane_keeps_its_requests() {
+    let vault = Vault::start().await;
+    let other = vault.owners_pane().await;
+    let mut sessions = vec![other.clone()];
+    for terminal in [false, true] {
+        let name = if terminal { "owner-tmux" } else { "owner-setsid" };
+        let (session, pid, hold) = vault.leaver(name, true, terminal).await;
+        sessions.push(session);
+        assert_ne!(
+            vault.standing(pid).await,
+            ferryx_vault::peer_gate::PeerStanding::Barred,
+            "{name}"
+        );
+        let code = vault
+            .request_as(pid, owner_requests(&other).swap_remove(0).1)
+            .await;
+        assert!(code != "denied" && code != "FORBIDDEN", "{name}: {code}");
+        drop(hold);
+    }
+    vault.close(&sessions).await;
+}
+
+/// B1/M1: the process that started this daemon directly (here the test runner that runs the
+/// in-process daemon, sharing its cgroup, session and responsible process, with no service unit)
+/// is the owner: not restricted, and its `PrepareHandover` is not refused as a vault-off pane's.
+/// On 134d5d5b1 it could not be placed, so it was refused (sps-iv3-review B1,
+/// daemon_crash_supervisor_acceptance.rs:786).
+#[tokio::test]
+async fn the_daemons_starter_is_not_restricted_and_may_prepare_a_handover() {
+    let vault = Vault::start().await;
+    let other = vault.owners_pane().await;
+    // SAFETY: getppid only reads this process's parent pid.
+    let starter = unsafe { libc::getppid() } as u32;
+    for pid in [std::process::id(), starter] {
+        assert_ne!(
+            vault.standing(pid).await,
+            ferryx_vault::peer_gate::PeerStanding::Barred,
+            "process {pid}"
+        );
+        let code = vault
+            .request_as(pid, owner_requests(&other).swap_remove(0).1)
+            .await;
+        assert!(code != "denied" && code != "FORBIDDEN", "process {pid}: {code}");
+    }
+    let code = vault
+        .request_as(starter, json!({"type": "prepareHandover"}))
+        .await;
+    assert_ne!(code, "denied", "PrepareHandover from the owner's shell");
+    vault.close(&[other]).await;
+}
+
 /// The other direction of B2-3: the hub's own helper (a process the daemon starts and still
-/// parents) and the owner's own terminal keep their requests. The owner's terminal is started
-/// the way a terminal app starts a shell, outside this daemon's record (macOS: responsible for
-/// itself; Linux: a scope of its own through the user's systemd), so it says nothing about a pane.
+/// parents) and the owner's own terminal (started the way a terminal app starts a shell: macOS
+/// responsible for itself, Linux a scope of its own) keep their requests.
 #[tokio::test]
 async fn the_hubs_own_helper_and_the_owners_terminal_keep_their_requests() {
     let vault = Vault::start().await;
-    let other = vault
-        .server
-        .handle_spawn(
-            "owners-pane",
-            "gated",
-            SpawnOptions {
-                worktree: None,
-                cwd: None,
-                cols: 80,
-                rows: 24,
-                shell: None,
-            },
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())
-        .unwrap();
+    let other = vault.owners_pane().await;
     let read = |other: &str| owner_requests(other).swap_remove(0).1;
 
     let mut helper = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
         .unwrap();
-    let placement = vault.placement(helper.id()).await;
-    assert!(!placement.restricted(), "the hub's helper: {placement:?}");
+    let standing = vault.standing(helper.id()).await;
+    assert_ne!(standing, ferryx_vault::peer_gate::PeerStanding::Barred, "the hub's helper");
     let code = vault.request_as(helper.id(), read(&other)).await;
     assert!(
         code != "denied" && code != "FORBIDDEN",
@@ -630,18 +633,18 @@ async fn the_hubs_own_helper_and_the_owners_terminal_keep_their_requests() {
     match owner_terminal() {
         Some(terminal) => {
             let pid = terminal.0;
-            let placement = vault.placement(pid).await;
-            assert_eq!(
-                ferryx_daemon::daemon::supervisor_peer::kinship(pid),
-                ferryx_daemon::daemon::supervisor_peer::Kinship::Separate
+            let standing = vault.standing(pid).await;
+            assert_ne!(
+                standing,
+                ferryx_vault::peer_gate::PeerStanding::Barred,
+                "the owner's terminal"
             );
-            assert!(!placement.restricted(), "the owner's terminal: {placement:?}");
             let code = vault.request_as(pid, read(&other)).await;
             assert!(code != "denied" && code != "FORBIDDEN", "the owner's terminal: {code}");
             drop(terminal);
         }
         None => eprintln!(
-            "SKIPPED the owner's terminal: this host cannot start a process outside the test's own record (no user systemd)"
+            "SKIPPED the owner's terminal: this host has no user systemd to start a scope"
         ),
     }
     vault.close(&[other]).await;
@@ -755,48 +758,14 @@ async fn a_vault_off_spawn_under_way_bars_only_the_new_pane() {
     }
     let mut pane_child = pane_child.spawn().unwrap();
 
-    let helper_placement = vault.placement(helper.id()).await;
-    let pane_placement = vault.placement(pane_child.id()).await;
+    let helper_standing = vault.standing(helper.id()).await;
+    let pane_standing = vault.standing(pane_child.id()).await;
     drop(spawning);
     for child in [&mut helper, &mut pane_child] {
         let _ = child.kill();
         let _ = child.wait();
     }
-    assert!(!helper_placement.restricted(), "{helper_placement:?}");
-    assert_eq!(
-        pane_placement,
-        ferryx_daemon::daemon::vault_gate::Placement::Standing(
-            ferryx_vault::peer_gate::PeerStanding::Barred
-        )
-    );
+    assert_ne!(helper_standing, ferryx_vault::peer_gate::PeerStanding::Barred);
+    assert_eq!(pane_standing, ferryx_vault::peer_gate::PeerStanding::Barred);
     vault.close(&[]).await;
-}
-
-/// LV-2: only the unit `supervisor_linux` writes for this daemon counts as the daemon's own: a QA
-/// script's or any other `ferryx*.service` the daemon happens to run in is shared with whoever
-/// started it there, so a process in it is not the daemon's spawn. Before the fix every
-/// `ferryx*.service` was taken for the daemon's own.
-#[test]
-fn only_the_daemons_own_unit_names_count_as_its_own() {
-    use ferryx_daemon::daemon::supervisor_peer::is_daemon_unit;
-    let slice = "0::/user.slice/user-1000.slice/user@1000.service/app.slice";
-    let base = "ferryx-daemon";
-    for (unit, own) in [
-        ("ferryx-daemon.service", true),
-        ("ferryx-daemon-0.42.1-0a1b2c3d.service", true),
-        ("ferryx-qa-supervisor-pane.service", false),
-        ("ferryx-daemon-qa.service", false),
-        ("ferryx-relay.service", false),
-        ("ferryx-daemon.scope", false),
-    ] {
-        assert_eq!(
-            is_daemon_unit(&format!("{slice}/{unit}"), base),
-            own,
-            "{unit}"
-        );
-    }
-    assert!(is_daemon_unit(
-        &format!("{slice}/ferryx-dev.service"),
-        "ferryx-dev"
-    ));
 }

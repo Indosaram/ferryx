@@ -207,6 +207,29 @@ pub struct CommandBuilder {
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
     controlling_tty: bool,
+    #[cfg(unix)]
+    #[cfg_attr(feature = "serde_support", serde(skip))]
+    pub(crate) mark: Option<InheritedMark>,
+}
+
+/// A mark the spawned process takes before it runs its program and that every process it starts
+/// keeps whatever it does to its session, terminal or parent, so the spawner can later tell its
+/// descendants apart from any other process of the same user.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InheritedMark {
+    /// Linux: join this cgroup v2 directory. A process can leave it only by writing its pid to
+    /// another cgroup's `cgroup.procs` itself. Should that write fail, the process becomes a
+    /// child subreaper instead.
+    Cgroup(std::path::PathBuf),
+    /// Linux: become a child subreaper (`PR_SET_CHILD_SUBREAPER`, kept across `execve`), so a
+    /// descendant orphaned by a double fork or `setsid` is reparented to this process and not to
+    /// init while it lives.
+    Subreaper,
+    /// macOS: run with responsibility disclaimed, so the kernel holds this process responsible
+    /// for itself, and every process it starts names it as the responsible one unless that
+    /// process disclaims again.
+    DisclaimResponsibility,
 }
 
 impl CommandBuilder {
@@ -220,6 +243,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(unix)]
+            mark: None,
         }
     }
 
@@ -232,6 +257,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(unix)]
+            mark: None,
         }
     }
 
@@ -249,6 +276,24 @@ impl CommandBuilder {
         self.controlling_tty
     }
 
+    /// Sets the [`InheritedMark`] the spawned process takes before it runs its program.
+    #[cfg(unix)]
+    pub fn set_inherited_mark(&mut self, mark: Option<InheritedMark>) {
+        self.mark = mark;
+    }
+
+    /// The program's `argv[0]` as [`Self::as_command`] sets it: `-<shell>` for a login shell.
+    #[cfg(unix)]
+    pub(crate) fn arg0(&self) -> OsString {
+        if self.is_default_prog() {
+            let shell = self.get_shell();
+            let basename = shell.rsplit('/').next().unwrap_or(&shell);
+            OsString::from(format!("-{basename}"))
+        } else {
+            self.args[0].clone()
+        }
+    }
+
     /// Create a new builder instance that will run some idea of a default
     /// program.  Such a builder will panic if `arg` is called on it.
     pub fn new_default_prog() -> Self {
@@ -259,6 +304,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(unix)]
+            mark: None,
         }
     }
 
