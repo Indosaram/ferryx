@@ -37,6 +37,7 @@ pub async fn read_remote_conversation(
     session_id: &str,
     limit: usize,
     before: Option<usize>,
+    guess_floor: Option<std::time::SystemTime>,
 ) -> Result<
     (
         Vec<crate::agent_transcript::ConversationMessage>,
@@ -66,9 +67,20 @@ pub async fn read_remote_conversation(
     // each is a generous ceiling; the remote side reports the file's true size on the first line and
     // then sends only the tail, dropping the partial first line so the parser never sees a truncated
     // record. The reported size is what lets the caller say honestly whether history was cut.
+    // This read is a newest-in-folder guess too. The age is relative, so the hosts' clocks need
+    // not agree.
+    let floor = guess_floor.ok_or_else(not_found)?;
+    let age_filter = match floor.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) if !since.is_zero() => {
+            let minutes = floor.elapsed().map_or(1, |age| age.as_secs() / 60 + 1);
+            format!("[ -n \"$f\" ] && [ -z \"$(find \"$f\" -mmin -{minutes})\" ] && f=; ")
+        }
+        _ => String::new(),
+    };
     let budget = limit.saturating_mul(4096).clamp(64 * 1024, 4 * 1024 * 1024);
     let script = format!(
         "d={dir}; f=$(ls -t \"$d\"/*.jsonl 2>/dev/null | head -n 1); \
+         {age_filter}\
          if [ -n \"$f\" ]; then \
            n=$(wc -c < \"$f\"); printf '%s\\n' \"$n\"; \
            if [ \"$n\" -gt {budget} ]; then tail -c {budget} \"$f\" | tail -n +2; else cat -- \"$f\"; fi; \
@@ -337,6 +349,10 @@ pub async fn get_agent_history(
             unique
         }
     };
+    let guess_floor = match state.machine_services.as_ref() {
+        Some(services) => services.sessions.newest_transcript_floor(&target_session_id),
+        None => Some(std::time::UNIX_EPOCH),
+    };
     let provider_session = state.machine_services.as_ref().and_then(|ms| {
         ms.sessions
             .session_shown_provider_session(&target_session_id)
@@ -381,16 +397,16 @@ pub async fn get_agent_history(
                         }) {
                         Some(transcript_path) => Some(transcript_path),
                         None => {
-                            if cwd_is_unique {
-                                cwd.and_then(|cwd_value| {
+                            match (cwd_is_unique, guess_floor) {
+                                (true, Some(floor)) => cwd.and_then(|cwd_value| {
                                     crate::agent_transcript::latest_transcript_for_cwd(
                                         &home,
                                         &cwd_value,
                                         Some(&target_session_id),
+                                        floor,
                                     )
-                                })
-                            } else {
-                                None
+                                }),
+                                _ => None,
                             }
                         }
                     };
@@ -425,7 +441,7 @@ pub async fn get_agent_history(
     > = match local {
         Ok(found) => Ok((found.0, found.1, false)),
         Err(code) if code == "TRANSCRIPT_NOT_FOUND" => {
-            read_remote_conversation(&remote_state, &remote_session_id, limit, before).await
+            read_remote_conversation(&remote_state, &remote_session_id, limit, before, guess_floor).await
         }
         Err(other) => Err(other),
     };

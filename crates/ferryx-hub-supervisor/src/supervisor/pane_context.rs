@@ -67,7 +67,7 @@ pub struct PaneMessage<'a> {
     pub conversation: &'a str,
     pub kind: SessionKind,
     pub message: &'a str,
-    /// Names the message in the transcript, so a chat can tell where each one came from.
+    /// Names every message typed here (space separated), so a chat can tell where each came from.
     pub request_id: &'a str,
     pub compaction: Compaction,
 }

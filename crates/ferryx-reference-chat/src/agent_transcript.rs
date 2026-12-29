@@ -158,6 +158,7 @@ pub fn latest_transcript_for_cwd(
     home: &Path,
     cwd: &str,
     session_id_hint: Option<&str>,
+    not_before: std::time::SystemTime,
 ) -> Option<PathBuf> {
     let candidate_dir = home
         .join(".omo")
@@ -186,6 +187,10 @@ pub fn latest_transcript_for_cwd(
         let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
             continue;
         };
+        // Written before this session started: another pane's conversation.
+        if modified < not_before {
+            continue;
+        }
         let is_newer = match newest_modified {
             None => true,
             Some(previous) => modified > previous,
@@ -661,6 +666,19 @@ mod tests {
     }
 
     #[test]
+    fn a_transcript_older_than_the_session_is_never_guessed() {
+        let temp = tempfile::tempdir().expect("temp home");
+        let dir = temp.path().join(".omo/agent/sessions").join(slug_for_cwd("/work"));
+        std::fs::create_dir_all(&dir).expect("session dir");
+        let path = dir.join("other.jsonl");
+        std::fs::write(&path, b"{}\n").expect("transcript");
+        let written = std::fs::metadata(&path).and_then(|meta| meta.modified()).expect("mtime");
+        let later = written + std::time::Duration::from_secs(1);
+        assert_eq!(latest_transcript_for_cwd(temp.path(), "/work", None, later), None);
+        assert_eq!(latest_transcript_for_cwd(temp.path(), "/work", None, written), Some(path));
+    }
+
+    #[test]
     fn test_latest_transcript_for_cwd() {
         let temp_home =
             std::env::temp_dir().join(format!("test_omo_home_{}", uuid::Uuid::new_v4()));
@@ -671,7 +689,7 @@ mod tests {
             .join("--private-tmp--");
         fs::create_dir_all(&session_dir).unwrap();
 
-        let missing = latest_transcript_for_cwd(&temp_home, "/no/such/path", None);
+        let missing = latest_transcript_for_cwd(&temp_home, "/no/such/path", None, std::time::UNIX_EPOCH);
         assert_eq!(missing, None);
 
         let older_file = session_dir.join("2026-09-25T00-00-00-000Z_agent-old.jsonl");
@@ -685,7 +703,7 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
             .unwrap();
 
-        let newest = latest_transcript_for_cwd(&temp_home, "/private/tmp", None);
+        let newest = latest_transcript_for_cwd(&temp_home, "/private/tmp", None, std::time::UNIX_EPOCH);
         assert_eq!(newest, Some(newer_file));
 
         let hint = "08c4edec-26e9-4f0a-8365-47bb6f23166c".to_string();
@@ -698,7 +716,7 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
             .unwrap();
 
-        let hinted = latest_transcript_for_cwd(&temp_home, "/private/tmp", Some(&hint));
+        let hinted = latest_transcript_for_cwd(&temp_home, "/private/tmp", Some(&hint), std::time::UNIX_EPOCH);
         assert_eq!(hinted, Some(hinted_file));
 
         let _ = fs::remove_dir_all(&temp_home);

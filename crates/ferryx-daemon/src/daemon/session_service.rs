@@ -254,6 +254,24 @@ pub struct StoredSessionMeta {
     /// lineage). Older records have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_name: Option<String>,
+    /// When this daemon or its predecessor spawned the pane. Older and adopted records have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_unix_ms: Option<u64>,
+}
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// See [`SessionService::newest_transcript_floor`].
+pub fn transcript_floor_of(meta: Option<&StoredSessionMeta>) -> Option<std::time::SystemTime> {
+    if meta.and_then(role_pane_of).is_some() {
+        return None;
+    }
+    let created = meta.and_then(|meta| meta.created_at_unix_ms).unwrap_or(0);
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(created))
 }
 
 /// See [`SessionService::role_pane`].
@@ -1366,6 +1384,10 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         session_id: &str,
     ) -> Option<crate::daemon::protocol::AgentProviderSession> {
         self.0.session_shown_provider_session(session_id)
+    }
+
+    fn newest_transcript_floor(&self, session_id: &str) -> Option<std::time::SystemTime> {
+        self.0.newest_transcript_floor(session_id)
     }
 
     fn live_spawn_for_request(&self, client_request_id: &str) -> Option<AgentSpawnRecord> {
@@ -2841,6 +2863,13 @@ impl DaemonSessionService {
     pub fn role_pane(&self, session_id: &str) -> Option<ferryx_agent_control_proto::RolePane> {
         let metadata = self.session_metadata.read();
         role_pane_of(metadata.get(session_id)?)
+    }
+
+    /// Whether a pane whose conversation is not known yet may be shown the newest transcript of
+    /// its folder, and how old that transcript may be. `None` for a supervisor, channel, person,
+    /// worker or job pane: another pane's chat, the owner's private one included, could be there.
+    pub fn newest_transcript_floor(&self, session_id: &str) -> Option<std::time::SystemTime> {
+        transcript_floor_of(self.session_metadata.read().get(session_id))
     }
 
     /// The agent extension's last report for this PTY, for the agent-control surface.
@@ -4980,6 +5009,7 @@ impl DaemonSessionService {
         self.session_metadata.write().insert(
             id.clone(),
             StoredSessionMeta {
+                created_at_unix_ms: Some(unix_ms_now()),
                 launch_profile: None,
                 pane_name: None,
                 lineage: None,
@@ -6258,6 +6288,7 @@ impl DaemonSessionService {
                 session_metadata.write().insert(
                     session_id.clone(),
                     StoredSessionMeta {
+                        created_at_unix_ms: Some(unix_ms_now()),
                         launch_profile,
                         pane_name: None,
                         lineage: None,
@@ -6963,6 +6994,7 @@ impl DaemonSessionService {
         self.session_metadata.write().insert(
             id.into(),
             StoredSessionMeta {
+                created_at_unix_ms: None,
                 launch_profile: None,
                 pane_name: None,
                 lineage: None,
@@ -7050,6 +7082,7 @@ impl DaemonSessionService {
         self.session_metadata.write().insert(
             session_id.to_string(),
             StoredSessionMeta {
+                created_at_unix_ms: None,
                 launch_profile: None,
                 pane_name: None,
                 lineage: None,

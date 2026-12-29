@@ -8,7 +8,7 @@ import {
   type DesktopChatResult,
   type DesktopChatTransport,
 } from "./desktopChat";
-import { DRAFT_KEY_PREFIX } from "../remote/chat/composer/draftStorage";
+import { DRAFT_KEY_PREFIX, SUPERVISOR_HELD } from "../remote/chat/composer/draftStorage";
 import { referenceDrafts } from "../remote/chat/referenceDraft";
 import { ReferenceFileError } from "../remote/chat/referenceFiles";
 import { desktopChatReply } from "./desktopChatIpc";
@@ -58,7 +58,7 @@ export function supervisorPaneSession(session: string, agent: string | null): Te
 
 type Held = { readonly session: string; readonly text: string; readonly request: DesktopChatRequest; readonly reason?: string };
 
-const heldKey = (client: SupervisorChatClient) => `ferryx.supervisorPane.outbox.${client.botId ?? "default"}`;
+const heldKey = (client: SupervisorChatClient) => `${SUPERVISOR_HELD}${client.botId ?? "default"}`;
 const heldRows = (client: SupervisorChatClient): readonly Held[] =>
   JSON.parse(window.localStorage.getItem(heldKey(client)) ?? "[]") as Held[];
 const hold = (client: SupervisorChatClient, rows: readonly Held[]) =>
@@ -263,16 +263,16 @@ export function originLabel(surface: string): string {
   return SURFACES[surface] ?? surface;
 }
 
-/** The record behind each row the hub typed. A row without a request id gets none. */
+/** The records behind each row the hub typed, in order. A row without a request id gets none. */
 export function recordsByRow(
-  rows: readonly { readonly id: string; readonly requestId?: string }[],
+  rows: readonly { readonly id: string; readonly requestIds?: readonly string[] }[],
   records: readonly SupervisorMessageRecord[],
-): ReadonlyMap<string, SupervisorMessageRecord> {
+): ReadonlyMap<string, readonly SupervisorMessageRecord[]> {
   const byRequest = new Map(records.map((record) => [record.requestId, record]));
-  const found = new Map<string, SupervisorMessageRecord>();
+  const found = new Map<string, readonly SupervisorMessageRecord[]>();
   for (const row of rows) {
-    const record = row.requestId === undefined ? undefined : byRequest.get(row.requestId);
-    if (record) found.set(row.id, record);
+    const mine = (row.requestIds ?? []).flatMap((id) => byRequest.get(id) ?? []);
+    if (mine.length > 0) found.set(row.id, mine);
   }
   return found;
 }
