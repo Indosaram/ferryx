@@ -83,22 +83,33 @@ async fn wait_for_screen_change_async(
         if !backend.is_session_alive() {
             return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
         }
-        let notified = notify.as_ref().map(|n| n.notified());
-        if let Some(changed) = poll_screen_change(backend, last_frame_id) {
-            return Ok(changed);
-        }
-        let elapsed = start.elapsed();
-        if elapsed >= timeout {
-            return Ok(screen_change_timeout(last_frame_id));
-        }
-        let remaining = timeout.saturating_sub(elapsed);
-        match notified {
-            Some(fut) => {
-                let _ = tokio::time::timeout(remaining.min(std::time::Duration::from_millis(250)), fut).await;
+        if let Some(ref notify) = notify {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(changed) = poll_screen_change(backend, last_frame_id) {
+                return Ok(changed);
             }
-            None => {
-                tokio::time::sleep(SCREEN_POLL_INTERVAL.min(remaining)).await;
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Ok(screen_change_timeout(last_frame_id));
             }
+            let remaining = timeout.saturating_sub(elapsed);
+            let _ = tokio::time::timeout(
+                remaining.min(std::time::Duration::from_millis(250)),
+                notified,
+            )
+            .await;
+        } else {
+            if let Some(changed) = poll_screen_change(backend, last_frame_id) {
+                return Ok(changed);
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Ok(screen_change_timeout(last_frame_id));
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            tokio::time::sleep(SCREEN_POLL_INTERVAL.min(remaining)).await;
         }
     }
 }

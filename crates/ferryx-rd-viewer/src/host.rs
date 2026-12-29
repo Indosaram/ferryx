@@ -96,8 +96,20 @@ pub async fn host_set<R: Runtime, L: DaemonLifecycle>(
     let mic_supported = daemon
         .supports_capability_or_false(REMOTE_DESKTOP_MIC_CAPABILITY)
         .await;
-    // Only an explicit grant turns the microphone on; an omitted one keeps it off.
-    let allow_microphone = allow_microphone.unwrap_or(false);
+    // Preserve the daemon's current microphone grant when omitted on a mic-capable daemon;
+    // keep it off on outdated daemons that cannot store microphone policy.
+    let allow_microphone = match allow_microphone {
+        Some(explicit) => explicit,
+        None if mic_supported => {
+            state_from(
+                daemon
+                    .send_request(DaemonRequest::RemoteDesktopHostGet)
+                    .await?,
+            )?
+            .allow_microphone
+        }
+        None => false,
+    };
     if allow_microphone && !mic_supported {
         return Err(mic_daemon_outdated());
     }

@@ -632,4 +632,29 @@ describe("RemoteDesktopConsentDialog", () => {
     });
     await waitFor(() => expect(screen.queryByTestId("remote-desktop-handoff-dialog")).toBeNull());
   });
+
+  it("hydrates an already-pending handoff on mount via cmd_rd_host_state", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_supported") return true;
+      if (command === "cmd_rd_host_state") {
+        return {
+          ...baseState,
+          enabled: true,
+          running: true,
+          allowAgentControl: true,
+          agentHandoff: {
+            requestId: "hoff-preexisting",
+            status: "pending",
+            reason: "Complete OS UAC prompt",
+            requestedAtMs: 500,
+            updatedAtMs: 500,
+          },
+        };
+      }
+      return undefined;
+    });
+    render(<RemoteDesktopConsentDialog />);
+    const dialog = await screen.findByTestId("remote-desktop-handoff-dialog");
+    expect(dialog).toHaveTextContent("Complete OS UAC prompt");
+  });
 });

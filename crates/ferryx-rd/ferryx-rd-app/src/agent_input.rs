@@ -1052,13 +1052,14 @@ pub fn convert_agent_action_to_steps(
         AgentAction::KeyPress { key, hold_ms } => {
             let (k, mods) = parse_key_name(key)?;
             let macos_code = require_macos_keycode(k, key)?;
+            let combined_mods = mods | tracker.active_modifiers;
             let hold = (*hold_ms).min(MAX_KEY_HOLD_MS);
             steps.push(InputStep::Event(InputEvent {
                 event_type: InputEventType::KeyDown,
                 x: current_pos.0,
                 y: current_pos.1,
                 key_code: macos_code,
-                modifiers: mods,
+                modifiers: combined_mods,
                 scroll_dx: 0.0,
                 scroll_dy: 0.0,
             }));
@@ -1070,7 +1071,7 @@ pub fn convert_agent_action_to_steps(
                 x: current_pos.0,
                 y: current_pos.1,
                 key_code: macos_code,
-                modifiers: mods,
+                modifiers: combined_mods,
                 scroll_dx: 0.0,
                 scroll_dy: 0.0,
             }));
@@ -1402,12 +1403,13 @@ pub fn convert_agent_action_to_events(
         AgentAction::KeyPress { key, .. } => {
             let (k, mods) = parse_key_name(key)?;
             let macos_code = require_macos_keycode(k, key)?;
+            let combined_mods = mods | tracker.active_modifiers;
             events.push(InputEvent {
                 event_type: InputEventType::KeyDown,
                 x: current_pos.0,
                 y: current_pos.1,
                 key_code: macos_code,
-                modifiers: mods,
+                modifiers: combined_mods,
                 scroll_dx: 0.0,
                 scroll_dy: 0.0,
             });
@@ -1416,7 +1418,7 @@ pub fn convert_agent_action_to_events(
                 x: current_pos.0,
                 y: current_pos.1,
                 key_code: macos_code,
-                modifiers: mods,
+                modifiers: combined_mods,
                 scroll_dx: 0.0,
                 scroll_dy: 0.0,
             });
@@ -1425,12 +1427,13 @@ pub fn convert_agent_action_to_events(
             let combined = keys.join("+");
             let (k, mods) = parse_hotkey_string(&combined)?;
             let macos_code = require_macos_keycode(k, &combined)?;
+            let combined_mods = mods | tracker.active_modifiers;
             events.push(InputEvent {
                 event_type: InputEventType::KeyDown,
                 x: current_pos.0,
                 y: current_pos.1,
                 key_code: macos_code,
-                modifiers: mods,
+                modifiers: combined_mods,
                 scroll_dx: 0.0,
                 scroll_dy: 0.0,
             });
@@ -1439,7 +1442,7 @@ pub fn convert_agent_action_to_events(
                 x: current_pos.0,
                 y: current_pos.1,
                 key_code: macos_code,
-                modifiers: mods,
+                modifiers: combined_mods,
                 scroll_dx: 0.0,
                 scroll_dy: 0.0,
             });
@@ -2249,5 +2252,49 @@ mod tests {
             InputStep::Event(ev)
                 if ev.event_type == InputEventType::KeyDown && ev.modifiers.contains(Modifiers::COMMAND)
         )));
+
+        // KeyPress and Hotkey preserve modifiers currently held via KeyDown.
+        let mut held_tracker = InputStateTracker::default();
+        let mut held_pos = (0.5_f32, 0.5_f32);
+        let _ = convert_agent_action_to_steps(
+            &AgentAction::KeyDown {
+                key: "shift".into(),
+            },
+            &mut held_tracker,
+            &mut held_pos,
+            1920.0,
+            1080.0,
+            false,
+        )
+        .unwrap();
+        let press_with_shift = convert_agent_action_to_steps(
+            &AgentAction::KeyPress {
+                key: "a".into(),
+                hold_ms: 0,
+            },
+            &mut held_tracker,
+            &mut held_pos,
+            1920.0,
+            1080.0,
+            false,
+        )
+        .unwrap();
+        assert!(press_with_shift.iter().all(|s| match s {
+            InputStep::Event(ev) => ev.modifiers.contains(Modifiers::SHIFT),
+            _ => true,
+        }));
+        let hotkey_with_shift = convert_agent_action_to_events(
+            &AgentAction::Hotkey {
+                keys: vec!["ctrl".into(), "z".into()],
+            },
+            &mut held_tracker,
+            &mut held_pos,
+            1920.0,
+            1080.0,
+        )
+        .unwrap();
+        assert!(hotkey_with_shift.iter().all(|ev| {
+            ev.modifiers.contains(Modifiers::SHIFT) && ev.modifiers.contains(Modifiers::CONTROL)
+        }));
     }
 }

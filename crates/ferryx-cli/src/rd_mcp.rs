@@ -6,7 +6,7 @@
 //! registration can observe and drive both the local desktop and any paired machine.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use ferryx_daemon_protocol::protocol::{
     RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp, RdAgentScreenshotFormat,
@@ -18,6 +18,44 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ToolTranslateError {
+    InvalidParams(String),
+    DriverRequired(String),
+}
+
+impl From<String> for ToolTranslateError {
+    fn from(message: String) -> Self {
+        Self::InvalidParams(message)
+    }
+}
+
+enum BoundedLine {
+    Ok(String),
+    TooLarge,
+    Eof,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let n = reader.take((limit + 1) as u64).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > limit {
+        // Drain the rest of the oversized line up to the newline so subsequent frames stay aligned.
+        if !buf.ends_with(b"\n") {
+            let mut discard = Vec::new();
+            let _ = reader.read_until(b'\n', &mut discard);
+        }
+        return Ok(BoundedLine::TooLarge);
+    }
+    let line = String::from_utf8(buf)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok(BoundedLine::Ok(line))
+}
 
 fn host_prop() -> Value {
     json!({
@@ -260,6 +298,19 @@ fn req_f32(args: &Map<String, Value>, key: &str) -> Result<f32, String> {
     Ok(v)
 }
 
+fn opt_f32(args: &Map<String, Value>, key: &str) -> Result<Option<f32>, String> {
+    let Some(raw) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let v = raw
+        .as_f64()
+        .ok_or_else(|| format!("`{key}` must be a finite number"))? as f32;
+    if !v.is_finite() {
+        return Err(format!("`{key}` must be finite"));
+    }
+    Ok(Some(v))
+}
+
 fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -271,7 +322,7 @@ fn translate_tool_call(
     name: &str,
     args: &Map<String, Value>,
     lease_token: Option<String>,
-) -> Result<RdAgentOp, String> {
+) -> Result<RdAgentOp, ToolTranslateError> {
     match name {
         "rd_status" => Ok(RdAgentOp::Status),
         "rd_get_screen_info" => Ok(RdAgentOp::ScreenInfo),
@@ -281,18 +332,24 @@ fn translate_tool_call(
             ttl_secs: args.get("ttl_secs").and_then(Value::as_u64),
         }),
         "rd_driver_heartbeat" => Ok(RdAgentOp::DriverHeartbeat {
-            lease_token: lease_token
-                .ok_or_else(|| "no active driver lease for this host; call rd_driver_claim first".to_string())?,
+            lease_token: lease_token.ok_or_else(|| {
+                ToolTranslateError::DriverRequired(
+                    "no active driver lease for this host; call rd_driver_claim first".to_string(),
+                )
+            })?,
         }),
         "rd_driver_release" => Ok(RdAgentOp::DriverRelease {
-            lease_token: lease_token
-                .ok_or_else(|| "no active driver lease for this host; call rd_driver_claim first".to_string())?,
+            lease_token: lease_token.ok_or_else(|| {
+                ToolTranslateError::DriverRequired(
+                    "no active driver lease for this host; call rd_driver_claim first".to_string(),
+                )
+            })?,
         }),
         "rd_take_screenshot" => {
             let format = match args.get("format").and_then(Value::as_str) {
                 None | Some("jpeg") => RdAgentScreenshotFormat::Jpeg,
                 Some("png") => RdAgentScreenshotFormat::Png,
-                Some(other) => return Err(format!("invalid format `{other}`")),
+                Some(other) => return Err(format!("invalid format `{other}`").into()),
             };
             let quality = args.get("quality").and_then(Value::as_u64).map(|v| v.clamp(1, 100) as u8);
             let max_edge = args.get("max_edge").and_then(Value::as_u64).map(|v| v.min(3840) as u32);
@@ -398,8 +455,8 @@ fn translate_tool_call(
             action: RdAgentInputAction::Scroll {
                 dx: req_f32(args, "dx")?,
                 dy: req_f32(args, "dy")?,
-                x: args.get("x").and_then(Value::as_f64).map(|v| v as f32),
-                y: args.get("y").and_then(Value::as_f64).map(|v| v as f32),
+                x: opt_f32(args, "x")?,
+                y: opt_f32(args, "y")?,
                 normalized: args.get("normalized").and_then(Value::as_bool).unwrap_or(false),
             },
             lease_token,
@@ -436,7 +493,7 @@ fn translate_tool_call(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if keys.is_empty() {
-                return Err("keys must not be empty".into());
+                return Err("keys must not be empty".to_string().into());
             }
             Ok(RdAgentOp::Action {
                 action: RdAgentInputAction::Hotkey { keys },
@@ -451,7 +508,7 @@ fn translate_tool_call(
             },
             lease_token,
         }),
-        other => Err(format!("unknown tool `{other}`")),
+        other => Err(format!("unknown tool `{other}`").into()),
     }
 }
 
@@ -461,6 +518,35 @@ fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
         "id": id,
         "error": { "code": code, "message": message.into() }
     })
+}
+
+fn canonical_host_key(
+    rt: &tokio::runtime::Runtime,
+    client: &crate::daemon::DaemonClient,
+    cache: &mut HashMap<String, String>,
+    host: Option<&str>,
+) -> Option<String> {
+    let raw = host?;
+    let lookup = raw.to_ascii_lowercase();
+    if let Some(hit) = cache.get(&lookup) {
+        return Some(hit.clone());
+    }
+    if let Ok(hosts) = rt.block_on(client.paired_host_list()) {
+        for entry in hosts {
+            let id = entry.host_id;
+            cache.insert(id.to_ascii_lowercase(), id.clone());
+            if !entry.machine_id.is_empty() {
+                cache.insert(entry.machine_id.to_ascii_lowercase(), id.clone());
+            }
+            if !entry.display_label.is_empty() {
+                cache.insert(entry.display_label.to_ascii_lowercase(), id.clone());
+            }
+        }
+        if let Some(hit) = cache.get(&lookup) {
+            return Some(hit.clone());
+        }
+    }
+    Some(lookup)
 }
 
 pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
@@ -477,15 +563,33 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
 
     let controller_id = format!("mcp-{}", uuid::Uuid::new_v4());
     let controller_label = "ferryx-rd-mcp".to_owned();
-    let client = crate::daemon::DaemonClient::new();
+    let client = crate::daemon::DaemonClient::existing_only(
+        crate::daemon::daemon_restart_wait_from_env(),
+    );
     let mut leases: HashMap<Option<String>, String> = HashMap::new();
+    let mut host_aliases: HashMap<String, String> = HashMap::new();
 
     let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = std::io::stdout();
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+            Ok(BoundedLine::Ok(line)) => line,
+            Ok(BoundedLine::TooLarge) => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    rpc_error(
+                        Value::Null,
+                        INVALID_REQUEST,
+                        "JSON-RPC message exceeds 1 MiB limit",
+                    )
+                );
+                let _ = stdout.flush();
+                continue;
+            }
+            Ok(BoundedLine::Eof) | Err(_) => break,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -554,11 +658,31 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .or_else(|| default_host.clone());
-                let lease_token = leases.get(&target_host).cloned();
+                let lease_key =
+                    canonical_host_key(&rt, &client, &mut host_aliases, target_host.as_deref());
+                let lease_token = leases.get(&lease_key).cloned();
                 let op = match translate_tool_call(tool_name, &args, lease_token) {
                     Ok(op) => op,
-                    Err(msg) => {
+                    Err(ToolTranslateError::InvalidParams(msg)) => {
                         let _ = writeln!(stdout, "{}", rpc_error(id, INVALID_PARAMS, msg));
+                        let _ = stdout.flush();
+                        continue;
+                    }
+                    Err(ToolTranslateError::DriverRequired(msg)) => {
+                        let payload = json!({
+                            "ok": false,
+                            "code": "RD_DRIVER_REQUIRED",
+                            "message": msg,
+                        });
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": payload.to_string() }],
+                                "isError": true
+                            }
+                        });
+                        let _ = writeln!(stdout, "{reply}");
                         let _ = stdout.flush();
                         continue;
                     }
@@ -576,10 +700,10 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
                     Ok(mut value) => {
                         if is_claim {
                             if let Some(tok) = value.get("leaseToken").and_then(Value::as_str) {
-                                leases.insert(target_host.clone(), tok.to_owned());
+                                leases.insert(lease_key.clone(), tok.to_owned());
                             }
                         } else if is_release {
-                            leases.remove(&target_host);
+                            leases.remove(&lease_key);
                         }
 
                         let content = if is_screenshot {
@@ -612,7 +736,7 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
                     Err(err) => {
                         let code = err.code.to_string();
                         if matches!(code.as_str(), "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED") {
-                            leases.remove(&target_host);
+                            leases.remove(&lease_key);
                         }
                         let payload = json!({
                             "ok": false,
@@ -670,5 +794,27 @@ mod tests {
             let props = def["inputSchema"]["properties"].as_object().unwrap();
             assert!(props.contains_key("host"), "tool missing host prop: {}", def["name"]);
         }
+    }
+
+    #[test]
+    fn rd_mcp_bounds_stdin_and_classifies_driver_required_and_invalid_scroll_coords() {
+        let err = translate_tool_call("rd_driver_heartbeat", &Map::new(), None).unwrap_err();
+        assert!(matches!(err, ToolTranslateError::DriverRequired(_)));
+        let err = translate_tool_call("rd_driver_release", &Map::new(), None).unwrap_err();
+        assert!(matches!(err, ToolTranslateError::DriverRequired(_)));
+
+        let mut scroll_args = Map::new();
+        scroll_args.insert("dx".into(), json!(0.0));
+        scroll_args.insert("dy".into(), json!(1.0));
+        scroll_args.insert("x".into(), json!("not-a-number"));
+        let err = translate_tool_call("rd_mouse_scroll", &scroll_args, None).unwrap_err();
+        assert!(matches!(err, ToolTranslateError::InvalidParams(_)));
+
+        let mut input = std::io::Cursor::new(b"1234567890\nok\n".to_vec());
+        assert!(matches!(read_bounded_line(&mut input, 5).unwrap(), BoundedLine::TooLarge));
+        assert!(matches!(
+            read_bounded_line(&mut input, 5).unwrap(),
+            BoundedLine::Ok(ref line) if line == "ok\n"
+        ));
     }
 }

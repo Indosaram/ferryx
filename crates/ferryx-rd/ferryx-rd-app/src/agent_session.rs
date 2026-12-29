@@ -476,18 +476,18 @@ impl Drop for ManagedRdAgentSession {
 
 impl AgentServerBackend for ManagedBackend {
     fn send_input_event(&self, event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
-        if !self.is_session_alive() {
+        let is_reset = event.event_type == ferryx_rd_proto::InputEventType::Reset;
+        if !self.is_session_alive() && !is_reset {
             return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
         }
         match self.session.send_input(event) {
             Ok(()) => Ok(()),
             Err(error) if crate::should_reconnect(&error) => {
-                self.session
-                    .connect_with_pairing(self.pairing.clone())
-                    .map_err(|retry| format!("{error}; reconnect failed: {retry}"))?;
-                self.session
-                    .send_input(event)
-                    .map_err(|retry| retry.to_string())
+                // Mark the warm session dead so the supervisor layer re-pairs a fresh
+                // TCP + UDP/decode session (required for Windows worker port rotation).
+                self.alive.store(false, Ordering::SeqCst);
+                self.frame_changed.notify_waiters();
+                Err(format!("RD_SESSION_DISCONNECTED: {error}"))
             }
             Err(error) => Err(error.to_string()),
         }

@@ -10,7 +10,8 @@
 //! - Bounded secret-free audit log (never logs typed text, clipboard contents, or pixels)
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -97,7 +98,7 @@ impl ActiveLease {
     }
 }
 
-struct WarmSession {
+pub(crate) struct WarmSession {
     managed: Option<Arc<ManagedRdAgentSession>>,
     backend: Arc<dyn AgentServerBackend>,
     last_used: Instant,
@@ -108,6 +109,9 @@ pub struct RdAgentService {
     lease: Mutex<Option<ActiveLease>>,
     handoff: Mutex<Option<RdHandoffRecord>>,
     warm: Mutex<Option<WarmSession>>,
+    connect_lock: Mutex<()>,
+    kick_generation: AtomicU64,
+    watchdog_started: AtomicBool,
     input_state: tokio::sync::Mutex<(InputStateTracker, (f32, f32))>,
     audit: Mutex<VecDeque<RdAgentAuditEntry>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -226,11 +230,39 @@ impl RdAgentService {
             lease: Mutex::new(None),
             handoff: Mutex::new(None),
             warm: Mutex::new(None),
+            connect_lock: Mutex::new(()),
+            kick_generation: AtomicU64::new(0),
+            watchdog_started: AtomicBool::new(false),
             input_state: tokio::sync::Mutex::new((InputStateTracker::default(), (0.5, 0.5))),
             audit: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             #[cfg(any(test, feature = "test-support"))]
             test_backend: Mutex::new(None),
         }
+    }
+
+    fn ensure_watchdog(self: &Arc<Self>) {
+        if self
+            .watchdog_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak: Weak<Self> = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(svc) = weak.upgrade() else {
+                    break;
+                };
+                if svc.prune_expired_lease() {
+                    svc.release_tracked_inputs_if_connected().await;
+                }
+                svc.prune_idle_session_async().await;
+            }
+        });
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -281,21 +313,42 @@ impl RdAgentService {
 
     /// Drops an idle warm session once it exceeds [`IDLE_SESSION_TTL`].
     pub fn prune_idle_session(&self) {
-        let expired = {
-            let mut warm = self.warm.lock();
-            if warm
-                .as_ref()
-                .is_some_and(|w| w.last_used.elapsed() >= IDLE_SESSION_TTL || !w.backend.is_session_alive())
-            {
-                warm.take()
-            } else {
-                None
-            }
-        };
+        let expired = self.take_idle_session(false);
         if let Some(mut session) = expired {
             if let Some(managed) = session.managed.take() {
                 managed.shutdown();
             }
+        }
+    }
+
+    async fn prune_idle_session_async(&self) {
+        let expired = self.take_idle_session(true);
+        if let Some(mut session) = expired {
+            if let Some(managed) = session.managed.take() {
+                let _ = ferryx_foundation::task::spawn_blocking(move || managed.shutdown()).await;
+            }
+        }
+    }
+
+    fn take_idle_session(&self, respect_active_lease: bool) -> Option<WarmSession> {
+        if respect_active_lease && self.lease.lock().is_some() {
+            let mut warm = self.warm.lock();
+            if warm
+                .as_ref()
+                .is_some_and(|w| !w.backend.is_session_alive())
+            {
+                return warm.take();
+            }
+            return None;
+        }
+        let mut warm = self.warm.lock();
+        if warm
+            .as_ref()
+            .is_some_and(|w| w.last_used.elapsed() >= IDLE_SESSION_TTL || !w.backend.is_session_alive())
+        {
+            warm.take()
+        } else {
+            None
         }
     }
 
@@ -317,6 +370,15 @@ impl RdAgentService {
         }
     }
 
+    async fn teardown_warm_session_async(&self) {
+        let old = self.warm.lock().take();
+        if let Some(mut session) = old {
+            if let Some(managed) = session.managed.take() {
+                let _ = ferryx_foundation::task::spawn_blocking(move || managed.shutdown()).await;
+            }
+        }
+    }
+
     async fn release_tracked_inputs_if_connected(&self) {
         let backend = self.warm.lock().as_ref().map(|w| Arc::clone(&w.backend));
         let Some(backend) = backend else {
@@ -326,26 +388,56 @@ impl RdAgentService {
         };
         let mut state = self.input_state.lock().await;
         let (tracker, pos) = &mut *state;
-        let _ = release_all_inputs(backend.as_ref(), tracker, *pos);
+        let events = tracker.release_all(pos.0, pos.1);
+        let _ = ferryx_foundation::task::spawn_blocking(move || {
+            for event in events {
+                let _ = backend.send_input_event(event);
+            }
+        })
+        .await;
     }
 
-    /// Emergency stop: releases all held keys/buttons, drops any driver lease, and disconnects the
-    /// warm loopback agent session immediately.
-    pub fn kick_sync(&self) {
+    /// Phase 1 of emergency stop (non-blocking, safe under host settings lock):
+    /// invalidates in-flight connects, drops any active lease, and extracts the warm session.
+    pub(crate) fn begin_kick_sync(&self) -> Option<WarmSession> {
+        self.kick_generation.fetch_add(1, Ordering::SeqCst);
         let dropped_lease = self.lease.lock().take().is_some();
         let old = self.warm.lock().take();
+        if dropped_lease {
+            self.emit(STATE_CHANGED_EVENT, json!({}));
+        }
+        old
+    }
+
+    /// Phase 2 of emergency stop (may block on TCP reset & thread join; call outside host lock).
+    /// Always sends `InputEventType::Reset` even if `input_state` is locked mid-action.
+    pub(crate) fn finish_kick_sync(&self, old: Option<WarmSession>) {
         if let Some(mut session) = old {
             if let Ok(mut state) = self.input_state.try_lock() {
                 let (tracker, pos) = &mut *state;
                 let _ = release_all_inputs(session.backend.as_ref(), tracker, *pos);
+            } else {
+                let _ = session.backend.send_input_event(ferryx_rd_proto::InputEvent {
+                    event_type: ferryx_rd_proto::InputEventType::Reset,
+                    x: 0.5,
+                    y: 0.5,
+                    key_code: 0,
+                    modifiers: ferryx_rd_proto::Modifiers::empty(),
+                    scroll_dx: 0.0,
+                    scroll_dy: 0.0,
+                });
             }
             if let Some(managed) = session.managed.take() {
                 managed.shutdown();
             }
         }
-        if dropped_lease {
-            self.emit(STATE_CHANGED_EVENT, json!({}));
-        }
+    }
+
+    /// Emergency stop: releases all held keys/buttons, drops any driver lease, and disconnects the
+    /// warm loopback agent session immediately.
+    pub fn kick_sync(&self) {
+        let old = self.begin_kick_sync();
+        self.finish_kick_sync(old);
     }
 
     /// Resolves a pending human handoff from the desktop UI or an authorized caller.
@@ -406,11 +498,38 @@ impl RdAgentService {
                     existing.last_used = Instant::now();
                     return Ok(Arc::clone(&existing.backend));
                 }
+            }
+        }
+
+        // Serialize cold-connects so concurrent requests never spawn duplicate loopback sessions.
+        let _connect_guard = self.connect_lock.lock();
+        {
+            let mut warm = self.warm.lock();
+            if let Some(existing) = warm.as_mut() {
+                if existing.backend.is_session_alive() {
+                    existing.last_used = Instant::now();
+                    return Ok(Arc::clone(&existing.backend));
+                }
                 if let Some(managed) = existing.managed.take() {
                     managed.shutdown();
                 }
                 *warm = None;
             }
+        }
+
+        let kick_gen = self.kick_generation.load(Ordering::SeqCst);
+        let (enabled, allow_agent, _, _) = host.agent_policy();
+        if !enabled {
+            return Err(RdError::new(
+                "RD_HOST_DISABLED",
+                "Remote desktop hosting is off on this machine. Enable it in Settings > Remote Desktop.",
+            ));
+        }
+        if !allow_agent {
+            return Err(RdError::new(
+                "RD_AGENT_DISABLED",
+                "Agent control of remote desktop is disabled on this machine. Enable Settings > Remote Desktop > Allow agent control.",
+            ));
         }
 
         #[cfg(any(test, feature = "test-support"))]
@@ -450,6 +569,31 @@ impl RdAgentService {
             )
             .map_err(|err| RdError::new(crate::classify_host_error_code(&err), err))?,
         );
+        // Re-check policy & kick generation after the blocking connect so a revocation or
+        // Stop Agent that raced with connect_with_pairing never installs a live session.
+        let (still_enabled, still_allow_agent, _, _) = host.agent_policy();
+        if !still_enabled
+            || !still_allow_agent
+            || self.kick_generation.load(Ordering::SeqCst) != kick_gen
+        {
+            managed.shutdown();
+            return Err(if !still_enabled {
+                RdError::new(
+                    "RD_HOST_DISABLED",
+                    "Remote desktop hosting was disabled while connecting.",
+                )
+            } else if !still_allow_agent {
+                RdError::new(
+                    "RD_AGENT_DISABLED",
+                    "Agent control was disabled while connecting.",
+                )
+            } else {
+                RdError::new(
+                    "RD_SESSION_DISCONNECTED",
+                    "Agent control session was stopped while connecting.",
+                )
+            });
+        }
         let backend = managed.backend();
         let mut warm = self.warm.lock();
         *warm = Some(WarmSession {
@@ -458,6 +602,23 @@ impl RdAgentService {
             last_used: Instant::now(),
         });
         Ok(backend)
+    }
+
+    fn ensure_not_owned_by_other(&self, caller: &RdAgentCaller) -> Result<(), RdError> {
+        let now = Instant::now();
+        let guard = self.lease.lock();
+        if let Some(active) = guard.as_ref() {
+            if now < active.expires_at && active.controller_id != caller.controller_id {
+                return Err(RdError::new(
+                    "RD_DRIVER_BUSY",
+                    format!(
+                        "another controller ({}) currently holds the remote desktop driver lease",
+                        active.label
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn verify_and_renew_lease(
@@ -521,6 +682,7 @@ impl RdAgentService {
         caller: RdAgentCaller,
         op: RdAgentOp,
     ) -> Result<Value, RdError> {
+        self.ensure_watchdog();
         if self.prune_expired_lease() {
             self.release_tracked_inputs_if_connected().await;
         }
@@ -567,11 +729,8 @@ impl RdAgentService {
             });
             return Ok(json!({ "ok": true, "handoff": record }));
         }
-        if let RdAgentOp::DoneHandoff { outcome } = op {
-            let record = self.resolve_handoff(None, outcome.as_deref(), &caller.controller_label)?;
-            return Ok(json!({ "ok": true, "handoff": record }));
-        }
         if matches!(op, RdAgentOp::Disconnect) {
+            self.ensure_not_owned_by_other(caller)?;
             self.release_tracked_inputs_if_connected().await;
             let mut drop_lease = false;
             {
@@ -584,7 +743,7 @@ impl RdAgentService {
                     drop_lease = true;
                 }
             }
-            self.teardown_warm_session();
+            self.teardown_warm_session_async().await;
             if drop_lease {
                 self.emit(STATE_CHANGED_EVENT, json!({}));
             }
@@ -605,6 +764,23 @@ impl RdAgentService {
         }
 
         match op {
+            RdAgentOp::DoneHandoff { outcome } => {
+                // Agents cannot resolve their own handoff lock or resolve over the remote agent
+                // route; owners resolve via Desktop UI, `/handoff/resolve`, or local CLI outside
+                // an agent session.
+                let self_requested = self.handoff.lock().as_ref().is_some_and(|record| {
+                    record.status == RdHandoffStatus::Pending
+                        && record.controller_id.as_deref() == Some(caller.controller_id.as_str())
+                });
+                if caller.source_machine_id.is_some() || self_requested {
+                    return Err(RdError::new(
+                        "RD_HANDOFF_ACTIVE",
+                        "only the desktop owner may resolve a pending handoff (resolve in Ferryx Desktop UI or local `ferryx-cli rd handoff done`)",
+                    ));
+                }
+                let record = self.resolve_handoff(None, outcome.as_deref(), &caller.controller_label)?;
+                Ok(json!({ "ok": true, "handoff": record }))
+            }
             RdAgentOp::DriverClaim { ttl_secs } => {
                 let ttl = Duration::from_secs(
                     ttl_secs
@@ -670,6 +846,8 @@ impl RdAgentService {
                 }
                 if let Some(token) = lease_token.as_deref() {
                     let _ = self.verify_and_renew_lease(caller, Some(token))?;
+                } else {
+                    self.ensure_not_owned_by_other(caller)?;
                 }
                 self.release_tracked_inputs_if_connected().await;
                 let now_ms = now_unix_ms();
@@ -813,39 +991,59 @@ impl RdAgentService {
                             "remote desktop session disconnected",
                         ));
                     }
-                    let notified = notify.as_ref().map(|n| n.notified());
-                    if let Some(meta) = backend.get_latest_frame_metadata() {
-                        if last_frame_id.is_none_or(|prev| meta.frame_id != prev) {
+                    if let Some(ref notify) = notify {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if let Some(meta) = backend.get_latest_frame_metadata() {
+                            if last_frame_id.is_none_or(|prev| meta.frame_id != prev) {
+                                return Ok(json!({
+                                    "ok": true,
+                                    "changed": true,
+                                    "frameId": meta.frame_id,
+                                    "timestampMs": meta.timestamp_ms,
+                                    "ageMs": meta.age_ms,
+                                }));
+                            }
+                        }
+                        let elapsed = start.elapsed();
+                        if elapsed >= timeout {
                             return Ok(json!({
                                 "ok": true,
-                                "changed": true,
-                                "frameId": meta.frame_id,
-                                "timestampMs": meta.timestamp_ms,
-                                "ageMs": meta.age_ms,
+                                "changed": false,
+                                "timeout": true,
+                                "frameId": last_frame_id.unwrap_or(0),
                             }));
                         }
-                    }
-                    let elapsed = start.elapsed();
-                    if elapsed >= timeout {
-                        return Ok(json!({
-                            "ok": true,
-                            "changed": false,
-                            "timeout": true,
-                            "frameId": last_frame_id.unwrap_or(0),
-                        }));
-                    }
-                    let remaining = timeout.saturating_sub(elapsed);
-                    match notified {
-                        Some(fut) => {
-                            let _ = tokio::time::timeout(
-                                remaining.min(Duration::from_millis(250)),
-                                fut,
-                            )
-                            .await;
+                        let remaining = timeout.saturating_sub(elapsed);
+                        let _ = tokio::time::timeout(
+                            remaining.min(Duration::from_millis(250)),
+                            notified,
+                        )
+                        .await;
+                    } else {
+                        if let Some(meta) = backend.get_latest_frame_metadata() {
+                            if last_frame_id.is_none_or(|prev| meta.frame_id != prev) {
+                                return Ok(json!({
+                                    "ok": true,
+                                    "changed": true,
+                                    "frameId": meta.frame_id,
+                                    "timestampMs": meta.timestamp_ms,
+                                    "ageMs": meta.age_ms,
+                                }));
+                            }
                         }
-                        None => {
-                            tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
+                        let elapsed = start.elapsed();
+                        if elapsed >= timeout {
+                            return Ok(json!({
+                                "ok": true,
+                                "changed": false,
+                                "timeout": true,
+                                "frameId": last_frame_id.unwrap_or(0),
+                            }));
                         }
+                        let remaining = timeout.saturating_sub(elapsed);
+                        tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
                     }
                 }
             }
@@ -854,6 +1052,12 @@ impl RdAgentService {
                 lease_token,
             } => {
                 self.check_not_in_handoff()?;
+                if !allow_input {
+                    return Err(RdError::new(
+                        "RD_INPUT_DISABLED",
+                        "Remote desktop display/input control is disabled on this machine. Enable Settings > Remote Desktop > Allow input.",
+                    ));
+                }
                 let _ = self.verify_and_renew_lease(caller, lease_token.as_deref())?;
                 let this = Arc::clone(self);
                 let host = Arc::clone(host);
@@ -914,6 +1118,8 @@ impl RdAgentService {
             RdAgentOp::ReleaseAll { lease_token } => {
                 if let Some(token) = lease_token.as_deref() {
                     let _ = self.verify_and_renew_lease(caller, Some(token))?;
+                } else {
+                    self.ensure_not_owned_by_other(caller)?;
                 }
                 let this = Arc::clone(self);
                 let host = Arc::clone(host);
@@ -925,7 +1131,24 @@ impl RdAgentService {
                 .map_err(|e| RdError::new("INTERNAL_ERROR", e.to_string()))??;
                 let mut state = self.input_state.lock().await;
                 let (tracker, pos) = &mut *state;
-                let (count, err) = release_all_inputs(backend.as_ref(), tracker, *pos);
+                let events = tracker.release_all(pos.0, pos.1);
+                let (count, err) = ferryx_foundation::task::spawn_blocking(move || {
+                    let mut sent = 0usize;
+                    let mut first_err: Option<String> = None;
+                    for event in events {
+                        match backend.send_input_event(event) {
+                            Ok(()) => sent += 1,
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    (sent, first_err)
+                })
+                .await
+                .map_err(|e| RdError::new("INTERNAL_ERROR", e.to_string()))?;
                 if let Some(err) = err {
                     return Err(RdError::new("RD_INPUT_FAILED", err));
                 }
@@ -935,17 +1158,31 @@ impl RdAgentService {
                 action,
                 lease_token,
             } => {
-                self.dispatch_actions(host, caller, vec![action], lease_token.as_deref(), allow_input)
-                    .await
+                self.dispatch_actions(
+                    host,
+                    caller,
+                    vec![action],
+                    lease_token.as_deref(),
+                    allow_input,
+                    allow_clipboard,
+                )
+                .await
             }
             RdAgentOp::Batch {
                 actions,
                 lease_token,
             } => {
-                self.dispatch_actions(host, caller, actions, lease_token.as_deref(), allow_input)
-                    .await
+                self.dispatch_actions(
+                    host,
+                    caller,
+                    actions,
+                    lease_token.as_deref(),
+                    allow_input,
+                    allow_clipboard,
+                )
+                .await
             }
-            RdAgentOp::Status | RdAgentOp::HandoffStatus | RdAgentOp::DoneHandoff { .. } | RdAgentOp::Disconnect => {
+            RdAgentOp::Status | RdAgentOp::HandoffStatus | RdAgentOp::Disconnect => {
                 unreachable!("handled above")
             }
         }
@@ -958,12 +1195,29 @@ impl RdAgentService {
         actions: Vec<RdAgentInputAction>,
         lease_token: Option<&str>,
         allow_input: bool,
+        allow_clipboard: bool,
     ) -> Result<Value, RdError> {
         self.check_not_in_handoff()?;
         if !allow_input {
             return Err(RdError::new(
                 "RD_INPUT_DISABLED",
                 "Remote desktop mouse/keyboard input is disabled on this machine. Enable Settings > Remote Desktop > Allow input.",
+            ));
+        }
+        if !allow_clipboard
+            && actions.iter().any(|action| {
+                matches!(
+                    action,
+                    RdAgentInputAction::TypeText {
+                        paste_mode: true,
+                        ..
+                    }
+                )
+            })
+        {
+            return Err(RdError::new(
+                "RD_CLIPBOARD_DISABLED",
+                "Remote desktop clipboard sharing is disabled on this machine; paste mode requires Allow clipboard.",
             ));
         }
         let lease = self.verify_and_renew_lease(caller, lease_token)?;

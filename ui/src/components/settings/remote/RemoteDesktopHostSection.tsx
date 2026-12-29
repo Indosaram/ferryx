@@ -796,6 +796,22 @@ export function RemoteDesktopConsentDialog() {
     let unlisten: (() => void) | null = null;
     let unlistenHandoff: (() => void) | null = null;
     let disposed = false;
+    // Hydrate any handoff or consent request that was already pending before mount or reload.
+    void rdHostState()
+      .then((initial) => {
+        if (disposed) return;
+        if (initial.agentHandoff?.status === "pending") {
+          setHandoff((current) => current ?? initial.agentHandoff ?? null);
+        }
+        if (initial.pending?.length) {
+          setQueue((current) => {
+            const seen = new Set(current.map((item) => item.requestId));
+            const additions = initial.pending.filter((item) => !seen.has(item.requestId));
+            return additions.length ? [...current, ...additions] : current;
+          });
+        }
+      })
+      .catch(() => undefined);
     void onRdHostConsent((request) => {
       setQueue((current) =>
         current.some((item) => item.requestId === request.requestId) ? current : [...current, request],

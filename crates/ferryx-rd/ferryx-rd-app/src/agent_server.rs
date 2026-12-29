@@ -796,36 +796,56 @@ async fn handle_connection(
             let timeout_dur = Duration::from_millis(timeout_ms);
             let frame_changed = backend.frame_changed_notify();
             let resp = loop {
-                // Registered before reading metadata, so a frame stored
-                // between the check and the wait still wakes this waiter.
-                let notified = frame_changed.as_ref().map(|notify| notify.notified());
-                if let Some(meta) = backend.get_latest_frame_metadata() {
-                    // Check if frame has changed
-                    if last_frame_id.is_none() || meta.frame_id != last_frame_id.unwrap() {
+                if let Some(ref notify) = frame_changed {
+                    // Register waiter BEFORE reading metadata so a frame stored
+                    // between the check and the wait still wakes this task.
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some(meta) = backend.get_latest_frame_metadata() {
+                        if last_frame_id.is_none() || meta.frame_id != last_frame_id.unwrap() {
+                            break serde_json::json!({
+                                "ok": true,
+                                "changed": true,
+                                "frame_id": meta.frame_id,
+                                "timestamp_ms": meta.timestamp_ms,
+                                "age_ms": meta.age_ms,
+                            });
+                        }
+                    }
+                    if start.elapsed() >= timeout_dur {
                         break serde_json::json!({
                             "ok": true,
-                            "changed": true,
-                            "frame_id": meta.frame_id,
-                            "timestamp_ms": meta.timestamp_ms,
-                            "age_ms": meta.age_ms,
+                            "changed": false,
+                            "frame_id": last_frame_id.unwrap_or(0),
                         });
                     }
-                }
-
-                if start.elapsed() >= timeout_dur {
-                    break serde_json::json!({
-                        "ok": true,
-                        "changed": false,
-                        "frame_id": last_frame_id.unwrap_or(0),
-                    });
-                }
-
-                match notified {
-                    Some(notified) => {
-                        let remaining = timeout_dur.saturating_sub(start.elapsed());
-                        let _ = tokio::time::timeout(remaining, notified).await;
+                    let remaining = timeout_dur.saturating_sub(start.elapsed());
+                    let _ = tokio::time::timeout(
+                        remaining.min(Duration::from_millis(250)),
+                        notified,
+                    )
+                    .await;
+                } else {
+                    if let Some(meta) = backend.get_latest_frame_metadata() {
+                        if last_frame_id.is_none() || meta.frame_id != last_frame_id.unwrap() {
+                            break serde_json::json!({
+                                "ok": true,
+                                "changed": true,
+                                "frame_id": meta.frame_id,
+                                "timestamp_ms": meta.timestamp_ms,
+                                "age_ms": meta.age_ms,
+                            });
+                        }
                     }
-                    None => tokio::time::sleep(poll_interval).await,
+                    if start.elapsed() >= timeout_dur {
+                        break serde_json::json!({
+                            "ok": true,
+                            "changed": false,
+                            "frame_id": last_frame_id.unwrap_or(0),
+                        });
+                    }
+                    tokio::time::sleep(poll_interval).await;
                 }
             };
             let json = serde_json::to_vec(&resp)?;
@@ -1068,14 +1088,15 @@ pub async fn execute_agent_actions_async(
                     match sent {
                         Ok(n) => total_events += n.max(1),
                         Err(err) => {
-                            return Err(rollback_held(
-                                backend.as_ref(),
+                            return Err(rollback_held_async(
+                                backend,
                                 tracker,
                                 *current_pos,
                                 held_buttons,
                                 held_keys,
                                 err,
-                            ));
+                            )
+                            .await);
                         }
                     }
                 }
@@ -1085,14 +1106,15 @@ pub async fn execute_agent_actions_async(
                         .await
                         .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
                     if let Err(err) = res {
-                        return Err(rollback_held(
-                            backend.as_ref(),
+                        return Err(rollback_held_async(
+                            backend,
                             tracker,
                             *current_pos,
                             held_buttons,
                             held_keys,
                             err,
-                        ));
+                        )
+                        .await);
                     }
                     total_events += 1;
                 }
@@ -1102,14 +1124,15 @@ pub async fn execute_agent_actions_async(
                         .await
                         .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
                     if let Err(err) = res {
-                        return Err(rollback_held(
-                            backend.as_ref(),
+                        return Err(rollback_held_async(
+                            backend,
                             tracker,
                             *current_pos,
                             held_buttons,
                             held_keys,
                             err,
-                        ));
+                        )
+                        .await);
                     }
                     match event.event_type {
                         InputEventType::LeftMouseDown => {
@@ -1150,8 +1173,8 @@ pub async fn execute_agent_actions_async(
     Ok(total_events)
 }
 
-fn rollback_held(
-    backend: &dyn AgentServerBackend,
+async fn rollback_held_async(
+    backend: &Arc<dyn AgentServerBackend>,
     tracker: &mut InputStateTracker,
     pos: (f32, f32),
     held_buttons: std::collections::HashSet<MouseButton>,
@@ -1164,7 +1187,21 @@ fn rollback_held(
     for (key_code, modifiers) in held_keys {
         tracker.record_key_down(key_code, modifiers);
     }
-    let (_released, cleanup) = release_inputs(backend, tracker, pos);
+    let events = tracker.release_all(pos.0, pos.1);
+    let b = Arc::clone(backend);
+    let cleanup = tokio::task::spawn_blocking(move || {
+        let mut first_err: Option<String> = None;
+        for event in events {
+            if let Err(e) = b.send_input_event(event) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        first_err
+    })
+    .await
+    .unwrap_or_else(|e| Some(e.to_string()));
     let message = match cleanup {
         Some(cleanup) => format!("{err}; cleanup: {cleanup}"),
         None => err,

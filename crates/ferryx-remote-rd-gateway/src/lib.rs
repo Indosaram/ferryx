@@ -804,74 +804,90 @@ impl RemoteDesktopHost {
             // Before the lock, which a slow request may hold: a revoke never waits for one.
             self.allow_microphone.store(false, Ordering::SeqCst);
         }
-        let mut inner = self.inner.lock();
-        self.ensure_loaded(&mut inner);
-        if allow_microphone && self.worker_mic.lock().is_none() {
-            self.probe_external_worker();
-        }
-        // While the worker lets guests talk without the owner's grant, host settings show the
-        // microphone as on, so a request for "on" only repeats what they show. A new grant can
-        // come only after they showed it off.
-        let allow_microphone =
-            allow_microphone && (inner.settings.allow_microphone || !self.worker_mic_on());
-        if !allow_microphone {
-            // Loading may have just restored a saved grant, and saving can fail; a revoke holds
-            // either way.
-            self.allow_microphone.store(false, Ordering::SeqCst);
-            inner.settings.allow_microphone = false;
-        }
-        let allow_agent_control =
-            allow_agent_control.unwrap_or(inner.settings.allow_agent_control);
-        let settings = HostSettings {
-            enabled,
-            allow_input,
-            allow_clipboard,
-            allow_microphone,
-            allow_agent_control,
-        };
-        self.save_settings(settings)?;
-        inner.settings = settings;
-        self.allow_input.store(allow_input, Ordering::SeqCst);
-        self.allow_clipboard
-            .store(allow_clipboard, Ordering::SeqCst);
-        self.allow_microphone
-            .store(allow_microphone, Ordering::SeqCst);
-        self.allow_agent_control
-            .store(allow_agent_control, Ordering::SeqCst);
-        if !enabled || !allow_agent_control {
-            self.agent_service.kick_sync();
-        }
-        if enabled {
-            if let Some((endpoint, status)) = self.probe_external_worker() {
+        let (result, kicked_session) = {
+            let mut inner = self.inner.lock();
+            self.ensure_loaded(&mut inner);
+            if allow_microphone && self.worker_mic.lock().is_none() {
+                self.probe_external_worker();
+            }
+            // While the worker lets guests talk without the owner's grant, host settings show the
+            // microphone as on, so a request for "on" only repeats what they show. A new grant can
+            // come only after they showed it off.
+            let allow_microphone =
+                allow_microphone && (inner.settings.allow_microphone || !self.worker_mic_on());
+            if !allow_microphone {
+                // Loading may have just restored a saved grant, and saving can fail; a revoke holds
+                // either way.
+                self.allow_microphone.store(false, Ordering::SeqCst);
+                inner.settings.allow_microphone = false;
+            }
+            let allow_agent_control =
+                allow_agent_control.unwrap_or(inner.settings.allow_agent_control);
+            let settings = HostSettings {
+                enabled,
+                allow_input,
+                allow_clipboard,
+                allow_microphone,
+                allow_agent_control,
+            };
+            self.save_settings(settings)?;
+            inner.settings = settings;
+            self.allow_input.store(allow_input, Ordering::SeqCst);
+            self.allow_clipboard
+                .store(allow_clipboard, Ordering::SeqCst);
+            self.allow_microphone
+                .store(allow_microphone, Ordering::SeqCst);
+            self.allow_agent_control
+                .store(allow_agent_control, Ordering::SeqCst);
+            // Phase 1 only (non-blocking) under `inner`: drops lease and extracts warm session so
+            // snapshots immediately show no active lease while thread joins happen after unlock.
+            let kicked_session = if !enabled || !allow_agent_control {
+                self.agent_service.begin_kick_sync()
+            } else {
+                None
+            };
+            if enabled {
+                if let Some((endpoint, status)) = self.probe_external_worker() {
+                    Self::stop_locked(&mut inner);
+                    inner.error = None;
+                    let updated = match self.push_worker_policy(&endpoint, settings, false) {
+                        Ok(updated) => updated,
+                        Err(error) => {
+                            tracing::warn!(
+                                code = %error.code,
+                                message = %error.message,
+                                "updating policy on external remote desktop worker failed"
+                            );
+                            status
+                        }
+                    };
+                    let snap = self.snapshot_from_worker(inner.settings, updated);
+                    let res = self.confirm_mic_revoked(settings).map(|()| snap);
+                    (res, kicked_session)
+                } else {
+                    if inner.running.is_none() {
+                        // The next request starts the host; a stale failure must not mark it stopped.
+                        inner.error = None;
+                    }
+                    let snap = self.snapshot(&inner);
+                    let res = self.confirm_mic_revoked(settings).map(|()| snap);
+                    (res, kicked_session)
+                }
+            } else {
                 Self::stop_locked(&mut inner);
                 inner.error = None;
-                let updated = match self.push_worker_policy(&endpoint, settings, false) {
-                    Ok(updated) => updated,
-                    Err(error) => {
-                        tracing::warn!(
-                            code = %error.code,
-                            message = %error.message,
-                            "updating policy on external remote desktop worker failed"
-                        );
-                        status
-                    }
-                };
-                self.confirm_mic_revoked(settings)?;
-                return Ok(self.snapshot_from_worker(inner.settings, updated));
+                if let Some((endpoint, _)) = self.probe_external_worker() {
+                    self.disable_worker(&endpoint);
+                }
+                let snap = self.snapshot(&inner);
+                let res = self.confirm_mic_revoked(settings).map(|()| snap);
+                (res, kicked_session)
             }
-            if inner.running.is_none() {
-                // The next request starts the host; a stale failure must not mark it stopped.
-                inner.error = None;
-            }
-        } else {
-            Self::stop_locked(&mut inner);
-            inner.error = None;
-            if let Some((endpoint, _)) = self.probe_external_worker() {
-                self.disable_worker(&endpoint);
-            }
+        };
+        if kicked_session.is_some() {
+            self.agent_service.finish_kick_sync(kicked_session);
         }
-        self.confirm_mic_revoked(settings)?;
-        Ok(self.snapshot(&inner))
+        result
     }
 
     pub fn respond(&self, request_id: &str, approve: bool) -> Result<RdHostState, RdError> {
@@ -2015,6 +2031,30 @@ fn rd_error_response(error: &RdError) -> Response {
     error_response(error.status(), error.code, &error.message)
 }
 
+/// Wire error response for paired-host `/remote-desktop/agent` and `/handoff/resolve` routes,
+/// formatted as [`ferryx_remote_core::machine_error::ErrorEnvelope`] so `MachineClient` preserves
+/// every typed `RD_*` error code across direct and relay transports.
+fn rd_agent_error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let envelope = ferryx_remote_core::machine_error::ErrorEnvelope {
+        error: ferryx_remote_core::machine_error::MachineError {
+            code: code.to_owned(),
+            message: message.into(),
+            retryable: matches!(
+                code,
+                "RD_SESSION_DISCONNECTED" | "RD_NO_FRAME" | "RD_HOST_UNAVAILABLE" | "RD_DRIVER_BUSY"
+            ),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            details: serde_json::Map::new(),
+        },
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(envelope),
+    )
+        .into_response()
+}
+
 /// Gateway authentication and direct-datagram seam consumed by the remote desktop HTTP/WS routes.
 #[async_trait::async_trait]
 pub trait RdGatewayAuth: Send + Sync {
@@ -2174,17 +2214,11 @@ async fn agent_handler(
         Err(response) => return *response,
     };
     let Ok(Json(req)) = body else {
-        return (
+        return rd_agent_error_response(
             StatusCode::BAD_REQUEST,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({
-                "error": {
-                    "code": "INVALID_REQUEST",
-                    "message": "invalid remote desktop agent JSON body"
-                }
-            })),
-        )
-            .into_response();
+            "INVALID_REQUEST",
+            "invalid remote desktop agent JSON body",
+        );
     };
     let caller = agent::RdAgentCaller {
         controller_id: req.controller_id,
@@ -2199,12 +2233,7 @@ async fn agent_handler(
             Json(value),
         )
             .into_response(),
-        Err(error) => {
-            let mut resp = rd_error_response(&error);
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            resp
-        }
+        Err(error) => rd_agent_error_response(error.status(), error.code, error.message),
     }
 }
 
@@ -2245,12 +2274,7 @@ async fn handoff_resolve_handler(
             Json(serde_json::json!({ "ok": true, "handoff": handoff })),
         )
             .into_response(),
-        Err(error) => {
-            let mut resp = rd_error_response(&error);
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            resp
-        }
+        Err(error) => rd_agent_error_response(error.status(), error.code, error.message),
     }
 }
 
@@ -3963,6 +3987,170 @@ mod tests {
             assert!(!entries.is_empty());
             let serialized = serde_json::to_string(&entries).unwrap();
             assert!(!serialized.contains("secret-never-logged"));
+        }
+
+        #[tokio::test]
+        async fn rd_agent_service_blocks_policy_and_lease_bypasses_and_emits_error_envelope() {
+            use ferryx_daemon_protocol::protocol::{
+                RdAgentInputAction, RdAgentOp,
+            };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let host = Arc::new(RemoteDesktopHost::new(Some(dir.path().to_path_buf())));
+            let backend = Arc::new(FakeAgentBackend {
+                events: std::sync::Mutex::new(Vec::new()),
+                clipboard: std::sync::Mutex::new("initial".into()),
+            });
+            host.agent_service().set_test_backend(Some(backend.clone()));
+
+            let caller_a = agent::RdAgentCaller {
+                controller_id: "ctrl-a".into(),
+                controller_label: "Agent A".into(),
+                source_machine_id: None,
+            };
+            let caller_b = agent::RdAgentCaller {
+                controller_id: "ctrl-b".into(),
+                controller_label: "Agent B".into(),
+                source_machine_id: None,
+            };
+            let remote_caller = agent::RdAgentCaller {
+                controller_id: "ctrl-remote".into(),
+                controller_label: "Remote Agent".into(),
+                source_machine_id: Some("machine-remote".into()),
+            };
+
+            let claimed = host
+                .execute_agent_op(caller_a.clone(), RdAgentOp::DriverClaim { ttl_secs: Some(30) })
+                .await
+                .expect("claim");
+            let token = claimed["leaseToken"].as_str().unwrap().to_owned();
+
+            // Unleased third party cannot disrupt active driver with Disconnect, ReleaseAll, or RequestHelp.
+            for disruptive in [
+                RdAgentOp::Disconnect,
+                RdAgentOp::ReleaseAll { lease_token: None },
+                RdAgentOp::RequestHelp {
+                    reason: "hijack".into(),
+                    lease_token: None,
+                },
+            ] {
+                let err = host
+                    .execute_agent_op(caller_b.clone(), disruptive)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, "RD_DRIVER_BUSY");
+            }
+
+            // SwitchDisplay requires allowInput == true.
+            host.set_with_agent(true, false, true, true, Some(true))
+                .expect("disable input");
+            let switch_err = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::SwitchDisplay {
+                        display_index: 1,
+                        lease_token: Some(token.clone()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(switch_err.code, "RD_INPUT_DISABLED");
+
+            // TypeText paste_mode requires allowClipboard == true.
+            host.set_with_agent(true, true, false, true, Some(true))
+                .expect("disable clipboard");
+            let paste_err = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::Action {
+                        action: RdAgentInputAction::TypeText {
+                            text: "paste me".into(),
+                            delay_ms: 0,
+                            paste_mode: true,
+                        },
+                        lease_token: Some(token.clone()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(paste_err.code, "RD_CLIPBOARD_DISABLED");
+
+            // Handoff cannot be self-resolved by requester or resolved over remote agent route.
+            host.set_with_agent(true, true, true, true, Some(true))
+                .expect("enable all");
+            host.execute_agent_op(
+                caller_a.clone(),
+                RdAgentOp::RequestHelp {
+                    reason: "keychain".into(),
+                    lease_token: Some(token.clone()),
+                },
+            )
+            .await
+            .expect("request help");
+            let self_done = host
+                .execute_agent_op(
+                    caller_a.clone(),
+                    RdAgentOp::DoneHandoff {
+                        outcome: Some("completed".into()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(self_done.code, "RD_HANDOFF_ACTIVE");
+            let remote_done = host
+                .execute_agent_op(
+                    remote_caller,
+                    RdAgentOp::DoneHandoff {
+                        outcome: Some("completed".into()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(remote_done.code, "RD_HANDOFF_ACTIVE");
+
+            // DoneHandoff respects allow_agent_control == false.
+            host.set_with_agent(true, true, true, true, Some(false))
+                .expect("disable agent");
+            let disabled_done = host
+                .execute_agent_op(
+                    caller_b.clone(),
+                    RdAgentOp::DoneHandoff {
+                        outcome: Some("completed".into()),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(disabled_done.code, "RD_AGENT_DISABLED");
+
+            // rd_agent_error_response emits a valid ErrorEnvelope for paired-host MachineClient.
+            let resp = rd_agent_error_response(
+                StatusCode::CONFLICT,
+                "RD_DRIVER_BUSY",
+                "another controller holds the lease",
+            );
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let envelope: ferryx_remote_core::machine_error::ErrorEnvelope =
+                serde_json::from_slice(&body).expect("valid ErrorEnvelope");
+            assert_eq!(envelope.error.code, "RD_DRIVER_BUSY");
+            assert!(envelope.error.retryable);
+
+            // kick_sync still sends Reset even when warm session is active.
+            host.set_with_agent(true, true, true, true, Some(true))
+                .expect("re-enable");
+            let _ = host.resolve_handoff(None, Some("completed"), "owner");
+            host.execute_agent_op(caller_a.clone(), RdAgentOp::ScreenInfo)
+                .await
+                .expect("warm backend");
+            backend.events.lock().unwrap().clear();
+            host.agent_service().kick_sync();
+            assert!(backend
+                .events
+                .lock()
+                .unwrap()
+                .contains(&ferryx_rd_proto::InputEventType::Reset));
         }
     }
 }

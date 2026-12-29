@@ -1159,7 +1159,26 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let stored_lease = self.rd_leases.lock().get(&host).cloned();
+                    let lease_key = match host.as_deref() {
+                        None => None,
+                        Some(raw) => {
+                            let canonical = self
+                                .daemon_client
+                                .paired_host_list()
+                                .await
+                                .ok()
+                                .and_then(|hosts| {
+                                    hosts.into_iter().find_map(|h| {
+                                        (h.host_id.eq_ignore_ascii_case(raw)
+                                            || h.machine_id.eq_ignore_ascii_case(raw)
+                                            || h.display_label.eq_ignore_ascii_case(raw))
+                                        .then_some(h.host_id)
+                                    })
+                                });
+                            Some(canonical.unwrap_or_else(|| raw.to_owned()))
+                        }
+                    };
+                    let stored_lease = self.rd_leases.lock().get(&lease_key).cloned();
                     let explicit_lease = args
                         .get("leaseToken")
                         .and_then(Value::as_str)
@@ -1272,17 +1291,17 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                 code.as_str(),
                                 "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED"
                             ) {
-                                self.rd_leases.lock().remove(&host);
+                                self.rd_leases.lock().remove(&lease_key);
                             }
                             ipc_to_mcp(err)
                         })?;
 
                     if is_claim {
                         if let Some(tok) = value.get("leaseToken").and_then(Value::as_str) {
-                            self.rd_leases.lock().insert(host, tok.to_owned());
+                            self.rd_leases.lock().insert(lease_key, tok.to_owned());
                         }
                     } else if is_release {
-                        self.rd_leases.lock().remove(&host);
+                        self.rd_leases.lock().remove(&lease_key);
                     }
 
                     if is_screenshot {

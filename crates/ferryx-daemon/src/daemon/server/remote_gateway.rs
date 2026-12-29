@@ -248,13 +248,15 @@ impl DaemonServer {
                     },
                 },
                 Err(error) => {
-                    let (code, message) = if let Some(machine) = error.machine_error.as_ref() {
-                        (machine.code.clone(), machine.message.clone())
-                    } else if error.ambiguous || error.code == "OPERATION_OUTCOME_UNKNOWN" {
+                    let (code, message) = if error.ambiguous
+                        || error.code == "OPERATION_OUTCOME_UNKNOWN"
+                    {
                         (
                             "OPERATION_OUTCOME_UNKNOWN".to_owned(),
                             "Remote desktop command outcome is unknown after transport interruption; take a fresh screenshot before deciding whether to retry".to_owned(),
                         )
+                    } else if let Some(machine) = error.machine_error.as_ref() {
+                        (machine.code.clone(), machine.message.clone())
                     } else if error.code == "PAIRED_HOST_CAPABILITY_UNAVAILABLE" {
                         (
                             "RD_UNSUPPORTED".to_owned(),

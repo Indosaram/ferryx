@@ -159,6 +159,27 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "JOB_LIMIT_REACHED"
         | "JOB_NOT_RUNNING"
         | "INVALID_SIGNAL"
+        // Remote Desktop agent refusals (`remoteDesktopAgentV1`).
+        | "RD_UNSUPPORTED"
+        | "RD_HOST_DISABLED"
+        | "RD_AGENT_DISABLED"
+        | "RD_INPUT_DISABLED"
+        | "RD_CLIPBOARD_DISABLED"
+        | "RD_PERMISSION_DENIED"
+        | "RD_HOST_UNAVAILABLE"
+        | "RD_NO_DISPLAY"
+        | "RD_NO_FRAME"
+        | "RD_DISPLAY_SESSION_UNAVAILABLE"
+        | "RD_SESSION_DISCONNECTED"
+        | "RD_DRIVER_REQUIRED"
+        | "RD_DRIVER_BUSY"
+        | "RD_DRIVER_EXPIRED"
+        | "RD_HANDOFF_ACTIVE"
+        | "RD_SCREENSHOT_TOO_LARGE"
+        | "RD_NOT_FOUND"
+        | "RD_DISPLAY_SWITCH_FAILED"
+        | "RD_CLIPBOARD_FAILED"
+        | "RD_INPUT_FAILED"
         | "MACHINE_SERVICES_UNAVAILABLE" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only

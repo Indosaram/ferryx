@@ -92,6 +92,7 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
             argv.push("clipboard".to_owned());
             if let Some(text) = args.get("text").and_then(Value::as_str) {
                 argv.push("write".to_owned());
+                argv.push("--".to_owned());
                 argv.push(text.to_owned());
             } else {
                 argv.push("read".to_owned());
@@ -195,6 +196,7 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| HubError::message("key is required"))?;
                     argv.push(kind.to_owned());
+                    argv.push("--".to_owned());
                     argv.push(key.to_owned());
                 }
                 "hotkey" => {
@@ -203,6 +205,7 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
                         .and_then(Value::as_array)
                         .ok_or_else(|| HubError::message("keys array is required"))?;
                     argv.push("hotkey".to_owned());
+                    argv.push("--".to_owned());
                     for k in keys {
                         let s = k.as_str().ok_or_else(|| HubError::message("keys must be strings"))?;
                         argv.push(s.to_owned());
@@ -218,6 +221,7 @@ pub fn build_rd_argv(action: &str, args: &Value) -> Result<Vec<String>> {
                     if args.get("pasteMode").or_else(|| args.get("paste_mode")).and_then(Value::as_bool) == Some(true) {
                         argv.push("--paste".to_owned());
                     }
+                    argv.push("--".to_owned());
                     argv.push(text.to_owned());
                 }
                 other => {
@@ -299,5 +303,13 @@ mod tests {
         assert!(!is_mutating_rd_action("clipboard", &json!({})));
         assert!(is_mutating_rd_action("clipboard", &json!({"text": "hi"})));
         assert!(is_mutating_rd_action("act", &json!({"kind": "click"})));
+        assert_eq!(
+            build_rd_argv("act", &json!({"kind": "type", "text": "--json --host prod"})).unwrap(),
+            vec!["rd", "type", "--", "--json --host prod"]
+        );
+        assert_eq!(
+            build_rd_argv("clipboard", &json!({"text": "--stdin"})).unwrap(),
+            vec!["rd", "clipboard", "write", "--", "--stdin"]
+        );
     }
 }

@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::browser_mcp::mcp_registration::{self, parse_rd_admin, run_rd_admin};
-use crate::cli::host_ref;
 
 pub const RD_SUBCOMMAND: &str = "rd";
 
@@ -51,13 +50,17 @@ struct StoredRdLease {
 fn sanitize_host_key(host: Option<&str>) -> String {
     match host {
         None => "local".to_owned(),
+        Some(h) if h.is_empty() => "remote".to_owned(),
         Some(h) => {
+            // Percent-encode every byte outside `[A-Za-z0-9-]` so distinct hosts
+            // like `host.1` and `host_1` never collide on disk.
             let mut out = String::with_capacity(h.len());
-            for ch in h.chars() {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    out.push(ch);
+            for byte in h.bytes() {
+                if byte.is_ascii_alphanumeric() || byte == b'-' {
+                    out.push(byte as char);
                 } else {
-                    out.push('_');
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "%{byte:02x}");
                 }
             }
             if out.is_empty() {
@@ -189,29 +192,47 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
     if raw_args.get(1).map(String::as_str) != Some(RD_SUBCOMMAND) {
         return Err(USAGE.to_string());
     }
-    let mut args = raw_args.to_vec();
-    let host = host_ref::take_host_flag(&mut args);
-    // Drop trailing/interleaved `--json` since JSON is always the output format (except mcp admin).
+    let args = raw_args;
+    let mut resolved_host: Option<String> = None;
+
+    // Consume leading `--host <id>` / `--json` flags that appear before the subcommand verb.
+    let mut verb_idx = 2;
+    while verb_idx < args.len() {
+        match args[verb_idx].as_str() {
+            "--host" => {
+                let value = args
+                    .get(verb_idx + 1)
+                    .ok_or_else(|| "--host requires a value".to_string())?
+                    .to_owned();
+                resolved_host = Some(value);
+                verb_idx += 2;
+            }
+            "--json" => {
+                verb_idx += 1;
+            }
+            _ => break,
+        }
+    }
     let verb = args
-        .get(2)
+        .get(verb_idx)
         .map(String::as_str)
         .ok_or_else(|| USAGE.to_string())?;
+    let raw_tail = &args[verb_idx + 1..];
 
     if verb == "mcp" {
-        let rest = &args[3..];
-        if let Some(parsed) = parse_rd_admin(rest) {
-            if host.is_some() {
+        if let Some(parsed) = parse_rd_admin(raw_tail) {
+            if resolved_host.is_some() {
                 return Err("`rd mcp status|register|unregister` runs locally and does not accept --host".into());
             }
             return parsed.map(RdCliCommand::McpAdmin);
         }
         // `rd mcp [--host <id>]`
-        let mut mcp_host = host;
-        let mut i = 3;
-        while i < args.len() {
-            match args[i].as_str() {
+        let mut mcp_host = resolved_host;
+        let mut i = 0;
+        while i < raw_tail.len() {
+            match raw_tail[i].as_str() {
                 "--host" => {
-                    mcp_host = Some(next_val(&args, &mut i, "--host")?.to_owned());
+                    mcp_host = Some(next_val(raw_tail, &mut i, "--host")?.to_owned());
                 }
                 "--json" => {}
                 other => return Err(format!("unknown argument for `rd mcp`: `{other}`")),
@@ -221,19 +242,27 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
         return Ok(RdCliCommand::McpServe { host: mcp_host });
     }
 
-    // Also allow `--host <id>` anywhere in the tail after the verb.
+    // For freeform text/key verbs, keep raw tokens intact so literal `--json` / `--host` inside
+    // user text is never silently stripped or reinterpreted as a target host.
+    let preserves_freeform = matches!(
+        verb,
+        "type" | "clipboard" | "key" | "key-down" | "key-up" | "hotkey"
+    );
     let mut tail: Vec<String> = Vec::new();
-    let mut resolved_host = host;
-    let mut idx = 3;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--host" => {
-                resolved_host = Some(next_val(&args, &mut idx, "--host")?.to_owned());
+    if preserves_freeform {
+        tail.extend(raw_tail.iter().cloned());
+    } else {
+        let mut idx = 0;
+        while idx < raw_tail.len() {
+            match raw_tail[idx].as_str() {
+                "--host" => {
+                    resolved_host = Some(next_val(raw_tail, &mut idx, "--host")?.to_owned());
+                }
+                "--json" => {}
+                other => tail.push(other.to_owned()),
             }
-            "--json" => {}
-            other => tail.push(other.to_owned()),
+            idx += 1;
         }
-        idx += 1;
     }
 
     let op_cmd = |op: RdAgentOp| {
@@ -277,7 +306,7 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             op_cmd(RdAgentOp::ReleaseAll { lease_token })
         }
         "screenshot" => {
-            let mut format = RdAgentScreenshotFormat::Png;
+            let mut format = RdAgentScreenshotFormat::Jpeg;
             let mut quality = None;
             let mut max_edge = None;
             let mut crop_raw: Option<String> = None;
@@ -586,50 +615,99 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             let mut key: Option<String> = None;
             let mut hold_ms = 50u64;
             let mut lease_token = None;
+            let mut literal = false;
             let mut i = 0;
             while i < tail.len() {
-                match tail[i].as_str() {
-                    "--hold-ms" => {
-                        hold_ms = next_val(&tail, &mut i, "--hold-ms")?
-                            .parse()
-                            .map_err(|_| "--hold-ms must be an integer".to_string())?;
-                    }
-                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
-                    flag if flag.starts_with('-') => {
-                        return Err(format!("unknown flag for `rd key`: `{flag}`"))
-                    }
-                    word => {
-                        if key.is_some() {
-                            return Err("`rd key` accepts one key name".into());
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
                         }
-                        key = Some(word.to_owned());
+                        "--host" if key.is_none() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" => {
+                            i += 1;
+                            continue;
+                        }
+                        "--hold-ms" => {
+                            hold_ms = next_val(&tail, &mut i, "--hold-ms")?
+                                .parse()
+                                .map_err(|_| "--hold-ms must be an integer".to_string())?;
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        flag if flag.len() > 1 && flag.starts_with('-') => {
+                            return Err(format!("unknown flag for `rd key`: `{flag}`"));
+                        }
+                        _ => {}
                     }
                 }
+                if key.is_some() {
+                    return Err("`rd key` accepts one key name".into());
+                }
+                key = Some(tok.to_owned());
                 i += 1;
             }
             let key = key.ok_or_else(|| "`rd key` requires a key name".to_string())?;
-            op_cmd(RdAgentOp::Action {
-                action: RdAgentInputAction::KeyPress { key, hold_ms },
-                lease_token,
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::KeyPress { key, hold_ms },
+                    lease_token,
+                },
+                screenshot_out: None,
+                screenshot_base64: false,
             })
         }
         "key-down" | "key-up" => {
             let mut key: Option<String> = None;
             let mut lease_token = None;
+            let mut literal = false;
             let mut i = 0;
             while i < tail.len() {
-                match tail[i].as_str() {
-                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
-                    flag if flag.starts_with('-') => {
-                        return Err(format!("unknown flag for `rd {verb}`: `{flag}`"))
-                    }
-                    word => {
-                        if key.is_some() {
-                            return Err(format!("`rd {verb}` accepts one key name"));
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
                         }
-                        key = Some(word.to_owned());
+                        "--host" if key.is_none() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" => {
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        flag if flag.len() > 1 && flag.starts_with('-') => {
+                            return Err(format!("unknown flag for `rd {verb}`: `{flag}`"));
+                        }
+                        _ => {}
                     }
                 }
+                if key.is_some() {
+                    return Err(format!("`rd {verb}` accepts one key name"));
+                }
+                key = Some(tok.to_owned());
                 i += 1;
             }
             let key = key.ok_or_else(|| format!("`rd {verb}` requires a key name"))?;
@@ -638,25 +716,55 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             } else {
                 RdAgentInputAction::KeyUp { key }
             };
-            op_cmd(RdAgentOp::Action {
-                action,
-                lease_token,
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action,
+                    lease_token,
+                },
+                screenshot_out: None,
+                screenshot_base64: false,
             })
         }
         "hotkey" => {
             let mut keys: Vec<String> = Vec::new();
             let mut lease_token = None;
+            let mut literal = false;
             let mut i = 0;
             while i < tail.len() {
-                match tail[i].as_str() {
-                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
-                    flag if flag.starts_with('-') => {
-                        return Err(format!("unknown flag for `rd hotkey`: `{flag}`"))
-                    }
-                    word => {
-                        for part in word.split('+').filter(|p| !p.trim().is_empty()) {
-                            keys.push(part.trim().to_owned());
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
                         }
+                        "--host" if keys.is_empty() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" => {
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        flag if flag.len() > 1 && flag.starts_with('-') => {
+                            return Err(format!("unknown flag for `rd hotkey`: `{flag}`"));
+                        }
+                        _ => {}
+                    }
+                }
+                if tok == "+" {
+                    keys.push("+".to_owned());
+                } else {
+                    for part in tok.split('+').filter(|p| !p.trim().is_empty()) {
+                        keys.push(part.trim().to_owned());
                     }
                 }
                 i += 1;
@@ -664,9 +772,14 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             if keys.is_empty() {
                 return Err("`rd hotkey` requires at least one key".into());
             }
-            op_cmd(RdAgentOp::Action {
-                action: RdAgentInputAction::Hotkey { keys },
-                lease_token,
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::Hotkey { keys },
+                    lease_token,
+                },
+                screenshot_out: None,
+                screenshot_base64: false,
             })
         }
         "type" => {
@@ -674,53 +787,125 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
             let mut delay_ms = 20u64;
             let mut paste_mode = false;
             let mut lease_token = None;
+            let mut literal = false;
             let mut i = 0;
             while i < tail.len() {
-                match tail[i].as_str() {
-                    "--delay-ms" => {
-                        delay_ms = next_val(&tail, &mut i, "--delay-ms")?
-                            .parse()
-                            .map_err(|_| "--delay-ms must be an integer".to_string())?;
+                let tok = tail[i].as_str();
+                if !literal {
+                    match tok {
+                        "--" => {
+                            literal = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--host" if words.is_empty() => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        "--json" if words.is_empty() => {
+                            i += 1;
+                            continue;
+                        }
+                        "--delay-ms" => {
+                            delay_ms = next_val(&tail, &mut i, "--delay-ms")?
+                                .parse()
+                                .map_err(|_| "--delay-ms must be an integer".to_string())?;
+                            i += 1;
+                            continue;
+                        }
+                        "--paste" => {
+                            paste_mode = true;
+                            i += 1;
+                            continue;
+                        }
+                        "--lease" => {
+                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
                     }
-                    "--paste" => paste_mode = true,
-                    "--lease" => lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned()),
-                    word => words.push(word.to_owned()),
                 }
+                words.push(tok.to_owned());
                 i += 1;
             }
             let text = words.join(" ");
             if text.is_empty() {
                 return Err("`rd type` requires non-empty text".into());
             }
-            op_cmd(RdAgentOp::Action {
-                action: RdAgentInputAction::TypeText {
-                    text,
-                    delay_ms,
-                    paste_mode,
+            Ok(RdCliCommand::Op {
+                host: resolved_host,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::TypeText {
+                        text,
+                        delay_ms,
+                        paste_mode,
+                    },
+                    lease_token,
                 },
-                lease_token,
+                screenshot_out: None,
+                screenshot_base64: false,
             })
         }
         "clipboard" => match tail.first().map(String::as_str) {
             Some("read") => {
-                if tail.len() > 1 {
-                    return Err("`rd clipboard read` takes no extra arguments".into());
+                let mut i = 1;
+                while i < tail.len() {
+                    match tail[i].as_str() {
+                        "--host" => {
+                            resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                        }
+                        "--json" => {}
+                        _ => return Err("`rd clipboard read` takes no extra arguments".into()),
+                    }
+                    i += 1;
                 }
-                op_cmd(RdAgentOp::ClipboardRead)
+                Ok(RdCliCommand::Op {
+                    host: resolved_host,
+                    op: RdAgentOp::ClipboardRead,
+                    screenshot_out: None,
+                    screenshot_base64: false,
+                })
             }
             Some("write") => {
                 let mut words: Vec<String> = Vec::new();
                 let mut from_stdin = false;
                 let mut lease_token = None;
+                let mut literal = false;
                 let mut i = 1;
                 while i < tail.len() {
-                    match tail[i].as_str() {
-                        "--stdin" => from_stdin = true,
-                        "--lease" => {
-                            lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned())
+                    let tok = tail[i].as_str();
+                    if !literal {
+                        match tok {
+                            "--" => {
+                                literal = true;
+                                i += 1;
+                                continue;
+                            }
+                            "--host" if words.is_empty() => {
+                                resolved_host = Some(next_val(&tail, &mut i, "--host")?.to_owned());
+                                i += 1;
+                                continue;
+                            }
+                            "--json" if words.is_empty() => {
+                                i += 1;
+                                continue;
+                            }
+                            "--stdin" => {
+                                from_stdin = true;
+                                i += 1;
+                                continue;
+                            }
+                            "--lease" => {
+                                lease_token = Some(next_val(&tail, &mut i, "--lease")?.to_owned());
+                                i += 1;
+                                continue;
+                            }
+                            _ => {}
                         }
-                        word => words.push(word.to_owned()),
                     }
+                    words.push(tok.to_owned());
                     i += 1;
                 }
                 let text = if from_stdin {
@@ -735,7 +920,12 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                 if text.is_empty() {
                     return Err("`rd clipboard write` requires text or --stdin".into());
                 }
-                op_cmd(RdAgentOp::ClipboardWrite { text, lease_token })
+                Ok(RdCliCommand::Op {
+                    host: resolved_host,
+                    op: RdAgentOp::ClipboardWrite { text, lease_token },
+                    screenshot_out: None,
+                    screenshot_base64: false,
+                })
             }
             _ => Err("usage: ferryx-cli [<host>] rd clipboard <read|write <text>|--stdin>".into()),
         },
@@ -923,7 +1113,41 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
             screenshot_out,
             screenshot_base64,
         } => {
-            let stored = load_stored_lease(host.as_deref());
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    print_err("INTERNAL_ERROR", &format!("runtime init failed: {err}"), None);
+                    return EXIT_OTHER;
+                }
+            };
+
+            let client = crate::daemon::DaemonClient::existing_only(
+                crate::daemon::daemon_restart_wait_from_env(),
+            );
+            // Canonicalize paired host reference (label/machineId -> hostId) so the local lease
+            // cache stays consistent regardless of how the host was addressed.
+            let lease_key: Option<String> = match host.as_deref() {
+                None => None,
+                Some(raw) => {
+                    let canonical = rt
+                        .block_on(client.paired_host_list())
+                        .ok()
+                        .and_then(|hosts| {
+                            hosts.into_iter().find_map(|h| {
+                                (h.host_id.eq_ignore_ascii_case(raw)
+                                    || h.machine_id.eq_ignore_ascii_case(raw)
+                                    || h.display_label.eq_ignore_ascii_case(raw))
+                                .then_some(h.host_id)
+                            })
+                        });
+                    Some(canonical.unwrap_or_else(|| raw.to_owned()))
+                }
+            };
+            let stored = load_stored_lease(lease_key.as_deref())
+                .or_else(|| load_stored_lease(host.as_deref()));
             let controller_id = stored
                 .as_ref()
                 .map(|s| s.controller_id.clone())
@@ -944,6 +1168,51 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
                 return EXIT_REFUSED;
             }
 
+            // A local human operator running `ferryx-cli rd handoff done` outside an agent pane
+            // uses the owner host-resolve request so the agent-side self-resolution guard never
+            // blocks the owner even when the local lease file is present.
+            let in_agent_pane =
+                std::env::var_os("FERRYX_SESSION_ID").is_some_and(|id| !id.is_empty());
+            if host.is_none() && !in_agent_pane {
+                if let RdAgentOp::DoneHandoff { outcome } = op {
+                    match rt.block_on(client.send_request(
+                        crate::daemon::protocol::DaemonRequest::RemoteDesktopHostResolveHandoff {
+                            request_id: None,
+                            outcome,
+                        },
+                    )) {
+                        Ok(crate::daemon::protocol::DaemonResponse::RemoteDesktopHostState {
+                            state,
+                        }) => {
+                            println!("{}", json!({ "ok": true, "handoff": state.agent_handoff }));
+                            return EXIT_OK;
+                        }
+                        Ok(crate::daemon::protocol::DaemonResponse::Error {
+                            message,
+                            code,
+                            details,
+                        }) => {
+                            let code = code.unwrap_or_else(|| "INTERNAL_ERROR".to_owned());
+                            print_err(&code, &message, details);
+                            return exit_code_for_error(&code);
+                        }
+                        Ok(_) => {
+                            print_err(
+                                "INTERNAL_ERROR",
+                                "unexpected daemon response while resolving handoff",
+                                None,
+                            );
+                            return EXIT_OTHER;
+                        }
+                        Err(error) => {
+                            let code = error.code.to_string();
+                            print_err(&code, &error.message, error.details);
+                            return exit_code_for_error(&code);
+                        }
+                    }
+                }
+            }
+
             let is_claim = matches!(op, RdAgentOp::DriverClaim { .. });
             let is_release_or_disconnect =
                 matches!(op, RdAgentOp::DriverRelease { .. } | RdAgentOp::Disconnect);
@@ -952,18 +1221,6 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
                 _ => None,
             };
 
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    print_err("INTERNAL_ERROR", &format!("runtime init failed: {err}"), None);
-                    return EXIT_OTHER;
-                }
-            };
-
-            let client = crate::daemon::DaemonClient::new();
             let result = rt.block_on(client.remote_desktop_agent(
                 host.clone(),
                 controller_id.clone(),
@@ -976,7 +1233,7 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
                     if is_claim {
                         if let Some(token) = value.get("leaseToken").and_then(Value::as_str) {
                             save_stored_lease(
-                                host.as_deref(),
+                                lease_key.as_deref(),
                                 &StoredRdLease {
                                     controller_id,
                                     lease_token: token.to_owned(),
@@ -984,7 +1241,10 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
                             );
                         }
                     } else if is_release_or_disconnect {
-                        clear_stored_lease(host.as_deref());
+                        clear_stored_lease(lease_key.as_deref());
+                        if lease_key != host {
+                            clear_stored_lease(host.as_deref());
+                        }
                     }
 
                     if let Some(fmt) = screenshot_format {
@@ -1029,7 +1289,10 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
                 Err(error) => {
                     let code = error.code.to_string();
                     if matches!(code.as_str(), "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED") {
-                        clear_stored_lease(host.as_deref());
+                        clear_stored_lease(lease_key.as_deref());
+                        if lease_key != host {
+                            clear_stored_lease(host.as_deref());
+                        }
                     }
                     print_err(&code, &error.message, error.details);
                     exit_code_for_error(&code)
@@ -1174,5 +1437,99 @@ mod tests {
         let admin = parse_rd_cli(&argv(&["ferryx-cli", "rd", "mcp", "register", "claude"]))
             .expect("parse rd mcp admin");
         assert!(matches!(admin, RdCliCommand::McpAdmin(_)));
+    }
+
+    #[test]
+    fn preserves_freeform_flags_supports_double_dash_minus_key_and_unique_host_keys() {
+        let typed = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "type",
+            "ferryx-cli rd status --json --host prod",
+        ]))
+        .expect("parse type with flag-like text");
+        assert!(matches!(
+            typed,
+            RdCliCommand::Op {
+                host: None,
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::TypeText { ref text, .. },
+                    ..
+                },
+                ..
+            } if text == "ferryx-cli rd status --json --host prod"
+        ));
+
+        let typed_dd = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "type",
+            "--paste",
+            "--",
+            "--paste",
+            "--json",
+        ]))
+        .expect("parse type after --");
+        assert!(matches!(
+            typed_dd,
+            RdCliCommand::Op {
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::TypeText { ref text, paste_mode: true, .. },
+                    ..
+                },
+                ..
+            } if text == "--paste --json"
+        ));
+
+        let clip = parse_rd_cli(&argv(&[
+            "ferryx-cli",
+            "rd",
+            "clipboard",
+            "write",
+            "--",
+            "--stdin",
+            "--host",
+            "prod",
+        ]))
+        .expect("parse clipboard write after --");
+        assert!(matches!(
+            clip,
+            RdCliCommand::Op {
+                host: None,
+                op: RdAgentOp::ClipboardWrite { ref text, .. },
+                ..
+            } if text == "--stdin --host prod"
+        ));
+
+        let minus = parse_rd_cli(&argv(&["ferryx-cli", "rd", "key", "-"]))
+            .expect("parse literal minus key");
+        assert!(matches!(
+            minus,
+            RdCliCommand::Op {
+                op: RdAgentOp::Action {
+                    action: RdAgentInputAction::KeyPress { ref key, .. },
+                    ..
+                },
+                ..
+            } if key == "-"
+        ));
+
+        let default_shot = parse_rd_cli(&argv(&["ferryx-cli", "rd", "screenshot"]))
+            .expect("parse default screenshot");
+        assert!(matches!(
+            default_shot,
+            RdCliCommand::Op {
+                op: RdAgentOp::Screenshot {
+                    format: RdAgentScreenshotFormat::Jpeg,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        assert_ne!(
+            sanitize_host_key(Some("host.1")),
+            sanitize_host_key(Some("host_1"))
+        );
     }
 }
