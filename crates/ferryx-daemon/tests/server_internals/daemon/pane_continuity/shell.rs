@@ -1,7 +1,7 @@
 //! Reopening interrupted shells and `RetryPaneRestore`. Every wait is on the restore itself or on
 //! the pane's output, never on timing.
 use super::single_resumer::{Gateway, EPOCH};
-use ferryx_daemon::daemon::pane_continuity::records::SpawnedPane;
+use ferryx_daemon::daemon::pane_continuity::records::{now_ms, SpawnedPane};
 use ferryx_daemon::daemon::pane_continuity::shell::{REASON_CWD_MISSING, REASON_SPAWN_FAILED};
 use ferryx_daemon::daemon::pane_continuity::store::{
     PaneKind, PaneProcess, PaneRecord, PaneRecordsHeader, PaneState, PANE_RECORDS_FILE_NAME,
@@ -599,6 +599,88 @@ async fn a_journaled_exit_is_named_only_once_recovery_is_planned() {
             .any(|row| row["target"]["sessionId"] == "exited");
         assert_eq!(listed, planned, "{list}");
         let completeness = if planned { "complete" } else { "partial" };
+        assert_eq!(list["completeness"], completeness);
+    }
+}
+
+/// A machine going down can end an agent before this daemon knows that it stops too, so a crash of
+/// an agent is named as an end only a little later, and then without another event.
+#[tokio::test]
+async fn an_agents_crash_is_named_as_an_end_only_after_a_while() {
+    let daemon = Daemon::new();
+    daemon.plan().await;
+    let gateway = Gateway::start(&daemon.server).await;
+    let recorder = &daemon.service.pane_records;
+    for (id, kind, code, settles) in [
+        ("crashed", PaneKind::Agent, Some(1), true),
+        ("signalled", PaneKind::Agent, None, true),
+        ("quit", PaneKind::Agent, Some(0), false),
+        ("shell", PaneKind::Shell, Some(1), false),
+    ] {
+        let mut record = shell(id, daemon.repo.path());
+        record.kind = kind;
+        recorder.stage(record);
+        recorder.process_ended(id, code, false).await;
+        journal_exit(&daemon, id);
+
+        for ago_ms in [0, 60_000] {
+            let named = !settles || ago_ms > 0;
+            // Noted again before each answer, so that a slow machine does not age it.
+            let ended = || recorder.note_end(id, code, now_ms() - ago_ms, false);
+
+            ended();
+            let end = daemon.service.ended_pane(id);
+            assert_eq!(end, named.then_some("exited"), "{id}, {ago_ms}");
+
+            ended();
+            let (status, body) = gateway.get(&format!("/api/v1/sessions/{id}")).await;
+            let expected = if named { 200 } else { 503 };
+            assert_eq!(status, expected, "{id}, {ago_ms}: {body}");
+
+            ended();
+            let (_, refusal) = gateway.refused_attach(id, EPOCH, false).await;
+            let expected = if named {
+                "SESSION_EXPIRED"
+            } else {
+                "MACHINE_SERVICE_UNAVAILABLE"
+            };
+            assert_eq!(refusal, expected, "{id}, {ago_ms}");
+
+            // The list shows at once that nothing runs.
+            ended();
+            let list = daemon.service.machine_sessions_routed(Epoch(EPOCH)).await;
+            let list = list.unwrap().sessions;
+            let row = list.iter().find(|row| row.target.session_id == id);
+            assert!(!row.expect("a listed pane").running, "{id}, {ago_ms}");
+        }
+    }
+}
+
+/// An exit during the shutdown is not recorded: the pane still reads as running, and the next
+/// start brings it back.
+#[tokio::test]
+async fn a_stopping_daemon_names_no_pane_as_ended() {
+    let daemon = Daemon::new();
+    daemon.plan().await;
+    let gateway = Gateway::start(&daemon.server).await;
+    for (id, state) in [("open", PaneState::Running), ("closed", PaneState::Closed)] {
+        let mut record = shell(id, daemon.repo.path());
+        record.state = state;
+        daemon.seed(record).await;
+    }
+    for (stopping, open, completeness) in [
+        (false, "SESSION_EXPIRED", "complete"),
+        (true, "MACHINE_SERVICE_UNAVAILABLE", "partial"),
+    ] {
+        if stopping {
+            daemon.service.pane_records.mark_stopping().await;
+        }
+        for (id, expected) in [("open", open), ("closed", "SESSION_EXPIRED")] {
+            let (_, refusal) = gateway.refused_attach(id, EPOCH, false).await;
+            assert_eq!(refusal, expected, "{id}, stopping {stopping}");
+        }
+        let list = daemon.service.machine_sessions_routed(Epoch(EPOCH)).await;
+        let list = serde_json::to_value(list.unwrap()).unwrap();
         assert_eq!(list["completeness"], completeness);
     }
 }

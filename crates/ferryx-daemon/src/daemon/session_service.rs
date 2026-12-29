@@ -3471,7 +3471,17 @@ impl DaemonSessionService {
         let service = Arc::clone(self);
         let target = target.clone();
         ferryx_foundation::task::spawn_blocking(move || {
-            service.validate_machine_target_blocking(&target)
+            service
+                .validate_machine_target_blocking(&target)
+                .map_err(|code| {
+                    if code == "SESSION_EXPIRED"
+                        && service.expiry_is_provisional(&target.session_id)
+                    {
+                        "MACHINE_SERVICE_UNAVAILABLE".into()
+                    } else {
+                        code
+                    }
+                })
         })
         .await
         .map_err(|error| format!("Machine target validation task failed: {error}"))?
@@ -3491,20 +3501,7 @@ impl DaemonSessionService {
         if self.replaced_session(&target.session_id).is_some() {
             return Err("SESSION_NOT_FOUND".into());
         }
-        let Some(meta) = metadata.get(&target.session_id) else {
-            // A phone shows an expired session as ended.
-            let provisional = self
-                .pane_records
-                .get(&target.session_id)
-                .is_some_and(|pane| pane.state == PaneState::Exited)
-                && self.exit_is_provisional(&target.session_id);
-            let code = if provisional {
-                "MACHINE_SERVICE_UNAVAILABLE"
-            } else {
-                "SESSION_EXPIRED"
-            };
-            return Err(code.into());
-        };
+        let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
         let Some(session) = meta.machine_session.as_ref() else {
             drop(metadata);
             // A desktop-opened PTY keeps its session id across rolling handovers (ids are fresh
@@ -4088,9 +4085,9 @@ impl DaemonSessionService {
         if let Some(pty) = self.machine_pty(id) {
             let state = pty.state();
             // The next start brings back what ends with this daemon.
-            let ends_with_daemon =
-                matches!(state, PtySessionState::Exited { .. }) && self.pane_records.is_stopping();
-            return (!ends_with_daemon).then_some(state);
+            let provisional = matches!(state, PtySessionState::Exited { code }
+                if self.pane_records.is_stopping() || self.crash_settles(id, code));
+            return (!provisional).then_some(state);
         }
         if let Some(outcome) = self.terminal_service.paired().recovery_outcome(id) {
             // Only these two states prove a process fact; `blocked` and
@@ -7565,7 +7562,8 @@ impl DaemonSessionService {
                     let exit_recorded = {
                         let session_id = cleanup_session_id.clone();
                         // Before the journal says so, which asks whether the exit is final.
-                        exit_records.note_end(&session_id, handed_over);
+                        let ended_at_ms = super::pane_continuity::records::now_ms();
+                        exit_records.note_end(&session_id, exit_code, ended_at_ms, handed_over);
                         ferryx_foundation::task::spawn(async move {
                             exit_records
                                 .process_ended(&session_id, exit_code, handed_over)
