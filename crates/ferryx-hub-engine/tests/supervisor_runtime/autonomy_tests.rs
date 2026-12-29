@@ -1838,7 +1838,12 @@ async fn a_spend_offer_in_a_job_pane_goes_to_the_owner_and_never_fences_the_harn
             calls.iter().all(|call| !call.starts_with("stop")),
             "only this turn waits on the owner: {calls:?}"
         );
-        let open = fixture.autonomy.escalation_source().pending().await.unwrap();
+        let open = fixture
+            .autonomy
+            .escalation_source()
+            .pending()
+            .await
+            .unwrap();
         assert_eq!(open.len(), 1, "{open:?}");
         assert_eq!(open[0].prompt.prompt_id, "p4");
         assert_eq!(open[0].recommended_index, Some(1), "the card recommends No");
