@@ -3,6 +3,23 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 
+/// One scheduled agent job's turn: what [`ModelTurn::complete_job`] is given.
+#[derive(Debug, Clone, Copy)]
+pub struct JobTurn<'a> {
+    pub job_id: &'a str,
+    /// The `cron_runs` row of this run; its id is the request id of the turn.
+    pub run_id: Option<&'a str>,
+    pub prompt: &'a str,
+    /// The Hermes model id of the job.
+    pub model: Option<&'a str>,
+    /// The job's `enabled_toolsets`.
+    pub toolsets: &'a [String],
+    /// The folder the job works in; `None` is the hub's own.
+    pub cwd: Option<&'a std::path::Path>,
+    /// The job's own `timeout_secs`; `None` leaves the turn to the cron turn ceiling.
+    pub timeout: Option<std::time::Duration>,
+}
+
 /// One model turn. The production backends are in `supervisor::core_model` and
 /// `supervisor::restricted`.
 #[async_trait]
@@ -24,6 +41,12 @@ pub trait ModelTurn: Send + Sync {
     ) -> Result<String> {
         let _ = (model, toolsets);
         self.complete(prompt).await
+    }
+
+    /// A scheduled agent job's turn. The default runs [`Self::complete_with`]; the job backend
+    /// runs it in a `job` pane of the job's folder and records the pane on the run.
+    async fn complete_job(&self, job: &JobTurn<'_>) -> Result<String> {
+        self.complete_with(job.prompt, job.model, job.toolsets).await
     }
 
     /// Typed turn for the supervisor judge. A backend that can name its failure (the retained

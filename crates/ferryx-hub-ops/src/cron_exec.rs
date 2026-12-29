@@ -618,8 +618,22 @@ pub async fn run_payload(
         })
         .unwrap_or_default();
     let scripted = script_output.is_some() || payload.get("monitor_script").is_some();
+    let run_id = CRON_RUN.try_with(Clone::clone).ok();
+    let job = crate::supervisor::model_turn::JobTurn {
+        job_id,
+        run_id: run_id.as_deref(),
+        prompt: &task,
+        model: model_id.as_deref(),
+        toolsets: &toolsets,
+        cwd: cwd.as_deref(),
+        timeout: payload
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .filter(|secs| *secs > 0)
+            .map(std::time::Duration::from_secs),
+    };
     let output = model
-        .complete_with(&task, model_id.as_deref(), &toolsets)
+        .complete_job(&job)
         .await
         .map_err(|error| match scripted {
             true => cut_short(error),

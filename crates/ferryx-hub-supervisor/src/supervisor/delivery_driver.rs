@@ -21,7 +21,6 @@ use super::delivery_git::{self, is_ancestor, ref_exists, LandOutcome, PushOutcom
 use super::delivery_pr::{self, GreenObservation, PrStatus};
 use super::delivery_report;
 use super::goal_delivery::{self, Approval, DeliveryRecord, Mode, State};
-use super::orchestration::AgentHost;
 use super::parts_finish::{self, Finisher, Review};
 use super::request::{self, FAILED_GOAL_CANCELLED};
 use super::run_queue::failed_for_good;
@@ -406,9 +405,10 @@ impl Driver {
     pub fn new(
         pool: SqlitePool,
         runtime: Arc<SupervisorRuntime>,
-        host: Option<Arc<dyn AgentHost>>,
+        workers: Option<super::run_queue::Workers>,
     ) -> Self {
-        let finisher = host.map(|host| Finisher::new(pool.clone(), Arc::clone(&runtime), host));
+        let finisher =
+            workers.map(|workers| Finisher::new(pool.clone(), Arc::clone(&runtime), workers));
         Self {
             pool,
             runtime,

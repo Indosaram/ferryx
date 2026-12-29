@@ -1,0 +1,247 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::*;
+use crate::supervisor::core_agent::{save_settings, CoreChoice, CoreSettings};
+use crate::supervisor::pane_host::tests::{launcher, FakeHost, TempDir};
+
+struct Setup {
+    pool: SqlitePool,
+    launcher: Arc<PaneLauncher>,
+    host: Arc<FakeHost>,
+    dir: TempDir,
+}
+
+async fn setup(harness: &str) -> Setup {
+    let pool = crate::storage::memory().await.unwrap();
+    let settings = CoreSettings {
+        core: CoreChoice {
+            harness: harness.to_owned(),
+            model: None,
+        },
+        fallback: None,
+    };
+    save_settings(&pool, &settings).await.unwrap();
+    let dir = TempDir::new("job-pane");
+    let host = Arc::new(FakeHost::default());
+    let launcher = Arc::new(launcher(&pool, &dir, Arc::clone(&host)));
+    Setup {
+        pool,
+        launcher,
+        host,
+        dir,
+    }
+}
+
+async fn add_run(pool: &SqlitePool, job: &str, run: &str) {
+    sqlx::query(
+        "INSERT INTO cron_runs(id, job_id, status, started_at, output) VALUES(?, ?, 'running', '2026-12-29T00:00:00Z', '')",
+    )
+    .bind(run)
+    .bind(job)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn pane_of(pool: &SqlitePool, run: &str) -> (Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as("SELECT pane_session, pane_state, pane_cwd FROM cron_runs WHERE id = ?")
+        .bind(run)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn finish(pool: &SqlitePool, run: &str, status: &str) {
+    sqlx::query("UPDATE cron_runs SET status = ? WHERE id = ?")
+        .bind(status)
+        .bind(run)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+fn turn<'a>(run: Option<&'a str>, cwd: &'a std::path::Path) -> JobTurn<'a> {
+    JobTurn {
+        job_id: "digest",
+        run_id: run,
+        prompt: "report",
+        model: None,
+        toolsets: &[],
+        cwd: Some(cwd),
+        timeout: None,
+    }
+}
+
+fn finished(text: &str) -> TurnOutcome {
+    TurnOutcome::Finished {
+        text: text.to_owned(),
+        truncated: false,
+        usage: Some(11),
+    }
+}
+
+/// The turn's result is answered as soon as the work is handed over.
+fn answer_with(host: &FakeHost, run: &str, outcome: TurnOutcome) {
+    host.state().results.insert(run.to_owned(), outcome);
+}
+
+#[tokio::test]
+async fn a_job_runs_in_a_job_pane_of_its_folder_with_the_vault_off() {
+    let s = setup("omo-compatible").await;
+    add_run(&s.pool, "digest", "run-1").await;
+    answer_with(&s.host, "run-1", finished("all good"));
+    let text = run_job(&s.pool, &s.launcher, &turn(Some("run-1"), &s.dir.0), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(text.starts_with("all good"), "{text}");
+    let launch = s.host.state().launches[0].clone();
+    assert_eq!(launch.role, PaneRole::Job);
+    assert!(!launch.vault);
+    assert_eq!(launch.memory, AgentMemory::Folder);
+    assert_eq!(launch.title, "digest", "the pane is named after the job");
+    assert!(launch.args.is_empty());
+    assert_eq!(launch.cwd, s.dir.0.to_string_lossy());
+    assert_eq!(launch.launch_request, worker::launch_request("run-1"));
+    assert!(launch.permission.is_some());
+    let handed = s.host.state().handed.clone();
+    assert_eq!(handed[0].1, "run-1", "the run id is the request id");
+    let (session, state, cwd) = pane_of(&s.pool, "run-1").await;
+    assert_eq!(session.as_deref(), Some(handed[0].0.as_str()));
+    assert_eq!(state.as_deref(), Some("open"), "the pane is settled after the result is stored");
+    assert_eq!(cwd.as_deref(), Some(&*s.dir.0.to_string_lossy()));
+}
+
+#[tokio::test]
+async fn a_failed_turn_fails_the_run_with_its_reason() {
+    let s = setup("omo-compatible").await;
+    add_run(&s.pool, "digest", "run-1").await;
+    let failed = TurnOutcome::Failed {
+        code: "TOOL_FAILED".to_owned(),
+        message: "the build broke".to_owned(),
+    };
+    answer_with(&s.host, "run-1", failed);
+    let error = run_job(&s.pool, &s.launcher, &turn(Some("run-1"), &s.dir.0), Duration::from_secs(60))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("TOOL_FAILED: the build broke"), "{error}");
+}
+
+#[tokio::test]
+async fn a_turn_past_the_jobs_ceiling_is_interrupted_and_fails() {
+    let s = setup("omo-compatible").await;
+    add_run(&s.pool, "digest", "run-1").await;
+    let error = run_job(&s.pool, &s.launcher, &turn(Some("run-1"), &s.dir.0), Duration::from_millis(50))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(TURN_TIMED_OUT_TEXT), "{error}");
+    let state = s.host.state();
+    assert_eq!(state.interrupts.len(), 1);
+    assert_eq!(state.interrupts[0].1, "run-1:stop");
+}
+
+#[tokio::test]
+async fn a_succeeded_run_closes_its_pane_and_a_failed_one_keeps_it() {
+    let s = setup("omo-compatible").await;
+    for (run, status, kept) in [("run-ok", "succeeded", "closed"), ("run-bad", "failed", "kept")] {
+        add_run(&s.pool, "digest", run).await;
+        answer_with(&s.host, run, finished("x"));
+        run_job(&s.pool, &s.launcher, &turn(Some(run), &s.dir.0), Duration::from_secs(60))
+            .await
+            .unwrap();
+        finish(&s.pool, run, status).await;
+        settle_job_pane(&s.pool, Some(&s.launcher), run).await.unwrap();
+        assert_eq!(pane_of(&s.pool, run).await.1.as_deref(), Some(kept), "{run}");
+    }
+    assert_eq!(s.host.state().closed.len(), 1);
+}
+
+#[tokio::test]
+async fn the_next_run_waits_while_an_earlier_one_still_works_in_its_pane() {
+    let s = setup("omo-compatible").await;
+    add_run(&s.pool, "digest", "run-1").await;
+    let error = run_job(&s.pool, &s.launcher, &turn(Some("run-1"), &s.dir.0), Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().starts_with(JOB_HELD));
+    finish(&s.pool, "run-1", "failed").await;
+    sqlx::query("UPDATE cron_runs SET pane_state = 'kept' WHERE id = 'run-1'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let session = pane_of(&s.pool, "run-1").await.0.unwrap();
+    s.host.state().panes.get_mut(&session).unwrap().activity = PaneActivity::Working;
+
+    add_run(&s.pool, "digest", "run-2").await;
+    let error = run_job(&s.pool, &s.launcher, &turn(Some("run-2"), &s.dir.0), Duration::from_secs(60))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(JOB_HELD) && error.contains(&session), "{error}");
+    assert_eq!(s.host.state().launches.len(), 1, "no second pane");
+
+    s.host.state().panes.get_mut(&session).unwrap().activity = PaneActivity::Idle;
+    answer_with(&s.host, "run-2", finished("done"));
+    run_job(&s.pool, &s.launcher, &turn(Some("run-2"), &s.dir.0), Duration::from_secs(60))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_interrupts_a_recovered_run_and_reconciles_its_pane() {
+    let s = setup("omo-compatible").await;
+    add_run(&s.pool, "digest", "run-1").await;
+    add_run(&s.pool, "digest", "run-2").await;
+    for run in ["run-1", "run-2"] {
+        answer_with(&s.host, run, finished("x"));
+        run_job(&s.pool, &s.launcher, &turn(Some(run), &s.dir.0), Duration::from_secs(60))
+            .await
+            .unwrap();
+    }
+    // run-1 was failed by a recovery while its turn may run; run-2 stored its result but the
+    // process ended before its pane was settled.
+    finish(&s.pool, "run-1", "failed").await;
+    let failed = interrupt_job_panes(&s.pool, Some(&s.launcher), &["run-1".to_owned()]).await.unwrap();
+    assert!(failed.is_empty());
+    assert_eq!(pane_of(&s.pool, "run-1").await.1.as_deref(), Some("kept"));
+    assert_eq!(s.host.state().interrupts[0].1, "run-1:stop");
+
+    finish(&s.pool, "run-2", "succeeded").await;
+    reconcile_job_panes(&s.pool, &s.launcher).await.unwrap();
+    assert_eq!(pane_of(&s.pool, "run-2").await.1.as_deref(), Some("closed"));
+}
+
+#[tokio::test]
+async fn a_job_whose_tools_the_agent_cannot_be_limited_to_is_refused_before_any_pane() {
+    let s = setup("omo-compatible").await;
+    let tools = ["no-such-toolset".to_owned()];
+    let job = JobTurn {
+        toolsets: &tools,
+        ..turn(None, &s.dir.0)
+    };
+    let error = run_job(&s.pool, &s.launcher, &job, Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().starts_with(JOB_REFUSED), "{error}");
+    assert!(s.host.state().launches.is_empty());
+}
+
+#[tokio::test]
+async fn an_unproven_agent_is_refused_and_an_exhausted_quota_holds_the_job() {
+    let s = setup("no-such-harness").await;
+    let error = run_job(&s.pool, &s.launcher, &turn(None, &s.dir.0), Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().starts_with(JOB_REFUSED), "{error}");
+
+    let s = setup("omo-compatible").await;
+    crate::supervisor::usage_limits::use_up_today(&s.pool).await;
+    let error = run_job(&s.pool, &s.launcher, &turn(None, &s.dir.0), Duration::from_secs(60))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with(JOB_HELD) && error.contains("usage limit"), "{error}");
+    assert!(s.host.state().launches.is_empty());
+}

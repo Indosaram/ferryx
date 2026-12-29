@@ -45,7 +45,7 @@ fn driver(split: &Split, host: &Arc<PassingReviewer>) -> Driver {
     Driver::new(
         split.pool.clone(),
         Arc::clone(&split.rt),
-        Some(host.clone()),
+        Some(split.workers(host.clone())),
     )
 }
 
@@ -585,7 +585,7 @@ fn held(split: &Split) -> (Driver, mpsc::UnboundedReceiver<mpsc::Sender<RunEvent
     let driver = Driver::new(
         split.pool.clone(),
         Arc::clone(&split.rt),
-        Some(Arc::new(HeldReviewer { asked })),
+        Some(split.workers(Arc::new(HeldReviewer { asked }))),
     );
     (driver, requests)
 }
@@ -772,11 +772,13 @@ async fn a_repair_goal_checks_the_admitted_script_of_the_goal_it_repairs() {
 /// Runs the repair goal through the run queue until no harness is left to try.
 async fn fail_repair(split: &Split, repair_id: &str) {
     let (ended_tx, mut ended) = mpsc::unbounded_channel();
+    let workers = split.workers(Arc::new(BrokenHost));
     let mut queue = RunQueue::new(
         split.pool.clone(),
         Arc::clone(&split.rt),
-        Arc::new(BrokenHost),
-    );
+        Arc::clone(&workers.host),
+    )
+    .with_panes(workers.launcher().expect("the split's panes"));
     queue.ended = Some(ended_tx);
     let dispatcher = Dispatcher::new(
         split.pool.clone(),
