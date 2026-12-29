@@ -114,6 +114,13 @@ export function resetSupervisorChatPlacesForTest(): void {
   lastSession.clear();
 }
 
+/** The list row's status: the state, and for a session that does not run, the holder's reason. */
+export function sessionReasonText(session: SupervisorSession, language: "en" | "ko"): string {
+  const status = sessionStatusText(session, language);
+  const reason = session.state !== "live" && session.state !== "stopped" ? session.lastError?.trim() : "";
+  return reason ? `${status}: ${reason}` : status;
+}
+
 export function SupervisorChatSurface({
   client,
   variant,
@@ -341,7 +348,8 @@ export function SupervisorChatSurface({
     ...sessions.map((session) => ({
       session: session.session,
       title: session.session === DEFAULT_PANE_SESSION ? labels.supervisor : session.title,
-      status: sessionStatusText(session, language),
+      // A session that does not run says why (no agent, no owner, the start error), not only its state.
+      status: sessionReasonText(session, language),
     })),
   ];
   const touch = mobile && "min-h-11";
@@ -371,7 +379,7 @@ export function SupervisorChatSurface({
             )}
           >
             <span className="w-full truncate text-[13px]">{row.title}</span>
-            {row.status ? <span className="w-full truncate text-[11px] text-chat-foreground-tertiary">{row.status}</span> : null}
+            {row.status ? <span title={row.status} className="w-full truncate text-[11px] text-chat-foreground-tertiary">{row.status}</span> : null}
           </button>
         </li>
       ))}
