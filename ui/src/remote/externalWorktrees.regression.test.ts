@@ -206,7 +206,8 @@ describe("external worktrees & remote chat regression contracts", () => {
       worktree: null,
       worktreePath: "/repo/ferryx-wt/lane-1",
       cols: 80,
-      rows: 24,
+      // An agent's chat gets a tall screen, so its questions are not cut off.
+      rows: 60,
       inheritFromSessionId: null,
       cwdRelative: null,
       startup: {

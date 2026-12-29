@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { SidebarModel, SidebarWorktreeNode } from "../../components/sidebar/sidebarModel";
-import { checkoutBadges } from "./checkoutBadges";
+import { checkoutBadges, checkoutProjectLabel } from "./checkoutBadges";
 
 const node = (patch: Partial<SidebarWorktreeNode>): SidebarWorktreeNode => ({
   key: "k",
@@ -19,6 +19,19 @@ const node = (patch: Partial<SidebarWorktreeNode>): SidebarWorktreeNode => ({
 });
 
 const model = (...worktrees: SidebarWorktreeNode[]) => ({ projects: [{ worktrees }] }) as unknown as SidebarModel;
+
+describe("checkoutProjectLabel", () => {
+  const id = `project-${"0a".repeat(16)}`;
+  const rows = { projects: [{ label: "openpeach", members: [{ workspaceId: id }], worktrees: [] }] } as unknown as SidebarModel;
+
+  it("names a project by its sidebar label and never by an opaque id", () => {
+    expect(checkoutProjectLabel(rows, id)).toBe("openpeach");
+    const unnamed = { projects: [{ label: id, members: [{ workspaceId: id }], worktrees: [node({ path: "/code/openpeach" })] }] } as unknown as SidebarModel;
+    expect(checkoutProjectLabel(unnamed, id)).toBe("openpeach");
+    expect(checkoutProjectLabel(null, id)).toBeNull();
+    expect(checkoutProjectLabel(null, "ferryx")).toBe("ferryx");
+  });
+});
 
 describe("checkoutBadges", () => {
   it("reads the branch and pull request of the open worktree only", () => {

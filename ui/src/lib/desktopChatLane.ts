@@ -72,7 +72,7 @@ import {
 } from "./desktopChat";
 import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
-import { chatHostRefusalOf, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
+import { CHAT_NO_AGENT, CHAT_NO_READER, chatHostRefusalOf, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
   ReferenceFileError,
   stageReferenceChatFile,
@@ -108,7 +108,7 @@ export interface DesktopChatLane {
   readonly stagedFiles: readonly ReferenceFileReceipt[];
   readonly attaching: boolean;
   readonly attachError: ReferenceFileError | null;
-  readonly attachFiles: (files: readonly File[], caret: number) => Promise<void>;
+  readonly attachFiles: (files: readonly File[]) => Promise<void>;
   /**
    * Stage files for a prompt's answer field (G6's `ReferencePromptCard.onAttachAnswerFiles`).
    * Nothing here touches the draft or the composer's staged files: an answer set is the card's
@@ -179,6 +179,8 @@ interface PendingEcho {
   readonly text: string;
   readonly baseline: number;
   readonly at: number;
+  /** The host took it; the echo stays until a transcript turn replaces it. */
+  readonly sent: boolean;
 }
 
 interface LaneState {
@@ -282,6 +284,7 @@ function sameHistoryPage(previous: ReferenceHistoryPage | null, next: ReferenceH
 }
 
 const SEND_WARNINGS = [
+  CHAT_NO_AGENT,
   DESKTOP_CHAT_SEND_FAILED,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_VIEW_ONLY,
@@ -360,7 +363,7 @@ export function useDesktopChat({
   const laneRef = useRef<Lane>({ key: targetKey, controller: new AbortController(), reading: false });
   const stopInFlightRef = useRef(new Set<string>());
   const controlFlightRef = useRef<string | null>(null);
-  const controlUnknownRef = useRef(new Set<string>());
+  const controlUnknownRef = useRef(new Map<string, string>());
   const payloadFlightRef = useRef<string | null>(null);
   const followUpIdleClockRef = useRef<FollowUpIdleClock>(INITIAL_IDLE_CLOCK);
   const followUpIdleConsumedRef = useRef(0);
@@ -435,6 +438,13 @@ export function useDesktopChat({
     if (t === null || lane.reading) return;
     const key = referenceTargetKey(t);
     if (lane.key !== key) return;
+    // The host reads a chat by its agent; a pane with none would only ever be refused.
+    if (registryRef.current === null) {
+      patch(key, (prev) => prev.warnings.includes(CHAT_NO_READER)
+        ? prev
+        : { ...prev, warnings: withWarning(prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED), CHAT_NO_READER) });
+      return;
+    }
     lane.reading = true;
     const signal = lane.controller.signal;
     const request = { target: t, registryId: registryRef.current };
@@ -459,7 +469,9 @@ export function useDesktopChat({
         }
       }
       patch(key, (prev) => {
-        let next: LaneState = prev;
+        let next: LaneState = prev.warnings.includes(CHAT_NO_READER)
+          ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== CHAT_NO_READER) }
+          : prev;
         if (history.ok) {
           const page = history.data;
           const sameGeneration = prev.page === null || prev.page.generation === page.generation;
@@ -496,6 +508,17 @@ export function useDesktopChat({
           const refusal = chatHostRefusalOf(history);
           if (refusal !== null) {
             if (!sameChatHostRefusal(next.hostRefusal, refusal)) next = { ...next, hostRefusal: refusal };
+          } else if (history.code === "NOT_FOUND" && prev.page === null) {
+            // The agent has written no conversation yet; its first message starts one.
+            if (next.warnings.includes(DESKTOP_CHAT_REFRESH_FAILED) || prev.conflictWarning !== null) {
+              next = {
+                ...next,
+                warnings: next.warnings.filter(
+                  (warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED && warning !== prev.conflictWarning,
+                ),
+                conflictWarning: null,
+              };
+            }
           } else if (history.code === "CONTROL_CONFLICT" && history.message.trim().length > 0) {
             const conflictMessage = history.message.trim();
             const baseWarnings = next.warnings.filter(
@@ -520,7 +543,10 @@ export function useDesktopChat({
           const promptWithStatus = prompt === null || promptRead.data.answerStatus == null
             ? prompt
             : { ...prompt, answerStatus: promptRead.data.answerStatus };
-          const moved = promptWithStatus?.id !== prev.prompt?.id || screenRevision !== prev.screenRevision;
+          // The id names the card. A timer beside it moves only the screen revision, which must not
+          // take the reader's picks away.
+          const newCard = promptWithStatus?.id !== prev.prompt?.id;
+          const moved = newCard || screenRevision !== prev.screenRevision;
           if (promptWithStatus === null || screenRevision === null) {
             if (
               !next.promptKnown ||
@@ -537,7 +563,7 @@ export function useDesktopChat({
               prompt: promptWithStatus,
               promptKnown: true,
               screenRevision,
-              promptGeneration: moved ? prev.promptGeneration + 1 : prev.promptGeneration,
+              promptGeneration: newCard ? prev.promptGeneration + 1 : prev.promptGeneration,
               typedAnswer: promptWithStatus.id === prev.prompt?.id ? prev.typedAnswer : null,
             };
           }
@@ -644,7 +670,7 @@ export function useDesktopChat({
     }
   }, [patch]);
 
-  const attachFiles = useCallback(async (files: readonly File[], caret: number): Promise<void> => {
+  const attachFiles = useCallback(async (files: readonly File[]): Promise<void> => {
     const t = targetRef.current;
     if (t === null || exitedRef.current || files.length === 0) return;
     const key = referenceTargetKey(t);
@@ -666,7 +692,7 @@ export function useDesktopChat({
     patch(key, (prev) => ({ ...prev, attaching: true, attachError: null }));
     const signal = laneRef.current.controller.signal;
     const staged = [...stateRef.current.stagedFiles];
-    let at = caret;
+    let at = 0;
     try {
       for (const file of files) {
         const receipt = await stageReferenceChatFile({ transport: staging.transport }, t, file, signal, {
@@ -707,7 +733,7 @@ export function useDesktopChat({
       if (!await staging.transport.remove(t.target, attachmentId)) {
         throw new ReferenceFileError("TIMEOUT", "The host did not confirm file removal.");
       }
-      referenceDrafts.set(t, referenceDrafts.read(t).text.split(receipt.mentionText.trimEnd()).join(""));
+      referenceDrafts.set(t, referenceDrafts.read(t).text.split(receipt.mentionText).join(""));
       revokePreviewRef.current(attachmentId);
       patch(key, (prev) => ({ ...prev, stagedFiles: prev.stagedFiles.filter((entry) => entry !== receipt), attachError: null }));
     } catch (error) {
@@ -759,8 +785,13 @@ export function useDesktopChat({
       text,
       baseline: desktopChatUserTextCount(turns, text),
       at: Date.now(),
+      sent: false,
     };
-    patch(key, (prev) => ({ ...prev, pending: [...prev.pending, echo] }));
+    patch(key, (prev) => ({
+      ...prev,
+      pending: [...prev.pending, echo],
+      controlNotice: prev.controlNotice?.status === "applied" ? null : prev.controlNotice,
+    }));
     // Files already live on the owning host. Editable path mentions travel in text;
     // attachmentIds is intentionally empty, never an unfinished upload-id lane.
     const outcome = await desktopChatMutate(() =>
@@ -778,6 +809,7 @@ export function useDesktopChat({
         referenceDrafts.end(t, text);
       }
       patch(key, (prev) => ({ ...prev,
+        pending: prev.pending.map((entry) => (entry.id === echo.id ? { ...entry, sent: true } : entry)),
         stagedFiles: prev.stagedFiles.filter((entry) => !text.includes(entry.mentionText.trimEnd())),
         warnings: prev.warnings.filter((warning) => !SEND_WARNINGS.includes(warning) && warning !== QUEUED_OUTCOME_UNKNOWN),
       }));
@@ -795,7 +827,9 @@ export function useDesktopChat({
         ? QUEUED_OUTCOME_UNKNOWN
         : outcome.code === "FORBIDDEN"
           ? DESKTOP_CHAT_VIEW_ONLY
-          : DESKTOP_CHAT_SEND_FAILED;
+          : chatRefusedWithoutAgent(outcome)
+            ? CHAT_NO_AGENT
+            : DESKTOP_CHAT_SEND_FAILED;
       patch(key, (prev) => ({
         ...prev,
         pending: prev.pending.filter((entry) => entry.id !== echo.id),
@@ -809,7 +843,13 @@ export function useDesktopChat({
     else referenceDrafts.end(t, text);
     clearQueueBusy(t);
     const refusal =
-      outcome.code === "FORBIDDEN" ? DESKTOP_CHAT_VIEW_ONLY : unknown ? DESKTOP_CHAT_OUTCOME_UNKNOWN : DESKTOP_CHAT_SEND_FAILED;
+      outcome.code === "FORBIDDEN"
+        ? DESKTOP_CHAT_VIEW_ONLY
+        : unknown
+          ? DESKTOP_CHAT_OUTCOME_UNKNOWN
+          : chatRefusedWithoutAgent(outcome)
+            ? CHAT_NO_AGENT
+            : DESKTOP_CHAT_SEND_FAILED;
     patch(key, (prev) => ({
       ...prev,
       pending: prev.pending.filter((entry) => entry.id !== echo.id),
@@ -835,8 +875,7 @@ export function useDesktopChat({
     const stillThisCard =
       isCurrent(key) &&
       latest.promptGeneration === generation &&
-      latest.prompt?.id === payload.promptId &&
-      latest.screenRevision === payload.screenRevision;
+      latest.prompt?.id === payload.promptId;
     if (!outcome.ok) {
       if (stillThisCard) {
         const message = userFacingError({ code: outcome.code }, { action: "send your answer" });
@@ -1072,7 +1111,8 @@ export function useDesktopChat({
       return;
     }
     const holdKey = `${key}\u0000${change.controlId}`;
-    if (controlUnknownRef.current.has(holdKey)) {
+    // Only the unconfirmed value is held: choosing another one is a new decision.
+    if (controlUnknownRef.current.get(holdKey) === change.valueId) {
       patch(key, (prev) => ({
         ...prev,
         controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
@@ -1107,7 +1147,7 @@ export function useDesktopChat({
       if (!outcome.ok) {
         const unknown = referenceIsOutcomeUnknown(outcome.code) || outcome.code === "TIMEOUT";
         if (unknown) {
-          controlUnknownRef.current.add(holdKey);
+          controlUnknownRef.current.set(holdKey, change.valueId);
           patch(key, (prev) => ({
             ...prev,
             controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
@@ -1126,7 +1166,7 @@ export function useDesktopChat({
           ? classifyReferenceControlResponse(200, { ok: true, data: outcome.data }, requestId)
           : { status: "applied" as const, requestId };
       if (classified.status === "unknown") {
-        controlUnknownRef.current.add(holdKey);
+        controlUnknownRef.current.set(holdKey, change.valueId);
         patch(key, (prev) => ({
           ...prev,
           controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
@@ -1256,7 +1296,7 @@ export function useDesktopChat({
       role: "user",
       content: echo.text,
       timestamp: echo.at,
-      pending: true,
+      pending: !echo.sent,
     }));
     return desktopChatUniqueIds([...turns, ...echoes]);
   }, [live.older, live.page, live.pending]);

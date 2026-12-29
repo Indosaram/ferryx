@@ -464,7 +464,10 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
         return true;
       });
       const hosts = validViews.map(endpoint);
-      if (request !== refreshRequest || started !== revision) return;
+      if (request !== refreshRequest) return;
+      // A host that changed while the list was read makes this answer old, not unneeded: at startup
+      // nothing else asks again, and every paired project would stay switched off.
+      if (started !== revision) return refresh();
       for (const v of validViews) {
         fencedGenerations.set(v.hostId, BigInt(v.generation));
         const revokedGen = revokedGenerations.get(v.hostId);
@@ -476,7 +479,8 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
       store.setHosts(hosts);
       store.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true }));
     } catch {
-      if (request === refreshRequest && started === revision) {
+      // Only "unavailable" is asked again on focus, so a first read that fails must always say so.
+      if (request === refreshRequest && (started === revision || store.getState().nativeStatus !== "ready")) {
         unavailable();
         recordInventoryUnavailable(failingOp, failureError);
       }

@@ -321,6 +321,13 @@ async function openTerminalMode(): Promise<void> {
   });
 }
 
+/** Every draft kept in storage: a staged file's mention is held there, not shown in the box. */
+function savedDrafts(): string[] {
+  return Object.keys(localStorage)
+    .filter((key) => key.startsWith("ferryx.referenceChat.draft:"))
+    .map((key) => localStorage.getItem(key) ?? "");
+}
+
 describe("reference chat lane (task 12)", () => {
   let originalInnerWidth: number;
 
@@ -794,6 +801,42 @@ describe("reference chat lane (task 12)", () => {
     expect(body.params.answer).toEqual({ optionIndex: 0 });
   });
 
+  it("QA-05: an answer names the conversation its card was read from", async () => {
+    setWidth(390);
+    const harness = installFetch({
+      sessions: () => [
+        { sessionId: SESSION_ID, daemonEpoch: DAEMON_EPOCH, running: true, providerSession: { key: "session_id", id: "agent-42" } },
+      ],
+      prompt: () => ({
+        prompt: {
+          promptId: "prompt-1",
+          agent: "claude",
+          kind: "approval",
+          title: "Run the tests?",
+          question: "Run the tests?",
+          options: [{ label: "Yes, proceed (y)" }, { label: "No (n)" }],
+          multiSelect: false,
+        },
+        screenRevision: "rev-7",
+        cols: 80,
+        rows: 24,
+      }),
+    });
+    render(<RemoteApp />);
+    await waitFor(() => {
+      expect(
+        harness.calls.some((call) => call.url.includes("/prompt?") && call.url.includes("providerSessionId=agent-42")),
+      ).toBe(true);
+    });
+    const card = await screen.findByTestId("reference-prompt-card");
+    await act(async () => {
+      fireEvent.click(within(card).getByRole("button", { name: /Yes, proceed/ }));
+    });
+
+    const answer = harness.calls.find((call) => call.url.includes("/answer"));
+    expect((answer!.body as { providerSessionId?: string }).providerSessionId).toBe("agent-42");
+  });
+
   it("QA-04: text a prompt cannot take is held, not sent and not dropped", async () => {
     setWidth(390);
     const prompt = {
@@ -867,7 +910,7 @@ describe("reference chat lane (task 12)", () => {
     expect(screen.queryByTestId("chat-composer-warning")).not.toBeInTheDocument();
   });
 
-  it("QA-07: a staged file becomes an editable mention through /files", async () => {
+  it("QA-07: a staged file becomes a mention in the saved draft through /files", async () => {
     setWidth(390);
     const harness = installFetch();
     // Readiness, subscribed BEFORE the render so no request can be missed and awaited BEFORE the
@@ -906,7 +949,7 @@ describe("reference chat lane (task 12)", () => {
     expect(body.params.mediaType).toBe("text/plain");
     expect(body.params.sizeBytes).toBe(3);
     await waitFor(() => {
-      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("@notes.txt ");
+      expect(savedDrafts().some((text) => text.includes("@notes.txt"))).toBe(true);
     });
     expect(screen.getByTestId("attachment-preview-att-1")).toBeInTheDocument();
   });
@@ -1915,7 +1958,7 @@ describe("reference chat lane review fixes", () => {
       await laneReady();
       await stageNotes();
       await screen.findByTestId("attachment-preview-att-1");
-      expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toContain("@notes.txt");
+      await waitFor(() => { expect(savedDrafts().some((text) => text.includes("@notes.txt"))).toBe(true); });
 
       moveTransportBase();
       // The same identity answers on the new base, and the lane reads its page there again.
@@ -1926,7 +1969,7 @@ describe("reference chat lane review fixes", () => {
 
       expect(calls.filter((call) => call.method === "DELETE" && call.url.includes("/files/"))).toEqual([]);
       expect(screen.getByTestId("attachment-preview-att-1")).toBeInTheDocument();
-      expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toContain("@notes.txt");
+      expect(savedDrafts().some((text) => text.includes("@notes.txt"))).toBe(true);
     } finally {
       remoteHostStore.reset();
     }
@@ -2439,7 +2482,7 @@ describe("reference chat lane review fixes", () => {
     });
     await drainSettledResponses();
 
-    expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).not.toContain("@notes.txt");
+    expect(savedDrafts().some((text) => text.includes("@notes.txt"))).toBe(false);
     expect(screen.queryByTestId(/^attachment-preview-/)).not.toBeInTheDocument();
   });
 
@@ -2880,12 +2923,14 @@ describe("reference chat lane review fixes", () => {
       screenRevision: revision,
     });
     let current: Record<string, unknown> = customPrompt("A", "rev-A");
+    // The id names the card: a new screen revision around it is the same card.
+    const changed = replacement !== "same-occurrence" && replacement !== "same-id-new-revision";
     let polling = false;
     let completed = false;
     const calls = installLane(({ url }) => {
       if (url.includes("/prompt")) {
         if (polling) promptRead.resolve();
-        return jsonResponse(completed && replacement === "same-occurrence" && result === "accepted"
+        return jsonResponse(completed && !changed && result === "accepted"
           ? { prompt: null, screenRevision: null }
           : current);
       }
@@ -2935,11 +2980,11 @@ describe("reference chat lane review fixes", () => {
       params: { promptId: "A", screenRevision: "rev-A" },
     });
 
-    const changed = replacement !== "same-occurrence";
     const recurring = replacement === "A-B-A" || replacement === "A-null-A";
     if (changed) current = replacement === "A-null-A"
       ? { prompt: null, screenRevision: null }
-      : customPrompt(replacement === "different-id" || replacement === "A-B-A" ? "B" : "A", "rev-B");
+      : customPrompt("B", "rev-B");
+    else if (replacement === "same-id-new-revision") current = { ...current, screenRevision: "rev-B" };
     const published = whenState(() => changed
       ? replacement === "A-null-A"
         ? screen.queryByTestId("reference-prompt-card") === null
@@ -2984,6 +3029,7 @@ describe("reference chat lane review fixes", () => {
     });
     if (settled) await settled;
     if (!changed) {
+      expect(card).toBe(firstCard);
       if (result === "accepted") expect(screen.queryByTestId("reference-prompt-card")).not.toBeInTheDocument();
       else {
         expect(screen.getByTestId("reference-prompt-card")).toBe(card);
@@ -3076,6 +3122,47 @@ describe("reference chat lane review fixes", () => {
     expect(screen.getByTestId("reference-prompt-confirm")).toBeInTheDocument();
   });
 
+  it("a message sent before the agent has a conversation on record stays on screen", async () => {
+    setWidth(390);
+    let afterSend: ReturnType<typeof deferred<void>> | null = null;
+    installLane((call) => {
+      if (call.url.includes("/submit")) {
+        afterSend = deferred<void>();
+        return undefined;
+      }
+      if (!call.url.includes("/history")) return undefined;
+      afterSend?.resolve();
+      return jsonResponse({ error: { code: "NOT_FOUND", message: "nothing identifies a transcript" } }, false, 404);
+    });
+    render(<RemoteApp />);
+    expect(await screen.findByText(/No conversation in this terminal yet/)).toBeInTheDocument();
+    fireEvent.change(await screen.findByTestId("chat-composer-textarea"), { target: { value: "first message" } });
+    await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
+    await waitFor(() => expect(afterSend).not.toBeNull());
+    // The next history read is refused again; it must not take the message with it.
+    await act(async () => { window.dispatchEvent(new Event("focus")); document.dispatchEvent(new Event("visibilitychange")); });
+    await act(async () => { await afterSend!.promise; });
+    await drainSettledResponses();
+    expect(screen.getByText("first message")).toBeInTheDocument();
+  });
+
+  it("a starting agent's first conflicting read stays quiet and a repeated one is shown", async () => {
+    setWidth(390);
+    let reads = 0;
+    installLane((call) => {
+      if (!call.url.includes("/history")) return undefined;
+      reads += 1;
+      return jsonResponse({ error: { code: "CONTROL_CONFLICT", message: "another live session shares this pane's cwd" } }, false, 409);
+    });
+    render(<RemoteApp />);
+    await screen.findByTestId("chat-composer-textarea");
+    await waitFor(() => expect(reads).toBe(1));
+    await drainSettledResponses();
+    expect(screen.queryByText(/Couldn't load this chat yet/)).not.toBeInTheDocument();
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(await screen.findByText(/Couldn't load this chat yet/)).toBeInTheDocument();
+  });
+
   it("ui-workspace-wiring-r5-1: a pane switch that releases staged files also drops their mentions from the pane's draft", async () => {
     // The desktop follows the pick and says so, so each switch confirms on its own event instead
     // of holding the picker until the confirmation timeout releases it.
@@ -3113,7 +3200,7 @@ describe("reference chat lane review fixes", () => {
     await stageNotes();
     await screen.findByTestId("attachment-preview-att-1");
     await waitFor(() => {
-      expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("@notes.txt ");
+      expect(savedDrafts().some((text) => text.includes("@notes.txt"))).toBe(true);
     });
 
     await switchToSecondTab();
@@ -3463,8 +3550,9 @@ describe("reference chat lane review fixes", () => {
     const registry = r26Registry();
     await r26Open();
     await r26Stage("held.txt");
-    const text = `review ${r26Receipt("held.txt").mentionText}`.trimEnd();
-    await r26Hold(text);
+    // The staged file's mention is not in the box; it goes out ahead of what was typed.
+    const text = `${r26Receipt("held.txt").mentionText}review`;
+    await r26Hold("review");
     await r26Stage("unheld.txt");
     await switchToSecondTab();
     expect(registry.bucket(SESSION_ID).has("att-held.txt")).toBe(true);
@@ -3853,14 +3941,6 @@ describe("reference chat lane review fixes", () => {
       if (call.url.includes("/files") && call.method === "GET") return jsonResponse({ ok: true, data: { files: [] }, requestId: "r6" });
       return desktop(call);
     });
-    const savedDrafts = (): string[] => {
-      const values: string[] = [];
-      for (let index = 0; index < localStorage.length; index += 1) {
-        const key = localStorage.key(index);
-        if (key?.startsWith("ferryx.referenceChat.draft:")) values.push(localStorage.getItem(key) ?? "");
-      }
-      return values;
-    };
     render(<RemoteApp />);
     await laneReady();
     await stageNotes();
@@ -4781,7 +4861,8 @@ describe("reference chat lane review fixes", () => {
     await laneReady();
     const pickModel = async (valueId: string) => {
       fireEvent.click(await screen.findByTestId("composer-model-pill"));
-      fireEvent.click(await screen.findByTestId(`composer-model-control-option-${valueId}`));
+      const row = await waitFor(() => document.querySelector(`[data-model-id="${valueId}"] [data-model-row]`)!);
+      fireEvent.click(row);
     };
     const seen = posted.promise;
     await pickModel("opus");
@@ -4817,7 +4898,7 @@ describe("reference chat lane review fixes", () => {
     await laneReady();
     const seen = posted.promise;
     fireEvent.click(await screen.findByTestId("composer-model-pill"));
-    fireEvent.click(await screen.findByTestId("composer-model-control-option-opus"));
+    fireEvent.click(await waitFor(() => document.querySelector('[data-model-id="opus"] [data-model-row]')!));
     await seen;
     expect(await screen.findByTestId("composer-control-notice")).toHaveAttribute("data-status", status);
     expect(calls.filter((call) => call.method === "POST" && call.url.includes("/submit"))).toHaveLength(0);
@@ -5890,7 +5971,14 @@ describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
     fireEvent.click(within(sheet).getByRole("button", { name: "Codex default" }));
 
     expect(localStorage.getItem("ferryx.mobile.preferredHarness.v1")).toBe("codex");
-    expect(harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST")).toHaveLength(0);
+    const starts = () => harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST");
+    expect(starts()).toHaveLength(0);
+
+    // The open chat keeps its agent, so the choice is confirmed and can be started from there.
+    const notice = (await screen.findByText("Your next chat uses Codex")).closest<HTMLElement>("[data-sonner-toast]")!;
+    fireEvent.click(within(notice).getByRole("button", { name: "New chat" }));
+    await waitFor(() => expect(starts()).toHaveLength(1));
+    expect(JSON.stringify(starts()[0].body)).toContain("codex");
   });
 
   it("preserves and delivers the queued first message when POST /api/v1/sessions returns a fresher epoch than cached capabilities", async () => {

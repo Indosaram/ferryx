@@ -606,6 +606,22 @@ impl ReferenceHistoryCursor {
     }
 }
 
+/// The model and effort a transcript says its session runs at, spelled as the composer offers them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceSessionSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl ReferenceSessionSelection {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.effort.is_none()
+    }
+}
+
 /// One page of conversation, plus the identity the client fences it with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -626,6 +642,9 @@ pub struct ReferenceHistoryPage {
     /// Rev3 composer controls for this target. Absent hides every composer control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer: Option<ReferenceComposerCapabilities>,
+    /// What the composer controls stand at. Read by the host when it fills `composer`, never sent.
+    #[serde(skip)]
+    pub selection: ReferenceSessionSelection,
 }
 
 impl ReferenceHistoryPage {
@@ -798,6 +817,10 @@ pub enum ReferenceHistoryDeltaResponse {
         turns: Vec<ReferenceTurn>,
         next_anchor: ReferenceHistoryAnchor,
         tail_open: bool,
+        /// Where the composer controls stand now; a delta carries no `composer`, so without this
+        /// a client would keep showing the model the session ran before a change.
+        #[serde(default, skip_serializing_if = "ReferenceSessionSelection::is_empty")]
+        selection: ReferenceSessionSelection,
     },
     Reset {
         reason: ReferenceHistoryResetReason,
@@ -1260,6 +1283,7 @@ mod tests {
             unavailable_reason: None,
 
             composer: None,
+            selection: Default::default(),
         };
         assert!(native.is_native());
         assert_eq!(native.disclosure(), None);
@@ -1278,6 +1302,7 @@ mod tests {
             unavailable_reason: Some("no native reader".into()),
 
             composer: None,
+            selection: Default::default(),
         };
         assert!(!scrollback.is_native());
         assert_eq!(
@@ -1297,6 +1322,7 @@ mod tests {
             unavailable_reason: None,
 
             composer: None,
+            selection: Default::default(),
         };
         assert!(not_started.disclosure().is_some());
     }

@@ -17,6 +17,7 @@ export function LocalChatPane({
   active,
   visible,
   onShowTerminal,
+  onRestartPane,
   title,
   workspaceLabel,
   branchName,
@@ -26,6 +27,7 @@ export function LocalChatPane({
   continuationOffers,
   onContinueInNewPane,
   continuationHeld,
+  harnessChoices,
 }: RenderChatPaneArgs) {
   const chatSession = useMemo(() => (session.agentType || !agentType ? session : { ...session, agentType }), [session, agentType]);
   const { toolCallVisibility, announceLevel } = usePaneChatPreferences();
@@ -111,6 +113,7 @@ export function LocalChatPane({
         visible={visible}
         active={active}
         onViewTerminal={onShowTerminal}
+        onRestartPane={onRestartPane}
         identity={identity}
         transport={desktopChatIpcTransport}
         fileStaging={fileStaging}
@@ -121,6 +124,7 @@ export function LocalChatPane({
         continuationOffers={continuationOffers}
         onContinueInNewPane={onContinueInNewPane}
         continuationHeld={continuationHeld}
+        harnessChoices={harnessChoices}
         onOpenFile={handleOpenFile}
         onOpenExternal={handleOpenExternal}
         toolCallVisibility={toolCallVisibility}

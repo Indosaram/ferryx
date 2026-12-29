@@ -5,8 +5,8 @@
 // content has painted (or after a bounded timeout when a hidden webview suspends rAF), retrying
 // one failed reveal; every later call is a no-op.
 // The bootstraps that would compete with the session restore wait for this gate. A project on a
-// paired machine cannot restore before the paired inventory is read, so it asks for that part
-// itself (`requirePairedHosts`); otherwise the gate and the inventory would wait for each other.
+// paired machine needs its machine's state to restore, so it asks for the paired ones itself
+// (`requirePairedHosts`). The paired machine list never waits here: main.tsx reads it at once.
 
 import { isTauri } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
@@ -94,7 +94,7 @@ export function markStartupSettled(reason: StartupSettledReason): boolean {
   return true;
 }
 
-/** The active project is on a paired machine: read the paired inventory before startup settles. */
+/** The active project is on a paired machine: start the paired bootstraps before startup settles. */
 export function requirePairedHosts(): void {
   if (pairedHostsRequired) return;
   pairedHostsRequired = true;

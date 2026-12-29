@@ -62,6 +62,7 @@ import {
   referenceMentionFor,
   type ReferenceFileReceipt,
   type ReferenceFileStagePayload,
+  type ReferenceImageRef,
   type ReferenceSubmitOrigin,
   type ReferenceSubmitPayload,
   type ReferenceTargetRef,
@@ -229,6 +230,49 @@ export function referenceMentionPathOf(mentionText: string): string | null {
     if (referenceIsSpace(path.charCodeAt(index))) return null;
   }
   return path.length === 0 ? null : path;
+}
+
+/** Where the host stages a sent file, below the pane's working directory (`files.rs`). */
+const REFERENCE_STAGED_MENTION = /(^|\s)@\.ferryx-reference-chat-files\/([^/\s]+)\/([^/\s]+)[ \t]?/g;
+
+const STAGED_IMAGE_TYPES: Readonly<Record<string, string>> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
+/** A file sent with a message; `image` names the picture's bytes on the owning host. */
+export interface ReferenceSentFile {
+  readonly name: string;
+  readonly image?: ReferenceImageRef;
+}
+
+function sentFile(id: string, name: string): ReferenceSentFile {
+  const mediaType = STAGED_IMAGE_TYPES[name.slice(name.lastIndexOf(".") + 1).toLowerCase()];
+  return mediaType ? { name, image: { mediaType, ref: `staged:${id}/${name}` } } : { name };
+}
+
+/**
+ * A sent message as its reader wrote it: the staged-file mentions the agent receives are taken out
+ * of the text and named as files.
+ */
+export function referenceSplitStagedFiles(text: string): { text: string; files: ReferenceSentFile[] } {
+  const files: ReferenceSentFile[] = [];
+  const rest = text.replace(REFERENCE_STAGED_MENTION, (_match, before: string, id: string, name: string) => {
+    files.push(sentFile(id, name));
+    return before;
+  });
+  return files.length === 0 ? { text, files } : { text: rest.trim(), files };
+}
+
+/**
+ * The words two copies of one sent message share: an agent that takes a staged image as a file
+ * records the message without its mention.
+ */
+export function referenceSentWords(text: string): string {
+  return referenceSplitStagedFiles(text).text.trim();
 }
 
 function referenceNormalizeForCompare(path: string): string {

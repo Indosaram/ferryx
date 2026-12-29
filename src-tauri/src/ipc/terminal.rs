@@ -807,6 +807,9 @@ fn emit_terminal_exit<R: Runtime>(
 /// handover trigger). Does nothing without the runner's private barrier env.
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub fn start_qa_split_watchers(daemon_client: Arc<DaemonClient>) {
+    // The caller is the app's main thread, which is outside the runtime the watchers spawn on.
+    let runtime = tauri::async_runtime::handle();
+    let _entered = runtime.inner().enter();
     ferryx_daemon::daemon::qa_split_producers::start_watchers(daemon_client);
 }
 

@@ -34,6 +34,13 @@ export interface ComposerControlChange {
   readonly apply: ReferenceComposerModelApply | ReferenceComposerOptionApply;
 }
 
+/** Agents the model picker offers beside the one this chat runs on. */
+export interface ComposerHarnessChoices {
+  readonly others: readonly { readonly id: string; readonly label: string }[];
+  /** A running chat keeps its agent, so this opens a new chat beside it. */
+  readonly onOpen: (id: string) => void;
+}
+
 export interface ComposerControlNotice {
   readonly status: "applied" | "rejected" | "unknown" | "pending" | "picker";
   readonly message: string;
@@ -57,10 +64,10 @@ export interface MobileChatComposerProps {
   readonly onValueChange?: (text: string) => void;
   /** The owning host refused to persist the draft; the draft is still here and the user is told. */
   readonly draftUnsaved?: boolean;
-  /** Files already staged on the owning host for this target; the draft holds their mentions. */
+  /** Files already staged on the owning host for this target; the draft holds their mentions, the box shows tiles. */
   readonly attachments?: readonly ReferenceFileReceipt[];
-  /** Stage files on the owning host; caret is where the mention is inserted. */
-  readonly onAttachFiles?: (files: readonly File[], caret: number) => void;
+  /** Stage files on the owning host and put their mentions in the draft. */
+  readonly onAttachFiles?: (files: readonly File[]) => void;
   readonly showAttachments?: boolean;
   /**
    * Where a staged image's bytes can be shown. The host owns the file, so this client never
@@ -121,6 +128,10 @@ export interface MobileChatComposerProps {
    */
   readonly composerCapabilities?: ReferenceComposerCapabilities | null;
   readonly onApplyControl?: (change: ComposerControlChange) => void;
+  /** The agent this chat runs on; names the harness in the model picker. */
+  readonly agentType?: string | null;
+  /** Absent, the picker shows this chat's own agent only. */
+  readonly harnessChoices?: ComposerHarnessChoices;
   readonly controlNotice?: ComposerControlNotice | null;
   /** A change discards dictation and drops a late result. Absent is one unnamed fence. */
   readonly dictationFence?: string;

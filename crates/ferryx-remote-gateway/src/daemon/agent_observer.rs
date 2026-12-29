@@ -588,6 +588,14 @@ async fn observe_session(
                     PublishFlags { quiet_elapsed: quiet_done, heartbeat: true, interrupted: false }
                 };
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
+                if let Some(states) = sources.as_ref() {
+                    let reports_a_turn = states.current(&session_id).is_some_and(|state| {
+                        state.state == "working" && state.origin.is_provider_report()
+                    });
+                    if reports_a_turn && crate::agent_detect::screen_shows_interrupted_turn(&screen.text) {
+                        states.release_manual(&session_id);
+                    }
+                }
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
                 let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
                     .is_some_and(|state| state.origin.interrupts_turn());
@@ -924,6 +932,31 @@ mod tests {
         next_reading(&mut readings, session, AgentControlState::Working).await;
         let reading = bus.latest(session).unwrap();
         assert_eq!(reading.state_source, AgentStateSource::Provider);
+        observers.unwatch(session);
+    }
+
+    /// A stopped turn sends no end-of-turn report: the screen that says so ends it.
+    #[tokio::test]
+    async fn a_turn_stopped_on_screen_ends_the_working_report() {
+        let (terminals, bus, observers) = hub();
+        let states = Arc::new(AgentStateHub::default());
+        let session = "observer-stopped-turn";
+        terminals.output_hub().register_session(session);
+        states.publish_canonical(report(session, "working"));
+        observers.attach(
+            Arc::clone(&states),
+            Arc::new(crate::remote::machine_events::MachineEvents::new(8)),
+        );
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        let rule = "─".repeat(60);
+        let screen = format!(
+            "  ⎿  Interrupted · What should Antigravity CLI do instead?\r\n{rule}\r\n>\r\n{rule}\r\n? for shortcuts      Gemini Neon"
+        );
+        terminals.output_hub().publish(session, screen.into_bytes());
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert_eq!(states.current(session).unwrap().state, "idle");
         observers.unwatch(session);
     }
 

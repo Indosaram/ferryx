@@ -51,7 +51,8 @@ user transcript and carry no personal data.
 | `entry.display === false` / `message.display === false` | `piMessage` | `omo_pi_message` → `None` | `session-authentic.jsonl` 12 |
 | `toolCall` spellings `toolName`/`name`, `toolCallId`/`id`/`callId`, `toolInput`/`input`/`arguments` | `piMessage` | `omo_pi_message` | `session-authentic.jsonl` 3, 5 |
 | `toolResult` spellings `toolCallId`/`callId`/`id`, `output`/`content`/`result`, `isError` | `piMessage`, `piResults` | `omo_pi_message`, `omo_pi_results` | `session-authentic.jsonl` 4, 6 |
-| image block in a result (`mimeType`/`media_type`, `data`) | `piResults`, `piImageOf` | `omo_pi_results` (+ `ReferenceImageRef` when `tool_images`) | inline test |
+| image block in a result (`mimeType`/`media_type`, `data`) | `piResults`, `piImageOf` | `omo_pi_results` (+ `ReferenceImageRef` when `tool_images`, which Ferryx sets) | inline test |
+| image block in a user message | not read | `omo_user_images` | inline test |
 | `custom` + `customType: "context_clear"` | `isContextClear` | `is_omo_context_clear` | `session-context-clear.jsonl` 4 |
 | `custom_message` the runtime displays | `piNotice` | `omo_pi_notice` | `session-authentic.jsonl` 8 |
 | `<system-notice>` envelope | `piNotice` | `strip_system_notice` | `session-authentic.jsonl` 8 |

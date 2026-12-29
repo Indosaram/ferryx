@@ -489,11 +489,12 @@ export function contextName(context: Pick<RemoteContext, "workspaceId" | "worktr
 
 /**
  * The workspace as a person reads it, or null when its id is an opaque handle (an SSH-host
- * project's `ssh:<hash>`, a paired daemon's `daemon:<id>`): those are named by their checkout.
+ * project's `ssh:<hash>`, a paired daemon's `daemon:<id>`, a project registered over the gateway,
+ * `project-<hash>`): those are named by their checkout.
  */
 export function workspaceDisplayLabel(workspaceId: string | null | undefined): string | null {
   const id = workspaceId?.trim();
-  if (!id || id.startsWith("ssh:") || id.startsWith("daemon:")) return null;
+  if (!id || id.startsWith("ssh:") || id.startsWith("daemon:") || /^project-[0-9a-f]{32}$/.test(id)) return null;
   return id;
 }
 

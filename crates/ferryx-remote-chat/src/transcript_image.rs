@@ -5,22 +5,31 @@
 //! decoded bytes directly from the owning transcript bytes:
 //!
 //! - `Pi`: `pi:<callId>:<index>` on the active `/tree` branch via [`pi_transcript_image`].
-//! - `Omo` / `Omp`: `pi:<callId>:<index>` from linear `toolResult` image blocks.
+//! - `Omo` / `Omp`: `pi:<callId>:<index>` from linear `toolResult` image blocks, and
+//!   `pi:user-message/<entryId>:<index>` from the images a user pasted.
 //! - `Claude`: `<uuid>:<index>` from user `content` base64 image blocks.
 //! - `Codex`: `codex-<sha256>` from inline `data:image/...;base64,...` values in user records.
+//! - `Antigravity`: `agy:<step>:<index>` names a media file, so it is not inline: the owning host
+//!   resolves it from the transcript path with [`resolve_antigravity_transcript_image`].
+
+use std::collections::HashSet;
+use std::io::{BufRead as _, Read as _};
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::history_antigravity::parse_antigravity_image_ref;
 use crate::history_parse::{
     codex_data_image_pattern, codex_image_values, is_codex_image_ref,
     REFERENCE_CODEX_IMAGE_VALUE_LIMIT,
 };
-use crate::history_pi::{parse_pi_image_ref, pi_transcript_image};
+use crate::history_pi::{parse_pi_image_ref, pi_transcript_image, PI_USER_IMAGE_PREFIX};
 use crate::types::ReferenceNativeHistoryKind;
 
-const ALLOWED_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+pub(crate) const ALLOWED_IMAGE_TYPES: [&str; 4] =
+    ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// A decoded inline image resolved from a native agent transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +64,163 @@ pub fn resolve_reference_transcript_image(
         ReferenceNativeHistoryKind::Claude => resolve_claude_image(bytes, image_ref),
         ReferenceNativeHistoryKind::Codex => resolve_codex_image(bytes, image_ref),
         _ => None,
+    }
+}
+
+/// The largest transcript line read while looking for an Antigravity record.
+const ANTIGRAVITY_LINE_CAP: u64 = 32 * 1024 * 1024;
+
+/// Why an Antigravity image was not served. Neither case carries a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravityImageRefusal {
+    NotFound,
+    TooLarge,
+}
+
+/// Resolves `agy:<step>:<index>` against `brain/<conversation>/.system_generated/logs/<file>`:
+/// the record's media uri is read only when it is a regular image file of at most `max_bytes`
+/// inside that conversation's directory, or directly inside the directory of a conversation that
+/// sent this one a message (a subagent is handed its parent's files that way).
+pub fn resolve_antigravity_transcript_image(
+    transcript: &Path,
+    image_ref: &str,
+    max_bytes: u64,
+) -> Result<DecodedReferenceImage, AntigravityImageRefusal> {
+    use AntigravityImageRefusal::{NotFound, TooLarge};
+
+    let (step, index) = parse_antigravity_image_ref(image_ref.trim()).ok_or(NotFound)?;
+    let transcript = transcript.canonicalize().map_err(|_| NotFound)?;
+    let conversation = transcript.ancestors().nth(3).ok_or(NotFound)?;
+    let brain = conversation.parent().ok_or(NotFound)?;
+    if !transcript.starts_with(conversation.join(".system_generated").join("logs"))
+        || brain.file_name().is_none_or(|name| name != "brain")
+    {
+        return Err(NotFound);
+    }
+    let (uri, senders) = antigravity_media_uri(&transcript, step, index).ok_or(NotFound)?;
+    let path = antigravity_media_path(&uri).ok_or(NotFound)?;
+    let inside = path.strip_prefix(brain).map_err(|_| NotFound)?;
+    let owner = inside.iter().next().and_then(|name| name.to_str());
+    let allowed = path.starts_with(conversation)
+        || (inside.iter().count() == 2 && owner.is_some_and(|owner| senders.contains(owner)));
+    if !allowed {
+        return Err(NotFound);
+    }
+    let metadata = std::fs::metadata(&path).map_err(|_| NotFound)?;
+    if !metadata.is_file() {
+        return Err(NotFound);
+    }
+    if metadata.len() > max_bytes {
+        return Err(TooLarge);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .map_err(|_| NotFound)?
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| NotFound)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TooLarge);
+    }
+    let media_type = image_media_type(&bytes).ok_or(NotFound)?;
+    Ok(DecodedReferenceImage {
+        media_type: media_type.to_string(),
+        bytes,
+    })
+}
+
+/// The uri of media `index` on the prompt or output record at `step`, and the conversations whose
+/// messages this transcript received. An over-long line is skipped.
+fn antigravity_media_uri(
+    transcript: &Path,
+    step: u64,
+    index: usize,
+) -> Option<(String, HashSet<String>)> {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(transcript).ok()?);
+    let mut line = Vec::new();
+    let mut uri = None;
+    let mut senders = HashSet::new();
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take(ANTIGRAVITY_LINE_CAP)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if read == 0 {
+            break;
+        }
+        if read as u64 == ANTIGRAVITY_LINE_CAP && !line.ends_with(b"\n") {
+            reader.skip_until(b'\n').ok()?;
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        match entry.get("type").and_then(Value::as_str) {
+            Some("SYSTEM_MESSAGE") => {
+                let content = entry.get("content").and_then(Value::as_str).unwrap_or("");
+                senders.extend(content.split("sender=").skip(1).map(|rest| {
+                    rest.chars()
+                        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                        .collect::<String>()
+                }));
+            }
+            Some("USER_INPUT" | "GENERIC")
+                if uri.is_none()
+                    && entry.get("step_index").and_then(Value::as_u64) == Some(step) =>
+            {
+                uri = entry
+                    .get("media")
+                    .and_then(|media| media.get(index))
+                    .and_then(|item| item.get("uri"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+    }
+    Some((uri?, senders))
+}
+
+/// The canonical file a media uri names: an absolute path, `file://` optional, taken as written
+/// first and percent-decoded when no file has that name.
+fn antigravity_media_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://").unwrap_or(uri);
+    let canonical = |path: &str| {
+        let path = Path::new(path);
+        path.is_absolute()
+            .then(|| path.canonicalize().ok())
+            .flatten()
+    };
+    canonical(raw).or_else(|| canonical(&percent_decoded(raw)?))
+}
+
+fn percent_decoded(raw: &str) -> Option<String> {
+    let mut pieces = raw.split('%');
+    let mut decoded = pieces.next()?.as_bytes().to_vec();
+    for piece in pieces {
+        let hex = piece
+            .get(..2)
+            .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+        decoded.push(u8::from_str_radix(hex, 16).ok()?);
+        decoded.extend_from_slice(&piece.as_bytes()[2..]);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The served image type the leading bytes declare.
+pub fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 
@@ -94,7 +260,9 @@ fn collect_inline_pi_images<'a>(content: Option<&'a Value>, out: &mut Vec<(&'a s
 }
 
 fn resolve_pi_style_linear_image(bytes: &[u8], image_ref: &str) -> Option<DecodedReferenceImage> {
-    let (call_id, index) = parse_pi_image_ref(image_ref)?;
+    let (id, index) = parse_pi_image_ref(image_ref)?;
+    let entry_id = id.strip_prefix(PI_USER_IMAGE_PREFIX);
+    let call_id = entry_id.unwrap_or(id);
 
     for raw_line in bytes.split(|byte| *byte == b'\n') {
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -121,7 +289,13 @@ fn resolve_pi_style_linear_image(bytes: &[u8], image_ref: &str) -> Option<Decode
         }
 
         let mut images = Vec::new();
-        if message.get("role").and_then(Value::as_str) == Some("toolResult") {
+        if let Some(entry_id) = entry_id {
+            if entry.get("id").and_then(Value::as_str) == Some(entry_id)
+                && message.get("role").and_then(Value::as_str) == Some("user")
+            {
+                collect_inline_pi_images(message.get("content"), &mut images);
+            }
+        } else if message.get("role").and_then(Value::as_str) == Some("toolResult") {
             if tool_call_id_of(message) == Some(call_id) {
                 collect_inline_pi_images(message.get("content"), &mut images);
             }
@@ -423,6 +597,25 @@ mod tests {
     }
 
     #[test]
+    fn omo_resolves_an_image_the_user_pasted_by_its_entry() {
+        let transcript = format!(
+            r#"{{"type":"message","id":"e1","message":{{"role":"user","content":[{{"type":"text","text":"look"}},{{"type":"image","mimeType":"image/png","data":"{PNG_B64}"}}]}}}}"#
+        );
+        let resolve = |image_ref: &str| {
+            resolve_reference_transcript_image(
+                ReferenceNativeHistoryKind::Omo,
+                transcript.as_bytes(),
+                image_ref,
+            )
+        };
+        let image = resolve("pi:user-message/e1:0").expect("pasted image");
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(image.bytes, PNG_BYTES);
+        assert!(resolve("pi:user-message/e2:0").is_none());
+        assert!(resolve("pi:e1:0").is_none());
+    }
+
+    #[test]
     fn codex_resolves_inline_data_uris_and_skips_local_paths() {
         let data_png = format!("data:image/png;base64,{PNG_B64}");
         let data_webp = format!("data:image/webp;base64,{PNG_B64}");
@@ -487,5 +680,89 @@ mod tests {
             ),
             None
         );
+    }
+    /// A `brain` tree with conversation `a`, its sender `parent` and a stranger, under a fresh
+    /// temporary directory.
+    fn antigravity_tree(uris: &[String]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("agy-image-{}", uuid::Uuid::new_v4()));
+        let brain = root.join("brain");
+        let logs = brain.join("a/.system_generated/logs");
+        for dir in [&logs, &brain.join("parent"), &brain.join("stranger")] {
+            std::fs::create_dir_all(dir).expect("fixture directory");
+        }
+        for file in [
+            "a/own shot.png",
+            "parent/ref.png",
+            "stranger/other.png",
+            "outside.png",
+        ] {
+            std::fs::write(brain.join(file), PNG_BYTES).expect("fixture image");
+        }
+        std::fs::write(brain.join("a/text.png"), b"not an image").expect("fixture file");
+        let media: Vec<Value> = uris
+            .iter()
+            .map(|uri| {
+                let uri = uri.replace("BRAIN", &brain.to_string_lossy());
+                serde_json::json!({"mime_type": "image/png", "uri": uri})
+            })
+            .collect();
+        let transcript = logs.join("transcript_full.jsonl");
+        let lines = [
+            serde_json::json!({"step_index": 0, "type": "SYSTEM_MESSAGE",
+                "content": "[Message] timestamp=2026-12-29T00:00:00Z sender=parent"}),
+            serde_json::json!({"step_index": 2, "type": "GENERIC", "media": media}),
+        ];
+        std::fs::write(&transcript, format!("{}\n{}\n", lines[0], lines[1]))
+            .expect("fixture transcript");
+        (root, transcript)
+    }
+
+    #[test]
+    fn antigravity_reads_only_its_own_and_its_senders_images() {
+        use AntigravityImageRefusal::{NotFound, TooLarge};
+
+        let uris = [
+            "file://BRAIN/a/own%20shot.png",
+            "BRAIN/parent/ref.png",
+            "BRAIN/stranger/other.png",
+            "BRAIN/a/../stranger/other.png",
+            "BRAIN/a/../outside.png",
+            "BRAIN/a/missing.png",
+            "BRAIN/a/text.png",
+        ]
+        .map(str::to_string);
+        let (root, transcript) = antigravity_tree(&uris);
+        let resolve = |index: usize| {
+            resolve_antigravity_transcript_image(&transcript, &format!("agy:2:{index}"), 1 << 20)
+        };
+        for index in [0, 1] {
+            let image = resolve(index).expect("allowed image");
+            assert_eq!(image.media_type, "image/png");
+            assert_eq!(image.bytes, PNG_BYTES);
+        }
+        for index in 2..=uris.len() {
+            assert_eq!(resolve(index), Err(NotFound), "media {index}");
+        }
+        assert_eq!(
+            resolve_antigravity_transcript_image(&transcript, "agy:2:0", 1),
+            Err(TooLarge)
+        );
+        std::fs::remove_dir_all(root).expect("fixture cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_refuses_a_symlink_out_of_the_conversation() {
+        let (root, transcript) = antigravity_tree(&["BRAIN/a/link.png".to_string()]);
+        std::os::unix::fs::symlink(
+            root.join("brain/stranger/other.png"),
+            root.join("brain/a/link.png"),
+        )
+        .expect("fixture symlink");
+        assert_eq!(
+            resolve_antigravity_transcript_image(&transcript, "agy:2:0", 1 << 20),
+            Err(AntigravityImageRefusal::NotFound)
+        );
+        std::fs::remove_dir_all(root).expect("fixture cleanup");
     }
 }

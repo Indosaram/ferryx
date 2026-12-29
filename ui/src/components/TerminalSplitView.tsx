@@ -49,6 +49,8 @@ import { accountProviderOf, useAgentAccountProfiles, type AgentAccountProfile } 
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { agentDisplayNameForType } from "../lib/agentTitle";
+import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
@@ -74,7 +76,7 @@ import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
-import { isChatSupportedAgent } from "../lib/paneChatPreferences";
+import { chatSupportedAgents, isChatSupportedAgent } from "../lib/paneChatPreferences";
 import { useAttentionFrameEnabled } from "../lib/notificationSettings";
 import { PaneEdgeDropZones } from "./tab-dnd/PaneEdgeDropZones";
 import { resolveSplitEdgeForPoint } from "./tab-dnd/SplitEdgeDropZone";
@@ -217,6 +219,8 @@ export type RenderChatPaneArgs = {
   active: boolean;
   visible: boolean;
   onShowTerminal: () => void;
+  /** Starts the pane's session again; absent where the pane cannot be restarted. */
+  onRestartPane?: () => void;
   title?: string;
   workspaceLabel?: string;
   branchName?: string | null;
@@ -230,6 +234,8 @@ export type RenderChatPaneArgs = {
   }[];
   onContinueInNewPane?: (mode: AgentContinueMode) => void;
   continuationHeld?: boolean;
+  /** The other agents this chat's model picker can start beside it. */
+  harnessChoices?: ComposerHarnessChoices;
 };
 
 export type RenderChatPane = (args: RenderChatPaneArgs) => React.ReactNode;
@@ -1360,6 +1366,8 @@ function TabGroupView({
                     onOpenChatExternal={onOpenChatExternal}
                     onSetPaneView={onSetPaneView}
                     renderChatPane={renderChatPane}
+                    agents={agents}
+                    onSplitChat={onSplitChat}
                   />
                 </div>
               );
@@ -1381,6 +1389,9 @@ function firstTabGroupId(node: TabGroupLayoutNode | null): string | null {
   while (current.type === "split") current = current.first;
   return current.groupId;
 }
+
+/** The agents a pane's chat can start beside itself, and how. */
+type PaneChatHarnessProps = Pick<TabGroupViewProps, "agents" | "onSplitChat">;
 
 type PaneRendererProps = {
   node: PaneNode;
@@ -1436,7 +1447,7 @@ type PaneRendererProps = {
   onDetachBrowserPane?: (browserId: string, tabId: string, leafId: string) => void;
   onOpenBrowserFullscreen?: (browserId: string) => void;
   onCloseBrowserSession?: (browserId: string) => void;
-} & PaneChatProps;
+} & PaneChatProps & PaneChatHarnessProps;
 
 function shallowEqualProps<T extends object>(prev: T, next: T, ignored?: keyof T): boolean {
   const prevKeys = Object.keys(prev) as Array<keyof T>;
@@ -1566,6 +1577,8 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
     Boolean(prev.onCloseSearch) !== Boolean(next.onCloseSearch) ||
     Boolean(prev.renderChatPane) !== Boolean(next.renderChatPane) ||
     Boolean(prev.onSetPaneView) !== Boolean(next.onSetPaneView) ||
+    prev.agents !== next.agents ||
+    Boolean(prev.onSplitChat) !== Boolean(next.onSplitChat) ||
     Boolean(prev.onReconnectAgentSession) !== Boolean(next.onReconnectAgentSession) ||
     Boolean(prev.onReconnectSshSession) !== Boolean(next.onReconnectSshSession) ||
     Boolean(prev.onReconnectPairedSession) !== Boolean(next.onReconnectPairedSession) ||
@@ -1659,6 +1672,8 @@ const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
         onOpenChatExternal={props.onOpenChatExternal}
         onSetPaneView={props.onSetPaneView}
         renderChatPane={props.renderChatPane}
+        agents={props.agents}
+        onSplitChat={props.onSplitChat}
       />
     );
   }
@@ -1761,7 +1776,7 @@ type PaneLeafViewProps = {
   onOpenBrowserFullscreen?: (browserId: string) => void;
   /** Context menu: the explicit destructive close (store tab + backend session). */
   onCloseBrowserSession?: (browserId: string) => void;
-} & PaneChatProps;
+} & PaneChatProps & PaneChatHarnessProps;
 
 // Height of the pane drag toolbar (Tailwind h-5).
 const PANE_TOOLBAR_PX = 20;
@@ -1798,6 +1813,8 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     Boolean(prev.onCloseSearch) === Boolean(next.onCloseSearch) &&
     Boolean(prev.renderChatPane) === Boolean(next.renderChatPane) &&
     Boolean(prev.onSetPaneView) === Boolean(next.onSetPaneView) &&
+    prev.agents === next.agents &&
+    Boolean(prev.onSplitChat) === Boolean(next.onSplitChat) &&
     Boolean(prev.onReconnectAgentSession) === Boolean(next.onReconnectAgentSession) &&
     Boolean(prev.onReconnectSshSession) === Boolean(next.onReconnectSshSession) &&
     Boolean(prev.onReconnectPairedSession) === Boolean(next.onReconnectPairedSession) &&
@@ -1861,6 +1878,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
   onOpenChatExternal,
   onSetPaneView,
   renderChatPane,
+  agents,
+  onSplitChat,
 }: PaneLeafViewProps) {
   const [isHoveredTop, setIsHoveredTop] = React.useState(false);
   const broadcastSelection = usePaneBroadcastSelection();
@@ -2085,6 +2104,11 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const showsDropFeedback = dropFeedbackLeafId === leafId;
   const attentionFrameEnabled = useAttentionFrameEnabled();
   const group = activity ? groupOf(activity) : null;
+  // `activity.state` is only this device's own reading. The daemon's report is laid beside it, so a
+  // paired pane whose turn just started still reads "done" there until its screen is parsed.
+  const turnState = group === "working" ? "working"
+    : group === "unread" && activity?.state === "working" ? "done"
+      : activity?.state ?? null;
   const needsAttention = attentionFrameEnabled && (group === "needsYou" || group === "unread");
   const flashSessionId = content.kind === "terminal" ? session.id : null;
   const flashToken = usePaneFlashToken(flashSessionId);
@@ -2095,7 +2119,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const continuation = content.kind === "terminal"
     ? getContinuationAffordance(session, {
         sessions,
-        activityState: activity?.state,
+        activityState: turnState ?? undefined,
         terminalContinueV1: isRemoteWorkspaceId(session.workspaceId) || isPairedWorkspaceId(session.workspaceId)
           ? undefined
           : true,
@@ -2184,11 +2208,24 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const chatBindingFailed = chatSpawnFailed || (awaitingChatBinding && chatBindingTimedOut);
   const paneIsAgent = content.kind === "terminal" &&
     isChatSupportedAgent(session?.agentType ?? activity?.agentType);
-  // While chat is visible, MobileChatWorkspace's header already draws the Chat | Terminal switch,
-  // so the hover pane-toolbar hides its duplicate toggle.
+  // The pane toolbar holds the only chat/terminal switch. Leaving chat is always offered.
   const showViewToggle = Boolean(onSetPaneView && renderChatPane) && content.kind === "terminal" &&
-    chatBinding === "capable" && !chatShown && chatViewAvailable && paneIsAgent;
+    (chatShown || (chatBinding === "capable" && chatViewAvailable && paneIsAgent));
   const toggleView = () => onSetPaneView?.(tab.id, leafId, chatShown ? "terminal" : "chat");
+  const chatAgentType = session?.agentType ?? activity?.agentType;
+  const chatHarnesses = React.useMemo<ComposerHarnessChoices | undefined>(() => {
+    if (!onSplitChat) return undefined;
+    const others = chatSupportedAgents(
+      (agents ?? []).filter((agent) => agent.enabled !== false && agent.available !== false),
+    ).filter((agent) => agent.name !== chatAgentType);
+    return {
+      others: others.map((agent) => ({ id: agent.name, label: agentDisplayNameForType(agent.name) ?? agent.name })),
+      onOpen: (id) => {
+        const agent = others.find((candidate) => candidate.name === id);
+        if (agent) onSplitChat(tab.id, "horizontal", agent);
+      },
+    };
+  }, [agents, chatAgentType, onSplitChat, tab.id]);
   const chatHost = remoteHostLabel || "the remote machine";
   const noticeBinding = chatBinding === "legacy" ? "legacy" : chatBindingFailed ? "failed" : "connecting";
   const chatNotice = !chatWanted || chatShown ? null : chatBindingNotice(noticeBinding, chatHost);
@@ -2649,10 +2686,11 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         leafId,
                         session,
                         agentType: session.agentType ?? activity?.agentType,
-                        activityState: activity?.state ?? null,
+                        activityState: turnState,
                         active: isActive,
                         visible: tabVisible,
                         onShowTerminal: () => onSetPaneView?.(tab.id, leafId, "terminal"),
+                        onRestartPane: onRestartPane ? runRestart : undefined,
                         title: tab.label,
                         workspaceLabel: chatWorkspaceLabel,
                         branchName: chatBranchName,
@@ -2662,6 +2700,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         continuationOffers: continuation?.modes,
                         onContinueInNewPane: continuation ? continueInNewPane : undefined,
                         continuationHeld,
+                        harnessChoices: chatHarnesses,
                       })}
                     </div>
                   ) : null}

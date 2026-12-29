@@ -232,13 +232,23 @@ where
                             mut body,
                         ),
                     ) => {
-                        if let crate::remote::reference_chat::types::ReferenceHistoryDeltaResponse::Reset {
-                            page: ref mut reset_page,
-                            ..
-                        } = *body
-                        {
-                            reference_chat_attach_composer(&state, &read.identity, reset_page)
-                                .await;
+                        match *body {
+                            reference_types::ReferenceHistoryDeltaResponse::Reset {
+                                page: ref mut reset_page,
+                                ..
+                            } => {
+                                reference_chat_attach_composer(&state, &read.identity, reset_page)
+                                    .await;
+                            }
+                            reference_types::ReferenceHistoryDeltaResponse::Delta {
+                                ref mut selection,
+                                ..
+                            } => {
+                                *selection = reference_chat_runtime().composer.shown_selection(
+                                    &read.identity.target,
+                                    std::mem::take(selection),
+                                );
+                            }
                         }
                         ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
                     }
@@ -278,8 +288,10 @@ pub async fn reference_chat_attach_composer(
         return;
     }
     let home = reference_chat_history_home(state).map(|path| path.to_string_lossy().into_owned());
-    reference_chat_runtime()
-        .composer
+    let composer = &reference_chat_runtime().composer;
+    page.selection =
+        composer.shown_selection(&identity.target, std::mem::take(&mut page.selection));
+    composer
         .attach_composer(
             page,
             &identity.registry_id,
@@ -440,6 +452,24 @@ fn read_and_resolve_reference_image(
             "this pane has no native file transcript",
         ));
     };
+    // agy images are files beside the transcript, not bytes inside it.
+    if stream.kind == reference_types::ReferenceNativeHistoryKind::Antigravity {
+        use crate::remote::reference_chat::transcript_image::{
+            resolve_antigravity_transcript_image, AntigravityImageRefusal,
+        };
+        let max_bytes = REFERENCE_IMAGE_MAX_BYTES as u64;
+        let image = resolve_antigravity_transcript_image(path, raw_ref, max_bytes);
+        return image.map_err(|refusal| match refusal {
+            AntigravityImageRefusal::NotFound => reference_chat_scope(
+                ScopeErrorCode::NotFound,
+                "the image ref names no image in this transcript",
+            ),
+            AntigravityImageRefusal::TooLarge => reference_chat_scope(
+                ScopeErrorCode::PayloadTooLarge,
+                "the transcript image exceeds the 10 MiB limit",
+            ),
+        });
+    }
     let metadata = std::fs::metadata(path).map_err(|_| {
         reference_chat_scope(ScopeErrorCode::NotFound, "the transcript could not be read")
     })?;
@@ -563,6 +593,59 @@ pub fn reference_image_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(preview.into_inner()).filter(|preview| preview.len() < bytes.len())
 }
 
+/// The directory the pane's foreground job runs in now; the shell's own where there is none.
+async fn reference_chat_live_cwd(
+    state: &Arc<RemoteGatewayState>,
+    backend_session_id: &str,
+) -> Option<PathBuf> {
+    let session = state.terminal_service.get_session(backend_session_id)?;
+    ferryx_foundation::blocking::run_blocking(move || {
+        #[cfg(unix)]
+        let foreground = session.foreground_process_group().ok().flatten();
+        #[cfg(not(unix))]
+        let foreground: Option<u32> = None;
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(
+            foreground
+                .and_then(ferryx_foundation::util::process_cwd)
+                .or_else(|| session.pid().and_then(ferryx_foundation::util::process_cwd))
+                .map(|cwd| ferryx_foundation::util::normalize_process_cwd(&cwd))
+                .filter(|cwd| cwd.is_dir()),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A picture the user attached, for an agent whose transcript records only its mention.
+/// `staged` is `<attachment id>/<file name>` below the staging directory of the pane.
+async fn reference_chat_staged_image(
+    state: &Arc<RemoteGatewayState>,
+    backend_session_id: &str,
+    staged: String,
+) -> Result<crate::remote::reference_chat::DecodedReferenceImage, ScopeError> {
+    let live_cwd = reference_chat_live_cwd(state, backend_session_id).await;
+    let spawn_worktree = state
+        .session_backend
+        .describe_session(backend_session_id)
+        .await
+        .ok()
+        .and_then(|details| details.worktree_path);
+    ferryx_foundation::blocking::run_blocking(move || {
+        let mut refusal = ScopeErrorCode::NotFound;
+        for worktree in live_cwd.into_iter().chain(spawn_worktree) {
+            match reference_files::read_reference_staged_image(&worktree, &staged) {
+                Ok(image) => return Ok(Ok(image)),
+                Err(code) => refusal = code,
+            }
+        }
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(Err(refusal))
+    })
+    .await
+    .unwrap_or(Err(ScopeErrorCode::Timeout))
+    .map_err(|code| reference_chat_scope(code, "the attached image is no longer available"))
+}
+
 /// GET /api/v1/reference-chat/{sessionId}/image?ref=&thumbnail=
 ///
 /// Resolves an opaque transcript image reference on the owning host through `run_blocking`,
@@ -613,6 +696,16 @@ pub async fn reference_chat_image(
              reference-chat route",
         );
     }
+    let wants_thumbnail = query.thumbnail == Some(true);
+    if let Some(staged) = raw_ref.strip_prefix(reference_files::REFERENCE_STAGED_IMAGE_REF) {
+        let backend_session_id = read.target.target.backend_session_id.as_str();
+        return match reference_chat_staged_image(&state, backend_session_id, staged.to_string())
+            .await
+        {
+            Ok(image) => reference_image_response(image, wants_thumbnail).await,
+            Err(error) => reference_payload_refusal(&error),
+        };
+    }
     let Some(home) = reference_chat_history_home(&state) else {
         return reference_chat_error(
             ScopeErrorCode::Unsupported,
@@ -638,42 +731,52 @@ pub async fn reference_chat_image(
         );
     }
     let identity = read.identity.clone();
-    let wants_thumbnail = query.thumbnail == Some(true);
     let resolved = ferryx_foundation::blocking::run_blocking(move || {
-        let image = read_and_resolve_reference_image(&stream, &identity, &raw_ref);
-        Ok::<_, ferryx_foundation::ipc_error::IpcError>(image.map(|mut image| {
-            let preview = wants_thumbnail
-                .then(|| reference_image_thumbnail(&image.bytes))
-                .flatten();
-            let is_preview = preview.is_some();
-            if let Some(preview) = preview {
-                image.bytes = preview;
-                image.media_type = "image/png".into();
-            }
-            (image, is_preview)
-        }))
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(read_and_resolve_reference_image(
+            &stream, &identity, &raw_ref,
+        ))
     })
     .await;
     match resolved {
-        Ok(Ok((image, is_preview))) => {
-            use base64::Engine as _;
-            let byte_length = image.bytes.len();
-            let content_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
-            (
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({
-                    "mediaType": image.media_type,
-                    "contentBase64": content_base64,
-                    "byteLength": byte_length,
-                    "thumbnail": is_preview,
-                })),
-            )
-                .into_response()
-        }
+        Ok(Ok(image)) => reference_image_response(image, wants_thumbnail).await,
         Ok(Err(error)) => reference_payload_refusal(&error),
         Err(_) => reference_chat_error(
             ScopeErrorCode::Timeout,
             "the transcript read did not finish",
+        ),
+    }
+}
+
+/// The image route's answer: the picture, or its preview when one was asked for and is smaller.
+async fn reference_image_response(
+    image: crate::remote::reference_chat::DecodedReferenceImage,
+    wants_thumbnail: bool,
+) -> Response {
+    let body = ferryx_foundation::blocking::run_blocking(move || {
+        use base64::Engine as _;
+        let preview = wants_thumbnail
+            .then(|| reference_image_thumbnail(&image.bytes))
+            .flatten();
+        let is_preview = preview.is_some();
+        let media_type = if is_preview {
+            "image/png".to_string()
+        } else {
+            image.media_type
+        };
+        let bytes = preview.unwrap_or(image.bytes);
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(serde_json::json!({
+            "mediaType": media_type,
+            "contentBase64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "byteLength": bytes.len(),
+            "thumbnail": is_preview,
+        }))
+    })
+    .await;
+    match body {
+        Ok(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+        Err(_) => reference_chat_error(
+            ScopeErrorCode::Timeout,
+            "the image could not be prepared in time",
         ),
     }
 }
@@ -896,28 +999,8 @@ pub async fn reference_chat_workspace_files(
              host's own reference-chat route",
         );
     }
-    let live_cwd = match state
-        .terminal_service
-        .get_session(read.target.target.backend_session_id.as_str())
-    {
-        Some(session) => ferryx_foundation::blocking::run_blocking(move || {
-            #[cfg(unix)]
-            let foreground = session.foreground_process_group().ok().flatten();
-            #[cfg(not(unix))]
-            let foreground: Option<u32> = None;
-            Ok::<_, ferryx_foundation::ipc_error::IpcError>(
-                foreground
-                    .and_then(ferryx_foundation::util::process_cwd)
-                    .or_else(|| session.pid().and_then(ferryx_foundation::util::process_cwd))
-                    .map(|cwd| ferryx_foundation::util::normalize_process_cwd(&cwd))
-                    .filter(|cwd| cwd.is_dir()),
-            )
-        })
-        .await
-        .ok()
-        .flatten(),
-        None => None,
-    };
+    let live_cwd =
+        reference_chat_live_cwd(&state, read.target.target.backend_session_id.as_str()).await;
     let (workspace_id, bound_cwd) = match state
         .session_backend
         .describe_session(read.target.target.backend_session_id.as_str())
@@ -1239,28 +1322,18 @@ pub async fn reference_chat_submit_with_clock(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if explicit_registry.is_some_and(|id| id.eq_ignore_ascii_case("shell")) {
-        return reference_chat_result_failure(
-            &body.request_id,
-            &reference_chat_scope(
-                ScopeErrorCode::Unsupported,
-                "Chat input cannot be sent to a plain shell; start an agent first",
-            ),
-        );
+        return reference_chat_result_failure(&body.request_id, &reference_chat_no_agent());
     }
+    let mut pane_agent = explicit_registry.map(str::to_string);
     if let Some(services) = state.machine_services.as_ref() {
         let detected_agent = services.sessions.session_agent_type(&session_id);
         let released = services.sessions.session_agent_released(&session_id);
         if (explicit_registry.is_none() && detected_agent.is_none())
             || (released && detected_agent.is_none())
         {
-            return reference_chat_result_failure(
-                &body.request_id,
-                &reference_chat_scope(
-                    ScopeErrorCode::Unsupported,
-                    "Chat input cannot be sent to a plain shell; start an agent first",
-                ),
-            );
+            return reference_chat_result_failure(&body.request_id, &reference_chat_no_agent());
         }
+        pane_agent = detected_agent.or(pane_agent);
     }
     let remote_turn = request_is_remote_device(&headers);
     let turn_session = session_id.clone();
@@ -1297,6 +1370,11 @@ pub async fn reference_chat_submit_with_clock(
         }
         let _staging = runtime.staging_sweep.read().await;
         let target_key = reference_types::reference_draft_key(&target);
+        // mhc reads `@path` as plain text, so an image reaches its model only as a pasted file.
+        // The phone names it by its history reader (`omo`), so the detected agent decides.
+        use ferryx_foundation::scoped_contracts::AttachmentMediaType;
+        let pastes_images = pane_agent.as_deref() == Some("maho");
+        let mut pasted_images = Vec::new();
         let reserved = {
             let mut staged = runtime.staged.lock();
             let mut keys = Vec::new();
@@ -1326,6 +1404,22 @@ pub async fn reference_chat_submit_with_clock(
                     };
                 }
                 if !keys.contains(&key) {
+                    if let Some(entry) = staged.get(&key).filter(|entry| {
+                        pastes_images
+                            && matches!(
+                                entry.receipt.media_type,
+                                AttachmentMediaType::Png
+                                    | AttachmentMediaType::Jpeg
+                                    | AttachmentMediaType::Webp
+                            )
+                    }) {
+                        if let Some(name) = Path::new(path).file_name() {
+                            pasted_images.push(reference_input::ReferencePastedImage {
+                                mention: word.to_string(),
+                                path: entry.dir.join(name).to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
                     keys.push(key);
                 }
             }
@@ -1343,6 +1437,7 @@ pub async fn reference_chat_submit_with_clock(
             bracketed_paste: &move || paste_hub.is_bracketed_paste_enabled(&paste_session),
             // The prompt guard reads the screen INSIDE the target's step (the probe below), so a
             // prompt that appears while this message waits behind earlier input is still seen.
+            pasted_images: &pasted_images,
             blocked_prompt: None,
             arrived_at_ms,
             last_typed_at_ms: None,
@@ -1633,28 +1728,7 @@ pub async fn reference_chat_stage_file_with_runtime(
     // the spawn moves away from the session's spawn worktree. The live cwd of the pane's
     // foreground job (its process group on unix; the shell itself where there is none) is the
     // staging root, and the spawn worktree is only the fallback when that cannot be read.
-    let live_cwd = match state
-        .terminal_service
-        .get_session(target.target.backend_session_id.as_str())
-    {
-        Some(session) => ferryx_foundation::blocking::run_blocking(move || {
-            #[cfg(unix)]
-            let foreground = session.foreground_process_group().ok().flatten();
-            #[cfg(not(unix))]
-            let foreground: Option<u32> = None;
-            Ok::<_, ferryx_foundation::ipc_error::IpcError>(
-                foreground
-                    .and_then(ferryx_foundation::util::process_cwd)
-                    .or_else(|| session.pid().and_then(ferryx_foundation::util::process_cwd))
-                    .map(|cwd| ferryx_foundation::util::normalize_process_cwd(&cwd))
-                    .filter(|cwd| cwd.is_dir()),
-            )
-        })
-        .await
-        .ok()
-        .flatten(),
-        None => None,
-    };
+    let live_cwd = reference_chat_live_cwd(&state, target.target.backend_session_id.as_str()).await;
     let spawn_worktree = state
         .session_backend
         .describe_session(target.target.backend_session_id.as_str())

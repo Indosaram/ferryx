@@ -2,6 +2,7 @@ import { openRemoteChatView, openRemoteTerminalView, openRemoteSessionSwitcher }
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { CHAT_NO_AGENT } from "../lib/chatHostRefusal";
 import { RemoteApp } from "./RemoteApp";
 import { findSidebarRow } from "./remoteSidebarTestUtils";
 import { referenceDrafts } from "./chat/referenceDraft";
@@ -671,7 +672,7 @@ it("keeps text typed on a retried agent pane that came back as a plain shell", a
   await sendText("carry on");
 
   expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("carry on");
-  await screen.findByText(/No agent is running in this terminal, so nothing was sent\./);
+  await screen.findByText(CHAT_NO_AGENT);
   expect(textDeliveredTo()).toEqual([]);
   expect(agentsStarted()).toEqual([]);
 });

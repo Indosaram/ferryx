@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ChevronLeft, GitBranch, GitPullRequest, Terminal as TerminalIcon } from "lucide-react";
+import { ArrowDown, ChevronLeft, GitBranch, GitPullRequest } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { handleExternalLinkClick, safeExternalUrl } from "../../lib/externalLinks";
 import {
@@ -18,6 +18,7 @@ import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { latestReferenceTokenUsage } from "./referenceWorkGroup";
 import type { VoiceConversationProps } from "../../components/supervisor/VoiceConversationButton";
 import type { ComposerControlChange, ComposerControlNotice } from "./MobileChatComposer";
+import type { ComposerHarnessChoices } from "./composer/composerTypes";
 import type { HeldMessage } from "./referenceQueue";
 import type { FollowUpMessage } from "./referenceFollowUp";
 import type {
@@ -72,7 +73,7 @@ export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
  * One thing is deliberately absent: this component never mounts a terminal. The chat is the
  * default at every width and the terminal is an explicit mode the owner switches to, so a
  * nested drawer here would be a second owner of the same session and a second place for the
- * geometry to be decided. `onOpenTerminal` asks the owner to switch modes instead.
+ * geometry to be decided. The owner's own chrome holds the one chat/terminal switch.
  *
  * Abandoned branches arrive on individual turns in the frozen DTO, but the reference discloses
  * them once for the page: they are composed here and never forwarded to a turn.
@@ -93,8 +94,6 @@ export interface MobileChatWorkspaceProps {
   /** The agent detected in the pane (registry id); null or absent for a plain shell. */
   readonly agentType?: string | null;
 
-  /** Switch to the explicit terminal for this same session; never a replacement conversation. */
-  readonly onOpenTerminal?: () => void;
   /**
    * Available continuation modes for a new pane on the same host. The owner decides availability.
    * This component only forwards the press; it does not stop the source or retry an unknown create.
@@ -126,7 +125,7 @@ export interface MobileChatWorkspaceProps {
   readonly onDraftChange?: (text: string) => void;
   readonly draftUnsaved?: boolean;
   readonly stagedFiles?: readonly ReferenceFileReceipt[];
-  readonly onAttachFiles?: (files: readonly File[], caret: number) => void;
+  readonly onAttachFiles?: (files: readonly File[]) => void;
   readonly showAttachments?: boolean;
   readonly onRemoveStagedFile?: (attachmentId: string) => void;
   readonly attaching?: boolean;
@@ -170,6 +169,7 @@ export interface MobileChatWorkspaceProps {
   readonly minimalEmptyState?: boolean;
   readonly disabled?: boolean;
   readonly composerCapabilities?: ReferenceComposerCapabilities | null;
+  readonly harnessChoices?: ComposerHarnessChoices;
   readonly onApplyControl?: (change: ComposerControlChange) => void;
   readonly controlNotice?: ComposerControlNotice | null;
   readonly dictationFence?: string;
@@ -523,7 +523,6 @@ const MobileChatWorkspaceBody: React.FC<
   worktreeLabel,
   agentType = null,
   showHeader = true,
-  onOpenTerminal,
   continuationModes,
   onContinueInNewPane,
   continuationHeld = false,
@@ -566,6 +565,7 @@ const MobileChatWorkspaceBody: React.FC<
   minimalEmptyState = false,
   disabled = false,
   composerCapabilities = null,
+  harnessChoices,
   onApplyControl,
   controlNotice = null,
   dictationFence,
@@ -779,6 +779,21 @@ const MobileChatWorkspaceBody: React.FC<
     }
   }, [messages, isRunning, activityState, isAtBottom, scrollToBottom, promptCard]);
 
+  // An image that finishes loading, a card that opens or the keyboard changes the heights without a
+  // new message; a reader who was at the end stays there.
+  const isAtBottomRef = useRef(isAtBottom);
+  isAtBottomRef.current = isAtBottom;
+  useEffect(() => {
+    const stream = scrollContainerRef.current;
+    if (!stream) return;
+    const observer = new ResizeObserver(() => {
+      if (isAtBottomRef.current) scrollToBottom(false);
+    });
+    observer.observe(stream);
+    if (stream.firstElementChild) observer.observe(stream.firstElementChild);
+    return () => observer.disconnect();
+  }, [scrollToBottom]);
+
   const hasMessages = messages.length > 0;
   const starterPrompts = chatStarterPrompts(agentType, worktreeLabel);
   // The page discloses abandoned branches once; a turn never repeats them.
@@ -894,10 +909,14 @@ const MobileChatWorkspaceBody: React.FC<
       ? `${workspaceLabel}${worktreeLabel ? ` · ${worktreeLabel}` : ""}`
       : null;
 
+  // A message the agent has not answered yet opens a turn of its own: its activity shows under it,
+  // never on the answer to the message before.
+  const unanswered = isRunning && messages[messages.length - 1]?.role === "user";
   // The live turn is the last assistant row: while the pane runs, that row carries the pane's
   // activity so the announcer can read it, and the moment the turn ends it goes idle, which is
   // what says Done. A turn opened after it finished announces nothing.
   const lastAssistantIndex = (() => {
+    if (unanswered) return -1;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       if (messages[index]!.role === "assistant") return index;
     }
@@ -1092,35 +1111,6 @@ const MobileChatWorkspaceBody: React.FC<
             </span>
           ) : null}
 
-          {onOpenTerminal && (
-            <span
-              role="group"
-              aria-label="View"
-              className={cn(
-                "flex items-center rounded-lg bg-chat-surface-hover p-0.5",
-                dc.headerViewSwitch,
-              )}
-            >
-              <span
-                aria-current="page"
-                className="flex h-full items-center rounded-md bg-chat-screen px-2.5 font-medium text-chat-foreground shadow-sm"
-              >
-                Chat
-              </span>
-              <button
-                type="button"
-                data-testid="open-terminal-button"
-                aria-label="Open the terminal for this session"
-                title="Open the terminal for this session"
-                onClick={onOpenTerminal}
-                className="flex h-full items-center gap-1 rounded-md px-2.5 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <TerminalIcon className="size-3.5" aria-hidden="true" />
-                <span>Terminal</span>
-              </button>
-            </span>
-          )}
-
           {headerActions}
         </div>
       </header>
@@ -1146,8 +1136,10 @@ const MobileChatWorkspaceBody: React.FC<
         role={streamRole}
         aria-label={streamAriaLabel}
         aria-busy={isRunning}
+        // Positioned, so visually hidden text inside a message scrolls with it instead of
+        // stretching the screen, which focusing the message box would then scroll away.
         className={cn(
-          "messages-timeline-scroll flex-1 min-h-0 overflow-y-auto overscroll-contain select-text",
+          "messages-timeline-scroll relative flex-1 min-h-0 overflow-y-auto overscroll-contain select-text",
           dc.streamPadding,
         )}
       >
@@ -1293,6 +1285,11 @@ const MobileChatWorkspaceBody: React.FC<
                 />
               </div>
             ))}
+            {unanswered && liveTurnState ? (
+              <div data-testid="chat-unanswered-activity" className="py-2">
+                <ActivityIndicator state={liveTurnState} label={activityLabel} />
+              </div>
+            ) : null}
           </>
         )}
 
@@ -1312,7 +1309,9 @@ const MobileChatWorkspaceBody: React.FC<
         onNavigate={navigateToMessage}
       />
 
-      <footer className="relative z-20 flex max-h-[50%] shrink-0 flex-col">
+      {/* With the keyboard up a phone leaves about 340px here: 60% holds the message box at its full
+          height there, buttons included. */}
+      <footer className="relative z-20 flex max-h-[60%] shrink-0 flex-col">
         <div className="relative flex min-h-0 flex-col">
           {showScrollPill && (
             <div className="absolute -top-14 right-3 z-20">
@@ -1382,6 +1381,8 @@ const MobileChatWorkspaceBody: React.FC<
             disabled={disabled}
             placeholder={composerPlaceholder}
             composerCapabilities={composerCapabilities}
+            agentType={agentType}
+            harnessChoices={harnessChoices}
             onApplyControl={onApplyControl}
             controlNotice={controlNotice}
             dictationFence={dictationFence}

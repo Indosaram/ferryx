@@ -598,10 +598,30 @@ describe("reference tool part", () => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId("work-row"));
     const img = screen.getByTestId("reference-image");
     expect(img).toHaveAttribute("src", "https://host/img/shot-1");
     expect(img).toHaveAttribute("alt", "image/png");
+    fireEvent.click(screen.getByTestId("work-row"));
+    expect(screen.getAllByTestId("reference-image")).toHaveLength(1);
+  });
+
+  it("keeps returned images in view while the turn's work is folded", () => {
+    render(
+      <MobileChatMessage
+        id="msg-folded-image"
+        role="assistant"
+        content="Done."
+        durationLabel="1m 6s"
+        referenceContext={{ resolveImageUrl: (image) => `https://host/img/${image.ref}` }}
+        referenceParts={[
+          { kind: "tool", name: "read", summary: "a", input: "a.png", output: "ok", images: [{ mediaType: "image/png", ref: "a" }] },
+          { kind: "tool", name: "read", summary: "b", input: "b.png", output: "ok", images: [{ mediaType: "image/png", ref: "b" }] },
+          { kind: "text", text: "Done." },
+        ]}
+      />,
+    );
+    expect(screen.queryByTestId("reference-tool-part")).toBeNull();
+    expect(screen.getAllByTestId("reference-image")).toHaveLength(2);
   });
 });
 

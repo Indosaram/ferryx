@@ -5,6 +5,7 @@ import {
   type ToolCallVisibility,
 } from "../remote/chat/MobileChatWorkspace";
 import type { MobileChatComposerHandle } from "../remote/chat/MobileChatComposer";
+import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
 import type { DesktopChatIdentity, DesktopChatTransport } from "../lib/desktopChat";
 import { useDesktopChat, type DesktopChatFileStaging } from "../lib/desktopChatLane";
@@ -46,6 +47,8 @@ export interface DesktopChatPaneProps {
    */
   readonly active?: boolean;
   readonly onViewTerminal: () => void;
+  /** Starts the pane's session again once it has ended. */
+  readonly onRestartPane?: () => void;
   readonly transport: DesktopChatTransport;
   readonly identity: DesktopChatIdentity;
   readonly title?: string;
@@ -55,6 +58,7 @@ export interface DesktopChatPaneProps {
   readonly continuationOffers?: MobileChatWorkspaceProps["continuationOffers"];
   readonly onContinueInNewPane?: MobileChatWorkspaceProps["onContinueInNewPane"];
   readonly continuationHeld?: boolean;
+  readonly harnessChoices?: ComposerHarnessChoices;
   readonly hostStt?: HostSttOption | null;
   readonly pollMs?: number;
   readonly className?: string;
@@ -79,6 +83,7 @@ export function DesktopChatPane({
   visible,
   active,
   onViewTerminal,
+  onRestartPane,
   transport,
   identity,
   title,
@@ -88,6 +93,7 @@ export function DesktopChatPane({
   continuationOffers,
   onContinueInNewPane,
   continuationHeld = false,
+  harnessChoices,
   hostStt = null,
   pollMs,
   className,
@@ -202,6 +208,7 @@ export function DesktopChatPane({
         <ChatHostRefusalBanner
           refusal={lane.hostRefusal}
           onRetry={() => void lane.retryHost()}
+          onRestart={onRestartPane}
           onShowTerminal={onViewTerminal}
         />
       ) : null}
@@ -211,7 +218,7 @@ export function DesktopChatPane({
             active={paneActive}
             showAttachments={fileStaging !== undefined}
             stagedFiles={lane.stagedFiles}
-            onAttachFiles={(files, caret) => void lane.attachFiles(files, caret)}
+            onAttachFiles={(files) => void lane.attachFiles(files)}
             onRemoveStagedFile={(attachmentId) => void lane.removeStagedFile(attachmentId)}
             attachmentPreviewUrl={lane.attachmentPreviewUrl}
             attaching={lane.attaching}
@@ -224,10 +231,10 @@ export function DesktopChatPane({
             workspaceLabel={resolvedWorkspaceLabel}
             worktreeLabel={worktreeLabel}
             agentType={session.agentType ?? null}
-            onOpenTerminal={onViewTerminal}
             continuationOffers={continuationOffers}
             onContinueInNewPane={onContinueInNewPane}
             continuationHeld={continuationHeld}
+            harnessChoices={harnessChoices}
             messages={lane.messages}
             warnings={lane.warnings}
             isRunning={lane.isRunning}

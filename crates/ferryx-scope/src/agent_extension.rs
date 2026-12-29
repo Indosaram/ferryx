@@ -190,8 +190,8 @@ mod tests {
     #[test]
     fn bundled_extension_publishes_a_rotated_provider_session() {
         assert!(
-            EXTENSION_SOURCE.contains("lastProviderSessionId"),
-            "extension must remember the provider session id it last published"
+            EXTENSION_SOURCE.contains("lastProviderSession"),
+            "extension must remember the provider session it last published"
         );
         assert!(
             EXTENSION_SOURCE.contains("!rotated"),

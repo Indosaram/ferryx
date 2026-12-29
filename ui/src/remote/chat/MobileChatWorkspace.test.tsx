@@ -162,22 +162,18 @@ describe("MobileChatWorkspace", () => {
     expect(screen.queryByTestId("mobile-chat-quick-actions")).not.toBeInTheDocument();
   });
 
-  it("7. mounts no terminal of its own: the header offers an explicit action instead", () => {
-    const onOpenTerminal = vi.fn();
+  it("7. mounts no terminal of its own and leaves the terminal switch to its owner", () => {
     render(
       <MobileChatWorkspace
         messages={[]}
         onSendMessage={vi.fn()}
-        onOpenTerminal={onOpenTerminal}
       />
     );
 
     // there is no nested drawer, so no second owner of this session and no terminal DOM here
     expect(screen.queryByTestId("terminal-drawer")).not.toBeInTheDocument();
     expect(screen.queryByTestId("terminal-toggle-button")).not.toBeInTheDocument();
-    const open = screen.getByTestId("open-terminal-button");
-    fireEvent.click(open);
-    expect(onOpenTerminal).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /terminal/i })).not.toBeInTheDocument();
   });
 
   it("8. scroll pill updates bottom state and triggers scroll", () => {
@@ -214,6 +210,52 @@ describe("MobileChatWorkspace", () => {
       />,
     );
     expect(window.HTMLElement.prototype.scrollIntoView).toHaveBeenLastCalledWith({ behavior: "auto", block: "end" });
+  });
+
+  it("stays at the end when content grows without a new message, unless the reader left it", () => {
+    const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly entry: { callback: ResizeObserverCallback; targets: Element[] };
+        constructor(callback: ResizeObserverCallback) {
+          this.entry = { callback, targets: [] };
+          observers.push(this.entry);
+        }
+        observe(target: Element) {
+          this.entry.targets.push(target);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    try {
+      render(
+        <MobileChatWorkspace
+          messages={[{ id: "a", role: "assistant", content: "one", timestamp: 1 }]}
+          onSendMessage={vi.fn()}
+        />,
+      );
+      const column = screen.getByTestId("chat-reading-column");
+      const grow = () => {
+        vi.mocked(window.HTMLElement.prototype.scrollIntoView).mockClear();
+        for (const { callback, targets } of observers) {
+          if (targets.includes(column)) callback([], {} as ResizeObserver);
+        }
+      };
+      grow();
+      expect(window.HTMLElement.prototype.scrollIntoView).toHaveBeenLastCalledWith({ behavior: "auto", block: "end" });
+
+      const stream = screen.getByTestId("chat-message-stream");
+      Object.defineProperty(stream, "scrollHeight", { value: 1000, configurable: true });
+      Object.defineProperty(stream, "clientHeight", { value: 300, configurable: true });
+      Object.defineProperty(stream, "scrollTop", { value: 100, configurable: true, writable: true });
+      fireEvent.scroll(stream);
+      grow();
+      expect(window.HTMLElement.prototype.scrollIntoView).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("offers the pill exactly where it stops following the stream", () => {
@@ -287,6 +329,25 @@ describe("MobileChatWorkspace", () => {
     expect(screen.queryByTestId("user-message-sending")).not.toBeInTheDocument();
   });
 
+  it("shows the activity of an unanswered message under it, not on the answer before", () => {
+    render(
+      <MobileChatWorkspace
+        messages={[
+          { id: "a1", role: "assistant" as const, content: "earlier answer", timestamp: 1 },
+          { id: "u2", role: "user" as const, content: "next question", timestamp: 2 },
+        ]}
+        onSendMessage={vi.fn()}
+        onStopExecution={vi.fn()}
+        isRunning
+        activityState="thinking"
+      />
+    );
+    const activity = screen.getByTestId("chat-unanswered-activity");
+    expect(activity).toHaveTextContent("Thinking");
+    expect(screen.getByText("earlier answer").closest("[data-timeline-row-kind]")).not.toHaveTextContent("Thinking");
+    expect(screen.getByText("next question").compareDocumentPosition(activity)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
   it("drops Thinking and Stop/Interrupt the moment the owner reports the turn ended", () => {
     const messages = [
       { id: "u1", role: "user" as const, content: "hi", timestamp: 1 },
@@ -323,7 +384,6 @@ describe("MobileChatWorkspace", () => {
     render(<MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} />);
 
     expect(screen.queryByTestId("thread-header-back")).toBeNull();
-    expect(screen.queryByTestId("open-terminal-button")).toBeNull();
     expect(screen.getByText("Chat")).toBeInTheDocument();
     // no invented "connected" dot when the connection state is unknown
     expect(screen.queryByText("ferryx remote")).not.toBeInTheDocument();

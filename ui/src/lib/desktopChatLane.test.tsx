@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { DESKTOP_CHAT_QUEUE_BUSY, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
+import { DESKTOP_CHAT_QUEUE_BUSY, DESKTOP_CHAT_REFRESH_FAILED, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
+import { CHAT_NO_AGENT, CHAT_NO_READER } from "./chatHostRefusal";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
   useDesktopChat,
@@ -63,14 +64,14 @@ function setup(capabilities: readonly string[] | null = [DESKTOP_CHAT_FILE_CAPAB
 afterEach(() => { cleanup(); localStorage.clear(); });
 
 describe("desktopChatLane staged file delivery", () => {
-  it("stages one file, inserts its editable mention at the caret, and forwards it in submit text", async () => {
+  it("stages one file, puts its mention at the head of the draft, and forwards it in submit text", async () => {
     const { result, file, stage, submitted } = setup();
     act(() => result.current.setDraft("Read this"));
-    await act(async () => { await result.current.attachFiles([file], 5); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(stage).toHaveBeenCalledTimes(1);
     expect(result.current.stagedFiles).toHaveLength(1);
     expect(result.current.attachError).toBeNull();
-    expect(result.current.draft).toBe("Read @notes.txt this");
+    expect(result.current.draft).toBe("@notes.txt Read this");
     // Editing the draft must not cause the lane to append a second copy of the receipt.
     act(() => result.current.setDraft(`${result.current.draft} carefully`));
     const text = result.current.draft;
@@ -84,7 +85,7 @@ describe("desktopChatLane staged file delivery", () => {
   it("refuses a host without the upload capability with a typed error and sends nothing", async () => {
     const { result, file, stage, submit } = setup([]);
     act(() => result.current.setDraft("Read this"));
-    await act(async () => { await result.current.attachFiles([file], 9); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError).toBeInstanceOf(ReferenceFileError);
     expect(result.current.attachError?.code).toBe("UNSUPPORTED");
     expect(result.current.attachError?.message).toContain(DESKTOP_CHAT_FILE_CAPABILITY);
@@ -97,7 +98,7 @@ describe("desktopChatLane staged file delivery", () => {
   it("refuses with an honest local-chat error when no file staging transport is supplied", async () => {
     const { result, file, stage, submit } = setup(null);
     act(() => result.current.setDraft("Read this"));
-    await act(async () => { await result.current.attachFiles([file], 9); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError).toBeInstanceOf(ReferenceFileError);
     expect(result.current.attachError?.code).toBe("UNSUPPORTED");
     expect(result.current.attachError?.message).toContain("no file staging route");
@@ -148,7 +149,7 @@ describe("desktopChatLane staged file delivery", () => {
       finish();
       return { ok: false, code: "FORBIDDEN", message: "View only" };
     });
-    await act(async () => { await result.current.attachFiles([file], 0); });
+    await act(async () => { await result.current.attachFiles([file]); });
     await act(async () => {
       expect(result.current.send(result.current.draft)).toBe(true);
       await completed;
@@ -165,7 +166,7 @@ describe("desktopChatLane staged file delivery", () => {
     stage.mockRejectedValueOnce(new ReferenceFileError("TIMEOUT", "no route", false, {
       hostId: "host-9", hostLabel: "studio", cause: "unreachable",
     }));
-    await act(async () => { await result.current.attachFiles([file], 0); });
+    await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError?.details).toMatchObject({ cause: "unreachable" });
     expect(result.current.hostRefusal).toEqual({ cause: "unreachable", hostId: "host-9", hostLabel: "studio" });
     await act(async () => { await result.current.retryHost(); });
@@ -366,11 +367,98 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     expect(result.current.queuedMessages).toEqual([rows[1]]);
 
     // No staging route here: attaching leaves an error, which refuses every send.
-    await act(async () => { await result.current.attachFiles([new File(["x"], "x.txt")], 0); });
+    await act(async () => { await result.current.attachFiles([new File(["x"], "x.txt")]); });
     expect(result.current.attachError).not.toBeNull();
     act(() => result.current.sendQueuedNow(rows[1]!.id));
     expect(result.current.queuedMessages).toEqual([rows[1]]);
     expect(submitted).toEqual(["first"]);
+  });
+
+  it("says a message is on its way only until the host takes it, and why a shell refused one", async () => {
+    const session: TerminalSession = {
+      id: "ended-pane", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: "ended-backend",
+      lifecycle: "running", ownerId: "owner", daemonEpoch: "1", agentType: "maho",
+    };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let agent = true;
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: {
+        source: "omo-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+      } }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => {
+        if (!agent) return { ok: false, code: "UNSUPPORTED", message: "refused", details: { cause: "noAgent" } };
+        await held;
+        return { ok: true, data: null };
+      },
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: null, identity: { hostId: "local" }, transport, visible: false, pollMs: 0,
+    }));
+    act(() => { void result.current.send("/exit"); });
+    await vi.waitFor(() => expect(result.current.messages).toMatchObject([{ content: "/exit", pending: true }]));
+    await act(async () => { release(); await held; });
+    await vi.waitFor(() => expect(result.current.messages).toMatchObject([{ content: "/exit", pending: false }]));
+
+    agent = false;
+    await act(async () => { await result.current.send("still there?"); });
+    expect(result.current.warnings).toContain(CHAT_NO_AGENT);
+    expect(result.current.draft).toBe("still there?");
+  });
+
+  it("says no agent is running instead of asking for a chat only an agent has", async () => {
+    const history = vi.fn<DesktopChatHandlers["history"]>(async () => ({ ok: true, data: {
+      source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+    } }));
+    const transport = desktopChatTransportFrom({
+      history,
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => ({ ok: true, data: null }),
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const pane = (agentType: TerminalSession["agentType"]): TerminalSession => ({
+      id: "bare-pane", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: "bare-backend",
+      lifecycle: "running", ownerId: "owner", daemonEpoch: "1", agentType,
+    });
+    const { result, rerender } = renderHook(({ session }) => useDesktopChat({
+      session, activityState: null, identity: { hostId: "local" }, transport, visible: false, pollMs: 0,
+    }), { initialProps: { session: pane(null) } });
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toEqual([CHAT_NO_READER]);
+    expect(history).not.toHaveBeenCalled();
+    rerender({ session: pane("claude") });
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toEqual([]);
+  });
+
+  it("reports a failed refresh, but not an agent that has no conversation yet", async () => {
+    const session: TerminalSession = {
+      id: "unstarted-pane", cwd: "/repo", workspaceId: "ws", worktree: null, backendSessionId: "unstarted-backend",
+      lifecycle: "running", ownerId: "owner", daemonEpoch: "1", agentType: "antigravity",
+    };
+    let code = "INTERNAL";
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: false, code, message: "refused" }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => ({ ok: true, data: null }),
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: null, identity: { hostId: "local" }, transport, visible: false, pollMs: 0,
+    }));
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toContain(DESKTOP_CHAT_REFRESH_FAILED);
+    code = "NOT_FOUND";
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.warnings).toEqual([]);
   });
 
   it("says why Send now waits while another message is on its way, until that one lands", async () => {
@@ -430,7 +518,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
       return staged(...args);
     });
     let attaching!: Promise<void>;
-    act(() => { attaching = result.current.attachFiles([file], 0); });
+    act(() => { attaching = result.current.attachFiles([file]); });
     act(() => result.current.sendQueuedNow(result.current.queuedMessages[0]!.id));
     expect(result.current.warnings).toContain(DESKTOP_CHAT_QUEUE_BUSY);
     await act(async () => {
@@ -472,7 +560,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     expect(result.current.queuedMessages).toEqual([rows[1]]);
   });
 
-  it("applies live controls, rejects start-only controls, and holds after an unknown outcome", async () => {
+  it("applies live controls, rejects start-only controls, and holds an unconfirmed value but not another one", async () => {
     sequence += 1;
     const session: TerminalSession = {
       id: `ctrl-pane-${sequence}`,
@@ -488,7 +576,8 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     const control = vi
       .fn<NonNullable<DesktopChatHandlers["control"]>>()
       .mockResolvedValueOnce({ ok: true, data: { status: "applied" } })
-      .mockResolvedValueOnce({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "timed out" });
+      .mockResolvedValueOnce({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "timed out" })
+      .mockResolvedValueOnce({ ok: true, data: { status: "applied" } });
     const workspaceFiles = vi.fn<NonNullable<DesktopChatHandlers["workspaceFiles"]>>(async () => ({
       ok: true,
       data: { files: ["src/index.ts", "src/App.tsx"] },
@@ -530,11 +619,16 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     });
     await vi.waitFor(() => expect(result.current.controlNotice?.status).toBe("unknown"));
 
-    // Subsequent apply on the same held control does not re-dispatch to the transport.
+    act(() => {
+      result.current.applyControl({ controlId: "model", valueId: "sonnet", label: "Sonnet", apply: "command" });
+    });
+    expect(control).toHaveBeenCalledTimes(2);
+
     act(() => {
       result.current.applyControl({ controlId: "model", valueId: "haiku", label: "Haiku", apply: "command" });
     });
-    expect(control).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(result.current.controlNotice?.status).toBe("applied"));
+    expect(control).toHaveBeenCalledTimes(3);
 
     const files = await result.current.searchWorkspaceFiles("App");
     expect(files).toEqual([

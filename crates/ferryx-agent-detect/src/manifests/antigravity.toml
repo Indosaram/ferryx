@@ -86,3 +86,14 @@ priority = 320
 region = "bottom_non_empty_lines(8)"
 visible_blocker = true
 contains = ["do you trust the contents of this project?", "yes, i trust this folder", "↑/↓ navigate · enter confirm"]
+
+# Antigravity CLI 1.6.5 approval and question screens (command, create-file, file-access,
+# question): bottom-anchored so an answered card in scrollback above a live composer is not
+# reported as blocked. Above the omo rule that takes "Requesting permission for:" anywhere.
+[[rules]]
+id = "agy_165_prompt_blocked"
+state = "blocked"
+priority = 410
+region = "bottom_non_empty_lines(2)"
+visible_blocker = true
+line_regex = ['^\s*↑/↓ Navigate\b', '^\s*esc to cancel\b.*needs you\b']

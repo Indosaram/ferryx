@@ -87,6 +87,8 @@ export const MobileChatComposer = React.forwardRef<
   className,
   keyboardOpen = false,
   composerCapabilities = null,
+  agentType = null,
+  harnessChoices,
   onApplyControl,
   controlNotice = null,
   dictationFence = "",
@@ -120,10 +122,16 @@ export const MobileChatComposer = React.forwardRef<
   attachTestId = "attach-file-button",
   fileInputTestId = "file-upload-input",
 }, ref) => {
-  const draft = useComposerDraft({ value, onValueChange, onClearDraft });
+  const draft = useComposerDraft({
+    value,
+    onValueChange,
+    onClearDraft,
+    mentions: attachments.map((attachment) => attachment.mentionText),
+  });
   const {
     text,
     setText,
+    message,
     textareaRef,
     textRef,
     isComposingRef,
@@ -159,21 +167,19 @@ export const MobileChatComposer = React.forwardRef<
 
   const handleQueue = useCallback(() => {
     if (!onQueue || disabled || attaching || isPromptTooLong(textRef.current)) return;
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    const consumed = onQueue(trimmed);
+    if (!message) return;
+    const consumed = onQueue(message);
     if (consumed === false) return;
     clearSentField();
-  }, [attaching, clearSentField, disabled, onQueue, text, textRef]);
+  }, [attaching, clearSentField, disabled, onQueue, message, textRef]);
 
   const handleSteer = useCallback(() => {
     if (!onSteer || disabled || attaching || isPromptTooLong(textRef.current)) return;
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    const consumed = onSteer(trimmed);
+    if (!message) return;
+    const consumed = onSteer(message);
     if (consumed === false) return;
     clearSentField();
-  }, [attaching, clearSentField, disabled, onSteer, text, textRef]);
+  }, [attaching, clearSentField, disabled, onSteer, message, textRef]);
 
   const { editingQueuedId, editingQueuedRef, beginQueuedEdit, endQueuedEdit, commitQueuedEdit } =
     useQueuedEdit(draft, queuedMessages, onEditQueued);
@@ -206,8 +212,7 @@ export const MobileChatComposer = React.forwardRef<
     // on the original pane takes a typed answer: the owner decides what the text means.
     // a file still staging has no mention yet: sending now would leave it behind
     if (disabled || attaching || submitDisabled || submitting || isPromptTooLong(textRef.current)) return;
-    const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!message) return;
     if (offline && attachments.length > 0) {
       setOfflineNotice(
         `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
@@ -219,17 +224,14 @@ export const MobileChatComposer = React.forwardRef<
       commitQueuedEdit();
       return;
     }
-    const consumed = onSend(trimmed);
+    const consumed = onSend(message);
     if (consumed === false) return;
     // The owner keeps the sent text until the host acknowledges it, so a failed send puts it
     // back; the field itself clears the moment the send goes out.
     setOfflineNotice(null);
     recallRef.current = INITIAL_RECALL;
-    setText("");
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "36px";
-    }
-  }, [attachments.length, attaching, commitQueuedEdit, disabled, submitDisabled, submitting, editingQueuedRef, offline, recallRef, text, textRef, textareaRef, onSend, setText]);
+    clearSentField();
+  }, [attachments.length, attaching, clearSentField, commitQueuedEdit, disabled, submitDisabled, submitting, editingQueuedRef, message, offline, recallRef, textRef, onSend]);
 
   const applyRecall = useCallback((next: RecallState, direction: "up" | "down") => {
     recallRef.current = next;
@@ -363,7 +365,7 @@ export const MobileChatComposer = React.forwardRef<
     isComposingRef.current = false;
   }, [isComposingRef]);
 
-  const canSubmit = text.trim().length > 0 && !disabled && !attaching && !submitDisabled && !submitting && !isPromptTooLong(text);
+  const canSubmit = message.length > 0 && !disabled && !attaching && !submitDisabled && !submitting && !isPromptTooLong(text);
   // A prompt waiting on the original pane is a question this box answers, so the box keeps Send
   // beside Stop while one is up. Queue and steer appear only while the agent is working, the
   // draft is nonempty, and that target currently advertises the action.
@@ -389,8 +391,12 @@ export const MobileChatComposer = React.forwardRef<
   const stopButton = isRunning && !showsInterrupt ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} density={density} stopping={stopping} testId={stopTestId} /> : null;
   const sessionOptions = (
     <ComposerSessionOptions
+      // The harness trigger opens a sheet that picks the model, so a second model button would repeat it.
+      hidesModel={harnessTrigger !== undefined}
       composerCapabilities={composerCapabilities}
       onApplyControl={onApplyControl}
+      agentType={agentType}
+      harnessChoices={harnessChoices}
       permissionControl={permissionControl}
       executionModeControl={executionModeControl}
       thinkingControl={thinkingControl}
@@ -521,7 +527,7 @@ export const MobileChatComposer = React.forwardRef<
             onCompositionStart={handleCompositionStart}
             onCompositionEnd={handleCompositionEnd}
             className={cn(
-              "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[220px] overflow-y-auto leading-relaxed scrollbar-sleek",
+              "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[min(220px,28dvh)] overflow-y-auto leading-relaxed scrollbar-sleek",
               dc.input,
             )}
           />
@@ -546,12 +552,12 @@ export const MobileChatComposer = React.forwardRef<
                 </button>
               ) : null}
               {leftControls}
+              {harnessTrigger}
               {!desktop ? sessionOptions : null}
             </div>
 
             <div className={cn("flex", dc.composerRightGroup)}>
               {desktop ? sessionOptions : null}
-              {harnessTrigger}
               <ComposerPrimaryControls
                 density={density}
                 disabled={disabled}

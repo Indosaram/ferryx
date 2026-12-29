@@ -342,6 +342,16 @@ pub fn ingress_path_is_agent_store(
         .filter(|(candidate, _)| *candidate == provider)
         .filter_map(|(_, root)| std::fs::canonicalize(root).ok())
         .any(|root| claimed.starts_with(&root));
+    if wire == "antigravity" {
+        // Its reported transcript lies outside the store discovery reads open files from.
+        return in_own_root
+            && uuid::Uuid::parse_str(id.trim()).is_ok()
+            && claimed.ends_with(
+                Path::new("brain")
+                    .join(id.trim())
+                    .join(".system_generated/logs/transcript_full.jsonl"),
+            );
+    }
     in_own_root
         && ferryx_scope::agent_discovery::extract_session_id_from_path(
             wire,
@@ -380,7 +390,9 @@ pub const MACHINE_IDENTITY_PROBE_ATTEMPTS: u32 = 40;
 /// daemon started by handover knows no conversation until the agent next reports, and without one
 /// an idle pane has no chat history and no name on a remote client.
 pub fn machine_identity_probe_wanted(agent: &str, holds_provider: bool) -> bool {
-    crate::terminal::resume_cwd::machine_admits_agent(agent) && !holds_provider
+    crate::terminal::resume_cwd::machine_admits_agent(agent)
+        && crate::terminal::resume_cwd::discovery_names_the_pane(agent)
+        && !holds_provider
 }
 
 /// Wait before probe number `attempts` (0-based), or `None` once the budget is spent. Doubles
@@ -710,6 +722,7 @@ impl DaemonServer {
         let decision = ferryx_foundation::blocking::run_blocking(move || {
             let discovered = server
                 .ingress_pty_pid(&session_id)
+                .filter(|_| crate::terminal::resume_cwd::discovery_names_the_pane(&agent))
                 .and_then(|pid| ferryx_scope::agent_discovery::discover_agent_session(pid, &agent))
                 .and_then(|(found, source)| binding_discovery(&agent, found, source));
             // With no discovered id, an agent that keeps no process-bound session record is

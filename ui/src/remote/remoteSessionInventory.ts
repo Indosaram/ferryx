@@ -707,6 +707,33 @@ export type MachineAgentStateFrame = {
 };
 
 /**
+ * The state in a `panel.session` frame of the machine events socket. A chat with no terminal
+ * attached learns its agent's state only here. Its host id is not the account's machine id, so
+ * the frame names no machine: the socket it came from does. `unknown` is a screen the host could
+ * not judge and says nothing, except when the agent has left the pane.
+ */
+function panelSessionActivity(frame: Record<string, unknown>): MachineAgentStateFrame | null {
+  const sessionId = text(frame.sessionId);
+  const left = frame.agentPresent === false;
+  const state =
+    frame.state === "working" ? "working"
+    : frame.state === "blocked" ? "waiting"
+    : frame.state === "idle" || (frame.state === "unknown" && left) ? "idle"
+    : null;
+  if (!sessionId || !state) return null;
+  const kind = blockedKind(frame.kind);
+  return {
+    machineId: null,
+    sessionId,
+    daemonEpoch: null,
+    state,
+    ...(frame.state === "idle" ? { explicitIdle: true } : {}),
+    agent: null,
+    ...(state === "waiting" && kind ? { kind } : {}),
+  };
+}
+
+/**
  * Decodes an `agent_state` control frame from an attached terminal socket. Frames are
  * only accepted for the three known states, so an unfamiliar vocabulary stays
  * unreported instead of being guessed at.
@@ -725,6 +752,7 @@ export function parseMachineAgentStateFrame(raw: unknown): MachineAgentStateFram
     }
   }
   const frame = record(value);
+  if (frame?.type === "panel.session") return panelSessionActivity(frame);
   if (!frame || frame.type !== "agent_state") return null;
   const target = record(frame.target);
   const sessionId = text(target?.sessionId ?? target?.session_id);

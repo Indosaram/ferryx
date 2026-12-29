@@ -1,0 +1,35 @@
+status: running
+> Use your ask-question tool: ask one
+  multi-select question, 'Which of these
+  deployment targets should be updated
+  today?', with long options: 'Production
+  cluster in the Seoul region', 'Staging
+  cluster in the Tokyo region'.
+
+? Which of these deployment targets should be
+updated today?
+(skipped)
+
+  The question was skipped. Let me know if
+  you'd like to do anything else.
+
+───────────────────────────────────────────
+> Run this exact shell command: rm -f
+  probe.txt && curl -s https://example.com -o
+  page3.html
+
+● Ran (rm -f probe.t...) (ctrl+o to expand)
+
+Command
+──────────────────────────────────────────────
+
+Requesting permission for:
+   rm -f probe.txt && curl -s
+https://example.com -o page3.html
+
+Run this command?
+> 1. Yes, run command
+  2. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expan
+esc to cancel     ⚑ 1 needs you · alt+[ agents

@@ -370,7 +370,7 @@ function pathBasename(path: string): string {
  */
 const GENERATED_PROJECT_LABEL = /^project-[0-9a-f]{12,}/i;
 
-function phoneProjectLabel(project: SidebarProjectNode): { readonly name: string; readonly host: string | null } {
+export function phoneProjectLabel(project: SidebarProjectNode): { readonly name: string; readonly host: string | null } {
   if (GENERATED_PROJECT_LABEL.test(project.label)) {
     const node = project.worktrees.find((row) => row.worktreeSlug === null) ?? project.worktrees[0];
     const folder = node ? pathBasename(node.path) : "";

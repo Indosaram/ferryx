@@ -4821,7 +4821,11 @@ export function selectSessionActivity(
   const backendSessionId = state.sessions[sessionId]?.backendSessionId;
   return withAttention(
     state.activityBySessionId?.[sessionId],
-    backendSessionId ? workspaceSessionAttention(attentionBySessionId, state.workspaceId ?? state.sessions[sessionId]?.workspaceId, backendSessionId) : undefined,
+    // The daemon reports a paired session by its owner's id; its pane holds a proxy id.
+    backendSessionId
+      ? workspaceSessionAttention(attentionBySessionId, state.workspaceId ?? state.sessions[sessionId]?.workspaceId,
+        owningBackendSessionId(sessionId, backendSessionId))
+      : undefined,
   );
 }
 
