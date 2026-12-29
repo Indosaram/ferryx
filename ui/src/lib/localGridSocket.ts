@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+import { terminalInputQueue } from "./nativeTerminalInputQueue";
 import type { WebSocketLike } from "../remote/RemoteTerminal";
 
 const pendingWrites = new Map<string, Promise<void>>();
@@ -14,6 +15,11 @@ export function createLocalGridSocket(sessionId: string): WebSocketLike {
   let streamId: string | null = null;
   let closed = false;
   function write(data: string): void {
+    // The native pane this one replaced may have lost the beginning of the line being typed.
+    if (terminalInputQueue.isTailOfLostLine(sessionId, data)) {
+      console.warn("Compatibility renderer input not sent: the beginning of the line was lost");
+      return;
+    }
     const pending = (pendingWrites.get(sessionId) ?? Promise.resolve())
       .then(() => invoke<void>("cmd_terminal_write", { sessionId, data }))
       .catch((error: unknown) => {

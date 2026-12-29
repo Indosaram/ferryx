@@ -390,7 +390,8 @@ describe("native terminal presentation retention", () => {
     });
     expect(commands("cmd_native_terminal_attach")).toHaveLength(2);
     expect(commands("cmd_native_terminal_send_input")).toHaveLength(1);
-    expect(view.queryByRole("alert")).toBeNull();
+    // The same session, bound anew: its user is told that the key was lost.
+    expect(view.getByRole("alert")).toHaveTextContent("Your last input was not sent. Type it again.");
   });
 
   it("uncovers a pane whose first frame finishes after set_bounds gave up waiting", async () => {
