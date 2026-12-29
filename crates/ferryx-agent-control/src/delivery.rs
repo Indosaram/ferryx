@@ -276,10 +276,18 @@ pub fn input_settle_horizon() -> Duration {
 /// ([`AgentEventBus::input_observed`]). The send queue drains a pane on the edge into this state.
 pub fn pane_ready(bus: &AgentEventBus, session_id: &str) -> bool {
     bus.latest(session_id).is_some_and(|observation| {
-        observation.state == AgentControlState::Idle
-            && observation.prompt_id.is_none()
+        // An agent that reports itself working while its transcript shows the turn over (only
+        // background work goes on, [`AgentEventBus::note_turn_over`]) takes input as an idle one.
+        reads_idle(bus, &observation)
             && bus.input_observed(session_id, observation.sequence, input_settle_horizon())
     })
+}
+
+/// Whether `reading` lets input in: idle with no prompt, or a working report of a turn whose
+/// transcript shows it over while only background work goes on ([`AgentEventBus::note_turn_over`]).
+pub fn reads_idle(bus: &AgentEventBus, reading: &AgentObservation) -> bool {
+    reading.prompt_id.is_none()
+        && (reading.state == AgentControlState::Idle || bus.turn_over_covers(reading))
 }
 
 /// Who holds a pane, as the daemon that owns it knows: the facts the typing gate needs besides
@@ -1323,6 +1331,46 @@ mod tests {
             not_ready_message(Some(&reading)),
             "the pane reads idle but newer input to it is not settled yet"
         );
+    }
+
+    /// sps-iv4: maho reports working while a background shell it left runs, after its turn ended.
+    /// The transcript's end of that turn (`note_turn_over`) lets the pane take the next message,
+    /// a waiting delivery wakes on it, and a new working episode is not covered.
+    #[tokio::test]
+    async fn a_working_report_whose_turn_is_over_takes_the_next_message() {
+        let bus = AgentEventBus::new(16);
+        let working = |screen: &str| crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Working,
+            state_source: AgentStateSource::Provider,
+            tier: AgentTier::Native,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some(screen.into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        };
+        let reading = bus.publish(working("answering"));
+        assert!(!pane_ready(&bus, "s"), "a running turn takes no message");
+
+        let waiting = wait_until_ready(&bus, "s", Duration::from_secs(30));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        bus.note_turn_over(&reading);
+        assert!(waiting.await, "the waiting delivery wakes on the proof");
+        assert!(pane_ready(&bus, "s"));
+        // The same working episode, re-read (the screen moved), stays covered.
+        bus.publish(working("background"));
+        assert!(pane_ready(&bus, "s"));
+
+        // A turn that starts later is a new episode: not covered.
+        let mut idle = working("idle");
+        idle.state = AgentControlState::Idle;
+        bus.publish(idle);
+        bus.publish(working("next turn"));
+        assert!(!pane_ready(&bus, "s"));
     }
 
     #[test]
