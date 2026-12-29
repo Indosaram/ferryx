@@ -138,6 +138,7 @@ async fn a_successor_adopts_conversations_only_for_sessions_it_owns() {
             transcript_path: None,
         },
         released: false,
+        reported_state: None,
     };
     let states = server.session_service.agent_state_hub();
 

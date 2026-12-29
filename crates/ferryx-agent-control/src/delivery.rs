@@ -371,10 +371,18 @@ pub const UNRECOGNIZED_SCREEN_BOUND: Duration = Duration::from_secs(30);
 /// read from the screen, with no prompt. `None` for any other reading.
 fn unrecognized_since(bus: &AgentEventBus, session_id: &str) -> Option<i64> {
     let reading = bus.latest(session_id)?;
-    (reading.state == AgentControlState::Unknown
-        && reading.state_source != crate::AgentStateSource::Provider
-        && reading.prompt_id.is_none())
-    .then_some(reading.state_since_ms?)
+    if reading.state != AgentControlState::Unknown
+        || reading.state_source == crate::AgentStateSource::Provider
+        || reading.prompt_id.is_some()
+    {
+        return None;
+    }
+    // A pane a handover passed on reads unknown with no state time at all (sps-fix3-queue: its
+    // agent's idle report went to the predecessor). Its wait is bounded from when this daemon
+    // first saw the agent, so the owner is told instead of the message waiting for ever.
+    reading
+        .state_since_ms
+        .or_else(|| bus.unreported_agent_noted_ms(session_id))
 }
 
 /// How long until the unrecognised screen of `session_id` reaches [`UNRECOGNIZED_SCREEN_BOUND`],
@@ -1137,6 +1145,48 @@ mod tests {
         assert!(!unverified_may_be_booting(Some(&reported), now));
         assert!(!unverified_may_be_booting(Some(&working), now));
         assert!(!unverified_may_be_booting(None, now));
+    }
+
+    /// sps-fix3-queue (nirvana-build, 44433dd01): after a handover the pane read
+    /// `unknown`, source `none`, with no state time, so the bound never started and the message
+    /// waited AGENT_BOOTING for ever. The wait is bounded from when this daemon saw the agent.
+    #[test]
+    fn a_handed_over_pane_with_no_state_time_is_reported_after_the_bound() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+        let reader = std::sync::Arc::clone(&clock);
+        let bus = AgentEventBus::with_clock(
+            16,
+            Box::new(move || reader.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        bus.note_adopted("s");
+        bus.publish(crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Unknown,
+            state_source: AgentStateSource::None,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: None,
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        });
+        let maho = PaneOccupant::Agent {
+            registry: "maho".into(),
+            reported: false,
+        };
+        let held = pane_verdict(&bus, "s", &maho);
+        assert!(matches!(held, PaneVerdict::Booting { .. }), "{held:?}");
+        assert!(unrecognized_due_in(&bus, "s").is_some(), "the wait is bounded");
+        let bound = i64::try_from(UNRECOGNIZED_SCREEN_BOUND.as_millis()).expect("bound");
+        clock.store(10_000 + bound, std::sync::atomic::Ordering::SeqCst);
+        let told = pane_verdict(&bus, "s", &maho);
+        assert!(matches!(told, PaneVerdict::Unrecognized { .. }), "{told:?}");
+        assert_eq!(
+            told.refusal(TypingMode::WhenIdle).map(|refusal| refusal.code()),
+            Some(SCREEN_UNRECOGNIZED)
+        );
     }
 
     /// MINOR 9: an agent whose screen reads as nothing its manifest knows is never typed into by a

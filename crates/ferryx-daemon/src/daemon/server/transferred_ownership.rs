@@ -99,6 +99,7 @@ pub async fn described_conversations(
             agent: session.agent_type,
             provider_session: session.provider_session?,
             released: false,
+            reported_state: None,
         })
     });
     let described = futures_util::future::join_all(asked).await;

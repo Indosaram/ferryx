@@ -67,6 +67,38 @@ not = [
 ]
 
 [[rules]]
+id = "maho_working"
+state = "working"
+priority = 160
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+# maho (mhc) draws its turn as "── ⠇ Working (5s • Esc to interrupt) ──" right above the editor.
+line_regex = ['[\x{2800}-\x{28FF}] Working \(']
+
+[[rules]]
+id = "maho_prompt_idle"
+state = "idle"
+priority = 45
+region = "bottom_non_empty_lines(6)"
+visible_idle = true
+# maho (mhc) between turns: the "❯" editor line over the "ctx 10% 41K/400K" meter and the
+# "🌟 Maho Code" tag line, also after a background job finished or at a narrow width. Without
+# this rule a pane with no state reporter (one handed over, or an older reporter) never read
+# idle, so every queued message was held as AGENT_BOOTING (sps-fix3-queue). The working line
+# sits right above the editor while a turn runs and vetoes idle.
+all = [
+  { line_regex = ['^\s*❯'] },
+  { contains = ["Maho Code"] },
+  { line_regex = ['ctx \d+% \d+(?:\.\d+)?[kKmM]?/\d+(?:\.\d+)?[kKmM]'] },
+]
+not = [
+  { line_regex = ['[\x{2800}-\x{28FF}]'] },
+  { contains = ["to interrupt"] },
+  { contains = ["waiting for your answer"] },
+  { contains = ["waiting for approval"] },
+]
+
+[[rules]]
 id = "senpi_footer_idle"
 state = "idle"
 priority = 40

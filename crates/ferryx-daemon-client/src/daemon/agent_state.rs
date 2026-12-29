@@ -167,6 +167,12 @@ pub struct LearnedConversation {
     /// The agent had left the pane.
     #[serde(default)]
     pub released: bool,
+    /// The state word the agent itself last reported to the predecessor (its extension's own
+    /// report, never a screen guess). A reporter sends only changes, so without it a successor
+    /// never learns that an agent idle since before the handover is idle, and every message
+    /// to that pane waited as AGENT_BOOTING (sps-fix3-queue). Absent from older predecessors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_state: Option<String>,
 }
 
 pub struct AgentStateHub {
@@ -758,6 +764,8 @@ impl AgentStateHub {
                     agent: state.agent.clone(),
                     provider_session: state.provider_session.clone()?,
                     released: state.origin == AgentStateOrigin::ProcessReleased,
+                    reported_state: (state.origin == AgentStateOrigin::Agent)
+                        .then(|| state.state.clone()),
                 })
             })
             .collect()
@@ -769,16 +777,23 @@ impl AgentStateHub {
     pub fn adopt_learned(&self, learned: LearnedConversation) -> bool {
         let mut retained = self.retained.lock();
         let previous = retained.get(&learned.session_id);
+        // The agent's own last report carries over as its report; otherwise the activity is the
+        // screen's to infer.
+        let reported = learned.reported_state.filter(|_| !learned.released);
         let incoming = AgentState {
             session_id: learned.session_id,
-            state: ferryx_core::protocol_kernels::AgentStateWord::Idle
-                .as_str()
-                .to_string(),
+            state: reported.clone().unwrap_or_else(|| {
+                ferryx_core::protocol_kernels::AgentStateWord::Idle
+                    .as_str()
+                    .to_string()
+            }),
             agent: learned.agent,
             provider_session: Some(learned.provider_session),
             detail: None,
             origin: if learned.released {
                 AgentStateOrigin::ProcessReleased
+            } else if reported.is_some() {
+                AgentStateOrigin::Agent
             } else {
                 AgentStateOrigin::ProcessObserved
             },
@@ -1151,6 +1166,42 @@ mod tests {
         assert_eq!(
             hub.current("paired").unwrap().provider_session,
             Some(provider("new"))
+        );
+    }
+
+    /// sps-fix3-queue: an agent idle since before a handover reports nothing more (its reporter
+    /// sends only changes). The successor takes the agent's own last report with the
+    /// conversation; a predecessor that sends no report leaves the activity to the screen.
+    #[test]
+    fn a_successor_takes_the_state_the_agent_last_reported() {
+        let predecessor = AgentStateHub::new(8);
+        predecessor.publish_canonical(AgentState {
+            agent: Some("omo".into()),
+            provider_session: Some(provider("maho")),
+            ..state("pane", "idle")
+        });
+        let learned = predecessor.learned_conversations();
+        assert_eq!(learned[0].reported_state.as_deref(), Some("idle"));
+
+        let successor = AgentStateHub::new(8);
+        let wire = serde_json::to_string(&learned).unwrap();
+        for one in serde_json::from_str::<Vec<LearnedConversation>>(&wire).unwrap() {
+            assert!(successor.adopt_learned(one));
+        }
+        let held = successor.current("pane").unwrap();
+        assert_eq!(held.state, "idle");
+        assert_eq!(held.origin, AgentStateOrigin::Agent);
+
+        // An older predecessor's record has no reportedState.
+        let mut older = serde_json::to_value(&learned).unwrap();
+        older[0].as_object_mut().unwrap().remove("reportedState");
+        older[0]["sessionId"] = serde_json::json!("old");
+        let older: Vec<LearnedConversation> = serde_json::from_value(older).unwrap();
+        let successor = AgentStateHub::new(8);
+        assert!(successor.adopt_learned(older.into_iter().next().unwrap()));
+        assert_eq!(
+            successor.current("old").unwrap().origin,
+            AgentStateOrigin::ProcessObserved
         );
     }
 
