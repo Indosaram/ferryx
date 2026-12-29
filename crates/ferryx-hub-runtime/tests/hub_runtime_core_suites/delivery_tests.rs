@@ -840,10 +840,13 @@ async fn an_input_queued_ahead_and_typed_after_the_readiness_check_keeps_the_del
 
     assert_eq!(
         delivery.await.expect("typed"),
+        // The agent's own idle report is older than the Enter ahead, so under the step the
+        // agent is taken to be working on it (a screen-only reading would say the input is not
+        // settled yet; this gateway judges such a reading only once its screen stayed quiet).
         not_ready_report(
             session_id,
             "sv-goal-r1-d7",
-            Some("the pane reads idle but newer input to it is not settled yet")
+            Some("the agent is working; nothing was typed")
         ),
         "the Enter ahead reached the pane after the readiness check: under the step the \
          pane is no longer observed ready, so nothing is typed"

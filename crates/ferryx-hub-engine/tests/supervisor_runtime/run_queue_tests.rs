@@ -806,8 +806,8 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         .fetch_one(&f.pool)
         .await
         .unwrap();
-    // The daemon refuses a launch variable of its own namespace (decision 1) and names the pane
-    // itself; the run records that pane, which is who reports for it.
+    // The daemon names the pane itself (its own `FERRYX_SESSION_ID`, which a profile may not
+    // set, decision 1); the run records that pane, which is who reports for it.
     assert!(
         request
             .env

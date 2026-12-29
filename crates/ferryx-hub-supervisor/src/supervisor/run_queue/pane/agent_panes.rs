@@ -369,28 +369,34 @@ pub fn serve_control(dir: &std::path::Path) {
     use super::super::super::command_guard;
     std::fs::create_dir_all(dir).expect("the control socket's folder");
     let socket = dir.join("c.sock");
+    // A fixture that builds its workers more than once serves the same socket: the first
+    // listener keeps answering.
     #[cfg(unix)]
-    {
-        let listener =
-            std::os::unix::net::UnixListener::bind(&socket).expect("a test control socket");
-        std::thread::spawn(move || {
-            for connection in listener.incoming() {
-                drop(connection);
-            }
-        });
+    match std::os::unix::net::UnixListener::bind(&socket) {
+        Ok(listener) => {
+            std::thread::spawn(move || {
+                for connection in listener.incoming() {
+                    drop(connection);
+                }
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+        Err(error) => panic!("a test control socket: {error}"),
     }
     #[cfg(windows)]
     {
         let pipe = command_guard::windows::ControlPipe::new(&socket).expect("a test control pipe");
-        let mut server = pipe.instance(true).expect("a test control pipe");
-        tokio::spawn(async move {
-            while server.connect().await.is_ok() {
-                match pipe.instance(false) {
-                    Ok(next) => server = next,
-                    Err(_) => break,
+        // The first instance of an existing pipe is refused: that pipe already answers.
+        if let Ok(mut server) = pipe.instance(true) {
+            tokio::spawn(async move {
+                while server.connect().await.is_ok() {
+                    match pipe.instance(false) {
+                        Ok(next) => server = next,
+                        Err(_) => break,
+                    }
                 }
-            }
-        });
+            });
+        }
     }
     command_guard::set_control(socket, std::env::current_exe());
 }
