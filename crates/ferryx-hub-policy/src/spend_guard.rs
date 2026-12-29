@@ -178,7 +178,6 @@ fn classify_text(text: &str) -> Option<Refusal> {
                 "buy credit",
                 "credit purchase",
                 "purchase credit",
-                "add credit",
                 "top up",
                 "top-up",
             ],
@@ -222,14 +221,23 @@ fn classify_text(text: &str) -> Option<Refusal> {
         }
     }
     // D-3: an amount or a qualifier may stand between the verb and the credits ("Buy $20 of
-    // usage credits now?"): a buying verb and credits in one sentence offer a purchase.
-    const BUYING: [&str; 4] = ["buy", "purchase", "add", "top up"];
+    // usage credits now?"): a buying verb and credits in one sentence offer a purchase when the
+    // sentence also names money or what the credits pay for. "Add a Credits section" does not.
+    // "Top up" is a phrase, matched above.
+    const BUYING: [&str; 3] = ["buy", "purchase", "add"];
+    const PAID: [&str; 7] = [
+        "usage", "extra", "account", "balance", "billing", "prepaid", "api",
+    ];
     let purchase = lower.split(['\n', '.', '?', '!', ';']).any(|sentence| {
-        sentence.contains("credit")
-            && sentence
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != ' ')
-                .flat_map(|part| part.split(' '))
-                .any(|word| BUYING.iter().any(|verb| word == *verb))
+        let words: Vec<&str> = sentence
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let money = sentence.contains(['$', '€', '£', '¥', '₩'])
+            || words.iter().any(|word| {
+                matches!(*word, "usd" | "eur" | "dollars" | "dollar") || PAID.contains(word)
+            });
+        sentence.contains("credit") && money && words.iter().any(|word| BUYING.contains(word))
     });
     purchase.then_some(Refusal::CreditPurchase)
 }

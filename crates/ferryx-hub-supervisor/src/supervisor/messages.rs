@@ -490,6 +490,31 @@ enum PromptReply {
     Unanswered,
 }
 
+/// A question open for the owner: an approval card he was sent, or his own turn's question.
+struct OpenQuestion {
+    leader: Row,
+    pane: String,
+    prompt: super::pane_prompt::OpenPrompt,
+    /// An approval card (its leader is marked [`OWNER_CARD`]), not a plain question of his own.
+    card: bool,
+}
+
+impl OpenQuestion {
+    fn tag(&self) -> String {
+        owner_card_tag(&self.leader.session, &self.prompt.id)
+    }
+}
+
+/// Whether `words` read as a bare answer to some question: an option number, or yes or no.
+fn bare_answer(words: &str) -> bool {
+    let words = words.trim().to_lowercase();
+    (!words.is_empty() && words.len() <= 2 && words.chars().all(|c| c.is_ascii_digit()))
+        || matches!(
+            words.as_str(),
+            "y" | "n" | "yes" | "no" | "ok" | "네" | "예" | "응" | "아니" | "아니요" | "아니오"
+        )
+}
+
 /// How many rights a requester has: a turn of more rights never starts in a pane that last ran a
 /// turn of fewer without a restart.
 /// The `owner_wait` marker of a turn whose approval card was sent to the owner, and of one whose
@@ -963,10 +988,7 @@ impl Messages {
     ) -> Result<Accepted, MessageError> {
         let (row, repeated) = self.store_replacing(&submission, None, quoted).await?;
         if !repeated && !quoted && may_answer {
-            // Under the step lock, as a steer: the leader cannot settle between the answer and
-            // the join, which would leave this row joined to a finished turn.
-            let lock = self.step_lock(&row.session);
-            let _held = lock.lock().await;
+            // It takes the step lock of the session it answers into itself (the lock rule).
             self.answer_open_prompt(&row).await?;
         }
         let row = self.row(&row.request_id).await?.unwrap_or(row);
@@ -1264,10 +1286,11 @@ impl Messages {
                 joined: row.joined.clone(),
             });
         }
-        let lock = self.step_lock(&row.session);
-        let _held = lock.lock().await;
         // While a prompt is open, a reply answers it or waits; it is never typed into the prompt.
+        // The answer takes its own step lock (the lock rule), the join this session's.
         if !row.quoted && self.answer_open_prompt(&row).await? == PromptReply::NoPrompt {
+            let lock = self.step_lock(&row.session);
+            let _held = lock.lock().await;
             self.join_running(&row).await?;
         }
         self.wake.notify_one();
@@ -1348,10 +1371,25 @@ impl Messages {
     /// and `row` joins that turn, settling with it, instead of queueing behind it. An approval
     /// takes only the owner's answer; words that answer nothing stay a message and its sender is
     /// told a question is open.
+    ///
+    /// The lock rule: a task holds at most one step lock and never waits for a second while it
+    /// holds one. This is called with none held and takes the lock of the one session it answers
+    /// into, only for that answer, so the leader cannot settle between the answer and the join.
+    /// (B1: the owner answering a card of his own session took his own lock twice and the hub
+    /// stood still; two sessions answering into each other could each wait on the other.)
     async fn answer_open_prompt(&self, row: &Row) -> Result<PromptReply, MessageError> {
         if let Some(reply) = self.answer_owner_approval(row).await? {
             return Ok(reply);
         }
+        let lock = self.step_lock(&row.session);
+        let _held = lock.lock().await;
+        self.answer_own_prompt(row, &row.text).await
+    }
+
+    /// [`Self::answer_open_prompt`] for the prompt of `row`'s own session, answered with `words`
+    /// (its text, or what follows a tag naming that prompt). The caller holds that session's step
+    /// lock.
+    async fn answer_own_prompt(&self, row: &Row, words: &str) -> Result<PromptReply, MessageError> {
         let Some(leader) = self.leader(&row.session).await? else {
             return Ok(PromptReply::NoPrompt);
         };
@@ -1380,7 +1418,7 @@ impl Messages {
             return Ok(PromptReply::Unanswered);
         }
         let owner = self.owner().await?;
-        let Some(answer) = super::pane_prompt::answer_of(&prompt, &row.text) else {
+        let Some(answer) = super::pane_prompt::answer_of(&prompt, words) else {
             self.tell_sender(row, &origin, &crate::locale::text(
                 "질문이 열려 있습니다. 번호나 선택지 이름으로 답해 주세요. 이 메시지는 그 다음에 처리합니다.",
                 "A question is open. Answer it with the number or the option's name; this message is taken up after it.",
@@ -1415,17 +1453,7 @@ impl Messages {
             // The prompt changed or closed before the answer reached it: the reply is not run
             // later as an order of its own; its sender is told.
             tracing::warn!(%error, request = %row.request_id, "a reply to an open prompt was not given to it");
-            let missed = crate::locale::text(
-                "답이 닿기 전에 질문이 바뀌었거나 닫혔습니다. 이 답은 실행하지 않았습니다. 지금 열린 질문을 보고 다시 답해 주세요.",
-                "The question changed or closed before your answer reached it; the answer was not run. Look at the open question and answer again.",
-            );
-            self.tell_sender(row, &origin, &missed).await?;
-            sqlx::query(
-                "UPDATE supervisor_messages SET state = 'cancelled' WHERE request_id = ? AND state = 'accepted'",
-            )
-            .bind(&row.request_id)
-            .execute(&self.pool)
-            .await?;
+            self.missed_answer(row, &origin).await?;
             return Ok(PromptReply::Answered);
         }
         // Typed, not handed: the agent took it as the prompt's answer, so it settles with the
@@ -1611,11 +1639,10 @@ impl Messages {
         Ok(())
     }
 
-    /// The approvals open for the owner in other sessions: each running turn whose card he was
-    /// sent and whose pane still shows that prompt.
-    async fn owner_approvals(
-        &self,
-    ) -> Result<Vec<(Row, String, super::pane_prompt::OpenPrompt)>, MessageError> {
+    /// The approval cards the owner was sent whose turn still runs: those whose pane still shows
+    /// the card's prompt, and whether any other card is stale (its prompt changed or closed and
+    /// the next step has not told him yet).
+    async fn owner_approvals(&self) -> Result<(Vec<OpenQuestion>, bool), MessageError> {
         let leaders: Vec<Row> = sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM supervisor_messages
               WHERE state = 'typed' AND joined IS NULL AND owner_wait LIKE '{OWNER_CARD}%'
@@ -1625,23 +1652,61 @@ impl Messages {
         .await?;
         let host = Arc::clone(self.sessions.launcher().host());
         let mut open = Vec::new();
+        let mut stale = false;
         for leader in leaders {
-            let Some(pane) = self.sessions.load(&leader.session).await?.pane else {
-                continue;
+            let pane = self.sessions.load(&leader.session).await?.pane;
+            let prompt = match &pane {
+                Some(pane) => host.read(pane).await?.and_then(|reading| reading.prompt),
+                None => None,
             };
-            let prompt = host.read(&pane).await?.and_then(|reading| reading.prompt);
-            if let Some(prompt) = prompt.filter(|prompt| {
-                owner_decides(&prompt) && leader.owner_wait == Some(owner_card_mark(&prompt.id))
-            }) {
-                open.push((leader, pane, prompt));
+            match (pane, prompt) {
+                (Some(pane), Some(prompt))
+                    if owner_decides(&prompt)
+                        && leader.owner_wait == Some(owner_card_mark(&prompt.id)) =>
+                {
+                    open.push(OpenQuestion {
+                        leader,
+                        pane,
+                        prompt,
+                        card: true,
+                    });
+                }
+                _ => stale = true,
             }
         }
-        Ok(open)
+        Ok((open, stale))
+    }
+
+    /// The prompt the running turn of `row`'s own session waits on, if any.
+    async fn own_question(&self, row: &Row) -> Result<Option<OpenQuestion>, MessageError> {
+        let Some(leader) = self.leader(&row.session).await? else {
+            return Ok(None);
+        };
+        if leader.state() != MessageState::Typed || leader.request_id == row.request_id {
+            return Ok(None);
+        }
+        let Some(pane) = self.sessions.load(&row.session).await?.pane else {
+            return Ok(None);
+        };
+        let host = Arc::clone(self.sessions.launcher().host());
+        let Some(prompt) = host.read(&pane).await?.and_then(|reading| reading.prompt) else {
+            return Ok(None);
+        };
+        Ok(Some(OpenQuestion {
+            leader,
+            pane,
+            prompt,
+            card: false,
+        }))
     }
 
     /// MINOR 7: the owner's words in his own conversation (DM or app) answer an approval card he
-    /// was sent for another session. With more than one open, a bare answer is asked back; the
-    /// card's tag (`#tag 1`) picks one. `None`: the words answer no approval card.
+    /// was sent, in another session or his own. The open questions are those cards and the
+    /// question of his own running turn. Words that fit exactly one answer it; a tag (`#tag 1`)
+    /// picks one. Words that fit more than one are asked back with every open question and its
+    /// tag, and never run as a turn of their own (M1); a bare answer while a card just went stale
+    /// is told it missed and never run (m1). `None`: the words answer no card, so the session's
+    /// own prompt (if any) is tried as for anybody else.
     async fn answer_owner_approval(&self, row: &Row) -> Result<Option<PromptReply>, MessageError> {
         let owner = self.owner().await?;
         let is_owner = row
@@ -1653,9 +1718,14 @@ impl Messages {
         if self.sessions.load(&row.session).await?.kind != SessionKind::Owner {
             return Ok(None);
         }
-        let approvals = self.owner_approvals().await?;
-        if approvals.is_empty() {
+        let (mut open, stale) = self.owner_approvals().await?;
+        if open.is_empty() && !stale {
             return Ok(None);
+        }
+        if let Some(own) = self.own_question(row).await? {
+            if !open.iter().any(|card| card.leader.session == own.leader.session) {
+                open.push(own);
+            }
         }
         let said = row.text.trim();
         let (named, words) = match said.strip_prefix('#') {
@@ -1665,42 +1735,42 @@ impl Messages {
             }
             None => (None, said),
         };
-        let fits: Vec<_> = approvals
+        // A tag that names no open question is not an answer: `#` starts ordinary words too.
+        if let Some(tag) = &named {
+            if !open.iter().any(|question| question.tag() == *tag) {
+                return Ok(None);
+            }
+        }
+        let fits: Vec<_> = open
             .iter()
-            .filter(|(leader, _, prompt)| {
-                named
-                    .as_deref()
-                    .is_none_or(|tag| owner_card_tag(&leader.session, &prompt.id) == tag)
-            })
-            .filter_map(|(leader, pane, prompt)| {
-                super::pane_prompt::answer_of(prompt, words)
-                    .map(|answer| (leader, pane, prompt, answer))
+            .filter(|question| named.as_deref().is_none_or(|tag| question.tag() == tag))
+            .filter_map(|question| {
+                super::pane_prompt::answer_of(&question.prompt, words).map(|answer| (question, answer))
             })
             .collect();
-        let own_prompt = match self.leader(&row.session).await? {
-            Some(leader)
-                if leader.state() == MessageState::Typed && leader.request_id != row.request_id =>
-            {
-                match self.sessions.load(&row.session).await?.pane {
-                    Some(pane) => self
-                        .sessions
-                        .launcher()
-                        .host()
-                        .read(&pane)
-                        .await?
-                        .and_then(|r| r.prompt)
-                        .is_some(),
-                    None => false,
-                }
-            }
-            _ => false,
-        };
         let origin = row.origin()?;
         match fits.as_slice() {
-            [] if named.is_none() => Ok(None),
-            [(leader, pane, prompt, answer)]
-                if named.is_some() || !own_prompt || leader.session == row.session =>
-            {
+            [] if named.is_none() => {
+                if stale && bare_answer(words) {
+                    self.missed_answer(row, &origin).await?;
+                    return Ok(Some(PromptReply::Answered));
+                }
+                Ok(None)
+            }
+            [(question, _)] if !question.card => {
+                // His own session's question that is no card: answered by the rules of any
+                // answer there, with the words after the tag.
+                let lock = self.step_lock(&row.session);
+                let _held = lock.lock().await;
+                Ok(Some(self.answer_own_prompt(row, words).await?))
+            }
+            [(question, answer)] => {
+                let OpenQuestion {
+                    leader,
+                    pane,
+                    prompt,
+                    ..
+                } = question;
                 let lock = self.step_lock(&leader.session);
                 let _held = lock.lock().await;
                 let host = Arc::clone(self.sessions.launcher().host());
@@ -1709,15 +1779,7 @@ impl Messages {
                     .await
                 {
                     tracing::warn!(%error, request = %row.request_id, "the owner's approval did not reach its prompt");
-                    self.tell_sender(row, &origin, &crate::locale::text(
-                        "답이 닿기 전에 질문이 바뀌었거나 닫혔습니다. 이 답은 실행하지 않았습니다. 지금 열린 질문을 보고 다시 답해 주세요.",
-                        "The question changed or closed before your answer reached it; the answer was not run. Look at the open question and answer again.",
-                    ))
-                    .await?;
-                    sqlx::query("UPDATE supervisor_messages SET state = 'cancelled' WHERE request_id = ? AND state = 'accepted'")
-                        .bind(&row.request_id)
-                        .execute(&self.pool)
-                        .await?;
+                    self.missed_answer(row, &origin).await?;
                     return Ok(Some(PromptReply::Answered));
                 }
                 sqlx::query(&format!(
@@ -1740,21 +1802,38 @@ impl Messages {
             }
             _ => {
                 let mut ask = crate::locale::text(
-                    "어느 승인에 대한 답인지 알 수 없습니다. 태그를 붙여 답해 주세요 (예: #태그 1):",
-                    "It is unclear which approval this answers. Answer with its tag (for example #tag 1):",
+                    "어느 질문에 대한 답인지 알 수 없습니다. 이 답은 실행하지 않았습니다. 태그를 붙여 다시 답해 주세요 (예: #태그 1):",
+                    "It is unclear which question this answers, so it was not run. Answer again with its tag (for example #tag 1):",
                 );
-                for (leader, _, prompt) in &approvals {
-                    ask.push_str(&format!(
-                        "
-#{} {}",
-                        owner_card_tag(&leader.session, &prompt.id),
-                        prompt.question
-                    ));
+                for question in &open {
+                    ask.push_str(&format!("\n#{} {}", question.tag(), question.prompt.question));
                 }
                 self.tell_sender(row, &origin, &ask).await?;
-                Ok(Some(PromptReply::Unanswered))
+                self.cancel_answer(row).await?;
+                Ok(Some(PromptReply::Answered))
             }
         }
+    }
+
+    /// Tells the sender of `row` that the question changed or closed before the answer reached
+    /// it, and cancels `row`: an answer is never run later as an order of its own.
+    async fn missed_answer(&self, row: &Row, origin: &Origin) -> Result<(), MessageError> {
+        self.tell_sender(row, origin, &crate::locale::text(
+            "답이 닿기 전에 질문이 바뀌었거나 닫혔습니다. 이 답은 실행하지 않았습니다. 지금 열린 질문을 보고 다시 답해 주세요.",
+            "The question changed or closed before your answer reached it; the answer was not run. Look at the open question and answer again.",
+        ))
+        .await?;
+        self.cancel_answer(row).await
+    }
+
+    async fn cancel_answer(&self, row: &Row) -> Result<(), MessageError> {
+        sqlx::query(
+            "UPDATE supervisor_messages SET state = 'cancelled' WHERE request_id = ? AND state = 'accepted'",
+        )
+        .bind(&row.request_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Notes `words` on `row` and posts them to its messenger conversation, if it came from one.

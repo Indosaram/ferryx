@@ -781,20 +781,26 @@ async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
     };
     // Three runs in a row given up for want of a guard; the newest 30 s ago, past the first pause
     // (10 s) but inside the third (40 s).
-    for (attempt, ago) in [(1, 120), (2, 90), (3, 30)] {
-        sqlx::query(
-            "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, failure, created_at, ended_at)
-             VALUES(?, ?, ?, 'alpha', 'stopped', ?, 'now', ?)",
-        )
-        .bind(format!("waited-{attempt}"))
-        .bind(&goal)
-        .bind(attempt)
-        .bind(format!("{GUARD_WAIT}GUARD_UNAVAILABLE: no control socket"))
-        .bind(ended(ago))
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    }
+    let waited = |goal: String, prefix: &'static str| {
+        let pool = f.pool.clone();
+        async move {
+            for (attempt, ago) in [(1, 120), (2, 90), (3, 30)] {
+                sqlx::query(
+                    "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, failure, created_at, ended_at)
+                     VALUES(?, ?, ?, 'alpha', 'stopped', ?, 'now', ?)",
+                )
+                .bind(format!("{prefix}-{attempt}"))
+                .bind(&goal)
+                .bind(attempt)
+                .bind(format!("{GUARD_WAIT}GUARD_UNAVAILABLE: no control socket"))
+                .bind(ended(ago))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+    };
+    waited(goal.clone(), "waited").await;
     let results = f.dispatcher.drain().await;
     assert!(
         matches!(results.as_slice(), [DispatchResult::Skipped { code, .. }] if code == RUN_QUEUED),
@@ -807,19 +813,21 @@ async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
     assert!(!tell().await.unwrap(), "once");
 
     // m6: a goal cancelled after its waits no longer keeps the stall: it is forgotten, so a later
-    // outage is told again. Reopened for the rest of this test.
-    let set_state = |state: &'static str| {
-        let (pool, goal) = (f.pool.clone(), goal.clone());
-        async move {
-            sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE goal_id = ?")
-                .bind(state)
-                .bind(&goal)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-    };
-    set_state("cancelled").await;
+    // outage is told again. A cancel fails the goal's lane with it (the lane lifecycle trigger
+    // refuses a cancelled goal on a lane that is not failed or closed), and is final.
+    sqlx::query(
+        "UPDATE lanes SET status = 'failed'
+          WHERE key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE supervisor_goals SET run_state = 'cancelled' WHERE goal_id = ?")
+        .bind(&goal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
     assert_eq!(
         ferryx_hub_engine::supervisor::run_queue::guard_stalled(&f.pool)
             .await
@@ -830,11 +838,12 @@ async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
         !tell().await.unwrap(),
         "nothing to tell; the told mark is cleared"
     );
-    set_state("ready").await;
-    assert!(tell().await.unwrap(), "the stall is told again");
+    let later = admit_with(&f.pool, "m-2", "Create later.txt containing READY.").await;
+    waited(later.clone(), "later").await;
+    assert!(tell().await.unwrap(), "a later stall is told again");
 
     // Past the longer pause the goal is tried again.
-    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'waited-3'")
+    sqlx::query("UPDATE supervisor_goal_runs SET ended_at = ? WHERE run_id = 'later-3'")
         .bind(ended(60))
         .execute(&f.pool)
         .await

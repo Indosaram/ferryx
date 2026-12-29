@@ -1107,6 +1107,28 @@ fn free_text_spend_offers_are_recognized() {
     assert!(!text_offers_spend("the model answered with a summary"));
 }
 
+/// m2: a buying verb and the word "credit" offer a purchase only with money or what the credits
+/// pay for in the same sentence; "top up" is a phrase. On the old rule "add" and "credit" alone
+/// were a purchase, so a README question stopped the worker that asked it.
+#[test]
+fn only_an_offer_of_paid_credits_is_a_purchase() {
+    for words in [
+        "Extra usage is exhausted. Buy $20 of usage credits now?",
+        "Add $10 credit to your account?",
+        "Top up your balance to keep working?",
+        "Purchase 500 API credits?",
+    ] {
+        assert_eq!(classify(&offer("d-2", words)), Some(Refusal::CreditPurchase), "{words}");
+    }
+    for words in [
+        "Should I add a Credits section to the README?",
+        "Add credits to the footer of the page?",
+        "Which credit card form should I add a field to?",
+    ] {
+        assert_eq!(classify(&offer("d-3", words)), None, "{words}");
+    }
+}
+
 #[test]
 fn account_switch_requires_owner_chain_or_manual_launch() {
     let chain = vec!["primary".to_owned(), "secondary".to_owned()];
