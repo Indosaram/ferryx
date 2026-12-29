@@ -62,7 +62,7 @@ pub async fn take_answer(
         }
     };
     let answer = core_answer(pool, actor, &conversation, reference, unnamed).await;
-    close_core_questions(pool, &conversation, &questions::source_of(actor)).await;
+    close_core_questions(pool, actor, &conversation).await;
     answer
 }
 
@@ -82,21 +82,22 @@ async fn core_answer(
     ))
 }
 
-/// Closes the core's open questions in `conversation`: the owner's next message there, `source`,
-/// answers them, whatever it says.
+/// Closes the core's open questions in `conversation`: the next message of the owner who was
+/// asked answers them, whatever it says.
 async fn close_core_questions(
     pool: &SqlitePool,
+    actor: &ActorContext,
     conversation: &questions::Conversation,
-    source: &str,
 ) {
     if let Err(error) = sqlx::query(
         "UPDATE supervisor_questions SET status = 'answered', answered_at = ?, answered_by = ?
-         WHERE missing = ? AND status = 'open'
+         WHERE missing = ? AND owner_principal = ? AND status = 'open'
            AND adapter = ? AND channel_id = ? AND thread_id = ?",
     )
     .bind(chrono::Utc::now().to_rfc3339())
-    .bind(source)
+    .bind(questions::source_of(actor))
     .bind(questions::CORE_QUESTION)
+    .bind(&actor.principal)
     .bind(conversation.adapter().as_str())
     .bind(conversation.channel_id())
     .bind(conversation.thread_id())

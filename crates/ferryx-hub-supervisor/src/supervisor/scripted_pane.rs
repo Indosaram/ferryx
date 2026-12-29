@@ -26,9 +26,15 @@ pub struct ScriptedPane {
 }
 
 impl ScriptedPane {
-    /// Every message handed to the agent, in order.
-    pub fn messages(&self) -> Vec<String> {
+    /// Every message as it was typed, the hub's context block included.
+    pub fn prompts(&self) -> Vec<String> {
         self.host.state().handed.iter().map(|(_, _, text)| text.clone()).collect()
+    }
+
+    /// The words of every message handed to the agent, in order, without the hub's context block
+    /// and the owner's clock line that head them.
+    pub fn messages(&self) -> Vec<String> {
+        self.host.state().handed.iter().map(|(_, _, text)| words(text).to_owned()).collect()
     }
 
     /// A message containing `marker` is answered with `text`.
@@ -72,9 +78,21 @@ impl ScriptedPane {
         let text = match reply {
             Some(reply) => reply,
             None if text.contains("SAY_NOTHING") => "NO_REPLY".to_owned(),
-            None => format!("answer: {text}"),
+            None => format!("answer: {}", words(text)),
         };
         Some(TurnOutcome::Finished { text, truncated: false, usage: None })
+    }
+}
+
+/// What was asked: the text below the hub's block and the clock line.
+fn words(handed: &str) -> &str {
+    let asked = handed
+        .split_once("\n</ferryx-hub-context key=")
+        .and_then(|(_, rest)| rest.split_once("\n\n"))
+        .map_or(handed, |(_, asked)| asked);
+    match asked.split_once('\n') {
+        Some((clock, words)) if clock.starts_with("[Owner local time: ") => words,
+        _ => asked,
     }
 }
 
@@ -86,6 +104,13 @@ pub struct ScriptedRoute {
 }
 
 pub async fn route(pool: &SqlitePool) -> ScriptedRoute {
+    let scripted = idle_route(pool).await;
+    crate::running_bot::spawn(Arc::clone(&scripted.route).run());
+    scripted
+}
+
+/// [`route`] that hands nothing over until the test steps it ([`Messages::tick`]).
+pub async fn idle_route(pool: &SqlitePool) -> ScriptedRoute {
     let dir = TempDir::new("scripted-pane");
     let root = TempDir::new("scripted-pane-tools");
     let runtime = SupervisorRuntime::new();
@@ -119,6 +144,5 @@ pub async fn route(pool: &SqlitePool) -> ScriptedRoute {
             choice: SessionChoice::agent(DEFAULT_AGENT),
         },
     ));
-    tokio::spawn(Arc::clone(&route).run());
     ScriptedRoute { route, pane, _dirs: (dir, root) }
 }

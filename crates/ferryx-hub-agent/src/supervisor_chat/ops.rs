@@ -258,6 +258,15 @@ async fn webhook_message(
         })
         .await
         .map_err(|error| RequestFailure::new(&error.code, error.message))?;
+    // The lease may be gone since the check above. A message still waiting is taken back, so the
+    // delivery is refused and sent again runs once; one already running stays accepted.
+    if let Err(refusal) = require_holder() {
+        let by = SenderIn::Webhook(hook_id.to_owned());
+        match route.cancel(&accepted.request_id, &by).await {
+            Ok(()) => return Err(refusal),
+            Err(error) => tracing::warn!(%error, "a delivery refused by a standby was not taken back"),
+        }
+    }
     to_value(&accepted)
 }
 

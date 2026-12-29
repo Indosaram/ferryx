@@ -88,16 +88,21 @@ pub async fn record_usage(pool: &SqlitePool, run_id: &str, tokens: u64) -> Resul
     Ok(())
 }
 
-/// Records the finished turn of the message `request_id`, once: a repeat (a retry, a hub restart)
-/// changes nothing. `None` tokens means the agent reported no usage; a later report that knows
-/// them fills them in, without moving the turn to another day.
-pub async fn record_turn(
-    pool: &SqlitePool,
+/// Records the turn of the message `request_id`, once: a repeat (a retry, a hub restart)
+/// changes nothing. `None` tokens means the agent reported no usage (a failed, stopped or
+/// uncertain turn too, which spent all the same); a later report that knows them fills them in,
+/// without moving the turn to another day. `executor` lets the caller record it in the
+/// transaction that settles the turn.
+pub async fn record_turn<'e, E>(
+    executor: E,
     request_id: &str,
     goal_id: Option<&str>,
     harness: &str,
     tokens: Option<u64>,
-) -> Result<()> {
+) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query(
         "INSERT INTO supervisor_run_usage(run_id, tokens, goal_id, harness, updated_at)
          VALUES(?, ?, ?, ?, ?)
@@ -109,7 +114,7 @@ pub async fn record_turn(
     .bind(goal_id)
     .bind(harness)
     .bind(now_rfc3339())
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
