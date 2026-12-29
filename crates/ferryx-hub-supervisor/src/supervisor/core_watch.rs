@@ -151,7 +151,8 @@ pub async fn serve(pool: SqlitePool, owner_session: String) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        if let Err(error) = pass(&pool, &owner_session, Utc::now()).await {
+        let now = Utc::now();
+        if let Err(error) = pass(&pool, &owner_session, now).await {
             tracing::warn!(%error, "the core watchdog pass failed");
         }
         if let Err(error) = guard_tick(&pool, &owner_session).await {
