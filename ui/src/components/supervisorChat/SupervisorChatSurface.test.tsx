@@ -145,7 +145,7 @@ it("keeps a message that failed before its pane typed it, with the holder's reas
           acceptedAt: "2026-12-29T00:00:00Z",
         },
       ];
-      return { ok: true, value: { messages } } as ChatResult<ChatAnswer<O>>;
+      return { ok: true, value: { messages } } as unknown as ChatResult<ChatAnswer<O>>;
     },
   };
   render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
@@ -227,6 +227,8 @@ it("stops the open session's turn, and a refused stop shows only in that session
 
 const FILE_LIMITS = { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxMessageBytes: 80 * 1024 * 1024 };
 // jsdom implements no Blob.arrayBuffer, which staging reads the bytes with (as in desktopChatLane.test.tsx).
+// The digest of image()'s bytes: the composer refuses a receipt that names other bytes.
+const PNG_SHA256 = "8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c";
 const image = () => {
   const file = new File(["png"], "shot.png", { type: "image/png" });
   Object.defineProperty(file, "arrayBuffer", { value: async () => new TextEncoder().encode("png").buffer });
@@ -241,7 +243,7 @@ it("stages an image on the holder through the session, sends its mention and cle
     pane: (_session, request) =>
       request.kind === "fileStage"
         ? paneAnswer({
-            receipt: { hostId: "holder", attachmentId: "0f8fad5b-d9cb-469f-a165-70867728950e", sha256: "x", sizeBytes: 3, mediaType: "image/png" },
+            receipt: { hostId: "holder", attachmentId: "0f8fad5b-d9cb-469f-a165-70867728950e", sha256: PNG_SHA256, sizeBytes: 3, mediaType: "image/png" },
             displayName: "shot.png",
             mentionText: mention,
           })

@@ -63,8 +63,9 @@ export function carryBotDrafts(from: string, to: string, storage: Storage = wind
     if (!source || !target) continue;
     const draft = referenceDrafts.read(source);
     if (draft.sending || draft.text === "") continue;
-    referenceDrafts.set(target, (current) => (current ? `${current}\n${draft.text}` : draft.text));
+    // Emptied first: each write notifies the listeners, this carry among them, which must find nothing left to move.
     referenceDrafts.set(source, "");
+    referenceDrafts.set(target, (current) => (current ? `${current}\n${draft.text}` : draft.text));
   }
 }
 
