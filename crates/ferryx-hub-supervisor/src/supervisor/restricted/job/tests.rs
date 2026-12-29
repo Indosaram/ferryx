@@ -238,11 +238,17 @@ async fn a_job_that_keeps_failing_keeps_only_its_newest_failed_pane() {
 async fn the_next_run_waits_while_an_earlier_one_still_works_in_its_pane() {
     let s = setup("omo-compatible").await;
     add_run(&s.pool, "digest", "run-1").await;
+    // A failed run keeps its pane for the owner (a run past its ceiling closes it as a stop).
+    let failed = TurnOutcome::Failed {
+        code: "TOOL_FAILED".to_owned(),
+        message: "the build broke".to_owned(),
+    };
+    answer_with(&s.host, "run-1", failed);
     let error = run_job(
         &s.pool,
         &s.launcher,
         &turn(Some("run-1"), &s.dir.0),
-        Duration::from_millis(50),
+        Duration::from_secs(60),
     )
     .await
     .unwrap_err();

@@ -492,6 +492,24 @@ enum PromptReply {
 
 /// How many rights a requester has: a turn of more rights never starts in a pane that last ran a
 /// turn of fewer without a restart.
+/// The `owner_wait` marker of a turn whose approval card was sent to the owner, and of one whose
+/// card he no longer needs to answer.
+const OWNER_CARD: &str = "owner:";
+const OWNER_CARD_DONE: &str = "owner-done:";
+
+fn owner_card_mark(prompt: &str) -> String {
+    format!("{OWNER_CARD}{prompt}")
+}
+
+/// The short tag that names one approval card, stable for its session and prompt.
+fn owner_card_tag(session: &str, prompt: &str) -> String {
+    crate::report_gate::state_hash(&format!("{session}\n{prompt}"))
+        .chars()
+        .take(4)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
 /// Whether `row` may speak into the running turn of `leader` (steer it or answer its question):
 /// the same rights as the turn, never a webhook. Fewer rights must not speak into the turn; more
 /// rights would be cut to the turn's.
@@ -1303,6 +1321,9 @@ impl Messages {
     /// takes only the owner's answer; words that answer nothing stay a message and its sender is
     /// told a question is open.
     async fn answer_open_prompt(&self, row: &Row) -> Result<PromptReply, MessageError> {
+        if let Some(reply) = self.answer_owner_approval(row).await? {
+            return Ok(reply);
+        }
         let Some(leader) = self.leader(&row.session).await? else {
             return Ok(PromptReply::NoPrompt);
         };
@@ -1321,7 +1342,8 @@ impl Messages {
         // A messenger reply answers only a card posted to that same conversation.
         let shown = match &origin.reply {
             Reply::Messenger { .. } => {
-                leader.owner_wait.as_deref() == Some(prompt.id.as_str())
+                (leader.owner_wait.as_deref() == Some(prompt.id.as_str())
+                    || leader.owner_wait == Some(owner_card_mark(&prompt.id)))
                     && origin.address() == leader.origin()?.address()
             }
             _ => true,
@@ -1392,6 +1414,247 @@ impl Messages {
         .await?;
         self.obligation_question(&leader, false).await;
         Ok(PromptReply::Answered)
+    }
+
+    /// MINOR 7: an approval in a turn of a channel, a webhook or another person runs with rights
+    /// only the owner may grant, so he gets its full card (what is asked, the options, which
+    /// conversation and who asked) through the owner notice, which reaches his DM and the app.
+    /// The origin gets only the line that it waits for the owner. Without an owner nobody
+    /// approves, and the origin is told so.
+    async fn ask_owner(
+        &self,
+        leader: &Row,
+        prompt: &super::pane_prompt::OpenPrompt,
+        session: &SessionRow,
+    ) -> Result<(), MessageError> {
+        let mark = owner_card_mark(&prompt.id);
+        if leader.owner_wait.as_deref() == Some(mark.as_str()) {
+            return Ok(());
+        }
+        let claimed = sqlx::query(
+            "UPDATE supervisor_messages SET owner_wait = ? WHERE request_id = ? AND owner_wait IS NOT ?",
+        )
+        .bind(&mark)
+        .bind(&leader.request_id)
+        .bind(&mark)
+        .execute(&self.pool)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
+        let owner = self.owner().await?;
+        let origin = leader.origin()?;
+        let notice = if owner.is_some() {
+            crate::locale::text(
+                "소유자의 확인을 기다리고 있습니다. 소유자가 답하면 이어서 진행합니다.",
+                "This is waiting for the owner. It goes on once the owner answers.",
+            )
+        } else {
+            crate::locale::text(
+                "이 작업은 소유자의 승인이 필요하지만 소유자가 정해져 있지 않아 아무도 승인할 수 없습니다.",
+                "This needs the owner's approval, but no owner is set, so nobody can approve it.",
+            )
+        };
+        if let Reply::Messenger { session: reply } = &origin.reply {
+            let mut conn = self.pool.acquire().await?;
+            let queued = crate::chat::reply::enqueue_reply(&mut conn, reply, &notice)
+                .await
+                .map_err(|error| MessageError::new(MESSAGE_STORE, error.to_string()))?;
+            drop(conn);
+            if let Some(id) = queued {
+                crate::chat::reply::post_queued(&self.pool, id, reply).await;
+            }
+        } else {
+            self.note(&leader.request_id, &notice).await?;
+        }
+        if owner.is_none() {
+            return Ok(());
+        }
+        let asker = match leader.sender() {
+            Sender::Webhook(source) => format!("webhook {source}"),
+            Sender::Owner(id) | Sender::Person(id) | Sender::Internal(id) => id,
+        };
+        let card = format!(
+            "{} [{}]
+{}",
+            crate::locale::text(
+                &format!("승인 요청 - {} ({asker}):", session.title),
+                &format!("Approval asked in {} by {asker}:", session.title),
+            ),
+            owner_card_tag(&leader.session, &prompt.id),
+            prompt.card(),
+        );
+        if let Err(error) =
+            crate::owner_alert::notify_owner(&self.pool, self.sessions.owner_session(), &card).await
+        {
+            tracing::warn!(%error, request = %leader.request_id, "an approval card was not sent to the owner");
+        }
+        Ok(())
+    }
+
+    /// Tells the owner, once, that the approval card of `leader` is done: its prompt was
+    /// decided or closed elsewhere, or its turn ended.
+    async fn close_owner_card(&self, leader: &Row) -> Result<(), MessageError> {
+        let Some(prompt) = leader
+            .owner_wait
+            .as_deref()
+            .and_then(|wait| wait.strip_prefix(OWNER_CARD))
+        else {
+            return Ok(());
+        };
+        let done = format!("{OWNER_CARD_DONE}{prompt}");
+        let claimed = sqlx::query(
+            "UPDATE supervisor_messages SET owner_wait = ? WHERE request_id = ? AND owner_wait = ?",
+        )
+        .bind(&done)
+        .bind(&leader.request_id)
+        .bind(owner_card_mark(prompt))
+        .execute(&self.pool)
+        .await?;
+        if claimed.rows_affected() == 1 {
+            let tag = owner_card_tag(&leader.session, prompt);
+            let words = crate::locale::text(
+                &format!("[{tag}] 승인 요청이 처리되었거나 닫혔습니다. 더 답할 필요가 없습니다."),
+                &format!("[{tag}] That approval was decided or closed; no answer is needed any more."),
+            );
+            if let Err(error) =
+                crate::owner_alert::notify_owner(&self.pool, self.sessions.owner_session(), &words).await
+            {
+                tracing::warn!(%error, request = %leader.request_id, "the owner was not told an approval closed");
+            }
+        }
+        Ok(())
+    }
+
+    /// The approvals open for the owner in other sessions: each running turn whose card he was
+    /// sent and whose pane still shows that prompt.
+    async fn owner_approvals(
+        &self,
+    ) -> Result<Vec<(Row, String, super::pane_prompt::OpenPrompt)>, MessageError> {
+        let leaders: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_messages
+              WHERE state = 'typed' AND joined IS NULL AND owner_wait LIKE '{OWNER_CARD}%'
+              ORDER BY seq"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let host = Arc::clone(self.sessions.launcher().host());
+        let mut open = Vec::new();
+        for leader in leaders {
+            let Some(pane) = self.sessions.load(&leader.session).await?.pane else {
+                continue;
+            };
+            let prompt = host.read(&pane).await?.and_then(|reading| reading.prompt);
+            if let Some(prompt) = prompt.filter(|prompt| {
+                prompt.approval && leader.owner_wait == Some(owner_card_mark(&prompt.id))
+            }) {
+                open.push((leader, pane, prompt));
+            }
+        }
+        Ok(open)
+    }
+
+    /// MINOR 7: the owner's words in his own conversation (DM or app) answer an approval card he
+    /// was sent for another session. With more than one open, a bare answer is asked back; the
+    /// card's tag (`#tag 1`) picks one. `None`: the words answer no approval card.
+    async fn answer_owner_approval(&self, row: &Row) -> Result<Option<PromptReply>, MessageError> {
+        let owner = self.owner().await?;
+        let is_owner = row
+            .requester(owner.as_deref())
+            .is_some_and(|requester| rank(&requester, owner.as_deref()) == 3);
+        if !is_owner || matches!(row.sender(), Sender::Webhook(_)) {
+            return Ok(None);
+        }
+        if self.sessions.load(&row.session).await?.kind != SessionKind::Owner {
+            return Ok(None);
+        }
+        let approvals = self.owner_approvals().await?;
+        if approvals.is_empty() {
+            return Ok(None);
+        }
+        let said = row.text.trim();
+        let (named, words) = match said.strip_prefix('#') {
+            Some(rest) => {
+                let (tag, words) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                (Some(tag.to_ascii_lowercase()), words.trim())
+            }
+            None => (None, said),
+        };
+        let fits: Vec<_> = approvals
+            .iter()
+            .filter(|(leader, _, prompt)| {
+                named
+                    .as_deref()
+                    .is_none_or(|tag| owner_card_tag(&leader.session, &prompt.id) == tag)
+            })
+            .filter_map(|(leader, pane, prompt)| {
+                super::pane_prompt::answer_of(prompt, words).map(|answer| (leader, pane, prompt, answer))
+            })
+            .collect();
+        let own_prompt = match self.leader(&row.session).await? {
+            Some(leader) if leader.state() == MessageState::Typed && leader.request_id != row.request_id => {
+                match self.sessions.load(&row.session).await?.pane {
+                    Some(pane) => self.sessions.launcher().host().read(&pane).await?.and_then(|r| r.prompt).is_some(),
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+        let origin = row.origin()?;
+        match fits.as_slice() {
+            [] if named.is_none() => Ok(None),
+            [(leader, pane, prompt, answer)] if named.is_some() || !own_prompt => {
+                let lock = self.step_lock(&leader.session);
+                let _held = lock.lock().await;
+                let host = Arc::clone(self.sessions.launcher().host());
+                if let Err(error) = host.answer(pane, prompt, answer.clone(), &row.request_id).await {
+                    tracing::warn!(%error, request = %row.request_id, "the owner's approval did not reach its prompt");
+                    self.tell_sender(row, &origin, &crate::locale::text(
+                        "답이 닿기 전에 질문이 바뀌었거나 닫혔습니다. 이 답은 실행하지 않았습니다. 지금 열린 질문을 보고 다시 답해 주세요.",
+                        "The question changed or closed before your answer reached it; the answer was not run. Look at the open question and answer again.",
+                    ))
+                    .await?;
+                    sqlx::query("UPDATE supervisor_messages SET state = 'cancelled' WHERE request_id = ? AND state = 'accepted'")
+                        .bind(&row.request_id)
+                        .execute(&self.pool)
+                        .await?;
+                    return Ok(Some(PromptReply::Answered));
+                }
+                sqlx::query(&format!(
+                    "UPDATE supervisor_messages
+                        SET joined = ?, state = 'typed', handed_text = NULL, typed_at = {NOW}, detail = NULL
+                      WHERE request_id = ? AND state = 'accepted'"
+                ))
+                .bind(&leader.request_id)
+                .bind(&row.request_id)
+                .execute(&self.pool)
+                .await?;
+                sqlx::query("UPDATE supervisor_messages SET owner_wait = ? WHERE request_id = ? AND owner_wait = ?")
+                    .bind(format!("{OWNER_CARD_DONE}{}", prompt.id))
+                    .bind(&leader.request_id)
+                    .bind(owner_card_mark(&prompt.id))
+                    .execute(&self.pool)
+                    .await?;
+                self.obligation_question(leader, false).await;
+                Ok(Some(PromptReply::Answered))
+            }
+            _ => {
+                let mut ask = crate::locale::text(
+                    "어느 승인에 대한 답인지 알 수 없습니다. 태그를 붙여 답해 주세요 (예: #태그 1):",
+                    "It is unclear which approval this answers. Answer with its tag (for example #tag 1):",
+                );
+                for (leader, _, prompt) in &approvals {
+                    ask.push_str(&format!(
+                        "
+#{} {}",
+                        owner_card_tag(&leader.session, &prompt.id),
+                        prompt.question
+                    ));
+                }
+                self.tell_sender(row, &origin, &ask).await?;
+                Ok(Some(PromptReply::Unanswered))
+            }
+        }
     }
 
     /// Notes `words` on `row` and posts them to its messenger conversation, if it came from one.
@@ -2636,10 +2899,22 @@ impl Messages {
         let Some(reading) = self.sessions.launcher().host().read(pane).await? else {
             return Ok(());
         };
+        // An owner card whose prompt was decided or closed elsewhere is marked done.
+        if leader.owner_wait.as_deref().is_some_and(|wait| wait.starts_with(OWNER_CARD))
+            && reading.prompt.as_ref().map(|open| owner_card_mark(&open.id)) != leader.owner_wait
+        {
+            self.close_owner_card(leader).await?;
+        }
         if !reading.prompt_open {
             return Ok(());
         }
         let open = reading.prompt.clone();
+        if let Some(approval) = open
+            .as_ref()
+            .filter(|open| open.approval && session.kind != SessionKind::Owner)
+        {
+            return self.ask_owner(leader, approval, session).await;
+        }
         let card = open
             .as_ref()
             .filter(|open| session.kind == SessionKind::Owner || !open.approval)
@@ -2959,6 +3234,9 @@ impl Messages {
             .close_turn(&leader.request_id, end)
             .await?
             .map(|closed| closed.record);
+        if leader.owner_wait.as_deref().is_some_and(|wait| wait.starts_with(OWNER_CARD)) {
+            self.close_owner_card(leader).await?;
+        }
         self.progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

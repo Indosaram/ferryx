@@ -7034,8 +7034,11 @@ mod tests {
                 assert_eq!(status, "failed");
                 assert!(error.unwrap().contains("(1s)"));
                 let interrupts = panes.host.state().interrupts.clone();
+                assert_eq!(interrupts.len(), 1, "the ceiling interrupts once");
                 assert_eq!(interrupts[0].1, format!("{run_id}:stop"));
-                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("kept"));
+                // The job's own pane closes as a stop, so its background work ends too.
+                assert_eq!(panes.host.state().stopped.len(), 1);
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
             })
             .await;
     }
@@ -7083,7 +7086,7 @@ mod tests {
     }
 
     /// A daemon restart leaves a run whose owner process is gone: it is failed, its turn is
-    /// interrupted and its pane kept for the owner.
+    /// interrupted and its pane closed as a stop, so what the turn started ends too.
     #[tokio::test]
     async fn a_run_whose_owner_died_has_its_turn_interrupted() {
         let pool = crate::storage::memory().await.unwrap();
@@ -7119,7 +7122,8 @@ mod tests {
                     interrupts,
                     [("pane-x".to_owned(), format!("{run_id}:stop"))]
                 );
-                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("kept"));
+                assert_eq!(panes.host.state().stopped, ["pane-x".to_owned()]);
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
             })
             .await;
     }
@@ -7235,7 +7239,8 @@ mod tests {
                 let interrupts = panes.host.state().interrupts.clone();
                 assert_eq!(interrupts.len(), 1);
                 assert_eq!(interrupts[0].1, format!("{run_id}:stop"));
-                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("kept"));
+                assert_eq!(panes.host.state().stopped.len(), 1, "its own pane closes as a stop");
+                assert_eq!(pane_state(&pool, &run_id).await.as_deref(), Some("closed"));
             })
             .await;
     }
