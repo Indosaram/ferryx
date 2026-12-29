@@ -533,6 +533,12 @@ async fn observe_session(
                 match update {
                     Ok(update) if update.state.session_id == session_id => {
                         reports.note(&update.state);
+                        // A report of the agent's own after its transcript showed the turn over
+                        // is the next turn (a background job woke it), even when it reads
+                        // working again with no idle between.
+                        if update.state.origin.is_provider_report() {
+                            bus.end_turn_over(&session_id);
+                        }
                         // Each report is an edge of its own, published now from the report
                         // itself. Sampling the retained state when the debounce fires instead
                         // would fold a turn whose Working and Idle both arrive within one
@@ -1276,6 +1282,40 @@ mod tests {
             start_logged,
             "the second turn's start is in the log after the delivery cursor: {events:?}"
         );
+        observers.unwatch(session);
+    }
+
+    /// sps N1: an agent that reports working again without idle between (a background job woke
+    /// it) starts a new turn, which the previous turn's turn-over proof must not cover.
+    #[tokio::test]
+    async fn a_second_working_report_ends_the_turn_over_proof() {
+        let (terminals, bus, observers) = hub();
+        let states = Arc::new(AgentStateHub::default());
+        let session = "observer-working-twice";
+        terminals.output_hub().register_session(session);
+        observers.attach(
+            Arc::clone(&states),
+            Arc::new(crate::remote::machine_events::MachineEvents::new(8)),
+        );
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+        let working = |detail: &str| AgentState {
+            detail: Some(detail.into()),
+            ..report(session, "working")
+        };
+        states.publish_canonical(working("turn a"));
+        let reading = next_reading(&mut readings, session, AgentControlState::Working).await;
+        bus.note_turn_over(&reading);
+        assert!(bus.turn_over_covers(&reading), "turn a is over");
+
+        states.publish_canonical(working("turn b"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bus.turn_over_covers(&bus.latest(session).expect("a reading")) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the new report ended the proof");
         observers.unwatch(session);
     }
 

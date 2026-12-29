@@ -601,3 +601,50 @@ fn a_successor_finds_a_vault_off_panes_job_by_its_recorded_name() {
     );
     drop(predecessor);
 }
+
+/// sps n1: a daemon that dies with no successor running, after a vault-off pane's child exited,
+/// was the last holder of the pane's job, so the job's name was gone for the daemon started
+/// after it and a process that left the pane was outside every known job. Every process of a
+/// known job now holds a handle to it, so the name resolves while any of them runs. On
+/// 44433dd01 only the pane child held one, and the name was gone here.
+#[cfg(windows)]
+#[test]
+fn a_panes_job_name_outlives_its_child_and_a_crashed_daemon() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    // A process that left the pane: in the pane's job, not the pane child.
+    let mut leaver = std::process::Command::new("cmd.exe")
+        .args(["/c", "ping -n 60 127.0.0.1 >NUL"])
+        .spawn()
+        .unwrap();
+    let name = format!("Local\\ferryx-pane-test-{}", uuid::Uuid::new_v4().simple());
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: null attributes, a NUL-terminated name that outlives the call.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), wide.as_ptr()) };
+    assert!(!job.is_null());
+    // SAFETY: a fresh job handle owned here.
+    let creator = unsafe { OwnedHandle::from_raw_handle(job) };
+    // SAFETY: both handles are valid; the child keeps its process handle open.
+    let assigned =
+        unsafe { AssignProcessToJobObject(creator.as_raw_handle(), leaver.as_raw_handle()) };
+    assert_ne!(assigned, 0);
+    // The pane child has exited: its recorded pid names no live process.
+    let record = store.barred_file("vault-off-pane");
+    store
+        .write_bytes(&record.with_extension("job"), name.as_bytes())
+        .unwrap();
+    store.write(&record, &(u32::MAX - 1, Some(1u64))).unwrap();
+
+    store.sweep();
+    // The daemon dies: every handle it held is closed.
+    crate::daemon::supervisor_peer_win::sys::forget_job(&name);
+    drop(creator);
+
+    let resolves = crate::daemon::supervisor_peer_win::sys::job_resolves(&name);
+    let _ = leaver.kill();
+    let _ = leaver.wait();
+    assert!(resolves, "the job's name is gone with the daemon");
+}

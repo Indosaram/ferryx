@@ -560,7 +560,9 @@ async fn ask_user_inbox_restart_persistence_and_timeout_cancel() {
     assert!(matches!(claim, Claim::Won(_)));
     let (_tx, cancel) = tokio::sync::oneshot::channel();
     let rec = reopened
-        .await_answer(&item.item_id, cancel, Duration::from_millis(200))
+        // A bound the answered item never meets: it answers at once, and only a missing answer
+        // would wait it out (a short bound raced the read under load on Windows).
+        .await_answer(&item.item_id, cancel, Duration::from_secs(30))
         .await
         .unwrap();
     assert_eq!(rec.answer.as_deref(), Some("staging"));
@@ -596,7 +598,8 @@ async fn ask_user_inbox_restart_persistence_and_timeout_cancel() {
     );
     let (_tx3, cancel3) = tokio::sync::oneshot::channel();
     let cancel_err = reopened
-        .await_answer(&slow.item_id, cancel3, Duration::from_millis(50))
+        // As above: a cancelled item answers before any timer.
+        .await_answer(&slow.item_id, cancel3, Duration::from_secs(30))
         .await
         .err()
         .expect("cancelled ask should return InboxError::Cancelled");

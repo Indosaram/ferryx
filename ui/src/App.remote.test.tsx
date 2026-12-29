@@ -755,8 +755,10 @@ describe("App SSH project lifecycle", () => {
       localWorktrees.resolve([]);
       await localWorktrees.promise;
     });
-    await act(async () => {});
-    expect(screen.getByTestId("empty-workspace-view")).toBeInTheDocument();
+    // The view follows the answer through more steps than one flush (the local project's
+    // registration and its layout restore settle after it), and how many turns they take
+    // depends on the runner's load: wait for the view itself (failed once, run 52599270292).
+    expect(await screen.findByTestId("empty-workspace-view", {}, { timeout: 10_000 })).toBeInTheDocument();
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
   });
 

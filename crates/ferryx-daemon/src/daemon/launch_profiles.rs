@@ -299,17 +299,17 @@ impl LaunchProfileStore {
         self.write(&record, &(pid, started))
     }
 
-    /// The pane jobs named beside the vault-off records, as the pane child's pid and the job's
-    /// name. Blocking.
+    /// The pane jobs named beside the vault-off records, as the pane child's pid and start time
+    /// and the job's name. Blocking.
     #[cfg(windows)]
-    pub fn barred_job_names(&self) -> Vec<(u32, String)> {
+    pub fn barred_job_names(&self) -> Vec<(u32, Option<u64>, String)> {
         entries(&self.barred())
             .into_iter()
             .filter(|entry| entry.path().extension() == Some("json".as_ref()))
             .filter_map(|entry| {
-                let (pid, _) = read_json::<(u32, Option<u64>)>(&entry.path()).ok()??;
+                let (pid, started) = read_json::<(u32, Option<u64>)>(&entry.path()).ok()??;
                 let name = std::fs::read_to_string(entry.path().with_extension("job")).ok()?;
-                Some((pid, name))
+                Some((pid, started, name))
             })
             .collect()
     }
