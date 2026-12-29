@@ -7,10 +7,10 @@
 //! owns, `<role panes>/agent-home/<agent>` (owner-only rights), which holds only what the owner's
 //! login and model choice need, picked by an allowlist:
 //!
-//! - `auth.json` and `models.json` as they are. maho saves its login by writing a new file and
-//!   renaming it over the old one, so a link would be replaced by the first token refresh; the
-//!   owner's file is copied again whenever it is newer than the pane's copy, and a copy the pane
-//!   refreshed itself is kept.
+//! - `models.json` as it is.
+//! - The owner's logins in `auth.json`, kept in step with his own file both ways
+//!   ([`super::agent_login`]): maho saves its login by writing a new file and renaming it over the
+//!   old one, so a link would be replaced by the first token refresh.
 //! - `settings.json` with only the model, provider and retry keys ([`SETTINGS_KEPT`]).
 //! - Ferryx's own agent-state extension, so the pane still reports its turns.
 //!
@@ -43,8 +43,8 @@ const SESSION_DIR_VARIABLES: [&str; 4] = [
     "PI_CODING_AGENT_SESSION_DIR",
 ];
 
-/// Files of the owner's agent folder copied as they are: the login and his own providers.
-const COPIED: [&str; 2] = ["auth.json", "models.json"];
+/// Files of the owner's agent folder copied as they are: his own providers.
+const COPIED: [&str; 1] = ["models.json"];
 
 /// The keys of the owner's `settings.json` a private folder keeps: which model and provider, how
 /// the agent retries and what it shows at start. Nothing that installs packages, loads extensions
@@ -105,8 +105,13 @@ impl PrivateAgent {
 
     /// Makes the private folder and brings it up to date (see the module documentation), and
     /// moves the conversation `resume` into the session folder of `cwd` when it is stored under
-    /// another folder of the owner's. Blocking: run it through `run_blocking`.
-    pub fn prepare(&self, cwd: &str, resume: Option<&str>) -> std::io::Result<()> {
+    /// another folder of the owner's. Answers which logins the pane holds. Blocking: run it
+    /// through `run_blocking`.
+    pub fn prepare(
+        &self,
+        cwd: &str,
+        resume: Option<&str>,
+    ) -> std::io::Result<super::agent_login::SyncReport> {
         let parent = self.home.parent().unwrap_or(&self.home);
         std::fs::create_dir_all(self.home.join("extensions"))?;
         for dir in [parent, self.home.as_path()] {
@@ -115,6 +120,7 @@ impl PrivateAgent {
         for name in COPIED {
             copy_if_newer(&self.owner.join(name), &self.home.join(name))?;
         }
+        let logins = super::agent_login::sync(&self.owner, &self.home)?;
         write_settings(
             &self.owner.join("settings.json"),
             &self.home.join("settings.json"),
@@ -131,11 +137,11 @@ impl PrivateAgent {
                 conversation,
             )?;
         }
-        Ok(())
+        Ok(logins)
     }
 }
 
-fn owner_only(path: &Path, mode: u32) -> std::io::Result<()> {
+pub(super) fn owner_only(path: &Path, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -246,7 +252,7 @@ mod tests {
     fn owner_folder(owner: &Path) {
         std::fs::create_dir_all(owner.join("extensions")).unwrap();
         std::fs::create_dir_all(owner.join("skills/mine")).unwrap();
-        std::fs::write(owner.join("auth.json"), r#"{"anthropic":{"refresh":"r1"}}"#).unwrap();
+        std::fs::write(owner.join("auth.json"), r#"{"anthropic":{"type":"oauth","access":"a","refresh":"r1","expires":1000}}"#).unwrap();
         std::fs::write(owner.join("models.json"), r#"{"providers":{}}"#).unwrap();
         std::fs::write(
             owner.join("mcp.json"),
@@ -312,38 +318,6 @@ mod tests {
             assert_eq!(mode(agent.home.parent().unwrap()), 0o700);
             assert_eq!(mode(&agent.home.join("auth.json")), 0o600);
         }
-    }
-
-    /// The owner's refreshed login reaches the pane at its next start; a login the pane refreshed
-    /// itself is not overwritten by the owner's older one.
-    #[test]
-    fn a_newer_login_is_taken_and_the_panes_own_refresh_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let agent = agent(root.path());
-        owner_folder(&agent.owner);
-        agent.prepare("/work/channel", None).unwrap();
-        let auth = agent.home.join("auth.json");
-        let later = |path: &Path, seconds: u64| {
-            let file = std::fs::File::options().write(true).open(path).unwrap();
-            file.set_modified(
-                std::time::SystemTime::now() + std::time::Duration::from_secs(seconds),
-            )
-            .unwrap();
-        };
-
-        std::fs::write(
-            agent.owner.join("auth.json"),
-            r#"{"anthropic":{"refresh":"r2"}}"#,
-        )
-        .unwrap();
-        later(&agent.owner.join("auth.json"), 60);
-        agent.prepare("/work/channel", None).unwrap();
-        assert!(std::fs::read_to_string(&auth).unwrap().contains("r2"));
-
-        std::fs::write(&auth, r#"{"anthropic":{"refresh":"pane"}}"#).unwrap();
-        later(&auth, 120);
-        agent.prepare("/work/channel", None).unwrap();
-        assert!(std::fs::read_to_string(&auth).unwrap().contains("pane"));
     }
 
     /// A conversation stored under the folder the session worked in before moves to the folder
