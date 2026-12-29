@@ -25,9 +25,7 @@ use tokio::sync::mpsc;
 use super::command_guard::{self, RunGuard, GUARD_RUN_ENV};
 use super::fap_assets::{fap_assets, FapAssets, FapAssetsError};
 use super::harness_bins::{current_bins, load_bins};
-use super::orchestration::{
-    AgentAccounts, AgentHost, HarnessInfo, McpServer, RunEnd, RunEvent, RunRequest,
-};
+use super::orchestration::{AgentAccounts, AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::error::{HubError, Result};
 use crate::vault_pass::{RunPass, ThreadPasses};
 

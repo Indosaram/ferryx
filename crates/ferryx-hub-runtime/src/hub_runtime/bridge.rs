@@ -1436,7 +1436,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
         use ferryx_hub::supervisor::pane_host::{PaneError, PANE_HOST_FAILED};
-        use ferryx_hub::supervisor::pane_host::{PaneActivity, PaneHost as _, TurnOutcome};
+        use ferryx_hub::supervisor::pane_host::{PaneActivity, TurnOutcome};
         let reply = self
             .pane_control(AgentControlOp::TurnResult {
                 request_id: request_id.to_owned(),
@@ -1486,7 +1486,7 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
         ferryx_hub::supervisor::pane_host::TurnOutcome,
         ferryx_hub::supervisor::pane_host::PaneError,
     > {
-        use ferryx_hub::supervisor::pane_host::{PaneHost as _, TurnOutcome};
+        use ferryx_hub::supervisor::pane_host::TurnOutcome;
         let deadline = tokio::time::Instant::now() + timeout;
         let (mut instance, mut after) = (None::<String>, 0_u64);
         loop {

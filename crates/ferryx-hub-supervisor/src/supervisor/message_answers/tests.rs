@@ -19,6 +19,11 @@ async fn pool() -> SqlitePool {
 
 /// An open project question of `owner` in Slack channel C1.
 async fn ask(pool: &SqlitePool, owner: &str, title: &str) -> String {
+    ask_for(pool, owner, title, "project").await
+}
+
+/// An open question of `owner` in Slack channel C1 for `missing`.
+async fn ask_for(pool: &SqlitePool, owner: &str, title: &str, missing: &str) -> String {
     let identity = match identity_of(pool, owner).await.unwrap() {
         Some(identity) => identity,
         None => ensure_identity(pool, owner).await.unwrap(),
@@ -36,7 +41,7 @@ async fn ask(pool: &SqlitePool, owner: &str, title: &str) -> String {
         conversation_id: "slack:C1".to_owned(),
         channel_id: "C1".to_owned(),
         thread_id: String::new(),
-        missing: "project".to_owned(),
+        missing: missing.to_owned(),
         asked_by: None,
         follows: None,
     };
@@ -55,6 +60,51 @@ async fn post(pool: &SqlitePool, message: &str, asks: &[&str]) {
          VALUES('slack', 'C1', NULL, ?, '2026-12-29T00:00:00Z', ?)",
     )
     .bind(message)
+    .bind(json!(asks).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// `principal`'s message `body` in C1.
+fn said(principal: &str, body: &str) -> ActorContext {
+    ActorContext {
+        principal: principal.to_owned(),
+        source_adapter: slack(),
+        source_message_id: format!("m-{body}"),
+        source_body: body.to_owned(),
+        original_body: None,
+        channel_binding_id: None,
+        choices: Default::default(),
+    }
+}
+
+fn c1(owner: &str) -> Place<'_> {
+    Place {
+        owner,
+        adapter: slack(),
+        conversation_id: "slack:C1",
+        channel_id: "C1",
+        thread_id: None,
+    }
+}
+
+async fn status(pool: &SqlitePool, question_id: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM supervisor_questions WHERE question_id = ?")
+        .bind(question_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The bot's post `message` in C1, sent just now, that showed `asks`.
+async fn post_now(pool: &SqlitePool, message: &str, asks: &[&str]) {
+    sqlx::query(
+        "INSERT INTO chat_posts(platform, channel_id, thread_id, message_id, posted_at, asks_json)
+         VALUES('slack', 'C1', NULL, ?, ?, ?)",
+    )
+    .bind(message)
+    .bind(chrono::Utc::now().to_rfc3339())
     .bind(json!(asks).to_string())
     .execute(pool)
     .await
@@ -145,4 +195,57 @@ async fn a_reply_to_an_answered_question_never_answers_its_follow_up() {
         .await
         .unwrap();
     assert_eq!(bound, None, "the follow-up {follow_up} is not what the reply quoted");
+}
+
+/// A question an older hub's core asked is answered at intake: the owner's "1" becomes the answer
+/// text, the question closes, and the same number sent later answers nothing.
+#[tokio::test]
+async fn the_owner_s_number_answers_an_open_core_question_once() {
+    let pool = pool().await;
+    let asked = ask_for(&pool, OWNER, "Which database", questions::CORE_QUESTION).await;
+    post_now(&pool, "p1", &[&asked]).await;
+    let answer = take_answer(&pool, &c1(OWNER), &said(OWNER, "1"), None, true).await;
+    assert_eq!(
+        answer.as_deref(),
+        Some("The owner's answer to your question \"Which database\": ferryx")
+    );
+    assert_eq!(status(&pool, &asked).await, "answered");
+    let again = take_answer(&pool, &c1(OWNER), &said(OWNER, "1"), None, true).await;
+    assert_eq!(again, None);
+}
+
+/// Somebody else's reply never answers the owner's core question, and leaves it open.
+#[tokio::test]
+async fn somebody_else_s_reply_never_answers_the_owner_s_core_question() {
+    let pool = pool().await;
+    let asked = ask_for(&pool, OWNER, "Which database", questions::CORE_QUESTION).await;
+    let reference = Reference::Question(asked.clone());
+    let answer = take_answer(&pool, &c1(OTHER), &said(OTHER, "1"), Some(&reference), true).await;
+    assert_eq!(answer, None);
+    assert_eq!(status(&pool, &asked).await, "open");
+}
+
+/// With no reference, a short reply answers the newest open question of the owner; a closed one
+/// is never answered again.
+#[tokio::test]
+async fn a_bare_number_answers_the_newest_open_question_and_never_a_closed_one() {
+    let pool = pool().await;
+    let older = ask(&pool, OWNER, "Fix the login").await;
+    let newer = ask(&pool, OWNER, "Fix the logout").await;
+    post_now(&pool, "p1", &[&older, &newer]).await;
+    let conversation = questions::Conversation::channel(slack(), "C1");
+    let bound = questions::bind(&pool, &said(OWNER, "1"), &conversation, None, true)
+        .await
+        .unwrap()
+        .map(|bound| bound.question_id);
+    assert_eq!(bound.as_deref(), Some(newer.as_str()), "not {older}");
+    sqlx::query("UPDATE supervisor_questions SET status = 'answered', answered_at = ?")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let late = questions::bind(&pool, &said(OWNER, "1"), &conversation, None, true)
+        .await
+        .unwrap();
+    assert_eq!(late.map(|bound| bound.question_id), None);
 }

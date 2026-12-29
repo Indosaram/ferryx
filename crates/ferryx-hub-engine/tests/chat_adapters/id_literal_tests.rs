@@ -3,7 +3,7 @@
 //! [`ferryx_hub_engine::chat::adapter::ChannelAdapter`].
 use std::path::Path;
 
-use ferryx_hub_engine::chat::adapter::{adapters, ChannelAdapter};
+use ferryx_hub_engine::chat::adapter::adapters;
 
 /// Sources that may name a messenger, by path under `src`, and why.
 const ALLOWED: &[(&str, &str)] = &[

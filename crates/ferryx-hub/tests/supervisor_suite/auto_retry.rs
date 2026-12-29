@@ -23,7 +23,7 @@ use ferryx_hub::supervisor::{
     auto_retry_count, bind_project_host, claim_dispatch, config_failures_due,
     confirm_claim_before_transmit, create_project, current_launch_hold, ensure_identity,
     execution_binding_of, goal_of, launch_hold, requeue_after_launch_failure, transition_goal,
-    ChannelProvider, LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
+    LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";

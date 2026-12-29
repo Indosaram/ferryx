@@ -45,7 +45,7 @@ use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
 use ferryx_hub::supervisor::wakes::WakeScheduler;
 use ferryx_hub::supervisor::{
     bind_project_host, create_project, enqueue_dispatch, ensure_identity, execution_binding_of,
-    goal_of, ready_dispatches, revise_goal, transition_goal, ChannelProvider, RunState,
+    goal_of, ready_dispatches, revise_goal, transition_goal, RunState,
     SupervisorError,
 };
 

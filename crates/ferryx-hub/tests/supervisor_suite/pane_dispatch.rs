@@ -8,7 +8,6 @@ use sqlx::SqlitePool;
 
 use ferryx_hub::agent_control::AgentControl;
 use ferryx_hub::supervisor::dispatcher::{DispatchResult, Dispatcher};
-use ferryx_hub::supervisor::lane_admission::ResourceProbe;
 use ferryx_hub::supervisor::run_queue::RunQueue;
 use ferryx_hub::supervisor::{attach_session, SupervisorRuntime};
 
@@ -40,11 +39,6 @@ impl PaneDispatcher {
             host: host.to_owned(),
             pane: pane.to_owned(),
         }
-    }
-
-    pub(super) fn with_resource_probe(mut self, probe: Arc<dyn ResourceProbe>) -> Self {
-        self.inner = self.inner.with_resource_probe(probe);
-        self
     }
 
     /// Binds the pane to every goal of this host with a ready dispatch and no pane yet, then

@@ -28,7 +28,7 @@ use ferryx_hub::supervisor::receipts::{
 };
 use ferryx_hub::supervisor::{
     attach_session, bind_project_host, create_project, ensure_identity, execution_binding_of,
-    goal_of, ChannelProvider, DispatchState, ExecutionKind, RunState,
+    goal_of, DispatchState, ExecutionKind, RunState,
 };
 
 const OWNER: &str = "slack:T1:U-owner";

@@ -18,7 +18,6 @@ use ferryx_hub::error::Result;
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::GoalMode;
 use ferryx_hub::lanes::state::{self as lane, LaneStatus, GOAL_CONVERGED_REASON};
-use ferryx_hub::spend_guard::hold;
 use ferryx_hub::supervisor::admission::OperationClass;
 use ferryx_hub::supervisor::completion::{
     CompletionDriver, Verification, REVIEW_DEFECTS, REVIEW_PENDING,
