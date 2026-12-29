@@ -568,6 +568,8 @@ async fn speak_turn(
             return;
         }
     };
+    // Followed from before the last look at the room, so nobody entering after it is missed.
+    let entered = notices().subscribe();
     // And once more after synthesis, right before it is played.
     let now = crate::voice_session::sayable(voice_channel_id, &spoken);
     if now != response {
@@ -588,7 +590,6 @@ async fn speak_turn(
     }
     let samples = pcm_bytes_to_samples(&pcm);
     let input = pcm_input(OPENAI_PCM_RATE, u32::from(OPENAI_PCM_CHANNELS), &samples);
-    let entered = notices().subscribe();
     let playing = driver.lock().await.play_input(input);
     if spoken.private && response == spoken.text {
         let length = Duration::from_secs_f64(
@@ -604,6 +605,17 @@ async fn speak_turn(
             voice,
         ));
     }
+}
+
+#[cfg(feature = "hub-voice")]
+async fn still_playing(playing: &songbird::tracks::TrackHandle) -> bool {
+    matches!(
+        playing.get_info().await,
+        Ok(songbird::tracks::TrackState {
+            playing: songbird::tracks::PlayMode::Play | songbird::tracks::PlayMode::Pause,
+            ..
+        })
+    )
 }
 
 /// What a gateway update says about who is in a voice channel.
@@ -645,20 +657,32 @@ async fn guard_private_clip(
     tts: crate::voice::SpeechEndpoint,
     voice: String,
 ) {
+    // The nominal length first; then the track itself says whether it still plays, so a clip
+    // that started late is guarded to its real end.
     let ends = tokio::time::sleep(length);
     tokio::pin!(ends);
     loop {
         let update = tokio::select! {
-            () = &mut ends => return,
+            () = &mut ends => {
+                if still_playing(&playing).await {
+                    ends.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                    continue;
+                }
+                return;
+            }
             update = entered.recv() => update,
         };
         match room_change(&update, voice_channel_id) {
             RoomChange::None => continue,
-            RoomChange::Gone => return,
-            RoomChange::Maybe => {}
-        }
-        if crate::voice_session::listeners_now(voice_channel_id) == crate::voice_session::Listeners::Owner {
-            continue;
+            // Nobody can say any more who is in the room: unknown counts as others.
+            RoomChange::Gone => {}
+            RoomChange::Maybe => {
+                if crate::voice_session::listeners_now(voice_channel_id)
+                    == crate::voice_session::Listeners::Owner
+                {
+                    continue;
+                }
+            }
         }
         if let Err(error) = playing.stop() {
             tracing::warn!(%error, "a private voice answer was not stopped");
