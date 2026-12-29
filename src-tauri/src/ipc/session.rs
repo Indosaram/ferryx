@@ -1,8 +1,8 @@
 use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::session::{
-    clear_session_from_path, load_session_from_path, load_session_reporting_corruption,
-    save_session_to_path, session_path_for_window, PersistedWorkspaceSession,
-    PRIMARY_SESSION_WINDOW_LABEL,
+    clear_preserved_session, clear_session_from_path, load_session_from_path,
+    load_session_reporting_corruption, save_session_to_path, session_path_for_window,
+    PersistedWorkspaceSession, PRIMARY_SESSION_WINDOW_LABEL,
 };
 use ferryx_foundation::window_layout::{
     is_secondary_window_label, multi_window_enabled, read_windows_file, windows_file_beside,
@@ -229,6 +229,13 @@ const CLOSED_BY_USER_KEY: &str = "closedByUser";
 /// and marks a readable one if `mark` is set.
 fn prepare_closed_window_file(path: &Path, mark: bool) -> Result<Option<PathBuf>, IpcError> {
     let (session, kept_at) = load_session_reporting_corruption(path)?;
+    if let Some(kept_at) = &kept_at {
+        // The loader only copies: a window saves over its own file. Nobody saves this one again, so
+        // left in place it would be claimed and announced at every start.
+        if let Err(error) = clear_preserved_session(path, kept_at) {
+            tracing::warn!(?error, path = %path.display(), "Could not remove a damaged window file");
+        }
+    }
     if let Some(mut session) = session.filter(|_| mark) {
         session
             .extra
@@ -509,6 +516,7 @@ mod tests {
         let kept_at = prepare_closed_window_file(&path, true).unwrap().unwrap();
         assert_eq!(std::fs::read_to_string(kept_at).unwrap(), "not json");
         assert!(!path.exists());
+        assert_eq!(prepare_closed_window_file(&path, true).unwrap(), None);
     }
 
     /// An app data dir that must not be consulted.
