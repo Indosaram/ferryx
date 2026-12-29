@@ -30,7 +30,7 @@ export type SyncedMemoryDrawerProps = {
 const SCOPE_LABEL: Record<MemoryScope, string> = {
   get all_projects() { return tr("All projects", "모든 프로젝트"); },
   get project() { return tr("This project", "이 프로젝트"); },
-  get thread() { return tr("This thread", "이 스레드"); },
+  get thread() { return tr("This thread", "이 대화"); },
 };
 
 /** The scopes the filter and the remember form may offer for this drawer. */
@@ -196,7 +196,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
             )}
           />
         </label>
-        {scopes.length > 1 ? <div role="group" aria-label={tr("Filter by scope", "범위로 필터")} className="flex flex-wrap gap-1">
+        {scopes.length > 1 ? <div role="group" aria-label={tr("Filter by scope", "범위별 보기")} className="flex flex-wrap gap-1">
           {scopes.map((scope) => (
             <button
               key={scope}
@@ -223,7 +223,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
       <div className="min-h-0 flex-1 overflow-y-auto">
         {load.kind === "loading" ? (
           <p role="status" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-            Loading memories…
+            {tr("Loading memories…", "메모리 불러오는 중…")}
           </p>
         ) : load.kind === "error" ? (
           <p role="alert" data-testid="memory-load-error" className={cn("py-2 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
@@ -231,7 +231,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
           </p>
         ) : sync?.status.storeError ? null : load.memories.length === 0 ? (
           <p data-testid="memory-empty" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
-            {search.trim() ? tr("No memories match this search.", "검색과 일치하는 메모리가 없습니다.") : tr("No memories remembered yet.", "아직 저장된 메모리가 없습니다.")}
+            {search.trim() ? tr("No memories match this search.", "검색 결과가 없습니다.") : tr("No memories remembered yet.", "아직 저장된 메모리가 없습니다.")}
           </p>
         ) : (
           <ul className="flex flex-col gap-1.5">
@@ -251,7 +251,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
                   <span className="truncate">{memoryScopeName(memory)}</span>
                   {memory.editedByUser ? (
                     <span data-testid="memory-edited-badge" className="rounded-md border border-chat-border px-1.5 text-chat-foreground-secondary">
-                      Edited by you
+                      {tr("Edited by you", "내가 수정함")}
                     </span>
                   ) : null}
                   <button
@@ -264,7 +264,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
                       mobile ? "min-h-11 text-phone-label" : "min-h-7 text-xs",
                     )}
                   >
-                    Forget
+                    {tr("Forget", "잊기")}
                   </button>
                 </div>
               </li>
@@ -367,7 +367,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
               mobile ? "min-h-11 text-phone-body" : "min-h-8 text-xs",
             )}
           >
-            Remember
+            {tr("Remember", "기억하기")}
           </button>
         </div>
         {rememberError ? (

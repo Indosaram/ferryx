@@ -64,7 +64,7 @@ export function NumberSetting({
         />
       </label>
       <button type="submit" aria-label={tr(`Save ${label}`, `${label} 저장`)} disabled={disabled || !valid || next === value} className={button}>
-        Save
+        {tr("Save", "저장")}
       </button>
     </form>
   );

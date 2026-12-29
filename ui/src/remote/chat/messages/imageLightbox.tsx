@@ -224,7 +224,7 @@ export const ExpandedImageDialog: React.FC<{
             className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
           >
             <Download aria-hidden="true" className="size-4" />
-            Save or Share
+            {tr("Save or Share", "저장 또는 공유")}
           </button>
           <button
             type="button"
@@ -235,7 +235,7 @@ export const ExpandedImageDialog: React.FC<{
             className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
           >
             <Copy aria-hidden="true" className="size-4" />
-            Copy Image
+            {tr("Copy Image", "이미지 복사")}
           </button>
           <button
             type="button"
@@ -243,7 +243,7 @@ export const ExpandedImageDialog: React.FC<{
             onClick={closeMenu}
             className="flex min-h-11 items-center px-4 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover"
           >
-            Cancel
+            {tr("Cancel", "취소")}
           </button>
         </div>
       )}
@@ -420,7 +420,7 @@ export const ZoomableImage: React.FC<{
               className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
             >
               <Download aria-hidden="true" className="size-4" />
-              Save or Share
+              {tr("Save or Share", "저장 또는 공유")}
             </button>
             <button
               type="button"
@@ -434,7 +434,7 @@ export const ZoomableImage: React.FC<{
               className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50"
             >
               <Copy aria-hidden="true" className="size-4" />
-              Copy Image
+              {tr("Copy Image", "이미지 복사")}
             </button>
             <button
               type="button"
@@ -442,7 +442,7 @@ export const ZoomableImage: React.FC<{
               onClick={() => setMenuOpen(false)}
               className="flex min-h-11 items-center px-4 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover"
             >
-              Cancel
+              {tr("Cancel", "취소")}
             </button>
           </div>,
           document.body,

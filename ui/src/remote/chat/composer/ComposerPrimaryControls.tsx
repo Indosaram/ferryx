@@ -229,7 +229,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   onClick={handleSteer}
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center rounded-full px-3 font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
-                  Steer
+                  {tr("Steer", "끼어들기")}
                 </button>
               )}
               {stopInPrimarySlot ? stopButton : null}
@@ -245,7 +245,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   <ListPlus aria-hidden="true" className="size-4" />
-                  <span>{tr("Queue", "대기열")}</span>
+                  <span>{tr("Queue", "대기")}</span>
                 </button>
               )}
               {primaryFollowUp === "steer" && (

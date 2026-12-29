@@ -586,8 +586,8 @@ export function ReferencePromptCard({
       {prompt.answerStatus === "outcomeUnknown" && (
         <div role="alert" className="space-y-2 rounded-lg border border-status-warning p-3">
           <p className="text-sm">{onDismissAmbiguous
-            ? tr("The previous answer may have reached the agent. Choose whether to dismiss this card; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 이 카드를 닫을지 선택하세요. 답변은 다시 전송되지 않습니다.")
-            : tr("The previous answer may have reached the agent; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 답변은 다시 전송되지 않습니다.")}</p>
+            ? tr("The previous answer may have reached the agent. Choose whether to dismiss this card; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 이 카드를 닫을지 고르세요. 답변은 다시 보내지 않습니다.")
+            : tr("The previous answer may have reached the agent; no answer will be resent.", "이전 답변이 에이전트에 전달되었을 수 있습니다. 답변은 다시 보내지 않습니다.")}</p>
           {onDismissAmbiguous ? (
             <button type="button" data-testid="reference-prompt-dismiss-ambiguous" className={cn("rounded border", dc.promptAction)} onClick={() => {
               if (window.confirm("Dismiss this ambiguous prompt? The previous answer may already have been applied. No answer will be resent.")) {
@@ -900,7 +900,7 @@ export function ReferencePromptCard({
               )}
               onClick={() => onTypedAnswerDone?.()}
             >
-              Cancel
+              {tr("Cancel", "취소")}
             </button>
           </span>
         </div>

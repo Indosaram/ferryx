@@ -235,7 +235,7 @@ function HarnessesAndMcpTab({
         ) : null}
         {harnesses === null ? (
           <p role="status" className="px-0.5 text-xs text-chat-foreground-secondary">
-            Loading…
+            {tr("Loading…", "불러오는 중…")}
           </p>
         ) : harnesses.error ? (
           <p role="alert" className="px-0.5 text-xs text-chat-danger">
@@ -269,7 +269,7 @@ function HarnessesAndMcpTab({
                   </span>
                 </span>
                 <span className={cn("shrink-0 text-chat-foreground-secondary", mobile ? "text-phone-label" : "text-xs")}>
-                  {!harness.enabled ? tr("Off", "끔") : harness.available ? tr("Ready", "준비됨") : tr("Not installed", "설치 안 됨")}
+                  {!harness.enabled ? tr("Off", "꺼짐") : harness.available ? tr("Ready", "준비됨") : tr("Not installed", "설치 안 됨")}
                 </span>
               </li>
             ))}
@@ -281,7 +281,7 @@ function HarnessesAndMcpTab({
       {mcpServers && (mcpServers.error || mcpServers.list.length > 0) ? (
         <section aria-label={tr("External MCP servers", "외부 MCP 서버")} className="flex flex-col gap-2 border-t border-chat-border pt-3">
           <span className="px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            MCP servers
+            {tr("MCP servers", "MCP 서버")}
           </span>
 
           {mcpActionError ? (
@@ -297,7 +297,7 @@ function HarnessesAndMcpTab({
           ) : (
             <>
               <p className="px-0.5 text-xs text-chat-foreground-secondary">
-                Supervisors do not use these servers yet.
+                {tr("Supervisors do not use these servers yet.", "수퍼바이저는 아직 이 서버를 사용하지 않습니다.")}
               </p>
               <ul className="flex flex-col gap-1">
                 {mcpServers.list.map((server) => (
@@ -395,7 +395,7 @@ export function SupervisorSidePanel({
   const tabBar = (
     <div
       role="tablist"
-      aria-label={tr("Inspector sections", "인스펙터 섹션")}
+      aria-label={tr("Inspector sections", "세부 정보 섹션")}
       data-testid="supervisor-side-panel-tabs"
       className={cn(
         "flex shrink-0 items-center gap-1 border-b border-border px-3 py-1.5",
@@ -434,7 +434,7 @@ export function SupervisorSidePanel({
         <fieldset disabled={readOnly} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
           {activityContent ?? (
             <p data-testid="supervisor-side-panel-activity-empty" className="text-xs text-muted-foreground">
-              No supervisor activity right now.
+              {tr("No supervisor activity right now.", "지금은 수퍼바이저 활동이 없습니다.")}
             </p>
           )}
         </fieldset>
@@ -493,14 +493,14 @@ export function SupervisorSidePanel({
       id={id}
       data-testid={testId}
       data-layout="push"
-      aria-label={tr("Supervisor details", "수퍼바이저 상세")}
+      aria-label={tr("Supervisor details", "수퍼바이저 세부 정보")}
       className="flex w-[360px] shrink-0 flex-col border-l border-border bg-worktree-sidebar"
     >
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-4">
         <h2 className="text-sm font-semibold text-foreground">{title}</h2>
         <button
           type="button"
-          aria-label={tr("Close details", "상세 닫기")}
+          aria-label={tr("Close details", "세부 정보 닫기")}
           onClick={() => onOpenChange(false)}
           className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >

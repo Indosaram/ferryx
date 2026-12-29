@@ -697,7 +697,7 @@ export function SupervisorPanelHost({
               onClick={holderShown ? retry : reload}
               className="shrink-0 rounded-md px-2 py-1 font-medium text-chat-foreground hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              Try again
+              {tr("Try again", "다시 시도")}
             </button>
           </p>
         ) : null}
@@ -719,7 +719,7 @@ export function SupervisorPanelHost({
           size="sm"
           variant="ghost"
           data-testid="supervisor-details-toggle"
-          aria-label={tr("Supervisor details", "수퍼바이저 상세")}
+          aria-label={tr("Supervisor details", "수퍼바이저 세부 정보")}
           aria-expanded={sidebarDetailsOpen}
           title={tr("Activity, memory and harnesses", "활동, 메모리, 하네스")}
           onClick={() => setSidebarDetailsOpen((open) => !open)}
@@ -731,7 +731,7 @@ export function SupervisorPanelHost({
           <PanelRight aria-hidden className="size-4" />
         </Button>
         <OverflowMenu
-          label={tr("More supervisor actions", "수퍼바이저 작업 더보기")}
+          label={tr("More supervisor actions", "수퍼바이저 메뉴")}
           trigger={<Ellipsis aria-hidden className="size-4" />}
           items={[
             {
@@ -823,7 +823,7 @@ export function SupervisorPanelHost({
                 onClick={holderShown ? retry : reload}
                 className="shrink-0 rounded-md px-2 py-1 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                Try again
+                {tr("Try again", "다시 시도")}
               </button>
             </p>
           ) : null}

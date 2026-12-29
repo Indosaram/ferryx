@@ -34,9 +34,9 @@ const BACKLOG_COPY = localized({
     backlogEmpty: "기다리는 작업이 없습니다. 작업을 추가하려면 수퍼바이저에게 나중에 할 일을 말하세요.",
     backlogLimit: "한 번에 진행할 백로그 작업",
     backlogPause: "백로그 일시 중지",
-    backlogResume: "백로그 다시 시작",
+    backlogResume: "백로그 재개",
     priority: "우선순위",
-    answer: "내 답",
+    answer: "내 답변",
     send: "보내기",
     cancel: "취소",
     cancelRunning: "지금 실행 중입니다. 취소하면 작업도 멈춥니다.",
@@ -48,7 +48,7 @@ const BACKLOG_COPY = localized({
 
 const BACKLOG_STATE_LABELS = localized<Record<BacklogItemState, string>>({
   en: { queued: "Waiting to start", started: "In progress", question: "Needs your answer" },
-  ko: { queued: "시작 대기", started: "진행 중", question: "답이 필요함" },
+  ko: { queued: "시작 대기", started: "진행 중", question: "답변 필요" },
 });
 
 export function Backlog({

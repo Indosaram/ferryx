@@ -147,13 +147,13 @@ export function StandbyCard({ hub, here, fallbackHolder, adoptArchived, touch, m
                 <button
                   type="button"
                   data-testid="supervisor-adopt-archived"
-                  aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 채택`)}
+                  aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`)}
                   aria-busy={adopting.has(goal.goalId) || undefined}
                   disabled={adopting.has(goal.goalId)}
                   onClick={() => void adopt(goal.goalId)}
                   className={button}
                 >
-                  Adopt
+                  {tr("Adopt", "넘겨받기")}
                 </button>
               ) : null}
             </li>

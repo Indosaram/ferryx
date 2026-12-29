@@ -55,14 +55,14 @@ export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
   ko: {
     title: "에이전트와 하위 작업",
     loading: "에이전트 불러오는 중…",
-    unsupported: "이 컴퓨터의 허브는 아직 하위 작업을 지원하지 않습니다. 그 컴퓨터의 Ferryx를 업데이트하세요.",
+    unsupported: "이 컴퓨터의 허브는 아직 하위 작업을 지원하지 않습니다. 이 컴퓨터의 Ferryx를 업데이트하세요.",
     empty: "아직 나뉜 명령이 없습니다. 명령 하나가 여러 하위 작업으로 나뉘면 여기에 표시됩니다.",
     stop: "모두 중지",
-    resume: "다시 시작",
-    stopped: "모두 중지되었습니다. 다시 시작할 때까지 아무것도 시작하지 않습니다.",
-    elsewhere: "지금 연결할 수 없는 컴퓨터는 다시 연결될 때까지 이 예약 작업을 계속 실행할 수 있습니다:",
+    resume: "재개",
+    stopped: "모두 중지했습니다. 재개하기 전에는 아무것도 시작하지 않습니다.",
+    elsewhere: "지금 연결할 수 없는 컴퓨터가 다시 연결될 때까지 이 예약 작업을 계속 실행할 수도 있습니다:",
     harnesses: "하네스",
-    noHarnesses: "허브가 알려준 하네스가 없습니다.",
+    noHarnesses: "허브에 등록된 하네스가 없습니다.",
     core: "코어",
     fallback: "대체 코어",
     notChosen: "선택 안 함",
@@ -76,7 +76,7 @@ export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
     rules: "자율 규칙",
     usage: "사용량 한도",
     messengers: "메신저",
-    noMessengers: "이 허브에는 내장된 메신저가 없습니다.",
+    noMessengers: "이 허브에는 내장 메신저가 없습니다.",
     tryAgain: "다시 시도",
     offline: "지금은 수퍼바이저 컴퓨터에 연결할 수 없습니다.",
   },
@@ -84,7 +84,7 @@ export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
 
 const RULE_LABELS = localized<Record<string, string>>({
   en: { push_branch: "Push a branch", open_pr: "Open a pull request", merge: "Merge", deploy: "Deploy", delete: "Delete", spend: "Spend money" },
-  ko: { push_branch: "브랜치 푸시", open_pr: "풀 리퀘스트 열기", merge: "병합", deploy: "배포", delete: "삭제", spend: "돈 쓰기" },
+  ko: { push_branch: "브랜치 푸시", open_pr: "풀 리퀘스트 열기", merge: "병합", deploy: "배포", delete: "삭제", spend: "비용 지출" },
 });
 
 function words(value: string): string {
@@ -298,7 +298,7 @@ export function OrchestrationPanel({
                   <li key={messenger.id} data-testid="orchestration-messenger">
                     <p className="font-semibold text-foreground">{messenger.id}</p>
                     <p className="text-muted-foreground">
-                      {messenger.buttons ? tr("Answers with buttons", "버튼으로 응답") : tr("Answers by number", "번호로 응답")}
+                      {messenger.buttons ? tr("Answers with buttons", "버튼으로 답변") : tr("Answers by number", "번호로 답변")}
                       {messenger.maxText === null ? "" : `; up to ${messenger.maxText.toLocaleString("en-US")} characters per message`}
                     </p>
                   </li>
@@ -509,7 +509,7 @@ function TextSetting({
         <input className={cn(control, "min-w-0 max-w-full")} placeholder={placeholder} value={draft} onChange={(event) => setDraft(event.target.value)} />
       </label>
       <button type="submit" aria-label={tr(`Save ${label}`, `${label} 저장`)} disabled={disabled || next === value} className={button}>
-        Save
+        {tr("Save", "저장")}
       </button>
     </form>
   );
@@ -548,7 +548,7 @@ function Limits({ view, save, pending, control, button, label }: SettingsProps &
             setAccountId("");
           }}
         >
-          <select aria-label={tr("Harness for an account limit", "계정 한도용 하네스")} className={control} value={harnessId} onChange={(event) => setHarnessId(event.target.value)}>
+          <select aria-label={tr("Harness for an account limit", "계정 한도에 쓸 하네스")} className={control} value={harnessId} onChange={(event) => setHarnessId(event.target.value)}>
             <option value="">{tr("Harness…", "하네스…")}</option>
             {view.harnesses.map((harness) => (
               <option key={harness.id} value={harness.id}>
@@ -558,7 +558,7 @@ function Limits({ view, save, pending, control, button, label }: SettingsProps &
           </select>
           <input aria-label={tr("Account id", "계정 ID")} placeholder={tr("Account id", "계정 ID")} className={cn(control, "w-32 min-w-0 flex-1")} value={accountId} onChange={(event) => setAccountId(event.target.value)} />
           <button type="submit" disabled={pending || !harnessId || !accountId.trim()} className={button}>
-            Add account limit
+            {tr("Add account limit", "계정 한도 추가")}
           </button>
         </form>
       ) : null}
@@ -592,7 +592,7 @@ function Rules({ view, save, pending, control }: SettingsProps) {
               save({ op: "setRule", projectId, action, decision: (event.target.value || null) as RuleDecision | null })
             }
           >
-            <option value="">{projectId ? tr("Same as every project", "모든 프로젝트와 동일") : tr("Ask (default)", "묻기(기본값)")}</option>
+            <option value="">{projectId ? tr("Same as every project", "모든 프로젝트 설정 따르기") : tr("Ask (default)", "묻기 (기본값)")}</option>
             <option value="allow">{tr("Allow", "허용")}</option>
             <option value="ask">{tr("Ask", "묻기")}</option>
             <option value="deny">{tr("Deny", "거부")}</option>

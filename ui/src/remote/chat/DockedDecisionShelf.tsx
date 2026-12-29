@@ -5,6 +5,7 @@ import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import { CHAT_COPY } from "./chatCopy";
 
+import { tr } from "../../mail/app/i18n/language";
 /**
  * Can a key pressed anywhere on the page be read as this card's? Only while the card is in
  * the pane the user is looking at: panes stay mounted while hidden (`DesktopChatPane`'s
@@ -165,7 +166,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               dc.decisionShelfAction,
             )}
           >
-            Show
+            {tr("Show", "보기")}
           </button>
         </div>
       </div>

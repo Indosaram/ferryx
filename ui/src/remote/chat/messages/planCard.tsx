@@ -61,7 +61,7 @@ export const ProposedPlanCard: React.FC<{
   const long = planIsLong(planMarkdown);
   const [expanded, setExpanded] = useState(!long);
   const [copied, setCopied] = useState(false);
-  const title = proposedPlanTitle(planMarkdown) ?? tr("Proposed plan", "제안된 계획");
+  const title = proposedPlanTitle(planMarkdown) ?? tr("Proposed plan", "제안한 계획");
   // The heading became the card's title, so the body is drawn without it.
   const planBody = stripDisplayedPlanMarkdown(planMarkdown);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -87,7 +87,7 @@ export const ProposedPlanCard: React.FC<{
       <div className="flex items-center gap-2 px-3 py-2">
         <span className="inline-flex items-center gap-1 rounded bg-chat-surface-raised px-1.5 py-0.5 text-xs font-medium text-chat-foreground-secondary">
           <ListChecks aria-hidden="true" className="size-3" />
-          Plan
+          {tr("Plan", "계획")}
         </span>
         <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-chat-foreground">{title}</h3>
         <button
@@ -137,7 +137,7 @@ export const ProposedPlanCard: React.FC<{
             onClick={() => setExpanded(true)}
             className="mt-1 text-xs text-chat-link underline underline-offset-2"
           >
-            Show full plan
+            {tr("Show full plan", "계획 전체 보기")}
           </button>
         )}
       </div>

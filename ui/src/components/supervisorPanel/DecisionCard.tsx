@@ -1,6 +1,6 @@
 import { Check, ChevronRight, Copy } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { localized } from "../../mail/app/i18n/language";
+import { localized, tr } from "../../mail/app/i18n/language";
 
 const DECISION_COPY = localized({
   en: {
@@ -26,9 +26,9 @@ const DECISION_COPY = localized({
   ko: {
     collapseCommand: "명령 접기",
     showCommand: "명령 전체 보기",
-    commandCopied: "명령 복사됨",
+    commandCopied: "명령을 복사했습니다",
     copyCommand: "명령 복사",
-    askedTimes: (count: number) => `${count}번 물음`,
+    askedTimes: (count: number) => `${count}회 질문`,
     replyTo: "답장:",
     writeReply: "답장 쓰기",
     send: "보내기",
@@ -38,7 +38,7 @@ const DECISION_COPY = localized({
     decisionFor: (name: string) => `${name}의 결정`,
     noRecommendation: "추천 없음. ",
     recommended: (index: number) => `추천: ${index}. `,
-    sendingIn: (index: number, label: string, seconds: number) => `${seconds}초 뒤 ${index}. ${label} 보냄`,
+    sendingIn: (index: number, label: string, seconds: number) => `${seconds}초 후 보냄: ${index}. ${label}`,
     sendNow: "지금 보내기",
     recommendedKey: "⏎ 추천 · ",
     pickHint: (last: number) => `1–${last} 선택 · Esc 취소`,
@@ -347,7 +347,7 @@ function InboxAskCard({
       ) : null}
       {answered ? (
         <p role="status" className={cn(touch ? "text-sm text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
-          Answer sent.
+          {tr("Answer sent.", "답변을 보냈습니다.")}
         </p>
       ) : null}
       {error ? (

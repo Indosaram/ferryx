@@ -113,8 +113,8 @@ export function MobileTopBar({
           ) : (
             <button
               type="button"
-              aria-label={tr("Change workspace context", "워크스페이스 컨텍스트 변경")}
-              title={tr("Change workspace context", "워크스페이스 컨텍스트 변경")}
+              aria-label={tr("Change workspace context", "작업 공간 바꾸기")}
+              title={tr("Change workspace context", "작업 공간 바꾸기")}
               aria-expanded={pickerOpen}
               onClick={onTogglePicker}
               className={cn(ICON_BUTTON, "text-chat-foreground-secondary hover:text-chat-foreground")}
@@ -169,7 +169,7 @@ export function MobileTopBar({
               <div className="flex w-full min-w-0 items-center gap-1.5 text-[0.8125rem] leading-tight text-chat-foreground-secondary">
                 {showContextLabel ? (
                   <>
-                    <span id={contextLabelId} className="sr-only">{tr("Current desktop context", "현재 데스크톱 컨텍스트")}</span>
+                    <span id={contextLabelId} className="sr-only">{tr("Current desktop context", "현재 데스크톱 작업 공간")}</span>
                     <span
                       aria-labelledby={contextLabelId}
                       data-testid="remote-context-label"
@@ -232,7 +232,7 @@ export function MobileTopBar({
             <div className="flex min-w-0 items-center gap-1.5 text-[0.8125rem] leading-tight text-chat-foreground-secondary">
               {showContextLabel ? (
                 <>
-                  <span id={contextLabelId} className="sr-only">{tr("Current desktop context", "현재 데스크톱 컨텍스트")}</span>
+                  <span id={contextLabelId} className="sr-only">{tr("Current desktop context", "현재 데스크톱 작업 공간")}</span>
                   <span
                     aria-labelledby={contextLabelId}
                     data-testid="remote-context-label"
@@ -331,8 +331,8 @@ export function MobileTopBar({
 
             <button
               type="button"
-              aria-label={tr("More actions", "추가 작업")}
-              title={tr("More actions", "추가 작업")}
+              aria-label={tr("More actions", "메뉴 더보기")}
+              title={tr("More actions", "메뉴 더보기")}
               aria-haspopup="dialog"
               aria-expanded={menuOpen}
               onClick={onOpenMenu}

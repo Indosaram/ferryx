@@ -187,7 +187,7 @@ export function SupervisorSetupBanner({
 
       {!actions && action.primary ? (
         <p data-testid="supervisor-setup-view-only" className={cn("text-muted-foreground", touch ? "pl-6" : "pl-[22px]")}>
-          Finish it on that computer, or from a device that can type.
+          {tr("Finish it on that computer, or from a device that can type.", "그 컴퓨터나 입력할 수 있는 기기에서 마무리하세요.")}
         </p>
       ) : null}
 

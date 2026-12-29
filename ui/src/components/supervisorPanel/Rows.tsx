@@ -205,7 +205,7 @@ export function SessionRow({
       {trailing}
       {items.length > 0 ? (
         <OverflowMenu
-          label={tr(`Actions for ${title}`, `${title} 작업`)}
+          label={tr(`Actions for ${title}`, `${title} 메뉴`)}
           touch={touch}
           trigger={<span aria-hidden="true">⋯</span>}
           triggerClassName={cn('rounded-md px-2', touch ? 'min-h-11 min-w-11 text-base' : 'min-h-8 min-w-8 text-sm')}

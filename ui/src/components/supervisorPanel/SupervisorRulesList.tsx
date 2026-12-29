@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { cn } from "../../lib/cn";
 import type { PanelActionResult } from "../../lib/supervisorPanel/actions";
 import type { RuleKind, StandingRule } from "../../lib/supervisorPanel/contract";
-import { localized } from "../../mail/app/i18n/language";
+import { localized, tr } from "../../mail/app/i18n/language";
 
 interface RuleToggleSpec {
   readonly kind: RuleKind;
@@ -81,19 +81,19 @@ const RULES_COPY = localized({
     retryTitle: "서버 오류 재시도",
     retryEvery: "재시도 간격",
     stallTitle: "응답 없는 세션 다시 시작",
-    stallAfter: "다시 시작까지",
-    quotaTitle: "사용량 한도 후 이어 하기",
+    stallAfter: "다시 시작 대기 시간",
+    quotaTitle: "사용량 한도가 풀리면 재개",
     quotaDetail: "한도가 초기화되면",
     irreversibleTitle: "되돌릴 수 없는 작업 전",
     irreversibleDetail: "삭제, 푸시, 데이터베이스 마이그레이션",
-    minutesRange: "1에서 1440 사이의 분을 입력하세요.",
-    change: (title: string, detail: string) => `바꾸기: ${title}, ${detail}`,
+    minutesRange: "1~1440 사이의 분 단위 숫자를 입력하세요.",
+    change: (title: string, detail: string) => `변경: ${title}, ${detail}`,
     recovery: "문제가 생기면",
-    recoveryNote: "자동으로 한 일은 모두 '오늘 자동으로 처리함'에 표시되고, 되돌릴 수 있으면 되돌리기가 있습니다.",
+    recoveryNote: "자동으로 한 일은 모두 '오늘 자동으로 처리함'에 표시되고, 되돌릴 수 있으면 되돌리기 버튼이 함께 나옵니다.",
     alwaysAsk: "항상 나에게 묻기",
     ownRules: "내 규칙",
     newRule: "새 규칙",
-    newRuleExample: "예: 3번 넘게 재시도하지 않기",
+    newRuleExample: "예: 재시도는 3번까지만",
     saveRule: "규칙 저장",
     addRule: "내 말로 규칙 추가",
   },
@@ -379,7 +379,7 @@ export function SupervisorRulesList({
                 touch ? "min-h-11 px-3.5 text-sm" : "h-7 px-3 text-xs",
               )}
             >
-              Save
+              {tr("Save", "저장")}
             </button>
             <button
               type="button"
@@ -389,7 +389,7 @@ export function SupervisorRulesList({
                 touch ? "min-h-11 px-3.5 text-sm" : "h-7 px-3 text-xs",
               )}
             >
-              Cancel
+              {tr("Cancel", "취소")}
             </button>
           </form>
         ) : null}
@@ -476,7 +476,7 @@ export function SupervisorRulesList({
                     touch ? "min-h-11 text-sm" : "h-7 text-xs",
                   )}
                 >
-                  Cancel
+                  {tr("Cancel", "취소")}
                 </button>
               </div>
             </div>

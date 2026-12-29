@@ -136,7 +136,7 @@ export const MarkdownTable: React.FC<{
         <button
           type="button"
           data-testid="table-copy-more"
-          aria-label={tr("More table formats", "추가 표 형식")}
+          aria-label={tr("More table formats", "표 형식 더보기")}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen((prev) => !prev)}

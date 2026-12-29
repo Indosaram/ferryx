@@ -48,7 +48,7 @@ export function ProjectMemorySwitches({ actions, className }: { actions: Project
   return (
     <section data-testid="project-memory-switches" aria-label={tr("Project decisions for agents", "에이전트용 프로젝트 결정 사항")} className={cn("flex min-w-0 flex-col gap-1", className)}>
       <p className="font-medium text-foreground">{tr("Give my project decisions to new agent sessions", "새 에이전트 세션에 내 프로젝트 결정 사항 전달")}</p>
-      <p className="text-muted-foreground">{tr("Only what you taught for that project. Off until you turn it on.", "해당 프로젝트에 대해 알려준 내용만 전달합니다. 켜기 전까지는 꺼져 있습니다.")}</p>
+      <p className="text-muted-foreground">{tr("Only what you taught for that project. Off until you turn it on.", "그 프로젝트에서 알려 준 내용만 전달합니다. 직접 켜기 전에는 꺼져 있습니다.")}</p>
       <ul role="list" className="flex min-w-0 flex-col">
         {rows.map((row) => (
           <li key={row.repoIdentity} data-testid={`project-memory-${row.projectId}`} className="flex min-w-0 items-center gap-2 py-1">
@@ -57,7 +57,7 @@ export function ProjectMemorySwitches({ actions, className }: { actions: Project
               <span className="text-muted-foreground"> · {row.items === 1 ? "1 decision" : `${row.items} decisions`}</span>
             </span>
             <Switch
-              aria-label={tr(`Give ${row.name} decisions to agents`, `에이전트에 ${row.name} 결정 사항 전달`)}
+              aria-label={tr(`Give ${row.name} decisions to agents`, `${row.name} 결정 사항을 에이전트에게 전달`)}
               checked={row.enabled}
               disabled={busy !== null}
               onCheckedChange={(checked) => void toggle(row, checked)}

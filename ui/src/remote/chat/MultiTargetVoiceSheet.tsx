@@ -75,7 +75,7 @@ export function DictionaryHintsPanel({ hints, onSave }: DictionaryHintsPanelProp
   return (
     <div data-testid="dictionary-hints-panel" className="flex flex-col gap-2">
       <label htmlFor="dictionary-hints-input" className="text-sm font-medium text-chat-foreground">
-        Dictionary
+        {tr("Dictionary", "사전")}
       </label>
       <p className="text-xs text-chat-foreground-secondary">
         One word or name per line, or <code>heard {DICTIONARY_HINT_MAP_ARROW} Correct</code>. Up to{" "}
@@ -104,7 +104,7 @@ export function DictionaryHintsPanel({ hints, onSave }: DictionaryHintsPanelProp
           onClick={save}
           className={cn(ACTION, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
         >
-          Save
+          {tr("Save", "저장")}
         </button>
       </div>
       {notice ? <p role="status" className="text-xs text-chat-foreground-secondary">{notice}</p> : null}
@@ -236,7 +236,7 @@ function VoiceSheetBody({
       <div className="flex items-start gap-2">
         <textarea
           data-testid="voice-sheet-transcript"
-          aria-label={tr("Transcript", "대화 기록")}
+          aria-label={tr("Transcript", "받아쓴 내용")}
           value={text}
           rows={3}
           placeholder={dictation.available ? tr("Tap the microphone and speak…", "마이크를 탭하고 말하세요…") : tr("Type the message…", "메시지 입력…")}
@@ -314,7 +314,7 @@ function VoiceSheetBody({
           className={cn(ACTION, "px-3 text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground")}
         >
           <BookA aria-hidden="true" className="size-4" />
-          Dictionary
+          {tr("Dictionary", "사전")}
         </button>
         <div className="flex items-center gap-2">
           {result && result.retryableSessionIds.length > 0 ? (
@@ -338,7 +338,7 @@ function VoiceSheetBody({
               onClick={startNewMessage}
               className={cn(ACTION, "border border-chat-border text-chat-foreground hover:bg-chat-surface-hover")}
             >
-              New message
+              {tr("New message", "새 메시지")}
             </button>
           ) : null}
           <button

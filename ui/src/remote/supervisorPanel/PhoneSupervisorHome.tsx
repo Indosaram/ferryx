@@ -314,7 +314,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                         if (deniedSecrets.has(decision.promptId)) {
                           return (
                             <p role="status" data-testid="secret-request-denied" className="px-1 text-phone-body text-chat-foreground-secondary">
-                              Denied. Nothing was shared.
+                              {tr("Denied. Nothing was shared.", "거부했습니다. 아무것도 공유하지 않았습니다.")}
                             </p>
                           );
                         }
@@ -575,7 +575,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               onClick={() => void controls.togglePause()}
               className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50"
             >
-              Resume
+              {tr("Resume", "재개")}
             </button>
           </div>
         ) : null}
@@ -746,7 +746,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             />
           ) : null}
           <OverflowMenu
-            label={tr("More supervisor actions", "수퍼바이저 작업 더보기")}
+            label={tr("More supervisor actions", "수퍼바이저 메뉴")}
             touch
             triggerTestId="phone-supervisor-more"
             triggerClassName={HOME_HEADER_ICON}
@@ -765,7 +765,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             </button>
           ) : (
             <OverflowMenu
-              label={tr("Profile and settings", "프로필 및 설정")}
+              label={tr("Profile and settings", "프로필과 설정")}
               touch
               triggerTestId="phone-profile-menu"
               triggerClassName={HOME_HEADER_ICON}
@@ -917,7 +917,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           <>
             <p className={noticeText}>{SUPERVISOR_COPY.paused}. {SUPERVISOR_COPY.pausedDetail}</p>
             <button type="button" disabled={controls.pausing} onClick={() => void controls.togglePause()} className={noticeButton}>
-              Resume
+              {tr("Resume", "재개")}
             </button>
           </>,
         ),
@@ -981,7 +981,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           <div data-testid="phone-supervisor-notices" className="min-h-0 flex-1 overflow-y-auto px-5 scrollbar-none">
             {state.kind === "loading" ? (
               <p data-testid="phone-panel-loading" role="status" className="py-4 text-sm text-chat-foreground-secondary">
-                Checking your computers…
+                {tr("Checking your computers…", "컴퓨터 확인 중…")}
               </p>
             ) : null}
             <ol role="log" aria-label={tr("Supervisor messages", "수퍼바이저 메시지")} className="mx-auto flex w-full max-w-[672px] flex-col gap-5 py-4">
@@ -1091,8 +1091,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                     </div>
                   </section>
                 ) : null}
-                <section aria-label={tr("Earlier today", "오늘 이전")} className="flex flex-col gap-1.5">
-                  {view.log.all.length > 0 ? <h2 className={GROUP_HEADING}>{tr("Earlier today", "오늘 이전")}</h2> : null}
+                <section aria-label={tr("Earlier today", "오늘 앞선 내용")} className="flex flex-col gap-1.5">
+                  {view.log.all.length > 0 ? <h2 className={GROUP_HEADING}>{tr("Earlier today", "오늘 앞선 내용")}</h2> : null}
                   {view.log.all.length === 0 ? (
                     <p className="rounded-xl bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
                       {SUPERVISOR_COPY.doneTodayEmpty}

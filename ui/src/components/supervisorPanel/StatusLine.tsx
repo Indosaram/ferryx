@@ -33,7 +33,7 @@ export function StatusLine({ summary, headline, detail, clear, paused, pausing, 
         </div>
         {/* Pause sits in the same "More" menu as on the desktop workspace and the phone. */}
         <OverflowMenu
-          label={tr("More supervisor actions", "수퍼바이저 작업 더보기")}
+          label={tr("More supervisor actions", "수퍼바이저 메뉴")}
           touch={touch}
           trigger={<Ellipsis aria-hidden className="size-4" />}
           items={[

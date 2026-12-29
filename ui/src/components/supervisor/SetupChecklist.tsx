@@ -21,7 +21,7 @@ export type SetupChecklistProps = {
 
 const STATE_LABELS: Record<SetupChecklistState, string> = {
   get done() { return tr("Done", "완료"); },
-  get pending() { return tr("Not yet", "아직 안 됨"); },
+  get pending() { return tr("Not yet", "미완료"); },
   get blocked() { return tr("Needs attention", "확인 필요"); },
   get active() { return tr("In progress", "진행 중"); },
 };

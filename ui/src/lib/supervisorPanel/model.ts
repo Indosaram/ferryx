@@ -433,14 +433,14 @@ const MODEL_COPY = localized({
     retryEvery: (every: string) => `서버 오류를 ${every}마다 재시도`,
     retryBackoff: "서버 오류를 간격을 늘려 가며 재시도",
     restartSilent: (after: string) => `${after} 동안 응답 없는 세션을 다시 시작`,
-    resumeQuota: "사용량 한도가 풀리면 이어 하기",
+    resumeQuota: "사용량 한도가 풀리면 재개",
     askIrreversible: "되돌릴 수 없는 작업 전에 묻기",
     scopedExtra: (count: number) => ` (특정 프로젝트 규칙 +${count}개)`,
     noRules: (extra: string) => `정해 둔 규칙이 없습니다${extra}.`,
     joinRules: (parts: readonly string[]) => parts.join(", "),
     screenUnchanged: (age: string) => `${age} 동안 화면 변화 없음`,
     waiting: (age: string) => `${age}째 대기`,
-    deciding: "수퍼바이저가 판단 중",
+    deciding: "수퍼바이저 판단 중",
   },
 });
 
@@ -1152,7 +1152,7 @@ export const UNKNOWN_DELIVERY_LABEL = "unknown(held) \u2014 do not resend";
 
 const DELIVERY_WORDS: Readonly<Record<MailLanguage, { sent: string; queued: (why: string) => string; failed: (why: string) => string; unknown: string }>> = {
   en: { sent: "sent", queued: (why) => `queued(${why})`, failed: (why) => `failed(${why})`, unknown: UNKNOWN_DELIVERY_LABEL },
-  ko: { sent: "보냄", queued: (why) => `대기(${why})`, failed: (why) => `실패(${why})`, unknown: "결과 모름(보관) \u2014 다시 보내지 마세요" },
+  ko: { sent: "보냄", queued: (why) => `대기(${why})`, failed: (why) => `실패(${why})`, unknown: "결과 알 수 없음(보관) \u2014 다시 보내지 마세요" },
 };
 
 export function deliveryPill(state: CanonicalDeliveryState, language: MailLanguage = resolveMailLanguage()): DeliveryPillView {

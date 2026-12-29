@@ -65,7 +65,7 @@ export function SessionFeedCard({
         <Button type="button" size="sm" aria-label={tr(`Open ${row.title} terminal`, `${row.title} 터미널 열기`)} onClick={onOpen} className="h-7 font-semibold">
           {SUPERVISOR_COPY.openTerminal}
         </Button>
-        <OverflowMenu label={tr(`Actions for ${row.title}`, `${row.title} 작업`)} trigger={<Ellipsis aria-hidden className="size-4" />} items={menuItems} />
+        <OverflowMenu label={tr(`Actions for ${row.title}`, `${row.title} 메뉴`)} trigger={<Ellipsis aria-hidden className="size-4" />} items={menuItems} />
       </div>
     </article>
   );
@@ -110,7 +110,7 @@ export function PausedNotice({ disabled, onResume }: { readonly disabled: boolea
         <p className="text-xs text-chat-foreground-secondary">{SUPERVISOR_COPY.pausedDetail}</p>
       </div>
       <Button type="button" size="sm" disabled={disabled} onClick={onResume} className="h-7">
-        Resume
+        {tr("Resume", "재개")}
       </Button>
     </div>
   );

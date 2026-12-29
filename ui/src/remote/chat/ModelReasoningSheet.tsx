@@ -76,10 +76,10 @@ export const REASONING_EFFORTS = [
 export type ReasoningEffortId = (typeof REASONING_EFFORTS)[number]["id"];
 
 const PERMISSION_OPTIONS: readonly { readonly id: ChatPermissionMode; readonly label: string }[] = [
-  { id: "full-access", get label() { return tr("Full access", "전체 액세스"); } },
+  { id: "full-access", get label() { return tr("Full access", "전체 접근"); } },
   { id: "auto", get label() { return tr("Auto", "자동"); } },
   { id: "auto-accept-edits", get label() { return tr("Auto-accept edits", "편집 자동 수락"); } },
-  { id: "supervised", get label() { return tr("Supervised", "감독"); } },
+  { id: "supervised", get label() { return tr("Supervised", "직접 승인"); } },
 ];
 
 const MODEL_WINDOW_THRESHOLD = 100;
@@ -332,7 +332,7 @@ export function ModelReasoningSheet({
           onClose();
         }
       }}
-      title={tr("Model & reasoning", "모델 및 추론")}
+      title={tr("Model & reasoning", "모델과 추론")}
       ariaLabel="Model & reasoning"
       closeAriaLabel="Close"
       bodyPadding={false}
@@ -421,7 +421,7 @@ export function ModelReasoningSheet({
           >
             {modelRows.length === 0 ? (
               <div className="px-4 py-6 text-center text-xs text-chat-foreground-tertiary">
-                No matching models
+                {tr("No matching models", "일치하는 모델이 없습니다")}
               </div>
             ) : (
               <div ref={modelWindow.listRef}>
@@ -497,7 +497,7 @@ export function ModelReasoningSheet({
                 {loadingModels
                   ? `Loading ${activeHarness.label} models from host…`
                   : liveHarnessId === activeHarness.id
-                    ? tr("The computer did not return a model list.", "컴퓨터가 모델 목록을 반환하지 않았습니다.")
+                    ? tr("The computer did not return a model list.", "컴퓨터에서 모델 목록을 받지 못했습니다.")
                     : !modelSelectionSupported
                       ? `${activeHarness.label} starts with its configured default model.`
                       : `Models appear once ${activeHarness.label} is running on your computer.`}

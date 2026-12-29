@@ -3,7 +3,7 @@ import { localized } from "../../mail/app/i18n/language";
 
 const ROW_STATUS = localized({
   en: { failed: "Failed", waiting: "Waiting", retrying: "Retrying", unknown: "status unknown" },
-  ko: { failed: "실패", waiting: "대기", retrying: "재시도 중", unknown: "상태 모름" },
+  ko: { failed: "실패", waiting: "대기", retrying: "재시도 중", unknown: "상태 알 수 없음" },
 });
 import type { FleetSession, PanelSnapshot, SessionRef } from "./contract";
 import type { PanelView } from "./model";

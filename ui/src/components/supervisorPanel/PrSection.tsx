@@ -121,12 +121,12 @@ function FailingCheck({
         </span>
         {url ? (
           <button type="button" className={button} onClick={() => void openExternal(url)}>
-            Open check
+            {tr("Open check", "검사 열기")}
           </button>
         ) : null}
         {handOff ? (
           <button type="button" className={button} disabled={pending} onClick={() => void ask()}>
-            Ask agent
+            {tr("Ask agent", "에이전트에게 요청")}
           </button>
         ) : null}
       </div>
@@ -213,7 +213,7 @@ function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actio
               touch ? 'min-h-11 text-sm' : 'min-h-8 text-xs',
             )}
           >
-            Hand to agent
+            {tr("Hand to agent", "에이전트에게 맡기기")}
           </button>
         ) : null}
       </div>

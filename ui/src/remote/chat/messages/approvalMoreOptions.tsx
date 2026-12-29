@@ -69,7 +69,7 @@ export const ApprovalMoreOptionsMenu: React.FC<{
       <button
         type="button"
         data-testid="approval-more-options"
-        aria-label={tr("More approval options", "추가 승인 옵션")}
+        aria-label={tr("More approval options", "승인 옵션 더보기")}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -81,7 +81,7 @@ export const ApprovalMoreOptionsMenu: React.FC<{
         )}
       >
         <Ellipsis aria-hidden="true" className="size-4 shrink-0" />
-        <span>{tr("More approval options", "추가 승인 옵션")}</span>
+        <span>{tr("More approval options", "승인 옵션 더보기")}</span>
       </button>
       {open && (
         <div

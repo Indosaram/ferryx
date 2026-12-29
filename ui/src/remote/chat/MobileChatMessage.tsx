@@ -280,7 +280,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
       (actionId) => {
         if (actionId === "copy") void copyTextToClipboard(copyText);
       },
-      { signal: controller.signal, get ariaLabel() { return tr("Message actions", "메시지 작업"); } },
+      { signal: controller.signal, get ariaLabel() { return tr("Message actions", "메시지 메뉴"); } },
     ).catch(() => undefined);
   };
 
@@ -360,7 +360,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     } else if (activityState) {
       const statusText =
         activityState === "waiting_for_input"
-          ? tr("Waiting for you", "응답 대기 중")
+          ? tr("Waiting for you", "내 답변 대기 중")
           : activityState === "thinking"
             ? "Thinking"
             : "Working";

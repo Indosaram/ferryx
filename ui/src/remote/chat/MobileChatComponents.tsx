@@ -590,7 +590,7 @@ export const ApprovalActionCard: React.FC<ApprovalActionCardProps> = ({
               dc.optionRow,
             )}
           >
-            Add a note
+            {tr("Add a note", "메모 추가")}
           </button>
         )}
         {onChooseOption && (
@@ -725,7 +725,7 @@ export function referenceSkillLabel(skill: ReferenceSkillActivity): string {
 /** What the recorded skill evidence does and does not prove. */
 export function referenceSkillDetail(skill: ReferenceSkillActivity): string {
   return skill.evidence === "invocation"
-    ? tr("Recorded by the agent's Skill tool. This does not mean the skill's work is complete.", "에이전트의 Skill 도구가 기록했습니다. 스킬 작업이 완료되었다는 뜻은 아닙니다.")
+    ? tr("Recorded by the agent's Skill tool. This does not mean the skill's work is complete.", "에이전트의 Skill 도구가 기록했습니다. 스킬 작업이 끝났다는 뜻은 아닙니다.")
     : tr("The transcript records loading this skill's instructions. This does not confirm every step was followed.", "대화 기록에 이 스킬의 지침을 불러온 내용이 있습니다. 모든 단계를 따랐다는 의미는 아닙니다.");
 }
 
@@ -865,7 +865,7 @@ export const ReferenceCompactionDisclosure: React.FC<{
     >
       <summary className={cn("flex items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.disclosureSummary)}>
         <CircleSlash aria-hidden="true" className="size-3.5 shrink-0" />
-        <span>{tr("Conversation compacted", "대화가 압축됨")}</span>
+        <span>{tr("Conversation compacted", "대화 압축됨")}</span>
         {time && (
           <span className="ml-auto shrink-0 font-mono text-xs text-chat-foreground-secondary">
             {time}
@@ -1034,12 +1034,12 @@ export const ReferenceTaskResultRow: React.FC<{
           <ReferenceProse text={task.result} />
         ) : (
           <p className="text-xs text-chat-foreground-secondary">
-            The task reported no result.
+            {tr("The task reported no result.", "작업이 결과를 알려 주지 않았습니다.")}
           </p>
         )}
         {task.resultCut === true && (
           <p className="mt-1 text-xs text-chat-foreground-secondary">
-            This is the first part of a longer result.
+            {tr("This is the first part of a longer result.", "긴 결과의 앞부분입니다.")}
           </p>
         )}
       </div>
@@ -1056,7 +1056,7 @@ export const ReferenceTaskResultsBlock: React.FC<{
   if (part.tasks.length === 0) return null;
   const heading =
     part.tasks.length === 1
-      ? tr("Background task ended", "백그라운드 작업 종료됨")
+      ? tr("Background task ended", "백그라운드 작업 종료")
       : `${part.tasks.length} background tasks ended`;
   return (
     <section
@@ -1209,7 +1209,7 @@ export const ReferenceToolPartCard: React.FC<{
       )}
       {loadedPayload !== null && (loadedPayload.status === "expired" || loadedPayload.status === "notFound" || loadedPayload.status === "unavailable") && (
         <p data-testid="reference-payload-status" className="text-xs text-chat-foreground-secondary">
-          Full output is no longer available on the host.
+          {tr("Full output is no longer available on the host.", "컴퓨터에 전체 출력이 더 이상 남아 있지 않습니다.")}
         </p>
       )}
       {exitCode !== null && (
@@ -1583,7 +1583,7 @@ export const ReferenceOlderPageControl: React.FC<{
         data-testid="reference-older-endcap"
         className={cn("my-2 text-center text-xs text-chat-foreground-secondary", className)}
       >
-        Beginning of conversation
+        {tr("Beginning of conversation", "대화의 시작")}
       </p>
     );
   }

@@ -363,13 +363,13 @@ export function StopControl({
     return (
       <span className="flex shrink-0 items-center gap-1" data-testid="stop-countdown">
         <span role="status" className={cn('tabular-nums text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
-          {`${SUPERVISOR_COPY.stopping} in ${grace.secondsLeft}s`}
+          {tr(`${SUPERVISOR_COPY.stopping} in ${grace.secondsLeft}s`, `${grace.secondsLeft}초 후 중지`)}
         </span>
         <button type="button" aria-label={tr(`Cancel stopping ${title}`, `${title} 중지 취소`)} onClick={grace.cancel} className={cn(STOP_BUTTON, size, 'bg-secondary text-foreground hover:bg-accent')}>
           {SUPERVISOR_COPY.cancel}
         </button>
-        <button type="button" aria-label={tr(`Stop ${title} now`, `${title} 지금 중지`)} onClick={grace.flush} className={cn(STOP_BUTTON, size, 'bg-status-warning-container text-status-warning-on')}>
-          Now
+        <button type="button" aria-label={tr(`Stop ${title} now`, `지금 ${title} 중지`)} onClick={grace.flush} className={cn(STOP_BUTTON, size, 'bg-status-warning-container text-status-warning-on')}>
+          {tr("Now", "지금")}
         </button>
       </span>
     );

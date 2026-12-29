@@ -37,7 +37,7 @@ export function useDesktopSecretRequest(
         if (denied.has(decision.promptId)) {
           return (
             <p role="status" data-testid="secret-request-denied" className="px-1 text-xs text-muted-foreground">
-              Denied. Nothing was shared.
+              {tr("Denied. Nothing was shared.", "거부했습니다. 아무것도 공유하지 않았습니다.")}
             </p>
           );
         }
@@ -66,7 +66,7 @@ export function useDesktopSecretRequest(
                   onClick={deny}
                   className="h-8 self-start rounded-md border border-border px-3 text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
-                  Deny / Cancel
+                  {tr("Deny / Cancel", "거부 / 취소")}
                 </button>
               </section>
             )}

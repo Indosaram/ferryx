@@ -44,7 +44,7 @@ function Row({ message, touch, onOpenReport }: { message: TranscriptMessage; tou
             <span className="whitespace-pre-wrap break-words text-muted-foreground">{`… ${excerpt.tail}`}</span>
           ) : null}
           <button type="button" onClick={onOpenReport} className={cn(LINK, 'self-start', touch ? 'min-h-11 px-2' : 'min-h-8')}>
-            Open in Viewer
+            {tr("Open in Viewer", "뷰어에서 열기")}
           </button>
         </>
       ) : (
@@ -83,7 +83,7 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
           onClick={() => void exportNow()}
           className={cn(LINK, touch ? 'min-h-11' : 'min-h-8', 'disabled:opacity-50')}
         >
-          Export transcript
+          {tr("Export transcript", "대화 기록 내보내기")}
         </button>
       </div>
       {messages.length > shown.length ? (

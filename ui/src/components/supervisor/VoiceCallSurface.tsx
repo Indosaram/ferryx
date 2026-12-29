@@ -74,7 +74,7 @@ export function VoiceCallSurface({
   const [decisionNotices, setDecisionNotices] = useState<DecisionNotice[]>([]);
   const [lines, setLines] = useState<Line[]>([]);
   const [error, setError] = useState<string | null>(
-    hasAnyPort ? null : tr("Voice is not configured here. Type below instead.", "여기서는 음성이 설정되지 않았습니다. 아래에 입력하세요."),
+    hasAnyPort ? null : tr("Voice is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요."),
   );
   const [draft, setDraft] = useState("");
   const [muted, setMuted] = useState(false);
@@ -461,14 +461,14 @@ export function VoiceCallSurface({
         : tr("Start talking", "말하기 시작");
   const hintText = liveMode
     ? phase === "speaking"
-      ? tr("Tap to interrupt.", "탭하여 중단하세요.")
+      ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
       : tr("Live voice is on. Speak naturally.", "실시간 음성이 켜졌습니다. 자연스럽게 말하세요.")
     : phase === "listening"
-      ? tr("Speak. It stops when you pause.", "말하세요. 말을 멈추면 중지됩니다.")
+      ? tr("Speak. It stops when you pause.", "말하세요. 말이 멈추면 녹음이 끝납니다.")
       : phase === "speaking"
-        ? tr("Tap to interrupt.", "탭하여 중단하세요.")
+        ? tr("Tap to interrupt.", "탭하면 끼어들 수 있습니다.")
         : phase === "unavailable"
-          ? tr("Speech is not configured here. Type below instead.", "여기서는 음성이 설정되지 않았습니다. 아래에 입력하세요.")
+          ? tr("Speech is not configured here. Type below instead.", "여기에는 음성이 설정되어 있지 않습니다. 아래에 입력하세요.")
           : 'Tap and speak a task, or say "status".';
 
   const hasStatusTray = lines.length > 0 || error !== null || toolStatus !== null || decisionNotices.length > 0;
@@ -596,7 +596,7 @@ export function VoiceCallSurface({
             data-testid="voice-call-send"
             className="inline-flex h-11 shrink-0 items-center justify-center rounded-[10px] bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50 md:h-[34px] md:rounded-lg md:px-3 md:text-[12.5px]"
           >
-            Send
+            {tr("Send", "보내기")}
           </button>
           <button
             type="button"

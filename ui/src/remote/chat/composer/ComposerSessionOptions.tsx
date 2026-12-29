@@ -108,7 +108,7 @@ export function ComposerSessionOptions({
   if (thinkingControl !== undefined && thinkingControl.levels.length > 0) {
     tuneSections.push({
       testId: "composer-thinking-control",
-      get label() { return tr("Thinking", "사고"); },
+      get label() { return tr("Thinking", "생각"); },
       value: thinkingControl.current,
       inTrigger: false,
       options: plain(thinkingControl.levels),
@@ -134,7 +134,7 @@ export function ComposerSessionOptions({
         <ComposerControlPill testId="composer-model-pill" label={tr("Model", "모델")} sections={modelSections} align={popoverAlign} />
       )}
       {modeSections.length > 0 && (
-        <ComposerControlPill testId="composer-mode-pill" label={tr("Mode and permission", "모드 및 권한")} sections={modeSections} align={popoverAlign} />
+        <ComposerControlPill testId="composer-mode-pill" label={tr("Mode and permission", "모드와 권한")} sections={modeSections} align={popoverAlign} />
       )}
       {tuneSections.length > 0 && (
         <ComposerControlPill

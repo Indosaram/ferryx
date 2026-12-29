@@ -225,7 +225,7 @@ export function VoiceConversationButton({
         if (result.turn) onTurn?.(result.turn);
       } while (loopActive.current && mounted.current);
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : tr("The voice turn failed.", "음성 응답에 실패했습니다.");
+      const message = caught instanceof Error ? caught.message : tr("The voice turn failed.", "음성으로 답하지 못했습니다.");
       if (mounted.current && !(message === "nothing-recorded" && !loopActive.current)) {
         setError(message);
       }
@@ -259,7 +259,7 @@ export function VoiceConversationButton({
             ? tr("Start live voice conversation", "실시간 음성 대화 시작")
             : handsFree
               ? tr("Start hands-free voice conversation", "핸즈프리 음성 대화 시작")
-              : tr("Talk to this conversation", "이 대화에 음성으로 말하기");
+              : tr("Talk to this conversation", "이 대화에 음성으로 입력");
   const title =
     unavailable ??
     (phase === "live"
@@ -277,7 +277,7 @@ export function VoiceConversationButton({
           <button
             type="button"
             data-testid="voice-conversation-live-toggle"
-            aria-label={liveAvailable ? tr("Toggle live voice mode", "실시간 음성 모드 전환") : tr("Toggle continuous hands-free voice", "연속 핸즈프리 음성 전환")}
+            aria-label={liveAvailable ? tr("Toggle live voice mode", "실시간 음성 켜기/끄기") : tr("Toggle continuous hands-free voice", "연속 핸즈프리 음성 켜기/끄기")}
             aria-pressed={handsFree}
             disabled={disabled || active || phase === "working"}
             onClick={() => setHandsFree((current) => !current)}
@@ -329,7 +329,7 @@ export function VoiceConversationButton({
             ? liveCaption
             : liveProvider
               ? `${liveVoiceProviderLabel(liveProvider)} listening…`
-              : tr("Live listening…", "실시간 듣는 중…")}
+              : tr("Live listening…", "실시간으로 듣는 중…")}
         </span>
       ) : null}
       {error !== null && (

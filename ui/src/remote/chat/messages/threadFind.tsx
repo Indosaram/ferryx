@@ -85,8 +85,8 @@ export function ThreadFindBar({ className }: { readonly className?: string } = {
         ref={inputRef}
         data-testid="thread-find-input"
         value={query}
-        placeholder={tr("Find in thread", "스레드에서 찾기")}
-        aria-label={tr("Find in thread", "스레드에서 찾기")}
+        placeholder={tr("Find in thread", "대화에서 찾기")}
+        aria-label={tr("Find in thread", "대화에서 찾기")}
         onChange={(event) => setQuery(event.target.value)}
         onKeyDown={(event) => {
           if (isImeConfirmingKey(event, false)) return;

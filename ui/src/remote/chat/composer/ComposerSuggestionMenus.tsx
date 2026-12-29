@@ -26,7 +26,7 @@ export const ComposerSuggestionMenus: React.FC<{
               id="composer-slash-list"
               data-testid="composer-slash-list"
               role="listbox"
-              aria-label={tr("Slash commands", "슬래시 명령어")}
+              aria-label={tr("Slash commands", "슬래시 명령")}
               className="flex flex-col gap-1 px-2 pt-2"
             >
               {slashOptions.map((command, index) => (

@@ -209,17 +209,17 @@ export function referenceActionCategoryOfTool(name: string): ReferenceActionCate
   return "other";
 }
 
-const CATEGORY_PHRASES: Record<ReferenceActionCategory, { verb: string; noun: string }> = {
-  commands: { get verb() { return tr("Ran", "실행함"); }, noun: "command" },
-  fileChanges: { get verb() { return tr("Edited", "편집함"); }, noun: "file" },
-  orchestration: { get verb() { return tr("Ran", "실행함"); }, noun: "task" },
-  reads: { get verb() { return tr("Read", "읽음"); }, noun: "file" },
-  other: { get verb() { return tr("Used", "사용함"); }, noun: "tool" },
+const CATEGORY_PHRASES: Record<ReferenceActionCategory, { verb: string; noun: string; ko: string }> = {
+  commands: { verb: "Ran", noun: "command", ko: "명령 {n}개 실행" },
+  fileChanges: { verb: "Edited", noun: "file", ko: "파일 {n}개 편집" },
+  orchestration: { verb: "Ran", noun: "task", ko: "작업 {n}개 실행" },
+  reads: { verb: "Read", noun: "file", ko: "파일 {n}개 읽음" },
+  other: { verb: "Used", noun: "tool", ko: "도구 {n}개 사용" },
 };
 
 function categoryPhrase(category: ReferenceActionCategory, count: number): string {
-  const { verb, noun } = CATEGORY_PHRASES[category];
-  return `${verb} ${count} ${noun}${count === 1 ? "" : "s"}`;
+  const { verb, noun, ko } = CATEGORY_PHRASES[category];
+  return tr(`${verb} ${count} ${noun}${count === 1 ? "" : "s"}`, ko.replace("{n}", String(count)));
 }
 
 export function referenceWorkActivitySummary(
@@ -419,7 +419,7 @@ export function ReferenceWorkGroup({
           <>
             <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-working" />
             <span aria-hidden="true" className="work-shimmer-text shrink-0 font-medium !text-status-working">
-              Working…
+              {tr("Working…", "작업 중…")}
             </span>
           </>
         )}

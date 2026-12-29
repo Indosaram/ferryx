@@ -23,7 +23,7 @@ const LINK =
 
 const KIND_LABEL = localized<Record<ActionKind, string>>({
   en: { answered: 'Answered', retried: 'Retried', resumed: 'Resumed', cancelled: 'Cancelled', stopped: 'Stopped', ruleChanged: 'Rule changed', finished: 'Finished', escalated: 'Escalated' },
-  ko: { answered: '답함', retried: '재시도함', resumed: '다시 시작함', cancelled: '취소함', stopped: '중지함', ruleChanged: '규칙 바꿈', finished: '끝남', escalated: '보고함' },
+  ko: { answered: '답변', retried: '재시도', resumed: '재개', cancelled: '취소', stopped: '중지', ruleChanged: '규칙 변경', finished: '완료', escalated: '보고' },
 });
 
 const KIND_ICON: Record<ActionKind, { icon: LucideIcon; tone: string }> = {
@@ -141,7 +141,7 @@ export function ActionLog({ entries, touch, onUndo }: ActionLogProps) {
             onClick={() => setAll((v) => !v)}
             className={cn(LINK, touch ? 'min-h-11 min-w-11 px-2 text-sm' : 'text-xs')}
           >
-            {resolveMailLanguage() === 'ko' ? (all ? '접기' : `전체 ${entries.length}`) : all ? 'Less' : `All ${entries.length}`}
+            {resolveMailLanguage() === 'ko' ? (all ? '접기' : `전체 ${entries.length}개`) : all ? 'Less' : `All ${entries.length}`}
           </button>
         ) : null}
       </div>

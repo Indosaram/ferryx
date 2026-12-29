@@ -254,7 +254,7 @@ export interface MobileChatWorkspaceProps {
   readonly streamFooter?: React.ReactNode;
   /** Optional test id override for the scrollable message stream container. */
   readonly streamTestId?: string;
-  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label={tr("Turn feed", "턴 피드")}). */
+  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label={tr("Turn feed", "대화 내용")}). */
   readonly streamRole?: React.AriaRole;
   readonly streamAriaLabel?: string;
   /** Optional test id / label overrides for the header back button. */
@@ -1113,7 +1113,7 @@ const MobileChatWorkspaceBody: React.FC<
                 aria-current="page"
                 className="flex h-full items-center rounded-md bg-chat-screen px-2.5 font-medium text-chat-foreground shadow-sm"
               >
-                Chat
+                {tr("Chat", "채팅")}
               </span>
               <button
                 type="button"
@@ -1224,7 +1224,7 @@ const MobileChatWorkspaceBody: React.FC<
               ) : null}
               {emptyStateActions ? (
                 <p className="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-chat-foreground-secondary">
-                  Type a message below to start chatting, or pick an agent.
+                  {tr("Type a message below to start chatting, or pick an agent.", "아래에 메시지를 입력해 대화를 시작하거나 에이전트를 고르세요.")}
                 </p>
               ) : warnings && warnings.some((w) => /no chat to show/i.test(w)) ? (
                 <p
@@ -1236,7 +1236,7 @@ const MobileChatWorkspaceBody: React.FC<
                 </p>
               ) : (
                 <p className="mt-2.5 text-sm text-chat-foreground-secondary">
-                  Messages go to the agent in this session's terminal.
+                  {tr("Messages go to the agent in this session's terminal.", "메시지는 이 세션 터미널의 에이전트에게 갑니다.")}
                 </p>
               )}
               {emptyStateActions ? (
@@ -1340,7 +1340,7 @@ const MobileChatWorkspaceBody: React.FC<
                 )}
               >
                 <ArrowDown aria-hidden="true" className="size-4" />
-                <span>{tr("Scroll to latest", "최신으로 스크롤")}</span>
+                <span>{tr("Scroll to latest", "최신 메시지로 이동")}</span>
               </button>
             </div>
           )}

@@ -95,7 +95,7 @@ export function MobileOverflowSheet({
     <MobileSheet
       open={open}
       onOpenChange={changeOpen}
-      title={tr("Actions", "작업")}
+      title={tr("Actions", "메뉴")}
       ariaLabel="Actions"
       testId="mobile-overflow-sheet"
     >
@@ -114,7 +114,7 @@ export function MobileOverflowSheet({
       {onOpenFindInThread ? (
         <MobileSheetItem
           icon={Search}
-          label={tr("Find in thread", "스레드에서 찾기")}
+          label={tr("Find in thread", "대화에서 찾기")}
           onSelect={() => {
             onOpenFindInThread();
             changeOpen(false);
@@ -280,7 +280,7 @@ export function MobileOverflowSheet({
       {onOpenChatPreferences ? (
         <MobileSheetItem
           icon={MessageSquare}
-          label={tr("Chat preferences", "채팅 환경설정")}
+          label={tr("Chat preferences", "채팅 설정")}
           onSelect={() => {
             onOpenChatPreferences();
             changeOpen(false);
@@ -293,7 +293,7 @@ export function MobileOverflowSheet({
         <div className="mt-1 border-t border-chat-border pt-1">
           <MobileSheetItem
             icon={LogOut}
-            label={confirmingSignOut ? tr("Tap again to sign out", "한 번 더 탭하면 로그아웃됩니다") : tr("Sign out", "로그아웃")}
+            label={confirmingSignOut ? tr("Tap again to sign out", "한 번 더 탭하면 로그아웃합니다") : tr("Sign out", "로그아웃")}
             description={confirmingSignOut ? tr("You'll need to sign in again on this phone.", "이 휴대폰에서 다시 로그인해야 합니다.") : undefined}
             danger
             onSelect={() => {

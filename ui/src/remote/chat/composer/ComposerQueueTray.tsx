@@ -80,7 +80,7 @@ const TRAY_COPY = localized({
   },
   ko: {
     state: { queued: "대기 중", sending: "보내는 중", unknown: "확인 안 됨", failed: "보내지 못함" },
-    removeStaged: "첨부 파일 빼기 ",
+    removeStaged: "첨부 파일 제거 ",
     saveQueued: "대기 메시지 저장 ",
     cancelEditQueued: "대기 메시지 편집 취소 ",
     retryQueued: "확인 안 된 메시지 다시 보내기 ",
@@ -92,7 +92,7 @@ const TRAY_COPY = localized({
     cancelQueued: "대기 메시지 취소 ",
     heldMessages: "보관 중인 메시지",
     heldUnsaved: "여기에 보관 중입니다. 이 기기에 저장하지 못했으니 직접 보내거나 삭제하세요.",
-    heldSaved: "보낼 때까지 보관합니다. 저절로 보내지 않습니다.",
+    heldSaved: "보낼 때까지 보관합니다. 자동으로 보내지 않습니다.",
     editHeld: "보관 메시지 편집 ",
     sendHeld: "보관 메시지 보내기 ",
     removeHeld: "보관 메시지 삭제 ",
@@ -548,7 +548,7 @@ export const ComposerStashMenu: React.FC<{
             <div
               data-testid="composer-stash-menu"
               role="menu"
-              aria-label={tr("Stashed prompts", "보관된 프롬프트")}
+              aria-label={tr("Stashed prompts", "임시 저장한 프롬프트")}
               className="flex flex-col gap-1 px-2 pt-2"
             >
               {stashes.map((entry) => (
@@ -682,7 +682,7 @@ export const ComposerCitationChips: React.FC<{
                     <button
                       type="button"
                       data-testid={`citation-comment-edit-${index}`}
-                      aria-label={span.comment.length > 0 ? tr("Edit citation comment", "인용 댓글 편집") : tr("Add citation comment", "인용 댓글 추가")}
+                      aria-label={span.comment.length > 0 ? tr("Edit citation comment", "인용 코멘트 편집") : tr("Add citation comment", "인용 코멘트 추가")}
                       onClick={() => setCitationEdit({ index, comment: span.comment })}
                       className={cn(
                         "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
