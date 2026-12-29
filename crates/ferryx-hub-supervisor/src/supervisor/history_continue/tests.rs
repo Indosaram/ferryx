@@ -184,6 +184,8 @@ async fn only_the_owners_own_thread_with_an_agent_and_a_folder_continues() {
     thread(&fx.pool, "custom", None, "custom-h", Some(&fx.folder())).await;
     let missing = fx.dir.0.join("deleted");
     thread(&fx.pool, "moved", None, "claude-h", Some(&missing.to_string_lossy())).await;
+    let root = fx.dir.0.ancestors().last().unwrap().to_string_lossy().into_owned();
+    thread(&fx.pool, "rooted", None, "claude-h", Some(&root)).await;
     sqlx::query(
         "INSERT INTO inbound_webhooks (id, name, secret_ciphertext, provider, target_kind, target_id, created_at)
          VALUES ('wh', 'ci', x'00', 'generic', 'supervisor_thread', 'hooked', ?)",
@@ -198,6 +200,7 @@ async fn only_the_owners_own_thread_with_an_agent_and_a_folder_continues() {
     assert_eq!(code(fx.press("hooked").await), NOT_CONTINUABLE);
     assert_eq!(code(fx.press("custom").await), AGENT_UNSUPPORTED);
     assert_eq!(code(fx.press("moved").await), FOLDER_GONE);
+    assert_eq!(code(fx.press("rooted").await), FOLDER_UNSHOWABLE);
     assert_eq!(code(fx.press("nope").await), THREAD_NOT_FOUND);
     assert!(fx.host.state().launches.is_empty());
 
@@ -209,7 +212,7 @@ async fn only_the_owners_own_thread_with_an_agent_and_a_folder_continues() {
     .await
     .unwrap();
     let owned: Vec<&str> = owned.iter().filter(|(_, own)| *own).map(|(id, _)| id.as_str()).collect();
-    assert_eq!(owned, ["custom", "moved", "top"]);
+    assert_eq!(owned, ["custom", "moved", "rooted", "top"]);
 }
 
 #[tokio::test]
