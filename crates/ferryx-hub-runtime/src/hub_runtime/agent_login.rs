@@ -130,6 +130,9 @@ fn merge(
 struct LockGuard(PathBuf);
 
 impl LockGuard {
+    /// Takes the lock within [`LOCK_BUDGET`] in every case: a held lock is waited for, a stale
+    /// one is removed and tried again, and a stale one that cannot be removed (a file, a folder
+    /// another process keeps open) is waited for like a held one. Past the budget it says which.
     fn acquire(file: &Path) -> std::io::Result<Self> {
         let mut name = file.file_name().unwrap_or_default().to_os_string();
         name.push(".lock");
@@ -137,7 +140,7 @@ impl LockGuard {
         let started = Instant::now();
         let mut delay = LOCK_MIN_DELAY;
         loop {
-            match std::fs::create_dir(&dir) {
+            let why = match std::fs::create_dir(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&dir)
@@ -145,21 +148,28 @@ impl LockGuard {
                         .ok()
                         .and_then(|at| at.elapsed().ok())
                         .is_some_and(|age| age > LOCK_STALE);
-                    if stale {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        continue;
+                    if !stale {
+                        "is held by another writer".to_owned()
+                    } else {
+                        match std::fs::remove_dir_all(&dir) {
+                            // Freed: try at once, still within the budget.
+                            Ok(()) if started.elapsed() < LOCK_BUDGET => continue,
+                            Ok(()) => "was abandoned and freed too late".to_owned(),
+                            Err(error) => format!("is abandoned but cannot be removed ({error})"),
+                        }
                     }
-                    if started.elapsed() >= LOCK_BUDGET {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            format!("{} is held by another writer", dir.display()),
-                        ));
-                    }
-                    std::thread::sleep(delay.min(LOCK_BUDGET.saturating_sub(started.elapsed())));
-                    delay = (delay * 2).min(LOCK_MAX_DELAY);
                 }
                 Err(error) => return Err(error),
+            };
+            let left = LOCK_BUDGET.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("{} {why}", dir.display()),
+                ));
             }
+            std::thread::sleep(delay.min(left));
+            delay = (delay * 2).min(LOCK_MAX_DELAY);
         }
     }
 }
@@ -193,8 +203,7 @@ fn write_entries(file: &Path, entries: &Map<String, Value>) -> std::io::Result<(
     let staged = file.with_file_name(format!("{AUTH_FILE}.{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(&Value::Object(entries.clone()))
         .map_err(std::io::Error::other)?;
-    let written =
-        std::fs::write(&staged, text).and_then(|()| super::agent_home::owner_only(&staged, 0o600));
+    let written = super::agent_home::write_private(&staged, text.as_bytes());
     if let Err(error) = written.and_then(|()| std::fs::rename(&staged, file)) {
         let _ = std::fs::remove_file(&staged);
         return Err(error);
@@ -461,5 +470,37 @@ mod tests {
         assert_eq!(get(&pane)["anthropic"], login("held", 3000.0));
         assert!(!owner.join(format!("{AUTH_FILE}.lock")).exists());
         assert!(!pane.join(format!("{AUTH_FILE}.lock")).exists());
+    }
+
+    /// M4: an abandoned lock that is a file, not a folder, cannot be removed as one; the pass
+    /// waits within maho's budget and then gives up saying why, instead of spinning.
+    #[test]
+    fn an_abandoned_lock_that_cannot_be_removed_ends_within_the_budget() {
+        let (_root, owner, pane) = folders();
+        put(&owner, json!({"anthropic": login("o", 1000.0)}));
+        let lock = owner.join(format!("{AUTH_FILE}.lock"));
+        std::fs::write(&lock, "").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::options().write(true).open(&lock).unwrap().set_modified(old).unwrap();
+
+        let started = Instant::now();
+        let error = sync(&owner, &pane).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("cannot be removed"), "{error}");
+        assert!(started.elapsed() < LOCK_BUDGET + LOCK_MAX_DELAY, "{:?}", started.elapsed());
+        assert!(lock.is_file(), "nothing of another writer's is deleted");
+    }
+
+    /// m4: the temporary file beside the owner's login is owner-only from the moment it exists,
+    /// whatever the process umask.
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_login_file_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("auth.json.1.tmp");
+        super::super::agent_home::write_private(&staged, b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

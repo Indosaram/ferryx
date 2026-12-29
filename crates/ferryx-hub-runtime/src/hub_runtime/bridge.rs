@@ -1162,16 +1162,20 @@ pub fn pane_profile(
         LaunchMcpServer, LaunchPermission, LaunchProfile, LaunchRole,
     };
     use ferryx_hub::supervisor::pane_host::{PanePermission, PaneRole};
-    let (mut env, mut hub_env) = split_hub_env(&launch.env);
+    let (env, mut hub_env) = split_hub_env(&launch.env);
     // LV-1: a folder the hub made starts its agent without the first-run question, trusted for
     // this run only; any other folder keeps the agent's own question.
     hub_env.trust_folder = hub_folder_root(launch).is_some();
     // B2-2: a pane run for someone other than the owner gets none of his own agent configuration:
     // its launch flags, and for maho a private agent folder (`agent_home`).
     hub_env.isolated = launch.memory.runs_for_others();
-    if let Some(private) = private_agent(launch) {
-        env.extend(private.variables(&launch.cwd));
-    }
+    let private = private_agent(launch);
+    hub_env.private_agent = private.as_ref().map(|private| private.env(&launch.cwd));
+    // The hub's own tool servers keep working as the owner's, whatever home the agent has.
+    let owner_home = private
+        .as_ref()
+        .map(|private| private.owner_home_variables())
+        .unwrap_or_default();
     Some(LaunchProfile {
         role: match launch.role {
             PaneRole::Supervisor => LaunchRole::Supervisor,
@@ -1191,7 +1195,12 @@ pub fn pane_profile(
                 name: server.name.clone(),
                 command: server.command.clone(),
                 args: server.args.clone(),
-                env: server.env.iter().cloned().collect(),
+                env: server
+                    .env
+                    .iter()
+                    .cloned()
+                    .chain(owner_home.iter().cloned())
+                    .collect(),
             })
             .collect(),
         permission: launch

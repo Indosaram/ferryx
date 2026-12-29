@@ -2,8 +2,6 @@
 // daemon names them in its session listings (`rolePane`). Such a pane belongs to the hub: a client
 // shows it, and closing its tab only hides it; only the hub, or the owner's "Stop supervisor",
 // ends its process.
-import { useSyncExternalStore } from "react";
-
 import { resolveMailLanguage, type MailLanguage } from "../mail/app/i18n/language";
 import { ROLE_PANES_HIDDEN_STORAGE_KEY } from "./storageKeys";
 
@@ -11,7 +9,10 @@ export type PaneRole = "supervisor" | "channel" | "worker" | "job";
 
 export type RolePane = {
   readonly role: PaneRole;
-  /** The name it was launched with: a channel's address, a worker's or job's task. */
+  /**
+   * The name it was launched with: a channel's or person's session title as the hub stored it then
+   * (`#general`, `Alice`, else `Slack #C123`), a worker's or job's task.
+   */
   readonly name?: string;
 };
 
@@ -32,56 +33,12 @@ const ROLE_FALLBACK: Record<MailLanguage, Record<PaneRole, string>> = {
 };
 
 /**
- * Readable names of channel and person sessions by their address, from the hub's session list (the
- * one the supervisor chat lists): a role pane launched with an address shows that name instead.
- */
-const titles = new Map<string, string>();
-const titleListeners = new Set<() => void>();
-let titleVersion = 0;
-
-export function rememberRolePaneTitles(
-  sessions: readonly { readonly session?: string; readonly address?: string | null; readonly title?: string | null }[],
-): void {
-  let changed = false;
-  for (const session of sessions) {
-    const title = session.title?.trim();
-    if (!title) continue;
-    // A pane is launched under its channel's address; older hubs named it by the session.
-    for (const key of [session.address?.trim(), session.session?.trim()]) {
-      if (!key || key === title || titles.get(key) === title) continue;
-      titles.set(key, title);
-      changed = true;
-    }
-  }
-  if (!changed) return;
-  titleVersion += 1;
-  for (const listener of [...titleListeners]) listener();
-}
-
-/** Redraws the caller when a readable name arrives; the value only changes then. */
-export function useRolePaneTitles(): number {
-  return useSyncExternalStore(
-    (listener) => {
-      titleListeners.add(listener);
-      return () => void titleListeners.delete(listener);
-    },
-    () => titleVersion,
-  );
-}
-
-/** Forgets the names learned so far; tests start empty. */
-export function resetRolePaneTitlesForTest(): void {
-  titles.clear();
-  titleVersion += 1;
-}
-
-/**
  * The row and tab name: "Supervisor" for the supervisor, else the name it was launched with (a
- * channel by its address). `computer` names the machine of a role pane another computer runs.
+ * channel by its readable title). `computer` names the machine of a role pane another computer runs.
  */
 export function rolePaneLabel(pane: RolePane, computer?: string | null, language: MailLanguage = resolveMailLanguage()): string {
   const fallback = ROLE_FALLBACK[language];
-  const own = pane.role === "supervisor" ? fallback.supervisor : pane.name ? (titles.get(pane.name) ?? pane.name) : fallback[pane.role];
+  const own = pane.role === "supervisor" ? fallback.supervisor : (pane.name ?? fallback[pane.role]);
   const where = computer?.trim();
   return where ? `${own} · ${where}` : own;
 }
