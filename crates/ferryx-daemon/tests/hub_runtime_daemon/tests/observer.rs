@@ -54,10 +54,10 @@ async fn keystrokes_in_a_pane_without_a_lane_record_nothing() {
 async fn a_relayed_send_records_a_human_correction_with_a_short_excerpt() {
     let pool = lane_pool().await;
     let op = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: "pane-1".into(),
         text: format!("please also fix the docs {}", "and more ".repeat(80)),
         request_id: Some("lane-ledger-owner-msg7".into()),
-        expected_conversation_id: None,
     };
     assert!(record_control_turn(&pool, &op).await.unwrap());
     let rows = turn_rows(&pool).await;
@@ -102,17 +102,17 @@ async fn a_forwarded_keystroke_note_lands_in_the_holders_hub_db_with_the_sender_
 async fn a_supervisor_goal_send_records_a_supervisor_proposal() {
     let pool = lane_pool().await;
     let op = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: "pane-1".into(),
         text: "run the tests".into(),
         request_id: Some("hub-goal-ledger-1".into()),
-        expected_conversation_id: None,
     };
     assert!(record_control_turn(&pool, &op).await.unwrap());
     let auto = AgentControlOp::Send {
+        expected_conversation_id: None,
         session_id: "pane-1".into(),
         text: "1".into(),
         request_id: Some("hub-auto-prompt-3".into()),
-        expected_conversation_id: None,
     };
     assert!(!record_control_turn(&pool, &auto).await.unwrap());
     assert_eq!(

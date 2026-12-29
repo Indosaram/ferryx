@@ -521,10 +521,10 @@ async fn supervisor_input_is_published_as_a_machine_event() {
     let _refused = agent_control_service::handle_as(
         gateway.state(),
         AgentControlOp::Send {
+            expected_conversation_id: None,
             session_id: "missing-pane".into(),
             text: "go".into(),
             request_id: None,
-            expected_conversation_id: None,
         },
         "owner",
         None,
