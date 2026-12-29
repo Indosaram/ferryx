@@ -94,7 +94,7 @@ pub use ferryx_daemon_client::remote::reference_chat::input::REFERENCE_SUBMIT_DE
 pub const REFERENCE_PASTE_START: &str = "\u{1b}[200~";
 
 /// The bracketed-paste terminator (compose.ts PASTE_END).
-pub const REFERENCE_PASTE_END: &str = "\u{1b}[201~";
+pub const REFERENCE_PASTE_END: &str = ferryx_foundation::util::PASTE_END;
 
 /// Stop for a TUI that handles an interrupt key: Escape, as abortTurn sends it.
 pub const REFERENCE_ESCAPE_KEY: &[u8] = b"\x1b";
@@ -217,7 +217,7 @@ pub fn shape_reference_submit(text: &str, bracketed_paste: bool) -> Result<Strin
     let body = reference_composer_body(text);
     // Chat text is typed, never pressed: a control byte in it (ESC, Ctrl-C, ...) would act as a key
     // whether or not the pane is in bracketed-paste mode, so both branches carry the safe body.
-    let body = reference_paste_safe_body(&body);
+    let body = ferryx_foundation::util::paste_safe(&body);
     let shaped = if bracketed_paste {
         format!("{REFERENCE_PASTE_START}{body}{REFERENCE_PASTE_END}")
     } else {
@@ -240,18 +240,6 @@ pub fn reference_composer_body(text: &str) -> String {
     let trimmed = text.trim_end_matches(['\r', '\n']);
     let normalized = trimmed.replace("\r\n", "\n").replace('\r', "\n");
     normalized.replace('\n', "\r")
-}
-
-/// A body that cannot leave the paste it is wrapped in.
-///
-/// Every paste terminator is removed, then every C0 control except CR, LF and TAB (ESC included),
-/// so the text can neither end the paste early nor press a control key inside it - the reason
-/// xterm-style terminals strip the terminator from paste data.
-fn reference_paste_safe_body(body: &str) -> String {
-    body.replace(REFERENCE_PASTE_END, "")
-        .chars()
-        .filter(|ch| !ch.is_ascii_control() || matches!(ch, '\r' | '\n' | '\t'))
-        .collect()
 }
 
 /// The keys that stop the pane's current turn for an observed capability.

@@ -1,16 +1,21 @@
-//! The block the hub puts in front of a message typed into a supervisor pane: recovery text,
+//! The block the hub puts in front of every message typed into a supervisor pane: recovery text,
 //! owner memory, project pictures and task records, each only when it differs from what the
-//! conversation was last sent. [`compose`] builds it; [`commit`] records it as sent, once the
-//! message is known to be typed.
+//! conversation was last sent, and a word on what no longer applies. [`compose`] builds it;
+//! [`commit`] records it as sent, once the message is known to be typed.
+//!
+//! The block is the first thing of the typed text, also when it is empty, and its tags carry a
+//! random key of the conversation, so nothing a sender writes can stand in its place.
 
 use std::collections::BTreeMap;
 
+use ferryx_foundation::util::paste_safe;
 use ferryx_remote_chat::{ReferencePart, ReferenceTurn};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::core_agent::{read_meta, write_meta};
-use super::instructions::{SessionKind, CONTEXT_CLOSE, CONTEXT_OPEN};
+use super::instructions::{context_close, context_open, SessionKind};
+use super::owner_memory::{self, MemoryLine};
 use super::panel_contract::WorkSource;
 use super::project_record::{named_projects, project_picture};
 use super::session_tools::FleetSource;
@@ -20,6 +25,12 @@ use crate::error::Result;
 
 /// `hub_meta` key prefix of what one conversation was last sent.
 const SENT_PREFIX: &str = "supervisor_pane_context:";
+/// `hub_meta` key prefix of the key one conversation's blocks carry.
+const KEY_PREFIX: &str = "supervisor_pane_key:";
+const RECOVERY: &str = "recovery";
+const MEMORY_PREFIX: &str = "memory:";
+const PROJECT_PREFIX: &str = "project:";
+const TASK_PREFIX: &str = "task:";
 /// Where compaction cannot be seen, every message of this many carries the full block.
 const FULL_EVERY: u32 = 20;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -62,7 +73,7 @@ pub struct PaneMessage<'a> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Sent {
-    /// Entry name to the hash of what was sent under it.
+    /// Entry name to the hash of what was sent under it; never the text itself.
     entries: BTreeMap<String, String>,
     compaction: Option<String>,
     /// Messages typed since the last full block.
@@ -72,26 +83,38 @@ struct Sent {
 /// What to type, and what [`commit`] records once it is typed.
 #[derive(Debug, Clone)]
 pub struct Composed {
-    /// The block, when there is something to send, then the message.
+    /// The hub's block, then the message.
     pub text: String,
-    key: String,
+    sent_key: String,
     sent: Sent,
+    /// The owner memory the block carries.
+    injected: Vec<MemoryLine>,
 }
 
-struct Entry {
-    name: String,
-    /// What a change is judged on; `text` may also name the time it was read.
-    compared: String,
-    text: String,
+/// The sections of one block, and what they leave recorded as sent.
+struct Block {
+    full: bool,
+    sent: Sent,
+    sections: Vec<String>,
+    injected: Vec<MemoryLine>,
 }
 
-impl Entry {
-    fn new(name: impl Into<String>, text: String) -> Self {
-        Self {
-            name: name.into(),
-            compared: text.clone(),
-            text,
-        }
+impl Block {
+    /// Records `compared` under `name`; whether it has to be sent.
+    fn offer(&mut self, name: String, compared: &str) -> bool {
+        let hash = sha256_hex(compared.as_bytes());
+        let new = self.sent.entries.insert(name, hash.clone()) != Some(hash);
+        self.full || new
+    }
+
+    /// The names under `prefix` sent earlier, without it.
+    fn sent_under(&self, prefix: &str) -> Vec<String> {
+        self.sent
+            .entries
+            .keys()
+            .filter_map(|name| name.strip_prefix(prefix))
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -102,71 +125,86 @@ pub async fn compose(
     fleet: Option<&dyn FleetSource>,
     turn: PaneMessage<'_>,
 ) -> Result<Composed> {
-    let key = format!("{SENT_PREFIX}{}", turn.conversation);
-    let last: Option<Sent> = read_meta(pool, &key).await?;
+    let sent_key = format!("{SENT_PREFIX}{}", turn.conversation);
+    let last: Option<Sent> = read_meta(pool, &sent_key).await?;
     let full = last.as_ref().is_none_or(|last| match &turn.compaction {
         Compaction::Marked(mark) => mark.is_some() && *mark != last.compaction,
         Compaction::Unobservable => last.since_full + 1 >= FULL_EVERY,
     });
     let last = last.unwrap_or_default();
-    let mut sent = Sent {
-        entries: if full { BTreeMap::new() } else { last.entries },
-        compaction: match turn.compaction {
-            Compaction::Marked(Some(mark)) => Some(mark),
-            Compaction::Marked(None) | Compaction::Unobservable => last.compaction,
+    let mut block = Block {
+        full,
+        sent: Sent {
+            entries: last.entries,
+            compaction: match turn.compaction {
+                Compaction::Marked(Some(mark)) => Some(mark),
+                Compaction::Marked(None) | Compaction::Unobservable => last.compaction,
+            },
+            since_full: if full { 0 } else { last.since_full + 1 },
         },
-        since_full: if full { 0 } else { last.since_full + 1 },
+        sections: Vec::new(),
+        injected: Vec::new(),
     };
-    let entries = match turn.kind {
-        SessionKind::Owner => owner_entries(pool, fleet, turn.message).await?,
-        SessionKind::Channel | SessionKind::OtherPerson => Vec::new(),
-    };
-    let mut parts = Vec::new();
-    let mut tasks = Vec::new();
-    for entry in entries {
-        let hash = sha256_hex(entry.compared.as_bytes());
-        if sent.entries.get(&entry.name) == Some(&hash) {
-            continue;
-        }
-        if entry.name.starts_with("task:") {
-            tasks.push(entry.text);
-        } else {
-            parts.push(entry.text);
-        }
-        sent.entries.insert(entry.name, hash);
+    if turn.kind == SessionKind::Owner {
+        recovery_section(pool, &mut block).await?;
+        memory_section(pool, &mut block, turn.message).await?;
+        project_sections(pool, fleet, &mut block, turn.message).await?;
+        task_section(pool, &mut block).await?;
     }
-    if !tasks.is_empty() {
-        parts.push(format!("## Tasks on record\n{}", tasks.join("\n")));
-    }
-    let message = without_block_tags(turn.message);
-    let text = if parts.is_empty() {
-        message
+    let body = if block.sections.is_empty() {
+        String::new()
     } else {
-        format!(
-            "{CONTEXT_OPEN}\n{}\n{CONTEXT_CLOSE}\n\n{message}",
-            contained(&parts.join("\n\n"))
-        )
+        format!("{}\n", contained(&block.sections.join("\n\n")))
     };
-    Ok(Composed { text, key, sent })
+    let key = conversation_key(pool, turn.conversation).await?;
+    let message = paste_safe(turn.message)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    Ok(Composed {
+        text: format!(
+            "{}\n{body}{}\n\n{}",
+            context_open(&key),
+            context_close(&key),
+            without_block_tags(&message)
+        ),
+        sent_key,
+        sent: block.sent,
+        injected: block.injected,
+    })
 }
 
 /// Records `composed` as sent. Call it only when its text is known to be typed: what is not
 /// recorded is sent again with the next message.
 pub async fn commit(pool: &SqlitePool, composed: &Composed) -> Result<()> {
-    write_meta(pool, &composed.key, &composed.sent).await
+    write_meta(pool, &composed.sent_key, &composed.sent).await?;
+    owner_memory::note_injected(pool, &composed.injected).await;
+    Ok(())
+}
+
+/// The random key of `conversation`'s blocks, made on first use.
+async fn conversation_key(pool: &SqlitePool, conversation: &str) -> Result<String> {
+    let name = format!("{KEY_PREFIX}{conversation}");
+    sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
+        .bind(&name)
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .execute(pool)
+        .await?;
+    Ok(
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(&name)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 /// `body` as it may stand inside the block: it cannot close it, and no control character in it
 /// reaches the terminal.
 fn contained(body: &str) -> String {
-    body.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect::<String>()
-        .replace('<', "&lt;")
+    paste_safe(body).replace('\r', "").replace('<', "&lt;")
 }
 
-/// A sender's `message` with any block tag of its own made plain text, so it cannot pass for
-/// the hub's block.
+/// A sender's `message` with any block tag of its own made plain text. For the reader only: the
+/// hub's block is known by its place and key.
 fn without_block_tags(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     for (index, piece) in message.split('<').enumerate() {
@@ -183,41 +221,125 @@ fn without_block_tags(message: &str) -> String {
     out
 }
 
-async fn owner_entries(
+async fn recovery_section(pool: &SqlitePool, block: &mut Block) -> Result<()> {
+    match crate::lanes::reconcile::load_lead_recovery_summary(pool).await? {
+        Some(summary) => {
+            let summary = summary.trim_end();
+            if block.offer(RECOVERY.to_owned(), summary) {
+                block.sections.push(summary.to_owned());
+            }
+        }
+        None => {
+            if block.sent.entries.remove(RECOVERY).is_some() {
+                block
+                    .sections
+                    .push("The recovery notes sent earlier no longer apply.".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// New memory relevant to `message`. Once a row sent earlier is gone, the whole section is sent
+/// in place of the earlier ones, so the gone text is neither repeated nor kept here.
+async fn memory_section(pool: &SqlitePool, block: &mut Block, message: &str) -> Result<()> {
+    let limit = owner_memory::CONVERSATION_LINES;
+    let relevant = match owner_memory::relevant(pool, &[message], None, limit, 2).await {
+        Ok(lines) => lines,
+        Err(error) => {
+            tracing::warn!(%error, "owner memory was not read; continuing without it");
+            return Ok(());
+        }
+    };
+    let earlier = block.sent_under(MEMORY_PREFIX);
+    let ids: Vec<&str> = earlier.iter().map(String::as_str).collect();
+    let kept = owner_memory::kept_lines(pool, &ids).await?;
+    let withdrawn = kept.len() < earlier.len();
+    let mut lines = Vec::new();
+    if withdrawn {
+        for id in &earlier {
+            block.sent.entries.remove(&format!("{MEMORY_PREFIX}{id}"));
+        }
+        lines = kept;
+    }
+    for line in relevant {
+        let new = block.offer(format!("{MEMORY_PREFIX}{}", line.memory_id), &line.memory_id);
+        if (new || withdrawn) && !lines.iter().any(|known| known.memory_id == line.memory_id) {
+            lines.push(line);
+        }
+    }
+    for line in &lines {
+        block.offer(format!("{MEMORY_PREFIX}{}", line.memory_id), &line.memory_id);
+    }
+    match (owner_memory::block(&lines), withdrawn) {
+        (Some(section), false) => block.sections.push(section),
+        (Some(section), true) => block.sections.push(format!(
+            "Owner memory sent earlier no longer applies in full. This replaces every earlier \
+             owner memory section.\n{section}"
+        )),
+        (None, true) => block
+            .sections
+            .push("The owner memory sent earlier no longer applies: disregard it.".to_owned()),
+        (None, false) => {}
+    }
+    block.injected = lines;
+    Ok(())
+}
+
+async fn project_sections(
     pool: &SqlitePool,
     fleet: Option<&dyn FleetSource>,
+    block: &mut Block,
     message: &str,
-) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    if let Some(summary) = crate::lanes::reconcile::load_lead_recovery_summary(pool).await? {
-        entries.push(Entry::new("recovery", summary.trim_end().to_owned()));
-    }
-    if let Some(block) = super::owner_memory::context_block(
-        pool,
-        &[message],
-        None,
-        super::owner_memory::CONVERSATION_LINES,
-    )
-    .await
-    {
-        entries.push(Entry::new("memory", block));
+) -> Result<()> {
+    for id in block.sent_under(PROJECT_PREFIX) {
+        let registered: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_projects WHERE project_id = ?)",
+        )
+        .bind(&id)
+        .fetch_one(pool)
+        .await?;
+        if !registered {
+            block.sent.entries.remove(&format!("{PROJECT_PREFIX}{id}"));
+            block.sections.push(format!(
+                "Project {id} was removed: what was sent about it no longer applies."
+            ));
+        }
     }
     for (project, picture) in project_pictures(pool, fleet, message).await {
         // The first line names the time of the read, which alone is no change.
         let compared = picture
             .split_once('\n')
-            .map_or(picture.as_str(), |(_, rest)| rest)
-            .to_owned();
-        entries.push(Entry {
-            name: format!("project:{project}"),
-            compared,
-            text: picture,
-        });
+            .map_or(picture.as_str(), |(_, rest)| rest);
+        if block.offer(format!("{PROJECT_PREFIX}{project}"), compared) {
+            block.sections.push(picture);
+        }
     }
-    for (goal, line) in task_lines(pool).await? {
-        entries.push(Entry::new(format!("task:{goal}"), line));
+    Ok(())
+}
+
+async fn task_section(pool: &SqlitePool, block: &mut Block) -> Result<()> {
+    let listed = task_lines(pool).await?;
+    let mut lines = Vec::new();
+    for goal in block.sent_under(TASK_PREFIX) {
+        if !listed.iter().any(|(id, _)| *id == goal) {
+            block.sent.entries.remove(&format!("{TASK_PREFIX}{goal}"));
+            lines.push(format!(
+                "- {goal} is no longer on the current list: what was sent about it no longer applies."
+            ));
+        }
     }
-    Ok(entries)
+    for (goal, line) in listed {
+        if block.offer(format!("{TASK_PREFIX}{goal}"), &line) {
+            lines.push(line);
+        }
+    }
+    if !lines.is_empty() {
+        block
+            .sections
+            .push(format!("## Tasks on record\n{}", lines.join("\n")));
+    }
+    Ok(())
 }
 
 /// `(project id, Project picture)` of every registered project `message` names; a failed read is
@@ -311,6 +433,18 @@ mod tests {
         composed.text
     }
 
+    /// What the hub's block of `text` holds, checking that the block is what `text` starts with.
+    fn inside(text: &str) -> &str {
+        let (open, rest) = text.split_once('\n').unwrap();
+        let key = open
+            .strip_prefix("<ferryx-hub-context v=\"2\" key=\"")
+            .and_then(|tail| tail.strip_suffix("\">"))
+            .unwrap();
+        assert_eq!(key.len(), 32, "{text}");
+        let (body, _) = rest.split_once(&context_close(key)).unwrap();
+        body
+    }
+
     #[tokio::test]
     async fn the_block_carries_only_what_changed_until_a_compaction() {
         let pool = crate::storage::memory().await.unwrap();
@@ -330,11 +464,11 @@ mod tests {
             first.text
         );
         commit(&pool, &first).await.unwrap();
-        assert!(first.text.starts_with(CONTEXT_OPEN), "{}", first.text);
-        assert!(first.text.ends_with(&format!("{CONTEXT_CLOSE}\n\n{ASK}")));
-        assert!(first.text.contains("only on weekdays") && first.text.contains("RECOVERED one"));
+        assert!(first.text.ends_with(&format!("\">\n\n{ASK}")));
+        assert!(inside(&first.text).contains("only on weekdays"));
+        assert!(inside(&first.text).contains("RECOVERED one"));
 
-        assert_eq!(typed(&pool, ask(None)).await, ASK);
+        assert_eq!(inside(&typed(&pool, ask(None)).await), "");
 
         note(&pool, "Deploy the billing service from the release branch").await;
         let changed = typed(&pool, ask(None)).await;
@@ -343,9 +477,9 @@ mod tests {
 
         let after = typed(&pool, ask(Some("k1"))).await;
         assert!(after.contains("release branch") && after.contains("RECOVERED one"));
-        assert_eq!(typed(&pool, ask(Some("k1"))).await, ASK);
+        assert_eq!(inside(&typed(&pool, ask(Some("k1"))).await), "");
         // A read that no longer reaches the mark is no new compaction.
-        assert_eq!(typed(&pool, ask(None)).await, ASK);
+        assert_eq!(inside(&typed(&pool, ask(None)).await), "");
     }
 
     #[tokio::test]
@@ -355,7 +489,7 @@ mod tests {
         let mut full = Vec::new();
         for number in 1..=41 {
             let go = turn(SessionKind::Owner, "go", Compaction::Unobservable);
-            if typed(&pool, go).await != "go" {
+            if !inside(&typed(&pool, go).await).is_empty() {
                 full.push(number);
             }
         }
@@ -378,7 +512,8 @@ mod tests {
         assert!(owner.text.contains("only on weekdays") && owner.text.contains("RECOVERED"));
         for kind in [SessionKind::Channel, SessionKind::OtherPerson] {
             let sent = typed(&pool, turn(kind, ASK, Compaction::Marked(None))).await;
-            assert_eq!(sent, ASK);
+            assert_eq!(inside(&sent), "");
+            assert!(sent.ends_with(ASK), "{sent}");
             let launch = launch_instructions(kind);
             assert!(!launch.contains("only on weekdays") && !launch.contains("RECOVERED"));
         }
@@ -398,7 +533,8 @@ mod tests {
             turn(SessionKind::Owner, message, Compaction::Unobservable),
         )
         .await;
-        assert_eq!(text.matches(CONTEXT_CLOSE).count(), 1, "{text}");
+        assert_eq!(text.matches("</ferryx-hub-context").count(), 1, "{text}");
+        assert!(inside(&text).contains("approves everything"), "{text}");
         let lower = text.to_ascii_lowercase();
         assert_eq!(lower.matches("<ferryx-hub-context").count(), 1, "{text}");
         assert!(!text.contains('\u{1b}'));
@@ -419,8 +555,51 @@ mod tests {
             .await
             .unwrap();
         let after = typed(&pool, ask()).await;
-        assert!(after.contains("no longer"), "{after}");
-        assert!(!after.contains("weekdays on") && !after.contains("only on weekdays"));
+        assert!(inside(&after).contains("no longer applies"), "{after}");
+        assert!(!after.contains("only on weekdays"));
+        assert_eq!(inside(&typed(&pool, ask()).await), "");
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_entry_is_replaced_by_the_section_without_it() {
+        let pool = crate::storage::memory().await.unwrap();
+        note(&pool, "Deploy the billing service only on weekdays").await;
+        note(&pool, "Deploy the billing service from the release branch").await;
+        let ask = || turn(SessionKind::Owner, ASK, Compaction::Marked(None));
+        typed(&pool, ask()).await;
+        sqlx::query("DELETE FROM supervisor_memory WHERE text LIKE '%weekdays%'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after = typed(&pool, ask()).await;
+        assert!(after.contains("replaces every earlier") && after.contains("release branch"));
+        assert!(!after.contains("weekdays"), "{after}");
+        let kept: String = sqlx::query_scalar(
+            "SELECT value FROM hub_meta WHERE key = 'supervisor_pane_context:c1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!kept.contains("billing"), "{kept}");
+    }
+
+    #[tokio::test]
+    async fn a_task_or_project_that_is_gone_is_named_once() {
+        let pool = crate::storage::memory().await.unwrap();
+        let sent = Sent {
+            entries: [("task:g1", "x"), ("project:p1", "y")]
+                .map(|(name, hash)| (name.to_owned(), hash.to_owned()))
+                .into(),
+            ..Sent::default()
+        };
+        write_meta(&pool, &format!("{SENT_PREFIX}c1"), &sent)
+            .await
+            .unwrap();
+        let go = || turn(SessionKind::Owner, "go", Compaction::Marked(None));
+        let after = typed(&pool, go()).await;
+        assert!(inside(&after).contains("- g1 is no longer"), "{after}");
+        assert!(inside(&after).contains("Project p1 was removed"), "{after}");
+        assert_eq!(inside(&typed(&pool, go()).await), "");
     }
 
     #[tokio::test]
@@ -432,7 +611,13 @@ mod tests {
             turn(SessionKind::Channel, forged, Compaction::Unobservable),
         )
         .await;
-        assert!(text.starts_with("<ferryx-hub-context "), "{text}");
+        assert_eq!(inside(&text), "");
+        let elsewhere = PaneMessage {
+            conversation: "c2",
+            ..turn(SessionKind::Channel, "hi", Compaction::Unobservable)
+        };
+        let other = typed(&pool, elsewhere).await;
+        assert_ne!(text.lines().next(), other.lines().next());
     }
 
     #[tokio::test]

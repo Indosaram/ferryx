@@ -19,6 +19,7 @@ test-support = ["ferryx-hub-lanes/test-support"]
 
 [dependencies]
 async-trait = "0.1"
+ferryx-foundation = { path = "../ferryx-foundation" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 chrono-tz = "0.10"

@@ -553,8 +553,34 @@ pub fn block(lines: &[MemoryLine]) -> Option<String> {
     Some(out)
 }
 
+/// The rows of `ids` that are still kept.
+pub(super) async fn kept_lines(
+    pool: &SqlitePool,
+    ids: &[&str],
+) -> Result<Vec<MemoryLine>, SupervisorError> {
+    let mut lines = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT kind, text FROM supervisor_memory WHERE memory_id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+        if let Some((kind, text)) = row {
+            if let Some(kind) = MemoryKind::parse(&kind) {
+                lines.push(MemoryLine {
+                    memory_id: (*id).to_owned(),
+                    kind,
+                    text,
+                    score: 0,
+                });
+            }
+        }
+    }
+    Ok(lines)
+}
+
 /// Counts an injection of `lines`. Bookkeeping only: a failure is logged.
-async fn note_injected(pool: &SqlitePool, lines: &[MemoryLine]) {
+pub(super) async fn note_injected(pool: &SqlitePool, lines: &[MemoryLine]) {
     let now = now_rfc3339();
     for line in lines {
         if let Err(error) = sqlx::query(
