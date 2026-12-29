@@ -12,6 +12,7 @@ pub mod assistant;
 pub mod autonomy;
 pub mod backlog;
 pub mod backlog_start;
+pub mod carry_over;
 pub mod command_guard;
 pub mod completion;
 pub mod core_agent;

@@ -167,7 +167,8 @@ async fn start_pane_sessions(
             state_dir: data_dir.join("command-guard"),
             search_path: std::env::var_os("PATH").unwrap_or_default(),
         },
-    ));
+    )
+    .with_owner_memory(ferryx_hub::supervisor::memory_name_for(&hosted_bot_or_default())));
     pane_host::install(Some(Arc::clone(&launcher)));
     let sessions = Arc::new(pane_session::PaneSessions::new(
         pool.clone(),
@@ -188,15 +189,27 @@ async fn start_pane_sessions(
         Arc::new(panel_autonomy::FullFleet {
             state: Arc::clone(launch.server.remote_state()),
         });
-    let route = Arc::new(messages::Messages::new(
-        pool,
-        sessions,
-        Some(fleet),
-        messages::SessionDefaults {
-            cwd: home_dir().to_string_lossy().into_owned(),
-            choice: pane_session::SessionChoice::agent(pane_session::DEFAULT_AGENT),
-        },
-    ));
+    let defaults = messages::SessionDefaults {
+        cwd: home_dir().to_string_lossy().into_owned(),
+        choice: pane_session::SessionChoice::agent(pane_session::DEFAULT_AGENT),
+    };
+    // What the earlier supervisor left over is carried before the route takes any message; until
+    // it is, the route is not installed and the next hub start tries again.
+    let carried = ferryx_hub::supervisor::carry_over::run(&pool, launcher.host().as_ref(), &defaults).await;
+    let route = Arc::new(messages::Messages::new(pool, sessions, Some(fleet), defaults));
+    match carried {
+        Ok(Some(report)) => tracing::info!(
+            carried = report.carried.len(),
+            left = report.left.len(),
+            backup = ?report.backup,
+            "what the earlier supervisor left over was carried into the pane sessions"
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(code = %error.code, message = %error.message, "what the earlier supervisor left over was not carried; the supervisor takes no message until a hub start carries it");
+            return (launcher, route);
+        }
+    }
     if let Err(error) = route.reconcile().await {
         tracing::error!(%error, "the supervisor messages a previous hub left open were not reconciled; the route retries them as it runs");
     }
