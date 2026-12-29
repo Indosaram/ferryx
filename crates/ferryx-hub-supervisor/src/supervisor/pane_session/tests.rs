@@ -356,3 +356,30 @@ async fn only_owner_sessions_carry_the_owners_memory() {
         );
     }
 }
+
+/// LV-1: a dialog the agent opened in its pane before any turn (a first-run question) is told to
+/// the owner once, with the pane to answer it in; a phone or messenger owner could not see it.
+#[tokio::test]
+async fn a_dialog_open_before_any_turn_is_told_to_the_owner_once() {
+    let rig = rig(true).await;
+    rig.sessions
+        .open(new_session("default", SessionKind::Owner))
+        .await
+        .unwrap();
+    let pane = rig.sessions.ensure("default", wanted()).await.unwrap().pane;
+    let mut reading = FakeHost::live_reading(None);
+    reading.activity = crate::supervisor::pane_host::PaneActivity::Blocked;
+    reading.prompt_open = true;
+    reading.prompt_id = Some("trust-dialog".to_owned());
+    rig.host.set_reading(&pane, Some(reading));
+
+    rig.sessions.ensure("default", wanted()).await.unwrap();
+    rig.sessions.ensure("default", wanted()).await.unwrap();
+
+    let told: Vec<String> = sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
+        .fetch_all(&rig.pool)
+        .await
+        .unwrap();
+    let about: Vec<&String> = told.iter().filter(|text| text.contains(&pane)).collect();
+    assert_eq!(about.len(), 1, "told once, naming the pane: {told:?}");
+}

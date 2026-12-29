@@ -46,6 +46,8 @@ pub struct AgentLaunchCapabilityRecord {
     pub per_launch_mcp: AgentCapabilityEntry,
     pub instructions: AgentCapabilityEntry,
     pub read_only: AgentCapabilityEntry,
+    /// Starts the agent in a folder the hub made without its first-run question about it.
+    pub trust_folder: AgentCapabilityEntry,
 }
 
 /// The launch capabilities observed for `agent_id` (an id, alias or command name), from the
@@ -63,6 +65,7 @@ pub fn launch_capability_for_agent(agent_id: &str) -> Option<AgentLaunchCapabili
         per_launch_mcp: entry(&observed.per_launch_mcp),
         instructions: entry(&observed.instructions),
         read_only: entry(&observed.read_only),
+        trust_folder: entry(&observed.trust_folder),
     })
 }
 
@@ -86,6 +89,8 @@ fn filled(argv: &[String], placeholder: &str, value: String) -> Vec<String> {
 /// Translates a [`LaunchProfile`] into CLI arguments for `agent_id` using `capability`.
 /// An agent without a capability record, and any request the record does not mark supported,
 /// is refused with [`AGENT_LAUNCH_UNSUPPORTED`].
+///
+/// A folder the hub made ([`HubPaneEnv::trust_folder`]) is trusted for this run first.
 pub fn translate_launch_profile(
     agent_id: &str,
     profile: &LaunchProfile,
@@ -96,6 +101,12 @@ pub fn translate_launch_profile(
     validate_profile_env(&profile.env)?;
     validate_hub_env(&profile.hub_env)?;
     let mut args = Vec::new();
+    if profile.hub_env.trust_folder {
+        if !capability.trust_folder.supported {
+            return Err(AGENT_LAUNCH_UNSUPPORTED);
+        }
+        args.extend(capability.trust_folder.argv.iter().cloned());
+    }
     if let Some(instructions_file) = profile.instructions_file.as_deref() {
         if !capability.instructions.supported
             || !Path::new(instructions_file).is_absolute()
@@ -551,6 +562,7 @@ mod tests {
             account_home: Some(ferryx_agent_control_proto::PaneAccountHome::Claude(
                 absolute("claude-work"),
             )),
+            ..HubPaneEnv::default()
         };
         let record = capability(["-a", "-b", "-c"]);
         let mcp = Path::new("mcp.json");
@@ -598,6 +610,7 @@ mod tests {
             instructions: entry(flags[0]),
             per_launch_mcp: entry(flags[1]),
             read_only: entry(flags[2]),
+            ..AgentLaunchCapabilityRecord::default()
         }
     }
 
@@ -627,6 +640,28 @@ mod tests {
             );
             assert!(!args.iter().any(|arg| arg.contains("secret")));
         }
+    }
+
+    /// LV-1: the hub's folder trust becomes the agent's per-run trust flag, and an agent without
+    /// one is refused rather than left on its first-run question.
+    #[test]
+    fn a_hub_folder_is_trusted_for_the_run_by_the_agents_own_flag() {
+        let mut trusted = profile();
+        trusted.permission = None;
+        trusted.hub_env.trust_folder = true;
+        let mcp = Path::new("mcp.json");
+        let maho = launch_capability_for_agent("maho").expect("maho was probed");
+        let args = translate_launch_profile("maho", &trusted, Some(&maho), Some(mcp)).unwrap();
+        assert_eq!(args.first().map(String::as_str), Some("--approve"));
+        assert_eq!(
+            translate_launch_profile(
+                "claude",
+                &trusted,
+                Some(&capability(["-a", "-b", "-c"])),
+                Some(mcp)
+            ),
+            Err(AGENT_LAUNCH_UNSUPPORTED)
+        );
     }
 
     #[test]

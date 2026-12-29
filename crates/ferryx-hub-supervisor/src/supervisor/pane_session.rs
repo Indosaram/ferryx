@@ -17,12 +17,15 @@
 //!   After [`TELL_AFTER`] failures in a row the owner is told why, once, until a start succeeds. An
 //!   agent the hub cannot run in a pane (no transcript reader, no turn-end signal, a model it cannot
 //!   be started with) is refused with one reason and not retried until the choice changes.
+//! - **Start dialogs.** A dialog the agent opens in its pane while no turn runs there (a first-run
+//!   question of the agent itself) is told to the owner once, with what to do: nothing typed into
+//!   the pane can pass it.
 //! - **Tools and guard.** Every launch and resume issues the session a new tool credential
 //!   ([`PaneTools::issue`]) handed over as the launch profile's MCP entry, records the pane
 //!   ([`PaneTools::set_pane`]) and arms the command guard ([`PaneLauncher`]). Retiring a session
 //!   ends its credential ([`PaneTools::retire`]) and closes its pane.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -442,6 +445,8 @@ pub struct PaneSessions {
     owner_session: String,
     clock: Clock,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The start dialogs (pane, prompt) the owner was told about by this hub process.
+    told_dialogs: Mutex<HashSet<(String, String)>>,
 }
 
 fn now_text(at: DateTime<Utc>) -> String {
@@ -474,6 +479,7 @@ impl PaneSessions {
             owner_session,
             clock: Arc::new(Utc::now),
             locks: Mutex::default(),
+            told_dialogs: Mutex::default(),
         }
     }
 
@@ -698,6 +704,10 @@ impl PaneSessions {
                     let restart =
                         demand.idle && (row.wanted != row.current || demand.fresh_process);
                     if !restart {
+                        if reading.prompt_open && !self.turn_runs(session) {
+                            self.tell_start_dialog(&row, &pane, reading.prompt_id.as_deref())
+                                .await?;
+                        }
                         if conversation != row.conversation || row.state != SessionState::Live {
                             self.mark_live(session, &pane, conversation.as_deref())
                                 .await?;
@@ -1185,6 +1195,50 @@ impl PaneSessions {
             }
         }
         Ok(seed)
+    }
+
+    /// Whether a turn of `session` is live in the turn registry.
+    fn turn_runs(&self, session: &str) -> bool {
+        let key = pane_tools::session_scope(session).channel_key;
+        self.runtime
+            .turns()
+            .lock()
+            .live
+            .values()
+            .any(|turn| turn.channel.channel_key == key)
+    }
+
+    /// Tells the owner, once per dialog, that `row`'s agent opened a dialog in its pane while no
+    /// turn ran there: its messages wait until someone answers it in the pane.
+    async fn tell_start_dialog(
+        &self,
+        row: &SessionRow,
+        pane: &str,
+        prompt: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let key = (pane.to_owned(), prompt.unwrap_or("prompt").to_owned());
+        if !self
+            .told_dialogs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key)
+        {
+            return Ok(());
+        }
+        let agent = &row.current.agent;
+        let text = crate::locale::text(
+            &format!(
+                "수퍼바이저 세션 {}의 에이전트({agent})가 메시지를 받기 전에 패널에서 대화상자를 열었습니다(에이전트 자체의 시작 질문). 누군가 답할 때까지 이 세션의 메시지는 기다립니다. 이 컴퓨터의 Ferryx에서 그 패널(터미널 {pane})을 열어 답해 주세요.",
+                row.title
+            ),
+            &format!(
+                "The agent ({agent}) of the supervisor session {} opened a dialog in its pane before taking any message (a start question of the agent itself). Its messages wait until someone answers it. Open that pane (terminal {pane}) in Ferryx on this computer and answer it.",
+                row.title
+            ),
+        );
+        crate::owner_alert::notify_owner(&self.pool, &self.owner_session, &text)
+            .await
+            .map_err(|error| SessionError::new(SESSION_STORE, error.to_string()))
     }
 
     async fn refuse(&self, row: &SessionRow, refusal: &PaneError) -> Result<(), SessionError> {

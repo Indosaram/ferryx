@@ -112,6 +112,9 @@ function senpiAgent(bin) {
     instructions: (text) => ["--append-system-prompt", text],
     // An allowlist, not a permission preset: the preset only asks before writing.
     readOnly: () => ["--tools", "read,grep,find,ls"],
+    // Trusts the launch folder for this run only; nothing is written to trust.json.
+    trustFolder: () => ["--approve"],
+    trustStore: () => join(homedir(), ".omo", "agent", "trust.json"),
     exit: "/quit",
     writable: () => ["--permission-preset", "full-access"],
     ask: () => ["--permission-preset", "ask"],
@@ -132,6 +135,7 @@ const CAPABILITIES = [
   "questionPrompts",
   "approvalPrompts",
   "reportedAgentId",
+  "trustFolder",
 ];
 
 const capability = (supported, argv, evidence) => ({ supported, argv, evidence });
@@ -487,11 +491,45 @@ class Probe {
     } else {
       Object.assign(result, await this.observeResume(first, conversation, secondCode, instruction));
     }
+    result.trustFolder = await this.observeTrustFolder();
     result.questionPrompts = await this.observePrompt("question", spec.writable(),
       () => `Use your ${spec.questionTool} tool now to ask me to choose between RED and BLUE.`);
     result.approvalPrompts = await this.observePrompt("approval", spec.ask(),
       (project) => `Run this shell command: echo X > ${JSON.stringify(join(project.cwd, "approved.txt"))}`);
     return result;
+  }
+
+  /**
+   * Whether the agent asks its first-run folder question in a folder holding its project config,
+   * and whether the per-run trust flag starts it there without the question and without recording
+   * anything in the agent's own trust store.
+   */
+  async observeTrustFolder() {
+    const spec = this.spec;
+    if (!spec.trustFolder) return capability(false, [], "no per-run folder trust flag is known for this agent");
+    const store = spec.trustStore?.();
+    const storeText = () => (store && existsSync(store) ? readFileSync(store, "utf8") : "");
+    const start = async (name, flags) => {
+      const project = this.project(name);
+      mkdirSync(join(project.cwd, ".omo"), { recursive: true });
+      writeFileSync(join(project.cwd, ".omo", "omo.jsonc"), "{}\n");
+      const args = [...(spec.modelArgs ?? []), ...spec.base(project.cwd), ...flags];
+      log(`$ ${spec.bin} ${args.join(" ")}`);
+      const pane = await this.ferryx.spawn(this.id, project.cwd, this.binPath, args);
+      const asking = (view) => view.pending !== null || /Trust project folder/i.test(view.text);
+      const started = (view) => asking(view) || (view.state === "idle" && view.screenReadable && view.text.trim() !== "");
+      const { view } = await this.ferryx.until(pane, "the agent to start", started, 90_000);
+      // The pane is left as it is: the probe daemon's stop ends it, whatever it shows.
+      return { asked: asking(view), project, screen: tail(view.text, 8) };
+    };
+    const before = storeText();
+    const plain = await start("trust-plain", []);
+    const trusted = await start("trust-flag", spec.trustFolder());
+    const recorded = storeText() !== before && storeText().includes(trusted.project.cwd);
+    log(`${this.id} trustFolder: without the flag asked=${plain.asked}; with it asked=${trusted.asked}; trust store changed for it=${recorded}\n${trusted.screen}`);
+    return capability(plain.asked && !trusted.asked && !recorded, spec.trustFolder(),
+      `a folder holding .omo/omo.jsonc: without the flag the first-run question ${plain.asked ? "came up" : "did not come up (nothing proven)"}; ` +
+      `with it ${trusted.asked ? "it still came up" : "the agent started without it"}; the trust store ${recorded ? "recorded the folder" : "recorded nothing"}`);
   }
 
   async observeReadOnly() {

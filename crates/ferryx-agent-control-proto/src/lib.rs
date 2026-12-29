@@ -319,6 +319,11 @@ pub struct HubPaneEnv {
     pub memory_home: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_home: Option<PaneAccountHome>,
+    /// The pane works in a folder the hub made (the owner session's memory folder, a channel's
+    /// private folder): its agent starts there without its first-run question about the folder,
+    /// trusting that folder for this run only and recording nothing in its own configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_folder: bool,
 }
 
 /// The guard id's variable ([`HubPaneEnv::guard_run`]).
