@@ -330,6 +330,30 @@ fn unverified_may_be_booting(latest: Option<&AgentObservation>, now_ms: i64) -> 
         .is_some_and(|changed| now_ms.saturating_sub(changed) < quiet)
 }
 
+/// Whether an agent that does not report its own state, and was not read idle after it took the
+/// pane, has still settled: its newest reading is idle with no prompt, and neither its screen nor
+/// the pane's occupant changed for [`UNVERIFIED_BOOT_QUIET`]. The observer publishes only changed
+/// readings, so a quiet agent that went idle before its presence was noted (the presence feed
+/// and the observer wake on the same agent state, in either order) is read no more; without this
+/// it would be refused for good. An agent still starting redraws, which restarts the quiet time.
+fn settled_since_presence(bus: &AgentEventBus, session_id: &str) -> bool {
+    let Some(noted) = bus.unreported_agent_noted_ms(session_id) else {
+        return false;
+    };
+    let Some(reading) = bus.latest(session_id) else {
+        return false;
+    };
+    if reading.state != AgentControlState::Idle || reading.prompt_id.is_some() {
+        return false;
+    }
+    let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).unwrap_or(i64::MAX);
+    let changed = reading
+        .screen_changed_at_ms
+        .or(reading.state_since_ms)
+        .map_or(noted, |changed| changed.max(noted));
+    bus.lease_deadline(0).saturating_sub(changed) >= quiet
+}
+
 /// The one judgement of a pane that every path typing into it asks, under the pane's input step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneVerdict {
@@ -490,7 +514,10 @@ pub fn pane_verdict(bus: &AgentEventBus, session_id: &str, occupant: &PaneOccupa
         }
         PaneOccupant::Agent { registry, reported } => {
             bus.note_agent(session_id, true, *reported);
-            if !*reported && !bus.agent_booted(session_id) {
+            if !*reported
+                && !bus.agent_booted(session_id)
+                && !settled_since_presence(bus, session_id)
+            {
                 return PaneVerdict::Booting {
                     registry: Some(registry.clone()),
                 };
@@ -1047,6 +1074,65 @@ mod tests {
         assert!(!unverified_may_be_booting(Some(&reported), now));
         assert!(!unverified_may_be_booting(Some(&working), now));
         assert!(!unverified_may_be_booting(None, now));
+    }
+
+    #[test]
+    fn a_quiet_agent_idle_before_its_presence_takes_its_first_message_once_settled() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+        let reader = std::sync::Arc::clone(&clock);
+        let bus = AgentEventBus::with_clock(
+            16,
+            Box::new(move || reader.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        let idle = |revision: &str| crate::events::ObservationDraft {
+            session_id: "s".into(),
+            state: AgentControlState::Idle,
+            state_source: AgentStateSource::Screen,
+            tier: AgentTier::Screen,
+            prompt_id: None,
+            kind: None,
+            screen_revision: Some(revision.into()),
+            workspace_id: None,
+            outcome: None,
+            interrupted: false,
+            lease_expires_at_ms: None,
+        };
+        let hookless = PaneOccupant::Agent {
+            registry: "omo".into(),
+            reported: false,
+        };
+        let quiet = i64::try_from(UNVERIFIED_BOOT_QUIET.as_millis()).expect("quiet");
+        let at = |ms: i64| clock.store(ms, std::sync::atomic::Ordering::SeqCst);
+        // The agent drew its idle screen, then its presence was noted; nothing is read after.
+        bus.publish(idle("idle"));
+        at(10_500);
+        assert!(matches!(
+            pane_verdict(&bus, "s", &hookless),
+            PaneVerdict::Booting { .. }
+        ));
+        // Still within the quiet time after the presence: it may yet redraw.
+        at(10_500 + quiet - 1);
+        assert!(matches!(
+            pane_verdict(&bus, "s", &hookless),
+            PaneVerdict::Booting { .. }
+        ));
+        // Quiet for that long: the first message is taken, with no other reading or input.
+        at(10_500 + quiet);
+        let verdict = pane_verdict(&bus, "s", &hookless);
+        assert!(matches!(verdict, PaneVerdict::Agent { .. }), "{verdict:?}");
+
+        // A screen that changed as the presence was noted has been quiet for no time at all.
+        let other = AgentEventBus::with_clock(16, Box::new(|| 20_000));
+        other.publish(idle("shell"));
+        assert!(matches!(
+            pane_verdict(&other, "s", &hookless),
+            PaneVerdict::Booting { .. }
+        ));
+        // An agent that reports its own state is settled only by its own report.
+        let hooked = AgentEventBus::new(16);
+        hooked.publish(idle("idle"));
+        hooked.note_agent("s", true, true);
+        assert!(hooked.unreported_agent_noted_ms("s").is_none());
     }
 
     #[test]

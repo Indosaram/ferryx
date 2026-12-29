@@ -729,6 +729,8 @@ struct AgentPresence {
     adopted: bool,
     /// Which arrival on this bus this is: a later agent in the same pane has a higher one.
     arrival: u64,
+    /// This bus's clock when the agent was first seen in the pane.
+    noted_ms: i64,
 }
 
 /// Retained agent-control observations. Publishing also forwards a slim machine event when the
@@ -1117,6 +1119,7 @@ impl AgentEventBus {
                     .arrivals
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .saturating_add(1),
+                noted_ms: (self.now_ms)(),
             });
         presence.reports |= reports;
     }
@@ -1162,6 +1165,17 @@ impl AgentEventBus {
             .lock()
             .get(session_id)
             .is_some_and(|presence| presence.booted)
+    }
+
+    /// The bus clock when the agent holding `session_id` was first seen, while it is one that
+    /// has not booted by a reading and does not report its own state: only then may a quiet
+    /// screen settle it (`delivery::pane_verdict`).
+    pub fn unreported_agent_noted_ms(&self, session_id: &str) -> Option<i64> {
+        self.agents
+            .lock()
+            .get(session_id)
+            .filter(|presence| !presence.booted && !presence.reports)
+            .map(|presence| presence.noted_ms)
     }
 
     fn note_boot_reading(&self, observation: &AgentObservation) {
