@@ -490,11 +490,7 @@ impl Messages {
                 // The session exists already: the fallback runs in it, so nothing is created.
                 title: None,
             };
-            if leader.quoted {
-                self.submit_quoted(submission).await
-            } else {
-                self.submit(submission).await
-            }
+            self.submit_in_step(submission, leader.quoted).await
         };
         match handed.await {
             Ok(_) => {

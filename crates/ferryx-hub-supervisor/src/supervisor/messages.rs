@@ -919,22 +919,34 @@ impl Messages {
 
     /// Stores `submission` and wakes the hand-over. See the module notes.
     pub async fn submit(&self, submission: Submission) -> Result<Accepted, MessageError> {
-        self.submit_marked(submission, false).await
+        self.submit_marked(submission, false, true).await
     }
 
     /// [`Self::submit`] for a message carrying words someone else wrote (a forward or share): its
     /// turn reads and reports only and a submit it makes waits for the owner, whoever sent it.
     pub async fn submit_quoted(&self, submission: Submission) -> Result<Accepted, MessageError> {
-        self.submit_marked(submission, true).await
+        self.submit_marked(submission, true, true).await
+    }
+
+    /// [`Self::submit`] or [`Self::submit_quoted`] from inside a step of the session, which holds
+    /// its step lock: a message the hub makes there (the owner's fallback re-run) answers no
+    /// prompt, so it neither takes the lock again nor looks for one.
+    pub(super) async fn submit_in_step(
+        &self,
+        submission: Submission,
+        quoted: bool,
+    ) -> Result<Accepted, MessageError> {
+        self.submit_marked(submission, quoted, false).await
     }
 
     async fn submit_marked(
         &self,
         submission: Submission,
         quoted: bool,
+        may_answer: bool,
     ) -> Result<Accepted, MessageError> {
         let (row, repeated) = self.store_replacing(&submission, None, quoted).await?;
-        if !repeated && !quoted {
+        if !repeated && !quoted && may_answer {
             // Under the step lock, as a steer: the leader cannot settle between the answer and
             // the join, which would leave this row joined to a finished turn.
             let lock = self.step_lock(&row.session);
@@ -1484,8 +1496,17 @@ impl Messages {
             owner_card_tag(&leader.session, &prompt.id),
             prompt.card(),
         );
+        // A decision the owner must make: the gate sends it whatever language its question is in.
+        let report = crate::report_gate::Report::new(
+            uuid::Uuid::new_v4().to_string(),
+            "hub",
+            format!("approval:{}", owner_card_tag(&leader.session, &prompt.id)),
+            crate::report_gate::Salience::Decision,
+            &card,
+        );
         if let Err(error) =
-            crate::owner_alert::notify_owner(&self.pool, self.sessions.owner_session(), &card).await
+            crate::owner_alert::notify_report(&self.pool, self.sessions.owner_session(), &report)
+                .await
         {
             tracing::warn!(%error, request = %leader.request_id, "an approval card was not sent to the owner");
         }
