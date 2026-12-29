@@ -87,6 +87,7 @@ function writeCheckoutHostConfig(tmp) {
 function writeIntegrityState(runDir, plan, publishDir) {
   const configPath = join(runDir, "hosts.json");
   writeFileSync(configPath, "{}\n");
+  writeFileSync(join(runDir, "RELEASE_NOTES.md"), "## Features\n\n- fixture feature\n");
   const planBytes = readFileSync(join(runDir, "plan.json"));
   writeFileSync(join(runDir, "prepare-state.json"), JSON.stringify({
     schemaVersion: 1, runId: plan.runId, planDigest: createHash("sha256").update(planBytes).digest("hex"),
@@ -567,11 +568,13 @@ test("verify-remote: verifies release availability against local HTTP server", a
   const { verifyRemoteRelease } = await import("./release-local.mjs");
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-remote-verify-"));
 
+  let notes = "## Features\n\n- fixture feature\n\n[Full release notes for v2026.09.08.1](https://github.com/Indosaram/ferryx/releases/tag/v2026.09.08.1)";
+
   // Start local HTTP fixture server
   const mockServer = http.createServer((req, res) => {
     if (req.url === "/releases/download/v2026.09.08.1/latest.json") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ version: "2026.908.1" }));
+      res.end(JSON.stringify({ version: "2026.908.1", notes }));
     } else if (req.url === "/releases/download/v2026.09.08.1/SHA256SUMS.txt") {
       res.writeHead(200, { "Content-Type": "text/plain" });
       res.end("abc123  latest.json\n");
@@ -616,6 +619,12 @@ test("verify-remote: verifies release availability against local HTTP server", a
 
     assert.equal(result.ok, true);
     assert.equal(result.tag, plan.tag);
+
+    notes = "Ferryx 2026.908.1";
+    await assert.rejects(
+      () => verifyRemoteRelease({ runDir, baseUrl: `${baseUrl}/releases/download` }),
+      /does not carry the notes/,
+    );
   } finally {
     await new Promise((resolve) => mockServer.close(resolve));
     rmSync(tmp, { recursive: true, force: true });

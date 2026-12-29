@@ -172,6 +172,9 @@ export function fetchGitHubReleaseNotes({
   }
 }
 
+/** Entries listed per change type; the rest is behind the full changelog link. */
+const SECTION_ENTRY_LIMIT = 100;
+
 /**
  * Generates structured markdown release notes for a Ferryx release.
  * Integrates both GitHub PR release notes (when PRs exist) and Conventional Commits.
@@ -257,11 +260,14 @@ export function generateChangelog({
     const items = categories[key];
     if (items && items.length > 0) {
       const lines = [`## ${title}`, ""];
-      for (const item of items) {
+      for (const item of items.slice(0, SECTION_ENTRY_LIMIT)) {
         const entry = item.scope
           ? `- **${item.scope}**: ${item.subject} (${item.hash})`
           : `- ${item.subject} (${item.hash})`;
         lines.push(entry);
+      }
+      if (items.length > SECTION_ENTRY_LIMIT) {
+        lines.push("", `${items.length - SECTION_ENTRY_LIMIT} more are in the full changelog.`);
       }
       sections.push(lines.join("\n"));
     }
@@ -293,23 +299,35 @@ export function appendSurvivalReport(notes, report) {
   return `${base}\n\n${report.trim()}\n`;
 }
 
-const UPDATER_FEATURE_LIMIT = 15;
+const UPDATER_CHANGE_LIMIT = 15;
+
+/** GitHub refuses a release body above 125,000 characters; `publish` still appends the survival report. */
+const RELEASE_NOTES_LIMIT = 120_000;
 
 /**
  * The part of the release notes the desktop app shows after an update (`notes` in latest.json):
- * the "Before you update" section, the first features and a link to the full release page.
+ * the "Before you update" section, the first features (fixes when there are none) and a link to
+ * the full release page. Throws when the notes have none of these or do not fit on GitHub, so a
+ * release cannot ship an empty "What's new" dialog.
  *
  * @param {{ notes: string, tag: string, repo: string }} options - `notes` is the RELEASE_NOTES.md content
  * @returns {string}
  */
 export function updaterNotes({ notes, tag, repo }) {
+  if (notes.length > RELEASE_NOTES_LIMIT) {
+    throw new Error(`RELEASE_NOTES.md has ${notes.length} characters; shorten it to at most ${RELEASE_NOTES_LIMIT}`);
+  }
   const sections = notes.replace(/<!--[\s\S]*?-->/g, "").split(/^(?=## )/m);
   const section = (title) => sections.find((text) => text.split("\n", 1)[0].trim() === `## ${title}`);
-  const features = (section("Features") ?? "").split("\n").filter((line) => /^[-*] /.test(line));
+  const title = section("Features") ? "Features" : "Bug Fixes";
+  const changes = (section(title) ?? "").split("\n").filter((line) => /^[-*] /.test(line));
   const parts = [];
   const before = section("Before you update");
   if (before) parts.push(before.trim());
-  if (features.length > 0) parts.push(`## Features\n\n${features.slice(0, UPDATER_FEATURE_LIMIT).join("\n")}`);
+  if (changes.length > 0) parts.push(`## ${title}\n\n${changes.slice(0, UPDATER_CHANGE_LIMIT).join("\n")}`);
+  if (parts.length === 0) {
+    throw new Error('RELEASE_NOTES.md has no "Before you update", "Features" or "Bug Fixes" section to show in the app');
+  }
   parts.push(`[Full release notes for ${tag}](https://github.com/${repo}/releases/tag/${tag})`);
   return parts.join("\n\n");
 }

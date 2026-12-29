@@ -27,7 +27,6 @@ import {
   VALID_HOSTS,
   zipEntriesForKind,
 } from "./lib/release-contract.mjs";
-import { updaterNotes } from "./lib/release-changelog.mjs";
 import { KEEPER_MANIFEST_KEY, keeperManifest, readKeeperLedger } from "./lib/release-keeper.mjs";
 
 const EXPECTED_RECEIPT_FILENAMES = Object.freeze(
@@ -109,7 +108,7 @@ export function assembleRelease(options) {
     outDir,
     publicKey,
     keeperLedgerPath = DEFAULT_KEEPER_LEDGER_PATH,
-    releaseNotes = "",
+    updaterNotes = "",
     spawnProcess = spawnSync,
   } = options;
 
@@ -349,7 +348,7 @@ export function assembleRelease(options) {
   const pubDateEpoch = plan.sourceDateEpoch > 1e11 ? plan.sourceDateEpoch : plan.sourceDateEpoch * 1000;
   const manifest = {
     version: plan.appVersion,
-    notes: updaterNotes({ notes: releaseNotes, tag: plan.tag, repo: plan.repo }),
+    notes: updaterNotes,
     pub_date: new Date(pubDateEpoch).toISOString(),
     platforms,
     [KEEPER_MANIFEST_KEY]: keeperManifest({
