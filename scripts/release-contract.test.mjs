@@ -296,8 +296,6 @@ test("requiredKinds returns the standard seventeen kinds without NSIS migration"
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",
-    "cli-darwin-amd64",
-    "cli-bundle-darwin-amd64",
     "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",
@@ -305,7 +303,7 @@ test("requiredKinds returns the standard seventeen kinds without NSIS migration"
   ]);
 });
 
-test("requiredKinds returns eighteen kinds when nsisMigration is true", () => {
+test("requiredKinds returns sixteen kinds when nsisMigration is true", () => {
   const plan = makeValidPlan({
     channels: { store: true, nsisMigration: true },
     requiredTargets: [
@@ -327,8 +325,6 @@ test("requiredKinds returns eighteen kinds when nsisMigration is true", () => {
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",
-    "cli-darwin-amd64",
-    "cli-bundle-darwin-amd64",
     "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",
@@ -872,21 +868,11 @@ test("parseReceipt accepts cli-bundle-linux-amd64 from omaki and cli-bundle-darw
           signatureRelPath: null,
           targets: [],
         },
-        {
-          kind: "cli-bundle-darwin-amd64",
-          name: "ferryx-cli-darwin-amd64.tar.gz",
-          relPath: "darwin/ferryx-cli-darwin-amd64.tar.gz",
-          bytes: 12345678,
-          sha256: "8823456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          signatureRelPath: null,
-          targets: [],
-        },
       ],
     }),
     plan,
   );
   assert.equal(macBundle.artifacts[0].kind, "cli-bundle-darwin-arm64");
-  assert.equal(macBundle.artifacts[1].kind, "cli-bundle-darwin-amd64");
 });
 
 test("parseReceipt enforces permitted hosts and targets for cli artifacts", () => {

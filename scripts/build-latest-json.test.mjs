@@ -146,8 +146,6 @@ function createSyntheticReleaseFixture({
   writeFileSync(join(macDir, "ferryx-cli-darwin-arm64"), macCliBuf);
   const macCliBundleBuf = Buffer.from("mac-cli-bundle-tar-gz-content");
   writeFileSync(join(macDir, "ferryx-cli-darwin-arm64.tar.gz"), macCliBundleBuf);
-  const macIntelCliBundleBuf = Buffer.from("mac-intel-cli-bundle-tar-gz-content");
-  writeFileSync(join(macDir, "ferryx-cli-darwin-amd64.tar.gz"), macIntelCliBundleBuf);
 
   const macReceipt = {
     schemaVersion: 1,
@@ -193,15 +191,6 @@ function createSyntheticReleaseFixture({
         targets: [],
       },
       {
-        kind: "cli-bundle-darwin-amd64",
-        name: "ferryx-cli-darwin-amd64.tar.gz",
-        relPath: "darwin/ferryx-cli-darwin-amd64.tar.gz",
-        bytes: macIntelCliBundleBuf.length,
-        sha256: sha256(macIntelCliBundleBuf),
-        signatureRelPath: null,
-        targets: [],
-      },
-      {
         kind: "dmg",
         name: "Ferryx_2026.908.1_aarch64.dmg",
         relPath: "darwin/Ferryx_2026.908.1_aarch64.dmg",
@@ -212,7 +201,7 @@ function createSyntheticReleaseFixture({
       },
     ],
   };
-  macReceipt.artifacts.push(writeRdClientArtifact(macDir, "darwin"), writeSshTargetCliArtifact(macDir, "darwin"));
+  macReceipt.artifacts.push(writeRdClientArtifact(macDir, "darwin"));
   writeFileSync(join(receiptsDir, "build-receipt-macbook.json"), JSON.stringify(macReceipt, null, 2) + "\n");
 
   // Linux artifacts
@@ -440,7 +429,7 @@ test("assembleRelease creates complete release inventory, latest.json first, sta
       assert.ok(existsSync(join(outDir, name)), name);
     }
     // The SSH-target CLIs publish under the names install.sh and install.ps1 download.
-    for (const name of ["ferryx-cli-linux-arm64", "ferryx-cli-darwin-amd64", "ferryx-cli-windows-amd64.exe"]) {
+    for (const name of ["ferryx-cli-linux-arm64", "ferryx-cli-windows-amd64.exe"]) {
       assert.ok(existsSync(join(outDir, name)), name);
     }
 

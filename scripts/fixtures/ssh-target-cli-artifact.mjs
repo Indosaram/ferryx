@@ -4,11 +4,10 @@ import { join } from 'node:path';
 
 /**
  * Writes the single-binary ferryx-cli a host publishes for SSH targets on platforms without a
- * desktop build: Intel macOS from the macbook, aarch64 Linux from omaki, x64 Windows from maho-win.
+ * desktop build: aarch64 Linux from omaki, x64 Windows from maho-win.
  */
 export function writeSshTargetCliArtifact(dir, platform) {
   const [kind, name] = {
-    darwin: ['cli-darwin-amd64', 'ferryx-cli-darwin-amd64'],
     linux: ['cli-linux-arm64', 'ferryx-cli-linux-arm64'],
     windows: ['cli-windows-amd64', 'ferryx-cli-windows-amd64.exe'],
   }[platform];
