@@ -74,7 +74,21 @@ pub fn serve_control() {
 #[cfg(unix)]
 async fn accept_connections(path: PathBuf) {
     let mut backoff = ferryx_hub::lifecycle::BindBackoff::default();
+    let predecessor = ferryx_foundation::logging::handover_predecessor();
+    let mut held_by: Option<Option<u32>> = None;
     let listener = loop {
+        // Another daemon sharing this HOME keeps its socket: this one waits until it is gone
+        // (or is its own predecessor) and never cuts it off.
+        if let Err(held) = ferryx_hub::lifecycle::control_socket_takeover(&path, predecessor).await
+        {
+            if held_by != Some(held.pid) {
+                held_by = Some(held.pid);
+                tracing::warn!(path = %path.display(), holder_pid = ?held.pid, ?predecessor, "{held}");
+                ferryx_hub::supervisor::command_guard::control_unservable(&held);
+            }
+            tokio::time::sleep(backoff.step()).await;
+            continue;
+        }
         match ferryx_hub::lifecycle::bind_control_socket(&path).await {
             Ok(listener) => break listener,
             Err(error) => {
@@ -83,6 +97,11 @@ async fn accept_connections(path: PathBuf) {
             }
         }
     };
+    if held_by.is_some() {
+        // The other daemon's socket is gone: this daemon's guards work again.
+        ferryx_hub::supervisor::command_guard::set_control(path.clone(), std::env::current_exe());
+        ferryx_hub::supervisor::command_guard::clear_gap(ferryx_hub::lifecycle::CONTROL_SOCKET_HELD);
+    }
     listening(&path);
     loop {
         let (stream, _) = match listener.accept().await {

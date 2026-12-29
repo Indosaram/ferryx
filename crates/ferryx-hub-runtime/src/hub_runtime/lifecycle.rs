@@ -1392,6 +1392,16 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
         if crate::daemon::logging::is_handover_successor() {
             // A predecessor from before 2026.1022.7 keeps its hub through the drain. Stop it over
             // control.sock; its stop persists hub_stopped=1, so the value read above is put back.
+            // Only this daemon's own predecessor is stopped: a hub another daemon instance runs
+            // on this HOME is left running, and this daemon opens none beside it.
+            let predecessor = crate::daemon::logging::handover_predecessor();
+            if let Err(held) =
+                ferryx_hub::lifecycle::control_socket_takeover(&control, predecessor).await
+            {
+                tracing::warn!(path = %control.display(), holder_pid = ?held.pid, ?predecessor, "{held}; this daemon opens no hub");
+                ferryx_hub::supervisor::command_guard::control_unservable(&held);
+                return Ok(());
+            }
             if ferryx_hub::lifecycle::preempt_foreign_hub(&control)
                 .await
                 .is_some()

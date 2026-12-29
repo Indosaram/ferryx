@@ -770,6 +770,13 @@ pub async fn supervisor_transcript_export(
     .await
 }
 
+/// How often the app asks again with the same request id after its wait for the reply ended at
+/// a daemon handover. Each ask reaches whichever daemon serves the socket then; the stored
+/// request joins its running turn there, so it is never typed twice. While the commit is still
+/// being decided the daemon refuses it `HANDOVER_BUSY`, so the app backs off and asks again.
+const REPLY_REATTACH_ATTEMPTS: u32 = 8;
+const REPLY_REATTACH_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// One owner message from the panel composer: the supervisor answers on the `app` channel and
 /// both are stored in the app transcript. Returns `{owner, reply, replayed}`.
 pub async fn supervisor_converse<L: DaemonLifecycle>(
@@ -780,19 +787,30 @@ pub async fn supervisor_converse<L: DaemonLifecycle>(
     question_id: Option<String>,
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    converse_from(
-        send(
-            daemon_client,
-            DaemonRequest::SupervisorConverseV1 {
-                text,
-                mentions,
-                request_id,
-                question_id,
-                supervisor_id,
-            },
-        )
-        .await?,
-    )
+    let mut attempt = 0;
+    loop {
+        let answer = converse_from(
+            send(
+                daemon_client,
+                DaemonRequest::SupervisorConverseV1 {
+                    text: text.clone(),
+                    mentions: mentions.clone(),
+                    request_id: request_id.clone(),
+                    question_id: question_id.clone(),
+                    supervisor_id: supervisor_id.clone(),
+                },
+            )
+            .await?,
+        );
+        let handed_over = matches!(&answer, Err(error) if matches!(&error.code,
+            IpcErrorCode::Custom(code) if code == ferryx_hub::supervisor::transcript::REPLY_HANDED_OVER
+                || (attempt > 0 && code == ferryx_daemon_client::daemon::handover::HANDOVER_BUSY)));
+        if !handed_over || attempt == REPLY_REATTACH_ATTEMPTS {
+            return answer;
+        }
+        attempt += 1;
+        tokio::time::sleep(REPLY_REATTACH_BACKOFF * attempt).await;
+    }
 }
 
 /// The shared supervisor SetupStatus.

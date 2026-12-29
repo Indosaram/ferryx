@@ -70,6 +70,23 @@ pub fn is_handover_successor() -> bool {
     HANDOVER_SUCCESSOR.load(Ordering::Relaxed)
 }
 
+/// The pid of the daemon this process succeeds (0: none known), read from the legacy socket the
+/// predecessor named for the handover. It is the positive evidence a successor needs before it
+/// takes over anything the predecessor still listens on, such as the hub control socket.
+static HANDOVER_PREDECESSOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_handover_predecessor(pid: u32) {
+    HANDOVER_PREDECESSOR.store(pid, Ordering::Relaxed);
+}
+
+/// The pid of this successor's own predecessor, when the handover named one.
+pub fn handover_predecessor() -> Option<u32> {
+    match HANDOVER_PREDECESSOR.load(Ordering::Relaxed) {
+        0 => None,
+        pid => Some(pid),
+    }
+}
+
 /// One file fed by its own worker task, so no record is written on the thread that logged it.
 struct Sink {
     tx: mpsc::Sender<Message>,

@@ -25,6 +25,38 @@ async fn committed_handover_ends_every_gated_accept_loop() {
     assert_eq!(manager.gated_accept(std::future::pending::<()>).await, None);
 }
 
+/// D-1: a request that only waits for the supervisor's reply ends when the commit closes the
+/// gate, before the drain, so the commit does not wait it out (it waited 5 s and aborted
+/// HANDOVER_BUSY).
+#[test]
+fn the_commit_gate_ends_reply_waits_before_the_drain() {
+    let (_root, manager, terminals, _legacy) = committing_fixture();
+    let (gate_tx, gate) = std::sync::mpsc::channel::<bool>();
+    manager.on_accept_gate(move |closed| {
+        let _ = gate_tx.send(closed);
+    });
+    // The reply wait: admitted before the commit, it ends only when it is told the gate closed.
+    let guard = manager
+        .retain_request(terminals.clone())
+        .expect("admitted before commit");
+    let waiting = std::thread::spawn(move || {
+        let closed = gate.recv().expect("the gate is reported");
+        drop(guard);
+        (closed, gate)
+    });
+    let commit = {
+        let manager = manager.clone();
+        let terminals = terminals.clone();
+        std::thread::spawn(move || manager.commit_handover_v5(&terminals))
+    };
+    commit
+        .join()
+        .unwrap()
+        .expect("the commit does not wait for a reply wait");
+    let (closed, _gate) = waiting.join().unwrap();
+    assert!(closed, "the waits were told the gate closed");
+}
+
 fn committing_fixture() -> (
     tempfile::TempDir,
     Arc<HandoverManager>,

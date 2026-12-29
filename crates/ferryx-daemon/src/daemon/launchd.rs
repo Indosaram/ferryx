@@ -513,9 +513,22 @@ pub mod generation {
     pub(crate) const QA_JOB_BARRIER_ENV: [&str; 0] = [];
 
     /// The `EnvironmentVariables` of this generation's job, from `env`: empty unless the job is
-    /// QA-named; then the non-empty, single-line UTF-8 values of [`QA_JOB_ENV`] and
-    /// [`QA_JOB_BARRIER_ENV`], in that fixed order so an unchanged env renders identical bytes.
+    /// QA-named; then `HOME` when it differs from the account's own (launchd gives the job the
+    /// account's home, so an isolated daemon's successor reached the user's hub control socket)
+    /// and the non-empty, single-line UTF-8 values of [`QA_JOB_ENV`] and [`QA_JOB_BARRIER_ENV`],
+    /// in that fixed order so an unchanged env renders identical bytes.
     pub fn qa_job_environment(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<(String, String)> {
+        job_environment_for(
+            env,
+            &ferryx_remote_core::ssh_account::Account::current().home,
+        )
+    }
+
+    /// [`qa_job_environment`] for an account whose home is `account_home`.
+    pub fn job_environment_for(
+        env: &dyn Fn(&str) -> Option<OsString>,
+        account_home: &Path,
+    ) -> Vec<(String, String)> {
         let value = |key: &str| {
             env(key)
                 .and_then(|value| value.into_string().ok())
@@ -524,10 +537,16 @@ pub mod generation {
         if value(crate::daemon::supervisor::SUPERVISOR_NAME_ENV).is_none() {
             return Vec::new();
         }
-        QA_JOB_ENV
-            .iter()
-            .chain(QA_JOB_BARRIER_ENV.iter())
-            .filter_map(|key| value(key).map(|value| (key.to_string(), value)))
+        let home = value("HOME")
+            .filter(|home| Path::new(home) != account_home)
+            .map(|home| ("HOME".to_owned(), home));
+        home.into_iter()
+            .chain(
+                QA_JOB_ENV
+                    .iter()
+                    .chain(QA_JOB_BARRIER_ENV.iter())
+                    .filter_map(|key| value(key).map(|value| (key.to_string(), value))),
+            )
             .collect()
     }
 

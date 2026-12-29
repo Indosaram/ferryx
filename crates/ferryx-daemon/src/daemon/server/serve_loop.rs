@@ -328,6 +328,9 @@ impl DaemonServer {
 
         if let Some(ref legacy_path) = handover_from {
             crate::daemon::logging::mark_handover_successor();
+            if let Some(pid) = crate::daemon::handover_request::legacy_socket_pid(legacy_path) {
+                crate::daemon::logging::set_handover_predecessor(pid);
+            }
             tracing::info!(
                 target: crate::daemon::logging::HANDOVER_TARGET,
                 "Starting daemon with handover from {}",
