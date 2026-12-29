@@ -18,16 +18,23 @@ export function StopSupervisorDialog({ language = resolveMailLanguage() }: { lan
   const question = useSyncExternalStore(stopSupervisorQuestion.subscribe, stopSupervisorQuestion.current);
   const copy = COPY[language];
   const cancel = useRef<HTMLButtonElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
   return (
     <Dialog open={question !== null} onOpenChange={(open) => (open ? undefined : question?.answer(false))}>
       <DialogContent
         className="max-w-md"
-        // Focus starts on Cancel: Enter right after the question opens must not stop anything. It is
-        // moved here, not by `autoFocus`: an autoFocused child takes focus before the dialog records
-        // the control that had it, so closing gave focus back to the gone Cancel button (the body).
+        // Focus starts on Cancel: Enter right after the question opens must not stop anything. The
+        // dialog has no Trigger, and Radix gives focus back only to a Trigger on close, so the control
+        // that had focus when the question opened is kept here and focused again on close.
         onOpenAutoFocus={(event) => {
           event.preventDefault();
+          opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
           cancel.current?.focus();
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (opener.current?.isConnected) opener.current.focus();
+          opener.current = null;
         }}
       >
         <DialogTitle>{copy.title}</DialogTitle>
