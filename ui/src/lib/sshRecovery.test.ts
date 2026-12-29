@@ -6,6 +6,7 @@ import { createLayoutState } from "../state/layout";
 import type { RemoteConnectionState, RemoteSessionStatusResponse, TerminalRemoteStatus } from "./types";
 import type { RecoveryClock, RecoveryOutcome } from "./sessionRecovery";
 import { REMOTE_SESSION_GONE_REASON } from "./sessionLifecycle";
+import { isOpenElsewhere } from "./recoveryReasonCopy";
 
 describe("SSH recovery", () => {
   const session = { id: "pane", workspaceId: "ssh:host:project", cwd: "/srv", worktree: null,
@@ -421,6 +422,28 @@ describe("SSH recovery", () => {
 
       await vi.advanceTimersByTimeAsync(SSH_PAUSED_PROBE_INTERVAL_MS / 2);
       expect(status.mock.calls.map(([id]) => id).sort()).toEqual([...ids].sort());
+      recovery.stop();
+    });
+
+    it.each([
+      ["with a recorded end", { ...expired, failure: { kind: "disconnected", message: "CONTROL_CONFLICT" }, endedOnTarget: "ended" }],
+      ["with a plain exit", { state: "expired", generation: 0, failure: null }],
+    ])("is no longer shown as held once the next check finds it over %s", async (_how, after) => {
+      let paired: object = heldBy("Studio");
+      const { recovery, dispatch, retry } = start(async () => answer(paired));
+      await recovery.ready;
+      // A refused attach leaves the block on the pane as well.
+      const refused = { ...session, recoveryState: { phase: "blocked" as const, reason: "CONTROL_CONFLICT" } };
+      const pane = () => dispatch.mock.calls.reduce((state, [action]) => workspaceReducer(state, action), {
+        worktrees: [], activeWorktreePath: "/srv", layout: createLayoutState(), sessions: { pane: refused },
+      } as WorkspaceState).sessions.pane;
+      expect(isOpenElsewhere(pane())).toBe(true);
+
+      paired = after;
+      await vi.advanceTimersByTimeAsync(SSH_PAUSED_PROBE_INTERVAL_MS);
+      expect(isOpenElsewhere(pane())).toBe(false);
+      expect(pane()).toMatchObject({ recoveryState: null, remoteFailure: null });
+      expect(retry).not.toHaveBeenCalled();
       recovery.stop();
     });
 

@@ -381,6 +381,14 @@ describe("TerminalPane docked status bar", () => {
     expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
+  it("shows an SSH pane whose end its machine recorded as ended, not as held or disconnected", () => {
+    render(<TerminalPane session={heldPane({ holder: "Studio", takeover: true }, { ...heldSsh, lifecycle: "exited",
+      remoteFailure: null, continuity: { state: "none", owned: true, reason: "endedByOwner" } })}
+      active onReconnect={vi.fn()} onRefreshSessionIdentity={vi.fn()} onOpenNewShell={vi.fn()} />);
+    expect(screen.getByRole("heading")).toHaveTextContent("Remote session ended");
+    expect(screen.getAllByRole("button")).toEqual([screen.getByRole("button", { name: "Open new shell" })]);
+  });
+
   it("keeps the ordinary block for a machine that offers no takeover, and says so plainly for an SSH target", () => {
     const onRefresh = vi.fn((..._args: unknown[]) => () => undefined);
     const view = render(<TerminalPane session={heldPane({})} active onRefreshSessionIdentity={onRefresh} />);

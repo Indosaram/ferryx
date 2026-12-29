@@ -1,4 +1,4 @@
-import { isPaneEnded } from "./paneContinuity";
+import { isPaneEnded, isPaneEndedByOwner } from "./paneContinuity";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import type { TerminalSession } from "./types";
@@ -81,6 +81,34 @@ export function spawnFailureReason(error: { code: string; message: string; detai
   return copy;
 }
 
+type MachineError = { code: string; message: string; details?: Record<string, unknown> };
+
+const MACHINE_UNREACHABLE_CODES = new Set(["TIMEOUT", "HOST_UNAVAILABLE", "PAIRED_HOST_UNAVAILABLE"]);
+
+// What ssh itself prints, always in English, when it never got a session.
+const SSH_NO_ANSWER = /Connection (?:refused|timed out|reset|closed)|No route to host|(?:Network|Host) is (?:unreachable|down)|Could not resolve hostname|kex_exchange_identification|banner exchange/i;
+
+/** Whether the machine could not be reached at all, unlike one that answered and refused. */
+export function isMachineUnreachable(error: MachineError): boolean {
+  if (MACHINE_UNREACHABLE_CODES.has(error.code)) return true;
+  const { stage, exitCode, stderr } = error.details ?? {};
+  // Detecting the machine relabels a timed out connection as `environment` and keeps its message.
+  return stage === "transport" ||
+    (stage === "environment" && exitCode == null && /^SSH .*timed out$/.test(error.message)) ||
+    (exitCode === 255 && typeof stderr === "string" && SSH_NO_ANSWER.test(stderr) &&
+      !/Permission denied|authentication fail|Host key verification/i.test(stderr));
+}
+
+/** Why a project on `machine` could not be opened, without the wire code. */
+export function projectConnectFailureCopy(error: MachineError, machine: string): string {
+  if (isMachineUnreachable(error)) {
+    return `${machine} isn't answering. Check that it is turned on and connected. The project opens by itself once Ferryx reaches it.`;
+  }
+  const message = error.message.trim();
+  if (message && !isCodeLike(message)) return message;
+  return REASON_COPY[error.code] ?? `Ferryx couldn't open this project on ${machine}.`;
+}
+
 function isCodeLike(reason: string): boolean {
   return !/\s/.test(reason);
 }
@@ -105,7 +133,7 @@ export function recoveryReasonCopy(reason: string | null | undefined): string | 
  */
 export function isOpenElsewhere(session: TerminalSession): boolean {
   const { recoveryState, remoteFailure } = session;
-  if (isStandbyBackendSessionId(session.backendSessionId) ||
+  if (isStandbyBackendSessionId(session.backendSessionId) || isPaneEndedByOwner(session) ||
       (session.lifecycle === "exited" && isPaneEnded(session.continuity))) return false;
   if (recoveryState?.phase === "blocked") {
     return recoveryState.reason === "CONTROL_CONFLICT" &&
