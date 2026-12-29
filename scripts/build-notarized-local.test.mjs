@@ -7,7 +7,6 @@ import { join } from "node:path";
 import {
   DEFAULT_SIGNING_IDENTITY,
   main,
-  OFFLINE_MHC_CONFIG,
   parseArgs,
   preflight,
   updaterKeyFromEnv,
@@ -19,6 +18,7 @@ const VOICE_READY = "voice.cp=/bin/cp\nvoice.meson=1.9.1\nvoice.ninja=1.13.0\nvo
 function fakeHost({
   version = "2026.1022.6",
   installed = "2026.1022.5",
+  onMain = version,
   dirty = "",
   identity = true,
   envText = `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\nTAURI_SIGNING_PRIVATE_KEY_PASSWORD=pw\n`,
@@ -44,7 +44,8 @@ function fakeHost({
       calls.push([cmd, ...args].join(" "));
       if (cmd === "cargo" && args[0] === "tauri") return { exit: tauri, out: "" };
       if (cmd === "bash") return { exit: 0, out: voice };
-      if (cmd === "git") return { exit: 0, out: dirty };
+      if (cmd === "git" && args[0] === "show") return { exit: 0, out: JSON.stringify({ version: onMain }) };
+      if (cmd === "git") return { exit: 0, out: args[0] === "status" ? dirty : "" };
       if (cmd === "plutil") return { exit: 0, out: `${installed}\n` };
       if (cmd === "security") {
         return { exit: 0, out: identity ? `  1) ABC "${DEFAULT_SIGNING_IDENTITY}"\n` : "0 valid identities found\n" };
@@ -69,6 +70,11 @@ test("an equal or older version than the installed app fails before the build", 
   assert.match(older.failures.join("\n"), /older than the installed version/);
   const fresh = preflight(fakeHost({ installed: null }));
   assert.equal(fresh.ok, true, "no installed app is fine");
+});
+
+test("a version that is not on origin/main yet fails before the build", () => {
+  assert.match(preflight(fakeHost({ onMain: "2026.1022.5" })).failures.join("\n"), /push the bump to main first/);
+  assert.equal(preflight(fakeHost({ onMain: "2026.1023.1" })).ok, true, "main may be ahead");
 });
 
 test("each missing prerequisite is named", () => {
@@ -105,12 +111,14 @@ test("the updater key value never appears in preflight output", () => {
 const APP = "/tmp/fixture/Ferryx.app";
 
 /** A spawn stub that records every call and answers the codesign/spctl/security probes. */
-function recordingSpawn({ cargoTauriBuild = 0 } = {}) {
+function recordingSpawn({ cargoTauriBuild = 0, onMain = "9999.999.9" } = {}) {
   const calls = [];
   const spawn = (cmd, args) => {
     calls.push([cmd, ...args].join(" "));
     if (cmd === "cargo" && args[0] === "tauri" && args[1] === "build") return { status: cargoTauriBuild, stdout: "", stderr: "" };
     if (cmd === "bash") return { status: 0, stdout: VOICE_READY, stderr: "" };
+    if (cmd === "git" && args[0] === "show") return { status: 0, stdout: JSON.stringify({ version: onMain }), stderr: "" };
+    if (cmd === "plutil") return { status: 0, stdout: "2026.1022.6\n", stderr: "" };
     if (cmd === "security") return { status: 0, stdout: `  1) ABC "${DEFAULT_SIGNING_IDENTITY}"\n`, stderr: "" };
     if (cmd === "spctl") return { status: 0, stdout: "", stderr: "accepted\nsource=Notarized Developer ID\n" };
     return { status: 0, stdout: "", stderr: "" };
@@ -190,6 +198,16 @@ test("--finalize-only signs the copied bundle and never spawns a compiler", asyn
   );
 });
 
+test("--finalize-only refuses a bundle whose version is not on origin/main", async () => {
+  const { appPath, ffmpegPayload } = finalizeFixture();
+  const { spawn } = recordingSpawn({ onMain: "2026.1022.5" });
+  const errors = [];
+  const deps = finalizeDeps({ error: (message) => errors.push(String(message)) });
+  assert.equal(await main(["--finalize-only", appPath, "--ffmpeg-payload", ffmpegPayload], { ...deps, spawn }), 1);
+  assert.match(errors.join("\n"), /push the bump to main first/);
+  assert.equal(deps.seen.finalize, 0, "nothing is signed or notarized");
+});
+
 test("the build mode does spawn cargo tauri build, so the spy is not vacuous", async () => {
   const { root } = finalizeFixture();
   const worktree = join(root, "worktree");
@@ -198,7 +216,6 @@ test("the build mode does spawn cargo tauri build, so the spy is not vacuous", a
   mkdirSync(join(worktree, "scripts"), { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
-  writeFileSync(join(worktree, "scripts", "fetch-mhc.mjs"), "");
   writeFileSync(join(worktree, "scripts", "stage-ffmpeg.mjs"), "");
   writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);
 
@@ -207,31 +224,6 @@ test("the build mode does spawn cargo tauri build, so the spy is not vacuous", a
 
   assert.equal(code, 1, "the failing build stops the run");
   assert.ok(calls.includes("cargo tauri build --bundles app"), `expected the build command, saw: ${calls.join("; ")}`);
-});
-
-test("a default build downloads no mhc; --offline-mhc fetches it and builds with the offline overlay", async () => {
-  const { root } = finalizeFixture();
-  const worktree = join(root, "worktree");
-  const repoDir = join(root, "repo");
-  mkdirSync(join(worktree, "src-tauri"), { recursive: true });
-  mkdirSync(join(worktree, "scripts"), { recursive: true });
-  mkdirSync(repoDir, { recursive: true });
-  writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
-  for (const script of ["fetch-mhc.mjs", "stage-ffmpeg.mjs"]) {
-    writeFileSync(join(worktree, "scripts", script), "");
-  }
-  writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);
-
-  const plain = recordingSpawn({ cargoTauriBuild: 1 });
-  assert.equal(await main([worktree], { ...finalizeDeps(), spawn: plain.spawn, repoDir }), 1);
-  assert.ok(!plain.calls.some((call) => call.includes("fetch-mhc")), `no fetch: ${plain.calls.join("; ")}`);
-  assert.ok(plain.calls.includes("cargo tauri build --bundles app"));
-
-  const offline = recordingSpawn({ cargoTauriBuild: 1 });
-  assert.equal(await main([worktree, "--offline-mhc"], { ...finalizeDeps(), spawn: offline.spawn, repoDir }), 1);
-  const fetchAt = offline.calls.findIndex((call) => call.includes("fetch-mhc.mjs --prune"));
-  const buildAt = offline.calls.indexOf(`cargo tauri build --bundles app --config ${OFFLINE_MHC_CONFIG}`);
-  assert.ok(fetchAt >= 0 && buildAt > fetchAt, `fetch, then the overlay build: ${offline.calls.join("; ")}`);
 });
 
 test("--finalize-only on a bundle without the FFmpeg payload fails before notarizing", async () => {
@@ -258,10 +250,8 @@ test("--finalize-only refuses an incomplete command line and a non-bundle path",
     "--check belongs to the build preflight",
   );
   assert.deepEqual(parseArgs(["--finalize-only", APP, "--ffmpeg-payload", "/p"]), {
-    ok: true, mode: "finalize-only", worktree: null, appPath: APP, ffmpegPayload: "/p", checkOnly: false, offlineMhc: false,
+    ok: true, mode: "finalize-only", worktree: null, appPath: APP, ffmpegPayload: "/p", checkOnly: false,
   });
-  assert.equal(parseArgs(["/wt", "--offline-mhc"]).offlineMhc, true);
-  assert.equal(parseArgs(["--finalize-only", APP, "--ffmpeg-payload", "/p", "--offline-mhc"]).ok, false, "--offline-mhc is a build option");
 
   const { spawn, calls } = recordingSpawn();
   const errors = [];

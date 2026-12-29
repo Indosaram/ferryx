@@ -4,12 +4,8 @@
  *
  * Runs from a clean detached worktree at merged main HEAD:
  *   1. bun install for the UI workspace
- *   1b. only with --offline-mhc: bun scripts/fetch-mhc.mjs, the pinned, verified mhc + bun
- *      (Contents/Resources/mhc). By default the app ships without them and `ferryx hub setup`
- *      installs the runtime on demand.
  *   2. cargo tauri build --bundles app with APPLE_SIGNING_IDENTITY + updater key
- *      and an isolated CARGO_TARGET_DIR (plus --config src-tauri/tauri.offline-mhc.conf.json,
- *      relative to the worktree root, with --offline-mhc)
+ *      and an isolated CARGO_TARGET_DIR
  *   3. assembleDaemonHelper: add the signed Contents/Helpers/Ferryx Daemon.app
  *      and record the outer app's entitlements
  *   4. finalizeMacosBundle: re-sign inside-out (helper payload Mach-O, helper
@@ -20,18 +16,19 @@
  *
  * A preflight runs first and fails in seconds instead of after the 20-minute build:
  * clean worktree, version newer than the installed app (an equal version never triggers
- * the daemon handover), the updater key is in
+ * the daemon handover) and already pushed to origin/main, the updater key is in
  * .env (its value is never printed), the signing identity is in the keychain, and the
  * build tools are on PATH, including what the WebRTC echo cancellation build needs. `--check` runs only the preflight.
  *
- *   bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check] [--offline-mhc]
+ *   bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check]
  *
  * The split release path compiles on the build host and signs here:
  *
  *   bun scripts/build-notarized-local.mjs --finalize-only <Ferryx.app> --ffmpeg-payload <payload-dir>
  *
  * `--finalize-only` skips steps 1-2 and the build preflight entirely: it never runs
- * `bun install`, a fetch script, or `cargo tauri build`. It runs steps 3, 3b (copy the
+ * `bun install`, a fetch script, or `cargo tauri build`. It refuses a bundle whose version is
+ * newer than the one on origin/main, then runs steps 3, 3b (copy the
  * FFmpeg runtime into Contents/Frameworks), 3c (sign the dylibs) and 4 on the bundle that
  * was compiled on the build host and copied here. <payload-dir> is that host's
  * src-tauri/resources/ffmpeg/payload/aarch64-apple-darwin, i.e. the directory holding
@@ -46,6 +43,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { evaluateVersionProgression, VERSION_REUSE_OVERRIDE_ENV } from "./install-macos-app.mjs";
+import { mainVersionFailure } from "./lib/main-version.mjs";
 import { assertDsymGate, isFile, produceDsymFromSlices, strippedForShipping } from "./lib/release-dsym.mjs";
 import { voiceBuildProbePosix, voiceBuildReport } from "./lib/release-platforms.mjs";
 import { buildDsymArchiveManifest, writeDsymArchiveManifest } from "./lib/release-symbolication.mjs";
@@ -54,11 +52,9 @@ export const DEFAULT_SIGNING_IDENTITY = "Developer ID Application: Indo Yoon (5D
 export const INSTALLED_APP = "/Applications/Ferryx.app";
 export const NOTARY_PROFILE = "FerryxNotary";
 export const FFMPEG_TARGET = "aarch64-apple-darwin";
-/** The overlay that bundles the supervisor runtime, relative to the worktree root (the build's cwd). */
-export const OFFLINE_MHC_CONFIG = "src-tauri/tauri.offline-mhc.conf.json";
 
 export const USAGE =
-  "bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check] [--offline-mhc] | " +
+  "bun scripts/build-notarized-local.mjs <detached-worktree-dir> [--check] | " +
   "bun scripts/build-notarized-local.mjs --finalize-only <Ferryx.app> --ffmpeg-payload <payload-dir>";
 
 /** The updater key and password from the main repo .env. Values are returned, never logged. */
@@ -114,6 +110,8 @@ export function preflight({
       reuseOverride: env[VERSION_REUSE_OVERRIDE_ENV] === "1",
     });
     failures.push(...progression.failures);
+    const behind = mainVersionFailure({ version, exec: (cmd, args) => exec(cmd, args, { cwd: worktree }) });
+    if (behind) failures.push(behind);
     notes.push(`version ${version}${installedVersion ? ` (installed ${installedVersion})` : ""}`);
   }
 
@@ -134,13 +132,12 @@ export function preflight({
  * bundle that was compiled elsewhere.
  */
 export function parseArgs(args) {
-  const parsed = { mode: "build", worktree: null, appPath: null, ffmpegPayload: null, checkOnly: false, offlineMhc: false };
+  const parsed = { mode: "build", worktree: null, appPath: null, ffmpegPayload: null, checkOnly: false };
   const rest = [...args];
   const fail = (error) => ({ ok: false, error, usage: USAGE });
   while (rest.length) {
     const arg = rest.shift();
     if (arg === "--check") parsed.checkOnly = true;
-    else if (arg === "--offline-mhc") parsed.offlineMhc = true;
     else if (arg === "--finalize-only") parsed.appPath = rest.shift() ?? "";
     else if (arg === "--ffmpeg-payload") parsed.ffmpegPayload = rest.shift() ?? "";
     else if (arg.startsWith("--")) return fail(`unknown option ${arg}`);
@@ -156,7 +153,6 @@ export function parseArgs(args) {
   if (!parsed.ffmpegPayload) return fail("--finalize-only needs --ffmpeg-payload <payload-dir>");
   if (parsed.worktree) return fail(`--finalize-only takes no worktree (got ${parsed.worktree})`);
   if (parsed.checkOnly) return fail("--check is a build-mode preflight; --finalize-only has no preflight");
-  if (parsed.offlineMhc) return fail("--offline-mhc changes the build; --finalize-only does not build");
   return { ok: true, ...parsed };
 }
 
@@ -384,6 +380,14 @@ async function finalizeOnlyMain({ cli, signingIdentity, repoDir, spawn, env, log
     }
   }
 
+  const plist = run("plutil", ["-extract", "CFBundleShortVersionString", "raw", path.join(appPath, "Contents/Info.plist")], {}, { capture: true });
+  if (plist.exit !== 0) throw new Error(`cannot read the version of ${appPath}`);
+  const behind = mainVersionFailure({
+    version: plist.out.trim(),
+    exec: (cmd, args) => run(cmd, args, {}, { capture: true, cwd: repoDir }),
+  });
+  if (behind) throw new Error(behind);
+
   const runDir = env.FERRYX_NOTARY_RUN_DIR || path.join(tmpdir(), "ferryx-notary-run");
   const outcome = await finalizeLocally({
     appPath,
@@ -404,7 +408,7 @@ async function finalizeOnlyMain({ cli, signingIdentity, repoDir, spawn, env, log
   return 0;
 }
 
-/** The full local build: preflight, UI deps, mhc, FFmpeg, `cargo tauri build`, then finalize. */
+/** The full local build: preflight, UI deps, FFmpeg, `cargo tauri build`, then finalize. */
 async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, printError, deps }) {
   const worktree = cli.worktree;
   const run = makeRun({ cwd: worktree, spawn, env });
@@ -433,18 +437,7 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
     throw new Error(`bun install failed:\n${install.out.slice(-2000)}`);
   }
 
-  // 1b. Offline builds only (--offline-mhc): the pinned mhc + bun for this Mac's triple
-  // (verified; skipped when already present). The offline config's beforeBuildCommand runs the
-  // same fetch; doing it here fails fast before the long build. A default build downloads no
-  // runtime: `ferryx hub setup` installs it on demand.
-  if (cli.offlineMhc) {
-    const fetchMhc = run("bun", [path.join(worktree, "scripts/fetch-mhc.mjs"), "--prune"]);
-    if (fetchMhc.exit !== 0) {
-      throw new Error("fetch-mhc failed: the bundled mhc could not be fetched and verified");
-    }
-  }
-
-  // 1c. LGPL FFmpeg dylibs for the default `remote-desktop` feature. Without this the links against
+  // 1b. LGPL FFmpeg dylibs for the default `remote-desktop` feature. Without this the links against
   // @rpath/libav*.dylib resolve to nothing, the bundle is not self-contained, and the daemon cannot
   // start. Stage from the pinned SDK (scripts/fetch-ffmpeg.mjs) exactly as the release pipeline does.
   const stageFfmpeg = run("bun", [
@@ -458,7 +451,7 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
     throw new Error(`stage-ffmpeg failed: FFmpeg dylibs for ${FFMPEG_TARGET} are required\n${stageFfmpeg.out.slice(-2000)}`);
   }
 
-  // 1d. The pinned, ed25519-signed Chromium engine payload (browser-engine-automation T1), staged
+  // 1c. The pinned, ed25519-signed Chromium engine payload (browser-engine-automation T1), staged
   // for every packaged platform into src-tauri/resources/browser-engine/payload/, which
   // tauri.conf.json's bundle resources copy into the app. A stale or tampered payload fails here,
   // not on a user's first run.
@@ -473,7 +466,7 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
     }
   }
 
-  // 1e. macOS ships arm64 only: assert the staged macOS engine payload holds no x86_64 slice.
+  // 1d. macOS ships arm64 only: assert the staged macOS engine payload holds no x86_64 slice.
   // Every file inside the zip is described with `file`; a universal binary or any Intel slice
   // (x86_64/i386) fails the assemble. Entries come from `unzip -Z1`, never from the file table.
   {
@@ -512,7 +505,7 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
 
   const build = run(
     "cargo",
-    ["tauri", "build", "--bundles", "app", ...(cli.offlineMhc ? ["--config", OFFLINE_MHC_CONFIG] : [])],
+    ["tauri", "build", "--bundles", "app"],
     {
       APPLE_SIGNING_IDENTITY: signingIdentity,
       TAURI_SIGNING_PRIVATE_KEY: updaterKey,

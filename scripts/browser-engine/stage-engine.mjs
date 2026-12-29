@@ -27,7 +27,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { hostTriple } from "../fetch-mhc.mjs";
+import { hostTriple } from "../lib/pinned-archive.mjs";
 import { assetUrl, engineVersion, platformKey, sha256File, trustedManifestKeys, verifyManifestSignature, REPO_ROOT } from "./release-engine.mjs";
 
 export const RESOURCE_DIR = join(REPO_ROOT, "src-tauri", "resources", "browser-engine");

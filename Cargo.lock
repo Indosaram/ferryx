@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "ferryx"
-version = "2026.1208.2"
+version = "2026.1229.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -3485,7 +3485,6 @@ dependencies = [
  "ferryx-theme",
  "ferryx-vault",
  "ferryx-worktree",
- "flate2",
  "futures-util",
  "gdk",
  "gtk",
@@ -3501,7 +3500,6 @@ dependencies = [
  "libc",
  "md-5 0.10.6",
  "memchr",
- "minisign-verify",
  "notify",
  "notify-rust",
  "objc2 0.6.4",
@@ -3539,7 +3537,6 @@ dependencies = [
  "snow",
  "socket2 0.6.5",
  "str0m",
- "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -4532,8 +4529,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "blake2 0.10.6",
- "ed25519-dalek 2.2.0",
  "ferryx-account",
  "ferryx-agent-accounts",
  "ferryx-agent-control",
@@ -4562,11 +4557,9 @@ dependencies = [
  "ferryx-terminal",
  "ferryx-terminal-runtime",
  "ferryx-worktree",
- "flate2",
  "futures-util",
  "jwt-simple",
  "libc",
- "minisign-verify",
  "notify",
  "parking_lot",
  "reqwest 0.12.28",
@@ -4574,7 +4567,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tar",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -4584,7 +4576,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "zip",
 ]
 
 [[package]]

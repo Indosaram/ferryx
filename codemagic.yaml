@@ -157,12 +157,11 @@ workflows:
           echo "PATH=$HOME/zig-aarch64-macos-${ZIG_VERSION}:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
           "$HOME/zig-aarch64-macos-${ZIG_VERSION}/zig" version
 
-      - name: Install JS deps, mhc, and LGPL FFmpeg 9 (arm64)
+      - name: Install JS deps and LGPL FFmpeg 9 (arm64)
         script: |
           set -euo pipefail
           bun install --frozen-lockfile
           bun install --cwd ui --frozen-lockfile
-          bun scripts/fetch-mhc.mjs --target "$TARGET_TRIPLE" --prune
           bun scripts/fetch-ffmpeg.mjs --target "$TARGET_TRIPLE"
           # fetch-ffmpeg ships a universal macOS SDK; thin dylibs to arm64 before staging so
           # local finalize's assertMacosArm64 gate passes without manual thinning.

@@ -65,9 +65,9 @@ impl MhcPort {
     }
 }
 
-/// Runs this app's mhc. Its stderr is dropped, see the module docs.
+/// Runs the owner's mhc. Its stderr is dropped, see the module docs.
 fn run_mhc(cwd: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Vec<u8>, PortError> {
-    let binary = ferryx_hub::meta::supervisor::local_mhc_bin()
+    let binary = ferryx_hub::meta::supervisor::installed_mhc()
         .ok_or_else(|| PortError::new("NOT_INSTALLED", "mhc is not installed"))?;
     let what = args.first().copied().unwrap_or_default();
     let failed = |how: String| PortError::new("MHC_FAILED", format!("mhc memory {what} {how}"));

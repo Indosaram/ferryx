@@ -11,7 +11,6 @@ import {
   getSetupStatus,
   readiness,
   runSetup,
-  RUNTIME_DOWNLOAD_NOTICE,
   setupErrorText,
   setupFinished,
   type SetupProject,
@@ -90,7 +89,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
 
   const turnOn = async () => {
     setRunning(true);
-    setNotice({ tone: "info", text: RUNTIME_DOWNLOAD_NOTICE });
+    setNotice(null);
     const result = await runSetup({ importMemory, projects: projects.filter((project) => selected.has(project.path)) });
     setRunning(false);
     if (result.kind === "ok") {

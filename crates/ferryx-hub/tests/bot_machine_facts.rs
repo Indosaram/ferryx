@@ -51,6 +51,12 @@ fn a_bot_other_than_default_sees_the_machine_and_nothing_of_default() {
     let home = std::env::temp_dir().join(format!("ferryx-hub-facts-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
     let mhc = home.join("bin").join("mhc");
+    write(&mhc, "");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mhc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // Before any thread of this process reads the environment.
     std::env::set_var("HOME", &home);
     std::env::set_var("FERRYX_HUB_ISOLATED_HOME", &home);
@@ -77,20 +83,16 @@ fn a_bot_other_than_default_sees_the_machine_and_nothing_of_default() {
     assert_eq!(var("SLACK_HOME_CHANNEL").as_deref(), Ok("of-default"));
     set_active_bot(work.clone());
 
-    // The runtime install finds its folder and the program the process names.
-    assert_eq!(
-        ferryx_hub::meta::supervisor::installed_mhc_dir(),
-        supervisor_home(&default).map(|home| home.join("runtime").join("mhc"))
-    );
     assert_eq!(
         supervisor_home(&work),
         Some(supervisor_home_in(&home, &work))
     );
-    let mhc = mhc.to_string_lossy().into_owned();
+    // The program the process names is found.
     assert_eq!(
-        ferryx_hub::meta::supervisor::local_mhc_bin(),
+        ferryx_hub::meta::supervisor::installed_mhc(),
         Some(mhc.clone())
     );
+    let mhc = mhc.to_string_lossy().into_owned();
 
     assert_eq!(var_os("HOME").map(PathBuf::from), Some(home.clone()));
     assert_eq!(var_os("PATH"), machine_path);

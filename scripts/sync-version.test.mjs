@@ -492,3 +492,20 @@ test("CLI rejects invalid calendar dates and impossible inputs", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("syncVersion moves the app's own Cargo.lock entry and leaves the others", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ferryx-sync-lock-"));
+  try {
+    const [confPath, cargoPath, lockPath] = ["tauri.conf.json", "Cargo.toml", "Cargo.lock"].map((name) => join(dir, name));
+    writeFileSync(confPath, '{"version": "1.0.0"}');
+    writeFileSync(cargoPath, '[package]\nname = "ferryx"\nversion = "1.0.0"\n');
+    const lock = (version) =>
+      `[[package]]\nname = "ferryx"\nversion = "${version}"\n\n[[package]]\nname = "ferryx-core"\nversion = "1.0.0"\n`;
+    writeFileSync(lockPath, lock("1.0.0"));
+    const { syncVersion } = await import("./sync-version.mjs");
+    await syncVersion({ tag: "v2026.1229.1", confPath, cargoPath, lockPath });
+    assert.equal(readFileSync(lockPath, "utf8"), lock("2026.1229.1"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
